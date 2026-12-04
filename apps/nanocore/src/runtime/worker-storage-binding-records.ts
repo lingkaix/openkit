@@ -474,28 +474,15 @@ export function activateWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef: string;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
     readonly targets: readonly WorkerStorageTarget[];
   }
 ): WorkerStorageBinding {
   const binding = requireWorkerStorageBinding(owner, input.storageRef);
   assertExactAttachment(binding, input.expectedRevision, input.attachmentGeneration, 'reserved');
-  const targets = normalizeStoredTargets(input.targets);
-  const activeTargets = binding.targets.filter((target) => target.active);
-  if (
-    targets.some((target) => !target.initialized) ||
-    JSON.stringify(targets.map(withoutInitialization)) !==
-      JSON.stringify(activeTargets.map(withoutInitialization))
-  ) {
-    throw new WorkerStorageBindingError(
-      'layout_conflict',
-      'Worker storage target initialization does not match the admitted layout.'
-    );
-  }
-  const initializedByTarget = new Map(targets.map((target) => [target.target, target]));
-  const retainedTargets = binding.targets.map((target) => {
-    const initialized = initializedByTarget.get(target.target);
-    return initialized ? { ...target, initialized: initialized.initialized } : target;
-  });
+  assertCurrentCreateStorageEpoch(owner, binding, input.createOriginPhysicalEpoch);
+
+  const retainedTargets = verifiedInitializedTargets(binding, input.targets);
   const changed = owner.sqlite
     .prepare(
       `UPDATE worker_storage_bindings
@@ -516,6 +503,51 @@ export function activateWorkerStorageAttachment(
   return requireWorkerStorageBinding(owner, input.storageRef);
 }
 
+/** Rechecks original same-Epoch Create authority in the Volume writer transaction. */
+function assertCurrentCreateStorageEpoch(
+  owner: WorkerStorageBindingDb,
+  binding: WorkerStorageBinding,
+  originPhysicalEpoch: string | undefined
+): void {
+  if (originPhysicalEpoch === undefined) return;
+  const ready = owner.sqlite
+    .prepare(`
+      SELECT 1 FROM nanohost_runtime_targets
+      WHERE target_id=? AND deployment_id=? AND ready=1
+        AND predecessor_fenced=1 AND physical_epoch=?
+    `)
+    .get(binding.runtimeTargetId, binding.deploymentId, originPhysicalEpoch);
+  if (!ready)
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Create Epoch changed before Volume write.'
+    );
+}
+
+/** Applies exact active initialization proof while preserving all inactive retained targets. */
+function verifiedInitializedTargets(
+  binding: WorkerStorageBinding,
+  inputTargets: readonly WorkerStorageTarget[]
+): WorkerStorageTarget[] {
+  const targets = normalizeStoredTargets(inputTargets);
+  const activeTargets = binding.targets.filter((target) => target.active);
+  if (
+    targets.some((target) => !target.initialized) ||
+    JSON.stringify(targets.map(withoutInitialization)) !==
+      JSON.stringify(activeTargets.map(withoutInitialization))
+  ) {
+    throw new WorkerStorageBindingError(
+      'layout_conflict',
+      'Worker storage target initialization does not match the admitted layout.'
+    );
+  }
+  const initializedByTarget = new Map(targets.map((target) => [target.target, target]));
+  return binding.targets.map((target) => {
+    const initialized = initializedByTarget.get(target.target);
+    return initialized ? { ...target, initialized: initialized.initialized } : target;
+  });
+}
+
 /** Releases one exact reservation or attachment only after ordinary cleanup proof. */
 export function releaseWorkerStorageAttachment(
   owner: WorkerStorageBindingDb,
@@ -526,6 +558,8 @@ export function releaseWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
+    readonly initializedTargets?: readonly WorkerStorageTarget[];
   }
 ): WorkerStorageBinding {
   if (!input.cleanupProved) {
@@ -536,6 +570,7 @@ export function releaseWorkerStorageAttachment(
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');
   }
   assertExactAttachment(binding, input.expectedRevision, input.attachmentGeneration, binding.state);
+  assertCurrentCreateStorageEpoch(owner, binding, input.createOriginPhysicalEpoch);
   if (
     (binding.state === 'attached' || binding.state === 'unknown') &&
     binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)
@@ -545,16 +580,20 @@ export function releaseWorkerStorageAttachment(
       'Worker storage Sandbox cleanup proof does not match.'
     );
   }
+  const targets = input.initializedTargets
+    ? verifiedInitializedTargets(binding, input.initializedTargets)
+    : binding.targets;
   const changed = owner.sqlite
     .prepare(
       `UPDATE worker_storage_bindings
        SET revision = revision + 1, state = 'idle', current_agent_session_id = NULL,
            current_thread_id = NULL, current_work_slot_ref = NULL,
-           current_sandbox_binding_ref = NULL, updated_at = ?
+           current_sandbox_binding_ref = NULL, targets_json = ?, updated_at = ?
        WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
          AND state = ?`
     )
     .run(
+      JSON.stringify(targets),
       input.now ?? new Date().toISOString(),
       binding.storageRef,
       binding.revision,
@@ -977,7 +1016,7 @@ function workerStorageLayoutsCompatible(
 }
 
 /** Retains removed volume identities and initializes only newly admitted targets. */
-function mergeWorkerStorageTargets(
+export function mergeWorkerStorageTargets(
   storageRef: string,
   current: readonly WorkerStorageTarget[],
   requestedLayout: WorkerStorageLayout

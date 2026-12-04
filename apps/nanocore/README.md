@@ -155,6 +155,8 @@ Internal-role Tools keep their original argument schemas and disable provider st
 
 Internal Chat, administration and Goal planning calls keep private cache scope and usage attribution in Gateway dispatch context. They do not send duplicate internal metadata fields to provider-native endpoints; unsupported external request fields still fail admission.
 
+Sandbox Create commits its outbox before the Volume reservation and dispatch grant. NanoCore consumes a live or looked-up Host receipt on the original journal and verifies the complete retained storage generation against the outcome digest before any attachment or availability update. Successor-Epoch closeout holds the original attempt for the S5 covering release. See [Sandbox Create Outbox And Consumption](../../docs/specs/20261019-durable_execution_and_control_store.md#sandbox-create-outbox-and-consumption).
+
 ## Native Operation Slice
 
 [`src/operation-invocation.ts`](src/operation-invocation.ts) joins the shared release-authored operation definitions to existing domain handlers and performs native admission and output validation. The migrated Kernel pair derives HTTP, Core Client, selected Worker MCP and retained CLI projections from one table. The existing Kernel receipt, audit and replay owners remain authoritative. [`src/operation-projections.test.ts`](src/operation-projections.test.ts) composes those real projections over isolated SQLite records and checks the result, replay, credential, child and lineage invariants. The administration provenance proof uses the actual fixed internal Tool assembly in `src/administration/operation-invocation.test.ts`.
@@ -251,6 +253,8 @@ Every Worker package supplies the built-in `openkit-work` MCP server. It raises 
 The package-specific Turbo `build` task is uncached; the cached `build:compiled` task declares `dist/**` (without `dist/source-build-identity.json`), so a cache hit restores the compiled server. Each task override does not inherit the generic build output declaration.
 
 Tests of unrelated AEP consumers use `src/test-support/prepared-agent-environment.ts` for confirmed image evidence and explicit default-off capture fixtures. Capture-admission tests use the production resolver directly so missing historical coverage remains a dispatch refusal.
+
+Run `node --test apps/nanocore/test-support/s5-release-witness.test.mjs` from the repository root to verify the three deferred S5 exit witnesses. The check changes only the first successor's receipt-store pin in memory and requires a readiness failure in each witness suite.
 
 ```bash
 pnpm --filter @openkit/nanocore dev
@@ -513,6 +517,8 @@ Selected Skill delivery preserves the admitted complete tree through the existin
 Per-Turn file export carries accepted final-status proof and does not claim process-group absence or stop a reusable resident Harness. Physical termination proof remains with Harness and Sandbox close operations.
 
 Core releases an explicitly selected Volume from the original execution's exclusions after it verifies the original attachment and the terminal fence. NanoHost still owns the physical attachment and its generation.
+
+NanoCore rechecks launch authority when it first sends a queued Sandbox Create. Receipt recovery recognizes an exact key that reappears on the current connection. Receipt retirement requires the original consumed decision or its linked governed cleanup and release, plus a sealed Turn and the other durable owner checks.
 
 NanoCore derives exact typed filesystem and endpoint authorization intent from the accepted AEP and validates it before sending `sandbox.create.policyIntent`. NanoHost renders native OpenShell policy locally and refuses unknown fields or unsupported enforcement before effects. Static Provider proof compares the expected and observed digest in `src/runtime/provider-credential-binding.ts`. NanoHost verifies effective policy for that static delivery. Generic runtime evidence can still omit the digest. Delegated refresh stays dormant under [#604](https://github.com/lingkaix/openkit/issues/604).
 

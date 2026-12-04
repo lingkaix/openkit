@@ -968,6 +968,7 @@ const cleanupOnlyClassification = z.strictObject({
     z.strictObject({ kind: z.literal('retire-unused') }),
     z.strictObject({ kind: z.literal('claim'), occurrence: NanoHostCleanupOccurrenceSchema }),
     z.strictObject({ kind: z.literal('failed') }),
+    z.strictObject({ kind: z.literal('create-failed') }),
     z.strictObject({ kind: z.literal('finish') }),
     z.strictObject({
       kind: z.literal('image'),

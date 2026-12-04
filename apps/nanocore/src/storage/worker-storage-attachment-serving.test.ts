@@ -65,6 +65,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       freshEmpty: true,
       predecessorFenced: true,
       physicalEpoch: 'a'.repeat(64),
+      receiptStoreId: 'b'.repeat(64),
     })
   ).resolves.toMatchObject({ state: 'ready' });
   const target = getNanoHostRuntimeTarget({ sqlite: read }, placement.targetId)!;

@@ -304,6 +304,45 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
+/** Finds a validated applied fence that covers the original physical Epoch and attempt generation. */
+export function readAppliedNanoHostPhysicalEpochFence(
+  db: CoreDb,
+  placement: {
+    deploymentId: string;
+    runtimeTargetId: string;
+    physicalEpoch: string;
+    minimumGeneration: number;
+  },
+  fenceRef: string | null
+): NanoHostEpochReceipt | null {
+  const rows = db.sqlite
+    .prepare(`
+    SELECT request_key AS requestId FROM idempotency_requests
+    WHERE command_name='fence-vault-epoch' AND response_id=?
+      AND json_extract(response_json,'$.intent.deploymentId')=?
+      AND json_extract(response_json,'$.intent.target.physicalEpoch')=?
+      AND json_extract(response_json,'$.disposition')='applied'
+    ORDER BY CAST(json_extract(response_json,'$.intent.expectedGeneration') AS INTEGER), request_key
+  `)
+    .all(placement.runtimeTargetId, placement.deploymentId, placement.physicalEpoch) as {
+    requestId: string;
+  }[];
+  for (const { requestId } of rows) {
+    const record = readNanoHostEpochFenceRecord(db, requestId);
+    if (record.state !== 'settled') return null;
+    const { receipt } = record;
+    if (
+      receipt.intent.deploymentId === placement.deploymentId &&
+      receipt.intent.target.runtimeTargetId === placement.runtimeTargetId &&
+      receipt.intent.target.physicalEpoch === placement.physicalEpoch &&
+      Number(receipt.intent.expectedGeneration) >= placement.minimumGeneration &&
+      (fenceRef === null || receipt.receiptDigest === fenceRef)
+    )
+      return receipt;
+  }
+  return null;
+}
+
 export function inspectNanoHostEpochFenceReceipt(
   db: CoreDb,
   input: NanoHostEpochInvalidation,

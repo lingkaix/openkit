@@ -94,7 +94,7 @@ fn native_session(
                         response.send_data(bytes::Bytes::from(admission.to_string()), true).unwrap();
                     }
                     "/api/nanohost/transport/session/readiness" => {
-                        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"physicalEpoch":EPOCH}));
+                        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"physicalEpoch":EPOCH,"receiptStoreId":"b".repeat(64)}));
                         let mut response = respond.send_response(http::Response::builder().status(204).body(()).unwrap(), false).unwrap();
                         readiness_sent.unwrap().send(()).unwrap();
                         if ack_finished.unwrap().await.is_ok() {
@@ -128,6 +128,7 @@ fn native_session(
             predecessor,
             (
                 EPOCH,
+                &"b".repeat(64),
                 tokio::time::Instant::now() + Duration::from_secs(20),
                 Some(state),
                 || Ok(None),

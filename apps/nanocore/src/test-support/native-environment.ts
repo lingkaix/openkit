@@ -222,6 +222,7 @@ export async function recordTestNativeRuntimeTarget(
     freshEmpty: true,
     observedAt: options.readyAt ?? new Date().toISOString(),
     physicalEpoch: options.physicalEpoch ?? 'a'.repeat(64),
+    receiptStoreId: 'b'.repeat(64),
     predecessorFenced: true,
     ready: true,
   });
@@ -294,6 +295,7 @@ export async function transitionTestNativeRuntimeTargetFields(
       ready: value.ready,
       freshEmpty: value.freshEmpty,
       physicalEpoch: value.physicalEpoch,
+      receiptStoreId: value.receiptStoreId ?? 'b'.repeat(64),
     });
   }
   const value = input as RecordNanoHostRuntimeTargetConnectionCloseInput;

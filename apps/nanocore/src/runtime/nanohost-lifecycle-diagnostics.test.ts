@@ -488,7 +488,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           (
             await post(
               '/api/nanohost/transport/session/readiness',
-              JSON.stringify({ physicalEpoch: 'e'.repeat(64) })
+              JSON.stringify({ physicalEpoch: 'e'.repeat(64), receiptStoreId: 'b'.repeat(64) })
             )
           ).status
         ).toBe(204);

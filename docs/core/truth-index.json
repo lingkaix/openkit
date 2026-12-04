@@ -517,6 +517,12 @@
           "lineStart": 146,
           "lineEnd": 146,
           "name": "owns the accepted execution attempt lifecycle while the Main Core handle is read only"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 7304,
+          "lineEnd": 7304,
+          "name": "closure 5: C4b retains the exact attempt fence and holds through repeated Boot and newer successor connections"
         }
       ]
     },
@@ -550,15 +556,21 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1267,
-          "lineEnd": 1267,
+          "lineStart": 1266,
+          "lineEnd": 1266,
           "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1806,
-          "lineEnd": 1806,
+          "lineStart": 1805,
+          "lineEnd": 1805,
           "name": "collects a cold conversation checkpoint only with its exact original admission Audit"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 6809,
+          "lineEnd": 6809,
+          "name": "W2b: after bridge.open advances O17.operationId past Q, Core restart stays on post-Create Delete teardown instead of C1b local release"
         }
       ]
     },
@@ -579,8 +591,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_records",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 168,
-          "lineEnd": 168
+          "lineStart": 169,
+          "lineEnd": 169
         }
       ],
       "tests": [
@@ -609,8 +621,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_rejected_evidence",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 183,
-          "lineEnd": 183
+          "lineStart": 184,
+          "lineEnd": 184
         }
       ],
       "tests": [
@@ -639,8 +651,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_sequence_fingerprints",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 199,
-          "lineEnd": 199
+          "lineStart": 200,
+          "lineEnd": 200
         }
       ],
       "tests": [
@@ -788,8 +800,8 @@
         {
           "heading": "SQLite Authority Families",
           "path": "docs/specs/20261017-retained_format_register.md",
-          "lineStart": 184,
-          "lineEnd": 210
+          "lineStart": 185,
+          "lineEnd": 211
         }
       ],
       "schemaTypes": [
@@ -843,6 +855,12 @@
           "lineStart": 1787,
           "lineEnd": 1787,
           "name": "recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 7446,
+          "lineEnd": 7446,
+          "name": "W10: restarting Core before and after every settlement and closeout commit records one consumption, closes O17, and leaves a G+1 reservation untouched"
         }
       ]
     },
@@ -1462,8 +1480,8 @@
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1445,
-          "lineEnd": 1445
+          "lineStart": 1451,
+          "lineEnd": 1451
         },
         {
           "kind": "wire-schema",
@@ -1499,8 +1517,8 @@
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1223,
-          "lineEnd": 1223
+          "lineStart": 1229,
+          "lineEnd": 1229
         }
       ],
       "tests": [
@@ -1689,6 +1707,103 @@
           "lineStart": 139,
           "lineEnd": 139,
           "name": "inspects a committed fence after acknowledgement loss without sending it twice"
+        }
+      ]
+    },
+    {
+      "id": "nanohost_sandbox_create_receipts",
+      "name": "NanoHost Sandbox Create receipts",
+      "kind": "retained",
+      "atomicObject": "A6",
+      "ownerModule": "M8",
+      "spec": {
+        "heading": "Sandbox Create Receipt Store",
+        "path": "docs/specs/20260802-nanohost_runtime_and_transport.md",
+        "lineStart": 227,
+        "lineEnd": 227
+      },
+      "schemaTypes": [
+        {
+          "kind": "retained-type",
+          "symbol": "struct ReceiptRecord",
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 82,
+          "lineEnd": 82
+        },
+        {
+          "kind": "retained-type",
+          "symbol": "enum CreateOutcome",
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 42,
+          "lineEnd": 42
+        }
+      ],
+      "tests": [
+        {
+          "name": "admission_survives_restart_without_reexecution_or_retaining_input",
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 770,
+          "lineEnd": 770
+        },
+        {
+          "name": "definite_create_failures_settle_with_verified_storage_evidence",
+          "path": "apps/nanohost/src/create_receipt_witness_tests.rs",
+          "lineStart": 1203,
+          "lineEnd": 1203
+        },
+        {
+          "name": "bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_failure",
+          "path": "apps/nanohost/src/create_receipt_witness_tests.rs",
+          "lineStart": 1837,
+          "lineEnd": 1837
+        }
+      ]
+    },
+    {
+      "id": "nanohost_create_receipt_carriage",
+      "name": "NanoHost Create receipt carriage",
+      "kind": "wire-concept",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "Keyed Sandbox Create Receipts",
+        "path": "docs/specs/20261116-nanohost_transport.md",
+        "lineStart": 208,
+        "lineEnd": 208
+      },
+      "schemaTypes": [
+        {
+          "kind": "wire-schema",
+          "symbol": "CreateReceiptReportSchema",
+          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.ts",
+          "lineStart": 67,
+          "lineEnd": 67
+        }
+      ],
+      "tests": [
+        {
+          "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 806,
+          "lineEnd": 806
+        },
+        {
+          "name": "consumes a dropped Create result by its original Q on a successor connection",
+          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
+          "lineStart": 157,
+          "lineEnd": 157
+        },
+        {
+          "name": "holds a possibly delivered Create when the successor reports a missing key",
+          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
+          "lineStart": 187,
+          "lineEnd": 187
+        },
+        {
+          "name": "carries a queued Create once after reconnect when no prior write took place",
+          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
+          "lineStart": 219,
+          "lineEnd": 219
         }
       ]
     }

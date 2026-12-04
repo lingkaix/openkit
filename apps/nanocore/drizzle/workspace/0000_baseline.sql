@@ -951,13 +951,26 @@ WHEN NOT EXISTS (
 BEGIN SELECT RAISE(ABORT, 'Execution step control must match its root identity.'); END;
 --> statement-breakpoint
 CREATE TRIGGER `control_execution_steps_settle_once` BEFORE UPDATE ON `control_execution_steps`
-WHEN OLD.`state` <> 'intent' OR NEW.`state` = 'intent'
+WHEN OLD.`state` <> 'intent'
   OR NEW.`execution_id` IS NOT OLD.`execution_id` OR NEW.`step_id` IS NOT OLD.`step_id`
   OR NEW.`schema_version` IS NOT OLD.`schema_version` OR NEW.`ordinal` IS NOT OLD.`ordinal`
   OR NEW.`parent_step_id` IS NOT OLD.`parent_step_id` OR NEW.`invocation_id` IS NOT OLD.`invocation_id`
   OR NEW.`inspected_execution_id` IS NOT OLD.`inspected_execution_id` OR NEW.`inspected_step_id` IS NOT OLD.`inspected_step_id`
   OR NEW.`invocation_json` IS NOT OLD.`invocation_json`
-  OR json_remove(NEW.`control_json`, '$.outputRefs') IS NOT json_remove(OLD.`control_json`, '$.outputRefs')
+  OR (
+    (NEW.`state` = 'intent' OR json_remove(NEW.`control_json`, '$.outputRefs') IS NOT json_remove(OLD.`control_json`, '$.outputRefs'))
+    AND NOT COALESCE((
+      NEW.`state` = 'intent' AND NEW.`span_json` IS OLD.`span_json`
+      AND EXISTS (SELECT 1 FROM `control_executions` WHERE `id` = OLD.`execution_id` AND `phase` = 'open')
+      AND json_extract(OLD.`control_json`, '$.kind') = 'materialize'
+      AND json_extract(OLD.`invocation_json`, '$.carriage.operation') = 'sandbox.create'
+      AND json_extract(OLD.`control_json`, '$.operationId') = json_extract(OLD.`invocation_json`, '$.carriage.requestId')
+      AND json_extract(OLD.`control_json`, '$.authorityRefs[#-1]') = 'worker-storage:reservation:'
+        || json_extract(OLD.`control_json`, '$.operationId') || ':' || json_extract(OLD.`control_json`, '$.inputRefs[3]') || ':prepared'
+      AND json(NEW.`control_json`) IS json_set(OLD.`control_json`, '$.authorityRefs[#-1]', 'worker-storage:reservation:'
+        || json_extract(OLD.`control_json`, '$.operationId') || ':' || json_extract(OLD.`control_json`, '$.inputRefs[3]') || ':requested')
+    ), 0)
+  )
   OR json_extract(NEW.`span_json`, '$.traceId') IS NOT json_extract(OLD.`span_json`, '$.traceId')
   OR json_extract(NEW.`span_json`, '$.spanId') IS NOT json_extract(OLD.`span_json`, '$.spanId')
   OR json_extract(NEW.`span_json`, '$.parentSpanId') IS NOT json_extract(OLD.`span_json`, '$.parentSpanId')

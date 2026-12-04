@@ -200,6 +200,11 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import {
+  postStockNanoHost,
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
+import {
   createTestUserDb,
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
@@ -507,23 +512,7 @@ function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
 
 /** Returns the exact host-proved storage attachment for one sandbox.create fixture. */
 function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
-  const storage = request.input.storage as {
-    readonly attachmentGeneration: number;
-    readonly layoutDigest: string;
-    readonly scopeDigest: string;
-    readonly storageRef: string;
-    readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
-  };
-  return {
-    sandboxId: request.input.sandboxId,
-    state: 'created',
-    note: 'ignored',
-    storage: {
-      ...storage,
-      note: 'ignored',
-      targets: storage.targets.map((target) => ({ ...target, initialized: true, note: 'ignored' })),
-    },
-  };
+  return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
 }
 
 /** Inserts one active human user used by factory storage fixtures. */
@@ -1847,7 +1836,12 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -1925,7 +1919,9 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.result(physical, 'sandbox.create', {
         failureCode: 'effect_failed',
+        outcomeDigest: `sha256:${'a'.repeat(64)}`,
         requestId: sandboxCreate.requestId,
+        storageEvidence: { kind: 'unusable' },
       });
       await expect(pendingSandbox).rejects.toMatchObject({
         message: 'NanoHost effect failed: effect_failed.',
@@ -1981,7 +1977,12 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -6755,7 +6756,12 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb })
         );
         // Project an already observed producer request; never re-run its completed private owner hooks.
@@ -15406,7 +15412,12 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget(target)
         );
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -25003,7 +25014,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: anchor.originPhysicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb: f.coreDb })
         );
       }
@@ -25220,7 +25236,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await dispatch.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: anchor.originPhysicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget({ ...target, coreDb: currentDb })
       );
       const waitingEffects = vi.spyOn(dispatch, 'effect');
@@ -25432,7 +25453,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         listener = routes();
         await dispatch.readiness!(
           physical!,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: anchor.originPhysicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb: currentDb })
         );
         const contacts = vi.spyOn(dispatch, 'effect');
@@ -25574,7 +25600,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await reopened.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: anchor.originPhysicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget({ ...target, coreDb: cold })
       );
       await expect(reopened.result(physical!, 'bridge.close', result)).resolves.toBeUndefined();
@@ -28279,12 +28310,64 @@ describe('inert initial private Login exchange through the concrete backend sess
       let client: ReturnType<typeof connectHttp2> | undefined;
       const authority = createNanoHostTransportSessionAuthority();
       const connected = Promise.withResolvers<object>();
+      let effectListener: ReturnType<typeof getRequestListener> | undefined;
       const server = createHttp2Server((request, response) => {
+        if (request.url !== '/' && effectListener) {
+          void effectListener(request, response);
+          return;
+        }
         const physical = readNanoHostPhysicalConnectionContext(request);
         if (!physical) connected.reject(new Error('Actual native H2 identity is unavailable.'));
         else connected.resolve(physical);
         response.writeHead(204).end();
       });
+      const stockTransport = (dispatch: NanoHostSessionDispatch) => {
+        const app = new Hono<{ Variables: AuthVariables }>();
+        registerNanoHostSessionEffectRoutes({ app, dispatch });
+        effectListener = getRequestListener(app.fetch);
+        return {
+          dispatch,
+          post: (path: string, body: Readonly<Record<string, unknown>>) =>
+            postStockNanoHost(client, path, body),
+        };
+      };
+      const readyStock = async (dispatch: NanoHostSessionDispatch) => {
+        const target = await recordTestNativeRuntimeTarget(coreDb);
+        if (!client) {
+          server.listen(0, '127.0.0.1');
+          await once(server, 'listening');
+          const address = server.address();
+          if (!address || typeof address === 'string') throw new Error('H2 fixture has no address.');
+          client = connectHttp2(`http://127.0.0.1:${address.port}`);
+          const stream = client.request({ ':method': 'POST', ':path': '/' });
+          const ended = once(stream, 'end');
+          stream.resume();
+          stream.end();
+          const physical = await connected.promise;
+          await ended;
+          authority.admit({
+            identityId: target.identityId,
+            connectionGeneration: target.connectionGeneration,
+            physicalConnection: physical,
+          });
+        }
+        const physical = await connected.promise;
+        if (!dispatch.readiness) throw new Error('Actual dispatcher readiness is unavailable.');
+        await dispatch.readiness(
+          physical,
+          Buffer.from(JSON.stringify({
+            physicalEpoch: target.physicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })),
+          admittedReadinessTarget({
+            coreDb,
+            targetId: target.targetId,
+            deploymentId: target.deploymentId,
+            identityId: target.identityId,
+          })
+        );
+        return { target, physical };
+      };
       const handles: ReturnType<typeof openWorkspaceDb>[] = [];
       const userHandles: ReturnType<typeof createTestUserDb>[] = [];
       let refreshPeer: ReturnType<typeof createHttpServer> | undefined;
@@ -28612,9 +28695,9 @@ describe('inert initial private Login exchange through the concrete backend sess
             readRuntimeConfig: () => cold.current(),
             vaultBackend: () => vault.backend(),
             policyInterception: () => interception,
-            nanoHostSessionDispatch: dispatch,
+            stockCreateTransport: stockTransport(dispatch),
           });
-          expect(native.sessionDispatch).toBe(dispatch);
+          expect(native.sessionDispatch.bindHarnessLogin).toBe(dispatch.bindHarnessLogin);
           const runtime = native.runtime;
           const executor = native.executor;
           expect(executor).toBe(runtime.turnExecutor);
@@ -28885,6 +28968,8 @@ describe('inert initial private Login exchange through the concrete backend sess
             ? vi.spyOn(schedulerOwners, 'runSchedulerDispatchLoop')
             : undefined;
           observeSchedulerDispatch = schedulerDispatch;
+          await cold.bindNativePolicyPublication(coreDb);
+          const { physical, target } = await readyStock(dispatch);
           const product = start();
           startup = product
             .then(() => undefined)
@@ -29015,33 +29100,8 @@ describe('inert initial private Login exchange through the concrete backend sess
             ).toBeUndefined();
             if (ending === 'product-login-alternate-acknowledgement') {
               // All original held-start/material-free checks above run before this continuation.
-              await cold.bindNativePolicyPublication(coreDb);
-              const target = await recordTestNativeRuntimeTarget(coreDb);
-              server.listen(0, '127.0.0.1');
-              await once(server, 'listening');
-              const address = server.address();
-              if (!address || typeof address === 'string') throw new Error('H2 address is absent.');
-              client = connectHttp2(`http://127.0.0.1:${address.port}`);
-              const stream = client.request({ ':method': 'POST', ':path': '/' });
-              const ended = once(stream, 'end');
-              stream.resume();
-              stream.end();
-              const physical = await connected.promise;
-              await ended;
-              authority.admit({ identityId: target.identityId,
-                connectionGeneration: target.connectionGeneration, physicalConnection: physical });
-              if (!dispatch.readiness || !dispatch.harnessLogin || !prepareAlternateRefresh)
+              if (!dispatch.harnessLogin || !prepareAlternateRefresh)
                 throw new Error('The actual private Login path is unavailable.');
-              await dispatch.readiness(
-                physical,
-                Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
-                admittedReadinessTarget({
-                  coreDb,
-                  targetId: target.targetId,
-                  deploymentId: target.deploymentId,
-                  identityId: target.identityId,
-                })
-              );
               const authenticated = HarnessLoginContextSchema.parse({
                 workspaceId: wire.body.workspaceId, threadId: wire.body.threadId,
                 agentSessionId: wire.body.agentSessionId,
@@ -29185,10 +29245,10 @@ describe('inert initial private Login exchange through the concrete backend sess
           readRuntimeConfig: () => (preferenceManager ?? manager).current(),
           vaultBackend: () => vault.backend(),
           policyInterception: () => interception,
-          nanoHostSessionDispatch: dispatch,
+          stockCreateTransport: stockTransport(dispatch),
           requireTerminalSessionClose: () => collectedDeparture,
         });
-        expect(native.sessionDispatch).toBe(dispatch);
+        expect(native.sessionDispatch.bindHarnessLogin).toBe(dispatch.bindHarnessLogin);
         expect(dispatch.supportsHarnessLogin?.()).toBe(false);
         const backend = native.executor.executionBackend;
         if (
@@ -29253,33 +29313,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           })
         );
         await (preferenceManager ?? manager).bindNativePolicyPublication(coreDb);
-        const target = await recordTestNativeRuntimeTarget(coreDb);
-        server.listen(0, '127.0.0.1');
-        await once(server, 'listening');
-        const address = server.address();
-        if (!address || typeof address === 'string') throw new Error('H2 fixture has no address.');
-        client = connectHttp2(`http://127.0.0.1:${address.port}`);
-        const stream = client.request({ ':method': 'POST', ':path': '/' });
-        const ended = once(stream, 'end');
-        stream.resume();
-        stream.end();
-        const physical = await connected.promise;
-        await ended;
-        authority.admit({
-          identityId: target.identityId,
-          connectionGeneration: target.connectionGeneration,
-          physicalConnection: physical,
-        });
-        await dispatch.readiness(
-          physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
-          admittedReadinessTarget({
-            coreDb,
-            targetId: target.targetId,
-            deploymentId: target.deploymentId,
-            identityId: target.identityId,
-          })
-        );
+        const { physical, target } = await readyStock(dispatch);
         const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
         const failDelivery = native.runtime.failNanoHostHarnessDelivery.bind(native.runtime);
         observeDeliveryFailure = vi
@@ -29452,6 +29486,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         expect(crossing.kind).toBe('pending-start');
         if (crossing.kind !== 'pending-start')
           throw new Error('Setup did not reach a real pending start.');
+        expect(native.stockCreatePeer?.providerCreateCalls()).toBe(1);
         const wire = crossing.wire;
         expect(startupSettled).toBe(false);
         expect(native.runtime.isTurnExecutionActive(turn.id)).toBe(true);
@@ -30104,8 +30139,9 @@ describe('inert initial private Login exchange through the concrete backend sess
               native.peerFaults.failSandboxDelete = true;
               const originalDeleteRequests: NanoHostSessionEffectRequest[] = [];
               let heldOriginalDelete: NanoHostSessionEffectRequest | undefined;
-              const effect = dispatch.effect.bind(dispatch);
-              replacementEffectSpy = vi.spyOn(dispatch, 'effect').mockImplementation(
+              const effectDispatch = native.sessionDispatch;
+              const effect = effectDispatch.effect.bind(effectDispatch);
+              replacementEffectSpy = vi.spyOn(effectDispatch, 'effect').mockImplementation(
                 async (connectionOrRequest, carried?) => {
                   const request = carried ?? connectionOrRequest;
                   if ('kind' in request && request.kind === 'sandbox.delete') {
@@ -30262,15 +30298,19 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(installed?.map((value) => value.vaultGrantId)).toEqual([ignoredGrantId]);
             }
             const outside = native.outside;
+            const stockPeer = native.stockCreatePeer;
+            if (!stockPeer) throw new Error('Cold successor requires the original stock peer.');
+            const createsBeforeSuccessor = stockPeer.providerCreateCalls();
             await native.restore();
             acceptStart?.mockRestore();
             const successorDispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
             native = await createNativeTaskAdmissionFixture(coreDb, store, {
               readRuntimeConfig: () => cold.current(), vaultBackend: () => vault.backend(),
               policyInterception: () => interception,
-              nanoHostSessionDispatch: successorDispatch,
+              stockCreateTransport: { ...stockTransport(successorDispatch), peer: stockPeer },
             }, outside);
             const successorNative = native;
+            expect(successorNative.stockCreatePeer).toBe(stockPeer);
             const actualBindingOperation = successorNative.executor.credentialBindingOperation;
             if (!actualBindingOperation)
               throw new Error('Replacement requires the genuine credential binding operation.');
@@ -30286,11 +30326,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               operations: { ...operations, runtimeConfigManager: cold },
               gateway: native.workerControlGateway, runtime: native.runtime,
             }));
-            await successorDispatch.readiness!(physical,
-              Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })), admittedReadinessTarget({
-                coreDb, targetId: target.targetId, deploymentId: target.deploymentId,
-                identityId: target.identityId,
-              }));
+            await readyStock(successorDispatch);
             const pending = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
             const acceptSuccessor = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
             acceptStart = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
@@ -30353,6 +30389,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(crossing.kind).toBe('pending');
             if (crossing.kind !== 'pending') throw new Error('B did not reach actual pending start.');
             const nextWire = crossing.value;
+            expect(successorNative.stockCreatePeer?.providerCreateCalls()).toBe(createsBeforeSuccessor + 1);
             expect(nextWire.operation).toBe('turn.start');
             expect(nextWire.body.threadId).toBe(thread.id);
             expect(nextWire.body.agentSessionId).not.toBe(agentSessionId);
@@ -31792,11 +31829,14 @@ it('fences same-account Login replacement until the actual shared survivor settl
   let client: ReturnType<typeof connectHttp2> | undefined;
   const authority = createNanoHostTransportSessionAuthority();
   const physicalReady = Promise.withResolvers<object>();
+  const transportApp = new Hono<{ Variables: AuthVariables }>();
+  const transport = getRequestListener(transportApp.fetch);
   const server = createHttp2Server((request, response) => {
     const physical = readNanoHostPhysicalConnectionContext(request);
     if (physical) physicalReady.resolve(physical);
     else physicalReady.reject(new Error('Shared fixture has no authenticated H2 connection.'));
-    response.writeHead(204).end();
+    if (request.url === '/') response.writeHead(204).end();
+    else void transport(request, response);
   });
   const gates = new Map<
     string,
@@ -32081,11 +32121,15 @@ it('fences same-account Login replacement until the actual shared survivor settl
     );
     const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    registerNanoHostSessionEffectRoutes({ app: transportApp, dispatch });
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
       vaultBackend: () => vault.backend(),
       policyInterception: () => interception,
-      nanoHostSessionDispatch: dispatch,
+      stockCreateTransport: {
+        dispatch,
+        post: (path, body) => postStockNanoHost(client, path, body),
+      },
     });
     const f = native;
     if (!dispatch.bindHarnessLogin || !dispatch.harnessLogin || !dispatch.readiness)
@@ -32118,7 +32162,12 @@ it('fences same-account Login replacement until the actual shared survivor settl
     });
     await dispatch.readiness(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: target.physicalEpoch,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ),
       admittedReadinessTarget({
         coreDb,
         targetId: target.targetId,
@@ -32455,6 +32504,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
     ).toMatchObject({ state: 'active', attemptId: survivor.attemptId });
     expect(f.runtime.isTurnExecutionActive(survivor.entry.turnId)).toBe(true);
     expect(f.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(2);
+    expect(f.stockCreatePeer?.providerCreateCalls()).toBe(2);
     expect(first.pkg.credentials.declarations).toEqual(survivor.pkg.credentials.declarations);
     expect(first.pkg.extensions).toMatchObject({
       openkit: { workerStorage: { workSlotRef: oldStorage.workSlotRef } },

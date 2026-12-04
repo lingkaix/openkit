@@ -1207,6 +1207,64 @@ export function readExecutionJournalLinkedInspections(
   }));
 }
 
+/** Checks the linked cleanup inspection that lets a Worker release cover an unknown step. */
+function hasLinkedWorkerCleanupInspection(
+  db: CoreDb | WorkspaceDb,
+  original: ExecutionStepRef,
+  attemptId: string | null,
+  releaseRefs: readonly string[]
+): boolean {
+  const proofs = db.sqlite
+    .prepare(`SELECT step_id FROM control_execution_steps
+      WHERE execution_id=? AND inspected_execution_id=? AND inspected_step_id=?
+        AND state='completed'`)
+    .all(original.execution.executionId, original.execution.executionId, original.stepId) as {
+    step_id: string;
+  }[];
+  return proofs.some(({ step_id }) => {
+    const proof = storedStep(db, { execution: original.execution, stepId: step_id });
+    return (
+      proof.control.kind === 'inspect-cleanup' &&
+      proof.control.attemptId === attemptId &&
+      isDeepStrictEqual(proof.control.outputRefs, releaseRefs)
+    );
+  });
+}
+
+/** Verifies the retained release and linked cleanup for one unknown Worker Turn occurrence. */
+export function hasGovernedWorkerTurnCleanup(
+  db: WorkspaceDb,
+  ref: ExecutionStepRef,
+  coreFenceRef: string
+): boolean {
+  const original = storedStep(db, ref);
+  if (
+    original.row.state !== 'unknown' ||
+    original.root.phase !== 'closed' ||
+    original.root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION
+  )
+    return false;
+  const rows = db.sqlite
+    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+      WHERE execution_id=? AND json_extract(control_json,'$.attemptId')=?
+        AND json_extract(invocation_json,'$.carriage.operation')='worker.release'
+        AND state='completed' LIMIT 2`)
+    .all(ref.execution.executionId, original.control.attemptId) as { stepId: string }[];
+  if (rows.length !== 1) return false;
+  const release = storedStep(db, { execution: ref.execution, stepId: rows[0]!.stepId });
+  return (
+    release.control.kind === 'release' &&
+    isDeepStrictEqual(release.control.outputRefs, [coreFenceRef]) &&
+    release.invocation.carriage.bindingRef === original.invocation.carriage.bindingRef &&
+    hasLinkedWorkerCleanupInspection(
+      db,
+      ref,
+      original.control.attemptId,
+      release.control.outputRefs
+    )
+  );
+}
+
 /**
  * Creates a read-only view over the caller's existing owning connection; it opens no database or timer.
  * @param db Existing connection selected under current scope admission.
@@ -1249,15 +1307,56 @@ export function createExecutionStepJournalReader(
   };
 }
 
+const createReservationPrefix = 'worker-storage:reservation:';
+
+/** Identifies the tracked reservation on the exact original Create step. */
+export function nanoHostCreateReservationRef(
+  requestId: string,
+  generation: string | number,
+  state: 'prepared' | 'requested'
+): string {
+  return `${createReservationPrefix}${requestId}:${generation}:${state}`;
+}
+
+/** Reads Core's reservation record without inferring it from a Native binding. */
+export function readNanoHostCreateReservationState(
+  control: ExecutionStepControl,
+  carriage: ExecutionInvocation['carriage']
+): 'prepared' | 'requested' | null {
+  if (control.kind !== 'materialize' || carriage.operation !== 'sandbox.create') return null;
+  const refs = control.authorityRefs.filter((ref) => ref.startsWith(createReservationPrefix));
+  if (refs.length === 0) return null;
+  const requestId = carriage.requestId;
+  const generation = control.inputRefs[3];
+  if (
+    refs.length !== 1 ||
+    refs[0] !== control.authorityRefs.at(-1) ||
+    control.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    !requestId ||
+    !/^[0-9a-f]{64}$/.test(requestId) ||
+    control.operationId !== requestId ||
+    !control.attemptId ||
+    !generation ||
+    !/^[1-9][0-9]*$/.test(generation) ||
+    !Number.isSafeInteger(Number(generation))
+  )
+    throw new Error('NanoHost Create reservation record conflicts.');
+  if (refs[0] === nanoHostCreateReservationRef(requestId, generation, 'prepared'))
+    return 'prepared';
+  if (refs[0] === nanoHostCreateReservationRef(requestId, generation, 'requested'))
+    return 'requested';
+  throw new Error('NanoHost Create reservation record conflicts.');
+}
+
+const verifiedKernelStep = Symbol('verified-kernel-step');
+
 /**
- * Persists one immutable intent before any queue or external wait in the caller's owning transaction.
+ * Persists the original intent in its owning transaction and advances the exact Create reservation reference.
  * @param db Existing owning Core or Workspace connection inside its write transaction.
  * @param input Exact root, original authority and separate stable invocation identity.
  * @returns Retained invocation; an identical repeat does not renew its clock or revision.
  * @throws For changed identity/input, closed authority, malformed values or absent transaction.
  */
-const verifiedKernelStep = Symbol('verified-kernel-step');
-
 export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
@@ -1338,10 +1437,30 @@ export function writeExecutionJournalIntent(
   const previous = db.sqlite
     .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
     .get(admission.ref.executionId, input.stepId);
+  const reservation = readNanoHostCreateReservationState(control, input.carriage);
   if (previous) {
     const stored = storedStep(db, ref);
+    const sameControl = isDeepStrictEqual(stored.control, control);
+    // The original outbox identity stays fixed. Advance only its prepared reservation reference.
+    const markReservation =
+      !sameControl &&
+      reservation === 'requested' &&
+      stored.row.state === 'intent' &&
+      stored.root.phase === 'open' &&
+      isDeepStrictEqual(stored.control, {
+        ...control,
+        authorityRefs: control.authorityRefs.map((authorityRef) =>
+          authorityRef.startsWith(createReservationPrefix)
+            ? nanoHostCreateReservationRef(
+                input.carriage.requestId!,
+                control.inputRefs[3]!,
+                'prepared'
+              )
+            : authorityRef
+        ),
+      });
     if (
-      !isDeepStrictEqual(stored.control, control) ||
+      (!sameControl && !markReservation) ||
       !isDeepStrictEqual(stored.invocation.parent, input.parent) ||
       !isDeepStrictEqual(stored.invocation.carriage, input.carriage) ||
       stored.row.parent_step_id !== input.parentStepId ||
@@ -1351,8 +1470,21 @@ export function writeExecutionJournalIntent(
       !isDeepStrictEqual(stored.span, span)
     )
       throw new Error('Execution invocation input conflicts.');
+    if (markReservation) {
+      db.sqlite
+        .prepare(
+          `UPDATE control_execution_steps SET control_json = json_set(control_json, '$.authorityRefs[#-1]', ?)
+           WHERE execution_id = ? AND step_id = ?`
+        )
+        .run(control.authorityRefs.at(-1)!, ref.execution.executionId, ref.stepId);
+      db.sqlite
+        .prepare('UPDATE control_executions SET revision = revision + 1 WHERE id = ?')
+        .run(ref.execution.executionId);
+    }
     return readExecutionJournalInvocation(db, ref);
   }
+  if (reservation === 'requested')
+    throw new Error('NanoHost Create reservation request needs its original outbox.');
   const exists = db.sqlite
     .prepare('SELECT 1 FROM control_executions WHERE id = ?')
     .get(admission.ref.executionId);
@@ -1566,21 +1698,12 @@ export function settleExecutionJournalStep(
         if (release.control.outputRefs.length !== 1) return false;
         originalReleaseRefs = [...release.control.outputRefs];
       }
-      const proofs = db.sqlite
-        .prepare(
-          "SELECT step_id FROM control_execution_steps WHERE execution_id = ? AND inspected_execution_id = ? AND inspected_step_id = ? AND state = 'completed'"
-        )
-        .all(input.ref.execution.executionId, input.ref.execution.executionId, unknown.step_id) as {
-        step_id: string;
-      }[];
-      return proofs.some((proof) => {
-        const observed = storedStep(db, { execution: input.ref.execution, stepId: proof.step_id });
-        return (
-          observed.control.kind === 'inspect-cleanup' &&
-          observed.control.attemptId === original.control.attemptId &&
-          isDeepStrictEqual(observed.control.outputRefs, originalReleaseRefs)
-        );
-      });
+      return hasLinkedWorkerCleanupInspection(
+        db,
+        { execution: input.ref.execution, stepId: unknown.step_id },
+        original.control.attemptId,
+        originalReleaseRefs
+      );
     });
   if (
     hasUnknown &&
@@ -3047,4 +3170,35 @@ export function commitRepairReservationStep(
     exclusionRefs: root.exclusionRefs,
   });
   return allowed ? { state: 'reserved-now', reservation } : { state: 'refused', reason: 'budget' };
+}
+
+/** Reconstructs the original writable tuple for an exact retained occurrence after Boot. */
+export function readRetainedExecutionJournalIntent(
+  db: CoreDb | WorkspaceDb,
+  ref: ExecutionStepRef
+): ExecutionJournalIntent {
+  const { root, row, control, invocation, span } = storedStep(db, ref);
+  return {
+    execution: {
+      ref: root.ref,
+      definitionVersion: root.definitionVersion,
+      workId: root.workId,
+      fingerprint: root.fingerprint,
+      exclusionRefs: root.exclusionRefs,
+      span: { ...root.span, endTimeUnixNano: null },
+    },
+    stepId: ref.stepId,
+    parentStepId: row.parent_step_id,
+    control,
+    carriage: invocation.carriage,
+    parent: invocation.parent,
+    inspectedStep:
+      row.inspected_step_id && row.inspected_execution_id
+        ? {
+            execution: { owner: ref.execution.owner, executionId: row.inspected_execution_id },
+            stepId: row.inspected_step_id,
+          }
+        : null,
+    span: { ...span, endTimeUnixNano: null },
+  };
 }
