@@ -1,6 +1,9 @@
-import { lstatSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 
-import { dataRootLockPath } from '../bootstrap/lock.js';
+import { ensureCanonicalDirectory } from '@openkit/storage';
+
+import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
 import { restoreDataRootBackup } from './data-root-backup.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
@@ -49,7 +52,7 @@ export function parseDataRootRestoreArgs(argv: readonly string[]): DataRootResto
  * @param argv Argument vector after the script name.
  * @param write Output sink for the redacted JSON summary.
  * @returns Operator-safe restore summary.
- * @throws Error when arguments are invalid, NanoCore appears active, or restore fails.
+ * @throws Error when arguments are invalid, the data-root lock is held, or restore fails.
  */
 export async function runDataRootRestoreCli(
   argv: readonly string[],
@@ -57,22 +60,48 @@ export async function runDataRootRestoreCli(
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
   const lockPath = dataRootLockPath(args.dataRoot);
-
-  if (lstatSync(lockPath, { throwIfNoEntry: false })) {
-    throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`);
+  ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
+  let lock: ReturnType<typeof acquireDataRootLock>;
+  try {
+    lock = acquireDataRootLock(args.dataRoot, { bootId: randomUUID() });
+  } catch (error) {
+    if (error instanceof DataRootLockError) {
+      throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
+        cause: error,
+      });
+    }
+    throw error;
   }
 
-  const restored = await restoreDataRootBackup(args);
-  const summary: DataRootRestoreCliSummary = {
-    backupId: restored.manifest.id,
-    backupMode: restored.manifest.backupMode,
-    consistency: restored.manifest.consistency,
-    checkedFiles: restored.checkedFiles,
-    restored: true,
-  };
+  try {
+    const restored = await restoreDataRootBackup(args);
+    const summary: DataRootRestoreCliSummary = {
+      backupId: restored.manifest.id,
+      backupMode: restored.manifest.backupMode,
+      consistency: restored.manifest.consistency,
+      checkedFiles: restored.checkedFiles,
+      restored: true,
+    };
 
-  write(`${JSON.stringify(summary, null, 2)}\n`);
-  return summary;
+    write(`${JSON.stringify(summary, null, 2)}\n`);
+    return summary;
+  } finally {
+    releaseRestoreLock(lock);
+  }
+}
+
+/**
+ * Releases the restore lock after whole-root replacement may have removed its diagnostic entry.
+ *
+ * @param lock Acquired restore lock.
+ * @throws Error when diagnostic metadata removal fails for a reason other than prior replacement.
+ */
+function releaseRestoreLock(lock: ReturnType<typeof acquireDataRootLock>): void {
+  try {
+    lock.release();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
 }
 
 /**
