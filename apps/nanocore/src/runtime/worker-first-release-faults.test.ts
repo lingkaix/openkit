@@ -7390,7 +7390,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   }
 
   s3Witness(
-    'FIX-2 W2: genuine C1a after the failed-step commit closes without Volume writes',
+    'closes after the Create fails before requesting a reservation, with zero Volume writes',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('C1a');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
@@ -7424,7 +7424,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await core.maintenance();
         expect(
           requireSchedulerExecutionAttempt(core.db, id).phase,
-          'C1a physical history contains zero reservations'
+          'the Create failed before it requested a reservation'
         ).toBe('closed');
         expect(volumeCount(core.db)).toBe(0);
         await s3ExpectNoCreate(core.post);
@@ -7439,29 +7439,34 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   );
 
   s3Witness(
-    'FIX-3 W10: a real C1b holds when Native storage is restored before Q failure',
+    'holds a failed Create after Native reloads an earlier snapshot and releases the recovered reservation once',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
       try {
         const id = testEntityId('attempt', 'fault-lease');
         expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('intent');
-        const binding = onNative(f.coreDb, ({ sqlite }) =>
-          sqlite
-            .prepare(`SELECT state, attachment_generation AS generation, storage_ref AS storageRef
-                      FROM worker_storage_bindings`)
-            .get()
-        ) as { storageRef: string };
-        expect(binding).toMatchObject({ state: 'reserved', generation: 1 });
+        const reservation = onNative(f.coreDb, ({ sqlite }) => {
+          const binding = sqlite.prepare('SELECT * FROM worker_storage_bindings').get() as {
+            storage_ref: string;
+            revision: number;
+          };
+          const contributors = sqlite
+            .prepare('SELECT * FROM worker_storage_contributors WHERE storage_ref=?')
+            .all(binding.storage_ref) as Record<string, unknown>[];
+          return { binding, contributors };
+        });
+        expect(reservation.binding).toMatchObject({ state: 'reserved', attachment_generation: 1 });
+        const storageRef = reservation.binding.storage_ref;
         core = await s3ColdCore(f);
         mutateAdmittedTestNanoHost(core.db, (sqlite) => {
           sqlite
             .prepare('DELETE FROM worker_storage_contributors WHERE storage_ref=?')
-            .run(binding.storageRef);
+            .run(storageRef);
           expect(
             sqlite
               .prepare('DELETE FROM worker_storage_bindings WHERE storage_ref=?')
-              .run(binding.storageRef).changes
+              .run(storageRef).changes
           ).toBe(1);
         });
         await core.boot();
@@ -7487,8 +7492,44 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await s3ExpectNoCreate(core.post);
         expect(
           requireSchedulerExecutionAttempt(core.db, id).phase,
-          'original C1b release was never proved'
+          'the recorded reservation still has no release proof'
         ).toBe('closing');
+        expect(
+          onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toBeNull();
+
+        // Recover the original reservation bytes from the newer Native snapshot.
+        mutateAdmittedTestNanoHost(core.db, (sqlite) => {
+          for (const [table, rows] of [
+            ['worker_storage_bindings', [reservation.binding]],
+            ['worker_storage_contributors', reservation.contributors],
+          ] as const) {
+            for (const row of rows) {
+              const columns = Object.keys(row);
+              sqlite
+                .prepare(
+                  `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
+                )
+                .run(...Object.values(row));
+            }
+          }
+        });
+        await core.maintenance();
+        expect(requireSchedulerExecutionAttempt(core.db, id).phase).toBe('closed');
+        const released = onNative(core.db, (owner) =>
+          getWorkerStorageBinding(owner, { storageRef })
+        );
+        expect(released).toMatchObject({
+          state: 'idle',
+          attachmentGeneration: 1,
+          revision: reservation.binding.revision + 1,
+        });
+        await core.boot();
+        await core.maintenance();
+        expect(
+          onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toEqual(released);
+        await s3ExpectNoCreate(core.post);
       } finally {
         releaseParked();
         await core?.close();
@@ -7499,7 +7540,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   );
 
   s3Witness(
-    'FIX-3 W2: a committed reservation request holds before Native receives it',
+    'holds a failed Create when Core recorded the reservation request and Native never received it',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('requested');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
