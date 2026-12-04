@@ -544,7 +544,10 @@ export function ThreadStream({
   const [followRequest, setFollowRequest] = useState(0);
   const timelineRoot = useRef<HTMLDivElement>(null);
   const shortcutActions = useRef<Partial<Record<TimelineShortcutId, () => boolean>>>({});
-  const pendingTimelineFocus = useRef<'latest' | 'divider' | null>(null);
+  const pendingTimelineFocus = useRef<{
+    kind: 'latest' | 'divider';
+    origin: HTMLElement | null;
+  } | null>(null);
   const pendingLensFocus = useRef(false);
   const shortcutReturnFocus = useRef<{ element: HTMLElement; selector: string | null } | null>(
     null
@@ -593,6 +596,24 @@ export function ThreadStream({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    function cancelPendingFocus() {
+      pendingTimelineFocus.current = null;
+    }
+    function onFocusIn(event: FocusEvent) {
+      const pending = pendingTimelineFocus.current;
+      if (pending && event.target !== pending.origin) pendingTimelineFocus.current = null;
+    }
+    document.addEventListener('pointerdown', cancelPendingFocus, true);
+    document.addEventListener('keydown', cancelPendingFocus, true);
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      document.removeEventListener('pointerdown', cancelPendingFocus, true);
+      document.removeEventListener('keydown', cancelPendingFocus, true);
+      document.removeEventListener('focusin', onFocusIn);
+    };
+  }, []);
+
   useLayoutEffect(() => {
     if (!pendingLensFocus.current) return;
     const control = document.querySelector<HTMLElement>(
@@ -606,9 +627,11 @@ export function ThreadStream({
   useLayoutEffect(() => {
     const pending = pendingTimelineFocus.current;
     if (!pending) return;
+    if (pending.kind === 'latest' && windowAnchor.kind !== 'latest') return;
+    if (pending.kind === 'divider' && windowAnchor.kind !== 'catch-up') return;
     const root = timelineRoot.current;
     if (!root) return;
-    if (pending === 'latest') {
+    if (pending.kind === 'latest') {
       if (
         timelineOn &&
         (timelineWindow.isPlaceholderData || timelineWindow.data?.afterCursor != null)
@@ -1087,6 +1110,10 @@ export function ThreadStream({
     return () => document.removeEventListener('click', onClick, true);
   }, []);
   const catchUpRefs = catchUpItemRefs(windowRuns ?? [], timelineWindow.data?.itemWindow ?? null);
+  const catchUp = timelineOn ? (timelineWindow.data?.catchUpAnchor ?? null) : null;
+  const hasUnreadAnswer = catchUpRefs.some(
+    (item) => item.type === 'assistant-message' && stableUnread.has(item.id)
+  );
   const [locatedUnread, setLocatedUnread] = useState<LocatedUnreadRef[]>([]);
   const missingUnread = unplacedUnreadIds(catchUpRefs, stableUnread);
   const locateKey =
@@ -1589,27 +1616,41 @@ export function ThreadStream({
     return next ? activateDecision(next) : false;
   }
 
+  function latestEntryAvailable() {
+    return groups.length > 0;
+  }
+
   function jumpToLatestEntry() {
-    if (!timelineRoot.current?.querySelector('[data-timeline-entry]')) return false;
+    if (!latestEntryAvailable()) return false;
     localJumped.current = true;
     setLocalSettled({ kind: 'latest' });
     setAnchorOverride({ kind: 'latest' });
     setFollowNew({ count: 0, decision: false });
     following.current = true;
-    pendingTimelineFocus.current = 'latest';
+    pendingTimelineFocus.current = {
+      kind: 'latest',
+      origin: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     setFollowRequest((current) => current + 1);
     onJumpToLatest?.();
     return true;
   }
 
+  function catchUpDividerAvailable() {
+    return showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer });
+  }
+
   function jumpToCatchUpDivider() {
-    if (!showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer })) return false;
+    if (!catchUpDividerAvailable()) return false;
     const existing = timelineRoot.current?.querySelector<HTMLElement>('[data-catch-up-divider]');
     if (existing) {
       pendingTimelineFocus.current = null;
       return focusTimelineElement(existing, 'start');
     }
-    pendingTimelineFocus.current = 'divider';
+    pendingTimelineFocus.current = {
+      kind: 'divider',
+      origin: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     frozenDivider.current = null;
     setAnchorOverride({ kind: 'catch-up' });
     if (onJumpToCatchUp) {
@@ -1641,7 +1682,17 @@ export function ThreadStream({
 
   const shortcutHelp = (
     <>
-      {timelineWindow.data?.catchUpAnchor ? (
+      {latestEntryAvailable() ? (
+        <ShortcutActionButton
+          isQuiet
+          size="sm"
+          aria-keyshortcuts="Control+Shift+2"
+          onPress={jumpToLatestEntry}
+        >
+          {timelineCopy.shortcutLatestEntry}
+        </ShortcutActionButton>
+      ) : null}
+      {catchUpDividerAvailable() ? (
         <ShortcutActionButton
           isQuiet
           size="sm"
@@ -1651,7 +1702,12 @@ export function ThreadStream({
           {timelineCopy.newSinceHere}
         </ShortcutActionButton>
       ) : null}
-      <ShortcutActionButton isQuiet size="sm" aria-keyshortcuts="?" onPress={openShortcutHelp}>
+      <ShortcutActionButton
+        isQuiet
+        size="sm"
+        aria-keyshortcuts="Control+Shift+5"
+        onPress={openShortcutHelp}
+      >
         {timelineCopy.shortcutHelpTitle}
       </ShortcutActionButton>
       <TimelineShortcutHelp isOpen={shortcutHelpOpen} onOpenChange={changeShortcutHelp} />
@@ -1985,14 +2041,10 @@ export function ThreadStream({
       ? level2.completeItems
       : feedItems;
   const stepItems = stepSource.filter((item) => item.turnId === stepsSheetId && isStepItem(item));
-  const catchUp = timelineOn ? (timelineWindow.data?.catchUpAnchor ?? null) : null;
   const runOrder = new Map((windowRuns ?? []).map((run) => [run.id, run.admissionOrder]));
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
   }
-  const hasUnreadAnswer = catchUpRefs.some(
-    (item) => item.type === 'assistant-message' && stableUnread.has(item.id)
-  );
   const readFailed = readSnapshot.startsWith('error');
   // A connected read that cannot run (read-only or a failed live stream) has
   // nothing further to wait for. A connection check is not that case: it must

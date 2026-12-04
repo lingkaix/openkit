@@ -194,7 +194,7 @@ export const timelineCopy = {
   shortcutLatestEntry: 'Latest entry',
   shortcutCatchUpDivider: 'New-entries divider',
   shortcutToggleLens: 'Toggle Summary or All activity',
-  shortcutInactiveNote: 'Shortcuts do not run while you type.',
+  shortcutInactiveNote: 'Shortcuts do not run in the Composer or editable fields.',
   expandSheet: 'Expand',
   collapseSheet: 'Show less of this sheet',
   steer: 'Steer',

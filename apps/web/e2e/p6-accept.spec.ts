@@ -540,7 +540,7 @@ test('P6 timeline shortcuts move focus and open keyboard help', async ({ page })
   await page.keyboard.press('Control+Shift+2');
   const latestEntry = page.locator('[data-timeline-entry]').last();
   await expect(latestEntry).toBeFocused();
-  await page.keyboard.press('?');
+  await page.keyboard.press('Control+Shift+5');
   const help = page.getByRole('dialog', { name: 'Timeline shortcuts', exact: true });
   await expect(help).toBeVisible();
   await expect(help).toContainText('Next decision');

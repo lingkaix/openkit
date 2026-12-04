@@ -136,7 +136,11 @@ function renderTimeline(includeComposer = false) {
   return render(
     <Frame api={api()} cache={cache()}>
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
-      {includeComposer ? <Composer /> : null}
+      {includeComposer ? (
+        <div data-composer-dock="true">
+          <Composer />
+        </div>
+      ) : null}
     </Frame>
   );
 }
@@ -225,8 +229,7 @@ describe('timeline keyboard shortcuts', () => {
     scrolled = [];
     const composer = screen.getByRole('textbox', { name: 'Message' });
     composer.focus();
-    for (const digit of ['1', '2', '3', '4']) await chord(user, digit);
-    await user.keyboard('?');
+    for (const digit of ['1', '2', '3', '4', '5']) await chord(user, digit);
     expect(document.activeElement).toBe(composer);
     expect(screen.queryByRole('dialog', { name: 'Timeline shortcuts' })).toBeNull();
     expect(document.querySelector('[data-timeline-lens="work"]')).not.toBeNull();
@@ -239,7 +242,7 @@ describe('timeline keyboard shortcuts', () => {
     await settle();
     const start = screen.getByRole('button', { name: timelineCopy.lensWorkName });
     start.focus();
-    await user.keyboard('?');
+    await chord(user, '5');
     const dialog = await screen.findByRole('dialog', { name: 'Timeline shortcuts' });
     expect(dialog).toHaveTextContent('Next decision');
     expect(dialog).toHaveTextContent('Latest entry');
@@ -247,7 +250,7 @@ describe('timeline keyboard shortcuts', () => {
     expect(dialog).toHaveTextContent('Toggle Summary or All activity');
     expect(dialog).toHaveTextContent('Ctrl+Shift+1');
     expect(dialog).toHaveTextContent('Ctrl+Shift+4');
-    expect(dialog).toHaveTextContent('?');
+    expect(dialog).toHaveTextContent('Ctrl+Shift+5');
     await user.keyboard('{Escape}');
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Timeline shortcuts' })).toBeNull()
@@ -286,9 +289,13 @@ describe('timeline keyboard shortcuts', () => {
       'aria-keyshortcuts',
       'Control+Shift+4'
     );
+    expect(screen.getByRole('button', { name: timelineCopy.shortcutLatestEntry })).toHaveAttribute(
+      'aria-keyshortcuts',
+      'Control+Shift+2'
+    );
     expect(screen.getByRole('button', { name: 'Timeline shortcuts' })).toHaveAttribute(
       'aria-keyshortcuts',
-      '?'
+      'Control+Shift+5'
     );
   });
 
