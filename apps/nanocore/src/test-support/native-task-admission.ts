@@ -54,13 +54,14 @@ export async function createNativeTaskAdmissionFixture(
     | 'vaultBackend'
     | 'policyInterception'
     | 'goalTaskPolicy'
-    | 'nanoHostSessionDispatch'
     | 'workerControlGateway'
   > & {
     /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
     stockCreateTransport?: {
       readonly dispatch: NanoHostSessionDispatch;
       readonly post: Parameters<typeof createStockNanoHostPeer>[0]['post'];
+      /** The same physical peer survives replacement of the Core dispatcher. */
+      readonly peer?: ReturnType<typeof createStockNanoHostPeer>;
     };
     /** Outside checkout HEAD/tree; Core verifies its commit against the admitted source pin. */
     workspaceGitBaseline?: { commit: string; tree: string };
@@ -130,12 +131,13 @@ export async function createNativeTaskAdmissionFixture(
     throw new Error('Stock Create peer requires an admitted physical Epoch.');
   const stockCreatePeer =
     wireCreate && runtimeTarget.physicalEpoch
-      ? createStockNanoHostPeer({
+      ? (wireCreate.peer ??
+        createStockNanoHostPeer({
           ...runtimeTarget,
           physicalEpoch: runtimeTarget.physicalEpoch,
           generation: () => runtimeTarget.connectionGeneration,
           post: wireCreate.post,
-        })
+        }))
       : undefined;
   const fileAdmission =
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
@@ -376,7 +378,7 @@ export async function createNativeTaskAdmissionFixture(
   };
   const sessionDispatch = wireCreate
     ? { ...wireCreate.dispatch, effect: peerDispatch.effect }
-    : (options.nanoHostSessionDispatch ?? peerDispatch);
+    : peerDispatch;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,

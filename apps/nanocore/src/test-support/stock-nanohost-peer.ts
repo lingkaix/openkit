@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import type { ClientHttp2Session } from 'node:http2';
 import { compareCodeUnits } from '@openkit/protocol';
 import { commandInputHash } from '../storage/control-store-input.js';
 
@@ -31,6 +33,26 @@ export function stockCreateReceipt(
 }
 
 type StockReply = { readonly status: number; readonly body: string };
+
+/** Posts one stock fixture request on its authenticated native connection. */
+export async function postStockNanoHost(
+  client: ClientHttp2Session | undefined,
+  path: string,
+  body: Readonly<Record<string, unknown>>
+): Promise<StockReply> {
+  if (!client) throw new Error('Stock NanoHost peer has no H2 connection.');
+  const stream = client.request({
+    ':method': 'POST',
+    ':path': path,
+    'content-type': 'application/json',
+  });
+  const response = once(stream, 'response');
+  stream.end(JSON.stringify(body));
+  const [headers] = await response;
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
+}
 
 /** In-memory revision 3 peer. All transport decisions travel through the caller's real H2 post. */
 export function createStockNanoHostPeer(input: {
