@@ -254,6 +254,8 @@ The package-specific Turbo `build` task is uncached; the cached `build:compiled`
 
 Tests of unrelated AEP consumers use `src/test-support/prepared-agent-environment.ts` for confirmed image evidence and explicit default-off capture fixtures. Capture-admission tests use the production resolver directly so missing historical coverage remains a dispatch refusal.
 
+Run `node --test apps/nanocore/test-support/s5-release-witness.test.mjs` from the repository root to verify the three deferred S5 exit witnesses. The check changes only the first successor's receipt-store pin in memory and requires a readiness failure in each witness suite.
+
 ```bash
 pnpm --filter @openkit/nanocore dev
 pnpm --filter @openkit/nanocore test
