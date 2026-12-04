@@ -314,7 +314,7 @@ async function faultFixture({
   wireCreate?: boolean;
   /** Seeds a released G=1 binding before the real scheduler reserves it for Create. */
   priorVolume?: boolean;
-  registerCleanup?: (cleanup: () => Promise<void>) => void;
+  registerCleanup?: ((cleanup: () => Promise<void>) => void) | undefined;
 } = {}) {
   if (orderReleaseRefusalRecycle) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-first-release-fault-'));
