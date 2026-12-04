@@ -5893,15 +5893,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const sandboxId = nanoHostSandboxId(sandboxCompatibilityKey);
       const sandboxBindingRef =
         context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`;
-      const selected =
+      const selectedChoice =
         choice?.kind === 'selected'
-          ? this.readNanoHost((owner) =>
-              getWorkerStorageBinding(owner, { storageRef: choice.storageRef })
-            )
+          ? {
+              ...choice,
+              expectedRevision:
+                releasedSelectedBinding?.storageRef === choice.storageRef &&
+                releasedSelectedBinding.revision === choice.expectedRevision + 1
+                  ? releasedSelectedBinding.revision
+                  : choice.expectedRevision,
+            }
           : null;
-      const storageRef = choice?.kind === 'selected' ? choice.storageRef : allocateEntityId('wst');
-      if (choice?.kind === 'selected' && !selected)
-        throw new Error('Selected Create storage is unavailable.');
+      const selected = selectedChoice
+        ? this.readNanoHost((owner) =>
+            getWorkerStorageBinding(owner, { storageRef: selectedChoice.storageRef })
+          )
+        : null;
+      const storageRef = selectedChoice?.storageRef ?? allocateEntityId('wst');
+      if (selectedChoice && !selected) throw new Error('Selected Create storage is unavailable.');
       const plannedGeneration = (selected?.attachmentGeneration ?? 0) + 1;
       const layout = imageInspection.layout;
       const createInput = {
@@ -5989,6 +5998,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originPhysicalEpoch,
           authorizeContributor
         );
+        // A stale selection can be refused before any reservation request is recorded.
+        if (selected && selected.revision !== selectedChoice?.expectedRevision)
+          throw new WorkerStorageBindingError(
+            'revision_conflict',
+            'Worker storage revision changed.'
+          );
         const requested = nanoHostCreateReservationRef(requestId, plannedGeneration, 'requested');
         const requestIntent = {
           ...outbox,
@@ -6007,52 +6022,49 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (recorded.state !== 'intent' || !recorded.control.authorityRefs.includes(requested))
           throw new Error('NanoHost Create reservation request is unavailable.');
         outbox = requestIntent;
-        storageBinding =
-          choice?.kind === 'selected'
-            ? await reserveWorkerStorageAttachment(
-                this.coreDb,
-                {
-                  ...(choice.adjudicatedThreadIds
-                    ? { adjudicatedThreadIds: choice.adjudicatedThreadIds }
-                    : {}),
-                  agentSessionId: environmentPackage.scope.agentSessionId,
-                  authorizeContributor,
-                  expectedRevision:
-                    releasedSelectedBinding?.storageRef === choice.storageRef &&
-                    releasedSelectedBinding.revision === choice.expectedRevision + 1
-                      ? releasedSelectedBinding.revision
-                      : choice.expectedRevision,
-                  ...(choice.goalId === undefined ? {} : { goalId: choice.goalId }),
-                  layout: imageInspection.layout,
-                  purpose: choice.purpose,
-                  responsibleUserId,
-                  ...(choice.reuseWorkSlotRef ? { reuseWorkSlotRef: choice.reuseWorkSlotRef } : {}),
-                  runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
-                  storageRef: choice.storageRef,
-                  ...(choice.taskId === undefined ? {} : { taskId: choice.taskId }),
-                  threadId: environmentPackage.scope.threadId,
-                  workspaceId: environmentPackage.scope.workspaceId,
-                },
-                attachment
-              )
-            : await createAndReserveWorkerStorageAttachment(
-                this.coreDb,
-                {
-                  agentSessionId: environmentPackage.scope.agentSessionId,
-                  authorizeContributor,
-                  deploymentId: identity.deploymentId,
-                  storageRef,
-                  ...(choice?.kind === 'fresh' ? { goalId: choice.goalId } : {}),
-                  layout: imageInspection.layout,
-                  purpose: 'work',
-                  responsibleUserId,
-                  runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
-                  ...(choice?.kind === 'fresh' ? { taskId: choice.taskId } : {}),
-                  threadId: environmentPackage.scope.threadId,
-                  workspaceId: environmentPackage.scope.workspaceId,
-                },
-                attachment
-              );
+        storageBinding = selectedChoice
+          ? await reserveWorkerStorageAttachment(
+              this.coreDb,
+              {
+                ...(selectedChoice.adjudicatedThreadIds
+                  ? { adjudicatedThreadIds: selectedChoice.adjudicatedThreadIds }
+                  : {}),
+                agentSessionId: environmentPackage.scope.agentSessionId,
+                authorizeContributor,
+                expectedRevision: selectedChoice.expectedRevision,
+                ...(selectedChoice.goalId === undefined ? {} : { goalId: selectedChoice.goalId }),
+                layout: imageInspection.layout,
+                purpose: selectedChoice.purpose,
+                responsibleUserId,
+                ...(selectedChoice.reuseWorkSlotRef
+                  ? { reuseWorkSlotRef: selectedChoice.reuseWorkSlotRef }
+                  : {}),
+                runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
+                storageRef: selectedChoice.storageRef,
+                ...(selectedChoice.taskId === undefined ? {} : { taskId: selectedChoice.taskId }),
+                threadId: environmentPackage.scope.threadId,
+                workspaceId: environmentPackage.scope.workspaceId,
+              },
+              attachment
+            )
+          : await createAndReserveWorkerStorageAttachment(
+              this.coreDb,
+              {
+                agentSessionId: environmentPackage.scope.agentSessionId,
+                authorizeContributor,
+                deploymentId: identity.deploymentId,
+                storageRef,
+                ...(choice?.kind === 'fresh' ? { goalId: choice.goalId } : {}),
+                layout: imageInspection.layout,
+                purpose: 'work',
+                responsibleUserId,
+                runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
+                ...(choice?.kind === 'fresh' ? { taskId: choice.taskId } : {}),
+                threadId: environmentPackage.scope.threadId,
+                workspaceId: environmentPackage.scope.workspaceId,
+              },
+              attachment
+            );
       } catch (error) {
         this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
         throw error;
