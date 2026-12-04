@@ -1,7 +1,7 @@
 //! Private v1 physical address for an admitted Sandbox incarnation.
 //!
-//! The current serving wire carries an opaque v0.1 Sandbox locator. The v1
-//! adapter stays staged until the incarnation owner supplies the guarded row.
+//! The openkit.dev provider labels and private locator project the original
+//! row. The locator never grants authority on its own.
 //! See NanoHost Runtime And Transport, Sandbox Incarnation Map, and OpenShell
 //! Gateway, Physical Sandbox Address.
 
@@ -170,6 +170,16 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         }
         Ok(())
     }
+}
+
+/// Reads the full incarnation from the existing Core package-scoped backend binding.
+pub(crate) fn incarnation_from_backend_binding<'a>(
+    binding: &'a str,
+    package: &str,
+) -> Option<&'a str> {
+    let (incarnation, suffix) = binding.rsplit_once('-')?;
+    let digest = format!("{:x}", Sha256::digest(package.as_bytes()));
+    (canonical_v7(incarnation, "sbxi_") && suffix == &digest[..16]).then_some(incarnation)
 }
 
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41

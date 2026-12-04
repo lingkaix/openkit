@@ -1412,6 +1412,7 @@ struct SandboxIncarnation {
     original_request: String,
     attempt: String,
     storage: StorageAttachmentRequest,
+    native_id: Option<String>,
 }
 
 /// Wakes the outer session when the member monitor has decided to fence.
@@ -2466,18 +2467,13 @@ impl EpochCoordinator {
         id: &str,
         request: &LifecycleEffectRequest,
         storage: &StorageAttachmentRequest,
-        labels: &mut std::collections::HashMap<String, String>,
     ) -> Result<(), crate::openshell_address::AddressError> {
-        use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+        use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
         if self.admitted_incarnation.is_some() || self.current_sandbox.is_some() {
             return Err(AddressError::Conflict);
         }
-        let scope = ProviderScope {
-            gateway: "epoch-local",
-            workspace: "default",
-            host_epoch: &self.physical_epoch,
-        };
+        let scope = self.incarnation_scope();
         let mut rows = [IncarnationRow {
             scope,
             incarnation: id,
@@ -2491,12 +2487,12 @@ impl EpochCoordinator {
         if address.name() != request.sandbox_id() {
             return Err(AddressError::Conflict);
         }
-        address.create_labels(request.request_id(), labels)?;
         self.admitted_incarnation = Some(SandboxIncarnation {
             id: id.to_owned(),
             original_request: request.request_id().to_owned(),
             attempt: request.attempt_lineage().to_owned(),
             storage: storage.clone(),
+            native_id: None,
         });
         Ok(())
     }
@@ -2516,13 +2512,99 @@ impl EpochCoordinator {
         }
     }
 
-    /// Resolves a bridge command only for its original incarnation and attachment generation.
-    pub(crate) fn incarnation_bridge_subject(
+    /// Returns the provider scope owned by this coordinator and its private SDK connection.
+    fn incarnation_scope(&self) -> crate::openshell_address::ProviderScope<'_> {
+        crate::openshell_address::ProviderScope {
+            gateway: self.client.endpoint(),
+            workspace: "default",
+            host_epoch: &self.physical_epoch,
+        }
+    }
+
+    /// Reads the reserved row fields used by the canonical provider adapter.
+    fn incarnation_row<'a>(
+        &'a self,
+        incarnation: &'a SandboxIncarnation,
+    ) -> crate::openshell_address::IncarnationRow<'a> {
+        crate::openshell_address::IncarnationRow {
+            scope: self.incarnation_scope(),
+            incarnation: &incarnation.id,
+            mapping_version: 1,
+            create_intent: &incarnation.original_request,
+            native_id: incarnation.native_id.as_deref(),
+            attachment_generation: incarnation.storage.attachment_generation,
+            stopped: false,
+        }
+    }
+
+    /// Creates the exact original once and binds its verified native object identity.
+    pub(crate) fn create_reserved_incarnation(
+        &mut self,
+        request: &LifecycleEffectRequest,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+    ) -> Result<(), &'static str> {
+        use crate::openshell_address::BoundAddress;
+
+        let Some(incarnation) = self.admitted_incarnation.as_ref() else {
+            return Err("sandbox Create has no original reservation");
+        };
+        if incarnation.original_request != request.request_id()
+            || incarnation.attempt != request.attempt_lineage()
+            || incarnation.native_id.is_some()
+            || self.current_sandbox.is_some()
+        {
+            return Err("sandbox Create original reservation conflicts");
+        }
+        let result = {
+            let scope = self.incarnation_scope();
+            let mut rows = [self.incarnation_row(incarnation)];
+            let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
+                .map_err(|_| "sandbox Create original address conflicts")?;
+            tokio::task::block_in_place(|| {
+                self.runtime.block_on(self.client.create_incarnation(
+                    &address,
+                    request.request_id(),
+                    spec,
+                    policy,
+                    mounts,
+                    tokio::time::Instant::now() + Duration::from_secs(120),
+                ))
+            })
+        };
+        let sandbox = result.map_err(|_| "sandbox Create provider result unproved")?;
+        self.admitted_incarnation
+            .as_mut()
+            .ok_or("sandbox Create lost its original reservation")?
+            .native_id = Some(sandbox.id.clone());
+        let credential_mismatch = self.credential_carrier.as_ref().is_some_and(|carrier| {
+            tokio::task::block_in_place(|| {
+                self.runtime
+                    .block_on(crate::resource_summary::observe_credential_mounts(
+                        self.image_backend.docker_socket(),
+                        &sandbox.id,
+                        &sandbox.name,
+                    ))
+            })
+            .ok_or("credential mount proof unavailable")
+            .and_then(|rows| carrier.verify_mounts(&rows))
+            .is_err()
+        });
+        self.current_sandbox = Some(sandbox);
+        if credential_mismatch {
+            return Err("sandbox Create credential mounts unproved");
+        }
+        Ok(())
+    }
+
+    /// Selects the exact admitted row before reading its provider's live native identity.
+    pub(crate) fn prove_incarnation(
         &self,
         id: &str,
-        generation: u64,
+        generation: Option<u64>,
     ) -> Result<&str, crate::openshell_address::AddressError> {
-        use crate::openshell_address::{AddressError, EPOCH_LABEL, INCARNATION_LABEL};
+        use crate::openshell_address::{AddressError, BoundAddress};
 
         let incarnation = self
             .admitted_incarnation
@@ -2533,11 +2615,26 @@ impl EpochCoordinator {
             .as_ref()
             .ok_or(AddressError::Conflict)?;
         if incarnation.id != id
-            || incarnation.storage.attachment_generation != generation
-            || sandbox.labels.get(INCARNATION_LABEL).map(String::as_str) != Some(id)
-            || sandbox.labels.get(EPOCH_LABEL).map(String::as_str) != Some(&self.physical_epoch)
-            || sandbox.id.is_empty()
+            || generation.is_some_and(|value| value != incarnation.storage.attachment_generation)
+            || incarnation.native_id.as_deref() != Some(&sandbox.id)
         {
+            return Err(AddressError::Conflict);
+        }
+        let scope = self.incarnation_scope();
+        let mut rows = [self.incarnation_row(incarnation)];
+        let address = BoundAddress::from_rows(scope, &mut rows, id)?;
+        let observed = tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.client.inspect_incarnation(&address),
+                )
+                .await
+                .map_err(|_| AddressError::Unknown)?
+            })
+        })?;
+        let observed = observed.ok_or(AddressError::Unknown)?;
+        if observed.phase != openshell_sdk::SandboxPhase::Ready || observed.name != sandbox.name {
             return Err(AddressError::Conflict);
         }
         Ok(&sandbox.name)
@@ -2545,14 +2642,14 @@ impl EpochCoordinator {
 
     /// Returns the exact current ready Sandbox name for static bridge composition.
     pub fn current_sandbox_name(&self) -> Result<&str, EpochFault> {
+        if let Some(sandbox) = &self.current_sandbox {
+            return Ok(&sandbox.name);
+        }
         #[cfg(test)]
         if let Some(name) = &self.collection_test_sandbox {
             return Ok(name);
         }
-        self.current_sandbox
-            .as_ref()
-            .map(|sandbox| sandbox.name.as_str())
-            .ok_or(EpochFault::IdentityMismatch)
+        Err(EpochFault::IdentityMismatch)
     }
 
     /// Returns the fixed private store root; fixtures substitute only its placement.
@@ -2675,18 +2772,31 @@ impl EpochCoordinator {
         self.monitor.fence.clone()
     }
 
+    /// Resolves the retained Volume and exact writer generation before accepting collection.
+    fn require_collection_incarnation(
+        &self,
+        command: &crate::workspace_collect::CollectCommand,
+    ) -> Result<(), &'static str> {
+        let incarnation = self
+            .admitted_incarnation
+            .as_ref()
+            .ok_or("collection Sandbox unproved")?;
+        if command.storage_ref != incarnation.storage.storage_ref
+            || command.scope_digest != incarnation.storage.scope_digest
+            || self.prove_incarnation(&incarnation.id, Some(command.attachment_generation))
+                != Ok(command.sandbox_id.as_str())
+        {
+            return Err("collection Sandbox binding conflicts");
+        }
+        Ok(())
+    }
+
     /// Proves live-epoch identity before the storage owner opens worker-controlled children.
     pub fn resolve_collection(
         &self,
         command: &crate::workspace_collect::CollectCommand,
     ) -> Result<crate::persistent_volume::CollectionWorktree, &'static str> {
-        if self
-            .current_sandbox_name()
-            .map_err(|_| "collection epoch unproved")?
-            != command.sandbox_id.as_str()
-        {
-            return Err("collection sandbox unproved");
-        }
+        self.require_collection_incarnation(command)?;
         self.persistent_volumes.resolve_collection(command)
     }
 
@@ -2856,35 +2966,14 @@ impl EpochCoordinator {
             .purge(storage_ref, attachment_generation)
     }
 
+    /// The original shim starts once. Reconnection reuses the live route projection.
+    pub(crate) fn can_start_incarnation_bridge(&self) -> bool {
+        self.bridge.is_none() && self.worker_bootstrap_monitor.is_none()
+    }
+
     /// Returns whether the accepted Harness bridge and its lifetime monitor remain live.
     pub fn has_live_bridge(&self) -> bool {
         harness_bridge_is_live(self.bridge.as_ref(), self.worker_bootstrap_monitor.as_ref())
-    }
-
-    /// Deletes the current sandbox after static bridge command delivery becomes unknown.
-    ///
-    /// # Errors
-    ///
-    /// Returns and fences on unproved deletion or an impossible live-bridge state.
-    pub fn discard_unknown_bridge_command(&mut self) -> Result<(), EpochFault> {
-        if self.bridge.is_some() || self.worker_bootstrap_monitor.is_some() {
-            return self.settle(Err(EpochFault::IdentityMismatch));
-        }
-        let sandbox = self
-            .current_sandbox
-            .clone()
-            .ok_or(EpochFault::IdentityMismatch)?;
-        let deletion = tokio::task::block_in_place(|| {
-            self.runtime.block_on(self.client.delete_sandbox(
-                &sandbox.name,
-                Some(&sandbox.id),
-                Duration::from_secs(120),
-            ))
-        });
-        self.settle(deletion)?;
-        self.complete_sandbox_cleanup(&sandbox.name)?;
-        self.current_sandbox = None;
-        Ok(())
     }
 
     /// Creates a sandbox and invalidates the epoch unless its outcome is proved.
@@ -3008,6 +3097,10 @@ impl EpochCoordinator {
         name: &str,
         deletion_timeout: Duration,
     ) -> Result<(), EpochFault> {
+        // Canonical residents require qualified stop. Gateway-only deletion cannot release them.
+        if self.admitted_incarnation.is_some() {
+            return Err(EpochFault::DeleteOutcomeUncertain);
+        }
         self.begin_sandbox_deletion(name)?;
         let Some(sandbox) = self
             .current_sandbox
@@ -3138,27 +3231,6 @@ impl EpochCoordinator {
                 }
             })
         });
-        let result = match result {
-            Err(fault) if request.kind() == LifecycleEffectKind::OpenBridge => {
-                let sandbox = self
-                    .current_sandbox
-                    .clone()
-                    .ok_or(EpochFault::IdentityMismatch)?;
-                let deletion = tokio::task::block_in_place(|| {
-                    self.runtime.block_on(self.client.delete_sandbox(
-                        &sandbox.name,
-                        Some(&sandbox.id),
-                        lifecycle_timeout,
-                    ))
-                });
-                self.settle(deletion)?;
-                self.complete_sandbox_cleanup(&sandbox.name)?;
-                self.current_sandbox = None;
-                self.worker_bootstrap_monitor = None;
-                return self.settle(Err(fault)).map_err(Into::into);
-            }
-            result => result,
-        };
         let result = self.settle(result)?;
         let state = match result {
             LifecycleEffectResult::SandboxCreateFailed => {
@@ -3711,14 +3783,13 @@ impl EpochCoordinator {
             .current_sandbox
             .clone()
             .ok_or("file.export current sandbox unavailable")?;
+        if sandbox.name.as_str() != request.sandbox_id.as_str() {
+            return Err("file.export current sandbox mismatch");
+        }
         if request.kind != FileEffectKind::ExportFile
             || (!request.artifact_submission && (!terminal_barrier_proved || !final_status))
         {
-            let _ = self.delete_sandbox(&sandbox.name, Duration::from_secs(120));
             return Err("file.export terminal barrier missing");
-        }
-        if sandbox.name.as_str() != request.sandbox_id.as_str() {
-            return Err("file.export current sandbox mismatch");
         }
         request
             .validate()

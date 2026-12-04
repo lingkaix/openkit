@@ -9971,7 +9971,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost fixed-effect result replay conflicts with its original receipt.');
       fingerprint = actual;
       consumption ??= (async () => {
-        const outcome = value.failureCode === 'effect_failed' ? 'failed' : 'completed';
+        const refused =
+          value.failureCode === 'effect_failed' ||
+          (operation === 'bridge.open' && value.accepted === false) ||
+          (operation === 'file.export' && value.reasonCode === 'binding_conflict');
+        const outcome = refused ? 'failed' : 'completed';
         if (!workspaceScope) {
           await this.settleIdleCleanupJournal(journal, outcome, actual, candidateDigest);
           return;
