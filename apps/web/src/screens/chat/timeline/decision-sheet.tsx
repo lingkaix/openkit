@@ -1,10 +1,11 @@
-import { useState } from 'react';
-import { Button, TextField } from '../../../primitives';
+import { useCallback, useState } from 'react';
+import { Button, RadioGroup, TextField } from '../../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
   utf8ByteLength,
 } from '../../../primitives/inline-output';
+import { AssistantHandoffQuestion } from '../assistant-handoff';
 import type { ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
 import { attentionRunClock } from './needs-you';
@@ -61,7 +62,22 @@ export function DecisionSheet({
   const denyId = `sheet-deny-${item.id}`;
   const missingId = `sheet-missing-${item.id}`;
   const holdId = `sheet-hold-${item.id}`;
+  const handoff = question ? item.assistantHandoff : undefined;
+  const requestId = question ? item.userInputRequestId : '';
+  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
+  const onHandoffReady = useCallback(
+    (ready: boolean) => {
+      setReadyRequestId((current) => {
+        if (ready) return requestId;
+        return current === requestId ? null : current;
+      });
+    },
+    [requestId]
+  );
   const answerState = useQuestionAnswers(question ? item : null);
+  const confirmsExactHandoff =
+    Boolean(handoff) && Object.values(answerState?.answers ?? {}).includes('Confirm exact handoff');
+  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
   return (
     <PhoneSheetFrame
       label={timelineCopy.decisionSheet}
@@ -87,6 +103,7 @@ export function DecisionSheet({
               held={held}
               holdId={holdId}
               state={answerState}
+              confirmationReady={handoffReady}
               onSubmit={onSubmitAnswers}
             />
           ) : null}
@@ -126,7 +143,13 @@ export function DecisionSheet({
           secret ? (
             <SecretRefusal item={item} />
           ) : (
-            <QuestionBody item={item} pending={Boolean(pending)} held={held} state={answerState} />
+            <QuestionBody
+              item={item}
+              pending={Boolean(pending)}
+              held={held}
+              state={answerState}
+              onHandoffReady={onHandoffReady}
+            />
           )
         ) : (
           <p className="text-base font-medium text-fg">
@@ -250,11 +273,13 @@ function QuestionBody({
   pending,
   held,
   state,
+  onHandoffReady,
 }: {
   item: QuestionItem;
   pending: boolean;
   held: boolean;
   state: { answers: Record<string, string>; setAnswers: (value: Record<string, string>) => void };
+  onHandoffReady: (ready: boolean) => void;
 }) {
   const seen = new Set<string>();
   const prompt = item.prompt.trim();
@@ -269,13 +294,50 @@ function QuestionBody({
         if (showText) seen.add(text);
         return (
           <div key={entry.id} className="flex flex-col gap-2">
-            {showText ? <p className="text-base font-medium text-fg">{entry.question}</p> : null}
-            <TextField
-              label={entry.header}
-              isDisabled={pending || held}
-              value={state.answers[entry.id] ?? ''}
-              onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
-            />
+            {item.assistantHandoff ? (
+              <AssistantHandoffQuestion handoff={item.assistantHandoff} onReady={onHandoffReady} />
+            ) : showText ? (
+              <p className="text-base font-medium text-fg">{entry.question}</p>
+            ) : null}
+            {entry.options ? (
+              <>
+                <RadioGroup
+                  aria-label={entry.header}
+                  isDisabled={pending || held}
+                  value={state.answers[entry.id] ?? null}
+                  onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                  items={entry.options.map((option) => ({
+                    id: option.label,
+                    label: option.label,
+                    content: (
+                      <>
+                        <span className="font-bold text-fg-strong">{option.label}</span>
+                        <span className="text-xs text-fg-muted">{option.description}</span>
+                      </>
+                    ),
+                  }))}
+                />
+                {entry.isOther ? (
+                  <TextField
+                    label="Other"
+                    isDisabled={pending || held}
+                    value={
+                      entry.options.some((option) => option.label === state.answers[entry.id])
+                        ? ''
+                        : (state.answers[entry.id] ?? '')
+                    }
+                    onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <TextField
+                label={entry.header}
+                isDisabled={pending || held}
+                value={state.answers[entry.id] ?? ''}
+                onChange={(value) => state.setAnswers({ ...state.answers, [entry.id]: value })}
+              />
+            )}
           </div>
         );
       })}
@@ -289,6 +351,7 @@ function QuestionSubmit({
   held,
   holdId,
   state,
+  confirmationReady,
   onSubmit,
 }: {
   item: QuestionItem;
@@ -296,10 +359,12 @@ function QuestionSubmit({
   held: boolean;
   holdId: string;
   state: { answers: Record<string, string> };
+  confirmationReady: boolean;
   onSubmit?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
 }) {
   const complete = item.questions.every((entry) => Boolean(state.answers[entry.id]?.trim()));
   const why = `sheet-answer-${item.id}`;
+  const canSubmit = complete && confirmationReady;
   return (
     <>
       {!complete && !pending && !held ? (
@@ -307,10 +372,10 @@ function QuestionSubmit({
       ) : null}
       <Button
         className="self-start"
-        isDisabled={!complete || pending || held || !onSubmit}
+        isDisabled={!canSubmit || pending || held || !onSubmit}
         aria-describedby={held ? holdId : !complete || pending ? `${why}-wait` : why}
         onPress={() => {
-          if (!onSubmit || !complete || held) return;
+          if (!onSubmit || !canSubmit || held) return;
           onSubmit(
             item.userInputRequestId,
             Object.fromEntries(

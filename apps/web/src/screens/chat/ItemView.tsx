@@ -1,5 +1,5 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useCallback, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AssistantMessage,
@@ -18,6 +18,7 @@ import {
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
 import { plainApprovalEffect } from './approval-effect';
+import { AssistantHandoffQuestion, AssistantTaskHandoffLink } from './assistant-handoff';
 import type { ThreadItem } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { useDisplayedMessageBody } from './ThreadReadReceipts';
@@ -199,8 +200,22 @@ function UserInputRequestView({
   emphasizePrimary,
 }: UserInputRequestViewProps) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const requestId = item.userInputRequestId;
+  const [readyRequestId, setReadyRequestId] = useState<string | null>(null);
+  const onHandoffReady = useCallback(
+    (ready: boolean) => {
+      setReadyRequestId((current) => {
+        if (ready) return requestId;
+        return current === requestId ? null : current;
+      });
+    },
+    [requestId]
+  );
   const containsSecret = item.questions.some((question) => question.isSecret);
   const complete = item.questions.every((question) => Boolean(answers[question.id]?.trim()));
+  const confirmsExactHandoff =
+    Boolean(item.assistantHandoff) && Object.values(answers).includes('Confirm exact handoff');
+  const handoffReady = !confirmsExactHandoff || readyRequestId === requestId;
 
   return (
     <div role="status" aria-label="Needs your input">
@@ -228,7 +243,7 @@ function UserInputRequestView({
             className="flex flex-col gap-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (readOnly || pending || !complete || !onSubmit) return;
+              if (readOnly || pending || !complete || !handoffReady || !onSubmit) return;
               const completeAnswers = Object.fromEntries(
                 item.questions.map((question) => [question.id, [answers[question.id] as string]])
               ) as Record<string, [string]>;
@@ -237,7 +252,14 @@ function UserInputRequestView({
           >
             {item.questions.map((question) => (
               <div key={question.id} className="flex flex-col gap-2">
-                <p className="text-xs text-fg-muted">{question.question}</p>
+                {item.assistantHandoff ? (
+                  <AssistantHandoffQuestion
+                    handoff={item.assistantHandoff}
+                    onReady={onHandoffReady}
+                  />
+                ) : (
+                  <p className="text-xs text-fg-muted">{question.question}</p>
+                )}
                 {question.options ? (
                   <>
                     <RadioGroup
@@ -298,7 +320,7 @@ function UserInputRequestView({
                 <Button
                   type="submit"
                   className="self-start"
-                  isDisabled={!complete || pending}
+                  isDisabled={!complete || pending || !handoffReady}
                   aria-describedby={
                     pending || !complete ? `answer-wait-${item.id}` : `answer-why-${item.id}`
                   }
@@ -739,7 +761,9 @@ export function ItemView({
             kind={item.level === 'info' ? 'informative' : 'neutral'}
             title={title}
             meta={summary ?? undefined}
-          />
+          >
+            {item.title === 'Task Mode handoff' ? <AssistantTaskHandoffLink item={item} /> : null}
+          </ItemCard>
           {revisionLink}
         </>
       );
