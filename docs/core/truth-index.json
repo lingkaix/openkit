@@ -514,8 +514,8 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 7277,
-          "lineEnd": 7277,
+          "lineStart": 7304,
+          "lineEnd": 7304,
           "name": "closure 5: C4b retains the exact attempt fence and holds through repeated Boot and newer successor connections"
         }
       ]
@@ -834,8 +834,8 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 7408,
-          "lineEnd": 7408,
+          "lineStart": 7446,
+          "lineEnd": 7446,
           "name": "W10: restarting Core before and after every settlement and closeout commit records one consumption, closes O17, and leaves a G+1 reservation untouched"
         }
       ]

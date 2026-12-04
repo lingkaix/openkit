@@ -6992,7 +6992,34 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           expect(held.workspaceReleased).toBe(false);
           expect(held.coreReleaseCount).toBe(0);
           expect(held.volumeState).toBe(storageRef ? 'reserved' : null);
-          atCoveringRelease = held;
+
+          await core.close();
+          cold = undefined;
+          const reopened = await s3ColdCore(f);
+          cold = reopened;
+          await reopened.boot();
+          expect(await reopened.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
+          await reopened.maintenance();
+          await reopened.maintenance();
+          await s3ExpectNoCreate(reopened.post);
+          expect(await reopened.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+          const afterBoot = s3PeekDurable(
+            reopened.db.dataRoot,
+            attemptId,
+            storageRef ?? 'unused-storage'
+          );
+          expect(afterBoot).toEqual(held);
+          if (!storageRef) {
+            expect(
+              onNative(reopened.db, ({ sqlite }) =>
+                sqlite.prepare('SELECT count(*) FROM worker_storage_bindings').pluck().get()
+              )
+            ).toBe(0);
+          }
+          atCoveringRelease = afterBoot;
         } finally {
           releaseParked();
           await cold?.close();
@@ -7291,7 +7318,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         const { storageRef } = command.storage;
         const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
 
-        // Cut 1: after the exact applied Core Epoch receipt and `receipts/report`, before maintenance.
+        // Cut 1: the successor reports the original result while the exact fence is unavailable.
         cold1 = await s3ColdCore(f);
         await cold1.boot();
         expect(await cold1.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
@@ -7328,7 +7355,17 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           fenceRef: null,
         });
         expect(cut1.workspaceReleased).toBe(false);
+        expect(cut1.backendState).not.toBe('cleaned');
         expect(cut1.volumeState).toBe('unknown');
+        expect((await s3DrainReceipts(cold1.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        fence.writeWrongEpoch(exactReceipt, '9'.repeat(64));
+        await cold1.maintenance();
+        await cold1.maintenance();
+        await s3ExpectNoCreate(cold1.post);
+        expect(await cold1.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+        expect(s3PeekDurable(cold1.db.dataRoot, command.leaseId, storageRef)).toEqual(cut1);
         expect((await s3DrainReceipts(cold1.post, retained)).ackRequestIds).not.toContain(
           command.requestId
         );
@@ -7351,6 +7388,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         });
         const cut2 = s3PeekDurable(cold2.db.dataRoot, command.leaseId, storageRef);
         expect(cut2.attempt.fenceRef).not.toBeNull();
+        expect(cut2.attempt.fenceRef).toBe(JSON.parse(exactReceipt.response_json!).receiptDigest);
         expect(cut2.attempt.phase).toBe('closing');
         expect(cut2.workspaceReleased).toBe(false);
         expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).not.toContain(

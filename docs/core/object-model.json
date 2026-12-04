@@ -657,7 +657,7 @@
             "lineStart": 767,
             "lineEnd": 803
           },
-          "note": "S3 holds the original Create attempt and backend anchor across a successor Epoch. An exact applied fence and recorded attempt fence do not release an O28 claim or close the attempt. S5 resumes the same attempt through M5 and the exact M6 covering release."
+          "note": "S3 held, exit scheduled in S5. W1/W2 and W9/W10 retain the original attempt exclusion across Boot, including after the exact applied original-Epoch fence and its durable attempt fence. S5 resumes the original attempt through M5 and obtains the M6 covering release for the exact affected Volume generation before closure."
         },
         {
           "id": "contradictory-final-proof",
@@ -1572,7 +1572,8 @@
             "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
             "lineStart": 259,
             "lineEnd": 269
-          }
+          },
+          "note": "S3 held, exit scheduled in S5. W1/W2 and W9/W10 preserve the M4 backend-session exclusion across successor-Epoch Boot. Retirement requires the exact applied original-Epoch fence, the durable O17 attempt fence, and the S5 M5 closeout with M6 covering release for the affected generation."
         },
         {
           "id": "cleanup-awaiting-physical-proof",
@@ -3507,7 +3508,7 @@
             "lineStart": 710,
             "lineEnd": 718
           },
-          "note": "S3 retains the affected original generation. S5/P4 owns the scheduled exact release and storage availability decision."
+          "note": "S3 held, exit scheduled in S5. W1/W2 and W9/W10 preserve any affected original Volume generation across Boot. After the exact applied original-Epoch fence and the durable O17 attempt fence, S5 obtains the exact M6 covering release. P4 owns availability for unproved bytes."
         },
         {
           "id": "purge-pending-awaiting-outcome",
