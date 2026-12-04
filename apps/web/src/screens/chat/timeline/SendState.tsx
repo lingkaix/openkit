@@ -26,7 +26,7 @@ export function SendFailure({
   error: unknown;
   threadVisibility?: Thread['visibility'];
   requestId?: string;
-  onRetry: () => void;
+  onRetry?: () => void;
   onEdit: () => void;
 }) {
   const kind = classifySendFailure(error);
@@ -37,19 +37,21 @@ export function SendFailure({
         {copy}
       </p>
       <div className="flex gap-2">
-        {kind === 'unknown' ? (
+        {kind === 'unknown' && onRetry ? (
           <button type="button" className="underline" onClick={onRetry}>
             {timelineCopy.checkSend}
           </button>
         ) : null}
-        {kind === 'not-sent' ? (
+        {kind === 'not-sent' && onRetry ? (
           <button type="button" className="underline" onClick={onRetry}>
             {timelineCopy.retry}
           </button>
         ) : null}
-        <button type="button" className="underline" onClick={onEdit}>
-          {timelineCopy.editDraft}
-        </button>
+        {kind !== 'unknown' ? (
+          <button type="button" className="underline" onClick={onEdit}>
+            {timelineCopy.editDraft}
+          </button>
+        ) : null}
       </div>
     </div>
   );

@@ -15,9 +15,11 @@ import {
   InlineAlert,
   Skeleton,
   StatusLight,
+  submitCurrentComposerDraft,
   TextField,
   ToggleButton,
 } from '../../primitives';
+import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
@@ -250,6 +252,12 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           ],
         }
       : undefined;
+  const submissionFailureKind =
+    submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
+  const newTurnHeld = useSteerController()?.live != null;
+  // Holds the unknown request across the pending Check. The mutation itself is pending
+  // then, so its error class cannot keep the freeze. A later unknown error restores it.
+  const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
   const cancelledRequestId =
     submission?.status === 'error' &&
     submission.variables?.draft.targetRef === 'internal-role:assistant' &&
@@ -394,9 +402,25 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
             : undefined;
 
   async function submitConversation(draft: ComposerDraft) {
-    const result = send.mutateAsync({ workspaceId: workspaceId ?? '', threadId, draft });
-    navigate(location.pathname, { replace: true, state: { submissionRequestId: draft.requestId } });
-    await result;
+    const original = submission?.variables?.draft;
+    const unknownRetry =
+      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
+    const exactDraft = unknownRetry && original ? original : draft;
+    if (unknownRetry) setExactRetryRequestId(exactDraft.requestId);
+    const result = send.mutateAsync({
+      workspaceId: workspaceId ?? '',
+      threadId,
+      draft: exactDraft,
+    });
+    navigate(location.pathname, {
+      replace: true,
+      state: { submissionRequestId: exactDraft.requestId },
+    });
+    try {
+      await result;
+    } finally {
+      if (unknownRetry) setExactRetryRequestId(null);
+    }
   }
 
   if (workspaces.isError && !openingShell) {
@@ -761,10 +785,18 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     error={submission.error}
                     threadVisibility={thread.data?.visibility}
                     requestId={submission.variables?.draft.requestId}
-                    onRetry={() => {
-                      const draft = submission.variables?.draft;
-                      if (draft) void submitConversation(draft);
-                    }}
+                    onRetry={
+                      submissionFailureKind === 'unknown'
+                        ? () => {
+                            const draft = submission.variables?.draft;
+                            if (draft) void submitConversation(draft);
+                          }
+                        : newTurnHeld
+                          ? undefined
+                          : () => {
+                              submitCurrentComposerDraft();
+                            }
+                    }
                     onEdit={() => {
                       document
                         .querySelector<HTMLTextAreaElement>('textarea[name="message"], textarea')
@@ -811,6 +843,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       ?.reasoningEffort
                   }
                   cancelledRequestId={cancelledRequestId}
+                  frozenRequestId={
+                    submissionFailureKind === 'unknown'
+                      ? submission?.variables?.draft.requestId
+                      : (exactRetryRequestId ?? undefined)
+                  }
                   completedRequestId={
                     submission?.status === 'success'
                       ? submission.variables?.draft.requestId
