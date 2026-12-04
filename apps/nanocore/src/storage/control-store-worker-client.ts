@@ -230,7 +230,11 @@ import {
   type ControlMaterialCommandResult,
   prepareControlMaterialTransfer,
 } from '../workspace-materials.js';
-import { getWorkspaceInvitation, getWorkspaceRegistryFact } from '../workspace-sharing.js';
+import {
+  getWorkspaceInvitation,
+  getWorkspaceRegistryFact,
+  getWorkspaceRegistryLifecycleFact,
+} from '../workspace-sharing.js';
 import type {
   ControlAccessTokenVerification,
   ControlAccessTokenVerificationResult,
@@ -3273,14 +3277,28 @@ class ControlStoreWorkerClient {
     return this.admitOpen(snapshot);
   }
 
-  private admitOpen(command: Omit<OpenCommand, 'operation'>): Promise<void> {
+  /** Holds cold Workspace admission from registry selection through native acknowledgement. */
+  private admitOpen(
+    command: Omit<OpenCommand, 'operation'>,
+    workspaceLease?: WorkspaceMutationLease
+  ): Promise<void> {
     return this.runOperation(
-      () => this.openFrozen(command),
+      async () => {
+        const lease =
+          workspaceLease || this.openings.has(command.database)
+            ? undefined
+            : this.admitWorkspaceWriter(command);
+        try {
+          await this.openFrozen(command);
+        } finally {
+          lease?.release();
+        }
+      },
       undefined,
       undefined,
       undefined,
       undefined,
-      undefined,
+      workspaceLease,
       command
     );
   }
@@ -4829,24 +4847,6 @@ class ControlStoreWorkerClient {
           releaseRefusal,
           recoverUndeliveredSuccessor: async (attempt, stage) => {
             const input = { attemptId: attempt.attemptId, workspaceId: attempt.workspaceId, stage };
-            const scope = nativeProductScope(root, {
-              kind: 'workspace',
-              workspaceId: input.workspaceId,
-            });
-            const workspaceKey = `workspace:${scope.path}`;
-            if (!this.openings.has(workspaceKey)) {
-              // Cold recovery can reach the existing Workspace before its first mutation.
-              openAdmittedWorkspaceReadDb(root, input.workspaceId).sqlite.close();
-              await this.open({
-                database: workspaceKey,
-                path: scope.path,
-                dataRoot: root,
-                create: false,
-                initialize: 'workspace',
-                productOwner: scope.owner,
-                contentMount: scope.contentMount,
-              });
-            }
 
             if (stage === 'close' || stage === 'release') {
               await withNativeReadForCore((core, _, nanoHostOwnerIdentity) =>
@@ -6217,6 +6217,52 @@ class ControlStoreWorkerClient {
     }
   }
 
+  /**
+   * Takes ordinary admission and checks registered Workspace authority under it.
+   * Low-level provisioning can precede registration. Attempt-addressed work requires it.
+   */
+  private admitWorkspaceWriter(
+    command: Omit<OpenCommand, 'operation'>,
+    registryRequired = false
+  ): WorkspaceMutationLease | undefined {
+    const { dataRoot, productOwner } = command;
+    if (!dataRoot || productOwner?.kind !== 'workspace') return;
+    const { workspaceId } = productOwner;
+    const owner = this.workspaceMutations(dataRoot);
+    const release = this.enterScope(owner, workspaceId, 'ordinary');
+    if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
+    try {
+      const reader = lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false })
+        ? openCoreReadDb(dataRoot)
+        : undefined;
+      let registry: ReturnType<typeof getWorkspaceRegistryLifecycleFact> = null;
+      try {
+        if (reader) registry = getWorkspaceRegistryLifecycleFact(reader, workspaceId);
+      } finally {
+        reader?.sqlite.close();
+      }
+      if (!registry && !registryRequired) return { owner, workspaceId, release };
+      if (registry?.status !== 'active')
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
+      const scope = nativeProductScope(dataRoot, productOwner);
+      const physical = readPhysicalDatabaseIdentity(scope.path);
+      if (
+        command.path !== scope.path ||
+        command.database !== `workspace:${scope.path}` ||
+        physical.path !== scope.path ||
+        !physical.file.isFile() ||
+        physical.file.nlink !== 1
+      )
+        throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+      return { owner, workspaceId, release };
+    } catch (error) {
+      release();
+      if (error instanceof ControlStoreWorkerError || error instanceof OperationError) throw error;
+      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+    }
+  }
+
   /** Internal open shared by ordinary admission and the existing recovery lifecycle. */
   private async openFrozen(
     command: Omit<OpenCommand, 'operation'>,
@@ -7310,49 +7356,56 @@ class ControlStoreWorkerClient {
       workspaceId: attempt.workspaceId,
     });
     const database = `workspace:${scope.path}`;
-    await this.open({
+    const command = {
       database,
       path: scope.path,
       dataRoot,
       create: false,
-      initialize: 'workspace',
+      initialize: 'workspace' as const,
       productOwner: scope.owner,
       contentMount: scope.contentMount,
-    });
-    return this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
-      const opening = this.openings.get(database);
-      if (!opening?.identity || !authorize())
-        throw new ControlStoreWorkerError('precondition', 'not-committed');
-      try {
-        const reply = await this.request({
-          operation: 'journal',
-          database,
-          input: {
-            kind: 'cancel-untouched-preparation',
-            attemptId: attempt.attemptId,
-            turnId: attempt.turnId,
-          },
-          nanoHostPeers,
-        });
-        if (reply.operation !== 'journal' || !['true', 'false'].includes(reply.resultJson))
-          throw new ControlStoreWorkerError('integrity', 'unknown');
-        return reply.resultJson === 'true';
-      } catch (error) {
-        if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown') throw error;
-        if (opening.host.failed) await opening.host.exited.promise;
-        const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
+    };
+    const lease = this.admitWorkspaceWriter(command, true);
+    try {
+      await this.admitOpen(command, lease);
+      return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
+        const opening = this.openings.get(database);
+        if (!opening?.identity || !authorize())
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
         try {
-          if (
-            readPhysicalDatabaseIdentity(workspace.sqlite.name).identity === opening.identity &&
-            hasCancelledNanoHostPreparation(workspace, attempt)
-          )
-            return true;
-        } finally {
-          workspace.sqlite.close();
+          const reply = await this.request({
+            operation: 'journal',
+            database,
+            input: {
+              kind: 'cancel-untouched-preparation',
+              attemptId: attempt.attemptId,
+              turnId: attempt.turnId,
+            },
+            nanoHostPeers,
+          });
+          if (reply.operation !== 'journal' || !['true', 'false'].includes(reply.resultJson))
+            throw new ControlStoreWorkerError('integrity', 'unknown');
+          return reply.resultJson === 'true';
+        } catch (error) {
+          if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
+            throw error;
+          if (opening.host.failed) await opening.host.exited.promise;
+          const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
+          try {
+            if (
+              readPhysicalDatabaseIdentity(workspace.sqlite.name).identity === opening.identity &&
+              hasCancelledNanoHostPreparation(workspace, attempt)
+            )
+              return true;
+          } finally {
+            workspace.sqlite.close();
+          }
+          throw error;
         }
-        throw error;
-      }
-    });
+      });
+    } finally {
+      lease?.release();
+    }
   }
 
   /** Mutates the existing Workspace journal and returns only after the outer FULL commit. */
@@ -7770,7 +7823,7 @@ class ControlStoreWorkerClient {
       async () => {
         assertScopeAdmitted(dataRoot, 'workspace', wire.data.workspaceId);
         const admitted = this.openings.get(opening.database);
-        await this.openFrozen({ ...opening, create: admitted?.command.create ?? false });
+        await this.admitOpen({ ...opening, create: admitted?.command.create ?? false });
         const reply = await this.request(
           {
             operation: 'workspace-queue-input',

@@ -25,6 +25,7 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
+import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { prepareWorkerTurnJournalIntents } from '../runtime/worker-governance-turn-executor.js';
 import {
@@ -1043,6 +1044,110 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
 }
 
 describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
+  /** The active registry alone cannot reopen a cold Workspace for successor recovery. */
+  it('S4P FIX-1 successor recovery posts no cold Workspace open after ordinary admission closes', async () => {
+    const f = await prepareColdTerminalReleaseAttempt('openkit-s4p-fix-1-successor-');
+    await f.client.closeWorkspaceMutations(f.dataRoot, f.workspaceId);
+    expect(f.client.isWorkspaceMutationClosed(f.dataRoot, f.workspaceId)).toBe(true);
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+        .get(f.workspaceId)
+    ).toEqual({ status: 'active' });
+
+    const attempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
+    const opensBefore = posted('open', f.workspaceKey).length;
+    const recovery = await result(
+      f.native.value.owner.recoverUndeliveredSuccessor(attempt, 'teardown')
+    );
+    expect(posted('open', f.workspaceKey)).toHaveLength(opensBefore);
+    expect(recovery).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'busy', commit: 'not-committed' },
+    });
+  }, 60_000);
+
+  /** An existing retired row is terminal even before Boot restores its in-memory closure. */
+  it('S4P FIX-1 preserves a pre-registration open and refuses a cold open of a retired registry row', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s4p-fix-1-registry-'));
+    const storage = await createAttemptAbandonmentStorage(dataRoot);
+    cleanup.push(async () => {
+      await storage.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    const coreDb = storage.coreDb;
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspace = await createTestStore({ dataRoot }).createWorkspace('Registry owner');
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId: workspace.id });
+    const database = `workspace:${scope.path}`;
+    const client = getControlStoreWorkerClient();
+    const open = () =>
+      client.open({
+        database,
+        path: scope.path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+    expect(posted('open', database)).toHaveLength(1);
+    await client.close(database);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
+    // Model the persisted tombstone before Boot reconstructs the ordinary gate.
+    coreDb.sqlite
+      .prepare(
+        "UPDATE workspace_registry SET status = 'retired', revision = 2 WHERE workspace_id = ?"
+      )
+      .run(workspace.id);
+    expect(client.isWorkspaceMutationClosed(dataRoot, workspace.id)).toBe(false);
+    const opening = await result(open());
+    expect(posted('open', database)).toHaveLength(1);
+    expect(opening).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'owner-recovery-required', commit: 'not-committed' },
+    });
+  });
+
+  /** Each writer entry point must stop before posting a cold open. */
+  it.each(['writer', 'queue input', 'attempt cancellation'] as const)(
+    'S4P FIX-1 refuses a cold %s while ordinary Workspace admission is closed',
+    async (entry) => {
+      const f = await prepareColdTerminalReleaseAttempt('openkit-s4p-fix-1-ordinary-');
+      const attempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
+      const scope = nativeProductScope(f.dataRoot, {
+        kind: 'workspace',
+        workspaceId: f.workspaceId,
+      });
+      await f.client.closeWorkspaceMutations(f.dataRoot, f.workspaceId);
+      const opensBefore = posted('open', f.workspaceKey).length;
+
+      const enter = {
+        writer: () =>
+          f.client.open({
+            database: f.workspaceKey,
+            path: scope.path,
+            dataRoot: f.dataRoot,
+            create: false,
+            initialize: 'workspace',
+            productOwner: scope.owner,
+            contentMount: scope.contentMount,
+          }),
+        'queue input': () =>
+          stageSchedulerStartInput(f.dataRoot, attempt, randomUUID(), 'A new queue input.'),
+        'attempt cancellation': () =>
+          f.client.cancelUntouchedPreparation(f.dataRoot, attempt, () => false),
+      };
+      const opening = await result<unknown>(enter[entry]());
+      expect(posted('open', f.workspaceKey)).toHaveLength(opensBefore);
+      expect(opening).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'busy', commit: 'not-committed' },
+      });
+    },
+    60_000
+  );
+
   it('refuses terminal-release cold-open without a phantom native opening while retirement holds closed admission and after Core reopen', async () => {
     const f = await prepareColdTerminalReleaseAttempt('openkit-s4p-w1-retire-wins-');
     refuseScope(f.dataRoot, { scope: 'workspace', id: f.workspaceId, check: 'database' });
