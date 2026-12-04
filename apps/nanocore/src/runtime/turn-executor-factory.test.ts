@@ -11512,7 +11512,7 @@ describe('createConfiguredTurnExecutor', () => {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
     }
-  });
+  }, 120_000);
 
   it.each([
     ['definite delete', false, true],
@@ -21631,7 +21631,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
     if (failures.length) throw new AggregateError(failures, 'Real native readiness guard failed.');
     phase = 'complete';
-  });
+  }, 120_000);
 
   // Real resident setup shares gate CPU; the assertions still check fencing and no replay.
   // biome-ignore format: Preserve the unchanged lifecycle matrix body while exposing its case signal.

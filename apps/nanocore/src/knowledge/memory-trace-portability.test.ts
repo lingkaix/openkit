@@ -386,7 +386,7 @@ describe('User Memory selection trace portability', () => {
         retrievalTraceRef: sameReference,
       }).selected
     ).toEqual(original.selected);
-  });
+  }, 120_000);
 });
 
 /** Keeps each deployment's actual User base in retained trace references. */

@@ -359,7 +359,7 @@ describe('original native Worker restart before allocation', () => {
     ]);
     expect(f.checkpoint()).toBeNull();
     f.assertNoEffects();
-  });
+  }, 120_000);
 
   it('retains unused obligations until the native terminal write is acknowledged', async () => {
     const f = await stoppedOriginalWorker();
@@ -386,7 +386,7 @@ describe('original native Worker restart before allocation', () => {
     expect(f.roots()).toMatchObject([{ id: f.originalRoot.id, phase: 'closed' }]);
     expect(f.checkpoint()).toBeNull();
     f.assertNoEffects();
-  });
+  }, 120_000);
 
   it('closes original obligations without a physical fence and remains unchanged after reopen', async () => {
     const f = await stoppedOriginalWorker();

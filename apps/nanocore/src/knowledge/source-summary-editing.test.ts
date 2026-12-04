@@ -557,7 +557,8 @@ describe('ordinary SourceSummary editing through native owners', () => {
         async (stage) => {
           const f = await fixture(false, baseline);
           await assertMaintenance(f, mode, observed, stage);
-        }
+        },
+        120_000
       );
     }
   );

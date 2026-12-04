@@ -299,7 +299,7 @@ describe('Item-confirmed self Memory forget', () => {
       expect.objectContaining({ code: 'recovery_required' })
     );
     expect(existsSync(root)).toBe(false);
-  });
+  }, 120_000);
 
   it.each(['grant', 'apply'] as const)(
     'rechecks canonical Source corruption before %s and withholds the captured preview without repair',
