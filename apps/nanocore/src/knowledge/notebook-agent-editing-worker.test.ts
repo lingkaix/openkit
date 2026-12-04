@@ -3,10 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { KnowledgeNotebook } from './notebook.js';
-import { createNotebookAgentEditing } from './notebook-agent-editing.js';
+import {
+  createNotebookAgentEditing,
+  type NotebookEditingWorkerRequest,
+} from './notebook-agent-editing.js';
 
 /** Timer probes expose main-loop starvation in the same units as the product budget. */
 async function measureEventLoopGaps<T>(operation: () => Promise<T>) {
@@ -58,6 +62,8 @@ function fixture(extraFiles: Readonly<Record<string, string>> = {}, lifetimeMs =
   });
   const files = notebook.readRevision(baseRevision, ['index.md', ...Object.keys(extraFiles)]).files;
   const submit = vi.fn(async (_edit: unknown) => ({ outcome: 'review_required' }));
+  const revalidate = vi.fn();
+  const deadlineMs = Date.now() + lifetimeMs;
   const controller = new AbortController();
   onTestFinished(() => controller.abort());
   const editor = createNotebookAgentEditing({
@@ -66,11 +72,29 @@ function fixture(extraFiles: Readonly<Record<string, string>> = {}, lifetimeMs =
     requestId: randomUUID(),
     files,
     signal: controller.signal,
-    deadlineMs: Date.now() + lifetimeMs,
-    revalidate: vi.fn(),
+    deadlineMs,
+    revalidate,
     submit,
   });
-  return { editor, controller };
+  return { editor, controller, deadlineMs, revalidate, submit };
+}
+
+/** Advances the test clock when the real worker reply arrives, before the queued timer can run. */
+function expireAtWorkerReply(deadlineMs: number) {
+  const clock = vi.spyOn(Date, 'now');
+  const postMessage = Worker.prototype.postMessage;
+  const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(function (
+    this: Worker,
+    request: NotebookEditingWorkerRequest
+  ) {
+    this.prependOnceListener('message', () => clock.mockReturnValue(deadlineMs + 1));
+    postMessage.call(this, request);
+  });
+  onTestFinished(() => {
+    post.mockRestore();
+    clock.mockRestore();
+  });
+  return post;
 }
 
 describe('off-loop notebook Agent editing worker', () => {
@@ -118,6 +142,91 @@ describe('off-loop notebook Agent editing worker', () => {
     });
     expect(performance.now() - started).toBeLessThan(1_000);
   });
+
+  it('refuses a snapshot delivered after the absolute Turn deadline', async () => {
+    const f = fixture({ 'sample.md': 'Base bytes.' });
+    await expect(
+      f.editor.workspaceUpdate({ script: 'printf draft > sample.md' })
+    ).resolves.toMatchObject({ exitCode: 0 });
+
+    const post = expireAtWorkerReply(f.deadlineMs);
+    const result = await f.editor
+      .notebookUpdate({ summary: 'Submit' })
+      .catch((error: unknown) => error);
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ kind: 'snapshot' }));
+    expect(f.submit).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ code: 'invalid_request' });
+  });
+
+  it('refuses a script reply delivered after the absolute Turn deadline', async () => {
+    const f = fixture();
+    expireAtWorkerReply(f.deadlineMs);
+    await expect(f.editor.workspaceUpdate({ script: 'printf ready' })).rejects.toMatchObject({
+      code: 'invalid_request',
+      diagnostics: ['notebook.script_limit_exceeded'],
+    });
+  });
+
+  it('fails the editor when a pending snapshot receives the wrong reply kind', async () => {
+    const f = fixture({ 'sample.md': 'Base bytes.' });
+    await expect(
+      f.editor.workspaceUpdate({ script: 'printf draft > sample.md' })
+    ).resolves.toMatchObject({ exitCode: 0 });
+
+    const post = vi.spyOn(Worker.prototype, 'postMessage').mockImplementationOnce(function (
+      this: Worker,
+      request: NotebookEditingWorkerRequest
+    ) {
+      queueMicrotask(() => {
+        this.emit('message', {
+          id: request.id,
+          kind: 'executed',
+          exitCode: 0,
+          stdout: '',
+          stderr: '',
+          syntaxError: false,
+        });
+      });
+    });
+    onTestFinished(() => post.mockRestore());
+
+    const result = await f.editor
+      .notebookUpdate({ summary: 'Submit' })
+      .catch((error: unknown) => error);
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ kind: 'snapshot' }));
+    expect(f.submit).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ code: 'invalid_request' });
+    await expect(f.editor.notebookUpdate({ summary: 'Try again' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it.each(['submit', 'no_change'])(
+    'refuses %s after final revalidation reaches the deadline',
+    async (outcome) => {
+      const f = fixture({ 'sample.md': 'Base bytes.' });
+      if (outcome === 'submit') {
+        await expect(
+          f.editor.workspaceUpdate({ script: 'printf draft > sample.md' })
+        ).resolves.toMatchObject({ exitCode: 0 });
+      }
+      const clock = vi.spyOn(Date, 'now');
+      onTestFinished(() => clock.mockRestore());
+      f.revalidate
+        .mockImplementationOnce(() => undefined)
+        .mockImplementationOnce(() => {
+          clock.mockReturnValue(f.deadlineMs);
+        });
+
+      const result = await f.editor
+        .notebookUpdate({ summary: 'Submit' })
+        .catch((error: unknown) => error);
+      expect(f.submit).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ code: 'invalid_request' });
+    }
+  );
 
   it('aborts a running script and closes the editing workspace', async () => {
     const big = largeNotebookFile();

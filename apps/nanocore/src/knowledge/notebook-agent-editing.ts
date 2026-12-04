@@ -439,6 +439,7 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
   const pending = new Map<
     number,
     {
+      readonly expectedKind: Exclude<NotebookWorkerReply['kind'], 'error'>;
       readonly resolve: (reply: NotebookWorkerReply) => void;
       readonly reject: (error: Error) => void;
       readonly timer: NodeJS.Timeout;
@@ -493,8 +494,22 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
     lifetimeTimer.unref();
     current.on('message', (value: unknown) => {
       const reply = decodeWorkerReply(value);
-      if (!reply) failWorker();
-      else settle(reply.id, undefined, reply);
+      if (!reply) {
+        failWorker();
+        return;
+      }
+      const entry = pending.get(reply.id);
+      if (!entry) return;
+      // A queued worker message can run before its overdue request timer.
+      if (Date.now() >= input.deadlineMs) {
+        terminateWith(reply.id, namedError('ExecutionLimitError'));
+        return;
+      }
+      if (reply.kind !== entry.expectedKind && reply.kind !== 'error') {
+        failWorker();
+        return;
+      }
+      settle(reply.id, undefined, reply);
     });
     current.once('error', failWorker);
     current.once('exit', failWorker);
@@ -515,7 +530,13 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
         Math.max(1, timeoutMs)
       );
       timer.unref();
-      pending.set(id, { resolve, reject, timer, abort });
+      pending.set(id, {
+        expectedKind: request.kind === 'execute' ? 'executed' : 'snapshot',
+        resolve,
+        reject,
+        timer,
+        abort,
+      });
       input.signal.addEventListener('abort', abort, { once: true });
       current.ref();
       try {
@@ -605,7 +626,9 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
               Math.max(1, input.deadlineMs - Date.now())
             );
             if (reply.kind === 'error') throwWorkerReplyError(reply);
-            files = reply.files ?? {};
+            if (reply.kind !== 'snapshot' || reply.files === undefined)
+              throw new NotebookError('invalid_request');
+            files = reply.files;
           } catch (error) {
             input.signal.throwIfAborted();
             if (error instanceof NotebookError) throw error;
@@ -620,6 +643,12 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
         if (changes.length > NOTEBOOK_EDITING_LIMITS.changedFiles)
           throw new NotebookError('invalid_request');
         input.revalidate();
+        input.signal.throwIfAborted();
+        if (Date.now() >= input.deadlineMs) {
+          ended = true;
+          disposeWorker();
+          throw new NotebookError('invalid_request');
+        }
         if (!changes.length) {
           ended = true;
           disposeWorker();
