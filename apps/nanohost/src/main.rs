@@ -77,10 +77,14 @@ use sandbox_bridge::{
     RetainedExportResult,
 };
 
+/// The original attachment could not be selected. No resident received the body.
+const REFERENCE_IMPORT_BINDING_REFUSED: &str = "reference.import attachment binding refused";
+
 /// Identifies an import failure whose local owner permits typed settlement.
 fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> bool {
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
+            || error == REFERENCE_IMPORT_BINDING_REFUSED
             || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
 }
 
@@ -654,7 +658,9 @@ fn execute_effect_command(
                     string("backendSessionId")?,
                     string("packageSnapshotId")?,
                 ) != Some(incarnation_id)
-                || coordinator.prove_incarnation(incarnation_id, Some(generation)) != Ok(sandbox_id)
+                || !coordinator
+                    .prove_incarnation(incarnation_id, Some(generation))
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
             {
                 return Ok(ExecutedEffectResult::Json(
                     serde_json::json!({"failureCode": "effect_failed"}),
@@ -691,14 +697,14 @@ fn execute_effect_command(
                         .ok()
                 })
                 .flatten();
-            let Some(sandbox_id) = reference else {
+            let Some(sandbox) = reference else {
                 return Ok(ExecutedEffectResult::Json(serde_json::json!({
                     "accepted": false,
                     "integrationReady": false,
                     "state": "binding-conflict",
                 })));
             };
-            let sandbox_id = sandbox_id.to_owned();
+            let sandbox_id = sandbox.name.clone();
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 &sandbox_integration_binding_ref,
@@ -854,9 +860,11 @@ fn execute_effect_command(
                 string("backendSessionId")?,
                 string("packageSnapshotId")?,
             );
-            if !incarnation
-                .is_some_and(|id| coordinator.prove_incarnation(id, None) == Ok(sandbox_id))
-            {
+            if !incarnation.is_some_and(|id| {
+                coordinator
+                    .prove_incarnation(id, None)
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
+            }) {
                 return Ok(ExecutedEffectResult::Json(serde_json::json!({
                     "state": "refused", "reasonCode": "binding_conflict",
                 })));
@@ -899,9 +907,17 @@ fn execute_effect_command(
                 .file_data
                 .as_ref()
                 .ok_or("reference.import raw body missing")?;
+            let sandbox = coordinator
+                .prove_incarnation(
+                    &file_data.incarnation_id,
+                    Some(file_data.attachment_generation),
+                )
+                .map_err(|_| REFERENCE_IMPORT_BINDING_REFUSED)?
+                .clone();
             if let Some(metadata) = command.input.get("providerBinding") {
                 Ok(ExecutedEffectResult::Json(
                     coordinator.import_static_provider(
+                        &sandbox,
                         &command.request_id,
                         &file_data.relative_path,
                         &file_data.entry,
@@ -910,6 +926,7 @@ fn execute_effect_command(
                 ))
             } else {
                 let carriage = coordinator.import_reference(
+                    &sandbox,
                     &command.request_id,
                     &file_data.slot,
                     &file_data.relative_path,

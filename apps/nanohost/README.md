@@ -248,6 +248,8 @@ Gateway connection and health during cold supervisor initialization use the rema
 
 Private Harness classification uses the URI path independently of its query; forwarding preserves the complete path and query. The bridge refuses client Authorization, Integration binding and Harness binding headers before projecting its own Integration binding. Run the NanoCore-session module tests for the real in-process H2 projection and its existing positive controls.
 
+Every raw `reference.import` carries the canonical Sandbox incarnation and exact attachment generation. NanoHost checks the pair against the reserved resident and its native identity before file, credential or Provider delivery.
+
 Static credential carrier primitives live in `src/credential_carrier.rs` under the existing Epoch/Sandbox lifecycle. Private `sandbox.create.credentialBindings` carries the closed neutral declaration/plan/receipt, material reference/version/format, file target, read-only access and required protection. Image seeding precedes empty mount-point validation; root-derived tmpfs files add only a closed read-only source branch to the existing driver renderer. Private credential imports use sealed anonymous memory staging, never ordinary file staging, and verify actual label-bound Docker mount observations plus the installed helper's mounted view. Host-side rewrite retains the same source descriptor, inode and read-only bind; the caller coordinates readers and consumer reload, which the file receipt does not prove. Exact Sandbox absence or the complete prior-Epoch fence precedes strict unmount. This native foundation does not itself enable Core's runtime-file admission; that remains refused until the full authorized delivery and collection path is qualified.
 
 

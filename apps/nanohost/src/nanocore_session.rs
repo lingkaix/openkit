@@ -92,6 +92,8 @@ const RECEIPTS_REPORT_MAX: usize = 192 * 1024;
 const SLOT_HEADER: &str = "x-openkit-slot";
 const RELATIVE_PATH_HEADER: &str = "x-openkit-relative-path";
 const ENTRY_KIND_HEADER: &str = "x-openkit-entry-kind";
+const IMPORT_INCARNATION_HEADER: &str = "x-openkit-incarnation-id";
+const IMPORT_ATTACHMENT_GENERATION_HEADER: &str = "x-openkit-attachment-generation";
 const EXECUTABLE_HEADER: &str = "x-openkit-executable";
 const SHA256_HEADER: &str = "x-openkit-sha256";
 const BYTE_LENGTH_HEADER: &str = "x-openkit-byte-length";
@@ -452,6 +454,10 @@ pub struct PolledEffectCommand {
 
 /// Complete canonical metadata and verified content from one raw import response.
 pub struct RawImportEntry {
+    /// Canonical identity of the original Sandbox incarnation.
+    pub incarnation_id: String,
+    /// Original attachment generation of this incarnation.
+    pub attachment_generation: u64,
     /// Exact declared package slot.
     pub slot: String,
     /// Decoded normalized UTF-8 path relative to the declared slot.
@@ -2645,6 +2651,20 @@ async fn poll_reference_import(
     let mut provider_binding = None;
     let admitted = async {
         let headers = response.headers();
+        let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
+            .ok()
+            .filter(|value| crate::openshell_address::canonical_v7(value, "sbxi_"))
+            .ok_or_else(|| terminal("reference.import incarnation selector invalid"))?
+            .to_owned();
+        let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)
+            .map_err(|_| terminal("reference.import attachment generation invalid"))?;
+        let attachment_generation = generation
+            .parse::<u64>()
+            .ok()
+            .filter(|value| {
+                (1..=9_007_199_254_740_991).contains(value) && value.to_string() == generation
+            })
+            .ok_or_else(|| terminal("reference.import attachment generation invalid"))?;
         if required_header(headers, "content-type").map_err(terminal)? != FILE_CONTENT_TYPE {
             return Err(terminal("reference.import content type invalid"));
         }
@@ -2799,6 +2819,8 @@ async fn poll_reference_import(
             _ => return Err(terminal("reference.import entry kind invalid")),
         };
         Ok(RawImportEntry {
+            incarnation_id,
+            attachment_generation,
             slot,
             relative_path,
             entry,

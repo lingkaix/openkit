@@ -7259,6 +7259,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.attemptId,
       'reference.import',
       {
+        incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+        attachmentGeneration:
+          session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,
         entryKind: 'file',
         executable: false,
         slot: 'runtime-credential',
@@ -7378,6 +7381,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.attemptId,
       'reference.import',
       {
+        incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+        attachmentGeneration:
+          session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,
         entryKind: file.entryKind,
         relativePath: file.relativePath,
         sandboxId: session.sharedHarness.sandbox.sandboxId,
