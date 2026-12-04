@@ -36,6 +36,8 @@ Preparation for the control-store switch reuses synchronous deciding bodies on s
 
 This directory contains NanoCore's composition root and feature owners. `app.ts` mounts middleware and concrete feature registrars; complete product behavior belongs in the nearest cohesive route, runtime, storage, provider, policy, or workspace owner.
 
+The `local-ai/` guide documents the built-in local speech and LLM backend supervisor, pinned artifact admission, retained enablement, administrator operations, loopback route supply, and focused test entry point.
+
 App composes Attention recovery as an explicitly caught asynchronous projection. Pending Request publication awaits its isolated Attention observer only after the original request and Item commit. Enqueue acknowledgement precedes any send, and current source, recipient and channel admission repeats before transport. Boot joins the separate native incomplete-attempt reconciliation before recovery or listeners.
 
 ## Boundaries

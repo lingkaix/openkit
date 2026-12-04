@@ -366,7 +366,7 @@ Retain the exact failure and partial outcome. A fresh task may continue after re
 
 ### Diagnose Shared Network Sockets
 
-The selected OpenShell 0.0.99 release checks every process that holds an outbound socket. It refuses the connection when those processes have different policy identities. An identity includes the executable, verified ancestor chain and script information; matching executable names alone do not prove equality. This follows the [Worker Sandbox network boundary](https://github.com/lingkaix/openkit/blob/main/docs/specs/20260709-worker_sandbox_freedom_policy.md).
+The selected OpenShell 0.1.10 release checks every process that holds an outbound socket. It refuses the connection when those processes have different policy identities. An identity includes the executable, verified ancestor chain and script information; matching executable names alone do not prove equality. This follows the [Worker Sandbox network boundary](https://github.com/lingkaix/openkit/blob/main/docs/specs/20260709-worker_sandbox_freedom_policy.md).
 
 Keep each connection with its intended client. Preserve close-on-exec on network descriptors. Before a child changes its executable identity, close inherited network descriptors that the child does not own. Let that client open its own connection under the existing endpoint and binary grants. Do not disable identity checks or broaden grants to bypass mixed ownership.
 

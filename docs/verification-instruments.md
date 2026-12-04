@@ -157,3 +157,11 @@ The matrix is enumerated by executable checks; independent review decides only t
 ## Known Debt
 
 None.
+
+## Task Entry Index: Review A Kernel Unit
+
+Use this repository-controlled reading order; it adds no rule.
+
+1. Start with [AGENTS.md](../AGENTS.md), the [reviewer role](roles/reviewer.md), this instrument owner, and [Test Strategy](specs/20260529-test_strategy.md).
+2. Read [Doctrine](core/doctrine.md), [Fault Tolerance](core/fault-tolerance.md), [Sandbox](core/sandbox.md), and [Contract Evolution](core/contract-evolution.md) for the governing risk and compatibility boundaries.
+3. Read [Durable Execution And Control Store](specs/20261019-durable_execution_and_control_store.md), [Retained Format Register](specs/20261017-retained_format_register.md), the [policy-kernel guide](../packages/policy-kernel/README.md), and the [retrieval-kernel guide](../packages/retrieval-kernel/README.md) for the unit under review.
