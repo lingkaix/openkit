@@ -1448,11 +1448,8 @@ impl std::fmt::Display for OuterSessionFailure {
 }
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
-fn is_physical_epoch(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+pub(crate) fn is_physical_epoch(value: &str) -> bool {
+    crate::openshell_address::canonical_v7(value, "hepoch_")
 }
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
@@ -2287,6 +2284,7 @@ async fn poll_effect_command_once(
                 "credentialBindings",
                 "environment",
                 "imageDigest",
+                "incarnationId",
                 "leaseId",
                 "packageSnapshotId",
                 "policyIntent",
@@ -2294,14 +2292,26 @@ async fn poll_effect_command_once(
                 "sandboxId",
                 "storage",
             ],
-            RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => &[
+            RuntimeEffectKind::DeleteSandbox => &[
                 "backendSessionId",
+                "incarnationId",
+                "leaseId",
+                "packageSnapshotId",
+                "requestId",
+                "sandboxId",
+            ],
+            RuntimeEffectKind::CloseBridge => &[
+                "attachmentGeneration",
+                "backendSessionId",
+                "incarnationId",
                 "leaseId",
                 "packageSnapshotId",
                 "requestId",
                 "sandboxId",
             ],
             RuntimeEffectKind::OpenBridge => &[
+                "attachmentGeneration",
+                "incarnationId",
                 "requestId",
                 "sandboxBindingRef",
                 "sandboxIntegrationBindingRef",
@@ -2358,7 +2368,7 @@ async fn poll_effect_command_once(
             return Err(terminal("effect command contains forbidden field"));
         }
         if kind == RuntimeEffectKind::OpenBridge
-            && (object.len() != 3
+            && (object.len() != 5
                 || !object
                     .get("sandboxBindingRef")
                     .and_then(serde_json::Value::as_str)

@@ -144,7 +144,7 @@ impl ReceiptStore {
         context: &CredentialSelectionContext,
         epoch: &str,
     ) -> io::Result<Self> {
-        if !hex_id(epoch) {
+        if !crate::nanocore_session::is_physical_epoch(epoch) {
             return Err(invalid());
         }
         match DirBuilder::new().mode(0o700).create(root) {
@@ -177,7 +177,9 @@ impl ReceiptStore {
                     && identity.identity_id == context.identity_id
                     && identity.deployment_id == context.deployment_id
                     && hex_id(&identity.store_instance_id)
-                    && hex_id(&identity.current_physical_epoch)
+                    && crate::nanocore_session::is_physical_epoch(
+                        &identity.current_physical_epoch,
+                    )
                     && identity
                         .retired_in_current_epoch
                         .iter()
@@ -411,7 +413,7 @@ impl ReceiptStore {
             || next.identity_id != committed.identity_id
             || next.deployment_id != committed.deployment_id
             || next.store_instance_id != committed.store_instance_id
-            || !hex_id(&next.current_physical_epoch)
+            || !crate::nanocore_session::is_physical_epoch(&next.current_physical_epoch)
         {
             return Err(invalid());
         }
@@ -503,7 +505,7 @@ impl ReceiptStore {
             || record.operation != "sandbox.create"
             || record.identity_id != self.identity.identity_id
             || record.deployment_id != self.identity.deployment_id
-            || !hex_id(&record.origin_physical_epoch)
+            || !crate::nanocore_session::is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
             || !valid_id(&record.sandbox_id)
             || !valid_id(&record.storage_ref)

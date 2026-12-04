@@ -13,7 +13,7 @@ import {
   DOCKERFILE_INPUT_MAX_BYTES,
   WorkerCredentialBindingsSchema,
 } from '@openkit/config-schema';
-import { type ActorRef, ActorRefSchema } from '@openkit/protocol';
+import { type ActorRef, ActorRefSchema, isEntityId } from '@openkit/protocol';
 import {
   createPrivateTree,
   ensureCanonicalDirectoryAsync,
@@ -79,6 +79,8 @@ import {
 } from './nanohost-create-receipt.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import {
@@ -216,6 +218,7 @@ const SANDBOX_CREATE_INPUT_KEYS = [
   'credentialBindings',
   'environment',
   'imageDigest',
+  'incarnationId',
   'leaseId',
   'packageSnapshotId',
   'policyIntent',
@@ -1015,9 +1018,37 @@ export function createNanoHostSessionDispatch(
                     'packageSnapshotId',
                     'requestId',
                   ]
-                : ['backendSessionId', 'leaseId', 'packageSnapshotId', 'requestId', 'sandboxId'];
+                : [
+                    'backendSessionId',
+                    'incarnationId',
+                    'leaseId',
+                    'packageSnapshotId',
+                    'requestId',
+                    'sandboxId',
+                    ...(operation === 'bridge.close' ? ['attachmentGeneration'] : []),
+                  ];
           if (Object.keys(request.input).some((key) => !allowed.includes(key))) {
             throw effectTransportError(400, 'NanoHost effect command contains an unowned field.');
+          }
+          if (
+            operation === 'sandbox.create' ||
+            operation === 'sandbox.delete' ||
+            operation === 'bridge.close'
+          ) {
+            const { incarnationId, sandboxId, backendSessionId, attachmentGeneration } =
+              request.input;
+            if (
+              !isEntityId('sbxi', incarnationId) ||
+              typeof backendSessionId !== 'string' ||
+              nanoHostIncarnationIdFromBackendSessionId(backendSessionId) !== incarnationId ||
+              nanoHostSandboxId(incarnationId) !== sandboxId ||
+              (operation === 'bridge.close' &&
+                (typeof attachmentGeneration !== 'number' ||
+                  !Number.isSafeInteger(attachmentGeneration) ||
+                  attachmentGeneration <= 0))
+            ) {
+              throw effectTransportError(400, 'NanoHost Sandbox command scope is invalid.');
+            }
           }
           command = { ...request.input, requestId };
         }
@@ -2335,6 +2366,8 @@ function canDiscardCleanedDeleteResult(
     }
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
     return (
+      row.originPhysicalEpoch === result.originPhysicalEpoch &&
+      nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === result.incarnationId &&
       sandboxId === result.sandboxId &&
       createNanoHostEffectRequest(row, row.attemptId, 'sandbox.delete', {
         attemptId: row.attemptId,
@@ -2424,6 +2457,14 @@ async function settleNanoHostCorrelatedResult(
   const resultBody = Object.fromEntries(
     Object.entries(result).filter(([name]) => name !== 'requestId')
   );
+  if (operation === 'sandbox.delete' && resultBody.state === 'deleted') {
+    const readiness = readyPhysicalConnections.get(physicalConnection);
+    if (!readiness || requireCurrentReadiness(readiness) !== resultBody.observingPhysicalEpoch)
+      throw effectTransportError(
+        409,
+        'NanoHost stop proof observer does not match authenticated readiness.'
+      );
+  }
   const resultJson = JSON.stringify(resultBody);
   const pending = pendingEffects.get(operation);
   if (!pending) {
@@ -2644,7 +2685,8 @@ async function settleNanoHostCorrelatedResult(
     operation === 'sandbox.delete' &&
     pending.command &&
     (resultBody.sandboxId !== pending.command.sandboxId ||
-      typeof resultBody.sandboxId !== 'string' ||
+      resultBody.incarnationId !== pending.command.incarnationId ||
+      resultBody.originPhysicalEpoch !== pending.originPhysicalEpoch ||
       resultBody.state !== 'deleted')
   ) {
     throw effectTransportError(409, 'NanoHost delete result disagrees with its command.');
@@ -3687,13 +3729,19 @@ function requireBridgeOpenCommand(
   requestId: string
 ): Readonly<Record<string, unknown>> {
   if (
-    Object.keys(value).length !== 2 ||
+    Object.keys(value).length !== 4 ||
+    !isEntityId('sbxi', value.incarnationId) ||
+    typeof value.attachmentGeneration !== 'number' ||
+    !Number.isSafeInteger(value.attachmentGeneration) ||
+    value.attachmentGeneration <= 0 ||
     !Object.hasOwn(value, 'sandboxIntegrationBindingRef') ||
     !isSandboxBridgeBinding(value.sandboxBindingRef)
   ) {
     throw new Error('NanoHost bridge command contains an unowned field.');
   }
   return {
+    incarnationId: value.incarnationId,
+    attachmentGeneration: value.attachmentGeneration,
     sandboxBindingRef: value.sandboxBindingRef,
     sandboxIntegrationBindingRef: readBoundedIdentity(
       value.sandboxIntegrationBindingRef,
@@ -4931,7 +4979,26 @@ function readNanoHostEffectResult(
     case 'image.build':
       return resultFields(result, ['requestId', 'digest']);
     case 'sandbox.delete': {
-      const receipt = resultFields(result, ['requestId', 'sandboxId', 'state']);
+      const receipt = resultFields(result, [
+        'requestId',
+        'sandboxId',
+        'incarnationId',
+        'originPhysicalEpoch',
+        'observingPhysicalEpoch',
+        'proofKind',
+        'state',
+      ]);
+      if (
+        receipt.state !== 'deleted' ||
+        !isEntityId('sbxi', receipt.incarnationId) ||
+        receipt.sandboxId !== nanoHostSandboxId(receipt.incarnationId) ||
+        !isEntityId('hepoch', receipt.originPhysicalEpoch) ||
+        !isEntityId('hepoch', receipt.observingPhysicalEpoch) ||
+        (receipt.proofKind !== 'exact' && receipt.proofKind !== 'epoch-fenced') ||
+        (receipt.proofKind === 'exact') !==
+          (receipt.originPhysicalEpoch === receipt.observingPhysicalEpoch)
+      )
+        throw effectTransportError(409, 'NanoHost stop result has no valid physical proof scope.');
       const summary = NanoHostResourceSummarySchema.safeParse(result.resourceSummary);
       return summary.success ? { ...receipt, resourceSummary: summary.data } : receipt;
     }

@@ -341,8 +341,8 @@ function workerGovernanceContinuityDisposition(
 
 /** Mutable exact-backend lifecycle retained while one turn executes and cleans up. */
 interface WorkerTurnBackendLifecycle {
-  /** Pure physical identity used for every cleanup attempt. */
-  readonly identity: WorkerGovernanceBackendSessionIdentity;
+  /** Physical identity bound at the pre-effect publication boundary. */
+  identity: WorkerGovernanceBackendSessionIdentity;
   /** Durable Core lifecycle record when the turn is scheduler-owned. */
   session: WorkerBackendSessionRecord | null;
   /** Exact pending occurrence whose dispatch right the guarded final consumed. */
@@ -4310,10 +4310,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const launchCapabilities = backendCapabilities;
       const launchLifecycle = backendLifecycle;
       /** Publishes the execution binding only after the backend's final no-effect capacity guards. */
-      const publishMaterialization = async () => {
+      const publishMaterialization = async (identity?: WorkerGovernanceBackendSessionIdentity) => {
         preparedWorkerContext?.assertCurrentKnowledgeOverview();
         if (materializationPublished)
           throw new Error('Worker materialization publication may occur only once.');
+        if (identity) launchLifecycle.identity = identity;
         materializationPublished = true;
         // Recovery must have the exact initiating Item before its checkpoint names a Session.
         const userItem = recycle

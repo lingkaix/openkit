@@ -108,7 +108,7 @@ describe('NanoHost safe-sink App API schemas', () => {
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
-      physicalEpoch: '0123456789abcdef'.repeat(4),
+      physicalEpoch: 'hepoch_019af584-1234-7abc-8123-456789abcdef',
       observedAt: '2026-08-15T01:02:03.000Z',
     });
 
@@ -135,7 +135,7 @@ describe('NanoHost safe-sink App API schemas', () => {
     ).toThrow();
   });
 
-  it('requires an explicit nullable physical Epoch with exact lowercase SHA-256 syntax', () => {
+  it('requires an explicit nullable physical Epoch with exact canonical UUIDv7 syntax', () => {
     const observation = {
       identityId: 'integration_nanohost_primary',
       deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
@@ -145,7 +145,7 @@ describe('NanoHost safe-sink App API schemas', () => {
       freshEmpty: true,
       observedAt: '2026-08-15T01:02:03.000Z',
     };
-    const physicalEpoch = '0123456789abcdef'.repeat(4);
+    const physicalEpoch = 'hepoch_019af584-1234-7abc-8123-456789abcdef';
     expect(
       NanoHostRuntimeTargetStatusResponseSchema.parse({ ...observation, physicalEpoch })
     ).toEqual({ ...observation, physicalEpoch });
@@ -162,9 +162,9 @@ describe('NanoHost safe-sink App API schemas', () => {
       undefined,
       '',
       physicalEpoch.toUpperCase(),
-      'a'.repeat(63),
-      'a'.repeat(65),
-      'g'.repeat(64),
+      'a'.repeat(64),
+      physicalEpoch.replace('-7abc-', '-4abc-'),
+      physicalEpoch.replace('hepoch_', 'sbxi_'),
       'pre-witness',
       1,
       {},

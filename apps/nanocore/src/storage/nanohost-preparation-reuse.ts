@@ -18,12 +18,12 @@ import {
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalSettlement } from '../runtime/execution-step-journal.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
+
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from '../runtime/nanohost-compatibility.js';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { deriveNanoHostAgentSessionCompatibilityKey } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
@@ -203,7 +203,8 @@ export function readUntouchedNanoHostPreparation(
       h.schema_version AS harnessVersion,
       b.native_handle_digest AS digest, b.agent_session_compatibility_key AS agentKey,
       h.harness_compatibility_key AS harnessKey, h.harness_binding_ref AS harnessBindingRef,
-      s.sandbox_binding_ref AS bindingRef, s.sandbox_compatibility_key AS sandboxKey
+      s.sandbox_binding_ref AS bindingRef, s.sandbox_compatibility_key AS sandboxKey,
+      s.sandbox_runtime_id AS incarnationId
     FROM agent_session_runtime_bindings b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -229,6 +230,7 @@ export function readUntouchedNanoHostPreparation(
         agentKey: string;
         harnessKey: string;
         sandboxKey: string;
+        incarnationId: string;
         bindingRef: string;
         harnessBindingRef: string;
       }
@@ -251,8 +253,8 @@ export function readUntouchedNanoHostPreparation(
       }) ||
     resident.harnessKey !== nanoHostHarnessCompatibilityKey(pkg) ||
     resident.sandboxKey !== nanoHostSandboxCompatibilityKey(pkg) ||
-    nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) !==
-      nanoHostSandboxId(resident.sandboxKey) ||
+    nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) !==
+      resident.incarnationId ||
     native
       .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
         UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
@@ -286,8 +288,8 @@ export function readUntouchedNanoHostPreparation(
     predecessor.runtimeTargetId !== session.runtimeTargetId ||
     predecessor.deploymentId !== session.deploymentId ||
     predecessor.originPhysicalEpoch !== session.originPhysicalEpoch ||
-    nanoHostSandboxIdFromBackendSessionId(predecessor.backendSessionId) !==
-      nanoHostSandboxId(resident.sandboxKey) ||
+    nanoHostIncarnationIdFromBackendSessionId(predecessor.backendSessionId) !==
+      resident.incarnationId ||
     !lease.attempt.fenceRef ||
     !verifyNanoHostTerminalDrainAndRevocation(native, lease)
   )
