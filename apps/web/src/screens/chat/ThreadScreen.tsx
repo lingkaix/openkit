@@ -250,6 +250,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           ],
         }
       : undefined;
+  const submissionFailureKind =
+    submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
   const cancelledRequestId =
     submission?.status === 'error' &&
     submission.variables?.draft.targetRef === 'internal-role:assistant' &&
@@ -394,8 +396,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
             : undefined;
 
   async function submitConversation(draft: ComposerDraft) {
-    const result = send.mutateAsync({ workspaceId: workspaceId ?? '', threadId, draft });
-    navigate(location.pathname, { replace: true, state: { submissionRequestId: draft.requestId } });
+    const original = submission?.variables?.draft;
+    const exactDraft =
+      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId
+        ? original
+        : draft;
+    const result = send.mutateAsync({
+      workspaceId: workspaceId ?? '',
+      threadId,
+      draft: exactDraft,
+    });
+    navigate(location.pathname, {
+      replace: true,
+      state: { submissionRequestId: exactDraft.requestId },
+    });
     await result;
   }
 
@@ -811,6 +825,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       ?.reasoningEffort
                   }
                   cancelledRequestId={cancelledRequestId}
+                  frozenRequestId={
+                    submissionFailureKind === 'unknown'
+                      ? submission?.variables?.draft.requestId
+                      : undefined
+                  }
                   completedRequestId={
                     submission?.status === 'success'
                       ? submission.variables?.draft.requestId

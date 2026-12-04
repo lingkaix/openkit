@@ -47,9 +47,11 @@ export function SendFailure({
             {timelineCopy.retry}
           </button>
         ) : null}
-        <button type="button" className="underline" onClick={onEdit}>
-          {timelineCopy.editDraft}
-        </button>
+        {kind !== 'unknown' ? (
+          <button type="button" className="underline" onClick={onEdit}>
+            {timelineCopy.editDraft}
+          </button>
+        ) : null}
       </div>
     </div>
   );

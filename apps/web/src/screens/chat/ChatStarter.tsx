@@ -22,8 +22,9 @@ import {
   useSendTurn,
   useWorkspaces,
 } from './data';
-import { privateContextPermissionDeniedCopy } from './timeline/degraded';
+import { classifySendFailure, privateContextPermissionDeniedCopy } from './timeline/degraded';
 import { composerDraftKey } from './timeline/draft-undo';
+import { SendFailure } from './timeline/SendState';
 import { composerVoice } from './voice';
 
 /**
@@ -50,13 +51,23 @@ export function ChatStarter() {
   const mounted = useRef(true);
   const workerEnvironments = useComposerWorkerEnvironments(workspaceId, null);
   const client = useCoreClient();
-  const [routeError, setRouteError] = useState<string | null>(null);
-  const pendingRoute = useRef<{
+  const [startPending, setStartPending] = useState(false);
+  const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
+  const startInFlight = useRef(false);
+  const [routeFailure, setRouteFailure] = useState<{
+    workspaceId: string;
+    requestId: string;
     receivingWorkspaceId: string;
     receivingThreadId: string;
+    message: string;
+  } | null>(null);
+  const [commandFailure, setCommandFailure] = useState<{
+    workspaceId: string;
+    draft: ComposerDraft;
+    error: unknown;
+    stage: 'create' | 'submit';
   } | null>(null);
   const { failed: disconnected, retry: retryConnection } = useConnection();
-  const createOwner = create.variables?.workspaceId === workspaceId;
   const starterRefusalCopy =
     create.isSuccess &&
     send.isError &&
@@ -83,19 +94,41 @@ export function ChatStarter() {
    *
    * @param draft - The exact first-message request retained for visible retry.
    */
-  async function openReceivingThread(receivingWorkspaceId: string, receivingThreadId: string) {
-    const listed = await client.operations['conversation.navigation']({
-      workspaceId: receivingWorkspaceId,
-    });
-    if (!mounted.current || currentWorkspace.current !== workspaceId) return false;
+  async function openReceivingThread(
+    receivingWorkspaceId: string,
+    receivingThreadId: string,
+    requestId: string,
+    originWorkspaceId: string
+  ) {
+    let listed: Awaited<ReturnType<(typeof client.operations)['conversation.navigation']>>;
+    try {
+      listed = await client.operations['conversation.navigation']({
+        workspaceId: receivingWorkspaceId,
+      });
+    } catch (error) {
+      if (!mounted.current || currentWorkspace.current !== originWorkspaceId) return false;
+      setRouteFailure({
+        workspaceId: originWorkspaceId,
+        requestId,
+        receivingWorkspaceId,
+        receivingThreadId,
+        message: "OpenKit couldn't open that conversation. Try again.",
+      });
+      throw error;
+    }
+    if (!mounted.current || currentWorkspace.current !== originWorkspaceId) return false;
     const item = listed.items.find((row) => row.thread.id === receivingThreadId);
     if (!item) {
-      pendingRoute.current = { receivingWorkspaceId, receivingThreadId };
-      setRouteError('The server did not classify that thread.');
+      setRouteFailure({
+        workspaceId: originWorkspaceId,
+        requestId,
+        receivingWorkspaceId,
+        receivingThreadId,
+        message: 'The server did not classify that thread.',
+      });
       throw new Error('The server did not classify that thread.');
     }
-    pendingRoute.current = null;
-    setRouteError(null);
+    setRouteFailure(null);
     navigate(threadPath(receivingWorkspaceId, receivingThreadId), {
       state: threadRouteState(item.activity),
     });
@@ -103,42 +136,103 @@ export function ChatStarter() {
   }
 
   async function retryClassification() {
-    const pending = pendingRoute.current;
-    if (!pending) return;
+    const pending = routeFailure;
+    if (!pending || pending.workspaceId !== workspaceId) return;
     try {
-      await openReceivingThread(pending.receivingWorkspaceId, pending.receivingThreadId);
+      await openReceivingThread(
+        pending.receivingWorkspaceId,
+        pending.receivingThreadId,
+        pending.requestId,
+        pending.workspaceId
+      );
     } catch {
       // The classification error stays visible. This retry does not submit again.
     }
   }
 
-  async function start(draft: ComposerDraft) {
+  function recordCommandFailure(
+    origin: string,
+    draft: ComposerDraft,
+    error: unknown,
+    stage: 'create' | 'submit'
+  ) {
+    if (!mounted.current || currentWorkspace.current !== origin) return;
+    setCommandFailure({ workspaceId: origin, draft, error, stage });
+  }
+
+  async function startAdmitted(draft: ComposerDraft) {
     if (!workspaceId) return;
+    const original = commandFailure?.draft;
+    const exactDraft =
+      commandFailure?.workspaceId === workspaceId &&
+      classifySendFailure(commandFailure.error) === 'unknown' &&
+      original?.requestId === draft.requestId
+        ? original
+        : draft;
+    const origin = workspaceId;
     // A missing or failed navigation read is not proof that the Workspace has no Assistant.
     if (!navigation.isSuccess) {
       throw new Error('Assistant navigation is not ready.');
     }
+    setCommandFailure(null);
     // The origin always comes from Core: a private thread.create opens the caller's Assistant
     // Timeline (the existing one, or a new one). Navigation rows never pick it. A shared chat row
     // is refused (assistant_timeline_required), and a newer private Knowledge Manager Thread is
     // also a private chat row but another entry path (thread_entry_path_mismatch).
-    const thread = await create.mutateAsync({ workspaceId, draft });
+    const thread = await create
+      .mutateAsync({ workspaceId: origin, draft: exactDraft })
+      .catch((error) => {
+        recordCommandFailure(origin, exactDraft, error, 'create');
+        throw error;
+      });
     if ((navigation.data ?? []).some((row) => row.thread.id === thread.id)) {
       // A listed Timeline: follow wherever Core accepted the request.
-      const response = await send.mutateAsync({ workspaceId, threadId: thread.id, draft });
-      if (!mounted.current || currentWorkspace.current !== workspaceId) return;
-      await openReceivingThread(response.receivingWorkspaceId, response.receivingThreadId);
+      const response = await send
+        .mutateAsync({ workspaceId: origin, threadId: thread.id, draft: exactDraft })
+        .catch((error) => {
+          recordCommandFailure(origin, exactDraft, error, 'submit');
+          throw error;
+        });
+      if (!mounted.current || currentWorkspace.current !== origin) return;
+      await openReceivingThread(
+        response.receivingWorkspaceId,
+        response.receivingThreadId,
+        exactDraft.requestId,
+        origin
+      );
       return;
     }
     // A Timeline that is not listed yet: open it now and show the submission there.
-    const submission = send.mutateAsync({ workspaceId, threadId: thread.id, draft });
-    if (mounted.current && currentWorkspace.current === workspaceId) {
-      navigate(threadPath(workspaceId, thread.id), {
-        state: { submissionRequestId: draft.requestId, threadActivity: 'chat' },
+    const submission = send.mutateAsync({
+      workspaceId: origin,
+      threadId: thread.id,
+      draft: exactDraft,
+    });
+    if (mounted.current && currentWorkspace.current === origin) {
+      navigate(threadPath(origin, thread.id), {
+        state: { submissionRequestId: exactDraft.requestId, threadActivity: 'chat' },
       });
     }
     // Keep failure observable through the mutation cache after this Composer unmounts.
     await submission;
+  }
+
+  async function start(draft: ComposerDraft) {
+    if (startInFlight.current) return;
+    startInFlight.current = true;
+    const unknownRetry =
+      commandFailure?.workspaceId === workspaceId &&
+      classifySendFailure(commandFailure.error) === 'unknown' &&
+      commandFailure.draft.requestId === draft.requestId;
+    if (unknownRetry) setRetryRequestId(draft.requestId);
+    setStartPending(true);
+    try {
+      await startAdmitted(draft);
+    } finally {
+      startInFlight.current = false;
+      if (unknownRetry) setRetryRequestId(null);
+      if (mounted.current) setStartPending(false);
+    }
   }
 
   return (
@@ -150,15 +244,26 @@ export function ChatStarter() {
         </p>
       </div>
 
-      {starterRefusalCopy ? <InlineAlert message={starterRefusalCopy} /> : null}
-      {createOwner && create.isError ? (
-        <InlineAlert
-          message="Couldn't start that chat. Try again."
-          onRetry={() => create.reset()}
-        />
+      {starterRefusalCopy ? (
+        <InlineAlert message={starterRefusalCopy} />
+      ) : commandFailure?.workspaceId === workspaceId ? (
+        commandFailure.stage === 'create' &&
+        classifySendFailure(commandFailure.error) !== 'unknown' ? (
+          <InlineAlert
+            message="Couldn't start that chat. Try again."
+            onRetry={() => void start(commandFailure.draft)}
+          />
+        ) : (
+          <SendFailure
+            error={commandFailure.error}
+            requestId={commandFailure.draft.requestId}
+            onRetry={() => void start(commandFailure.draft)}
+            onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
+          />
+        )
       ) : null}
-      {routeError ? (
-        <InlineAlert message={routeError} onRetry={() => void retryClassification()} />
+      {routeFailure?.workspaceId === workspaceId ? (
+        <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
       ) : null}
 
       <Composer
@@ -190,6 +295,14 @@ export function ChatStarter() {
               ? "Couldn't load conversation agents."
               : undefined
         }
+        frozenRequestId={
+          commandFailure?.workspaceId === workspaceId &&
+          classifySendFailure(commandFailure.error) === 'unknown'
+            ? commandFailure.draft.requestId
+            : (retryRequestId ??
+              (routeFailure?.workspaceId === workspaceId ? routeFailure.requestId : undefined))
+        }
+        isSubmitting={startPending}
         voice={composerVoice({
           client,
           workspaceId,

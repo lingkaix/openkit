@@ -158,6 +158,8 @@ export interface ComposerProps {
   completedRequestId?: string;
   /** The next explicit Send starts a new attempt only for this definitively cancelled request. */
   cancelledRequestId?: string;
+  /** Exact request whose draft must not mutate while Web recovers its outcome or route. */
+  frozenRequestId?: string;
   placeholder?: string;
   disabledReason?: string;
   targetCatalog?: ConversationTargetCatalog | null;
@@ -218,6 +220,7 @@ export function Composer({
   isSubmitting = false,
   completedRequestId,
   cancelledRequestId,
+  frozenRequestId,
   placeholder = 'Describe what you need — from a quick question to a whole project',
   disabledReason,
   targetCatalog,
@@ -307,6 +310,7 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const restoreMessageFocus = useRef(false);
   const confirmingFileHandoff = useRef(false);
+  const frozenRequest = frozenRequestId !== undefined && frozenRequestId === requestId;
   const disabled = Boolean(disabledReason) || isSubmitting || pending || fileHandoff !== null;
 
   function dismissFileHandoff() {
@@ -497,6 +501,7 @@ export function Composer({
   }, [value]);
 
   function selectTarget(nextTargetRef: string) {
+    if (frozenRequest) return;
     noteReplacementDraft();
     const nextTarget = targetCatalog?.targets.find((target) => target.targetRef === nextTargetRef);
     setTargetRef(nextTargetRef);
@@ -511,6 +516,7 @@ export function Composer({
 
   /** Reprojects the Thread preference for an explicitly selected logical model. */
   function selectModel(nextModelId: string) {
+    if (frozenRequest) return;
     noteReplacementDraft();
     setLogicalModelId(nextModelId);
     setEffortChoice(null);
@@ -652,7 +658,7 @@ export function Composer({
         value={value}
         // A submission in flight only locks the text. Disabling the focused field would drop focus
         // to the page (and on a phone close the keyboard) on every Send.
-        disabled={Boolean(disabledReason) || fileHandoff !== null}
+        disabled={Boolean(disabledReason) || fileHandoff !== null || frozenRequest}
         readOnly={isSubmitting || pending || steerPending}
         onChange={(event) => {
           noteReplacementDraft();
@@ -668,6 +674,7 @@ export function Composer({
       {!isSubmitting &&
       !pending &&
       !steerPending &&
+      !frozenRequest &&
       fileHandoff === null &&
       (value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0) ? (
         <button
@@ -700,7 +707,7 @@ export function Composer({
             <button
               key={`${artifact.id}:${artifact.version}`}
               type="button"
-              disabled={disabled}
+              disabled={disabled || frozenRequest}
               onClick={() => {
                 noteReplacementDraft();
                 setSelectedArtifacts((current) =>
@@ -722,7 +729,7 @@ export function Composer({
               // biome-ignore lint/suspicious/noArrayIndexKey: duplicate files retain distinct positions in the ordered draft.
               key={ordinal}
               type="button"
-              isDisabled={disabled}
+              isDisabled={disabled || frozenRequest}
               onPress={() => {
                 noteReplacementDraft();
                 setFiles((current) => current.filter((_, index) => index !== ordinal));
@@ -740,7 +747,7 @@ export function Composer({
           <AriaButton
             type="button"
             aria-label="Add artifact or upload attachment"
-            isDisabled={disabled}
+            isDisabled={disabled || frozenRequest}
             className="flex size-11 min-h-11 min-w-11 items-center justify-center rounded-full text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:text-disabled-fg"
           >
             <Icon name="add" />
@@ -783,7 +790,7 @@ export function Composer({
                     type="file"
                     aria-label="Attach files"
                     tabIndex={-1}
-                    disabled={disabled}
+                    disabled={disabled || frozenRequest}
                     multiple
                     className="sr-only"
                     onChange={(event) => {
@@ -792,7 +799,7 @@ export function Composer({
                   />
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={disabled || frozenRequest}
                     onClick={() => fileInputRef.current?.click()}
                     className="mt-1 w-full rounded-ok border-t border-separator px-2 py-2 text-left text-sm font-medium text-accent-content outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
@@ -863,14 +870,14 @@ export function Composer({
                   ]
             }
             onChange={(level) => {
-              if (!effortLevels.length) return;
+              if (!effortLevels.length || frozenRequest) return;
               noteReplacementDraft();
               setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
               setEffortSubmitted(false);
             }}
           />
         </div>
-        {voice ? (
+        {voice && !frozenRequest ? (
           <VoiceInputControl
             transcribe={voice.transcribe}
             unavailableReason={voice.unavailableReason}

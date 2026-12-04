@@ -263,6 +263,7 @@ interface ClientOptions {
   goalCreate?: ReturnType<typeof vi.fn>;
   goal?: ReturnType<typeof goalView>;
   workerEnvironments?: ReturnType<typeof sharedEnvironment>[];
+  workerEnvironmentList?: ReturnType<typeof vi.fn>;
 }
 
 /** Builds the minimal Core Client used by the routed shell, lists, dialogs, and timelines. */
@@ -321,9 +322,9 @@ function makeClient(options: ClientOptions = {}): CoreClient {
           (options.targets ?? targetCatalog()) as ReturnType<typeof targetCatalog>
         ),
       'task.start': vi.fn(),
-      'worker-environment.list': vi
-        .fn()
-        .mockResolvedValue({ items: options.workerEnvironments ?? [], nextCursor: null }),
+      'worker-environment.list':
+        options.workerEnvironmentList ??
+        vi.fn().mockResolvedValue({ items: options.workerEnvironments ?? [], nextCursor: null }),
       'worker-environment.select': vi.fn().mockImplementation(async ({ storageRef }) => ({
         selected:
           (options.workerEnvironments ?? []).find(
@@ -464,6 +465,289 @@ describe('P3 Assistant composer', () => {
     expect(screen.queryByRole('combobox', { name: /Conversation agent/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Sandbox/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('combobox', { name: /Sandbox/ })).not.toBeInTheDocument();
+  });
+
+  it('freezes an uncertain Thread send and checks it with the same request after reconnect', async () => {
+    const user = userEvent.setup();
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValue(
+        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+      );
+    renderAt(
+      `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`,
+      makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        submitConversation,
+      })
+    );
+
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Check this after reconnecting');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "We couldn't confirm OpenKit received this. Check."
+    );
+    expect(input).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Check' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    const first = submitConversation.mock.calls[0]?.[0];
+    const retry = submitConversation.mock.calls[1]?.[0];
+    expect(retry).toEqual(
+      expect.objectContaining({
+        input: first.input,
+        targetRef: first.targetRef,
+        requestId: first.requestId,
+      })
+    );
+    await waitFor(() => expect(input).toHaveValue(''));
+  });
+
+  it('shows an uncertain starter send and checks it with the same request after reconnect', async () => {
+    const user = userEvent.setup();
+    const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValue(
+        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+      );
+    renderAt(
+      '/new',
+      makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        createThread,
+        submitConversation,
+      })
+    );
+
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Start this after reconnecting');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "We couldn't confirm OpenKit received this. Check."
+    );
+    expect(input).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Check' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    const first = submitConversation.mock.calls[0]?.[0];
+    const retry = submitConversation.mock.calls[1]?.[0];
+    expect(retry).toEqual(
+      expect.objectContaining({
+        input: first.input,
+        targetRef: first.targetRef,
+        requestId: first.requestId,
+      })
+    );
+    expect(createThread.mock.calls.length).toBeGreaterThan(0);
+    for (const call of createThread.mock.calls) {
+      expect(call[0].requestId).toBe(first.requestId);
+    }
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location')).toHaveTextContent(
+        `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+      )
+    );
+  });
+
+  it.each([1024, 390])(
+    'keeps the starter draft locked while its exact Check is pending at %dpx',
+    async (width) => {
+      setViewportWidth(width);
+      const user = userEvent.setup();
+      let resolveRetry!: (value: ReturnType<typeof chatResponse>) => void;
+      const createThread = vi
+        .fn()
+        .mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+      const submitConversation = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockImplementationOnce(
+          () =>
+            new Promise<ReturnType<typeof chatResponse>>((resolve) => {
+              resolveRetry = resolve;
+            })
+        );
+      renderAt(
+        '/new',
+        makeClient({
+          navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+          createThread,
+          submitConversation,
+        })
+      );
+
+      const input = await screen.findByRole('textbox', { name: 'Message' });
+      await user.type(input, 'Original send');
+      await user.click(screen.getByRole('button', { name: 'Send message' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        "We couldn't confirm OpenKit received this. Check."
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Check' }));
+      await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+
+      await user.type(input, ' additional unsent text');
+      expect(input).toHaveValue('Original send');
+      expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+
+      resolveRetry(
+        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+      );
+      await waitFor(() =>
+        expect(screen.getByLabelText('Location')).toHaveTextContent(
+          `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+        )
+      );
+      expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
+    }
+  );
+
+  it.each([1024, 390])(
+    'keeps dictated text out of the frozen starter draft during Check at %dpx',
+    async (width) => {
+      setViewportWidth(width);
+      const savedMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+      const getUserMedia = vi.fn().mockResolvedValue({
+        getTracks: () => [{ addEventListener: () => undefined, stop: () => undefined }],
+      });
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia },
+      });
+      vi.stubGlobal(
+        'MediaRecorder',
+        class {
+          static isTypeSupported(mime: string) {
+            return mime === 'audio/webm;codecs=opus';
+          }
+          state = 'inactive';
+          ondataavailable?: (event: { data: Blob }) => void;
+          onstop?: () => void;
+          start() {
+            this.state = 'recording';
+          }
+          stop() {
+            this.state = 'inactive';
+            this.ondataavailable?.({
+              data: new Blob(['synthetic clip'], { type: 'audio/webm;codecs=opus' }),
+            });
+            this.onstop?.();
+          }
+        }
+      );
+      const user = userEvent.setup();
+      const response = chatResponse(
+        ASSISTANT_THREAD_ID,
+        ASSISTANT_THREAD_ID,
+        ASSISTANT_TARGET.targetRef
+      );
+      let resolveRetry!: (value: typeof response) => void;
+      const retryPromise = new Promise<typeof response>((resolve) => {
+        resolveRetry = resolve;
+      });
+      const submitConversation = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockImplementationOnce(() => retryPromise);
+      const transcribe = vi.fn().mockResolvedValue({ text: 'additional dictated text' });
+      const client = makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        targets: { ...targetCatalog(), transcription: { available: true } },
+        createThread: vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant')),
+        submitConversation,
+      });
+      renderAt('/new', {
+        ...client,
+        operations: { ...client.operations, 'composer.transcribe': transcribe },
+      });
+      try {
+        const input = await screen.findByRole('textbox', { name: 'Message' });
+        expect(await screen.findByRole('button', { name: 'Voice input' })).toBeEnabled();
+        await user.type(input, 'Original send');
+        await user.click(screen.getByRole('button', { name: 'Send message' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          "We couldn't confirm OpenKit received this. Check."
+        );
+        expect(screen.queryByRole('button', { name: 'Voice input' })).not.toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: 'Check' }));
+        await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+        expect(submitConversation.mock.calls[1]?.[0]).toEqual(
+          submitConversation.mock.calls[0]?.[0]
+        );
+        const voice = screen.queryByRole<HTMLButtonElement>('button', { name: 'Voice input' });
+        if (voice && !voice.disabled) {
+          await user.click(voice);
+          await user.click(await screen.findByRole('button', { name: 'Stop voice input' }));
+          await waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1));
+          await screen.findByRole('button', { name: 'Voice input' });
+        }
+        const duringCheck = (input as HTMLTextAreaElement).value;
+        await act(async () => resolveRetry(response));
+        await waitFor(() =>
+          expect(screen.getByLabelText('Location')).toHaveTextContent(
+            `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+          )
+        );
+        expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
+        expect(duringCheck).toBe('Original send');
+      } finally {
+        await act(async () => resolveRetry(response));
+        if (savedMediaDevices) Object.defineProperty(navigator, 'mediaDevices', savedMediaDevices);
+        else Reflect.deleteProperty(navigator, 'mediaDevices');
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+
+  it('retries only the route read when the accepted starter send disconnects while opening', async () => {
+    const user = userEvent.setup();
+    let failedRouteRead = false;
+    const navigationOperation = vi.fn().mockImplementation(async (input: { limit?: number }) => {
+      if (input.limit === undefined && !failedRouteRead) {
+        failedRouteRead = true;
+        throw new TypeError('fetch failed');
+      }
+      return { items: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')] };
+    });
+    const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+    const submitConversation = vi
+      .fn()
+      .mockResolvedValue(
+        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+      );
+    renderAt('/new', makeClient({ createThread, submitConversation, navigationOperation }));
+
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Open this answer');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+
+    await screen.findByText("OpenKit couldn't open that conversation. Try again.");
+    expect(input).toBeDisabled();
+    const alert = screen
+      .getByText("OpenKit couldn't open that conversation. Try again.")
+      .closest('[role="alert"]');
+    expect(alert).not.toBeNull();
+    await user.click(within(alert as HTMLElement).getByRole('button', { name: 'Try again' }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location')).toHaveTextContent(
+        `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+      )
+    );
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    expect(createThread).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -635,6 +919,117 @@ describe('P3 New Task dialog', () => {
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
     expect(within(dialog).getByRole('textbox', { name: 'Brief' })).toHaveValue('Keep this brief');
     expect(dialog).toBeVisible();
+  });
+
+  it('freezes an uncertain New Task start and checks it with the same request after reconnect', async () => {
+    const user = userEvent.setup();
+    const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        createThread,
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    const brief = within(dialog).getByRole('textbox', { name: 'Brief' });
+    await user.type(brief, 'Start this after reconnecting');
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      "We couldn't confirm OpenKit received this. Check."
+    );
+    expect(brief).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Check' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    const first = submitConversation.mock.calls[0]?.[0];
+    const retry = submitConversation.mock.calls[1]?.[0];
+    expect(retry).toEqual(
+      expect.objectContaining({
+        input: first.input,
+        targetRef: first.targetRef,
+        requestId: first.requestId,
+      })
+    );
+    expect(createThread).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location')).toHaveTextContent(
+        `/w/${WORKSPACE_ID}/t/${RECEIVING_THREAD_ID}`
+      )
+    );
+  });
+
+  it('checks an uncertain New Task with the original Sandbox revision after reconnect refresh', async () => {
+    const user = userEvent.setup();
+    const shared = sharedEnvironment();
+    const environmentItems = [shared];
+    const workerEnvironmentList = vi
+      .fn()
+      .mockImplementation(async () => ({ items: environmentItems, nextCursor: null }));
+    const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        createThread,
+        submitConversation,
+        threads: [threadRecord(SHARED_SOURCE_THREAD_ID, 'Shared export work')],
+        workerEnvironments: environmentItems,
+        workerEnvironmentList,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.click(within(dialog).getByRole('button', { name: /Sandbox/ }));
+    const sharedOption = await waitFor(() => {
+      const found = screen
+        .getAllByRole('option')
+        .find((option) => !/^Fresh\b/.test(option.textContent?.trim() ?? ''));
+      expect(found).toBeDefined();
+      return found!;
+    });
+    await user.click(sharedOption);
+    await user.type(
+      within(dialog).getByRole('textbox', { name: 'Brief' }),
+      'Keep the exact Sandbox'
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      "We couldn't confirm OpenKit received this. Check."
+    );
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
+    const first = submitConversation.mock.calls[0]?.[0];
+    expect(first.workerStorageChoice).toMatchObject({ expectedRevision: 4 });
+
+    environmentItems[0] = { ...shared, revision: 5 };
+    window.dispatchEvent(new Event('offline'));
+    window.dispatchEvent(new Event('online'));
+    await waitFor(() => expect(workerEnvironmentList).toHaveBeenCalledTimes(2));
+
+    await user.click(within(dialog).getByRole('button', { name: 'Check' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    const retry = submitConversation.mock.calls[1]?.[0];
+    expect(retry).toEqual(first);
+    expect(retry.workerStorageChoice).toMatchObject({ expectedRevision: 4 });
   });
 
   it('shows no Shard, host path, credential, or AgentSession', async () => {
