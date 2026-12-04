@@ -1,7 +1,17 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, constants, existsSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readCanonicalTextFile } from '@openkit/storage';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 
@@ -109,6 +119,9 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     if (attempt.status !== 0) {
       throw new Error(`NanoCore data-root kernel locking failed (flock exit ${attempt.status}).`);
     }
+    if (!sameDirectoryInode(fd, dirname(lockPath))) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
     const stale = existsSync(lockPath);
     const staleHolder = stale ? readLockRecord(lockPath) : null;
     const now = input.now ?? (() => new Date().toISOString());
@@ -120,11 +133,12 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
       createdAt: now(),
       updatedAt: now(),
     };
-    writeLockRecord(lockPath, record);
+    const recordPath = join(descriptorDirectoryPath(fd), LOCK_FILE_NAME);
+    writeLockRecord(recordPath, record);
 
     const heartbeat = setInterval(() => {
       try {
-        writeLockRecord(lockPath, { ...record, updatedAt: now() });
+        writeLockRecord(recordPath, { ...record, updatedAt: now() });
       } catch (error) {
         // Kernel ownership stays held; the last record simply ages for the next acquirer.
         clearInterval(heartbeat);
@@ -137,8 +151,12 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     const close = () => {
       clearInterval(heartbeat);
       try {
-        // The runtime directory inode stays fixed; only diagnostic metadata is removed.
-        unlinkSync(lockPath);
+        const lockPath = recordPath;
+        const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+        const current = entry ? readLockRecord(lockPath) : null;
+        if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
+          unlinkSync(lockPath);
+        }
       } finally {
         closeSync(fd);
       }
@@ -186,6 +204,54 @@ export function releaseReplacedDataRootLock(lock: DataRootLock): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+}
+
+/** Returns metadata for an existing directory path, treating a missing or non-directory parent as absent. */
+function statDirectoryIfPresent(path: string) {
+  try {
+    return statSync(path, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
+/** Returns true when the open descriptor still names the live directory at path. */
+function sameDirectoryInode(fd: number, path: string): boolean {
+  const locked = fstatSync(fd, { bigint: true });
+  const live = statDirectoryIfPresent(path);
+  return live?.isDirectory() === true && live.dev === locked.dev && live.ino === locked.ino;
+}
+
+/** Returns a kernel descriptor path for the open directory, independent of later renames. */
+function descriptorDirectoryPath(fd: number): string {
+  const expected = fstatSync(fd, { bigint: true });
+  for (const root of ['/proc/self/fd', '/dev/fd']) {
+    const path = join(root, String(fd));
+    try {
+      const actual = statSync(path, { bigint: true });
+      if (actual.isDirectory() && actual.dev === expected.dev && actual.ino === expected.ino) {
+        return path;
+      }
+    } catch {
+      /* Another supported descriptor namespace can still provide the primitive. */
+    }
+  }
+  throw new Error('NanoCore data-root lock descriptor path is unavailable.');
+}
+
+/** Returns true when metadata carries the stable identity written by this acquisition. */
+function isSameLockRecord(candidate: unknown, record: DataRootLockRecord): boolean {
+  if (typeof candidate !== 'object' || candidate === null) return false;
+  const current = candidate as Partial<DataRootLockRecord>;
+  return (
+    current.schemaVersion === record.schemaVersion &&
+    current.bootId === record.bootId &&
+    current.pid === record.pid &&
+    current.hostname === record.hostname &&
+    current.createdAt === record.createdAt
+  );
 }
 
 /**
