@@ -78,14 +78,13 @@ test('contains long conversation previews and keeps the next row clickable', asy
   await next.click({ timeout: 2000 });
   await expect(page).toHaveURL(new RegExp(`/w/[^/]+/t/${threadIds[1]}$`));
 
-  // Below 800px the sidebar is replaced by the phone row; the Goal list is under Work.
+  // Below 800px the sidebar is replaced by the phone row. The same Thread list is in More.
   await page.setViewportSize({ width: 600, height: 803 });
-  // Take the section bar's Work button.
   await page
     .getByRole('navigation', { name: 'Sections' })
-    .getByRole('button', { name: 'Work', exact: true })
+    .getByRole('button', { name: 'More', exact: true })
     .click();
-  await page.getByRole('tab', { name: 'Goals', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'More' })).toBeVisible();
   await expect(row).toBeVisible();
   const phoneRowBounds = await row.boundingBox();
   expect(phoneRowBounds).not.toBeNull();
@@ -195,7 +194,7 @@ test('keeps Settings and Chat usable at 600 and 742 without page overflow', asyn
   await expect(
     page
       .getByRole('navigation', { name: 'Sections' })
-      .getByRole('button', { name: 'Work', exact: true })
+      .getByRole('button', { name: 'Needs you', exact: true })
   ).toBeVisible();
   await expect(page.getByRole('button', { name: 'Navigation' })).toHaveCount(0);
   let overflow = await pageOverflow(page);
