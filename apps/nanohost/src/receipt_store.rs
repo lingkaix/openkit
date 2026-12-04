@@ -16,6 +16,7 @@ use crate::credential_slots::CredentialSelectionContext;
 
 const ROOT: &str = "/var/lib/openkit/nanohost-receipts";
 const IDENTITY: &str = ".store-identity.json";
+const IDENTITY_STAGING: &str = ".store-identity.tmp";
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 const RETAINED_PAGE_SIZE: usize = 64;
 const RESERVED_OUTCOME_BYTES: usize = 192;
@@ -217,12 +218,15 @@ impl ReceiptStore {
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
-        } else if store.identity.current_physical_epoch != epoch {
+        } else {
+            store.discard_uncommitted_identity()?;
             store.check_identity()?;
-            let mut next = store.identity.clone();
-            next.current_physical_epoch = epoch.to_owned();
-            next.retired_in_current_epoch.clear();
-            store.write_identity(next)?;
+            if store.identity.current_physical_epoch != epoch {
+                let mut next = store.identity.clone();
+                next.current_physical_epoch = epoch.to_owned();
+                next.retired_in_current_epoch.clear();
+                store.write_identity(next)?;
+            }
         }
         Ok(store)
     }
@@ -392,8 +396,54 @@ impl ReceiptStore {
         self.directory.sync_all()
     }
 
+    /// Rolls back a verified staging write before opening a new writer under the store lock.
+    fn discard_uncommitted_identity(&self) -> io::Result<()> {
+        let staging = self.root.join(IDENTITY_STAGING);
+        if is_missing(&staging)? {
+            return Ok(());
+        }
+        let next: StoreIdentity = read_json(&staging, None)?;
+        let committed = &self.identity;
+        if next.schema_version != committed.schema_version
+            || next.identity_id != committed.identity_id
+            || next.deployment_id != committed.deployment_id
+            || next.store_instance_id != committed.store_instance_id
+            || !hex_id(&next.current_physical_epoch)
+        {
+            return Err(invalid());
+        }
+        let valid = if next.current_physical_epoch != committed.current_physical_epoch {
+            next.last_readiness_generation == committed.last_readiness_generation
+                && next.retired_in_current_epoch.is_empty()
+        } else if next.retired_in_current_epoch == committed.retired_in_current_epoch {
+            next.last_readiness_generation >= committed.last_readiness_generation
+        } else {
+            let mut added = next
+                .retired_in_current_epoch
+                .difference(&committed.retired_in_current_epoch);
+            next.last_readiness_generation == committed.last_readiness_generation
+                && committed
+                    .retired_in_current_epoch
+                    .is_subset(&next.retired_in_current_epoch)
+                && added.next().is_some_and(|key| {
+                    hex_id(key)
+                        && is_missing(&self.staging_path(key)).is_ok_and(|missing| missing)
+                        && self.read_record(key).is_ok_and(|record| {
+                            record.origin_physical_epoch == committed.current_physical_epoch
+                        })
+                })
+                && added.next().is_none()
+        };
+        if !valid {
+            return Err(invalid());
+        }
+        // Rename is the identity commit point. The prior pin and every receipt stay authoritative.
+        fs::remove_file(staging)?;
+        self.directory.sync_all()
+    }
+
     fn check_identity(&self) -> io::Result<()> {
-        if !is_missing(&self.root.join(".store-identity.tmp"))?
+        if !is_missing(&self.root.join(IDENTITY_STAGING))?
             || read_json::<StoreIdentity>(&self.root.join(IDENTITY), None)? != self.identity
         {
             return Err(invalid());
@@ -448,7 +498,7 @@ impl ReceiptStore {
 
     fn write_identity(&mut self, identity: StoreIdentity) -> io::Result<()> {
         self.write_atomic(
-            &self.root.join(".store-identity.tmp"),
+            &self.root.join(IDENTITY_STAGING),
             &self.root.join(IDENTITY),
             &serde_json::to_vec(&identity).map_err(io::Error::other)?,
         )?;
@@ -728,6 +778,75 @@ mod tests {
         );
         assert!(reopened.admit(&key, &epoch, &input).is_err());
         assert!(is_missing(&reopened.record_path(&key)).unwrap());
+    }
+
+    #[test]
+    fn interrupted_identity_writes_preserve_the_committed_pin_and_receipt() {
+        for cut in [
+            "retirement",
+            "readiness",
+            "epoch-rollover",
+            "conflicting-pin",
+        ] {
+            let fixture = Fixture::new();
+            let epoch = "1".repeat(64);
+            let input = Fixture::command();
+            let key = create_request_id(&input).unwrap();
+            let mut store = fixture.open(&epoch).unwrap();
+            store.record_readiness(1).unwrap();
+            store.admit(&key, &epoch, &input).unwrap();
+            let outcome = CreateOutcome::Created {
+                outcome_digest: format!("sha256:{}", "a".repeat(64)),
+            };
+            store.settle(&key, outcome).unwrap();
+            let pin = store.instance_id().to_owned();
+            let committed = fs::read(store.root.join(IDENTITY)).unwrap();
+            let receipt = fs::read(store.record_path(&key)).unwrap();
+            let staging = store.root.join(IDENTITY_STAGING);
+            let mut next = store.identity.clone();
+            match cut {
+                "retirement" => {
+                    next.retired_in_current_epoch.insert(key.clone());
+                }
+                "readiness" => {
+                    next.last_readiness_generation += 1;
+                }
+                "epoch-rollover" => {
+                    next.current_physical_epoch = "2".repeat(64);
+                }
+                _ => {
+                    next.store_instance_id = "f".repeat(64);
+                }
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staging)
+                .unwrap();
+            file.write_all(&serde_json::to_vec(&next).unwrap()).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            drop(store);
+
+            if cut == "conflicting-pin" {
+                assert!(fixture.open(&"2".repeat(64)).is_err());
+                assert_eq!(
+                    fs::read(staging.parent().unwrap().join(IDENTITY)).unwrap(),
+                    committed
+                );
+                assert!(staging.is_file());
+                continue;
+            }
+            for successor in ["3".repeat(64), "4".repeat(64)] {
+                let reopened = fixture.open(&successor).expect(cut);
+                assert_eq!(reopened.instance_id(), pin);
+                assert_eq!(reopened.identity.last_readiness_generation, 1);
+                assert_eq!(fs::read(reopened.record_path(&key)).unwrap(), receipt);
+                assert_eq!(reopened.lookup(&key).0, "settled");
+                assert!(!staging.exists());
+            }
+        }
     }
 
     #[test]
