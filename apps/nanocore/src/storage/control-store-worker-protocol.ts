@@ -209,6 +209,7 @@ import {
 } from './control-store-publication-codecs.js';
 import type {
   ControlRecoveryCaptureInput,
+  ControlRecoveryCapturePinInput,
   ControlRecoveryCleanupInput,
   ControlRecoveryMoveOutInput,
   ControlRecoverySafetyInput,
@@ -1740,6 +1741,10 @@ export type ControlWorkerCommand =
       | { readonly operation: 'recovery-cleanup'; readonly input: ControlRecoveryCleanupInput }
       | { readonly operation: 'recovery-capture'; readonly input: ControlRecoveryCaptureInput }
       | {
+          readonly operation: 'recovery-capture-pin';
+          readonly input: ControlRecoveryCapturePinInput;
+        }
+      | {
           readonly operation: 'recovery-source-reactivation';
           readonly input: ControlRecoverySourceReactivationInput;
         }
@@ -2304,6 +2309,7 @@ export type ControlWorkerReply = {
         | 'publication'
         | 'recovery-cleanup'
         | 'recovery-capture'
+        | 'recovery-capture-pin'
         | 'recovery-move-out';
     }
   | {
@@ -2986,6 +2992,7 @@ export function isControlWorkerReply(value: unknown): value is ControlWorkerRepl
     reply.operation === 'products' ||
     reply.operation === 'recovery-cleanup' ||
     reply.operation === 'recovery-capture' ||
+    reply.operation === 'recovery-capture-pin' ||
     reply.operation === 'recovery-move-out' ||
     reply.operation === 'publication'
   )
@@ -3352,15 +3359,18 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       /^sha256:[0-9a-f]{64}(?![\s\S])/.test(value.input.manifestDigest) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
-  if (value.operation === 'recovery-capture')
+  if (value.operation === 'recovery-capture' || value.operation === 'recovery-capture-pin')
     return (
       exactFields(value, [...scoped, 'input']) &&
       isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'captureId', 'state']) &&
       WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
       typeof value.input.captureId === 'string' &&
       value.input.captureId.trim().length > 0 &&
-      (value.input.state === 'finished' || value.input.state === 'abandoned') &&
+      (value.operation === 'recovery-capture-pin'
+        ? exactFields(value.input, ['workspaceId', 'captureId', 'origin']) &&
+          (value.input.origin === 'manual' || value.input.origin === 'automatic')
+        : exactFields(value.input, ['workspaceId', 'captureId', 'state']) &&
+          (value.input.state === 'finished' || value.input.state === 'abandoned')) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'recovery-cleanup')

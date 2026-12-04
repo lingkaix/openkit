@@ -86,38 +86,46 @@ export function protectCapture(
   captureId: string,
   options: { readonly origin: 'manual' | 'automatic' } = { origin: 'manual' }
 ): WorkspaceCaptureRecord {
+  if (db.sqlite.inTransaction) throw new Error('Workspace capture requires its own commit.');
+  return db.sqlite
+    .transaction(() => protectCaptureInDb(db, workspaceId, captureId, options))
+    .immediate();
+}
+
+/** Pins under the caller's owning transaction, which acknowledges the original durable decision. */
+export function protectCaptureInDb(
+  db: WorkspaceDb,
+  workspaceId: string,
+  captureId: string,
+  options: { readonly origin: 'manual' | 'automatic' }
+): WorkspaceCaptureRecord {
   assertCaptureScope(db, workspaceId, captureId);
+  if (!db.sqlite.inTransaction)
+    throw new Error('Workspace capture requires an owning transaction.');
   if (options.origin !== 'manual' && options.origin !== 'automatic')
     throw new Error('Workspace capture origin is unsupported.');
-  // A nested savepoint could return success before its outer transaction commits or rolls back.
-  if (db.sqlite.inTransaction) throw new Error('Workspace capture requires its own commit.');
-  // An immediate transaction serializes the identity check and insert across native connections.
-  return db.sqlite
-    .transaction(() => {
-      const existing = inspectCapture(db, workspaceId, captureId);
-      if (existing) {
-        if (existing.state !== 'active' || existing.origin !== options.origin) {
-          throw new Error('Workspace capture identity is already terminal.');
-        }
-        return existing;
-      }
-      const createdAt = new Date().toISOString();
-      db.sqlite
-        .prepare(
-          `INSERT INTO workspace_capture_records
-         (capture_id, workspace_id, state, origin, created_at, ended_at) VALUES (?, ?, 'active', ?, ?, NULL)`
-        )
-        .run(captureId, workspaceId, options.origin, createdAt);
-      return {
-        captureId,
-        workspaceId,
-        state: 'active' as const,
-        origin: options.origin,
-        createdAt,
-        endedAt: null,
-      };
-    })
-    .immediate();
+  const existing = inspectCapture(db, workspaceId, captureId);
+  if (existing) {
+    if (existing.state !== 'active' || existing.origin !== options.origin) {
+      throw new Error('Workspace capture identity is already terminal.');
+    }
+    return existing;
+  }
+  const createdAt = new Date().toISOString();
+  db.sqlite
+    .prepare(
+      `INSERT INTO workspace_capture_records
+     (capture_id, workspace_id, state, origin, created_at, ended_at) VALUES (?, ?, 'active', ?, ?, NULL)`
+    )
+    .run(captureId, workspaceId, options.origin, createdAt);
+  return {
+    captureId,
+    workspaceId,
+    state: 'active' as const,
+    origin: options.origin,
+    createdAt,
+    endedAt: null,
+  };
 }
 
 /** Commits one of the two explicit terminal decisions without reopening or replacing a record. */

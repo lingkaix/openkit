@@ -51,7 +51,11 @@ import {
   RECURRING_PORTABLE_PATHS,
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
-import { endCaptureInDb, inspectCapture } from './workspace-capture-protection.js';
+import {
+  endCaptureInDb,
+  inspectCapture,
+  protectCaptureInDb,
+} from './workspace-capture-protection.js';
 import {
   loadWorkspace,
   nativeProductScope,
@@ -67,7 +71,23 @@ export interface ControlRecoveryCaptureInput {
   readonly state: 'finished' | 'abandoned';
 }
 
-/** Uses the original first-terminal owner inside the native covering transaction, never a new commit. */
+/** The live capture request's original pin, before its private cut is copied. */
+export interface ControlRecoveryCapturePinInput {
+  readonly workspaceId: string;
+  readonly captureId: string;
+  readonly origin: 'manual' | 'automatic';
+}
+
+/** Pins the original capture inside the native covering transaction. */
+export function applyControlRecoveryCapturePin(
+  db: WorkspaceDb,
+  input: ControlRecoveryCapturePinInput
+): void {
+  if (db.workspaceId !== input.workspaceId) throw new ControlProductPreconditionError();
+  protectCaptureInDb(db, input.workspaceId, input.captureId, { origin: input.origin });
+}
+
+/** Uses the original first-terminal owner inside the native covering transaction. */
 export function applyControlRecoveryCapture(
   db: WorkspaceDb,
   input: ControlRecoveryCaptureInput

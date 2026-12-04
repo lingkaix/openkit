@@ -276,6 +276,7 @@ import {
 } from './control-store-products.js';
 import {
   applyControlRecoveryCapture,
+  applyControlRecoveryCapturePin,
   applyControlRecoveryCleanup,
   applyControlRecoveryHistory,
   applyControlRecoveryMoveOut,
@@ -538,6 +539,7 @@ type WriteCommand = Extract<
       | 'write'
       | 'recovery-cleanup'
       | 'recovery-capture'
+      | 'recovery-capture-pin'
       | 'recovery-move-out'
       | 'recovery-history'
       | 'recovery-safety'
@@ -3039,6 +3041,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'write':
     case 'recovery-cleanup':
     case 'recovery-capture':
+    case 'recovery-capture-pin':
     case 'recovery-move-out':
     case 'recovery-history':
     case 'recovery-safety':
@@ -4902,14 +4905,19 @@ function flush(owner: OwnedDatabase): void {
               status: 'ok',
               operation: 'recovery-move-out',
             };
-          } else if (request.operation === 'recovery-capture') {
+          } else if (
+            request.operation === 'recovery-capture' ||
+            request.operation === 'recovery-capture-pin'
+          ) {
             if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            applyControlRecoveryCapture(owner.scopeDb, request.input);
+            if (request.operation === 'recovery-capture-pin')
+              applyControlRecoveryCapturePin(owner.scopeDb, request.input);
+            else applyControlRecoveryCapture(owner.scopeDb, request.input);
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
               status: 'ok',
-              operation: 'recovery-capture',
+              operation: request.operation,
             };
           } else if (request.operation === 'recovery-cleanup') {
             if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
@@ -6515,6 +6523,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
       value.operation === 'write' ||
       value.operation === 'recovery-cleanup' ||
       value.operation === 'recovery-capture' ||
+      value.operation === 'recovery-capture-pin' ||
       value.operation === 'recovery-move-out' ||
       value.operation === 'recovery-history' ||
       value.operation === 'recovery-safety' ||
@@ -6633,6 +6642,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
             value.operation === 'app-kernel' ||
             value.operation === 'recovery-cleanup' ||
             value.operation === 'recovery-capture' ||
+            value.operation === 'recovery-capture-pin' ||
             value.operation === 'recovery-move-out' ||
             value.operation === 'recovery-history' ||
             value.operation === 'recovery-safety' ||

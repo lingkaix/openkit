@@ -550,7 +550,13 @@ function sourceCaptureOwner(
     input.workspaceId,
     captureId
   );
-  const call = bindWorkspaceCaptureNativeOwner(policy.coreDb, input.workspaceId, captureId, freeze);
+  const call = bindWorkspaceCaptureNativeOwner(
+    policy.coreDb,
+    input.workspaceId,
+    captureId,
+    freeze,
+    policy.currentAuthority
+  );
   let proof = readRecoveryExecution(policy.coreDb, captureId);
   const current = () => {
     policy.currentAuthority();

@@ -33,6 +33,7 @@ import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_POLICY } from './workspace-backup.js';
 import { withVerifiedWorkspaceSnapshotSource } from './workspace-backup-bundle.js';
 import { inspectCapture, type WorkspaceCaptureRecord } from './workspace-capture-protection.js';
+import { bindWorkspaceCapturePinOwner } from './workspace-recovery-journal.js';
 
 const probe = vi.hoisted(() => ({
   facts: undefined as undefined | { canonical: string; captureId: string; gate: SharedArrayBuffer },
@@ -738,4 +739,138 @@ describe('Q06 live capture finishing-write ownership', () => {
     },
     120_000
   );
+});
+
+it('S4P FIX-2 inspects an exact sealed live replay without any writable source connection', async () => {
+  const f = await fixture(false);
+  const original = await createWorkspaceBackup(f.input);
+  const boundary = record('sealed-replay-start');
+  const replay = await createWorkspaceBackup(f.input);
+  expect(replay).toEqual(original);
+  const inspection = probe.events.filter(
+    (event) =>
+      Number(event.order) > boundary &&
+      event.path === f.canonical &&
+      event.inode === f.inode &&
+      event.kind === 'constructor'
+  );
+  expect(inspection).toEqual(
+    expect.arrayContaining([expect.objectContaining({ role: 'capture', readonly: true })])
+  );
+  expect(inspection.filter((event) => event.readonly === false)).toEqual([]);
+  expect(
+    probe.events.filter(
+      (event) =>
+        Number(event.order) > boundary &&
+        event.role === 'capture' &&
+        event.path === f.canonical &&
+        event.kind === 'close'
+    )
+  ).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ readonly: true, queryOnly: 1, openAfter: false }),
+    ])
+  );
+  expect(
+    probe.events.filter(
+      (event) =>
+        Number(event.order) > boundary &&
+        event.kind === 'native-post' &&
+        event.database === f.database &&
+        event.operation === 'open'
+    )
+  ).toEqual([]);
+});
+
+it('S4P FIX-2 pins a cold live source under its exact freeze without opening a Native writer', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  const boundary = record('cold-pin-start');
+  const pin = vi.spyOn(client, 'pinWorkspaceCapture');
+  probe.onPhase = async (phase) => {
+    if (phase !== 'pin-end') return;
+    const [[call]] = pin.mock.calls;
+    expect(client.ownsWorkspaceFreeze(f.dataRoot, DEMO_WORKSPACE_ID, call.freeze)).toBe(true);
+    expect(client.enterWorkspaceMutation(f.dataRoot, DEMO_WORKSPACE_ID)).toBeNull();
+    expect(call.binding).toMatchObject({ path: f.canonical, identity: f.inode });
+    expect(
+      probe.events.filter(
+        (event) =>
+          Number(event.order) > boundary &&
+          event.kind === 'native-post' &&
+          event.database === f.database &&
+          event.operation === 'open'
+      )
+    ).toEqual([]);
+    expect(
+      probe.events.filter(
+        (event) =>
+          Number(event.order) > boundary &&
+          event.kind === 'capture-sql' &&
+          event.path === f.canonical &&
+          event.decision === 'pin'
+      )
+    ).toEqual([expect.objectContaining({ role: 'capture', hold: 1, readonly: false })]);
+  };
+  expect(await createWorkspaceBackup(f.input)).toMatchObject({ disposition: 'sealed' });
+  expect(probe.errors).toEqual([]);
+  expect(pin).toHaveBeenCalledTimes(1);
+});
+
+it('S4P FIX-2 refuses a stale lifecycle OPEN with ordinary admission open or counted', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  const freeze = client.tryFreezeWorkspace(f.dataRoot, DEMO_WORKSPACE_ID, () => []);
+  if (freeze.status !== 'frozen') throw new Error('Expected a fresh exact capture freeze.');
+  const call = bindWorkspaceCapturePinOwner(f.core, {
+    workspaceId: DEMO_WORKSPACE_ID,
+    captureId: f.backupId,
+    freeze,
+  });
+  freeze.release();
+  const boundary = record('stale-open-start');
+  await expect(client.open(call.binding.command, call)).rejects.toMatchObject({
+    code: 'precondition',
+    commit: 'not-committed',
+  });
+  const ordinary = client.enterWorkspaceMutation(f.dataRoot, DEMO_WORKSPACE_ID);
+  if (!ordinary) throw new Error('Expected counted ordinary admission after release.');
+  try {
+    await expect(client.open(call.binding.command, call)).rejects.toMatchObject({
+      code: 'precondition',
+      commit: 'not-committed',
+    });
+    expect(
+      probe.events.filter(
+        (event) =>
+          Number(event.order) > boundary &&
+          event.kind === 'native-post' &&
+          event.database === f.database &&
+          event.operation === 'open'
+      )
+    ).toEqual([]);
+  } finally {
+    ordinary();
+  }
+});
+
+it('S4P FIX-2 refuses an unscoped Native OPEN of a registered canonical Workspace', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  const boundary = record('unscoped-open-start');
+  await expect(
+    client.open({ database: 'generic', path: f.canonical, create: false })
+  ).rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
+  expect(
+    probe.events.filter(
+      (event) =>
+        Number(event.order) > boundary &&
+        event.kind === 'native-post' &&
+        event.database === 'generic' &&
+        event.operation === 'open'
+    )
+  ).toEqual([]);
 });
