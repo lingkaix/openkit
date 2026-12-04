@@ -2450,7 +2450,7 @@ async function settleNanoHostCorrelatedResult(
     resultNames.length === 3 &&
     /^[0-9a-f]{64}$/.test(requestId) &&
     result.state === 'refused' &&
-    result.reasonCode === 'artifact_file_not_regular';
+    (result.reasonCode === 'artifact_file_not_regular' || result.reasonCode === 'binding_conflict');
   if (operation === 'file.export' && !isExactFileAbsence && !isExactFileRefusal) {
     throw effectTransportError(409, 'NanoHost file export JSON result is invalid.');
   }
@@ -2602,6 +2602,7 @@ async function settleNanoHostCorrelatedResult(
   }
   if (
     isExactFileRefusal &&
+    resultBody.reasonCode === 'artifact_file_not_regular' &&
     (pending.command?.purpose !== 'artifact-submission' || pending.command?.presence !== 'optional')
   )
     throw effectTransportError(409, 'NanoHost refusal has no admitted live request.');
@@ -3865,12 +3866,13 @@ function requireBridgeOpenResult(
   result: Readonly<Record<string, unknown>>,
   command: Readonly<Record<string, unknown>>
 ): void {
-  if (
-    result.accepted !== true ||
-    result.integrationReady !== true ||
-    result.state !== 'open' ||
-    typeof command.sandboxIntegrationBindingRef !== 'string'
-  ) {
+  const opened =
+    result.accepted === true && result.integrationReady === true && result.state === 'open';
+  const bindingConflict =
+    result.accepted === false &&
+    result.integrationReady === false &&
+    result.state === 'binding-conflict';
+  if ((!opened && !bindingConflict) || typeof command.sandboxIntegrationBindingRef !== 'string') {
     throw effectTransportError(409, 'NanoHost bridge result disagrees with its command.');
   }
 }

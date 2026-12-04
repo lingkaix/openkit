@@ -509,6 +509,11 @@ pub(crate) async fn observed_release_identity(
 }
 
 impl NanoHostOpenShellClient {
+    /// Returns the Gateway endpoint already bound to this Epoch's SDK.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Describes the epoch-local Gateway connection before it becomes ready.
     pub fn new(endpoint: String, auth_path: PathBuf) -> Self {
         Self {
@@ -1930,14 +1935,16 @@ impl NanoHostOpenShellClient {
                     bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
                     meta.id
                 }
+                // The original receipt owns replay. A provider collision is never adoption.
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                    self.inspect_incarnation(bound)
-                        .await?
-                        .ok_or(AddressError::Conflict)?
-                        .id
+                    return Err(AddressError::Conflict);
                 }
                 Err(_) => return Err(AddressError::Unknown),
             };
+            #[cfg(test)]
+            if let Some(accepted) = &self.fixture_accepted_create {
+                let _ = accepted.send((bound.name().to_owned(), accepted_id.clone()));
+            }
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
