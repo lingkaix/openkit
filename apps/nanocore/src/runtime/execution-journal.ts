@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   ActorRefSchema,
   canonicalIdentifierName,
@@ -47,6 +48,7 @@ import {
   storageReceipt,
   storageRequestId,
 } from '../storage/storage-owner.js';
+import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import {
   type EndedExecutionStep,
   type ExecutionInvocation,
@@ -1073,6 +1075,97 @@ export function readExecutionJournalInvocation(
     ...stored.invocation,
     remainingMs,
   };
+}
+
+/** Reads the exact original obligations of a Worker Turn that never entered effect delivery. */
+export function readUnusedWorkerTurnJournal(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  pkg: AgentEnvironmentPackage
+) {
+  const roots = workspace.sqlite
+    .prepare('SELECT id FROM control_executions WHERE work_id=? LIMIT 2')
+    .all(attempt.turnId) as { id: string }[];
+  if (roots.length !== 1) return;
+  const ref: ExecutionJournalRef = {
+    owner: { kind: 'workspace', workspaceId: workspace.workspaceId },
+    executionId: roots[0]!.id,
+  };
+  const root = readRoot(workspace, ref);
+  const rows = workspace.sqlite
+    .prepare('SELECT step_id, span_json FROM control_execution_steps WHERE execution_id=? LIMIT 4')
+    .all(ref.executionId) as { step_id: string; span_json: string }[];
+  if (rows.length !== 3) return;
+  const steps = rows.map((row) =>
+    readExecutionJournalInvocation(workspace, {
+      execution: ref,
+      stepId: row.step_id,
+    })
+  );
+  const materialize = steps.find(({ control }) => control.kind === 'materialize');
+  const release = steps.find(({ control }) => control.kind === 'release');
+  const terminal = steps.find(({ control }) => control.kind === 'terminal-publication');
+  if (!materialize || !release || !terminal) return;
+  const fingerprint = commandInputHash({
+    turnId: attempt.turnId,
+    attemptId: attempt.attemptId,
+    bindingRef: attempt.bindingRef,
+    packageSnapshotId: pkg.snapshotId,
+  });
+  if (
+    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    root.workId !== attempt.turnId ||
+    root.fingerprint !== fingerprint ||
+    !isDeepStrictEqual(
+      root.exclusionRefs,
+      root.phase === 'closed' ? [] : [attempt.attemptId, attempt.bindingRef]
+    ) ||
+    !materialize.control.target ||
+    materialize.control.target.allocationRef !== attempt.bindingRef ||
+    materialize.control.target.backendKind !== pkg.backend.preferred ||
+    !isDeepStrictEqual(release.control.target, materialize.control.target) ||
+    terminal.control.target !== null ||
+    steps.some(
+      ({ control, carriage, parent }) =>
+        control.attemptId !== attempt.attemptId ||
+        control.operationId !== null ||
+        control.permittingDecisionRef !== null ||
+        control.fingerprint !== fingerprint ||
+        !isDeepStrictEqual(control.actor, pkg.scope.triggerActor) ||
+        !isDeepStrictEqual(control.inputRefs, [attempt.turnId, pkg.snapshotId]) ||
+        !isDeepStrictEqual(control.authorityRefs, [
+          attempt.turnId,
+          attempt.agentSessionId,
+          attempt.attemptId,
+        ]) ||
+        control.physicalFenceRefs.length !== 0 ||
+        control.retryPermitted ||
+        control.retryDeclarationRef !== null ||
+        control.deadlineUnixNano !== null ||
+        parent !== null ||
+        carriage.operation !== `worker.${control.kind}` ||
+        carriage.requestId !== (pkg.scope.requestId ?? attempt.turnId) ||
+        carriage.sequence !== null ||
+        carriage.bindingRef !== attempt.bindingRef ||
+        (control.kind !== 'terminal-publication' && control.outputRefs.length !== 0)
+    )
+  )
+    return;
+  const untouched = materialize.state === 'intent' && release.state === 'intent';
+  const expectedPhase =
+    terminal.state === 'intent' ? 'open' : release.state === 'cancelled' ? 'closed' : 'closing';
+  if (
+    root.phase !== expectedPhase ||
+    (terminal.state === 'intent'
+      ? !untouched || root.terminalCause !== null || terminal.control.outputRefs.length !== 0
+      : terminal.state !== 'completed' ||
+        root.terminalCause !== 'failed' ||
+        !['intent', 'cancelled'].includes(materialize.state) ||
+        !['intent', 'cancelled'].includes(release.state) ||
+        (release.state === 'cancelled' && materialize.state !== 'cancelled'))
+  )
+    return;
+  return { root, rows, materialize, release, terminal, untouched };
 }
 
 /** Reads an ended step with its original root span identity; open intents are not exportable. */

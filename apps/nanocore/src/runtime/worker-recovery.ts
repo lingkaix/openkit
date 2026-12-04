@@ -30,6 +30,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { hasClosedNanoHostImageRefusalRelease } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { readRestartUnusedNanoHostPreparation } from '../storage/nanohost-recovery-native.js';
 import { projectTurnEventRequestId } from '../storage/retained-work-events-v1.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
@@ -45,7 +46,7 @@ import {
 import {
   createExecutionStepJournalReader,
   decodeExecutionJournalSpan,
-  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+  readUnusedWorkerTurnJournal,
 } from './execution-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
@@ -353,7 +354,9 @@ export function hasWorkerCheckpointNeverSubmittedProof(
         )
           return false;
         return attempt.terminalCause === 'restart-before-effects'
-          ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner)
+          ? hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, owner) ||
+              readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspaceDb, pkg, attempt)
+                ?.session.state === 'cleaned'
           : hasNanoHostUnusedFailedStartAnchorProof(
               coreDb,
               workspaceDb,
@@ -513,82 +516,21 @@ export async function cancelNeverAllocatedWorkerJournal(
   if (attempt?.terminalCause !== 'restart-before-effects') return;
   if (!hasWorkerCheckpointNeverSubmittedProof(coreDb, store, db, checkpoint))
     throw new Error('Native no-allocation proof is incomplete.');
-  const { workspaceId, turnId, workerSessionId, requestId } = checkpoint;
-  const { attemptId, bindingRef, inputRef } = attempt;
-  const pkg = requireAgentEnvironmentPackageSnapshot(db, workspaceId, inputRef!).snapshot;
-  const roots = db.sqlite
-    .prepare('SELECT id FROM control_executions WHERE work_id=?')
-    .all(turnId) as { id: string }[];
-  if (roots.length !== 1) throw new Error('Native no-allocation execution is not unique.');
-  const ref = { owner: { kind: 'workspace' as const, workspaceId }, executionId: roots[0]!.id };
-  const reader = createExecutionStepJournalReader(db, ref.owner);
-  let root = await reader.readExecution(ref);
-  const rows = db.sqlite
-    .prepare('SELECT step_id,span_json FROM control_execution_steps WHERE execution_id=?')
-    .all(ref.executionId) as { step_id: string; span_json: string }[];
-  const steps = await Promise.all(
-    rows.map((row) => reader.readInvocation({ execution: ref, stepId: row.step_id }))
-  );
-  const materialize = steps.find((step) => step.control.kind === 'materialize');
-  const terminal = steps.find((step) => step.control.kind === 'terminal-publication');
-  const release = steps.find((step) => step.control.kind === 'release');
-  const turn = store.getTurnById(turnId);
-  const fingerprint = commandInputHash({
-    turnId,
-    attemptId,
-    bindingRef,
-    packageSnapshotId: inputRef,
-  });
+  const { workspaceId, turnId } = checkpoint;
+  const pkg = requireAgentEnvironmentPackageSnapshot(db, workspaceId, attempt.inputRef!).snapshot;
+  const original = readUnusedWorkerTurnJournal(db, attempt, pkg);
   if (
-    steps.length !== 3 ||
-    !materialize ||
-    !terminal ||
-    !release ||
-    root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-    root.workId !== turnId ||
-    root.fingerprint !== fingerprint ||
-    root.terminalCause !== 'failed' ||
-    !isDeepStrictEqual(
-      root.exclusionRefs,
-      root.phase === 'closed' ? [] : [attemptId, bindingRef]
-    ) ||
-    !['closing', 'closed'].includes(root.phase) ||
-    terminal.state !== 'completed' ||
-    turn.status !== 'failed' ||
-    store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed').length !== 1 ||
-    !['intent', 'cancelled'].includes(materialize.state) ||
-    !['intent', 'cancelled'].includes(release.state) ||
-    (release.state === 'cancelled' &&
-      (materialize.state !== 'cancelled' || root.phase !== 'closed')) ||
-    (root.phase === 'closed' && release.state !== 'cancelled') ||
-    !materialize.control.target ||
-    materialize.control.target.allocationRef !== bindingRef ||
-    materialize.control.target.backendKind !== pkg.backend.preferred ||
-    !isDeepStrictEqual(release.control.target, materialize.control.target) ||
-    terminal.control.target !== null ||
-    steps.some(
-      ({ control: c, carriage: k, parent }) =>
-        c.attemptId !== attemptId ||
-        c.operationId !== null ||
-        c.permittingDecisionRef !== null ||
-        c.fingerprint !== fingerprint ||
-        !isDeepStrictEqual(c.actor, turn.triggerActor) ||
-        !isDeepStrictEqual(c.inputRefs, [turnId, inputRef]) ||
-        !isDeepStrictEqual(c.authorityRefs, [turnId, workerSessionId, attemptId]) ||
-        c.physicalFenceRefs.length !== 0 ||
-        c.retryPermitted ||
-        c.retryDeclarationRef !== null ||
-        c.deadlineUnixNano !== null ||
-        parent !== null ||
-        k.operation !== `worker.${c.kind}` ||
-        k.requestId !== requestId ||
-        k.sequence !== null ||
-        k.bindingRef !== bindingRef ||
-        (c.kind !== 'terminal-publication' && c.outputRefs.length !== 0)
-    )
+    !original ||
+    original.terminal.state !== 'completed' ||
+    store.getTurnById(turnId).status !== 'failed' ||
+    store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed').length !== 1
   )
     throw new Error('Native no-allocation obligations conflict.');
-  const { targetId } = materialize.control.target;
+  let { root } = original;
+  const { rows, materialize, release } = original;
+  const ref = root.ref;
+  const reader = createExecutionStepJournalReader(db, ref.owner);
+  const { targetId } = materialize.control.target!;
   if (
     !requireNanoHostObservation(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId))
   )

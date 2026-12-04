@@ -66,6 +66,7 @@ import {
 } from './nanohost-runtime-target-records.js';
 import { readPendingRequest } from './pending-requests.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
+import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import type { RunSchedulerRestartRecoveryInput } from './scheduler-restart-recovery.js';
 import { projectWorkerBackendCleanup } from './worker-backend-cleanup-projection.js';
 import {
@@ -840,6 +841,29 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       const owner = requireSchedulerExecutionAttempt(coreDb, session.attemptId);
       if (owner.backendId !== input.executionBackend.id || owner.phase !== 'closed') continue;
       if (session.state === 'cleaned') continue;
+      if (
+        owner.operationId === null &&
+        owner.deadline === null &&
+        owner.terminalCause !== 'turn-start-failed'
+      ) {
+        if (owner.terminalCause === 'restart-before-effects' && input.cleanupPreparation) {
+          const authorize = () =>
+            !input.isTurnExecutionActive?.(owner.turnId) &&
+            !getSchedulerPreparationClaims(coreDb).has(owner.queueEntryId);
+          if (authorize()) {
+            try {
+              await input.cleanupPreparation(owner, authorize, now);
+            } catch (error) {
+              if (
+                !(error instanceof NanoHostRecoveryRefusal) ||
+                error.reason !== 'unused-preparation-unproved'
+              )
+                throw error;
+            }
+          }
+        }
+        continue;
+      }
       if (!owner.operationId && owner.terminalCause === 'turn-start-failed') {
         if (
           (await cleanupOriginalPreparation(coreDb, input, recovery, owner, now)) ===

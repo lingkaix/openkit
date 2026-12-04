@@ -3535,7 +3535,8 @@ class ControlStoreWorkerClient {
       const write = async <Kind extends NanoHostOwnerMutation['kind']>(
         mutation: NanoHostOwnerMutation & { kind: Kind },
         verifyStorageAttachment?: (sqlite: Database.Database) => boolean,
-        owedClose?: () => boolean
+        owedClose?: () => boolean,
+        authorizePost?: () => boolean
       ): Promise<Extract<NanoHostOwnerMutationResult, { kind: Kind }>> => {
         if (owedClose) readCurrent(() => undefined, false, owedClose);
         else assertCurrent();
@@ -3568,10 +3569,11 @@ class ControlStoreWorkerClient {
             undefined,
             undefined,
             undefined,
-            verifyStorageAttachment
-              ? () =>
-                  !opening.nanoHostTargetTransition && readCurrent(verifyStorageAttachment, true)
-              : (posted) => verifyPost(posted, owedClose)
+            (posted) =>
+              (!authorizePost || authorizePost()) &&
+              (verifyStorageAttachment
+                ? !opening.nanoHostTargetTransition && readCurrent(verifyStorageAttachment, true)
+                : verifyPost(posted, owedClose))
           )) as Extract<Success, { operation: 'nanohost-owner' }>;
           return reply.result as Extract<NanoHostOwnerMutationResult, { kind: Kind }>;
         } catch (error) {
@@ -5004,10 +5006,15 @@ class ControlStoreWorkerClient {
                   if (authorize && !authorize())
                     throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
                   return (
-                    await write({
-                      kind: 'cleanup-only-classification',
-                      input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
-                    })
+                    await write(
+                      {
+                        kind: 'cleanup-only-classification',
+                        input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
+                      },
+                      undefined,
+                      undefined,
+                      original.classification.kind === 'retire-unused' ? authorize : undefined
+                    )
                   ).value;
                 })
               )

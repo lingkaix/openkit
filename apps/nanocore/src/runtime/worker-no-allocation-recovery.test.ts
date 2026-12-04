@@ -1224,7 +1224,7 @@ async function stoppedAnchoredWorker(
 }
 
 describe('HP16 unused Worker preparation anchor recovery', () => {
-  it.fails('retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot', async () => {
+  it('retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot', async () => {
     const f = await stoppedAnchoredWorker('anchor-ack');
     expect(f.backendSession()).toMatchObject({
       attemptId: f.attemptId,
@@ -1336,7 +1336,7 @@ describe('HP16 unused Worker preparation anchor recovery', () => {
     'after-root-closure-before-clear',
     'after-checkpoint-clear',
   ] as const) {
-    it.fails(`resumes cold unused-anchor closeout across partial-commit crash at ${partialCut} without Host effects`, async () => {
+    it(`resumes cold unused-anchor closeout across partial-commit crash at ${partialCut} without Host effects`, async () => {
       const f = await stoppedAnchoredWorker('anchor-ack');
       const materializeId = f.originalSteps.find(
         (step) => JSON.parse(step.control).kind === 'materialize'
@@ -1444,7 +1444,7 @@ describe('HP16 unused Worker preparation anchor recovery', () => {
     }, 120_000);
   }
 
-  it.fails('retires only the incoming unused anchor on a shared-Session resident while preserving resident bytes and retaining the checkpoint', async () => {
+  it('retires only the incoming unused anchor on a shared-Session resident while preserving resident bytes and retaining the checkpoint', async () => {
     const f = await stoppedAnchoredWorker('anchor-ack', { residentFirst: true });
     expect(f.originalAttempt.agentSessionId).toBe(f.predecessorAgentSessionId);
     const residentBefore = f.residentEvidenceSnapshot();
@@ -1488,7 +1488,7 @@ describe('HP16 unused Worker preparation anchor recovery', () => {
     );
   }, 120_000);
 
-  it.fails('enforces live-preparation, busy-sibling, and missing-receipt guards on cold unused-anchor recovery', async () => {
+  it('enforces live-preparation, busy-sibling, and missing-receipt guards on cold unused-anchor recovery', async () => {
     const f = await stoppedAnchoredWorker('anchor-ack', { busySiblingFirst: true });
     const siblingAttempts = listSchedulerExecutionAttemptsByTurnId(f.coreDb, f.turnId);
     expect(siblingAttempts).toHaveLength(2);
@@ -1542,7 +1542,7 @@ describe('HP16 unused Worker preparation anchor recovery', () => {
     'authenticated-intake',
     'different-terminal-cause',
   ] as const) {
-    it.fails(`refuses unused-anchor retirement without falling through to physical cleanup for ${negativeCase}`, async () => {
+    it(`refuses unused-anchor retirement without falling through to physical cleanup for ${negativeCase}`, async () => {
       const residentCase = negativeCase === 'after-resident-image-inspect-intent-before-send';
       const f = await stoppedAnchoredWorker(
         residentCase ? 'after-resident-image-inspect-intent-before-send' : 'anchor-ack',

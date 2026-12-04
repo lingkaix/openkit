@@ -21,6 +21,7 @@ import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-g
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { hashNanoHostRecoveryObservation } from '../storage/control-store-worker-protocol.js';
 import type { ControlNanoHostOrphanRetirementInput } from '../storage/core-journal-codecs.js';
 import {
@@ -46,6 +47,7 @@ import {
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
+  readRestartUnusedNanoHostPreparation,
   readUnenqueuedNanoHostCleanup,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -150,6 +152,56 @@ export async function cleanupNanoHostPreparation(
   readyBinding?: true,
   unenqueued?: NanoHostUnenqueuedTurnStart
 ): Promise<WorkerBackendSessionRecord> {
+  if (attempt.terminalCause === 'restart-before-effects') {
+    const observeUnused = () => {
+      const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+      try {
+        const actual = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+        const pkg =
+          attempt.agentSessionId &&
+          attempt.inputRef &&
+          findNamedAgentEnvironmentPackageSnapshot(
+            workspace,
+            attempt.workspaceId,
+            attempt.agentSessionId,
+            attempt.inputRef
+          )?.snapshot;
+        if (!isDeepStrictEqual(actual, attempt) || !pkg)
+          throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
+        const evidence = owner.readWorkerCompletion((sqlite) =>
+          readRestartUnusedNanoHostPreparation(coreDb, sqlite, workspace, pkg, actual)
+        );
+        if (evidence.state !== 'ready')
+          throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
+        if (!evidence.value) throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
+        return evidence.value;
+      } finally {
+        workspace.sqlite.close();
+      }
+    };
+    const before = observeUnused();
+    if (before.session.state === 'cleaned') return before.session;
+    const ack = await owner.commitCleanupOnly(
+      {
+        attemptId: attempt.attemptId,
+        observationHash: commandInputHash({
+          attempt,
+          session: before.session,
+          proof: before.proof,
+        }),
+        classification: { kind: 'retire-unused' },
+        target: before.target,
+        observedAt: now(),
+      },
+      authorize
+    );
+    if (ack.state === 'ready' && ack.value.state === 'cleaned') return ack.value;
+    const after = observeUnused();
+    if (after.session.state === 'cleaned') return after.session;
+    if (ack.state === 'unavailable' && ack.reason !== 'recovery-required')
+      throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
+    throw new NanoHostRecoveryRefusal('unused-preparation-unproved');
+  }
   const observe = () => {
     const read = owner.readWorkerCompletion((sqlite) => {
       const actual = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);

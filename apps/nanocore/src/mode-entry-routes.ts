@@ -33,7 +33,7 @@ import type { z } from 'zod';
 import { resolveAgentSetup } from './agents/setup-resolver.js';
 import { publishedErrorMessage } from './api-errors.js';
 import { listOutputArtifacts } from './artifact-catalog.js';
-import { prepareAuditEvent } from './audit-events.js';
+import { auditEventFromRow, prepareAuditEvent } from './audit-events.js';
 import type { Actor } from './auth/identity.js';
 import {
   currentWorkspaceAuthority,
@@ -1148,7 +1148,7 @@ async function replayTaskModeCommand(
 /**
  * Completes product publication only after the initiating mode has established its command owner.
  * @param input Existing exact checkpoint and product owners.
- * @throws Error when retained proof or a product publication is contradictory or fails.
+ * @throws TurnStartValidationError when retained owners contradict the recovery proof.
  */
 async function publishCheckpointNeverSubmittedFailure(input: {
   readonly coreDb: CoreDb;
@@ -1156,15 +1156,19 @@ async function publishCheckpointNeverSubmittedFailure(input: {
   readonly workspaceDb: WorkspaceDb;
   readonly checkpoint: WorkerCheckpointRecord;
 }): Promise<void> {
-  if (
-    !hasWorkerCheckpointNeverSubmittedProof(
-      input.coreDb,
-      input.store,
-      input.workspaceDb,
-      input.checkpoint
+  try {
+    if (
+      !hasWorkerCheckpointNeverSubmittedProof(
+        input.coreDb,
+        input.store,
+        input.workspaceDb,
+        input.checkpoint
+      )
     )
-  )
-    return;
+      return;
+  } catch {
+    throw directTaskModeRecoveryError('The Task checkpoint contradicts its preparation proof.');
+  }
   const turn = input.store.getTurnById(input.checkpoint.turnId);
   const session = input.store.getAgentSession(input.checkpoint.workerSessionId!);
   await terminalizeGovernedWorkerTurn({
@@ -1576,6 +1580,9 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
   ) {
     throw directTaskModeRecoveryError('The boot Task receipt contradicts its checkpoint owner.');
   }
+  const needsOriginalReceipt = attempt.terminalCause === 'restart-before-effects';
+  if (needsOriginalReceipt && !receipt)
+    throw directTaskModeRecoveryError('The boot Task has no original command receipt.');
   const retryDecision = resolveInterruptedWorkerRetryDecision(
     input.coreDb,
     input.store,
@@ -1612,6 +1619,10 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
   if (!hasClosedDirectTaskGateReceipt(input.store, turn)) {
     throw directTaskModeRecoveryError('The closed Task Gate has no response command receipt.');
   }
+  if (needsOriginalReceipt && !hasOriginalTaskAdmissionAudit(input, admission.triggerActor))
+    throw directTaskModeRecoveryError(
+      'The boot Task has no exact original command receipt and Audit.'
+    );
   // The exact receipt and completed terminal proof allow collection by a peer.
   if (!recoveredCheckpoint) return 'complete';
   if (!receipt) {
@@ -1676,6 +1687,39 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
     throw directTaskModeRecoveryError('The boot Task checkpoint is not ready for cleanup.');
   }
   return 'complete';
+}
+
+/** Proves the original direct Task admission tuple again after terminal recovery has yielded. */
+function hasOriginalTaskAdmissionAudit(input: TaskCheckpointOwners, actor: ActorRef): boolean {
+  const { workspaceId, threadId, turnId, requestId, requestInputHash } = input.checkpoint;
+  try {
+    const receipt = input.store.getCommandRequest(
+      'task.start',
+      requestId,
+      { actorId: actor.id, workspaceId, threadId },
+      input.workspaceDb
+    );
+    if (
+      receipt?.inputHash !== requestInputHash ||
+      receipt.response.kind !== 'turn' ||
+      receipt.response.id !== turnId
+    )
+      return false;
+    const rows = input.workspaceDb.sqlite
+      .prepare(`SELECT * FROM audit_events WHERE workspace_id=? AND thread_id=? AND turn_id=?
+        AND request_id=? AND category='command' AND action='task.start' LIMIT 2`)
+      .all(workspaceId, threadId, turnId, requestId);
+    if (rows.length !== 1) return false;
+    const audit = auditEventFromRow(rows[0]);
+    return (
+      audit.outcome === 'succeeded' &&
+      audit.resource === `turn:${turnId}` &&
+      audit.createdAt === receipt.createdAt &&
+      isDeepStrictEqual(audit.actor, actor)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Repairs the checkpoint and collects it after the exact conversation receipt is proved. */

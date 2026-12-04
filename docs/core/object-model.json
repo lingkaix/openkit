@@ -1572,7 +1572,8 @@
             "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
             "lineStart": 259,
             "lineEnd": 269
-          }
+          },
+          "note": "HP16 retires an exact unused original preparation in the M4 Native transition after Scheduler Boot closes the attempt. M5 proves the unchanged obligations and no incoming effect. The retirement provides no physical cleanup or handoff receipt."
         },
         {
           "id": "cleanup-awaiting-physical-proof",

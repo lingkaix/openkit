@@ -547,6 +547,12 @@
           "lineStart": 373,
           "lineEnd": 373,
           "name": "persists v1 package-scoped identity before materialization and accepts exact replay"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
+          "lineStart": 1227,
+          "lineEnd": 1227,
+          "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
         }
       ]
     },

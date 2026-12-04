@@ -406,6 +406,7 @@ import {
   readNanoHostOrphanCleanup,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
+  readRestartUnusedNanoHostPreparation,
   readUnenqueuedNanoHostCleanup,
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
@@ -2468,6 +2469,11 @@ function applyNanoHostOwnerMutation(
       return withNanoHostCore(owner, input.coreIdentity, (core) => {
         if (core.dataRoot !== input.dataRoot) throw new ControlProductPreconditionError();
         const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+        if (
+          (input.classification.kind === 'retire-unused') !==
+          (attempt.terminalCause === 'restart-before-effects')
+        )
+          throw new ControlProductPreconditionError();
         const coordinates = readNanoHostCleanupOnly(sqlite, attempt);
         if (!coordinates || commandInputHash({ attempt, ...coordinates }) !== input.observationHash)
           throw new ControlProductPreconditionError();
@@ -2513,6 +2519,19 @@ function applyNanoHostOwnerMutation(
                   pkg.snapshot.scope.requestId !== (admission.requestId ?? null) ||
                   pkg.snapshot.agent.agentId !== admission.requestedAgentId ||
                   !isDeepStrictEqual(pkg.snapshot.scope.triggerActor, admission.triggerActor)
+                )
+                  throw new ControlProductPreconditionError();
+                if (
+                  input.classification.kind === 'retire-unused' &&
+                  (input.readyBinding ||
+                    input.unenqueued ||
+                    !readRestartUnusedNanoHostPreparation(
+                      core,
+                      sqlite,
+                      workspace,
+                      pkg.snapshot,
+                      attempt
+                    ))
                 )
                   throw new ControlProductPreconditionError();
                 const readyBindingProof = input.unenqueued
