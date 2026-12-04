@@ -381,7 +381,7 @@ Every K or C match in the candidate MUST have a current mitigation, independentl
 
 Select a preliminary settled-operation inventory before the final pre-stable reset.
 
-Before the first stable release, `v0.1.0`, qualify the current fresh baseline rather than an upgrade from a previous release candidate. [Pre-Release SQL Baselines](../decisions/20261114-pre_release_sql_baselines.md) retires the previous-candidate gate and its pre-release instruments and corpora. Core and Workspace use editable SQL baselines. The [Workspace AgentSession exception](../decisions/20261114-pre_release_sql_baselines.md#workspace-agentsession-continuity) also requires an in-place upgrade test from the rc.10 Workspace baseline. Current schema, publication, integrity, failure and native-ownership tests remain required.
+Before the first stable release, `v0.1.0`, qualify the current fresh baseline rather than an upgrade from a previous release candidate. [Pre-Release SQL Baselines](../decisions/20261114-pre_release_sql_baselines.md) retires the previous-candidate gate and its pre-release instruments and corpora. Core and Workspace use editable SQL baselines. The v0.2.0 fresh-root reset supersedes the earlier rc.10 Workspace AgentSession upgrade exception, so no rc.10 baseline fixture or forward-migration test remains required. Current schema, publication, integrity, failure and native-ownership tests remain required.
 
 The [Retained Format Register](20261017-retained_format_register.md#v020-version-tag-inventory) inventories the v0.2.0 target and its predecessor evidence. Retained-data continuity and the named exception follow [Contract Evolution](../core/contract-evolution.md#retained-data-continuity). Pre-stable assessments retain their original release scope.
 
