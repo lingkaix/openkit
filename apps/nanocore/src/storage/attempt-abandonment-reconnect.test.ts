@@ -98,6 +98,7 @@ it('replays the original committed abandonment while the next Host generation is
       freshEmpty: true,
       predecessorFenced: true,
       physicalEpoch: 'a'.repeat(64),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: new Date().toISOString(),
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
