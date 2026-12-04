@@ -3899,7 +3899,10 @@ mod tests {
                     let (_, mut respond) = connection.accept().await.unwrap().unwrap();
                     let mut headers = Response::builder()
                         .status(200)
-                        .header(ORIGIN_EPOCH_HEADER, "a".repeat(64))
+                        .header(
+                            ORIGIN_EPOCH_HEADER,
+                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
+                        )
                         .header(
                             "content-type",
                             if raw_import {
@@ -3912,6 +3915,17 @@ mod tests {
                         headers = headers
                             .header("content-length", body.len().to_string())
                             .header(REQUEST_ID_HEADER, command["requestId"].as_str().unwrap())
+                            .header(
+                                IMPORT_INCARNATION_HEADER,
+                                command["incarnationId"].as_str().unwrap(),
+                            )
+                            .header(
+                                IMPORT_ATTACHMENT_GENERATION_HEADER,
+                                command["attachmentGeneration"]
+                                    .as_u64()
+                                    .unwrap()
+                                    .to_string(),
+                            )
                             .header(SLOT_HEADER, command["slot"].as_str().unwrap())
                             .header(
                                 RELATIVE_PATH_HEADER,

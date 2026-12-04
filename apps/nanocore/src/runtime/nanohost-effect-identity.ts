@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { compareCodeUnits, isEntityId } from '@openkit/protocol';
+import { commandInputHash } from '../storage/control-store-input.js';
 import type {
   NanoHostEffectOperation,
   NanoHostSessionEffectRequest,
@@ -159,4 +160,19 @@ export function nanoHostSandboxId(incarnationId: string): string {
 /** Projects the provider locator of the original incarnation retained by this backend attempt. */
 export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
   return nanoHostSandboxId(nanoHostIncarnationIdFromBackendSessionId(backendSessionId));
+}
+
+/** Derives the journal digest of the exact same-Epoch Delete for the original binding. */
+export function nanoHostExactDeleteDigest(
+  binding: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'originPhysicalEpoch'>
+): string {
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(binding.backendSessionId);
+  return commandInputHash({
+    state: 'deleted',
+    proofKind: 'exact',
+    incarnationId,
+    sandboxId: nanoHostSandboxId(incarnationId),
+    originPhysicalEpoch: binding.originPhysicalEpoch,
+    observingPhysicalEpoch: binding.originPhysicalEpoch,
+  });
 }

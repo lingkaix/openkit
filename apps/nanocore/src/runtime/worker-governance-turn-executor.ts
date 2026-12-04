@@ -223,6 +223,7 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
@@ -3829,7 +3830,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
             stepId,
           });
-          const result = commandInputHash({ sandboxId, state: 'deleted' });
+          const result = nanoHostExactDeleteDigest(placement);
           if (
             deletion.state !== 'completed' ||
             deletion.control.kind !== 'inspect-cleanup' ||

@@ -188,6 +188,7 @@ import {
 import {
   createNanoHostEffectRequest,
   nanoHostBackendSessionId,
+  nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
@@ -4394,6 +4395,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (selection.action === 'delete' ? 'bridge.close' : 'sandbox.delete') ||
         original.control.outputRefs.length !== 1 ||
         !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!) ||
+        (selection.action === 'release' &&
+          original.control.outputRefs[0] !== nanoHostExactDeleteDigest(anchor)) ||
         !linked.some(
           ({ inspection }) =>
             inspection.state === 'completed' &&
