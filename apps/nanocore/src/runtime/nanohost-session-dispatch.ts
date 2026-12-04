@@ -4153,7 +4153,15 @@ class PendingEffectStore {
           slot.view = Object.freeze({ ...slot.view, fileExportAbandoned: true });
           slot.releaseProducer?.();
         }
-        slot.waiter?.reject(exit.error);
+        slot.waiter?.reject(
+          operation === 'sandbox.delete' && original.originPhysicalEpoch !== undefined
+            ? new NanoHostAcceptedDeleteOutcomeUnknown(
+                original.requestId,
+                original.originPhysicalEpoch,
+                exit.error.message
+              )
+            : exit.error
+        );
       }
     };
     const abort = () => {

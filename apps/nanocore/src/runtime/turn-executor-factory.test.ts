@@ -4115,7 +4115,7 @@ it('refuses ambiguous compatible Harnesses on cold and cached reads and idle adm
   }
 });
 
-it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn', 'golden W2 after same-Epoch Core reopen', 'golden W2 with unrelated observation 503', 'golden W2 with unrelated observation 409'] as const)(
+it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect refusal', 'retiring readiness retry', 'prepared retiring readiness', 'equal-time readiness after current close', 'late close then readiness retry', 'late close then prepared readiness', 'lower generation close', 'lower generation readiness', 'lower generation acknowledgement', 'fenced Epoch recovery', 'unmarked fenced Epoch recovery', 'twice-fenced Epoch recovery', 'unmarked twice-fenced Epoch recovery', 'failed activation exit', 'interrupted Create exit', 'idle eviction and reattachment', 'release rollback and replay', 'release commit with lost caller ACK', 'sent Delete without result', 'stranded close live reclaim', 'stranded close cold reclaim', 'busy resident', 'paused Create and late retry', 'stale purge refusal', 'revoked purge authority', 'lost purge result', 'workspace completion', 'workspace completion with a second ref', 'invalid purged storage proof', 'deleted Workspace read fault recovery', 'unmarked fenced Epoch cold cleanup', 'cold lost Delete after a completed Turn', 'cold lost Delete after a failed Turn', 'golden W2 after same-Epoch Core reopen', 'golden W2 with unrelated observation 503', 'golden W2 with unrelated observation 409', 'golden W2 with pending Native fence read', 'golden W2 after accepted Delete allowance ends'] as const)(
   'qualifies %s through real owners on one slot',
   { timeout: 120_000 },
   async (scenario) => {
@@ -4162,7 +4162,10 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
   const coldLostDelete = scenario === 'cold lost Delete after a completed Turn' || scenario === 'cold lost Delete after a failed Turn';
   const observationStatus = scenario === 'golden W2 with unrelated observation 503' ? 503
     : scenario === 'golden W2 with unrelated observation 409' ? 409 : undefined;
-  const goldenW2 = scenario === 'golden W2 after same-Epoch Core reopen' || observationStatus !== undefined;
+  const busyFenceRead = scenario === 'golden W2 with pending Native fence read';
+  const expireDeleteAllowance = scenario === 'golden W2 after accepted Delete allowance ends';
+  const goldenW2 = scenario === 'golden W2 after same-Epoch Core reopen' ||
+    observationStatus !== undefined || busyFenceRead || expireDeleteAllowance;
   const restartsWithAuthenticatedTransport = [
     'fenced Epoch recovery',
     'twice-fenced Epoch recovery',
@@ -5208,6 +5211,27 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         triggerActor: { kind: 'user', id: localUserId },
       });
       await publishFactoryAdmission(store, entry);
+      const allowance = harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS;
+      const restoreAllowance = expireDeleteAllowance ? (() => {
+        // Route the effect allowance through Vitest's clock; Node's AbortSignal.timeout uses internal timers.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const clock = vi.spyOn(AbortSignal, 'timeout').mockImplementation((delay) => {
+          if (delay <= 60_000 || delay > allowance) return timeout(delay);
+          const deadline = new AbortController();
+          setTimeout(() => deadline.abort(new DOMException('Effect allowance ended.', 'TimeoutError')), delay);
+          return deadline.signal;
+        });
+        let active = true;
+        const restore = () => {
+          if (!active) return;
+          active = false;
+          clock.mockRestore();
+          vi.useRealTimers();
+        };
+        onTestFinished(restore);
+        return restore;
+      })() : undefined;
       const work = runSchedulerDispatchLoop({
         coreDb, store, turnExecutor: native.executor, executionBackend: native.executor.executionBackend!,
         ...config, maxDispatches: 1,
@@ -5246,31 +5270,105 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
         generation: placement.writerGeneration,
       });
 
-      // The new physical process reports distinct readiness while W2's preparation unwinds.
+      const assertQueued = async () => {
+        const { result, error } = await work;
+        expect(store.getTurnById(entry.turnId), inspect(error, { depth: 6 })).toMatchObject({
+          status: 'pending', error: null,
+        });
+        expect(error).toBeNull();
+        expect(result).toMatchObject({ startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } });
+        expect(attemptActionOwners.listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+          workspaceId: workspaceB, statuses: ['queued'],
+        })).toContainEqual(expect.objectContaining({ queueEntryId: entry.queueEntryId, turnId: entry.turnId }));
+        expect(attempts.requireSchedulerExecutionAttempt(
+          coreDb, testEntityId('attempt', 'golden-w2-before-renewal')
+        )).toMatchObject({ phase: 'closed', disposition: 'not_accepted', operationId: null });
+        expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
+      };
+      if (restoreAllowance) {
+        try {
+          await vi.advanceTimersByTimeAsync(allowance + 1);
+        } finally {
+          restoreAllowance();
+        }
+        // No successor has connected or polled. Only the accepted producer's timer can settle W2.
+        await assertQueued();
+      }
+
       const fresh = await reconnectPeer(undefined, testEntityId('hepoch', 'golden-w2-successor'));
       physical = fresh.connection;
       const fence = readFence(fresh.ready);
       expect(fence).toEqual(expect.any(String));
       // The new Host's normal polling observes the unknown accepted command; it must not resend it.
-      const poll = await dispatch.poll(physical, 'sandbox.delete').then(
+      const pollDelete = () => dispatch.poll(fresh.connection, 'sandbox.delete').then(
         (command) => ({ command, error: null }),
         (error: unknown) => ({ command: null, error })
       );
+      const poll = busyFenceRead ? await (async () => {
+        const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+        const writer = getControlStoreWorkerClient() as unknown as {
+          request(command: ControlWorkerCommand, ...options: unknown[]): Promise<ControlWorkerReply>;
+        };
+        const fenceNative = owner.harnessLifecycle.bind(owner);
+        const closeNative = authority.closePhysicalConnection.bind(authority);
+        const post = writer.request.bind(writer);
+        const readNative = owner.read.bind(owner);
+        const fenced = Promise.withResolvers<void>();
+        const closePending = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        let pending = false;
+        let busyRead = false;
+        // Acknowledge the real Sandbox fence, then withhold the real successor close ACK
+        // until the storage fence's pre-read visits the pending Native owner.
+        const fenceCut = vi.spyOn(owner, 'harnessLifecycle').mockImplementation(async (input) => {
+          const result = await fenceNative(input);
+          if (input.kind === 'sandbox.fence' && input.sandboxBindingRef === original!.currentSandboxBindingRef) {
+            fenced.resolve();
+            await closePending.promise;
+          }
+          return result;
+        });
+        const closeCut = vi.spyOn(authority, 'closePhysicalConnection').mockImplementation(async (connection) => {
+          if (connection === fresh.connection) await fenced.promise;
+          return closeNative(connection);
+        });
+        const ackCut = vi.spyOn(writer, 'request').mockImplementation(async (command, ...options) => {
+          const result = await post(command, ...options);
+          if (command.operation === 'nanohost-owner' && command.mutation.kind === 'runtime-target' &&
+              command.mutation.input.input.kind === 'close' &&
+              command.mutation.input.input.closedGeneration === fresh.ready.connectionGeneration) {
+            pending = true;
+            closePending.resolve();
+            await resume.promise;
+            pending = false;
+          }
+          return result;
+        });
+        const readCut = vi.spyOn(owner, 'read').mockImplementation((query) => {
+          const result = readNative(query);
+          if (pending && result.state === 'unavailable') {
+            busyRead = true;
+            resume.resolve();
+          }
+          return result;
+        });
+        try {
+          const result = await pollDelete();
+          expect(busyRead).toBe(true);
+          return result;
+        } finally {
+          fenced.resolve();
+          closePending.resolve();
+          resume.resolve();
+          readCut.mockRestore();
+          ackCut.mockRestore();
+          closeCut.mockRestore();
+          fenceCut.mockRestore();
+        }
+      })() : await pollDelete();
       expect(poll.command).toBeNull();
       if (poll.error) expect(poll.error).toMatchObject({ message: expect.stringContaining('outcome is unknown') });
-      const { result, error } = await work;
-      expect(store.getTurnById(entry.turnId), inspect(error, { depth: 6 })).toMatchObject({
-        status: 'pending', error: null,
-      });
-      expect(error).toBeNull();
-      expect(result).toMatchObject({ startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } });
-      expect(attemptActionOwners.listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-        workspaceId: workspaceB, statuses: ['queued'],
-      })).toContainEqual(expect.objectContaining({ queueEntryId: entry.queueEntryId, turnId: entry.turnId }));
-      expect(attempts.requireSchedulerExecutionAttempt(
-        coreDb, testEntityId('attempt', 'golden-w2-before-renewal')
-      )).toMatchObject({ phase: 'closed', disposition: 'not_accepted', operationId: null });
-      expect(readOriginalRelease().claim?.releaseProofRef).toBeNull();
+      if (!restoreAllowance) await assertQueued();
       volumes!.get(placement.storageRef)!.attachment = null;
       if (poll.error) {
         // A 409 closes only the new connection; the same physical Epoch may reconnect again.

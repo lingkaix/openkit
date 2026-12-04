@@ -11472,9 +11472,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             error instanceof NanoHostAcceptedDeleteOutcomeUnknown &&
             error.requestId === request.requestId &&
             error.originPhysicalEpoch === originPhysicalEpoch &&
-            failure instanceof ControlStoreWorkerError &&
-            failure.commit === 'not-committed' &&
-            (failure.code === 'busy' || failure.code === 'unavailable')
+            ((failure instanceof ControlStoreWorkerError &&
+              failure.commit === 'not-committed' &&
+              (failure.code === 'busy' || failure.code === 'unavailable')) ||
+              (failure instanceof OperationError &&
+                failure.code === 'operation_storage_unavailable' &&
+                failure.status === 503))
           )
             throw error;
           throw failure;
