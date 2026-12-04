@@ -198,6 +198,7 @@ let appTlsListen: NativeTlsListenOptions | null | undefined;
 let checkListenerTlsChange: (() => Promise<boolean>) | undefined;
 let nanoHostListener: NanoHostTransportListener | null | undefined;
 let nanoHostTlsListen: NativeTlsListenOptions | null | undefined;
+let nanoHostListenerCertificateNotAfter: string | null | undefined;
 let coreDb: CoreDb | undefined;
 // Audit may use the existing native lifetime only after Core migrations succeed.
 let coreMigrationsComplete = false;
@@ -303,13 +304,16 @@ const bootResult = await runBootPhases({
         const appUsesTls = bindRequiresServerAuthenticatedTls(bindHost);
         if (appUsesTls || nanoHostListener?.secure) {
           const source = readNativeTlsSource(process.env);
-          const { listenOptions, publicGeneration } = await loadNativeTlsMaterial(source);
+          const { listenOptions, publicGeneration, leafNotAfter } =
+            await loadNativeTlsMaterial(source);
           appTlsListen = appUsesTls ? listenOptions : null;
           nanoHostTlsListen = nanoHostListener?.secure ? listenOptions : null;
+          nanoHostListenerCertificateNotAfter = nanoHostListener?.secure ? leafNotAfter : null;
           checkListenerTlsChange = createNativeTlsReloadCheck(source, publicGeneration);
         } else {
           appTlsListen = null;
           nanoHostTlsListen = null;
+          nanoHostListenerCertificateNotAfter = null;
         }
 
         for (const diagnostic of runtimeConfigSnapshot.diagnostics) {
@@ -967,6 +971,7 @@ const app = createApp({
       vaultHealth: activeVaultUnlockState.backend().health().state,
       llmGatewayAvailable,
       dataRoot,
+      nanoHostListenerCertificateNotAfter: nanoHostListenerCertificateNotAfter ?? null,
     });
   },
   mode,
@@ -990,7 +995,8 @@ const port = requireBootValue(bindPort, 'HTTP bind port was not resolved.');
 if (
   appTlsListen === undefined ||
   nanoHostListener === undefined ||
-  nanoHostTlsListen === undefined
+  nanoHostTlsListen === undefined ||
+  nanoHostListenerCertificateNotAfter === undefined
 ) {
   throw new Error('NanoCore listener configuration was not resolved during boot.');
 }

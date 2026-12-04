@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AgentManifest } from './agents/manifest.js';
 import type { BetterAuthServer } from './auth/middleware.js';
+import { computeBootReadinessSnapshot, computeCurrentReadiness } from './bootstrap/readiness.js';
 import { ProviderRegistry } from './providers/registry.js';
 import { listAppliedMigrationIds } from './storage/migrate.js';
 import { resolveTelemetryConfiguration } from './telemetry.js';
@@ -217,6 +218,37 @@ describe('Settings diagnostics app API', () => {
     ]);
     expect(body.providers.diagnostics[0]).not.toHaveProperty('providerId');
     expect(body.providers.diagnostics[0]).not.toHaveProperty('checkedAt');
+  });
+
+  it('projects NanoHost listener certificate expiry through existing boot readiness reasons', async () => {
+    const notAfter = '2026-12-15T00:00:00.000Z';
+    const snapshot = computeBootReadinessSnapshot({ bootId: 'boot_certificate' });
+    const readiness = computeCurrentReadiness({
+      snapshot,
+      dataRoot: '/tmp/openkit-certificate-readiness-test',
+      vaultHealth: 'available',
+      llmGatewayAvailable: true,
+      nanoHostListenerCertificateNotAfter: notAfter,
+      now: () => Date.parse('2026-12-01T00:00:00.000Z'),
+    });
+    const app = createApp({ getBootReadiness: () => readiness });
+
+    const res = await app.request(...operationRequest('diagnostics.app', {}));
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body).not.toHaveProperty('nanoHostListenerCertificate');
+    expect(body.boot.subsystems.config.reasons).toContainEqual(
+      expect.objectContaining({
+        code: 'config.nanohost_listener_certificate_warning',
+        blocks: [],
+      })
+    );
+    expect(
+      body.boot.subsystems.config.reasons.find(
+        (reason: { code: string }) => reason.code === 'config.nanohost_listener_certificate_warning'
+      )?.message
+    ).toContain(notAfter);
   });
 
   it('keeps generic internal-agent runtime state out of App Diagnostics', async () => {
