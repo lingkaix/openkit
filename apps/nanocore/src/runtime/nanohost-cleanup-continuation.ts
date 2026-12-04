@@ -1,9 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
-import type {
-  NanoHostRecoveryLease,
-  NanoHostWorkerRecoveryState,
-} from '../storage/nanohost-recovery-native.js';
+import type { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
+import type { NanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 

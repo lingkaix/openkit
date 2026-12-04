@@ -278,7 +278,7 @@ import {
   NanoHostUnenqueuedTurnStartSchema,
   NanoHostWorkerRecoveryState,
   NanoHostWorkspaceCleanupProofSchema,
-} from './nanohost-recovery-native.js';
+} from './nanohost-recovery-codecs.js';
 import {
   type ControlPrivateWorkspaceInput,
   ControlPrivateWorkspaceInputSchema,

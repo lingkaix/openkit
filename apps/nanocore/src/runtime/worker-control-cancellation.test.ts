@@ -13,10 +13,8 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import {
-  NanoHostWorkerRecoveryState,
-  readNanoHostPhysicalCleanupReceipt,
-} from '../storage/nanohost-recovery-native.js';
+import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
+import { readNanoHostPhysicalCleanupReceipt } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { resolveAdmittedNanoHostFinalBinding } from '../storage/nanohost-worker-binding.js';

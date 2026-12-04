@@ -106,7 +106,6 @@ import { commandInputHash, frameControlScalarText } from './control-store-input.
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
-  readAdmittedNanoHostAttempt,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import {
@@ -146,6 +145,7 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
+import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import { readServerCallUsageIds } from './server-work-call.js';

@@ -30,10 +30,8 @@ import { writeWorkerControlAcceptedRecord } from '../runtime/worker-control-reco
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
-import {
-  NanoHostWorkerRecoveryState,
-  readNanoHostRecoveryLease,
-} from '../storage/nanohost-recovery-native.js';
+import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
+import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import {
   currentAdmittedTestNanoHostOwner,

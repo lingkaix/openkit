@@ -13,7 +13,7 @@ import {
 import { createWorkerControlSequenceRecorder } from '../runtime/worker-control-sequences.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
-import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-native.js';
+import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,

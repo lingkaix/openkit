@@ -80,8 +80,8 @@ import {
 } from '../storage/db.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import type { NanoHostCleanupOccurrence } from '../storage/nanohost-recovery-codecs.js';
 import {
-  type NanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,

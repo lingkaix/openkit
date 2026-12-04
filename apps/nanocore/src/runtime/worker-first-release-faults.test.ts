@@ -79,6 +79,7 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
+import * as executionAttempts from './execution-attempts.js';
 import {
   acceptSchedulerExecutionObservation,
   bindSchedulerExecutionAttemptSession,
@@ -6273,6 +6274,62 @@ function s3S5Witness(
 }
 
 describe('S3 Create receipt witnesses: live wire delivery', () => {
+  s3Witness(
+    'does not recover an acknowledged Create while its live producer prepares Bridge Open',
+    async () => {
+      const bridgeReached = Promise.withResolvers<void>();
+      const resumeBridge = Promise.withResolvers<void>();
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      try {
+        const command = await s3PollCreate(f.post);
+        const recordOperation = executionAttempts.recordSchedulerExecutionOperation;
+        vi.spyOn(executionAttempts, 'recordSchedulerExecutionOperation').mockImplementation(
+          async (db, input) => {
+            if (input.attemptId === command.leaseId && input.operationId !== command.requestId) {
+              bridgeReached.resolve();
+              await resumeBridge.promise;
+            }
+            return recordOperation(db, input);
+          }
+        );
+        const { storageRef, attachmentGeneration } = command.storage;
+        const readVolume = () =>
+          onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }));
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await bridgeReached.promise;
+        const attached = readVolume();
+        expect(attached).toMatchObject({ state: 'attached', attachmentGeneration });
+        expect(requireSchedulerExecutionAttempt(f.coreDb, command.leaseId)).toMatchObject({
+          operationId: command.requestId,
+          phase: 'open',
+          disposition: 'accepted',
+          deadline: null,
+        });
+        expect(
+          await f.post(s3Paths.receiptsPoll, {
+            schemaVersion: 1,
+            retained: [{ requestId: command.requestId, attemptId: command.leaseId }],
+          })
+        ).toEqual({ status: 204, body: '' });
+        expect(readVolume()).toEqual(attached);
+        resumeBridge.resolve();
+        await s3CompleteTurn(f);
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      } finally {
+        resumeBridge.resolve();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
   for (const cut of ['result lost before Core', 'result ACK lost after Core commit'] as const) {
     s3Witness(
       `W6 consumes one live created Create exactly once when the ${cut} and the Host replays on G2`,

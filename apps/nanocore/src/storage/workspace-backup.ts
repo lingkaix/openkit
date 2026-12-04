@@ -116,7 +116,6 @@ import {
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
-  readAdmittedNanoHostAttempt,
   type WorkspaceFreezeAdmission,
   type WorkspaceFrozenAdmission,
 } from './control-store-worker-client.js';
@@ -138,6 +137,7 @@ import {
 } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
+import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {
   exportRecurringPortableHistory,
   RECURRING_PORTABLE_FEATURE,
