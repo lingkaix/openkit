@@ -516,7 +516,7 @@ export function validateTestGovernance(root) {
 /**
  * Returns the outer verb of each literal top-level SQLite statement.
  *
- * This is a bounded lexer for the ratchet, not a SQL parser. It skips quoted text, quoted identifiers, and comments; substitutions in templates are unknown expressions, never SQL verbs. CREATE [TEMP|TEMPORARY] TRIGGER is one statement through the END that is not closing a nested CASE expression.
+ * This is a bounded lexer for the ratchet, not a SQL parser. It skips quoted text, quoted identifiers, and comments; substitutions in templates are unknown expressions, never SQL verbs. CREATE [TEMP|TEMPORARY] TRIGGER stays one statement until an END that starts a body statement, after BEGIN or a body semicolon, and is followed by a semicolon or the end of the literal.
  */
 function sqlStatementVerbs(statement) {
   const tokens = sqlTokens(statement);
@@ -529,19 +529,25 @@ function sqlStatementVerbs(statement) {
     current = [];
   };
 
-  for (const token of tokens) {
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
     if (trigger) {
-      if (trigger.complete) {
-        if (token.type === 'semicolon') trigger = null;
+      if (trigger.phase === 'header') {
+        if (token.type === 'word' && token.text === 'BEGIN') {
+          trigger.phase = 'body';
+          trigger.statementStart = true;
+        }
         continue;
       }
-      if (token.type === 'word') {
-        if (token.text === 'CASE') trigger.caseDepth += 1;
-        else if (token.text === 'END') {
-          if (trigger.caseDepth > 0) trigger.caseDepth -= 1;
-          else trigger.complete = true;
+      if (trigger.statementStart && token.type === 'word' && token.text === 'END') {
+        const next = tokens[index + 1];
+        if (!next || next.type === 'semicolon') {
+          trigger = null;
+          if (next?.type === 'semicolon') index += 1;
+          continue;
         }
       }
+      trigger.statementStart = token.type === 'semicolon';
       continue;
     }
 
@@ -553,10 +559,10 @@ function sqlStatementVerbs(statement) {
     if (isCreateTriggerPrefix(current)) {
       verbs.push('CREATE');
       current = [];
-      trigger = { caseDepth: 0, complete: false };
+      trigger = { phase: 'header', statementStart: false };
     }
   }
-  finishStatement();
+  if (!trigger) finishStatement();
   return verbs;
 }
 

@@ -295,6 +295,46 @@ test('validateTestGovernance counts raw-SQL writes only in non-owner NanoCore te
   }
 });
 
+/** Runs one SQL literal on a disposable database seeded with id 7. */
+function rowsAfterDisposableSql(sql) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      [
+        "import { DatabaseSync } from 'node:sqlite';",
+        "import { readFileSync } from 'node:fs';",
+        'const sql = readFileSync(0, "utf8");',
+        "const db = new DatabaseSync(':memory:');",
+        "db.exec('CREATE TABLE t (id INTEGER, end INTEGER)');",
+        "db.exec('INSERT INTO t (id, end) VALUES (7, 7)');",
+        'db.exec(sql);',
+        "const rows = db.prepare('SELECT id FROM t ORDER BY id').all().map((row) => row.id);",
+        'process.stdout.write(JSON.stringify(rows));',
+      ].join('\n'),
+    ],
+    { encoding: 'utf8', input: sql }
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+/**
+ * Derives the top-level write count from SQLite.
+ * The trigger body must leave the seeded row untouched. A trailing DELETE empties it.
+ */
+function writesObservedBySqlite(sql) {
+  const triggerEnd = sql.lastIndexOf('END;');
+  assert.notEqual(triggerEnd, -1, 'fixture trigger has no END terminator');
+  const body = sql.slice(0, triggerEnd + 'END;'.length);
+  assert.deepEqual(rowsAfterDisposableSql(body), [7]);
+  const after = rowsAfterDisposableSql(sql);
+  if (after.length === 1 && after[0] === 7) return 0;
+  assert.deepEqual(after, []);
+  return 1;
+}
+
 test('scanNanoCoreRawSqlWrites classifies SQLite statements rather than string prefixes', async (t) => {
   const { scanNanoCoreRawSqlWrites } = await loadGovernance();
   const path = 'apps/nanocore/src/evaluation-candidates.test.ts';
@@ -340,12 +380,33 @@ test('scanNanoCoreRawSqlWrites classifies SQLite statements rather than string p
       sql: 'CREATE TEMPORARY TRIGGER tr3 AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t (id) VALUES (1)',
       writes: 1,
     },
+    {
+      name: 'END as an unquoted alias inside a trigger is not the terminator',
+      sql: 'CREATE TRIGGER tr AFTER INSERT ON t BEGIN\n  SELECT 1 AS end;\n  UPDATE t SET id=1;\nEND;',
+      writes: 0,
+      observe: true,
+    },
+    {
+      name: 'a write after a trigger that uses END as an alias counts once',
+      sql: 'CREATE TRIGGER tr AFTER INSERT ON t BEGIN\n  SELECT 1 AS end;\n  UPDATE t SET id=1;\nEND;\nDELETE FROM t',
+      writes: 1,
+      observe: true,
+    },
+    {
+      name: 'END as an unquoted column name inside a trigger is not the terminator',
+      sql: 'CREATE TRIGGER tr AFTER INSERT ON t BEGIN\n  SELECT end FROM t;\n  UPDATE t SET id=1;\nEND;\nDELETE FROM t',
+      writes: 1,
+      observe: true,
+    },
   ];
   for (const row of cases) {
     await t.test(row.name, () => {
       const source = row.source ?? `db.exec(${JSON.stringify(row.sql)});`;
       const root = writeFixtureRepo({ [path]: source });
       try {
+        if (row.observe === true) {
+          assert.equal(writesObservedBySqlite(row.sql), row.writes);
+        }
         assert.equal(scanNanoCoreRawSqlWrites(root), row.writes);
       } finally {
         rmSync(root, { force: true, recursive: true });
