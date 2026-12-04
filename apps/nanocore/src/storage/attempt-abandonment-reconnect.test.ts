@@ -26,6 +26,7 @@ import {
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createAttemptAbandonmentStorage } from './attempt-abandonment.test-support.js';
@@ -90,6 +91,7 @@ it('replays the original committed abandonment while the next Host generation is
       freshEmpty: true,
       predecessorFenced: true,
       physicalEpoch: 'a'.repeat(64),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: new Date().toISOString(),
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
