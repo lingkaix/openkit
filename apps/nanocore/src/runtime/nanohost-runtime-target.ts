@@ -69,6 +69,7 @@ export async function upsertNanoHostRuntimeTarget(
     ready: input.ready,
     freshEmpty: input.freshEmpty,
     physicalEpoch: input.physicalEpoch,
+    receiptStoreId: input.receiptStoreId,
   }))!;
 }
 

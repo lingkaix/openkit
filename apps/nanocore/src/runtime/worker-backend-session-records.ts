@@ -1063,3 +1063,15 @@ export function retireOrphanWorkerBackendSession(
   });
   return session;
 }
+
+/** Replaces recovery metadata for the exact existing backend anchor inside its admitted writer. */
+export function writeWorkerBackendCleanupRecovery(
+  owner: { readonly sqlite: Database.Database },
+  attemptId: string,
+  recoveryJson: string
+): void {
+  const result = owner.sqlite
+    .prepare('UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?')
+    .run(recoveryJson, attemptId);
+  if (result.changes !== 1) throw new Error('Worker backend recovery anchor changed.');
+}

@@ -1,0 +1,155 @@
+import { commandInputHash } from '../storage/control-store-input.js';
+import type { WorkspaceDb } from '../storage/db.js';
+import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
+import {
+  readExecutionJournalInvocation,
+  readRetainedExecutionJournalIntent,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+} from './execution-journal.js';
+import type { ExecutionJournalIntent } from './execution-step-journal.js';
+
+/** Retained original Q and placement selected by the Workspace journal owner. */
+export function readCreateOccurrence(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const rows = workspace.sqlite
+    .prepare(`
+    SELECT e.id AS executionId, s.step_id AS stepId, s.ordinal AS ordinal
+    FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+    WHERE e.work_id=? AND e.definition_version=?
+      AND json_extract(s.control_json,'$.attemptId')=?
+      AND json_extract(s.control_json,'$.kind')='materialize'
+      AND json_extract(s.invocation_json,'$.carriage.operation')='sandbox.create'
+    LIMIT 2
+  `)
+    .all(attempt.turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attempt.attemptId) as {
+    executionId: string;
+    stepId: string;
+    ordinal: number;
+  }[];
+  if (rows.length === 0) return null;
+  if (rows.length !== 1) throw new Error('NanoHost Create occurrence is ambiguous.');
+  const { executionId, stepId, ordinal } = rows[0]!;
+  const ref = {
+    execution: {
+      owner: { kind: 'workspace' as const, workspaceId: workspace.workspaceId },
+      executionId,
+    },
+    stepId,
+  };
+  const original = readExecutionJournalInvocation(workspace, ref);
+  const [
+    turnId,
+    packageSnapshotId,
+    storageRef,
+    generation,
+    identityId,
+    connectionGeneration,
+    originPhysicalEpoch,
+  ] = original.control.inputRefs;
+  const requestId = original.carriage.requestId;
+  const targetId = original.control.target?.targetId;
+  if (
+    original.control.inputRefs.length !== 7 ||
+    turnId !== attempt.turnId ||
+    original.control.workId !== attempt.turnId ||
+    original.carriage.bindingRef !== attempt.bindingRef ||
+    original.control.target?.allocationRef !== attempt.bindingRef ||
+    original.control.target?.backendKind !== 'nanohost' ||
+    !targetId ||
+    !packageSnapshotId ||
+    !storageRef ||
+    !identityId ||
+    !originPhysicalEpoch ||
+    !/^[0-9a-f]{64}$/.test(originPhysicalEpoch) ||
+    !connectionGeneration ||
+    !Number.isSafeInteger(Number(connectionGeneration)) ||
+    !generation ||
+    !/^[1-9][0-9]*$/.test(generation) ||
+    !Number.isSafeInteger(Number(generation)) ||
+    !requestId ||
+    !/^[0-9a-f]{64}$/.test(requestId) ||
+    original.control.operationId !== requestId
+  )
+    throw new Error('NanoHost Create occurrence lost its original identity.');
+  return {
+    original,
+    ordinal,
+    requestId,
+    targetId,
+    packageSnapshotId,
+    storageRef,
+    generation: Number(generation),
+    identityId,
+    connectionGeneration: Number(connectionGeneration),
+    originPhysicalEpoch,
+  };
+}
+
+/** Reads at most one linked Create receipt consumption and rejects ambiguous ownership. */
+export function readConsumption(workspace: WorkspaceDb, original: ExecutionJournalIntent) {
+  const rows = workspace.sqlite
+    .prepare(`
+    SELECT step_id AS stepId FROM control_execution_steps
+    WHERE execution_id=? AND inspected_execution_id=? AND inspected_step_id=?
+      AND json_extract(control_json,'$.kind')='consume-receipt' LIMIT 2
+  `)
+    .all(
+      original.execution.ref.executionId,
+      original.execution.ref.executionId,
+      original.stepId
+    ) as { stepId: string }[];
+  if (rows.length > 1) throw new Error('NanoHost Create receipt consumption is ambiguous.');
+  return rows[0]
+    ? readExecutionJournalInvocation(workspace, {
+        execution: original.execution.ref,
+        stepId: rows[0].stepId,
+      })
+    : null;
+}
+
+/** Commits the closed Create disposition in its existing linked consumption fingerprint. */
+export function createConsumptionFingerprint(
+  childFingerprint: string,
+  outcomeDigest: string,
+  kind: 'created' | 'effect_failed'
+): string {
+  return commandInputHash({ child: childFingerprint, result: outcomeDigest, outcome: kind });
+}
+
+/** Verifies a settled Create disposition from its immutable original and exact linked receipt. */
+export function readCreateSettlementDecision(
+  workspace: WorkspaceDb,
+  occurrence: ReturnType<typeof readExecutionJournalInvocation>
+): 'created' | 'effect_failed' | null {
+  const original = readRetainedExecutionJournalIntent(workspace, occurrence.ref);
+  const consumed = readConsumption(workspace, original);
+  const [digest] = consumed?.control.inputRefs ?? [];
+  const kind =
+    digest &&
+    (['created', 'effect_failed'] as const).find(
+      (candidate) =>
+        consumed?.control.fingerprint ===
+        createConsumptionFingerprint(occurrence.control.fingerprint, digest, candidate)
+    );
+  if (
+    consumed?.state !== 'completed' ||
+    !digest ||
+    !/^sha256:[0-9a-f]{64}$/.test(digest) ||
+    (kind !== 'created' && kind !== 'effect_failed') ||
+    consumed.control.inputRefs.length !== 1 ||
+    consumed.control.outputRefs.length !== 1 ||
+    consumed.control.outputRefs[0] !== digest ||
+    consumed.carriage.requestId !== occurrence.carriage.requestId ||
+    consumed.control.operationId !== occurrence.control.operationId ||
+    consumed.control.attemptId !== occurrence.control.attemptId ||
+    (occurrence.state === 'unknown'
+      ? occurrence.control.outputRefs.length !== 0
+      : occurrence.state !== (kind === 'created' ? 'completed' : 'failed') ||
+        occurrence.control.outputRefs.length !== 1 ||
+        occurrence.control.outputRefs[0] !== digest)
+  )
+    return null;
+  return kind;
+}

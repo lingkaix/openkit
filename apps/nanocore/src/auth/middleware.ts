@@ -268,7 +268,12 @@ function isPublicRoute(method: string, path: string): boolean {
   if (method === 'POST' && isNanoHostTransportAdmissionPath(path)) {
     return true;
   }
-  if (method === 'POST' && path.startsWith('/api/nanohost/transport/effects/')) {
+  if (
+    method === 'POST' &&
+    (path.startsWith('/api/nanohost/transport/effects/') ||
+      path === '/api/nanohost/transport/receipts/poll' ||
+      path === '/api/nanohost/transport/receipts/report')
+  ) {
     return true;
   }
 

@@ -56,7 +56,12 @@ async function allocateTarget(
   return target;
 }
 
-async function markTargetReady(owner: TargetOwner, input: UpsertNanoHostRuntimeTargetInput) {
+async function markTargetReady(
+  owner: TargetOwner,
+  input: Omit<UpsertNanoHostRuntimeTargetInput, 'receiptStoreId'> & {
+    readonly receiptStoreId?: string;
+  }
+) {
   const {
     targetId,
     identityId,
@@ -70,6 +75,7 @@ async function markTargetReady(owner: TargetOwner, input: UpsertNanoHostRuntimeT
   } = input;
   const target = await owner.transition({
     kind: 'ready',
+    receiptStoreId: input.receiptStoreId ?? 'b'.repeat(64),
     targetId,
     identityId,
     deploymentId,
@@ -700,6 +706,7 @@ async function retainBootTarget(fixture: ReturnType<typeof createTargetBootFixtu
         freshEmpty: true,
         predecessorFenced: true,
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: 'b'.repeat(64),
       })
     ).resolves.toMatchObject({ state: 'ready', value: { ready: true } });
   await shutdownControlStoreWorkerClient();

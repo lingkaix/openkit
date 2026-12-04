@@ -319,6 +319,7 @@ mod tests {
         let mut command = crate::nanocore_session::PolledEffectCommand {
             kind: crate::epoch_coordinator::RuntimeEffectKind::InspectStorage,
             request_id: "a".repeat(64),
+            origin_physical_epoch: None,
             input: serde_json::json!({"storageRef": "storage-one", "attachmentGeneration": 1}),
             file_data: None,
             admission_failure: None,

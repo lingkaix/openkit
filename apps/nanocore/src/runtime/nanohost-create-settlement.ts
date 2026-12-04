@@ -1,0 +1,708 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { compareCodeUnits, isSealedTurnTerminal, TurnStatusSchema } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
+import { FsStore } from '../lib/store.js';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import { readProduct } from '../storage/control-store-product-records.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+import {
+  acceptSchedulerExecutionObservation,
+  listOpenSchedulerExecutionAttempts,
+  markSchedulerExecutionAttemptClosing,
+  requireSchedulerExecutionAttempt,
+  type SchedulerExecutionAttemptRecord,
+  schedulerExecutionCorrelation,
+} from './execution-attempts.js';
+import {
+  hasGovernedWorkerTurnCleanup,
+  readExecutionJournalInvocation,
+  readExecutionJournalRoot,
+  readNanoHostCreateReservationState,
+  readRetainedExecutionJournalIntent,
+} from './execution-journal.js';
+import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import {
+  createConsumptionFingerprint,
+  readConsumption,
+  readCreateOccurrence,
+  readCreateSettlementDecision,
+} from './nanohost-create-journal.js';
+import type {
+  CreateReceiptOutcome,
+  CreateReceiptRecoveryLookup,
+  ReadCreateReceiptRecovery,
+} from './nanohost-create-receipt.js';
+import {
+  createNanoHostInitialImageRequest,
+  nanoHostSandboxIdFromBackendSessionId,
+} from './nanohost-effect-identity.js';
+import { getWorkerBackendSession } from './worker-backend-session-records.js';
+import { getWorkerCheckpoint } from './worker-checkpoints.js';
+import { endWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
+import {
+  type AdmittedWorkerStorageAttachment,
+  activateWorkerStorageAttachment,
+  getWorkerStorageBinding,
+  markWorkerStorageAttachmentUnknown,
+  releaseWorkerStorageAttachment,
+  type WorkerStorageBinding,
+  type WriteNanoHostStorageAttachment,
+  type WriteNanoHostStorageTransition,
+} from './worker-storage-bindings.js';
+
+function consumptionIntent(
+  original: ExecutionJournalIntent,
+  outcome: CreateReceiptOutcome
+): ExecutionJournalIntent {
+  const reservation = readNanoHostCreateReservationState(original.control, original.carriage);
+  return {
+    ...original,
+    stepId: randomUUID(),
+    parentStepId: null,
+    parent: null,
+    inspectedStep: { execution: original.execution.ref, stepId: original.stepId },
+    control: {
+      ...original.control,
+      kind: 'consume-receipt',
+      target: null,
+      invocationId: randomUUID(),
+      inputRefs: [outcome.outcomeDigest],
+      outputRefs: [],
+      // The write-ahead reference belongs to Create. Receipt consumption keeps its own carried authority.
+      authorityRefs: reservation
+        ? original.control.authorityRefs.slice(0, -1)
+        : original.control.authorityRefs,
+      fingerprint: createConsumptionFingerprint(
+        original.control.fingerprint,
+        outcome.outcomeDigest,
+        outcome.kind
+      ),
+      deadlineUnixNano: null,
+    },
+    span: {
+      ...original.span,
+      spanId: randomBytes(8).toString('hex'),
+      parentSpanId: original.execution.span.spanId,
+      startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+      name: 'worker.consume-receipt',
+      links: [
+        {
+          traceId: original.span.traceId,
+          spanId: original.span.spanId,
+          flags: original.span.flags,
+          attributes: [],
+          droppedAttributesCount: 0,
+        },
+      ],
+    },
+  };
+}
+
+type CreateOccurrence = NonNullable<ReturnType<typeof readCreateOccurrence>>;
+type NativeRead = <Value>(read: (sqlite: Database.Database) => Value) => Value;
+type CreateRecoveryStorage = {
+  readonly workerStorageBinding: WriteNanoHostStorageTransition;
+  readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
+};
+
+/** Reads journal and Native lineage for one exact receipt. Missing or conflicting reads hold. */
+export function readCreateReceiptSubject(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  readNative: NativeRead,
+  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string }
+) {
+  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  try {
+    const create = readCreateOccurrence(workspace, attempt);
+    if (!create || create.identityId !== target.identityId || create.targetId !== target.targetId)
+      return null;
+    const anchor = readNative((sqlite) => getWorkerBackendSession({ sqlite }, attempt.attemptId));
+    if (
+      !anchor ||
+      anchor.workspaceId !== attempt.workspaceId ||
+      anchor.threadId !== attempt.threadId ||
+      anchor.turnId !== attempt.turnId ||
+      anchor.agentSessionId !== attempt.agentSessionId ||
+      anchor.sandboxBindingRef !== attempt.bindingRef ||
+      anchor.packageSnapshotId !== create.packageSnapshotId ||
+      anchor.deploymentId !== target.deploymentId ||
+      anchor.runtimeTargetId !== target.targetId ||
+      anchor.originPhysicalEpoch !== create.originPhysicalEpoch
+    )
+      return null;
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      workspace,
+      workspace.workspaceId,
+      anchor.agentSessionId,
+      anchor.packageSnapshotId
+    )?.snapshot;
+    const laterEffect = workspace.sqlite
+      .prepare(`
+      SELECT 1 FROM control_execution_steps
+      WHERE execution_id=? AND ordinal > ?
+        AND json_extract(control_json,'$.attemptId')=?
+        AND json_extract(control_json,'$.kind')<>'consume-receipt'
+        AND json_extract(invocation_json,'$.carriage.operation') IN ('sandbox.create','bridge.open','sandbox.delete')
+      LIMIT 1
+    `)
+      .get(create.original.ref.execution.executionId, create.ordinal, attempt.attemptId);
+    const preGrant =
+      !!pkg &&
+      attempt.deadline === null &&
+      !laterEffect &&
+      (attempt.operationId === null ||
+        createNanoHostInitialImageRequest(anchor, attempt.attemptId, pkg).requestId ===
+          attempt.operationId);
+    return {
+      create,
+      anchor,
+      preGrant,
+      sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+    };
+  } finally {
+    workspace.sqlite.close();
+  }
+}
+
+export type CreateReceiptSubject = NonNullable<ReturnType<typeof readCreateReceiptSubject>>;
+
+/** Settles the original Create journal entry before any scheduler or Volume write. */
+async function settleCreateJournal(
+  coreDb: CoreDb,
+  create: CreateOccurrence,
+  outcome: CreateReceiptOutcome
+): Promise<void> {
+  const { ref } = create.original;
+  if (ref.execution.owner.kind !== 'workspace')
+    throw new Error('NanoHost Create journal scope conflicts.');
+  const scope = { dataRoot: coreDb.dataRoot, workspaceId: ref.execution.owner.workspaceId };
+  const store = new FsStore({ dataRoot: coreDb.dataRoot });
+  const workspace = openAdmittedWorkspaceReadDb(scope.dataRoot, scope.workspaceId);
+  const state = outcome.kind === 'created' ? 'completed' : 'failed';
+  let original: ExecutionJournalIntent;
+  let invocation: ReturnType<typeof readExecutionJournalInvocation>;
+  let existing: ReturnType<typeof readConsumption>;
+  let consume: ExecutionJournalIntent;
+  try {
+    original = readRetainedExecutionJournalIntent(workspace, ref);
+    invocation = readExecutionJournalInvocation(workspace, ref);
+    existing = readConsumption(workspace, original);
+    if (
+      readExecutionJournalRoot(workspace, ref.execution).phase === 'closed' &&
+      !readCreateSettlementDecision(workspace, invocation)
+    )
+      throw new Error('NanoHost Create journal closed without this receipt.');
+    consume = existing
+      ? readRetainedExecutionJournalIntent(workspace, existing.ref)
+      : consumptionIntent(original, outcome);
+  } finally {
+    workspace.sqlite.close();
+  }
+  if (
+    existing &&
+    (existing.carriage.requestId !== create.requestId ||
+      existing.control.attemptId !== create.original.control.attemptId ||
+      existing.control.inputRefs[0] !== outcome.outcomeDigest ||
+      existing.control.fingerprint !==
+        createConsumptionFingerprint(
+          original.control.fingerprint,
+          outcome.outcomeDigest,
+          outcome.kind
+        ) ||
+      (existing.state !== 'intent' &&
+        (existing.state !== 'completed' ||
+          existing.control.outputRefs[0] !== outcome.outcomeDigest)))
+  )
+    throw new Error('NanoHost Create receipt contradicts the retained disposition.');
+  if (invocation.state === 'intent') {
+    await endWorkerTurnJournalStep(store, scope, original, state, [outcome.outcomeDigest], consume);
+  } else if (invocation.state === 'unknown' && invocation.control.outputRefs.length === 0) {
+    if (!existing) await store.writeWorkspaceExecutionJournalIntent(scope.workspaceId, consume);
+  } else if (
+    invocation.state !== state ||
+    invocation.control.outputRefs[0] !== outcome.outcomeDigest
+  ) {
+    throw new Error('NanoHost Create receipt conflicts with its original journal entry.');
+  }
+  if (existing?.state !== 'completed') {
+    await endWorkerTurnJournalStep(store, scope, consume, 'completed', [outcome.outcomeDigest]);
+  }
+}
+
+/** Settles the exact receipt on the original owners. Scope stays held on successor Epochs. */
+export async function settleCreateReceipt(input: {
+  readonly coreDb: CoreDb;
+  readonly attemptId: string;
+  readonly subject: CreateReceiptSubject;
+  readonly outcome: CreateReceiptOutcome;
+  readonly currentPhysicalEpoch: string;
+  readonly readNative: <Value>(read: (sqlite: Database.Database) => Value) => Value;
+  readonly attachment?: AdmittedWorkerStorageAttachment;
+  readonly transition?: WriteNanoHostStorageTransition | undefined;
+  readonly recoveryStorage?: CreateRecoveryStorage;
+}): Promise<void> {
+  const { coreDb, subject, outcome, currentPhysicalEpoch, readNative } = input;
+  const { create, anchor } = subject;
+  await settleCreateJournal(coreDb, create, outcome);
+  const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
+  if (attempt.operationId !== create.requestId || attempt.phase === 'closed') return;
+  const sameEpoch = currentPhysicalEpoch === create.originPhysicalEpoch;
+  await acceptSchedulerExecutionObservation(coreDb, {
+    ...schedulerExecutionCorrelation(attempt),
+    disposition: outcome.kind === 'created' ? 'accepted' : attempt.disposition,
+    execution: 'pending',
+    fenceRef: null,
+    outcomeRef: null,
+  });
+  const binding = readNative((sqlite) =>
+    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
+  );
+  if (binding?.attachmentGeneration === create.generation && binding.state === 'reserved') {
+    if (
+      binding.workspaceId !== anchor.workspaceId ||
+      binding.runtimeTargetId !== anchor.runtimeTargetId ||
+      binding.deploymentId !== anchor.deploymentId ||
+      binding.currentAgentSessionId !== anchor.agentSessionId ||
+      binding.currentThreadId !== anchor.threadId ||
+      binding.currentSandboxBindingRef !== null
+    )
+      throw new Error('NanoHost Create receipt Volume occupant conflicts.');
+    await applyCreateStorage(input, binding, sameEpoch);
+  } else if (!binding || binding.attachmentGeneration < create.generation) {
+    throw new Error('NanoHost Create receipt has no original Volume reservation.');
+  }
+  if (!sameEpoch) await retainCreateEpochHold(coreDb, attempt, subject, currentPhysicalEpoch);
+}
+
+async function applyCreateStorage(
+  input: Parameters<typeof settleCreateReceipt>[0],
+  binding: WorkerStorageBinding,
+  sameEpoch: boolean
+): Promise<void> {
+  const { coreDb, outcome, subject, recoveryStorage } = input;
+  const transition = input.transition ?? recoveryStorage?.workerStorageBinding;
+  const exact = {
+    attachmentGeneration: binding.attachmentGeneration,
+    expectedRevision: binding.revision,
+    storageRef: binding.storageRef,
+  };
+  const activeTargets = binding.targets
+    .filter(({ active }) => active)
+    .map((target) => ({
+      ...target,
+      initialized: true,
+    }));
+  const priorAvailable =
+    outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'prior_available';
+  const storage = {
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration - Number(priorAvailable),
+    layoutDigest: binding.layoutDigest,
+    scopeDigest: binding.scopeDigest,
+    targets: binding.targets
+      .map(({ active, initialized, target, volumeRef }) => ({
+        target,
+        volumeRef,
+        initialized: initialized || (!priorAvailable && active),
+      }))
+      .sort((left, right) => compareCodeUnits(left.target, right.target)),
+  };
+  const candidate =
+    outcome.kind === 'created'
+      ? { sandboxId: subject.sandboxId, state: 'created', storage }
+      : {
+          failureCode: 'effect_failed',
+          storageEvidence:
+            priorAvailable || outcome.storageEvidence.kind === 'detached_available'
+              ? { kind: outcome.storageEvidence.kind, storage }
+              : outcome.storageEvidence,
+        };
+  if (
+    outcome.outcomeDigest !== commandInputHash(candidate) ||
+    (priorAvailable &&
+      (binding.attachmentGeneration === 1 ||
+        binding.targets.some(({ initialized }) => !initialized))) ||
+    !sameEpoch ||
+    (outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'unusable')
+  ) {
+    await markWorkerStorageAttachmentUnknown(coreDb, exact, transition);
+  } else if (outcome.kind === 'created') {
+    if (!subject.anchor.sandboxBindingRef)
+      throw new Error('NanoHost Create receipt binding is unavailable.');
+    const activation = {
+      ...exact,
+      sandboxBindingRef: subject.anchor.sandboxBindingRef,
+      targets: activeTargets,
+      createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
+    };
+    if (recoveryStorage) {
+      await recoveryStorage.writeStorageAttachment(
+        { ...activation, kind: 'activate' },
+        {
+          attemptId: input.attemptId,
+          verifyBeforePost: (sqlite) => {
+            const current = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
+            const retained = getWorkerStorageBinding({ sqlite }, exact);
+            return (
+              current.phase !== 'closed' &&
+              current.operationId === subject.create.requestId &&
+              current.bindingRef === activation.sandboxBindingRef &&
+              retained?.revision === exact.expectedRevision &&
+              retained.attachmentGeneration === exact.attachmentGeneration &&
+              retained.state === 'reserved'
+            );
+          },
+        }
+      );
+    } else await activateWorkerStorageAttachment(coreDb, activation, input.attachment);
+  } else {
+    await releaseWorkerStorageAttachment(
+      coreDb,
+      {
+        ...exact,
+        cleanupProved: true,
+        createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
+        ...(outcome.storageEvidence.kind === 'detached_available'
+          ? { initializedTargets: activeTargets }
+          : {}),
+      },
+      transition
+    );
+  }
+}
+
+/** Ends abandoned preparation obligations after the same-Epoch cleanup owner proves absence. */
+export async function settleCreatePreparationForCloseout(
+  store: FsStore,
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord
+): Promise<void> {
+  const create = readCreateOccurrence(workspace, attempt);
+  if (!create) return;
+  const root = readExecutionJournalRoot(workspace, create.original.ref.execution);
+  for (const ref of root.openSteps) {
+    const intent = readRetainedExecutionJournalIntent(workspace, ref);
+    if (
+      intent.control.attemptId === attempt.attemptId &&
+      intent.carriage.bindingRef === attempt.bindingRef &&
+      (intent.carriage.operation === 'worker.materialize' ||
+        (intent.carriage.operation === 'bridge.open' &&
+          intent.control.operationId === attempt.operationId &&
+          intent.carriage.requestId === attempt.operationId))
+    )
+      await endWorkerTurnJournalStep(store, workspace, intent, 'unknown');
+  }
+}
+
+/** Records the exact physical fence when available while preserving the covering-release hold. */
+export async function retainCreateEpochHold(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  subject: CreateReceiptSubject,
+  currentPhysicalEpoch: string
+): Promise<void> {
+  if (currentPhysicalEpoch === subject.create.originPhysicalEpoch || attempt.phase === 'closed')
+    return;
+  if (attempt.phase === 'open') {
+    await markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId: attempt.attemptId,
+      cause: 'turn-start-failed',
+    });
+  }
+  const { deploymentId, runtimeTargetId, originPhysicalEpoch } = subject.anchor;
+  const current = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+  if (
+    current.phase !== 'closing' ||
+    !current.operationId ||
+    current.operationId !== attempt.operationId ||
+    current.bindingRef !== attempt.bindingRef
+  )
+    return;
+  const fence = readAppliedNanoHostPhysicalEpochFence(
+    coreDb,
+    {
+      deploymentId,
+      runtimeTargetId,
+      physicalEpoch: originPhysicalEpoch,
+      minimumGeneration: subject.create.connectionGeneration,
+    },
+    current.fenceRef
+  );
+  if (!fence) return;
+  const recordedFence = await acceptSchedulerExecutionObservation(coreDb, {
+    ...schedulerExecutionCorrelation(current),
+    disposition: current.disposition,
+    execution: 'unknown',
+    fenceRef: fence.receiptDigest,
+    outcomeRef: null,
+  });
+  if (recordedFence?.fenceRef !== fence.receiptDigest)
+    throw new Error('NanoHost Create attempt fence could not be read back.');
+}
+
+/** Resolves a retired key only from the exact consumed receipt or governed cleanup. */
+function hasRetainedCreateDisposition(
+  workspace: WorkspaceDb,
+  occurrence: CreateOccurrence['original'],
+  coreFenceRef: string | null
+): boolean {
+  return (
+    readCreateSettlementDecision(workspace, occurrence) !== null ||
+    (coreFenceRef !== null &&
+      occurrence.state === 'unknown' &&
+      occurrence.control.outputRefs.length === 0 &&
+      !readConsumption(workspace, readRetainedExecutionJournalIntent(workspace, occurrence.ref)) &&
+      hasGovernedWorkerTurnCleanup(workspace, occurrence.ref, coreFenceRef))
+  );
+}
+
+/** Holds a granted occurrence without promoting absence or retirement to an effect outcome. */
+async function holdUnprovedCreate(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  subject: CreateReceiptSubject,
+  currentPhysicalEpoch: string,
+  status: Parameters<CreateReceiptRecoveryLookup['hold']>[0]
+): Promise<void> {
+  const { ref } = subject.create.original;
+  const current = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+  if (current.phase === 'closed' || current.operationId !== subject.create.requestId) return;
+  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  let undecided: ExecutionJournalIntent | undefined;
+  try {
+    const original = readExecutionJournalInvocation(workspace, ref);
+    if (status === 'retired' && hasRetainedCreateDisposition(workspace, original, current.fenceRef))
+      return;
+    if (
+      original.state === 'intent' &&
+      readExecutionJournalRoot(workspace, ref.execution).phase !== 'closed'
+    )
+      undecided = readRetainedExecutionJournalIntent(workspace, ref);
+  } finally {
+    workspace.sqlite.close();
+  }
+  if (undecided)
+    await endWorkerTurnJournalStep(
+      new FsStore({ dataRoot: coreDb.dataRoot }),
+      { dataRoot: coreDb.dataRoot, workspaceId: attempt.workspaceId },
+      undecided,
+      'unknown'
+    );
+  await retainCreateEpochHold(coreDb, current, subject, currentPhysicalEpoch);
+}
+
+/** Reads an exact closed disposition before acknowledging retirement of a retained key. */
+export function mayRetireCreateReceipt(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  subject: CreateReceiptSubject,
+  readNative: <Value>(read: (sqlite: Database.Database) => Value) => Value
+): boolean {
+  if (attempt.phase !== 'closed' || subject.anchor.state !== 'cleaned') return false;
+  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  try {
+    const occurrence = subject.create.original;
+    const owner = occurrence.ref.execution.owner;
+    const root = readExecutionJournalRoot(workspace, occurrence.ref.execution);
+    const status = TurnStatusSchema.safeParse(
+      readProduct(workspace.sqlite, owner, 'turn', attempt.turnId)?.record.status
+    );
+    if (
+      root.phase !== 'closed' ||
+      !status.success ||
+      !isSealedTurnTerminal(status.data) ||
+      getWorkerCheckpoint(workspace, attempt.workspaceId, attempt.threadId, attempt.turnId)
+    )
+      return false;
+    if (!hasRetainedCreateDisposition(workspace, occurrence, attempt.fenceRef)) return false;
+    const binding = readNative((sqlite) =>
+      getWorkerStorageBinding({ sqlite }, { storageRef: subject.create.storageRef })
+    );
+    return (
+      !!binding &&
+      binding.workspaceId === subject.anchor.workspaceId &&
+      binding.deploymentId === subject.anchor.deploymentId &&
+      binding.runtimeTargetId === subject.anchor.runtimeTargetId &&
+      (binding.attachmentGeneration > subject.create.generation ||
+        (binding.attachmentGeneration === subject.create.generation &&
+          binding.state !== 'reserved' &&
+          binding.currentSandboxBindingRef !== attempt.bindingRef))
+    );
+  } finally {
+    workspace.sqlite.close();
+  }
+}
+
+/** Resumes same-Epoch no-delivery retirement using the original reservation and immutable failed step. */
+export async function retirePreGrantCreate(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  subject: CreateReceiptSubject,
+  readNative: NativeRead,
+  transition: WriteNanoHostStorageTransition
+): Promise<void> {
+  const { create, anchor } = subject;
+  if (!subject.preGrant || attempt.phase !== 'closing')
+    throw new Error('NanoHost Create has no proved pre-grant occurrence.');
+  const { ref } = create.original;
+  if (
+    ref.execution.owner.kind !== 'workspace' ||
+    !['intent', 'failed'].includes(create.original.state) ||
+    create.original.control.outputRefs.length !== 0
+  )
+    throw new Error('NanoHost Create pre-grant journal evidence conflicts.');
+  const reservation = readNanoHostCreateReservationState(
+    create.original.control,
+    create.original.carriage
+  );
+  const binding = readNative((sqlite) =>
+    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
+  );
+  if (
+    binding &&
+    (binding.workspaceId !== anchor.workspaceId ||
+      binding.runtimeTargetId !== anchor.runtimeTargetId ||
+      binding.deploymentId !== anchor.deploymentId)
+  )
+    throw new Error('NanoHost Create pre-grant Volume lineage conflicts.');
+  const compatibleUnreservedState = binding
+    ? binding.state === 'idle' &&
+      binding.attachmentGeneration === create.generation - 1 &&
+      binding.contributors.every(
+        ({ attachmentGeneration }) => attachmentGeneration < create.generation
+      )
+    : create.generation === 1;
+  if (reservation === 'prepared' && !compatibleUnreservedState)
+    throw new Error('NanoHost Create pre-grant reservation history conflicts.');
+  // Missing or older Native evidence cannot discharge a recorded request. Even when Q has
+  // failed, its release still needs positive readback or the exact reservation to release.
+  if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
+    if (
+      binding.state !== 'reserved' ||
+      binding.currentAgentSessionId !== anchor.agentSessionId ||
+      binding.currentThreadId !== anchor.threadId ||
+      binding.currentSandboxBindingRef !== null
+    )
+      throw new Error('NanoHost Create pre-grant reservation conflicts.');
+    await releaseWorkerStorageAttachment(
+      coreDb,
+      {
+        attachmentGeneration: binding.attachmentGeneration,
+        expectedRevision: binding.revision,
+        storageRef: binding.storageRef,
+        cleanupProved: true,
+        createOriginPhysicalEpoch: create.originPhysicalEpoch,
+      },
+      transition
+    );
+  }
+  if (create.original.state === 'intent') {
+    const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+    let intent: ExecutionJournalIntent;
+    try {
+      intent = readRetainedExecutionJournalIntent(workspace, ref);
+      if (readNanoHostCreateReservationState(intent.control, intent.carriage) !== reservation)
+        throw new Error('NanoHost Create reservation changed before recovery settlement.');
+    } finally {
+      workspace.sqlite.close();
+    }
+    await endWorkerTurnJournalStep(
+      new FsStore({ dataRoot: coreDb.dataRoot }),
+      { dataRoot: coreDb.dataRoot, workspaceId: attempt.workspaceId },
+      intent,
+      'failed'
+    );
+  }
+  if (reservation !== 'prepared' && (!binding || binding.attachmentGeneration < create.generation))
+    throw new Error('NanoHost Create pre-grant release is unproved.');
+}
+
+/** Supplies bounded lookup correlation and exact retirement proof to authenticated transport. */
+export const bindCreateReceiptRecovery =
+  (storageOwner: () => CreateRecoveryStorage | undefined): ReadCreateReceiptRecovery =>
+  async ({ coreDb, target, currentPhysicalEpoch, readNative, retained, seen, budget }) => {
+    const queries: CreateReceiptRecoveryLookup[] = [];
+    for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
+      if (queries.length >= budget) break;
+      if (attempt.backendId !== 'nanohost' || attempt.deadline !== null) continue;
+      let subject: ReturnType<typeof readCreateReceiptSubject>;
+      try {
+        subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);
+      } catch {
+        // This occurrence has no readable exact lineage. Other attempts retain their own lookup.
+        continue;
+      }
+      if (!subject) continue;
+      const { create, sandboxId } = subject;
+      if (attempt.operationId !== create.requestId || seen.has(create.requestId)) {
+        if (subject.preGrant && create.originPhysicalEpoch !== currentPhysicalEpoch)
+          await retainCreateEpochHold(coreDb, attempt, subject, currentPhysicalEpoch);
+        continue;
+      }
+      let accepted:
+        | {
+            readonly digest: string;
+            readonly kind: CreateReceiptOutcome['kind'];
+            readonly settlement: Promise<void>;
+          }
+        | undefined;
+      const accept = async (outcome: CreateReceiptOutcome) => {
+        if (
+          accepted &&
+          (accepted.digest !== outcome.outcomeDigest || accepted.kind !== outcome.kind)
+        )
+          throw new Error('NanoHost Create lookup conflicts with its settlement.');
+        const recoveryStorage = storageOwner();
+        if (!recoveryStorage) throw new Error('NanoHost Create Volume owner is unavailable.');
+        accepted ??= {
+          digest: outcome.outcomeDigest,
+          kind: outcome.kind,
+          settlement: settleCreateReceipt({
+            coreDb,
+            attemptId: attempt.attemptId,
+            subject,
+            outcome,
+            currentPhysicalEpoch,
+            readNative,
+            recoveryStorage,
+          }),
+        };
+        try {
+          await accepted.settlement;
+        } catch (error) {
+          accepted = undefined;
+          throw error;
+        }
+      };
+      queries.push({
+        requestId: create.requestId,
+        attemptId: attempt.attemptId,
+        originPhysicalEpoch: create.originPhysicalEpoch,
+        sandboxId,
+        storageRef: create.storageRef,
+        attachmentGeneration: create.generation,
+        accept,
+        hold: (status) =>
+          holdUnprovedCreate(coreDb, attempt, subject, currentPhysicalEpoch, status),
+      });
+    }
+    const ackRequestIds: string[] = [];
+    for (const key of retained) {
+      try {
+        const attempt = requireSchedulerExecutionAttempt(coreDb, key.attemptId);
+        if (attempt.phase !== 'closed' || attempt.backendId !== 'nanohost') continue;
+        const subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);
+        if (
+          subject?.create.requestId === key.requestId &&
+          mayRetireCreateReceipt(coreDb, attempt, subject, readNative)
+        )
+          ackRequestIds.push(key.requestId);
+      } catch {
+        // A missing or unreadable retained owner cannot authorize deletion.
+      }
+    }
+    return { queries, ackRequestIds };
+  };

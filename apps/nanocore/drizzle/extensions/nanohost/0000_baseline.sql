@@ -82,6 +82,7 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`ready` integer NOT NULL,
 	`fresh_empty` integer NOT NULL,
 	`physical_epoch` text,
+	`receipt_store_id` text,
 	`observed_at` text NOT NULL,
 	`slot_count` integer NOT NULL,
 	`last_fresh_ready_at` text,

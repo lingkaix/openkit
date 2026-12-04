@@ -143,6 +143,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -257,6 +258,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
   await owner.transition({ kind: 'allocate', ...target });
   await owner.transition({
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     ...target,
     connectionGeneration: 1,
     physicalEpoch,
@@ -557,6 +559,7 @@ it('refuses a stale target before Native cleanup CAS and retains the exact physi
   await f.owner.transition({
     ...f.target,
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 2,
     physicalEpoch,
@@ -600,6 +603,7 @@ it('refuses a stale target before Native cleanup CAS and retains the exact physi
   await f.owner.transition({
     ...f.target,
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 3,
     physicalEpoch,
@@ -1545,6 +1549,7 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
   await f.owner.transition({
     ...f.target,
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 2,
     physicalEpoch: 'b'.repeat(64),
@@ -1802,6 +1807,7 @@ it('restores only the original cleanup result after a lost caller and independen
   await f.owner.transition({
     ...f.target,
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: deadline,
     connectionGeneration: 2,
     physicalEpoch,
@@ -1845,6 +1851,7 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
   await f.owner.transition({
     ...f.target,
     kind: 'ready',
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 2,
     physicalEpoch: 'b'.repeat(64),
@@ -4073,6 +4080,7 @@ it.each([
     await f.owner.transition({
       ...f.target,
       kind: 'ready',
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: cleanedAt,
       connectionGeneration: nextGeneration,
       physicalEpoch,

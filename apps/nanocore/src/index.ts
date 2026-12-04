@@ -97,6 +97,7 @@ import {
   type RunNanoHostAttemptRecoveryInput,
   runNanoHostAttemptRecoveryMaintenance,
 } from './runtime/nanohost-attempt-recovery.js';
+import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
 import { createProductionNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { recoverPendingRequestsAtBoot } from './runtime/pending-request-flow.js';
 import { prepareRecurringOccurrence } from './runtime/recurring-schedule-preparation.js';
@@ -226,6 +227,9 @@ let readFileReserveBytes = () =>
 const fileAdmission = new FileStorageAdmission(dataRoot, () => BigInt(readFileReserveBytes()));
 getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
 const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
+  readCreateReceiptRecovery: bindCreateReceiptRecovery(() =>
+    nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined
+  ),
   fileAdmission,
   get coreDb() {
     return coreDb;

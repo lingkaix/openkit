@@ -91,6 +91,7 @@ The named fresh-root cutover freezes the target below. Compare the predecessor a
 | Kernel input-proof carriage | Absent as an independent bounded proof | 1 in existing step carriage; original invocation and native proof reference/digest | Durable Execution |
 | Worker/NanoHost durable adapter wrapper records and receipts | Owned `schema_version` 1, `worker-image-settlement/v1`, `nanohost-target/v1`, `openkit.nanohost.inspection.v1` | Same owned versions | NanoHost extension and existing wrapper/receipt owners |
 | Workspace-bound Harness Login required feature | `worker.harness-login.v1` | Same string | Worker Login and the feature registry |
+| NanoHost keyed Create receipts and receipt store identity | Absent | `schemaVersion` 1 on both files | [NanoHost Runtime](20260802-nanohost_runtime_and_transport.md#sandbox-create-receipt-store) |
 | Host storage identity, native volume layout and image index | Identity `schemaVersion` 1, shipped image `org.openkit.storage.version` string `"1"`, private image index `format_version` 1 | Identity 1, shipped image label string `"1"`, and private image index 1 | NanoHost physical storage. A retained volume records its actual image layout family and version. |
 | All six security-trigger tables | SQL `schema_version` 1 | 1 | Security-trigger service |
 | Owner-local intent records `server_work_intents` and `communication_intents` | Absent | SQL `schema_version` 1, unique original request ID | Server work and Communication, each for its own file |

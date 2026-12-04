@@ -849,7 +849,6 @@ async function stoppedAnchoredWorker(
     });
     const native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => configuration,
-      stockFreshSessionHandle: true,
     });
     try {
       const residentRequestId = '0190f4c8-0000-7000-8000-000000000990';

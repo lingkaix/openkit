@@ -13,6 +13,8 @@ State machines are recorded in the vocabulary used by the implementation. Some o
 
 The current ratchet counts are `factsWithMultipleWriters: 29` and `holdsWithoutExit: 5`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
 
+The Create outbox and linked consumption belong to O35 and M5. The Host receipt files belong to M8. O31 and M7 pin the Host store on readiness. C4b preserves O17, O18 and O28 exclusions after the exact applied physical fence. S5 owns the covering release for the same attempt and generation. P4 owns the retained storage availability decision.
+
 ## Boundaries
 
 This file does not own object semantics, does not promote implementation details into the abstract core model, and does not authorize product-code changes. It does not replace the conceptual owners indexed by the core README. It excludes external test doubles and does not treat test-only writers as production writers. Citations are current-head evidence and can become stale when code moves; the checker detects missing paths and impossible line ranges but cannot prove semantic completeness.

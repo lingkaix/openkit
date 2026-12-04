@@ -239,7 +239,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     });
     const stream = request(READINESS_PATH);
     const received = receive(stream);
-    stream.end(JSON.stringify({ physicalEpoch: EPOCH }));
+    stream.end(JSON.stringify({ physicalEpoch: EPOCH, receiptStoreId: 'b'.repeat(64) }));
     expect((await received).status).toBe(204);
   }
   await openConnection();
@@ -1033,7 +1033,7 @@ it('delivers preparation image.acquire through the production constructor', asyn
   );
   await held.readiness!(
     fixture.physical(),
-    Buffer.from(JSON.stringify({ physicalEpoch: EPOCH })),
+    Buffer.from(JSON.stringify({ physicalEpoch: EPOCH, receiptStoreId: 'b'.repeat(64) })),
     fixture.target
   );
   const original = {
