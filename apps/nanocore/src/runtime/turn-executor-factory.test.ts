@@ -31837,11 +31837,14 @@ it('fences same-account Login replacement until the actual shared survivor settl
   let client: ReturnType<typeof connectHttp2> | undefined;
   const authority = createNanoHostTransportSessionAuthority();
   const physicalReady = Promise.withResolvers<object>();
+  const transportApp = new Hono<{ Variables: AuthVariables }>();
+  const transport = getRequestListener(transportApp.fetch);
   const server = createHttp2Server((request, response) => {
     const physical = readNanoHostPhysicalConnectionContext(request);
     if (physical) physicalReady.resolve(physical);
     else physicalReady.reject(new Error('Shared fixture has no authenticated H2 connection.'));
-    response.writeHead(204).end();
+    if (request.url === '/') response.writeHead(204).end();
+    else void transport(request, response);
   });
   const gates = new Map<
     string,
@@ -32126,11 +32129,28 @@ it('fences same-account Login replacement until the actual shared survivor settl
     );
     const manager = createRuntimeConfigManager({ dataRoot: coreDb.dataRoot });
     const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+    registerNanoHostSessionEffectRoutes({ app: transportApp, dispatch });
     native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig: () => manager.current(),
       vaultBackend: () => vault.backend(),
       policyInterception: () => interception,
-      nanoHostSessionDispatch: dispatch,
+      stockCreateTransport: {
+        dispatch,
+        async post(path, body) {
+          if (!client) throw new Error('Shared fixture has no H2 connection.');
+          const stream = client.request({
+            ':method': 'POST',
+            ':path': path,
+            'content-type': 'application/json',
+          });
+          const response = once(stream, 'response');
+          stream.end(JSON.stringify(body));
+          const [headers] = await response;
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
+        },
+      },
     });
     const f = native;
     if (!dispatch.bindHarnessLogin || !dispatch.harnessLogin || !dispatch.readiness)
@@ -32505,6 +32525,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
     ).toMatchObject({ state: 'active', attemptId: survivor.attemptId });
     expect(f.runtime.isTurnExecutionActive(survivor.entry.turnId)).toBe(true);
     expect(f.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(2);
+    expect(f.stockCreatePeer?.providerCreateCalls()).toBe(2);
     expect(first.pkg.credentials.declarations).toEqual(survivor.pkg.credentials.declarations);
     expect(first.pkg.extensions).toMatchObject({
       openkit: { workerStorage: { workSlotRef: oldStorage.workSlotRef } },
