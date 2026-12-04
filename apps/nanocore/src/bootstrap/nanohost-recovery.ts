@@ -265,17 +265,21 @@ export async function cleanupNanoHostPreparation(
       const binding = readNative((sqlite) =>
         getWorkerStorageBinding({ sqlite }, { storageRef: create.create.storageRef })
       );
+      const generation = create.create.generation;
       if (
-        binding?.attachmentGeneration === create.create.generation &&
-        binding.state === 'attached'
-      ) {
+        !binding ||
+        binding.runtimeTargetId !== initial.session.runtimeTargetId ||
+        binding.deploymentId !== initial.session.deploymentId ||
+        binding.workspaceId !== attempt.workspaceId ||
+        binding.attachmentGeneration < generation
+      )
+        throw new ControlProductPreconditionError();
+      if (binding.attachmentGeneration === generation && binding.state !== 'idle') {
         if (
+          binding.state !== 'attached' ||
           binding.currentSandboxBindingRef !== attempt.bindingRef ||
           binding.currentAgentSessionId !== attempt.agentSessionId ||
-          binding.currentThreadId !== attempt.threadId ||
-          binding.runtimeTargetId !== initial.session.runtimeTargetId ||
-          binding.deploymentId !== initial.session.deploymentId ||
-          binding.workspaceId !== attempt.workspaceId
+          binding.currentThreadId !== attempt.threadId
         )
           throw new ControlProductPreconditionError();
         await releaseWorkerStorageAttachment(

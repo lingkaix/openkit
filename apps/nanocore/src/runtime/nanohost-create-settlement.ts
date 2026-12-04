@@ -544,13 +544,21 @@ export async function retirePreGrantCreate(
         binding.deploymentId !== anchor.deploymentId))
   )
     throw new Error('NanoHost Create pre-grant Volume lineage conflicts.');
+  if (create.original.state === 'failed') {
+    if (
+      !binding ||
+      binding.attachmentGeneration < create.generation ||
+      (binding.attachmentGeneration === create.generation && binding.state !== 'idle')
+    )
+      throw new Error('NanoHost Create pre-grant release is unproved.');
+    return;
+  }
   if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
     if (
       binding.state !== 'reserved' ||
       binding.currentAgentSessionId !== anchor.agentSessionId ||
       binding.currentThreadId !== anchor.threadId ||
-      binding.currentSandboxBindingRef !== null ||
-      create.original.state !== 'intent'
+      binding.currentSandboxBindingRef !== null
     )
       throw new Error('NanoHost Create pre-grant reservation conflicts.');
     await releaseWorkerStorageAttachment(
@@ -565,7 +573,6 @@ export async function retirePreGrantCreate(
       transition
     );
   }
-  if (create.original.state === 'failed') return;
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
   let intent: ExecutionJournalIntent;
   try {

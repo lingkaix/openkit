@@ -7039,9 +7039,15 @@ describe('S3 Create receipt witnesses: Core restart', () => {
     });
   }
 
-  s3Witness(
-    'closure 3: pre-grant failure recovery survives Core kills after Volume release and after failed-step commit without touching a G+1 reservation',
-    async () => {
+  s3Witness.each([
+    [
+      'closure 3: pre-grant failure recovery survives Core kills after Volume release and after failed-step commit without touching a G+1 reservation',
+      'later',
+    ],
+    ['FIX-1 W10: pre-grant failure recovery holds when the retained Volume predates Q', 'older'],
+  ] as const)(
+    '%s',
+    async (_title, generation) => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
       let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
       let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
@@ -7093,6 +7099,36 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         expect(
           onNative(cold2.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
         ).not.toBe('cleaned');
+        if (generation === 'older') {
+          mutateAdmittedTestNanoHost(cold2.db, (sqlite) => {
+            sqlite
+              .prepare(
+                'UPDATE worker_storage_bindings SET attachment_generation=0 WHERE storage_ref=?'
+              )
+              .run(reserved.storageRef);
+          });
+          const older = onNative(cold2.db, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: reserved.storageRef })
+          );
+          expect(older).toMatchObject({ state: 'idle', attachmentGeneration: 0 });
+          await cold2.close();
+          cold2 = undefined;
+          cold3 = await s3ColdCore(f);
+          await cold3.boot();
+          expect((await cold3.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+          await cold3.maintenance();
+          await cold3.maintenance();
+          expect(requireSchedulerExecutionAttempt(cold3.db, attemptId).phase).toBe('closing');
+          expect((await s3ReadCreateStep(cold3.db.dataRoot))?.step).toEqual(failedStep!.step);
+          expect(
+            onNative(cold3.db, (owner) =>
+              getWorkerStorageBinding(owner, { storageRef: reserved.storageRef })
+            )
+          ).toEqual(older);
+          await s3ExpectNoCreate(cold3.post);
+          return;
+        }
+
         // Advance O28 to G + 1 on a sibling Thread before session retirement completes.
         const laterReservation = await s3ReserveNextGeneration(
           cold2,
@@ -7138,7 +7174,11 @@ describe('S3 Create receipt witnesses: Core restart', () => {
     60_000
   );
 
-  for (const deleteCut of ['after claim before send', 'after send before result'] as const) {
+  for (const deleteCut of [
+    'after claim before send',
+    'after send before result',
+    'after release before ACK',
+  ] as const) {
     s3Witness(
       `W7 (${deleteCut}): same-Epoch post-Create Delete teardown ${
         deleteCut === 'after claim before send'
@@ -7263,6 +7303,37 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               })
             ).toEqual({ status: 204, body: '' });
             expect(await cold2.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+            if (deleteCut === 'after release before ACK') {
+              const cut = await s3RunMaintenanceToCut(
+                cold2,
+                (request) =>
+                  (request.mutation?.kind === 'worker-storage-binding' &&
+                    request.mutation.input?.kind === 'release') ||
+                  (request.operation === 'worker-storage-binding' &&
+                    request.input?.kind === 'release'),
+                true
+              );
+              expect(cut).toBe(true);
+              const later = await s3ReserveNextGeneration(cold2, command.leaseId, storageRef, 'w7');
+              expect(later.attachmentGeneration).toBe(attachmentGeneration + 1);
+              await cold2.close();
+              cold2 = undefined;
+              cold2 = await s3ColdCore(f);
+              await cold2.boot();
+              expect((await cold2.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+              await cold2.maintenance();
+              await cold2.maintenance();
+              expect(
+                onNative(cold2.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+              ).toEqual(later);
+              expect(requireSchedulerExecutionAttempt(cold2.db, command.leaseId).phase).toBe(
+                'closed'
+              );
+              expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).toContain(
+                command.requestId
+              );
+              return;
+            }
             for (
               let attempt = 0;
               attempt < 50 &&
@@ -7289,7 +7360,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           await cold1?.close();
           await cold2?.close();
           // The original producer was killed before the retained Delete completed in the cold Core.
-          if (deleteCut === 'after send before result') {
+          if (deleteCut !== 'after claim before send') {
             f.abortWireCreate();
             await f.close(true);
           } else await s3Close(f, unanswered);

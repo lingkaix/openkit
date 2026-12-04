@@ -298,11 +298,25 @@ export function readNanoHostPreparationOccurrence(
     attachment.workspaceId !== session.workspaceId ||
     attachment.deploymentId !== session.deploymentId ||
     attachment.runtimeTargetId !== session.runtimeTargetId ||
-    attachment.attachmentGeneration <= 0 ||
-    String(attachment.attachmentGeneration) !== generation ||
-    (completedHandoff &&
-      (attachment.state !== 'attached' ||
-        attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
+    attachment.attachmentGeneration < Number(generation)
+  )
+    return;
+  const { occurrence, physicalCleanup } = cleanup?.proof ?? {};
+  const sameEpochCleanup =
+    occurrence?.physicalEpoch === epoch &&
+    physicalCleanup?.physicalEpoch === epoch &&
+    target.physicalEpoch === epoch &&
+    occurrence.connectionGeneration === physicalCleanup.connectionGeneration &&
+    physicalCleanup.observedAt === session.physicalCleanedAt &&
+    occurrence.targetId === target.targetId &&
+    occurrence.identityId === target.identityId &&
+    occurrence.deploymentId === target.deploymentId;
+  if (attachment.attachmentGeneration > Number(generation))
+    return !completedHandoff && sameEpochCleanup ? 'sandbox-create' : undefined;
+  if (
+    completedHandoff &&
+    (attachment.state !== 'attached' ||
+      attachment.currentSandboxBindingRef !== session.sandboxBindingRef)
   )
     return;
   const retained = attachment.state === 'idle' && cleanup?.proof?.occurrence;
