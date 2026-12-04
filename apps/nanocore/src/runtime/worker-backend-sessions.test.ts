@@ -29,6 +29,7 @@ import {
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { transitionBackendSessionThroughOwner as transitionWorkerBackendSessionState } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -123,6 +124,7 @@ async function createFixture() {
     freshEmpty: true,
     observedAt: '2026-07-15T00:00:02.750Z',
     physicalEpoch: 'a'.repeat(64),
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     predecessorFenced: true,
     ready: true,
   });
@@ -490,6 +492,7 @@ describe('worker backend sessions', () => {
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:05.000Z',
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });
@@ -513,6 +516,7 @@ describe('worker backend sessions', () => {
         freshEmpty: true,
         observedAt: '2026-07-15T00:00:07.000Z',
         physicalEpoch: 'b'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });

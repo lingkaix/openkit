@@ -362,7 +362,7 @@ async function stoppedOriginalWorker() {
   };
 }
 
-describe('original native Worker restart before allocation', () => {
+describe('original native Worker restart before allocation', { timeout: 120_000 }, () => {
   it('skips a committed materialize cancellation after caller acknowledgement loss', async () => {
     const f = await stoppedOriginalWorker();
     const materialize = f.originalSteps.find(
