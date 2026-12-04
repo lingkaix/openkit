@@ -9,6 +9,7 @@ import {
   InlineAlert,
   ListRow,
   Skeleton,
+  submitCurrentComposerDraft,
 } from '../../primitives';
 import { useArtifacts } from '../artifacts/data';
 import {
@@ -217,6 +218,17 @@ export function ChatStarter() {
     await submission;
   }
 
+  /** Unknown Check replays the captured draft. A definite refusal sends the live Composer draft. */
+  function retryCommand() {
+    const failure = commandFailure;
+    if (!failure || failure.workspaceId !== workspaceId) return;
+    if (classifySendFailure(failure.error) === 'unknown') {
+      void start(failure.draft);
+      return;
+    }
+    submitCurrentComposerDraft();
+  }
+
   async function start(draft: ComposerDraft) {
     if (startInFlight.current) return;
     startInFlight.current = true;
@@ -251,13 +263,13 @@ export function ChatStarter() {
         classifySendFailure(commandFailure.error) !== 'unknown' ? (
           <InlineAlert
             message="Couldn't start that chat. Try again."
-            onRetry={() => void start(commandFailure.draft)}
+            onRetry={() => retryCommand()}
           />
         ) : (
           <SendFailure
             error={commandFailure.error}
             requestId={commandFailure.draft.requestId}
-            onRetry={() => void start(commandFailure.draft)}
+            onRetry={() => retryCommand()}
             onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
           />
         )

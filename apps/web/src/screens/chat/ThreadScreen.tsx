@@ -15,6 +15,7 @@ import {
   InlineAlert,
   Skeleton,
   StatusLight,
+  submitCurrentComposerDraft,
   TextField,
   ToggleButton,
 } from '../../primitives';
@@ -252,6 +253,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       : undefined;
   const submissionFailureKind =
     submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
+  // Holds the unknown request across the pending Check. The mutation itself is pending
+  // then, so its error class cannot keep the freeze. A later unknown error restores it.
+  const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
   const cancelledRequestId =
     submission?.status === 'error' &&
     submission.variables?.draft.targetRef === 'internal-role:assistant' &&
@@ -397,10 +401,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
 
   async function submitConversation(draft: ComposerDraft) {
     const original = submission?.variables?.draft;
-    const exactDraft =
-      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId
-        ? original
-        : draft;
+    const unknownRetry =
+      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
+    const exactDraft = unknownRetry && original ? original : draft;
+    if (unknownRetry) setExactRetryRequestId(exactDraft.requestId);
     const result = send.mutateAsync({
       workspaceId: workspaceId ?? '',
       threadId,
@@ -410,7 +414,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       replace: true,
       state: { submissionRequestId: exactDraft.requestId },
     });
-    await result;
+    try {
+      await result;
+    } finally {
+      if (unknownRetry) setExactRetryRequestId(null);
+    }
   }
 
   if (workspaces.isError && !openingShell) {
@@ -776,6 +784,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     threadVisibility={thread.data?.visibility}
                     requestId={submission.variables?.draft.requestId}
                     onRetry={() => {
+                      if (submissionFailureKind !== 'unknown') {
+                        submitCurrentComposerDraft();
+                        return;
+                      }
                       const draft = submission.variables?.draft;
                       if (draft) void submitConversation(draft);
                     }}
@@ -828,7 +840,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   frozenRequestId={
                     submissionFailureKind === 'unknown'
                       ? submission?.variables?.draft.requestId
-                      : undefined
+                      : (exactRetryRequestId ?? undefined)
                   }
                   completedRequestId={
                     submission?.status === 'success'

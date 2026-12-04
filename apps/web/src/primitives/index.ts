@@ -34,6 +34,7 @@ export {
   type ComposerWorkerEnvironmentCheck,
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
+  submitCurrentComposerDraft,
 } from './Composer';
 export {
   Dialog,

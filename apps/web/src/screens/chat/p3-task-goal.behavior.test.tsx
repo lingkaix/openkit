@@ -1,4 +1,4 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -509,6 +509,110 @@ describe('P3 Assistant composer', () => {
     await waitFor(() => expect(input).toHaveValue(''));
   });
 
+  it.each([1024, 390])(
+    'keeps dictated text out of a Thread draft while Check is still pending at %dpx',
+    async (width) => {
+      setViewportWidth(width);
+      const savedMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+      const getUserMedia = vi.fn().mockResolvedValue({
+        getTracks: () => [{ addEventListener: () => undefined, stop: () => undefined }],
+      });
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia },
+      });
+      vi.stubGlobal(
+        'MediaRecorder',
+        class {
+          static isTypeSupported(mime: string) {
+            return mime === 'audio/webm;codecs=opus';
+          }
+          state = 'inactive';
+          ondataavailable?: (event: { data: Blob }) => void;
+          onstop?: () => void;
+          start() {
+            this.state = 'recording';
+          }
+          stop() {
+            this.state = 'inactive';
+            this.ondataavailable?.({
+              data: new Blob(['synthetic clip'], { type: 'audio/webm;codecs=opus' }),
+            });
+            this.onstop?.();
+          }
+        }
+      );
+      const user = userEvent.setup();
+      const response = chatResponse(
+        ASSISTANT_THREAD_ID,
+        ASSISTANT_THREAD_ID,
+        ASSISTANT_TARGET.targetRef
+      );
+      let resolveRetry!: (value: typeof response) => void;
+      const retryPromise = new Promise<typeof response>((resolve) => {
+        resolveRetry = resolve;
+      });
+      const submitConversation = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockImplementationOnce(() => retryPromise);
+      const transcribe = vi.fn().mockResolvedValue({ text: 'additional dictated text' });
+      const client = makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        targets: { ...targetCatalog(), transcription: { available: true } },
+        submitConversation,
+      });
+      renderAt(`/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`, {
+        ...client,
+        operations: { ...client.operations, 'composer.transcribe': transcribe },
+      });
+      try {
+        const input = await screen.findByRole('textbox', { name: 'Message' });
+        expect(await screen.findByRole('button', { name: 'Voice input' })).toBeEnabled();
+        await user.type(input, 'Original send');
+        await user.click(screen.getByRole('button', { name: 'Send message' }));
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          "We couldn't confirm OpenKit received this. Check."
+        );
+        expect(screen.queryByRole('button', { name: 'Voice input' })).not.toBeInTheDocument();
+        expect(input).toBeDisabled();
+
+        await user.click(screen.getByRole('button', { name: 'Check' }));
+        await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+        expect(submitConversation.mock.calls[1]?.[0]).toEqual(
+          submitConversation.mock.calls[0]?.[0]
+        );
+        expect(submitConversation.mock.calls[0]?.[0]).toEqual(
+          expect.objectContaining({ input: 'Original send' })
+        );
+        expect(input).toBeDisabled();
+        expect(screen.queryByRole('button', { name: 'Voice input' })).not.toBeInTheDocument();
+        const voice = screen.queryByRole<HTMLButtonElement>('button', { name: 'Voice input' });
+        if (voice && !voice.disabled) {
+          await user.click(voice);
+          await user.click(await screen.findByRole('button', { name: 'Stop voice input' }));
+          await waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1));
+          await screen.findByRole('button', { name: 'Voice input' });
+        }
+        const duringCheck = (input as HTMLTextAreaElement).value;
+        expect(duringCheck).toBe('Original send');
+        expect(transcribe).not.toHaveBeenCalled();
+
+        await act(async () => resolveRetry(response));
+        await waitFor(() => expect(input).toHaveValue(''));
+        expect(screen.getByLabelText('Location')).toHaveTextContent(
+          `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+        );
+        expect(input).not.toHaveValue('additional dictated text');
+      } finally {
+        await act(async () => resolveRetry(response));
+        if (savedMediaDevices) Object.defineProperty(navigator, 'mediaDevices', savedMediaDevices);
+        else Reflect.deleteProperty(navigator, 'mediaDevices');
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+
   it('shows an uncertain starter send and checks it with the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
@@ -710,6 +814,51 @@ describe('P3 Assistant composer', () => {
       }
     }
   );
+
+  it('sends the edited starter draft after a definite refusal', async () => {
+    const user = userEvent.setup();
+    const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(400, 'Invalid request'))
+      .mockResolvedValue(
+        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+      );
+    renderAt(
+      '/new',
+      makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        createThread,
+        submitConversation,
+      })
+    );
+
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Original send');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't send that message. Try again."
+    );
+    expect(input).toBeEnabled();
+
+    await user.type(input, ' newly edited text');
+    expect(input).toHaveValue('Original send newly edited text');
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    expect(submitConversation.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ input: 'Original send' })
+    );
+    expect(submitConversation.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ input: 'Original send newly edited text' })
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location')).toHaveTextContent(
+        `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+      )
+    );
+    expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
+  });
 
   it('retries only the route read when the accepted starter send disconnects while opening', async () => {
     const user = userEvent.setup();

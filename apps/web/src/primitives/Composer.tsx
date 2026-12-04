@@ -42,6 +42,13 @@ import { InlineAlert } from './states';
 import { useSteerController } from './steer-context';
 import { appendTranscript, VoiceInputControl, type VoiceTranscribe } from './voice-input';
 
+/** Submits the live Composer draft. A definite refusal uses this instead of a captured copy. */
+export function submitCurrentComposerDraft(): void {
+  document
+    .querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')
+    ?.form?.requestSubmit();
+}
+
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
 
 /** Captures the exact destination, original selections and submission callback displayed for disclosure. */
@@ -283,6 +290,12 @@ export function Composer({
   );
   const [importFailed, setImportFailed] = useState(false);
   const [requestId, setRequestId] = useState(() => initialDraft?.requestId ?? crypto.randomUUID());
+  const valueRef = useRef(value);
+  const requestIdRef = useRef(requestId);
+  const sentDraftRef = useRef<{ requestId: string; input: string } | null>(null);
+  const sentDraftSettledRef = useRef(false);
+  valueRef.current = value;
+  requestIdRef.current = requestId;
   const [draftUndo, setDraftUndo] = useState<ReturnType<
     typeof discardedDraftUndo<DraftUndoSnapshot>
   > | null>(null);
@@ -447,11 +460,27 @@ export function Composer({
     setEffortSubmitted(false);
   }
 
-  /** Starts a fresh request after acceptance without resetting agent/model preferences. */
-  const clearSentDraft = useCallback(() => {
+  /**
+   * Drops only the text that belonged to the resolved request.
+   * A transcript or edit that arrived after that request was captured stays.
+   */
+  const clearSentDraft = useCallback((expected?: { requestId: string; input: string }) => {
+    if (sentDraftSettledRef.current) return;
+    const submitted = expected ?? sentDraftRef.current;
+    if (submitted && !expected && submitted.requestId !== requestIdRef.current) {
+      return;
+    }
+    const liveValue = valueRef.current;
+    const retained =
+      submitted && liveValue !== submitted.input
+        ? liveValue.startsWith(submitted.input)
+          ? liveValue.slice(submitted.input.length).trimStart()
+          : liveValue
+        : '';
+    sentDraftSettledRef.current = true;
+    sentDraftRef.current = null;
     confirmedFileHandoff.current = null;
     setFileHandoff(null);
-    setValue('');
     setSelectedArtifacts([]);
     setFiles([]);
     setImportFailed(false);
@@ -459,7 +488,11 @@ export function Composer({
     setEffortChoice(null);
     setEffortSubmitted(false);
     setDraftUndo(null);
-    setRequestId(crypto.randomUUID());
+    const nextId = crypto.randomUUID();
+    requestIdRef.current = nextId;
+    valueRef.current = retained;
+    setValue(retained);
+    setRequestId(nextId);
   }, []);
 
   useEffect(() => {
@@ -523,18 +556,26 @@ export function Composer({
     setEffortSubmitted(false);
   }
 
+  function rememberSentDraft(sent: { requestId: string; input: string }) {
+    sentDraftSettledRef.current = false;
+    sentDraftRef.current = sent;
+    requestIdRef.current = sent.requestId;
+  }
+
   /** Dispatches only the captured draft; a later catalog render cannot redirect confirmed bytes. */
   async function dispatchDraft(
     draft: ComposerDraft,
     submitDraft: (draft: ComposerDraft) => unknown
   ) {
+    const sent = { requestId: draft.requestId, input: draft.input };
+    rememberSentDraft(sent);
     if (draft.requestId !== requestId) setRequestId(draft.requestId);
     setEffortChoice({ logicalModelId: draft.logicalModelId ?? '', value: draft.reasoningEffort });
     setEffortSubmitted(true);
     setPending(true);
     try {
       await submitDraft(draft);
-      clearSentDraft();
+      clearSentDraft(sent);
     } catch {
       // The caller owns error presentation; retaining state here preserves exact retry identity.
     } finally {
@@ -547,6 +588,8 @@ export function Composer({
     if (live?.mode === 'keep-draft') return;
     if (live?.mode === 'steer') {
       if (!canSteer) return;
+      const sent = { requestId, input: value };
+      rememberSentDraft(sent);
       setPending(true);
       try {
         if (steerApi) {
@@ -561,7 +604,7 @@ export function Composer({
         } else {
           return;
         }
-        clearSentDraft();
+        clearSentDraft(sent);
       } catch {
         // The receipt or the failure line owns the result. The draft and request id stay.
       } finally {
@@ -877,7 +920,7 @@ export function Composer({
             }}
           />
         </div>
-        {voice && !frozenRequest ? (
+        {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
           <VoiceInputControl
             transcribe={voice.transcribe}
             unavailableReason={voice.unavailableReason}
