@@ -516,6 +516,8 @@ Per-Turn file export carries accepted final-status proof and does not claim proc
 
 Core releases an explicitly selected Volume from the original execution's exclusions after it verifies the original attachment and the terminal fence. NanoHost still owns the physical attachment and its generation.
 
+NanoCore rechecks launch authority when it first sends a queued Sandbox Create. Receipt recovery recognizes an exact key that reappears on the current connection. Receipt retirement requires the original consumed decision or its linked governed cleanup and release, plus a sealed Turn and the other durable owner checks.
+
 NanoCore derives exact typed filesystem and endpoint authorization intent from the accepted AEP and validates it before sending `sandbox.create.policyIntent`. NanoHost renders native OpenShell policy locally and refuses unknown fields or unsupported enforcement before effects. Static Provider proof compares the expected and observed digest in `src/runtime/provider-credential-binding.ts`. NanoHost verifies effective policy for that static delivery. Generic runtime evidence can still omit the digest. Delegated refresh stays dormant under [#604](https://github.com/lingkaix/openkit/issues/604).
 
 The server-admin `nanohost.runtime-target` read and the internal administration Tool project the same stored `physicalEpoch`: the exact 64-character lowercase hexadecimal witness, or `null` when no current witness is proved. This read does not probe the host or refresh readiness; existing connection, fencing and restart rules clear the witness with readiness.

@@ -21,6 +21,7 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
 import { loadRuntimeConfig } from '../config/runtime-config.js';
 import { commandRequestExpiresAt, commandRequestKey, FsStore } from '../lib/store.js';
@@ -6376,9 +6377,119 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
       60_000
     );
   }
+  s3Witness(
+    'FIX-1 W3: a queued Create loses first-write authority after the original grant',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      try {
+        const attemptId = testEntityId('attempt', 'fault-lease');
+        const queued = await s3WaitCreateQueued(f.effects);
+        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).operationId).toBe(
+          queued.requestId
+        );
+        await f.connectFreshEpoch(DIGEST);
+        const admission = requireSchedulerExecutionAttemptAdmissionContext(f.coreDb, attemptId);
+        const authority = () =>
+          currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true);
+        expect(authority()).not.toBeNull();
+        const actor = admission.triggerActor;
+        if (actor.kind !== 'user') throw new Error('Missing fixture User.');
+        expect(
+          f.coreDb.sqlite.transaction(() => disableCanonicalUser(f.coreDb, actor.id))()
+        ).toMatchObject({ changed: true });
+        expect(authority()).toBeNull();
+        const poll = await f.post(s3Paths.createPoll, {});
+        expect(poll.status, poll.body).toBe(409);
+        expect(poll.body).toContain(
+          'NanoHost Create launch authority was revoked before delivery.'
+        );
+        await expect(f.running).rejects.toThrow();
+        await s3ExpectNoCreate(f.post);
+        expect(f.dispatchedCommands).toEqual([]);
+      } finally {
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
 });
 
 describe('S3 Create receipt witnesses: Core restart', () => {
+  s3Witness.each(['live', 'reopened'] as const)(
+    'FIX-1 W4: an exact receipt restored on the existing %s Core connection settles once',
+    async (coreState) => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const q = await s3PollCreate(f.post);
+        if (coreState === 'reopened') {
+          cold = await s3ColdCore(f);
+          await cold.boot();
+          expect((await cold.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        } else {
+          await f.connectFreshEpoch(DIGEST);
+        }
+        const post = cold?.post ?? f.post;
+        const pin = {
+          storeInstanceId: S3_STORE_ID,
+          currentPhysicalEpoch: DIGEST,
+          lastReadinessGeneration: cold?.generation() ?? f.connectionGeneration(),
+        };
+        expect((await s3DrainReceipts(post, [])).queries).toContain(q.requestId);
+        expect(
+          await post(
+            s3Paths.receiptsReport,
+            s3Report(pin, [{ requestId: q.requestId, status: 'unknown', record: null }])
+          )
+        ).toEqual({ status: 204, body: '' });
+        if (!cold) await expect(f.running).rejects.toThrow();
+        expect(
+          (
+            await s3DrainReceipts(post, [
+              { requestId: q.requestId, attemptId: testEntityId('attempt', 'unrelated-receipt') },
+            ])
+          ).queries
+        ).not.toContain(q.requestId);
+        const retained = [{ requestId: q.requestId, attemptId: q.leaseId }];
+        expect((await s3DrainReceipts(post, retained)).queries).toContain(q.requestId);
+        const failure = s3FailureOutcome('not_touched');
+        const report = s3Report(pin, [
+          {
+            requestId: q.requestId,
+            status: 'settled',
+            record: s3Record(q, s3Host(f, DIGEST), failure.outcome),
+          },
+        ]);
+        expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
+        expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
+        const occurrence = await s3ReadCreateStep(f.coreDb.dataRoot);
+        expect(occurrence?.inspections).toEqual([
+          expect.objectContaining({
+            state: 'completed',
+            control: expect.objectContaining({
+              kind: 'consume-receipt',
+              outputRefs: [failure.outcome.outcomeDigest],
+            }),
+          }),
+        ]);
+        expect((await s3DrainReceipts(post, retained)).queries).not.toContain(q.requestId);
+        await s3ExpectNoCreate(post);
+      } finally {
+        await cold?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
   const holdCases = [
     { witness: 'W4a and closure 1', cut: 'delivered', lookup: 'absent' },
     { witness: 'W2a and closure 1', cut: 'granted, never delivered', lookup: 'absent' },

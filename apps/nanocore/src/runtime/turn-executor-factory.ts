@@ -41,6 +41,7 @@ import {
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import {
   currentScheduledTurnWorkspaceAuthority,
+  currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
@@ -9804,6 +9805,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           live.deadline !== attempt.deadline
         )
           throw new Error('NanoHost fixed-effect execution lineage changed.');
+
+        // An unwritten Create may wait across readiness changes after its original grant.
+        if (
+          operation === 'sandbox.create' &&
+          !currentSchedulerAdmissionWorkspaceAuthority(
+            this.coreDb,
+            requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, attemptId),
+            'runtime.launch',
+            true
+          )
+        )
+          throw new Error('NanoHost Create launch authority was revoked before delivery.');
 
         const db = workspaceScope
           ? openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId)

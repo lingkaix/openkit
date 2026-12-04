@@ -790,10 +790,14 @@ export function createNanoHostSessionDispatch(
     requireCurrentReadiness(readiness);
   }
 
-  const receiptQueries = new WeakMap<
-    object,
-    Map<string, CreateReceiptRecoveryLookup | PendingNanoHostEffect>
-  >();
+  type ReceiptQuery = {
+    readonly lookup: CreateReceiptRecoveryLookup | PendingNanoHostEffect;
+    readonly attemptId: string;
+    advertised: boolean;
+    unresolved: boolean;
+    settled: boolean;
+  };
+  const receiptQueries = new WeakMap<object, Map<string, ReceiptQuery>>();
 
   /** Rechecks current transport and the originally pinned receipt store together. */
   function requireReceiptReadiness(physicalConnection: object): NanoHostPhysicalReadiness {
@@ -1772,18 +1776,46 @@ export function createNanoHostSessionDispatch(
       )
         throw effectTransportError(409, 'NanoHost Create receipt inventory is invalid.');
       const create = pendingEffects.get('sandbox.create');
-      const prior =
-        receiptQueries.get(physicalConnection) ??
-        new Map<string, CreateReceiptRecoveryLookup | PendingNanoHostEffect>();
+      const prior = receiptQueries.get(physicalConnection) ?? new Map<string, ReceiptQuery>();
+      receiptQueries.set(physicalConnection, prior);
+      const retained = new Map(
+        poll.data.retained.map(({ requestId, attemptId }) => [requestId, attemptId])
+      );
       const queries: string[] = [];
+      for (const [requestId, item] of prior) {
+        if (!item.unresolved || item.settled) continue;
+        if (retained.get(requestId) !== item.attemptId) {
+          item.advertised = false;
+        } else if (!item.advertised && queries.length < 8) {
+          if (!('accept' in item.lookup) && input.readCreateReceiptRecovery) {
+            // A rejected live producer no longer owns storage settlement. Select its journal owner.
+            prior.delete(requestId);
+            continue;
+          }
+          // Reuse the same consumption guard when fresh inventory supplies the missing key.
+          item.advertised = true;
+          item.unresolved = false;
+          queries.push(requestId);
+        }
+      }
+      const addLookup = (lookup: ReceiptQuery['lookup'], attemptId: string) => {
+        if (prior.has(lookup.requestId)) return;
+        prior.set(lookup.requestId, {
+          lookup,
+          attemptId,
+          advertised: retained.get(lookup.requestId) === attemptId,
+          unresolved: false,
+          settled: false,
+        });
+        queries.push(lookup.requestId);
+      };
       if (
+        queries.length < 8 &&
         create?.accepted &&
         create.acceptedConnection !== physicalConnection &&
-        !prior.has(create.requestId)
-      ) {
-        prior.set(create.requestId, create);
-        queries.push(create.requestId);
-      }
+        typeof create.command?.leaseId === 'string'
+      )
+        addLookup(create, create.command.leaseId);
       const seen = new Set(prior.keys());
       if (create) seen.add(create.requestId);
       const recovered = await input.readCreateReceiptRecovery?.({
@@ -1796,12 +1828,8 @@ export function createNanoHostSessionDispatch(
         seen,
         budget: 8 - queries.length,
       });
-      for (const lookup of recovered?.queries ?? []) {
-        prior.set(lookup.requestId, lookup);
-        queries.push(lookup.requestId);
-      }
+      for (const lookup of recovered?.queries ?? []) addLookup(lookup, lookup.attemptId);
       const ackRequestIds = recovered?.ackRequestIds ?? [];
-      receiptQueries.set(physicalConnection, prior);
       assertCurrentCarriage(physicalConnection, readiness);
       return queries.length || ackRequestIds.length
         ? { schemaVersion: 1, queries, ackRequestIds }
@@ -1825,8 +1853,9 @@ export function createNanoHostSessionDispatch(
         );
       const requested = receiptQueries.get(physicalConnection);
       for (const entry of report.data.reports) {
-        const query = requested?.get(entry.requestId);
-        if (!query) throw effectTransportError(409, 'NanoHost Create receipt was not requested.');
+        const item = requested?.get(entry.requestId);
+        if (!item) throw effectTransportError(409, 'NanoHost Create receipt was not requested.');
+        const { lookup: query } = item;
         const subject = 'accept' in query ? query : undefined;
         const live = 'accept' in query ? undefined : query;
         if (
@@ -1864,13 +1893,17 @@ export function createNanoHostSessionDispatch(
           await acceptCreateReceipt(physicalConnection, readiness, live, record.outcome);
         } else if (record?.outcome && subject) {
           await subject.accept(record.outcome);
-        } else if (live) {
-          // A host lookup cannot prove that a possibly written frame never entered admission.
-          await removePendingEffectGroup(pendingEffects, 'sandbox.create', live);
-          live.reject(effectTransportError(409, 'NanoHost Create outcome is unknown.'));
-        } else if (subject && entry.status !== 'settled') {
-          await subject.hold(entry.status);
+        } else if (!item.settled) {
+          if (live) {
+            // A Host lookup cannot prove that a possibly written frame never entered admission.
+            await removePendingEffectGroup(pendingEffects, 'sandbox.create', live);
+            live.reject(effectTransportError(409, 'NanoHost Create outcome is unknown.'));
+          } else if (subject && entry.status !== 'settled') {
+            await subject.hold(entry.status);
+          }
+          item.unresolved = true;
         }
+        if (record?.outcome) item.settled = true;
         assertCurrentCarriage(physicalConnection, readiness);
       }
     },
