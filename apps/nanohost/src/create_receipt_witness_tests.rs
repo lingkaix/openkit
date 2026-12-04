@@ -221,6 +221,154 @@ fn policy_refused_storage(storage_ref: &str, generation: u64) -> Value {
     })
 }
 
+/// Valid secret-free `credentialBindings` intent that passes `parse_bindings` before
+/// `prepare_storage` and then fails `prepare_credentials` in the unprivileged fixture.
+fn valid_credential_bindings() -> Value {
+    json!([{
+        "declarationId": "decl_s3_witness",
+        "planId": "plan_s3_witness",
+        "receiptId": "rcpt_s3_witness",
+        "material": {
+            "referenceId": "00000000-0000-7000-8000-000000000001",
+            "version": 1,
+            "format": "utf8",
+        },
+        "target": {
+            "kind": "file",
+            "path": "/sandbox/s3-credential.txt",
+        },
+        "access": "read-only",
+        "requiredProtection": {
+            "ephemeral": true,
+            "outsideRetainedStorage": true,
+            "excludedFromCapture": true,
+            "excludedFromExport": true,
+        },
+    }])
+}
+
+fn volume_component_key(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+fn assert_filesystem_capacity_positive(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    assert_eq!(
+        unsafe { libc::statvfs(c_path.as_ptr(), info.as_mut_ptr()) },
+        0,
+        "statvfs must succeed on {}",
+        path.display()
+    );
+    let info = unsafe { info.assume_init() };
+    assert!(info.f_bavail > 0, "filesystem capacity must stay positive");
+}
+
+/// Pre-seeds a 32-target Volume association whose target array exceeds 19,817 bytes and
+/// exercises the maximum 4,096-byte target path and 512-byte volumeRef with JSON-escaped characters.
+fn preseed_32_escaped_max_targets(
+    volumes: &Path,
+    storage_ref: &str,
+) -> (crate::persistent_volume::ImageStorageLayout, Value) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let mut pairs = Vec::with_capacity(32);
+    // Target 0: exact 4,096-byte admitted path + exact 512-byte volumeRef with `"` and `\`.
+    let mut max_target = String::from("/workspace/t00");
+    while max_target.len() + 181 <= 4096 {
+        max_target.push('/');
+        max_target.push_str("seg\"quote\\slash_é_");
+        max_target.push_str(&"a".repeat(160));
+    }
+    let remaining = 4096 - max_target.len();
+    assert!(remaining >= 2, "remaining target budget {remaining}");
+    max_target.push('/');
+    max_target.push_str(&"z".repeat(remaining - 1));
+    assert_eq!(max_target.len(), 4096);
+
+    let mut max_volume_ref = String::from("wsv_00_\"escaped\\ref_");
+    max_volume_ref.push_str(&"v".repeat(512 - max_volume_ref.len()));
+    assert_eq!(max_volume_ref.len(), 512);
+    pairs.push((max_target, max_volume_ref));
+
+    for index in 1..32 {
+        let target = format!(
+            "/workspace/t{index:02}/dir\"q\\s_{}/leaf\"q\\s_{}",
+            "p".repeat(180),
+            "q".repeat(180),
+        );
+        let volume_ref = format!("wsv_{index:02}_\"escaped\\_{}", "r".repeat(48));
+        pairs.push((target, volume_ref));
+    }
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut layout = stored_layout();
+    layout.targets = pairs.iter().map(|(target, _)| target.clone()).collect();
+    let layout_digest = layout.layout_digest();
+    let scope_digest = format!("sha256:{}", "b".repeat(64));
+
+    let association = volumes.join(volume_component_key(storage_ref));
+    let volumes_dir = association.join("volumes");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&association)
+        .unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&volumes_dir)
+        .unwrap();
+    for (_, volume_ref) in &pairs {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(volumes_dir.join(volume_component_key(volume_ref)))
+            .unwrap();
+    }
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(fixture_metadata_file(volumes)).unwrap()).unwrap();
+    let target_template = metadata["targets"][0].clone();
+    metadata["storageRef"] = json!(storage_ref);
+    metadata["scopeDigest"] = json!(scope_digest);
+    metadata["layoutDigest"] = json!(layout_digest);
+    metadata["targets"] = Value::Array(
+        pairs
+            .iter()
+            .map(|(target, volume_ref)| {
+                let mut entry = target_template.clone();
+                entry["target"] = json!(target);
+                entry["volumeRef"] = json!(volume_ref);
+                entry["initialized"] = json!(true);
+                entry
+            })
+            .collect(),
+    );
+    let mut metadata_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(association.join("identity.json"))
+        .unwrap();
+    std::io::Write::write_all(&mut metadata_file, &serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let wire_targets = pairs
+        .iter()
+        .map(|(target, volume_ref)| json!({"target": target, "volumeRef": volume_ref}))
+        .collect::<Vec<_>>();
+    let encoded_targets_len = serde_json::to_vec(&wire_targets).unwrap().len();
+    assert!(
+        encoded_targets_len >= 19_817,
+        "expected >= 19,817-byte target array, got {encoded_targets_len}"
+    );
+    let storage = json!({
+        "storageRef": storage_ref,
+        "scopeDigest": scope_digest,
+        "attachmentGeneration": 1,
+        "layoutDigest": layout_digest,
+        "targets": wire_targets,
+    });
+    (layout, storage)
+}
+
 // ---------------------------------------------------------------------------
 // Scripted revision-3 Core peer.
 // ---------------------------------------------------------------------------
@@ -309,65 +457,90 @@ async fn serve_connection(
     changed: Arc<tokio::sync::watch::Sender<usize>>,
     script: Arc<Mutex<Script>>,
 ) {
-    let Ok(mut connection) = h2::server::handshake(socket).await else {
+    let mut builder = h2::server::Builder::new();
+    builder
+        .initial_connection_window_size(
+            crate::sandbox_bridge::CONNECTION_RECEIVE_WINDOW_BYTES as u32,
+        )
+        .initial_window_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES as u32)
+        .max_send_buffer_size(crate::sandbox_bridge::PER_STREAM_RECEIVE_WINDOW_BYTES);
+    let Ok(mut connection) = builder.handshake(socket).await else {
         return;
     };
-    while let Some(Ok((request, mut respond))) = connection.accept().await {
-        let path = request.uri().path().to_string();
-        let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let Ok(chunk) = chunk else { break };
-            let _ = body.flow_control().release_capacity(chunk.len());
-            bytes.extend_from_slice(&chunk);
-        }
-        let seen = Seen {
-            connection: index,
-            path: path.clone(),
-            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        };
-        let reply = if path == ADMIT {
-            Reply::Json(json!({
-                "connectionGeneration": index + 1,
-                "deploymentId": "deployment-main",
-                "identityId": "integration_nanohost_main",
-                "mayCarryWork": true,
-                "role": "authoritative"
-            }))
-        } else if path == READINESS {
-            Reply::Status(204)
-        } else {
-            let previous = log.lock().unwrap().clone();
-            let mut script = script.lock().unwrap();
-            (script.as_mut())(&seen, &previous)
-        };
-        log.lock().unwrap().push(seen);
-        changed.send_modify(|version| *version += 1);
-        let (status, payload, origin_epoch) = match reply {
-            Reply::Close => return,
-            Reply::Status(status) => (status, None, None),
-            Reply::Json(body) => (200, Some(body), None),
-            Reply::Command { body, origin_epoch } => (200, Some(body), origin_epoch),
-        };
-        let mut response = http::Response::builder().status(status);
-        if path == ADMIT {
-            response = response.header(
-                crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
-                crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-            );
-        }
-        if let Some(epoch) = origin_epoch {
-            response = response.header(ORIGIN_EPOCH_HEADER, epoch);
-        }
-        let Ok(mut stream) = respond.send_response(response.body(()).unwrap(), payload.is_none())
-        else {
-            return;
-        };
-        if let Some(payload) = payload {
-            let _ = stream.send_data(
-                bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
-                true,
-            );
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            done = streams.join_next(), if !streams.is_empty() => {
+                if matches!(done, Some(Ok(true))) {
+                    return;
+                }
+            }
+            accepted = connection.accept() => {
+                let Some(Ok((request, mut respond))) = accepted else {
+                    break;
+                };
+                let (log, changed, script) = (log.clone(), changed.clone(), script.clone());
+                streams.spawn(async move {
+                    let path = request.uri().path().to_string();
+                    let mut body = request.into_body();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let Ok(chunk) = chunk else { break };
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    let seen = Seen {
+                        connection: index,
+                        path: path.clone(),
+                        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                    };
+                    let reply = if path == ADMIT {
+                        Reply::Json(json!({
+                            "connectionGeneration": index + 1,
+                            "deploymentId": "deployment-main",
+                            "identityId": "integration_nanohost_main",
+                            "mayCarryWork": true,
+                            "role": "authoritative"
+                        }))
+                    } else if path == READINESS {
+                        Reply::Status(204)
+                    } else {
+                        let previous = log.lock().unwrap().clone();
+                        let mut script = script.lock().unwrap();
+                        (script.as_mut())(&seen, &previous)
+                    };
+                    log.lock().unwrap().push(seen);
+                    changed.send_modify(|version| *version += 1);
+                    let (status, payload, origin_epoch) = match reply {
+                        Reply::Close => return true,
+                        Reply::Status(status) => (status, None, None),
+                        Reply::Json(body) => (200, Some(body), None),
+                        Reply::Command { body, origin_epoch } => (200, Some(body), origin_epoch),
+                    };
+                    let mut response = http::Response::builder().status(status);
+                    if path == ADMIT {
+                        response = response.header(
+                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
+                            crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
+                        );
+                    }
+                    if let Some(epoch) = origin_epoch {
+                        response = response.header(ORIGIN_EPOCH_HEADER, epoch);
+                    }
+                    let Ok(mut stream) =
+                        respond.send_response(response.body(()).unwrap(), payload.is_none())
+                    else {
+                        return true;
+                    };
+                    if let Some(payload) = payload {
+                        let _ = stream.send_data(
+                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                            true,
+                        );
+                    }
+                    false
+                });
+            }
         }
     }
 }
@@ -1011,17 +1184,23 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
         &[
             "policy-refusal-fresh",
             "cleanup-proved",
+            "post-attach-credential-failure",
             "prior-available",
             "conflicting-attachment",
+            "purging-marker",
             "seed-failure",
             "unreadable-metadata",
+            "missing-metadata-in-association",
             "absent-control",
             "lookup-error",
+            "association-lookup-error",
         ],
         |case| {
-            if case == "lookup-error" && unsafe { libc::geteuid() } == 0 {
+            if matches!(case, "lookup-error" | "association-lookup-error")
+                && unsafe { libc::geteuid() } == 0
+            {
                 eprintln!(
-                    "skip lookup-error: root bypasses directory permissions, so EACCES cannot be injected"
+                    "skip {case}: root bypasses directory permissions, so EACCES cannot be injected"
                 );
                 return;
             }
@@ -1056,18 +1235,28 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                                 "targets": [{"target": "/workspace", "volumeRef": "storage-fresh-volume"}],
                             }),
                         )),
-                        // A valid first attachment whose Volume root lookups fail with EACCES.
-                        "lookup-error" => command(&create_input(
-                            1,
-                            json!({
-                                "storageRef": "storage-fresh",
-                                "scopeDigest": format!("sha256:{}", "b".repeat(64)),
-                                "attachmentGeneration": 1,
-                                "layoutDigest": stored_layout().layout_digest(),
-                                "targets": [{"target": "/workspace", "volumeRef": "storage-fresh-volume"}],
-                            }),
-                        )),
-                        "cleanup-proved" | "unreadable-metadata" => {
+                        // Valid first attachments whose purge-marker or association lookups fail or find an incomplete association.
+                        "lookup-error" | "missing-metadata-in-association" => {
+                            command(&create_input(
+                                1,
+                                json!({
+                                    "storageRef": "storage-fresh",
+                                    "scopeDigest": format!("sha256:{}", "b".repeat(64)),
+                                    "attachmentGeneration": 1,
+                                    "layoutDigest": stored_layout().layout_digest(),
+                                    "targets": [{"target": "/workspace", "volumeRef": "storage-fresh-volume"}],
+                                }),
+                            ))
+                        }
+                        "post-attach-credential-failure" => {
+                            let mut input = create_input(1, fixture_storage(&coordinator, 1));
+                            input["credentialBindings"] = valid_credential_bindings();
+                            command(&input)
+                        }
+                        "cleanup-proved"
+                        | "unreadable-metadata"
+                        | "purging-marker"
+                        | "association-lookup-error" => {
                             command(&create_input(1, fixture_storage(&coordinator, 1)))
                         }
                         // G=1 ends detached and available; G=2 then fails the pre-mutation target
@@ -1098,12 +1287,39 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                     commands.push_back(body);
                     let expected_creates =
                         usize::from(matches!(case, "cleanup-proved" | "prior-available"));
+                    if case == "purging-marker" {
+                        use std::os::unix::fs::DirBuilderExt;
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(
+                                volumes.join(format!(
+                                    ".purging-{}",
+                                    volume_component_key("storage-one")
+                                )),
+                            )
+                            .unwrap();
+                    } else if case == "missing-metadata-in-association" {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let broken = volumes.join(volume_component_key("storage-fresh"));
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&broken)
+                            .unwrap();
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(broken.join("volumes"))
+                            .unwrap();
+                    }
                     let before = snapshot(&volumes);
                     let metadata = fixture_metadata_file(&volumes);
+                    let association_dir = metadata.parent().unwrap().to_path_buf();
                     // The storage fault starts when Core delivers Q, after the Host is ready.
                     let fault = match case {
                         "unreadable-metadata" => Some((metadata.clone(), 0o644)),
                         "lookup-error" => Some((volumes.clone(), 0o000)),
+                        // `.purging-<key>` under `volumes` (`0o700`) gets definite ENOENT while
+                        // lookups inside the association (`0o000`) fail with EACCES and capacity > 0.
+                        "association-lookup-error" => Some((association_dir, 0o000)),
                         _ => None,
                     }
                     .map(|(path, mode)| {
@@ -1111,6 +1327,9 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         (path, mode, original)
                     });
                     let restore = fault.clone();
+                    let check_volumes = volumes.clone();
+                    let observed_capacity_during_fault = shared(false);
+                    let observed_capacity = observed_capacity_during_fault.clone();
                     let mut peer = CorePeer::start({
                         let mut delivered = 0;
                         move |seen, previous| {
@@ -1131,6 +1350,8 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                                         std::fs::Permissions::from_mode(*mode),
                                     )
                                     .unwrap();
+                                    assert_filesystem_capacity_positive(&check_volumes);
+                                    *observed_capacity.lock().unwrap() = true;
                                 }
                                 return Reply::Command {
                                     body,
@@ -1163,7 +1384,7 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                         .map(|entry| entry.body.clone());
                     let expected_kind = match case {
                         "policy-refusal-fresh" | "absent-control" => "not_touched",
-                        "cleanup-proved" => "detached_available",
+                        "cleanup-proved" | "post-attach-credential-failure" => "detached_available",
                         "prior-available" => "prior_available",
                         _ => "unusable",
                     };
@@ -1197,7 +1418,7 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                                 "{case}: the store was never entered"
                             );
                         }
-                        "cleanup-proved" => {
+                        "cleanup-proved" | "post-attach-credential-failure" => {
                             // Closure item 7 carries the verified storage as a digest, so the
                             // witness checks the physical facts that the digest commits to.
                             let inspection = store.inspect("storage-one", 1);
@@ -1214,7 +1435,21 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                                 "{case}: seeded state {state}"
                             );
                         }
-                        "unreadable-metadata" | "lookup-error" => {
+                        "purging-marker" | "missing-metadata-in-association" => {
+                            let target_ref = if case == "purging-marker" {
+                                "storage-one"
+                            } else {
+                                "storage-fresh"
+                            };
+                            assert_eq!(store.inspect(target_ref, 1)["state"], "unknown");
+                            assert_eq!(
+                                snapshot(&volumes),
+                                before,
+                                "{case}: closure item 4 preserves all Volume bytes"
+                            );
+                        }
+                        "unreadable-metadata" | "lookup-error" | "association-lookup-error" => {
+                            assert!(*observed_capacity_during_fault.lock().unwrap());
                             assert_eq!(
                                 snapshot(&volumes),
                                 before,
@@ -1416,7 +1651,8 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             let receipt = receipts.join(format!("{q}.json"));
             let state = shared((0_usize, false, false)); // (deliveries, acked, queried)
             let mut peer = CorePeer::start({
-                let (state, q, receipt) = (state.clone(), q.clone(), receipt.clone());
+                let (state, q, receipt, body) =
+                    (state.clone(), q.clone(), receipt.clone(), body.clone());
                 move |seen, previous| {
                     let mut state = state.lock().unwrap();
                     if seen.path == RECEIPTS_POLL
@@ -1500,6 +1736,203 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             assert!(!receipt.exists(), "a retired Q was admitted again");
             host.kill();
             gateway.peer.abort();
+            drop(peer);
+
+            // W11 (e) on E2: after Host restart (`retiredInCurrentEpoch` cleared on Epoch bind),
+            // a post-deletion late copy carrying the prior origin Epoch header (`E1 != E2`) is
+            // refused before admission with provider calls unchanged.
+            let second = root.run(2);
+            let (client2, gateway2) = create_gateway_fixture("foreign-delete-completed").await;
+            let mut coordinator2 = witness_coordinator(&receipts, &second);
+            coordinator2.fixture_gateway(client2);
+            let prior_origin_epoch = "b".repeat(64);
+            let late_delivered = shared(false);
+            let mut peer2 = CorePeer::start({
+                let late_delivered = late_delivered.clone();
+                move |seen, _| {
+                    let mut delivered = late_delivered.lock().unwrap();
+                    if seen.path == CREATE_POLL && !*delivered {
+                        *delivered = true;
+                        return Reply::Command {
+                            body: body.clone(),
+                            origin_epoch: Some(prior_origin_epoch.clone()),
+                        };
+                    }
+                    Reply::Status(204)
+                }
+            })
+            .await;
+            let mut host2 = witness_host(&receipts, &second, &peer2.url, coordinator2);
+            let waited2 = host2
+                .wait(&mut peer2, Duration::from_secs(20), |seen| {
+                    seen.iter()
+                        .position(|entry| entry.path == CREATE_POLL)
+                        .is_some_and(|first| idle_cycles_after(seen, first, 1))
+                })
+                .await;
+            assert_eq!(
+                provider_creates(&gateway2),
+                0,
+                "post-deletion Q from E1 reached the provider on E2 ({})",
+                describe(&waited2)
+            );
+            assert!(
+                !receipt.exists(),
+                "post-deletion Q from E1 was admitted on E2"
+            );
+            host2.kill();
+            gateway2.peer.abort();
+        })
+    });
+}
+
+/// Closure item 7 (W5/W6/W12): a 32-target Create (>= 19,817-byte target array including the
+/// 4,096-byte target and 512-byte volumeRef caps with JSON-escaped characters) commits one
+/// bounded `<= 16 KiB` receipt on both `created` and `detached_available`, survives a dropped
+/// live reply and Host restart with the identical outcome digest, and executes zero duplicate
+/// provider calls.
+#[test]
+fn bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_failure() {
+    for_each_case(&["created", "detached-available"], |case| {
+        witness(move || {
+            Box::pin(async move {
+                let root = WitnessRoot::new(&format!("bounded-{case}"));
+                let receipts = receipt_root(&root.0);
+                let first = root.run(1);
+                let volumes = first.join("volumes");
+                let (client, gateway) = create_gateway_fixture("foreign-delete-completed").await;
+                let mut coordinator = witness_coordinator(&receipts, &first);
+                let (large_layout, large_storage) =
+                    preseed_32_escaped_max_targets(&volumes, "storage-large");
+                coordinator.fixture_storage_layout = Some(large_layout);
+                coordinator.fixture_gateway(client);
+                let epoch = coordinator.physical_epoch().to_string();
+
+                let mut input = create_input(1, large_storage);
+                if case == "detached-available" {
+                    input["credentialBindings"] = valid_credential_bindings();
+                }
+                let (q, body) = command(&input);
+                let receipt = receipts.join(format!("{q}.json"));
+
+                let state = shared((0_usize, false)); // (create_deliveries, queried_on_reconnect)
+                let mut peer = CorePeer::start({
+                    let (state, q, body, epoch) =
+                        (state.clone(), q.clone(), body.clone(), epoch.clone());
+                    move |seen, previous| {
+                        let mut state = state.lock().unwrap();
+                        if seen.connection == 0 && seen.path == CREATE_RESULT {
+                            return Reply::Close;
+                        }
+                        if seen.connection > 0 && seen.path == RECEIPTS_POLL && !state.1 {
+                            state.1 = true;
+                            return Reply::Json(
+                                json!({"schemaVersion": 1, "queries": [q], "ackRequestIds": []}),
+                            );
+                        }
+                        let reported = previous.iter().any(|entry| entry.path == RECEIPTS_REPORT);
+                        if seen.path == CREATE_POLL && (state.0 == 0 || (state.0 == 1 && reported))
+                        {
+                            state.0 += 1;
+                            return Reply::Command {
+                                body: body.clone(),
+                                origin_epoch: Some(epoch.clone()),
+                            };
+                        }
+                        Reply::Status(204)
+                    }
+                })
+                .await;
+                let mut host = witness_host(&receipts, &first, &peer.url, coordinator);
+                let waited = host
+                    .wait(&mut peer, Duration::from_secs(25), |seen| {
+                        seen.iter()
+                            .filter(|entry| entry.connection > 0 && entry.path == CREATE_RESULT)
+                            .count()
+                            >= 1
+                            || seen
+                                .iter()
+                                .position(|entry| entry.connection == 1 && entry.path == READINESS)
+                                .is_some_and(|ready| idle_cycles_after(seen, ready, 2))
+                    })
+                    .await;
+                let seen1 = peer.seen();
+                host.kill();
+                gateway.peer.abort();
+                drop(peer);
+
+                let expected_creates = usize::from(case == "created");
+                assert!(
+                    matches!(waited, Waited::Met),
+                    "{case}: Host must stay up across large-target settlement and dropped reply: {}",
+                    describe(&waited)
+                );
+                assert_eq!(
+                    provider_creates(&gateway),
+                    expected_creates,
+                    "{case}: duplicate Q or dropped reply must not re-enter the provider"
+                );
+                let stored = std::fs::read(&receipt).unwrap_or_else(|_| {
+                    panic!("{case}: `<Q>.json` was not committed for the 32-target Create")
+                });
+                assert!(
+                    stored.len() as u64 <= RECEIPT_MAX_BYTES,
+                    "{case}: `<Q>.json` overflowed RECEIPT_MAX_BYTES ({} > {})",
+                    stored.len(),
+                    RECEIPT_MAX_BYTES
+                );
+                let (_, report1) =
+                    report_for(&seen1, &q).expect("reconnect receipts/report for 32-target Q");
+                assert_eq!(report1["status"], "settled", "{case}: {report1}");
+                if case == "detached-available" {
+                    let inspection = test_store(&volumes).inspect("storage-large", 1);
+                    assert_eq!(inspection["state"], "available");
+                    assert_eq!(inspection["attachment"], Value::Null);
+                }
+
+                // Restart over the same receipt directory and verify identical stored outcome.
+                let second = root.run(2);
+                let (client2, gateway2) = create_gateway_fixture("foreign-delete-completed").await;
+                let mut coordinator2 = witness_coordinator(&receipts, &second);
+                coordinator2.fixture_gateway(client2);
+                let queried2 = shared(false);
+                let mut peer2 = CorePeer::start({
+                    let (queried2, q) = (queried2.clone(), q.clone());
+                    move |seen, _| {
+                        let mut queried = queried2.lock().unwrap();
+                        if seen.path == RECEIPTS_POLL && !*queried {
+                            *queried = true;
+                            return Reply::Json(
+                                json!({"schemaVersion": 1, "queries": [q], "ackRequestIds": []}),
+                            );
+                        }
+                        Reply::Status(204)
+                    }
+                })
+                .await;
+                let mut host2 = witness_host(&receipts, &second, &peer2.url, coordinator2);
+                let waited2 = host2
+                    .wait(&mut peer2, Duration::from_secs(20), |seen| {
+                        report_for(seen, &q).is_some()
+                    })
+                    .await;
+                let seen2 = peer2.seen();
+                assert!(
+                    matches!(waited2, Waited::Met),
+                    "{case}: restart lookup failed: {}",
+                    describe(&waited2)
+                );
+                let (_, report2) =
+                    report_for(&seen2, &q).expect("restart receipts/report for 32-target Q");
+                assert_eq!(report2["status"], "settled", "{case}: {report2}");
+                assert_eq!(
+                    report1["record"]["outcome"], report2["record"]["outcome"],
+                    "{case}: stored outcome digest drifted across Host restart"
+                );
+                assert_eq!(provider_creates(&gateway2), 0);
+                host2.kill();
+                gateway2.peer.abort();
+            })
         })
     });
 }

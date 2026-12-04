@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WorkerControlClient } from '../../../../packages/worker-shim/src/control-client.js';
@@ -42,9 +42,11 @@ import {
   openCoreDb,
   openCoreReadDb,
   openWorkspaceDb,
+  serverStoragePath,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -288,6 +290,7 @@ async function faultFixture({
   orderReleaseRefusalRecycle = false,
   useLayoutDeploymentId = false,
   beforeEffect,
+  beforeStorageAttachment,
   receiptStoreId,
   wireCreate = false,
 }: {
@@ -297,6 +300,8 @@ async function faultFixture({
   orderReleaseRefusalRecycle?: boolean;
   useLayoutDeploymentId?: boolean;
   beforeEffect?: Parameters<typeof operationDouble>[3];
+  /** Optional pre-commit hook on M6 `writeStorageAttachment` before `withCoreHold` is acquired. */
+  beforeStorageAttachment?: (input: { readonly kind: string }) => Promise<void> | undefined;
   /** S3 readiness attestation of the Host receipt store (design section 4); omitted keeps today's body. */
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
@@ -367,6 +372,7 @@ async function faultFixture({
     sessionAuthority: authority,
   });
   const effectDouble = operationDouble(effects, transcript, dataRoot, beforeEffect);
+  const wireCreateAbort = new AbortController();
   const runtimeDispatch: NanoHostSessionDispatch = wireCreate
     ? {
         ...effectDouble,
@@ -375,12 +381,17 @@ async function faultFixture({
           if (request.kind !== 'sandbox.create')
             return effectDouble.effect(requestOrConnection, carriedRequest);
           effects.push(request);
+          if (beforeEffect) await beforeEffect(request.kind, request);
+          const signal = request.signal
+            ? AbortSignal.any([request.signal, wireCreateAbort.signal])
+            : wireCreateAbort.signal;
           return carriedRequest
-            ? sessionDispatch.effect(requestOrConnection, carriedRequest)
-            : sessionDispatch.effect(request);
+            ? sessionDispatch.effect(requestOrConnection, { ...request, signal })
+            : sessionDispatch.effect({ ...request, signal });
         },
       }
     : effectDouble;
+  const recoveryJoins = testNanoHostRecoveryJoins(nanoHostStorage);
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -389,7 +400,15 @@ async function faultFixture({
     store,
     workerControlGateway: gateway,
     nanoHostSessionDispatch: runtimeDispatch,
-    nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
+    nanoHostRecovery: beforeStorageAttachment
+      ? {
+          ...recoveryJoins,
+          writeStorageAttachment: async (input, authority) => {
+            await beforeStorageAttachment(input);
+            return recoveryJoins.writeStorageAttachment(input, authority);
+          },
+        }
+      : recoveryJoins,
   });
   const target = {
     deploymentId: useLayoutDeploymentId
@@ -1040,6 +1059,8 @@ async function faultFixture({
     droppedTransport: () => droppedTransport,
     /** Current authoritative connection generation, which an S3 Host attests as `lastReadinessGeneration`. */
     connectionGeneration: () => generation,
+    /** Aborts a wire `sandbox.create` left parked when a witness ends or simulates a Core SIGKILL. */
+    abortWireCreate: () => wireCreateAbort.abort(new Error('S3 witness aborted parked Create.')),
     droppedCommand: () => droppedCommand,
     droppedWire: () => droppedWire,
     sealTranscript: (command: NanoHostHarnessCommand) => {
@@ -3284,8 +3305,8 @@ it('fences cached redelivery after a Core-only release refusal and preserves its
 
 type RefusalTestRequest = {
   operation: string;
-  input?: { kind?: string; stage?: string };
-  mutation?: { kind: string; input?: { stage?: string } };
+  input?: { kind?: string; stage?: string } & Record<string, unknown>;
+  mutation?: { kind: string; input?: { kind?: string; stage?: string } & Record<string, unknown> };
 };
 
 /** Cuts receipt delivery without substituting the deciding worker. */
@@ -5246,13 +5267,6 @@ it('dispatches the same running Turn after exact release', async () => {
  * turns the suite red, so the switch cannot be left behind.
  */
 const s3Witness = it.fails;
-/**
- * TEMPORARY park for witnesses whose base red reason is not yet proven: the cold-Core teardown
- * (`s3ColdCore` with `s3Close`) hangs the `afterEach` hook after W4a reaches its red assertion.
- * Removal: fix that teardown, prove each red reason, then use `s3Witness`. Ledger:
- * `s3-tests-ledger.md` (S3-TESTS parked node).
- */
-const s3Parked = it.skip;
 
 /** Receipt store identity the Host attests at readiness; Core pins it on O31 (design section 4). */
 const S3_STORE_ID = 'e'.repeat(64);
@@ -5413,48 +5427,46 @@ async function s3CompleteTurn(f: Awaited<ReturnType<typeof faultFixture>>): Prom
 }
 
 /**
- * Ends a live witness without hanging on a Turn that still awaits Create or Harness carriage. A
- * Create poll lets the real dispatcher end a carriage accepted on an earlier connection or delivers
- * a queued one, which then completes; an addressed Harness command is abandoned through its real
- * owner. `unanswered` is a Create that the witness left without a result on the original
- * connection, as when Core is killed after delivery; its result ends the parked original Turn. The
- * fixture closes once its Turn settled.
+ * Ends a live witness without hanging on a Turn that still awaits Create or Harness carriage.
+ * Aborting the wire Create signal releases a parked `sandbox.create` even after a cold Core
+ * superseded the transport generation, and an addressed Harness command is abandoned through its
+ * real owner before the fixture closes.
  */
 async function s3Close(
   f: Awaited<ReturnType<typeof faultFixture>>,
-  unanswered?: S3CreateCommand
+  _unanswered?: S3CreateCommand
 ): Promise<void> {
-  const settle = () =>
+  const settle = (ms: number) =>
     Promise.race([
       f.running.then(
         () => true,
         () => true
       ),
-      s3Sleep(5_000).then(() => f.isSettled()),
+      s3Sleep(ms).then(() => f.isSettled()),
     ]);
   const abandonHarness = async () => {
-    const response = await f.poll().catch(() => undefined);
+    const response = await f
+      .post(
+        '/worker-control/harness/poll',
+        { schemaVersion: 2, releaseIdentity: TEST_WORKER_RELEASE_IDENTITY },
+        AbortSignal.timeout(250)
+      )
+      .catch(() => undefined);
     if (response?.status === 200)
       f.failHarnessDelivery(
         JSON.parse(response.body) as NanoHostHarnessCommand,
         new Error('S3 witness abandoned its addressed Harness command.')
       );
   };
-  // A queued Create that a teardown poll delivers completes as `created`, so Harness abandonment ends it.
-  const endCreate = async () => {
-    const response = await f.post(s3Paths.createPoll, {}).catch(() => undefined);
-    const command =
-      response?.status === 200 ? (JSON.parse(response.body) as S3CreateCommand) : unanswered;
-    if (command)
-      await f.post(s3Paths.createResult, s3CreatedOutcome(command).live).catch(() => undefined);
-  };
-  for (const step of [endCreate, abandonHarness, abandonHarness]) {
-    if (f.isSettled()) break;
-    await step();
-    await settle();
+  if (!f.isSettled()) {
+    f.abortWireCreate();
+    await settle(2_000);
   }
-  // Keep the witness's own failure visible; an unsettled fixture is reported by its finalizer.
-  if (f.isSettled()) await f.close();
+  for (let attempt = 0; attempt < 5 && !f.isSettled(); attempt += 1) {
+    await abandonHarness();
+    await settle(500);
+  }
+  await f.close();
 }
 
 /**
@@ -5486,13 +5498,36 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
   const recovery = {
     admittedNanoHostRecovery: {
       state: 'ready' as const,
-      value: bindBootNanoHostAttemptRecovery(nanoHostStorage.value.owner, {
-        coreDb: db,
-        reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
-      }),
+      value: bindBootNanoHostAttemptRecovery(
+        nanoHostStorage.value.owner,
+        {
+          coreDb: db,
+          reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+        },
+        {
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+          restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+          inspectIdleCleanup: (identity) =>
+            runtime.executionReconciler.inspectIdleCleanup(identity),
+          commitPhysicalTransition: (transition, authorize) =>
+            nanoHostStorage.value.owner.classifyRecovery(
+              transition,
+              authorize ? { authorize } : undefined
+            ),
+          commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
+          commitOrphanRetirement: (retirement, audit) =>
+            nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),
+        }
+      ),
     },
     executionBackend: runtime.turnExecutor.executionBackend!,
     cleanupBackendSession: runtime.cleanupBackendSession,
+    firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
+    ...(runtime.cleanupPreparation ? { cleanupPreparation: runtime.cleanupPreparation } : {}),
+    ...(runtime.releaseRecoveryScopes
+      ? { releaseRecoveryScopes: runtime.releaseRecoveryScopes }
+      : {}),
     awaitPreparedBackendCleanup: runtime.awaitPreparedBackendCleanup,
     reconcileExecutions: () => runtime.executionReconciler.runOnce(),
     prepareBackendCleanup: runtime.prepareBackendCleanup,
@@ -5504,19 +5539,23 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
       attemptId: string;
       agentSessionId: string | null;
       turnId: string;
+      terminalCause?: string | null;
     }) => {
       const admission = requireSchedulerExecutionAttemptAdmissionContext(db, subject.attemptId);
+      const anchored = 'state' in subject;
       const result = await terminalizeGovernedWorkerTurn({
         agentSessionId: subject.agentSessionId,
         completedAt: new Date().toISOString(),
         errorCode: 'worker_governance_restart_recovery',
-        message: 'Worker execution was interrupted during scheduler recovery.',
-        outcome: 'interrupted',
+        message: anchored
+          ? 'Worker execution was interrupted during scheduler recovery.'
+          : 'Worker execution stopped during scheduler recovery.',
+        outcome: anchored ? 'interrupted' : 'failed',
         requestId: admission.requestId,
         store,
         turnId: subject.turnId,
       });
-      if (result.status !== 'interrupted')
+      if (result.status !== 'interrupted' && result.status !== 'failed')
         throw new Error(`Recovery projection returned ${result.status}.`);
       return { status: result.status };
     },
@@ -5536,9 +5575,12 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
   const listener = getRequestListener(app.fetch);
   let physical: object | null = null;
   let generation = 0;
+  const admittedConnections = new WeakSet<object>();
+  const extraClients: ReturnType<typeof connect>[] = [];
   const server = createServer((request, response) => {
     const connection = readNanoHostPhysicalConnectionContext(request)!;
-    if (physical !== connection) {
+    if (!admittedConnections.has(connection)) {
+      admittedConnections.add(connection);
       physical = connection;
       authority.admit({
         connectionGeneration: generation,
@@ -5553,47 +5595,502 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing cold Core address.');
   let client: ReturnType<typeof connect> | undefined;
-  const post: S3Post = async (path, payload) => {
-    const stream = client!.request({
-      ':method': 'POST',
-      ':path': path,
-      'content-type': 'application/json',
-    });
-    const response = once(stream, 'response');
-    stream.end(JSON.stringify(payload));
-    const [headers] = await response;
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
-  };
+  const postOn =
+    (activeClient: () => ReturnType<typeof connect>): S3Post =>
+    async (path, payload) => {
+      const stream = activeClient().request({
+        ':method': 'POST',
+        ':path': path,
+        'content-type': 'application/json',
+      });
+      const response = once(stream, 'response');
+      stream.end(JSON.stringify(payload));
+      const [headers] = await response;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
+    };
+  const post: S3Post = postOn(() => client!);
   return {
     db,
     store,
+    nativeOwner: nanoHostStorage.value.owner,
     post,
     /** Boot classification of attempts that the killed Core left open. */
     boot: () => classifyNanoHostAttemptsAfterRestart(db, recovery),
     /** One periodic recovery pass; a pass that still waits on its Host reports an error. */
     maintenance: () => runNanoHostAttemptRecoveryMaintenance(db, recovery).catch(() => undefined),
+    /** Raw periodic recovery pass for commit-cut tests that inspect the injected stop error. */
+    maintenanceRaw: () => runNanoHostAttemptRecoveryMaintenance(db, recovery),
     /** A Host connection with a fresh generation; returns the readiness reply unasserted. */
-    connect: async (physicalEpoch: string, receiptStoreId: string) => {
-      if (physical) await authority.closePhysicalConnection(physical);
+    connect: async (
+      physicalEpoch: string,
+      receiptStoreId: string,
+      options?: { readonly forceNewGeneration?: boolean }
+    ) => {
+      if (physical) authority.closePhysicalConnection(physical);
       client?.destroy();
-      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', db, {
+      const current = nanoHostStorage.value.owner.readRuntimeTarget(target.targetId);
+      if (
+        !options?.forceNewGeneration &&
+        current.state === 'ready' &&
+        current.value?.ready &&
+        current.value.physicalEpoch === physicalEpoch &&
+        current.value.connectionGeneration > 1
+      ) {
+        // Follow `connectEpoch` (line 4558): across repeated Core restarts on the same Host Epoch,
+        // reuse the already-allocated post-crash generation instead of staging a duplicate Epoch fence.
+        generation = current.value.connectionGeneration;
+      } else {
+        const allocated = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
+          kind: 'allocate',
+          ...target,
+          observedAt: new Date().toISOString(),
+        });
+        if (allocated.state !== 'ready' || !allocated.value)
+          throw new Error('Cold Core failed to allocate connection generation.');
+        generation = allocated.value.connectionGeneration;
+      }
+      client = connect(`http://127.0.0.1:${address.port}`);
+      return post('/api/nanohost/transport/session/readiness', { physicalEpoch, receiptStoreId });
+    },
+    /** Allocates and readies a successor connection while keeping the prior H2 client open for W12. */
+    connectSupersedingKeepPrior: async (physicalEpoch: string, receiptStoreId: string) => {
+      const staleClient = client!;
+      extraClients.push(staleClient);
+      if (physical) authority.closePhysicalConnection(physical);
+      const allocated = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
+        kind: 'allocate',
         ...target,
         observedAt: new Date().toISOString(),
       });
-      generation = allocated.connectionGeneration;
+      if (allocated.state !== 'ready' || !allocated.value)
+        throw new Error('Cold Core failed to allocate superseding connection generation.');
+      generation = allocated.value.connectionGeneration;
       client = connect(`http://127.0.0.1:${address.port}`);
-      return post('/api/nanohost/transport/session/readiness', { physicalEpoch, receiptStoreId });
+      const readiness = await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch,
+        receiptStoreId,
+      });
+      return { readiness, stalePost: postOn(() => staleClient) };
     },
     /** The authoritative generation that the Host attests as `lastReadinessGeneration`. */
     generation: () => generation,
     close: async () => {
+      if (physical) authority.closePhysicalConnection(physical);
       client?.destroy();
+      for (const extra of extraClients) extra.destroy();
+      await Promise.allSettled([runtime.executionReconciler.stop()]);
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
       db.sqlite.close();
     },
   };
+}
+
+type S3EpochFenceRow = {
+  schema_version: number;
+  request_key: string;
+  command_name: string;
+  request_id: string;
+  scope_json: string;
+  input_hash: string;
+  response_kind: string;
+  response_id: string | null;
+  response_json: string | null;
+  created_at: string;
+  expires_at: string | null;
+};
+
+/**
+ * Captures, withholds, corrupts, or restores the real owner-produced `fence-vault-epoch` O36
+ * receipt row in `idempotency_requests` for CLOSEOUT-ABSENCE fault-injection witnesses.
+ */
+function s3EpochFenceControl(db: CoreDb) {
+  const insertSql = `INSERT INTO idempotency_requests
+    (schema_version, request_key, command_name, request_id, scope_json, input_hash,
+     response_kind, response_id, response_json, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  const clear = () =>
+    db.sqlite
+      .prepare("DELETE FROM idempotency_requests WHERE command_name = 'fence-vault-epoch'")
+      .run();
+  return {
+    capture: () => {
+      const rows = db.sqlite
+        .prepare("SELECT * FROM idempotency_requests WHERE command_name = 'fence-vault-epoch'")
+        .all() as S3EpochFenceRow[];
+      expect(rows).toHaveLength(1);
+      return rows[0]!;
+    },
+    remove: clear,
+    writeWrongEpoch: (saved: S3EpochFenceRow, wrongEpoch: string) => {
+      const parsed = JSON.parse(saved.response_json!) as {
+        intent: { target: { physicalEpoch: string } };
+      };
+      parsed.intent.target.physicalEpoch = wrongEpoch;
+      clear();
+      db.sqlite
+        .prepare(insertSql)
+        .run(
+          saved.schema_version,
+          saved.request_key,
+          saved.command_name,
+          saved.request_id,
+          saved.scope_json,
+          saved.input_hash,
+          saved.response_kind,
+          saved.response_id,
+          JSON.stringify(parsed),
+          saved.created_at,
+          saved.expires_at
+        );
+    },
+    restore: (saved: S3EpochFenceRow) => {
+      clear();
+      db.sqlite
+        .prepare(insertSql)
+        .run(
+          saved.schema_version,
+          saved.request_key,
+          saved.command_name,
+          saved.request_id,
+          saved.scope_json,
+          saved.input_hash,
+          saved.response_kind,
+          saved.response_id,
+          saved.response_json,
+          saved.created_at,
+          saved.expires_at
+        );
+    },
+  };
+}
+
+/** Reads the `sandbox.create` step, its linked `consume-receipt` inspections, and root in O35. */
+async function s3ReadCreateStep(
+  dataRoot: string,
+  workspaceId = 'ws_00000000-0000-7000-8000-000000000001',
+  turnId = testEntityId('tu', 'fault-turn')
+) {
+  const db = openBootVerifiedWorkspaceDb(dataRoot, workspaceId);
+  try {
+    const row = db.sqlite
+      .prepare(
+        `SELECT e.id AS executionId, s.step_id AS stepId
+           FROM control_executions e
+           JOIN control_execution_steps s ON s.execution_id = e.id
+          WHERE e.work_id = ?
+            AND json_extract(s.invocation_json, '$.carriage.operation') = 'sandbox.create'`
+      )
+      .get(turnId) as { executionId: string; stepId: string } | undefined;
+    if (!row) return null;
+    const reader = createExecutionStepJournalReader(db, { kind: 'workspace', workspaceId });
+    const execution = {
+      owner: { kind: 'workspace' as const, workspaceId },
+      executionId: row.executionId,
+    };
+    const step = await reader.readInvocation({ execution, stepId: row.stepId });
+    const inspections = await reader.readLinkedInspections({ execution, stepId: row.stepId });
+    const root = await reader.readExecution(execution);
+    return { step, inspections: inspections.map(({ inspection }) => inspection), root };
+  } finally {
+    db.sqlite.close();
+  }
+}
+
+/**
+ * Reserves `G + 1` on an `idle` Volume for a sibling Thread through the real scheduler and M6
+ * storage owners (`exerciseUndeliveredRecovery.reserveForAnotherThread`).
+ */
+async function s3ReserveNextGeneration(
+  core: Awaited<ReturnType<typeof s3ColdCore>>,
+  originalAttemptId: string,
+  storageRef: string,
+  queueSuffix: string
+) {
+  const idle = onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))!;
+  expect(idle.state).toBe('idle');
+  const { workspaceId, runtimeTargetId } = idle;
+  const thread = await core.store.createThread(workspaceId, `Later Volume user ${queueSuffix}`);
+  const now = new Date().toISOString();
+  const originalAdmission = requireSchedulerExecutionAttemptAdmissionContext(
+    core.db,
+    originalAttemptId
+  );
+  if (originalAdmission.triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
+  const responsibleUserId = originalAdmission.triggerActor.id;
+  const sibling = await core.store.createAgentSession({
+    id: testEntityId('as', `s3-volume-sibling-${queueSuffix}`),
+    workspaceId,
+    threadId: thread.id,
+    agentId: originalAdmission.requestedAgentId,
+    status: 'idle',
+    message: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const text = 'Reserve the released Volume for a later Thread.';
+  const turn = await core.store.createTurn(
+    workspaceId,
+    thread.id,
+    text,
+    originalAdmission.triggerActor,
+    null,
+    { status: 'pending', executorKind: 'worker', agentId: originalAdmission.requestedAgentId }
+  );
+  const admission = await createTestQueueEntry(core.db, {
+    backendId: 'nanohost',
+    workspaceId,
+    threadId: thread.id,
+    turnId: turn.id,
+    queueEntryId: `s3-volume-reuse-${queueSuffix}`,
+    triggerActor: originalAdmission.triggerActor,
+    requestedAgentId: originalAdmission.requestedAgentId,
+    text,
+  });
+  const claim = await createSchedulerExecutionAttempt(core.db, {
+    entry: admission,
+    preparationInput: { admission },
+  });
+  await bindSchedulerExecutionAttemptSession(core.db, {
+    attemptId: claim.attemptId,
+    agentSessionId: sibling.id,
+  });
+  const authorizeContributor = (contributor: (typeof idle.contributors)[number]) =>
+    contributor.workspaceId === workspaceId &&
+    contributor.responsibleUserId === responsibleUserId &&
+    core.store.getThread(workspaceId, contributor.threadId).visibility === 'workspace' &&
+    currentSchedulerAdmissionWorkspaceAuthority(core.db, admission, 'runtime.launch', true) !==
+      null;
+  const placed = core.nativeOwner.readRuntimeTarget(runtimeTargetId);
+  if (placed.state !== 'ready' || !placed.value) throw new Error('Missing admitted target.');
+  return reserveWorkerStorageAttachment(
+    core.db,
+    {
+      storageRef: idle.storageRef,
+      expectedRevision: idle.revision,
+      agentSessionId: sibling.id,
+      runtimeTargetId,
+      layout: idle.layout,
+      workspaceId,
+      threadId: thread.id,
+      responsibleUserId,
+      purpose: 'work',
+      authorizeContributor,
+    },
+    {
+      attemptId: claim.attemptId,
+      target: placed.value,
+      write: core.nativeOwner.writeStorageAttachment,
+      read: core.nativeOwner.read,
+      authorizeContributor,
+      isCurrentAttempt: () => {
+        const current = requireSchedulerExecutionAttempt(core.db, claim.attemptId);
+        return current.phase === 'open' && current.agentSessionId === sibling.id;
+      },
+    }
+  );
+}
+
+/**
+ * Starts a `faultFixture` and freezes the live Turn right at pre-grant `C1a` (before O28 reserve)
+ * or `C1b` (after O28 reserve, before the O17 `sandbox.create` operation grant), after prior
+ * `image.acquire` acceptance has already committed.
+ */
+async function s3StartAtPreGrantCut(stage: 'C1a' | 'C1b') {
+  const reached = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<never>();
+  void parked.promise.catch(() => undefined);
+  let sawReserve = false;
+  let spy: { mockRestore(): void } | undefined;
+  const f = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+    beforeStorageAttachment: async (input) => {
+      if (input.kind !== 'create-and-reserve' && input.kind !== 'reserve') return;
+      if (stage === 'C1a') {
+        reached.resolve();
+        await parked.promise;
+        return;
+      }
+      if (!sawReserve) {
+        sawReserve = true;
+        spy = cutRefusalRequest(
+          (request) =>
+            request.operation === 'execution-attempt' && request.input?.kind === 'record-operation',
+          async () => {
+            spy?.mockRestore();
+            reached.resolve();
+            return parked.promise;
+          }
+        );
+      }
+    },
+  });
+  await Promise.race([
+    reached.promise,
+    f.running.then(
+      () => {
+        throw new Error(`Turn settled before reaching ${stage}.`);
+      },
+      (error) => {
+        throw error;
+      }
+    ),
+  ]);
+  return {
+    f,
+    releaseParked: () => {
+      spy?.mockRestore();
+      parked.reject(new Error(`S3 witness ended parked ${stage} cut.`));
+    },
+  };
+}
+
+/** Synchronous WAL-readonly snapshot helpers safe inside `cutRefusalRequest` without RPC locks. */
+function s3PeekDurable(
+  dataRoot: string,
+  attemptId: string,
+  storageRef: string,
+  workspaceId = 'ws_00000000-0000-7000-8000-000000000001',
+  turnId = testEntityId('tu', 'fault-turn')
+) {
+  const core = openCoreReadDb(dataRoot);
+  const native = new Database(serverStoragePath(dataRoot, 'nanohost'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  const workspace = openBootVerifiedWorkspaceDb(dataRoot, workspaceId);
+  try {
+    const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+    const backend = getWorkerBackendSession({ sqlite: native }, attemptId);
+    const volume = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+    const createRow = workspace.sqlite
+      .prepare(
+        `SELECT s.step_id AS stepId, s.state AS state
+           FROM control_executions e
+           JOIN control_execution_steps s ON s.execution_id = e.id
+          WHERE e.work_id = ?
+            AND json_extract(s.invocation_json, '$.carriage.operation') = 'sandbox.create'`
+      )
+      .get(turnId) as { stepId: string; state: string } | undefined;
+    const consumed = createRow
+      ? Number(
+          workspace.sqlite
+            .prepare(
+              `SELECT count(*) FROM control_execution_steps
+                WHERE json_extract(control_json, '$.kind') = 'consume-receipt'
+                  AND inspected_step_id = ? AND state = 'completed'`
+            )
+            .pluck()
+            .get(createRow.stepId)
+        ) > 0
+      : false;
+    const workspaceReleased =
+      Number(
+        workspace.sqlite
+          .prepare(
+            `SELECT count(*) FROM control_executions e
+               JOIN control_execution_steps s ON s.execution_id = e.id
+              WHERE e.work_id = ?
+                AND json_extract(s.control_json, '$.kind') = 'release'
+                AND json_extract(s.control_json, '$.attemptId') = ?
+                AND s.state = 'completed'`
+          )
+          .pluck()
+          .get(turnId, attemptId)
+      ) > 0;
+    const coreReleaseCount = Number(
+      core.sqlite
+        .prepare(
+          `SELECT count(*) FROM control_execution_steps
+            WHERE execution_id = ?
+              AND json_extract(control_json, '$.kind') = 'release'
+              AND state = 'completed'`
+        )
+        .pluck()
+        .get(`scheduler-lifecycle:${attemptId}`)
+    );
+    return {
+      attempt,
+      backendState: backend?.state ?? null,
+      volumeState: volume?.state ?? null,
+      createState: createRow?.state ?? null,
+      consumed,
+      workspaceReleased,
+      coreReleaseCount,
+    };
+  } finally {
+    workspace.sqlite.close();
+    native.close();
+    core.sqlite.close();
+  }
+}
+
+/** Runs an async recovery/settlement action up to a physical worker-commit boundary. */
+async function s3RunActionToCut(
+  action: () => Promise<unknown>,
+  options:
+    | { readonly mode: 'before-first-write' }
+    | { readonly mode: 'after-predicate'; readonly predicate: () => boolean }
+): Promise<boolean> {
+  const stopped = new Error('S3 witness commit cut.');
+  let hit = false;
+  const hook = cutRefusalRequest(
+    () => true,
+    async (post) => {
+      if (options.mode === 'before-first-write') {
+        hook.mockRestore();
+        hit = true;
+        throw stopped;
+      }
+      const before = options.predicate();
+      const reply = await post();
+      if (!before && options.predicate()) {
+        hook.mockRestore();
+        hit = true;
+        throw stopped;
+      }
+      return reply;
+    }
+  );
+  try {
+    await action().catch((error: unknown) => {
+      if (error === stopped) return;
+      if (error instanceof AggregateError && error.errors.includes(stopped)) return;
+      if (!hit) throw error;
+    });
+    return hit;
+  } finally {
+    hook.mockRestore();
+  }
+}
+
+/** Runs one maintenance pass up to a physical worker-commit boundary, stopping before or after it. */
+async function s3RunMaintenanceToCut(
+  core: Awaited<ReturnType<typeof s3ColdCore>>,
+  match: (request: RefusalTestRequest) => boolean,
+  afterCommit: boolean
+): Promise<boolean> {
+  const stopped = new Error('S3 witness commit cut.');
+  let hit = false;
+  const hook = cutRefusalRequest(match, async (post) => {
+    hook.mockRestore();
+    hit = true;
+    if (afterCommit) await post();
+    throw stopped;
+  });
+  try {
+    await core.maintenanceRaw().catch((error: unknown) => {
+      if (error === stopped) return;
+      if (error instanceof AggregateError && error.errors.includes(stopped)) return;
+      if (!hit) throw error;
+    });
+    return hit;
+  } finally {
+    hook.mockRestore();
+  }
 }
 
 describe('S3 Create receipt witnesses: live wire delivery', () => {
@@ -5728,6 +6225,61 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
       60_000
     );
   }
+
+  for (const skew of [
+    'wrong storeInstanceId',
+    'stale lastReadinessGeneration',
+    'successor Epoch after poll',
+    'successor Epoch before poll',
+  ] as const) {
+    s3Witness(
+      `W3 (${skew}): skewed Host continuity never treats absent as proved non-admission and never replays Create`,
+      async () => {
+        const f = await faultFixture({
+          wireCreate: true,
+          receiptStoreId: S3_STORE_ID,
+          useLayoutDeploymentId: true,
+        });
+        try {
+          if (skew !== 'successor Epoch before poll') await s3PollCreate(f.post);
+          const queued = await s3WaitCreateQueued(f.effects);
+          const storageRef = (queued.input.storage as { storageRef: string }).storageRef;
+          const readVolume = () =>
+            onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }));
+          const currentEpoch = skew.startsWith('successor Epoch') ? S3_SUCCESSOR_EPOCH : DIGEST;
+          await f.connectFreshEpoch(currentEpoch);
+          const drained = await s3DrainReceipts(f.post, []);
+          if (
+            skew !== 'successor Epoch before poll' ||
+            drained.queries.includes(queued.requestId)
+          ) {
+            expect(drained.queries).toContain(queued.requestId);
+            const report = await f.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId:
+                    skew === 'wrong storeInstanceId' ? S3_REPLACED_STORE_ID : S3_STORE_ID,
+                  currentPhysicalEpoch: currentEpoch,
+                  lastReadinessGeneration:
+                    skew === 'stale lastReadinessGeneration' ? 0 : f.connectionGeneration(),
+                },
+                [{ requestId: queued.requestId, status: 'absent', record: null }]
+              )
+            );
+            expect([204, 409], report.body).toContain(report.status);
+          }
+          await s3ExpectNoCreate(f.post);
+          expect(readVolume()?.state).not.toBe('idle');
+          expect(f.dispatchedCommands).toEqual([]);
+          expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+        } finally {
+          await s3Close(f);
+        }
+      },
+      60_000
+    );
+  }
 });
 
 describe('S3 Create receipt witnesses: Core restart', () => {
@@ -5737,7 +6289,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
     { witness: 'closure 6', cut: 'delivered', lookup: 'retired' },
   ] as const;
   for (const { witness, cut, lookup } of holdCases) {
-    s3Parked(
+    s3Witness(
       `${witness}: after Core restarts at the ${cut} cut, an intact same-Epoch ${lookup} lookup holds the Volume and never replays Create`,
       async () => {
         const f = await faultFixture({
@@ -5802,7 +6354,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
     );
   }
 
-  s3Parked(
+  s3Witness(
     'W4b: after Core restarts, a replaced receipt store under the same enrolled Host is refused at readiness and the Volume stays held',
     async () => {
       const f = await faultFixture({
@@ -5841,7 +6393,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   );
 
   for (const epoch of ['origin', 'successor'] as const) {
-    s3Parked(
+    s3Witness(
       epoch === 'origin'
         ? 'W7: after Core restarts, a settled created receipt on the origin Epoch attaches before its 204, then one live Delete releases the Volume and the receipt is ACKed'
         : 'W9 and closure 5 (closing): after Core restarts, a created receipt from a successor Epoch marks the Volume unknown without a transient attachment and holds physical closeout without a fence receipt',
@@ -5955,6 +6507,9 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               currentSandboxBindingRef: null,
               revision: reserved.revision + 1,
             });
+            // Withhold the O36 `fence-vault-epoch` receipt that `core.connect` produced so the
+            // missing-fence hold predicate is exercised directly.
+            s3EpochFenceControl(core.db).remove();
             await core.maintenance();
             await core.maintenance();
             // C4b and closure 5: no exact applied fence receipt, so physical closeout stays held.
@@ -5979,10 +6534,868 @@ describe('S3 Create receipt witnesses: Core restart', () => {
       60_000
     );
   }
+
+  for (const variant of [
+    'positive',
+    'second-attempt-control',
+    'mismatched-occupant-control',
+  ] as const) {
+    s3Witness(
+      `W1 (${variant}): pre-grant C1b cut after image acceptance ${
+        variant === 'positive'
+          ? 'releases G to idle and closes WithFence with zero Create or Delete calls'
+          : 'holds fail-closed without releasing O28'
+      }`,
+      async () => {
+        const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
+        let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        try {
+          const attemptId = testEntityId('attempt', 'fault-lease');
+          const before = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+          expect(before).toMatchObject({ phase: 'open', deadline: null, disposition: 'accepted' });
+          expect(before.operationId).not.toBeNull();
+          const reserved = onNative(f.coreDb, ({ sqlite }) => {
+            const row = sqlite
+              .prepare('SELECT storage_ref AS storageRef FROM worker_storage_bindings LIMIT 1')
+              .get() as { storageRef: string } | undefined;
+            return row ? getWorkerStorageBinding({ sqlite }, row) : null;
+          })!;
+          expect(reserved).toMatchObject({ state: 'reserved', attachmentGeneration: 1 });
+          // Design C1b: O35 `sandbox.create(intent)` already committed before O28 reservation.
+          expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('intent');
+
+          cold = await s3ColdCore(f);
+          const core = cold;
+          if (variant === 'second-attempt-control') {
+            const admission = requireSchedulerAdmissionEntry(core.db, before.queueEntryId);
+            core.db.sqlite
+              .prepare(
+                "UPDATE scheduler_admission_entries SET status = 'queued' WHERE queue_entry_id = ?"
+              )
+              .run(before.queueEntryId);
+            const second = await createSchedulerExecutionAttempt(core.db, {
+              attemptId: testEntityId('attempt', 's3-w1-competing'),
+              entry: { ...admission, status: 'queued' },
+              preparationInput: { second: true },
+            });
+            expect(second.phase).toBe('open');
+          } else if (variant === 'mismatched-occupant-control') {
+            mutateAdmittedTestNanoHost(core.db, (sqlite) => {
+              sqlite
+                .prepare(
+                  'UPDATE worker_storage_bindings SET current_agent_session_id = ? WHERE storage_ref = ?'
+                )
+                .run(testEntityId('as', 's3-foreign-occupant'), reserved.storageRef);
+            });
+          }
+
+          await core.boot();
+          expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          await core.maintenance();
+          await core.maintenance();
+
+          await s3ExpectNoCreate(core.post);
+          expect(await core.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+          const volume = onNative(core.db, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: reserved.storageRef })
+          )!;
+          const after = requireSchedulerExecutionAttempt(core.db, attemptId);
+          const session = onNative(core.db, (owner) => getWorkerBackendSession(owner, attemptId))!;
+
+          if (variant === 'positive') {
+            const createStep = await s3ReadCreateStep(core.db.dataRoot);
+            expect(createStep?.step.state).toBe('failed');
+            expect(volume).toMatchObject({
+              state: 'idle',
+              attachmentGeneration: reserved.attachmentGeneration,
+            });
+            expect(session.state).toBe('cleaned');
+            // Prior image acceptance requires `closeSchedulerExecutionAttemptWithFence`, never `WithoutEffects`.
+            expect(after).toMatchObject({ phase: 'closed', disposition: 'accepted' });
+            expect(after.fenceRef).not.toBeNull();
+          } else {
+            expect(volume.state).toBe('reserved');
+            expect(after.phase).not.toBe('closed');
+            expect(session.state).not.toBe('cleaned');
+          }
+          expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(0);
+        } finally {
+          releaseParked();
+          await cold?.close();
+          await s3Close(f);
+        }
+      },
+      60_000
+    );
+  }
+
+  s3Witness(
+    'W2 (C1a): pre-grant cut after O35 intent and before O28 reserve settles failed locally with zero Volume writes or Host calls',
+    async () => {
+      const { f, releaseParked } = await s3StartAtPreGrantCut('C1a');
+      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const attemptId = testEntityId('attempt', 'fault-lease');
+        // Design C1a: O35 `sandbox.create(intent)` commits BEFORE O28 reservation.
+        const atCut = await s3ReadCreateStep(f.coreDb.dataRoot);
+        expect(atCut?.step.state).toBe('intent');
+        expect(
+          onNative(f.coreDb, ({ sqlite }) =>
+            sqlite.prepare('SELECT count(*) FROM worker_storage_bindings').pluck().get()
+          )
+        ).toBe(0);
+
+        cold = await s3ColdCore(f);
+        const core = cold;
+        await core.boot();
+        expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect((await s3DrainReceipts(core.post, [])).queries).toEqual([]);
+        await core.maintenance();
+        await core.maintenance();
+
+        await s3ExpectNoCreate(core.post);
+        expect(await core.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+        expect((await s3ReadCreateStep(core.db.dataRoot))?.step.state).toBe('failed');
+        expect(
+          onNative(core.db, ({ sqlite }) =>
+            sqlite.prepare('SELECT count(*) FROM worker_storage_bindings').pluck().get()
+          )
+        ).toBe(0);
+        expect(onNative(core.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state).toBe(
+          'cleaned'
+        );
+        const closed = requireSchedulerExecutionAttempt(core.db, attemptId);
+        expect(closed).toMatchObject({ phase: 'closed', disposition: 'accepted' });
+        expect(closed.fenceRef).not.toBeNull();
+      } finally {
+        releaseParked();
+        await cold?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'W2b: after bridge.open advances O17.operationId past Q, Core restart stays on post-Create Delete teardown instead of C1b local release',
+    async () => {
+      const bridgeReached = Promise.withResolvers<void>();
+      const bridgeParked = Promise.withResolvers<never>();
+      void bridgeParked.promise.catch(() => undefined);
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+        beforeEffect: async (kind) => {
+          if (kind !== 'bridge.open') return;
+          bridgeReached.resolve();
+          await bridgeParked.promise;
+        },
+      });
+      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const command = await s3PollCreate(f.post);
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await bridgeReached.promise;
+        const before = requireSchedulerExecutionAttempt(f.coreDb, command.leaseId);
+        expect(before.deadline).toBeNull();
+        expect(before.operationId).not.toBe(command.requestId);
+
+        cold = await s3ColdCore(f);
+        const core = cold;
+        await core.boot();
+        expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+        const initialDrain = await s3DrainReceipts(core.post, retained);
+        expect(initialDrain.queries).not.toContain(command.requestId);
+        expect(initialDrain.ackRequestIds).not.toContain(command.requestId);
+        // Must NOT enter C1b local release before physical Sandbox deletion.
+        expect(
+          onNative(core.db, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: command.storage.storageRef })
+          )?.state
+        ).toBe('attached');
+
+        let deletes = 0;
+        for (let attempt = 0; attempt < 200 && deletes === 0; attempt += 1) {
+          const close = await core.post('/api/nanohost/transport/effects/bridge.close', {});
+          if (close.status === 200) {
+            const closing = JSON.parse(close.body) as { requestId: string; sandboxId: string };
+            expect(
+              await core.post('/api/nanohost/transport/effects/bridge.close/result', {
+                requestId: closing.requestId,
+                sandboxId: closing.sandboxId,
+                state: 'closed',
+              })
+            ).toEqual({ status: 204, body: '' });
+          }
+          const polled = await core.post(s3Paths.deletePoll, {});
+          if (polled.status === 200) {
+            const deletion = JSON.parse(polled.body) as { requestId: string; sandboxId: string };
+            expect(deletion.sandboxId).toBe(command.sandboxId);
+            deletes += 1;
+            expect(
+              await core.post(s3Paths.deleteResult, {
+                requestId: deletion.requestId,
+                sandboxId: deletion.sandboxId,
+                state: 'deleted',
+              })
+            ).toEqual({ status: 204, body: '' });
+          } else {
+            if (attempt % 10 === 9) await core.maintenance();
+            await s3Sleep(20);
+          }
+        }
+        expect(deletes).toBe(1);
+        for (
+          let attempt = 0;
+          attempt < 50 &&
+          requireSchedulerExecutionAttempt(core.db, command.leaseId).phase !== 'closed';
+          attempt += 1
+        ) {
+          await core.maintenance();
+          await s3Sleep(20);
+        }
+        expect(
+          onNative(core.db, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: command.storage.storageRef })
+          )?.state
+        ).toBe('idle');
+        expect((await s3DrainReceipts(core.post, retained)).ackRequestIds).toContain(
+          command.requestId
+        );
+      } finally {
+        bridgeParked.reject(new Error('S3 witness ended parked bridge.open cut.'));
+        await cold?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  for (const stage of ['C1a', 'C1b'] as const) {
+    s3Witness(
+      `closure 2 (${stage}): Host restart after image acceptance holds through missing or wrong fence receipt and closes in order on exact proof`,
+      async () => {
+        const { f, releaseParked } = await s3StartAtPreGrantCut(stage);
+        let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        try {
+          const attemptId = testEntityId('attempt', 'fault-lease');
+          expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('intent');
+          const storageRef =
+            stage === 'C1b'
+              ? (
+                  onNative(f.coreDb, ({ sqlite }) =>
+                    sqlite
+                      .prepare(
+                        'SELECT storage_ref AS storageRef FROM worker_storage_bindings LIMIT 1'
+                      )
+                      .get()
+                  ) as { storageRef: string }
+                ).storageRef
+              : null;
+
+          cold = await s3ColdCore(f);
+          const core = cold;
+          await core.boot();
+          expect(await core.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
+          const fence = s3EpochFenceControl(core.db);
+          const exactReceipt = fence.capture();
+
+          // Readiness alone never clears a C1b reservation.
+          if (storageRef)
+            expect(
+              onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))?.state
+            ).toBe('reserved');
+
+          // Hold through missing fence receipt.
+          fence.remove();
+          await core.maintenance();
+          await core.maintenance();
+          expect(requireSchedulerExecutionAttempt(core.db, attemptId).phase).not.toBe('closed');
+          expect(
+            onNative(core.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+          ).not.toBe('cleaned');
+          if (storageRef)
+            expect(
+              onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))?.state
+            ).toBe('reserved');
+
+          // Hold through wrong-Epoch fence receipt.
+          fence.writeWrongEpoch(exactReceipt, '9'.repeat(64));
+          await core.maintenance();
+          await core.maintenance();
+          expect(requireSchedulerExecutionAttempt(core.db, attemptId).phase).not.toBe('closed');
+          expect(
+            onNative(core.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+          ).not.toBe('cleaned');
+          if (storageRef)
+            expect(
+              onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))?.state
+            ).toBe('reserved');
+
+          // Exact applied fence receipt resumes C4b closeout and releases the unsubmitted C1b reservation.
+          fence.restore(exactReceipt);
+          for (
+            let attempt = 0;
+            attempt < 20 && requireSchedulerExecutionAttempt(core.db, attemptId).phase !== 'closed';
+            attempt += 1
+          ) {
+            await core.maintenance();
+            await s3Sleep(20);
+          }
+          await s3ExpectNoCreate(core.post);
+          expect(await core.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+          const closed = requireSchedulerExecutionAttempt(core.db, attemptId);
+          expect(closed).toMatchObject({ phase: 'closed', disposition: 'accepted' });
+          expect(closed.fenceRef).not.toBeNull();
+          expect(
+            onNative(core.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+          ).toBe('cleaned');
+          if (storageRef) {
+            expect(
+              onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+            ).toMatchObject({ state: 'idle', attachmentGeneration: 1 });
+          } else {
+            expect(
+              onNative(core.db, ({ sqlite }) =>
+                sqlite.prepare('SELECT count(*) FROM worker_storage_bindings').pluck().get()
+              )
+            ).toBe(0);
+          }
+        } finally {
+          releaseParked();
+          await cold?.close();
+          await s3Close(f);
+        }
+      },
+      60_000
+    );
+  }
+
+  s3Witness(
+    'closure 3: pre-grant failure recovery survives Core kills after Volume release and after failed-step commit without touching a G+1 reservation',
+    async () => {
+      const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
+      let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      let cold3: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const attemptId = testEntityId('attempt', 'fault-lease');
+        const reserved = onNative(f.coreDb, ({ sqlite }) => {
+          const row = sqlite
+            .prepare('SELECT storage_ref AS storageRef FROM worker_storage_bindings LIMIT 1')
+            .get() as { storageRef: string };
+          return getWorkerStorageBinding({ sqlite }, row)!;
+        });
+
+        // Cut 1: kill Core right after the O28 Volume release commits at G.
+        cold1 = await s3ColdCore(f);
+        await cold1.boot();
+        expect(await cold1.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        await s3RunMaintenanceToCut(
+          cold1,
+          (request) =>
+            (request.operation === 'nanohost-owner' &&
+              request.mutation?.kind === 'worker-storage-binding' &&
+              request.mutation.input?.kind === 'release') ||
+            (request.operation === 'worker-storage-binding' && request.input?.kind === 'release'),
+          true
+        );
+        const afterRelease = onNative(cold1.db, (owner) =>
+          getWorkerStorageBinding(owner, { storageRef: reserved.storageRef })
+        )!;
+        expect(afterRelease).toMatchObject({
+          state: 'idle',
+          attachmentGeneration: reserved.attachmentGeneration,
+          revision: reserved.revision + 1,
+        });
+        await cold1.close();
+        cold1 = undefined;
+
+        // Cut 2: kill Core right after the O35 failed-step commit, before O18 session retirement.
+        cold2 = await s3ColdCore(f);
+        await cold2.boot();
+        expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        await s3RunMaintenanceToCut(
+          cold2,
+          (request) => request.operation === 'journal' && request.input?.kind === 'settle',
+          true
+        );
+        const failedStep = await s3ReadCreateStep(cold2.db.dataRoot);
+        expect(failedStep?.step.state).toBe('failed');
+        expect(
+          onNative(cold2.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+        ).not.toBe('cleaned');
+        // Advance O28 to G + 1 on a sibling Thread before session retirement completes.
+        const laterReservation = await s3ReserveNextGeneration(
+          cold2,
+          attemptId,
+          reserved.storageRef,
+          'closure3'
+        );
+        expect(laterReservation.attachmentGeneration).toBe(reserved.attachmentGeneration + 1);
+        await cold2.close();
+        cold2 = undefined;
+
+        // Boot 3: repeated Boot + maintenance closes cleanly with one release total and G + 1 untouched.
+        cold3 = await s3ColdCore(f);
+        await cold3.boot();
+        expect(await cold3.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        await cold3.maintenance();
+        await cold3.boot();
+        await cold3.maintenance();
+
+        await s3ExpectNoCreate(cold3.post);
+        expect(await cold3.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+        expect(requireSchedulerExecutionAttempt(cold3.db, attemptId)).toMatchObject({
+          phase: 'closed',
+          disposition: 'accepted',
+        });
+        expect(
+          onNative(cold3.db, (owner) => getWorkerBackendSession(owner, attemptId))?.state
+        ).toBe('cleaned');
+        expect((await s3ReadCreateStep(cold3.db.dataRoot))?.step).toEqual(failedStep!.step);
+        expect(
+          onNative(cold3.db, (owner) =>
+            getWorkerStorageBinding(owner, { storageRef: reserved.storageRef })
+          )
+        ).toEqual(laterReservation);
+      } finally {
+        releaseParked();
+        await cold1?.close();
+        await cold2?.close();
+        await cold3?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  for (const deleteCut of ['after claim before send', 'after send before result'] as const) {
+    s3Witness(
+      `W7 (${deleteCut}): same-Epoch post-Create Delete teardown ${
+        deleteCut === 'after claim before send'
+          ? 'retains cleanup-pending across restart with zero duplicate Delete calls'
+          : 'settles via expectResultOnly after restart with one Delete call'
+      }`,
+      async () => {
+        const f = await faultFixture({
+          wireCreate: true,
+          receiptStoreId: S3_STORE_ID,
+          useLayoutDeploymentId: true,
+        });
+        let unanswered: S3CreateCommand | undefined;
+        let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        try {
+          const command = await s3PollCreate(f.post);
+          unanswered = command;
+          const { storageRef, attachmentGeneration } = command.storage;
+          const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+
+          cold1 = await s3ColdCore(f);
+          await cold1.boot();
+          expect(await cold1.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect((await s3DrainReceipts(cold1.post, retained)).queries).toContain(
+            command.requestId
+          );
+          expect(
+            await cold1.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: DIGEST,
+                  lastReadinessGeneration: cold1.generation(),
+                },
+                [
+                  {
+                    requestId: command.requestId,
+                    status: 'settled',
+                    record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                  },
+                ]
+              )
+            )
+          ).toEqual({ status: 204, body: '' });
+          expect(
+            onNative(cold1.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+          ).toMatchObject({ state: 'attached', attachmentGeneration });
+
+          if (deleteCut === 'after claim before send') {
+            await s3RunActionToCut(() => cold1!.maintenanceRaw(), {
+              mode: 'after-predicate',
+              predicate: () =>
+                s3PeekDurable(cold1!.db.dataRoot, command.leaseId, storageRef).backendState ===
+                'cleanup-pending',
+            });
+            expect(
+              onNative(cold1.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+            ).toBe('cleanup-pending');
+            await cold1.close();
+            cold1 = undefined;
+
+            cold2 = await s3ColdCore(f);
+            await cold2.boot();
+            expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            await cold2.maintenance();
+            await cold2.maintenance();
+
+            // Same-Epoch reopen forbids re-claiming an already-claimed Delete (S6 limit).
+            expect(
+              onNative(cold2.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+            ).toBe('cleanup-pending');
+            expect(await cold2.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+            expect(
+              onNative(cold2.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))?.state
+            ).toBe('attached');
+            expect(requireSchedulerExecutionAttempt(cold2.db, command.leaseId).phase).toBe(
+              'closing'
+            );
+            expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).not.toContain(
+              command.requestId
+            );
+          } else {
+            let deletion: { requestId: string; sandboxId: string } | undefined;
+            for (let attempt = 0; attempt < 200 && !deletion; attempt += 1) {
+              const close = await cold1.post('/api/nanohost/transport/effects/bridge.close', {});
+              if (close.status === 200) {
+                const closing = JSON.parse(close.body) as { requestId: string; sandboxId: string };
+                expect(
+                  await cold1.post('/api/nanohost/transport/effects/bridge.close/result', {
+                    requestId: closing.requestId,
+                    sandboxId: closing.sandboxId,
+                    state: 'closed',
+                  })
+                ).toEqual({ status: 204, body: '' });
+              }
+              const polled = await cold1.post(s3Paths.deletePoll, {});
+              if (polled.status === 200) {
+                deletion = JSON.parse(polled.body) as { requestId: string; sandboxId: string };
+              } else {
+                if (attempt % 10 === 9) await cold1.maintenance();
+                await s3Sleep(20);
+              }
+            }
+            expect(deletion?.sandboxId).toBe(command.sandboxId);
+            await cold1.close();
+            cold1 = undefined;
+
+            cold2 = await s3ColdCore(f);
+            await cold2.boot();
+            expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            expect(await cold2.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+            expect(
+              await cold2.post(s3Paths.deleteResult, {
+                requestId: deletion!.requestId,
+                sandboxId: deletion!.sandboxId,
+                state: 'deleted',
+              })
+            ).toEqual({ status: 204, body: '' });
+            for (
+              let attempt = 0;
+              attempt < 50 &&
+              requireSchedulerExecutionAttempt(cold2.db, command.leaseId).phase !== 'closed';
+              attempt += 1
+            ) {
+              await cold2.maintenance();
+              await s3Sleep(20);
+            }
+            expect(
+              onNative(cold2.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+            ).toMatchObject({ state: 'idle', attachmentGeneration });
+            expect(
+              onNative(cold2.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+            ).toBe('cleaned');
+            expect(requireSchedulerExecutionAttempt(cold2.db, command.leaseId).phase).toBe(
+              'closed'
+            );
+            expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).toContain(
+              command.requestId
+            );
+          }
+        } finally {
+          await cold1?.close();
+          await cold2?.close();
+          await s3Close(f, unanswered);
+        }
+      },
+      60_000
+    );
+  }
+
+  s3Witness(
+    'closure 5: C4b physical closeout enforces Epoch receipt -> attempt fenceRef -> covering release -> close across restarts and newer successor connections',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      let unanswered: S3CreateCommand | undefined;
+      let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      let cold3: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      let cold4: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const command = await s3PollCreate(f.post);
+        unanswered = command;
+        const { storageRef } = command.storage;
+        const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+
+        // Cut 1: after the exact applied Core Epoch receipt and `receipts/report`, before maintenance.
+        cold1 = await s3ColdCore(f);
+        await cold1.boot();
+        expect(await cold1.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
+          status: 204,
+          body: '',
+        });
+        s3EpochFenceControl(cold1.db).capture();
+        expect((await s3DrainReceipts(cold1.post, retained)).queries).toContain(command.requestId);
+        expect(
+          await cold1.post(
+            s3Paths.receiptsReport,
+            s3Report(
+              {
+                storeInstanceId: S3_STORE_ID,
+                currentPhysicalEpoch: S3_SUCCESSOR_EPOCH,
+                lastReadinessGeneration: cold1.generation(),
+              },
+              [
+                {
+                  requestId: command.requestId,
+                  status: 'settled',
+                  record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                },
+              ]
+            )
+          )
+        ).toEqual({ status: 204, body: '' });
+        const cut1 = s3PeekDurable(cold1.db.dataRoot, command.leaseId, storageRef);
+        expect(cut1.attempt).toMatchObject({
+          phase: 'closing',
+          disposition: 'accepted',
+          fenceRef: null,
+        });
+        expect(cut1.workspaceReleased).toBe(false);
+        expect(cut1.volumeState).toBe('unknown');
+        expect((await s3DrainReceipts(cold1.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        await cold1.close();
+        cold1 = undefined;
+
+        // Cut 2: after the original attempt's `fenceRef` is persisted, before covering release.
+        cold2 = await s3ColdCore(f);
+        await cold2.boot();
+        expect(await cold2.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await s3RunActionToCut(() => cold2!.maintenanceRaw(), {
+          mode: 'after-predicate',
+          predicate: () =>
+            s3PeekDurable(cold2!.db.dataRoot, command.leaseId, storageRef).attempt.fenceRef !==
+            null,
+        });
+        const cut2 = s3PeekDurable(cold2.db.dataRoot, command.leaseId, storageRef);
+        expect(cut2.attempt.fenceRef).not.toBeNull();
+        expect(cut2.attempt.phase).toBe('closing');
+        expect(cut2.workspaceReleased).toBe(false);
+        expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        const persistedFenceRef = cut2.attempt.fenceRef;
+        await cold2.close();
+        cold2 = undefined;
+
+        // Cut 3: a newer connection on the successor preserves the original proof; stop after covering release.
+        cold3 = await s3ColdCore(f);
+        await cold3.boot();
+        expect(
+          await cold3.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID, { forceNewGeneration: true })
+        ).toEqual({
+          status: 204,
+          body: '',
+        });
+        await s3RunActionToCut(() => cold3!.maintenanceRaw(), {
+          mode: 'after-predicate',
+          predicate: () =>
+            s3PeekDurable(cold3!.db.dataRoot, command.leaseId, storageRef).workspaceReleased,
+        });
+        const cut3 = s3PeekDurable(cold3.db.dataRoot, command.leaseId, storageRef);
+        expect(cut3.workspaceReleased).toBe(true);
+        expect(cut3.attempt.phase).toBe('closing');
+        expect((await s3DrainReceipts(cold3.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        await cold3.close();
+        cold3 = undefined;
+
+        // Resume from Cut 3 to exactly one closure while keeping the `unknown` Volume fenced for S5/P4.
+        cold4 = await s3ColdCore(f);
+        await cold4.boot();
+        expect(await cold4.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
+          status: 204,
+          body: '',
+        });
+        for (
+          let attempt = 0;
+          attempt < 20 &&
+          requireSchedulerExecutionAttempt(cold4.db, command.leaseId).phase !== 'closed';
+          attempt += 1
+        ) {
+          await cold4.maintenance();
+          await s3Sleep(20);
+        }
+        const done = s3PeekDurable(cold4.db.dataRoot, command.leaseId, storageRef);
+        expect(done.attempt).toMatchObject({
+          phase: 'closed',
+          disposition: 'accepted',
+          fenceRef: persistedFenceRef,
+        });
+        expect(done.coreReleaseCount).toBe(1);
+        expect(done.backendState).toBe('cleaned');
+        expect(done.volumeState).toBe('unknown');
+        expect((await s3DrainReceipts(cold4.post, retained)).ackRequestIds).toContain(
+          command.requestId
+        );
+      } finally {
+        await cold1?.close();
+        await cold2?.close();
+        await cold3?.close();
+        await cold4?.close();
+        await s3Close(f, unanswered);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'W10: restarting Core before and after every settlement and closeout commit records one consumption, closes O17, and leaves a G+1 reservation untouched',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      let unanswered: S3CreateCommand | undefined;
+      let activeCold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const command = await s3PollCreate(f.post);
+        unanswered = command;
+        const { storageRef, attachmentGeneration } = command.storage;
+        const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+        const failedRecord = s3Record(command, s3Host(f, DIGEST), {
+          kind: 'effect_failed',
+          storageEvidence: { kind: 'not_touched' },
+        });
+        const driveOnce = async (core: Awaited<ReturnType<typeof s3ColdCore>>) => {
+          const drained = await s3DrainReceipts(core.post, retained);
+          if (drained.queries.includes(command.requestId)) {
+            await core.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: DIGEST,
+                  lastReadinessGeneration: core.generation(),
+                },
+                [{ requestId: command.requestId, status: 'settled', record: failedRecord }]
+              )
+            );
+          }
+          await core.maintenanceRaw();
+        };
+        const milestones = [
+          (snap: ReturnType<typeof s3PeekDurable>) => snap.createState === 'failed',
+          (snap: ReturnType<typeof s3PeekDurable>) => snap.consumed,
+          (snap: ReturnType<typeof s3PeekDurable>) => snap.volumeState !== 'reserved',
+          (snap: ReturnType<typeof s3PeekDurable>) => snap.backendState === 'cleaned',
+          (snap: ReturnType<typeof s3PeekDurable>) => snap.attempt.phase === 'closed',
+        ] as const;
+
+        let laterReservation: Awaited<ReturnType<typeof s3ReserveNextGeneration>> | undefined;
+        for (const [index, reached] of milestones.entries()) {
+          if (reached(s3PeekDurable(f.coreDb.dataRoot, command.leaseId, storageRef))) continue;
+
+          // Cut BEFORE the next commit boundary.
+          activeCold = await s3ColdCore(f);
+          await activeCold.boot();
+          expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          await s3RunActionToCut(() => driveOnce(activeCold!), { mode: 'before-first-write' });
+          expect(reached(s3PeekDurable(activeCold.db.dataRoot, command.leaseId, storageRef))).toBe(
+            false
+          );
+          await activeCold.close();
+          activeCold = undefined;
+
+          // Cut right AFTER the commit boundary (before the JS caller receives the worker ACK).
+          activeCold = await s3ColdCore(f);
+          await activeCold.boot();
+          expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          await s3RunActionToCut(() => driveOnce(activeCold!), {
+            mode: 'after-predicate',
+            predicate: () =>
+              reached(s3PeekDurable(activeCold!.db.dataRoot, command.leaseId, storageRef)),
+          });
+          expect(reached(s3PeekDurable(activeCold.db.dataRoot, command.leaseId, storageRef))).toBe(
+            true
+          );
+          // Right after O28 releases to `idle`, advance the Volume to G + 1 on a sibling Thread.
+          if (index === 2 && !laterReservation) {
+            laterReservation = await s3ReserveNextGeneration(
+              activeCold,
+              command.leaseId,
+              storageRef,
+              'w10'
+            );
+            expect(laterReservation.attachmentGeneration).toBe(attachmentGeneration + 1);
+          }
+          await activeCold.close();
+          activeCold = undefined;
+        }
+
+        // Competing maintenance runs after restart preserve one consumption and G + 1 untouched.
+        activeCold = await s3ColdCore(f);
+        await activeCold.boot();
+        expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        await Promise.all([activeCold.maintenance(), activeCold.maintenance()]);
+
+        const createStep = await s3ReadCreateStep(activeCold.db.dataRoot);
+        expect(createStep?.step.state).toBe('failed');
+        expect(createStep?.inspections).toHaveLength(1);
+        expect(createStep?.inspections[0]?.state).toBe('completed');
+        expect(requireSchedulerExecutionAttempt(activeCold.db, command.leaseId).phase).toBe(
+          'closed'
+        );
+        expect(
+          onNative(activeCold.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+        ).toBe('cleaned');
+        expect(
+          onNative(activeCold.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toEqual(laterReservation);
+        expect((await s3DrainReceipts(activeCold.post, retained)).ackRequestIds).toContain(
+          command.requestId
+        );
+      } finally {
+        await activeCold?.close();
+        await s3Close(f, unanswered);
+      }
+    },
+    60_000
+  );
 });
 
 describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
-  s3Parked(
+  s3Witness(
     'W9 and closure 5 (open): a created receipt reported from a successor Epoch closes the live attempt, marks the Volume unknown without a transient attachment, and withholds the ACK',
     async () => {
       const f = await faultFixture({
@@ -5998,6 +7411,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         const reserved = readVolume();
         // The Host settled `created` in E1, restarted into E2, and reconnects with its receipt.
         await f.connectFreshEpoch(S3_SUCCESSOR_EPOCH);
+        s3EpochFenceControl(f.coreDb).remove();
         const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
         const drained = await s3DrainReceipts(f.post, retained);
         expect(drained.queries).toContain(command.requestId);
@@ -6045,7 +7459,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
     60_000
   );
 
-  s3Parked(
+  s3Witness(
     'W11 a, b, d: receipts/poll ACKs a consumed and closed Q again after a lost reply, and never ACKs an unrelated Q paired with that attempt',
     async () => {
       const f = await faultFixture({
@@ -6083,7 +7497,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
     60_000
   );
 
-  s3Parked(
+  s3Witness(
     'closure 7: a created outcome whose digest disagrees with the retained binding keeps historical success and holds the Volume without attaching it',
     async () => {
       const f = await faultFixture({
@@ -6120,6 +7534,391 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
       } finally {
         await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'W11 c: receipts/poll withholds ACK when O35 consumption, O28 release, or O09 terminal state is incomplete or the Workspace DB is unreadable',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const workspaceRoot = dirname(dirname(workspaceDbPath(f.coreDb.dataRoot, workspaceId)));
+      const heldRoot = join(f.coreDb.dataRoot, 's3-w11c-unavailable-workspace');
+      let moved = false;
+      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const command = await s3PollCreate(f.post);
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await s3CompleteTurn(f);
+        const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+        expect((await s3DrainReceipts(f.post, retained)).ackRequestIds).toEqual([
+          command.requestId,
+        ]);
+
+        // (i) Unconsumed O35 (`consume-receipt` missing).
+        const workspace = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+        let savedConsume: Record<string, unknown> | undefined;
+        try {
+          savedConsume = workspace.sqlite
+            .prepare(
+              `SELECT * FROM control_execution_steps
+                WHERE json_extract(control_json, '$.kind') = 'consume-receipt' LIMIT 1`
+            )
+            .get() as Record<string, unknown> | undefined;
+          workspace.sqlite
+            .prepare(
+              `DELETE FROM control_execution_steps
+                WHERE json_extract(control_json, '$.kind') = 'consume-receipt'`
+            )
+            .run();
+        } finally {
+          workspace.sqlite.close();
+        }
+        cold = await s3ColdCore(f);
+        expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        if (savedConsume) {
+          const restoreWs = openBootVerifiedWorkspaceDb(f.coreDb.dataRoot, workspaceId);
+          try {
+            const cols = Object.keys(savedConsume);
+            restoreWs.sqlite
+              .prepare(
+                `INSERT INTO control_execution_steps (${cols.join(',')})
+                 VALUES (${cols.map(() => '?').join(',')})`
+              )
+              .run(...cols.map((col) => savedConsume![col]));
+          } finally {
+            restoreWs.sqlite.close();
+          }
+        }
+
+        // (ii) O28 still `reserved` at G.
+        mutateAdmittedTestNanoHost(cold.db, (sqlite) => {
+          sqlite
+            .prepare("UPDATE worker_storage_bindings SET state = 'reserved' WHERE storage_ref = ?")
+            .run(command.storage.storageRef);
+        });
+        expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        mutateAdmittedTestNanoHost(cold.db, (sqlite) => {
+          sqlite
+            .prepare("UPDATE worker_storage_bindings SET state = 'idle' WHERE storage_ref = ?")
+            .run(command.storage.storageRef);
+        });
+
+        // (iii) O09 non-terminal (`running`).
+        const turnId = testEntityId('tu', 'fault-turn');
+        cold.db.sqlite
+          .prepare("UPDATE control_turns SET status = 'running' WHERE id = ?")
+          .run(turnId);
+        expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).not.toContain(
+          command.requestId
+        );
+        cold.db.sqlite
+          .prepare("UPDATE control_turns SET status = 'completed' WHERE id = ?")
+          .run(turnId);
+        await cold.close();
+        cold = undefined;
+
+        // (iv) Unreadable/missing Workspace DB.
+        renameSync(workspaceRoot, heldRoot);
+        moved = true;
+        cold = await s3ColdCore(f);
+        expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        const unavailablePoll = await cold.post(s3Paths.receiptsPoll, {
+          schemaVersion: 1,
+          retained,
+        });
+        expect([200, 204, 503], unavailablePoll.body).toContain(unavailablePoll.status);
+        if (unavailablePoll.status === 200) {
+          const parsed = JSON.parse(unavailablePoll.body) as { ackRequestIds: string[] };
+          expect(parsed.ackRequestIds).not.toContain(command.requestId);
+        }
+        expect(existsSync(workspaceDbPath(f.coreDb.dataRoot, workspaceId))).toBe(false);
+      } finally {
+        await cold?.close();
+        if (moved) {
+          if (existsSync(workspaceRoot))
+            renameSync(workspaceRoot, join(f.coreDb.dataRoot, 's3-w11c-unexpected-workspace'));
+          renameSync(heldRoot, workspaceRoot);
+        }
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'closure 6 (retired failed Q): a late retired lookup for a settled failed Create preserves failure with zero replay or Volume attachment',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      try {
+        const command = await s3PollCreate(f.post);
+        const { storageRef, attachmentGeneration } = command.storage;
+        expect(
+          await f.post(s3Paths.createResult, {
+            requestId: command.requestId,
+            failureCode: 'effect_failed',
+            storageEvidence: { kind: 'not_touched' },
+          })
+        ).toEqual({ status: 204, body: '' });
+        await expect(f.running).rejects.toThrow();
+
+        await f.connectFreshEpoch(DIGEST);
+        const report = await f.post(
+          s3Paths.receiptsReport,
+          s3Report(
+            {
+              storeInstanceId: S3_STORE_ID,
+              currentPhysicalEpoch: DIGEST,
+              lastReadinessGeneration: f.connectionGeneration(),
+            },
+            [{ requestId: command.requestId, status: 'retired', record: null }]
+          )
+        );
+        expect([204, 409], report.body).toContain(report.status);
+        await s3ExpectNoCreate(f.post);
+        expect(await f.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+
+        const createStep = await s3ReadCreateStep(f.coreDb.dataRoot);
+        expect(createStep?.step.state).toBe('failed');
+        expect(
+          onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toMatchObject({
+          state: 'idle',
+          attachmentGeneration,
+          currentSandboxBindingRef: null,
+        });
+        expect(f.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('failed');
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      } finally {
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  for (const digestCheck of ['matching', 'mismatched'] as const) {
+    s3Witness(
+      `closure 7 (detached_available ${digestCheck}): ${
+        digestCheck === 'matching'
+          ? 'verified detached_available releases G to idle and leaves a G+1 reservation untouched on replay'
+          : 'digest mismatch on detached_available holds Volume unknown instead of releasing G'
+      }`,
+      async () => {
+        const f = await faultFixture({
+          wireCreate: true,
+          receiptStoreId: S3_STORE_ID,
+          useLayoutDeploymentId: true,
+        });
+        let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+        try {
+          const command = await s3PollCreate(f.post);
+          const { storageRef, attachmentGeneration, targets } = command.storage;
+          const candidateStorage = {
+            ...command.storage,
+            targets: targets.map((target, index) =>
+              digestCheck === 'mismatched' && index === targets.length - 1
+                ? { ...target, volumeRef: `wsv_${'d'.repeat(32)}`, initialized: true }
+                : { ...target, initialized: true }
+            ),
+          };
+          const mismatchedStorage = {
+            ...command.storage,
+            targets: targets.map((target, index) =>
+              index === targets.length - 1
+                ? { ...target, volumeRef: `wsv_${'d'.repeat(32)}`, initialized: true }
+                : { ...target, initialized: true }
+            ),
+          };
+          if (digestCheck === 'matching') {
+            expect(
+              await f.post(s3Paths.createResult, {
+                requestId: command.requestId,
+                failureCode: 'effect_failed',
+                storageEvidence: { kind: 'detached_available', storage: candidateStorage },
+              })
+            ).toEqual({ status: 204, body: '' });
+            await expect(f.running).rejects.toThrow();
+            expect(
+              onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+            ).toMatchObject({
+              state: 'idle',
+              attachmentGeneration,
+              currentSandboxBindingRef: null,
+            });
+            cold = await s3ColdCore(f);
+            const laterReservation = await s3ReserveNextGeneration(
+              cold,
+              command.leaseId,
+              storageRef,
+              'closure7'
+            );
+            expect(laterReservation.attachmentGeneration).toBe(attachmentGeneration + 1);
+            expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            const replay = await cold.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: DIGEST,
+                  lastReadinessGeneration: cold.generation(),
+                },
+                [
+                  {
+                    requestId: command.requestId,
+                    status: 'settled',
+                    record: s3Record(command, s3Host(f, DIGEST), {
+                      kind: 'effect_failed',
+                      storageEvidence: { kind: 'detached_available', storage: mismatchedStorage },
+                    }),
+                  },
+                ]
+              )
+            );
+            expect([204, 409], replay.body).toContain(replay.status);
+            expect(
+              onNative(cold.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+            ).toEqual(laterReservation);
+          } else {
+            await f.connectFreshEpoch(DIGEST);
+            const drained = await s3DrainReceipts(f.post, [
+              { requestId: command.requestId, attemptId: command.leaseId },
+            ]);
+            expect(drained.queries).toContain(command.requestId);
+            expect(
+              await f.post(
+                s3Paths.receiptsReport,
+                s3Report(
+                  {
+                    storeInstanceId: S3_STORE_ID,
+                    currentPhysicalEpoch: DIGEST,
+                    lastReadinessGeneration: f.connectionGeneration(),
+                  },
+                  [
+                    {
+                      requestId: command.requestId,
+                      status: 'settled',
+                      record: s3Record(command, s3Host(f, DIGEST), {
+                        kind: 'effect_failed',
+                        storageEvidence: { kind: 'detached_available', storage: candidateStorage },
+                      }),
+                    },
+                  ]
+                )
+              )
+            ).toEqual({ status: 204, body: '' });
+            await expect(f.running).rejects.toThrow();
+            expect(
+              onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+            ).toMatchObject({
+              state: 'unknown',
+              attachmentGeneration,
+              currentSandboxBindingRef: null,
+            });
+            expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('failed');
+          }
+        } finally {
+          await cold?.close();
+          await s3Close(f);
+        }
+      },
+      60_000
+    );
+  }
+
+  it('W12 (regression lock): Core refuses delayed G1 sandbox.create poll and result with 409 after G2 readiness', async () => {
+    const f = await faultFixture({
+      wireCreate: true,
+      useLayoutDeploymentId: true,
+    });
+    let unanswered: S3CreateCommand | undefined;
+    let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+    try {
+      const w12Epoch = '1'.repeat(64);
+      unanswered = await s3PollCreate(f.post);
+      cold = await s3ColdCore(f);
+      await cold.boot();
+      expect(await cold.connect(w12Epoch, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+      // Probe G1 once so its physical H2 connection is admitted before G2 supersedes it on the same Epoch.
+      expect((await cold.post(s3Paths.createPoll, {})).status).toBe(204);
+      const { readiness, stalePost } = await cold.connectSupersedingKeepPrior(
+        w12Epoch,
+        S3_STORE_ID
+      );
+      expect(readiness).toEqual({ status: 204, body: '' });
+
+      expect((await stalePost(s3Paths.createPoll, {})).status).toBe(409);
+      expect(
+        (await stalePost(s3Paths.createResult, s3CreatedOutcome(unanswered).live)).status
+      ).toBe(409);
+    } finally {
+      await cold?.close();
+      await s3Close(f, unanswered);
+    }
+  }, 60_000);
+
+  s3Witness(
+    'W12: Core refuses delayed G1 receipts/poll and receipts/report with 409 after G2 readiness',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      let unanswered: S3CreateCommand | undefined;
+      let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const w12Epoch = '1'.repeat(64);
+        unanswered = await s3PollCreate(f.post);
+        cold = await s3ColdCore(f);
+        await cold.boot();
+        expect(await cold.connect(w12Epoch, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        const staleGeneration = cold.generation();
+        expect((await cold.post(s3Paths.createPoll, {})).status).toBe(204);
+        const { readiness, stalePost } = await cold.connectSupersedingKeepPrior(
+          w12Epoch,
+          S3_STORE_ID
+        );
+        expect(readiness).toEqual({ status: 204, body: '' });
+
+        expect(
+          (await stalePost(s3Paths.receiptsPoll, { schemaVersion: 1, retained: [] })).status
+        ).toBe(409);
+        expect(
+          (
+            await stalePost(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: w12Epoch,
+                  lastReadinessGeneration: staleGeneration,
+                },
+                [{ requestId: unanswered.requestId, status: 'absent', record: null }]
+              )
+            )
+          ).status
+        ).toBe(409);
+      } finally {
+        await cold?.close();
+        await s3Close(f, unanswered);
       }
     },
     60_000
