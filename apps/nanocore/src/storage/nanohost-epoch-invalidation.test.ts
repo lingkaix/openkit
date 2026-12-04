@@ -23,9 +23,13 @@ import type {
 } from './nanohost-port.js';
 import { type StorageResult, storageRequestId } from './storage-owner.js';
 
+/** Stock canonical physical Epochs. Same vectors as the native environment and S6 witnesses. */
+const EPOCH_B = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+const EPOCH_E = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
+
 const target = {
   runtimeTargetId: 'fixture-target',
-  physicalEpoch: 'b'.repeat(64),
+  physicalEpoch: EPOCH_B,
   holderReceiptIds: ['holder-a', 'holder-b'],
 };
 const generation = '8';
@@ -351,7 +355,7 @@ describe('native no-Turn epoch fence', () => {
           const transition = original => transitionNanoHostRuntimeTarget(store, kernel, original);
           const makeReady = generation => ({
             ...allocation, kind: 'ready', connectionGeneration: generation, predecessorFenced: true,
-            ready: true, freshEmpty: true, physicalEpoch: 'e'.repeat(64),
+            ready: true, freshEmpty: true, physicalEpoch: '${EPOCH_E}',
             receiptStoreId: 'b'.repeat(64),
           });
           const reopen = () => {

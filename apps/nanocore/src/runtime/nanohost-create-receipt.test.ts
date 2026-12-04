@@ -17,14 +17,21 @@ import {
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import {
   createNanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
 
-const epoch = 'a'.repeat(64);
+const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+const digestHex = 'a'.repeat(64);
+const incarnationId = 'sbxi_019af584-1234-7abc-8123-456789abcdef';
+const packageSnapshotId = 'package-create';
 const paths = {
   poll: '/api/nanohost/transport/effects/sandbox.create',
   result: '/api/nanohost/transport/effects/sandbox.create/result',
@@ -131,22 +138,23 @@ async function createReceiptTransport() {
   };
   const command = createNanoHostEffectRequest(
     {
-      backendSessionId: 'nh-1111111111111111-2222222222222222',
-      packageSnapshotId: 'package-create',
+      backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
+      packageSnapshotId,
     },
     'attempt-create',
     'sandbox.create',
     {
-      sandboxId: 'nh-1111111111111111',
-      imageDigest: `sha256:${epoch}`,
+      incarnationId,
+      sandboxId: nanoHostSandboxId(incarnationId),
+      imageDigest: `sha256:${digestHex}`,
       environment: {},
       credentialBindings: [],
       policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
       storage: {
         storageRef: 'storage-create',
         attachmentGeneration: 1,
-        scopeDigest: `sha256:${epoch}`,
-        layoutDigest: `sha256:${epoch}`,
+        scopeDigest: `sha256:${digestHex}`,
+        layoutDigest: `sha256:${digestHex}`,
         targets: [{ target: '/workspace', volumeRef: 'volume-one' }],
       },
     }
@@ -178,7 +186,7 @@ it('consumes a dropped Create result by its original Q on a successor connection
       await post(paths.result, {
         requestId: command.requestId,
         state: 'created',
-        outcomeDigest: `sha256:${epoch}`,
+        outcomeDigest: `sha256:${digestHex}`,
       })
     ).status
   ).toBe(409);
