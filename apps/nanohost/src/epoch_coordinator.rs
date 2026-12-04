@@ -339,7 +339,6 @@ impl EpochMemberSpec {
 #[derive(Debug, Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct EpochPlan {
-    epoch_name: String,
     physical_epoch: String,
     epoch_root: PathBuf,
     run_root: PathBuf,
@@ -488,7 +487,6 @@ impl EpochPlan {
             },
         ];
         Ok(Self {
-            epoch_name,
             physical_epoch,
             epoch_root,
             run_root,
@@ -2379,7 +2377,7 @@ impl EpochCoordinator {
             let members_running = children
                 .iter_mut()
                 .all(|child| matches!(child.try_wait(), Ok(None)));
-            if health.is_err() || !members_running {
+            if health.is_err() || !members_running || docker_ingress.finish_startup().is_err() {
                 let fault = health.err().unwrap_or(EpochFault::PartialStart);
                 fence_failed_startup(fault.clone(), &mut children);
                 return Err(fault);
@@ -2814,13 +2812,19 @@ impl EpochCoordinator {
             self.bridge = None;
         }
         let containers = tokio::task::block_in_place(|| {
-            self.runtime
-                .block_on(crate::sandbox_stop::StopContainers::observe(
-                    self.image_backend.docker_socket(),
-                    name,
-                    native,
-                    admitted,
-                ))
+            self.runtime.block_on(async {
+                tokio::time::timeout_at(
+                    deadline.into(),
+                    crate::sandbox_stop::StopContainers::observe(
+                        self.image_backend.docker_socket(),
+                        name,
+                        native,
+                        admitted,
+                    ),
+                )
+                .await
+                .map_err(|_| "original Sandbox stop allowance ended")?
+            })
         })?;
         let resource_summary = tokio::task::block_in_place(|| {
             self.runtime.block_on(observe_sandbox_before_stop(
@@ -2847,12 +2851,24 @@ impl EpochCoordinator {
         }
         sources.require_absent(name)?;
         sources.require_carrier_absent(&self.run_root, name)?;
-        tokio::task::block_in_place(|| self.runtime.block_on(containers.remove_and_prove()))?;
+        tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                tokio::time::timeout_at(deadline.into(), containers.remove_and_prove())
+                    .await
+                    .map_err(|_| "original Sandbox stop allowance ended")?
+            })
+        })?;
+        if Instant::now() >= deadline {
+            return Err("original Sandbox stop allowance ended");
+        }
         self.persistent_volumes
             .detach_stopped_writer(name, &original.storage)?;
         // Private Provider cleanup remains separate hygiene. It must finish before reuse.
         self.remove_credentials_after_absence()
             .map_err(|_| "Sandbox Provider cleanup unproved")?;
+        if Instant::now() >= deadline {
+            return Err("original Sandbox stop allowance ended");
+        }
         Ok(resource_summary)
     }
 
@@ -3701,12 +3717,24 @@ impl EpochCoordinator {
         Ok(evidence)
     }
 
+    /// Applies the normal stop owner only to the bound resident the file operation reached.
+    fn stop_after_file_failure(&mut self, sandbox: &SandboxRef) -> bool {
+        let Some(original) = self.admitted_incarnation.as_ref().filter(|original| {
+            original.native_id.as_deref() == Some(sandbox.id.as_str())
+                && crate::openshell_address::sandbox_name(&original.id).as_deref()
+                    == Ok(sandbox.name.as_str())
+        }) else {
+            return false;
+        };
+        let incarnation = original.id.clone();
+        let origin = self.physical_epoch.clone();
+        self.stop_incarnation(&incarnation, &origin, &sandbox.name)
+            .is_ok_and(|proof| proof.state == "deleted")
+    }
+
     /// Classifies import failure only after the exact Sandbox cleanup has settled.
-    fn cleanup_failed_reference_import(&mut self, sandbox_name: &str) -> &'static str {
-        if self
-            .delete_sandbox(sandbox_name, Duration::from_secs(120))
-            .is_ok()
-        {
+    fn cleanup_failed_reference_import(&mut self, sandbox: &SandboxRef) -> &'static str {
+        if self.stop_after_file_failure(sandbox) {
             REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE
         } else {
             "reference.import failed or unknown"
@@ -3799,7 +3827,7 @@ impl EpochCoordinator {
             ),
             // An unfinished stock write cannot be converted to definite failure by a racing delete.
             Err(ProviderRefusal::NativeUnproved) => Err("reference.import failed or unknown"),
-            Err(_) => Err(self.cleanup_failed_reference_import(&sandbox.name)),
+            Err(_) => Err(self.cleanup_failed_reference_import(sandbox)),
         }
     }
 
@@ -3820,7 +3848,7 @@ impl EpochCoordinator {
         if matches!(slot, "runtime-credential" | "runtime-credential-replace") {
             return self
                 .import_credential(sandbox, request_id, slot, relative_path, entry)
-                .map_err(|_| self.cleanup_failed_reference_import(&sandbox.name));
+                .map_err(|_| self.cleanup_failed_reference_import(sandbox));
         }
         let (sha256, byte_length, kind) = match entry {
             crate::sandbox_bridge::ImportEntry::File { executable, file } => (
@@ -3853,7 +3881,7 @@ impl EpochCoordinator {
                 match read_import_staging(file, &request) {
                     Ok(source) => Some(source),
                     Err(_) => {
-                        return Err(self.cleanup_failed_reference_import(&sandbox.name));
+                        return Err(self.cleanup_failed_reference_import(sandbox));
                     }
                 }
             }
@@ -3867,7 +3895,7 @@ impl EpochCoordinator {
         let command = match request.helper_command() {
             Ok(command) => command,
             Err(_) => {
-                return Err(self.cleanup_failed_reference_import(&sandbox.name));
+                return Err(self.cleanup_failed_reference_import(sandbox));
             }
         };
         let expected = if kind == FileEffectKind::ImportDirectory {
@@ -3898,13 +3926,13 @@ impl EpochCoordinator {
                     ),
                     request.byte_length,
                 );
-                carriage.map_err(|_| self.cleanup_failed_reference_import(&sandbox.name))
+                carriage.map_err(|_| self.cleanup_failed_reference_import(sandbox))
             }
             Ok(_) => {
                 eprintln!("stage=reference-import outcome=stdout-acknowledgement");
-                Err(self.cleanup_failed_reference_import(&sandbox.name))
+                Err(self.cleanup_failed_reference_import(sandbox))
             }
-            Err(_) => Err(self.cleanup_failed_reference_import(&sandbox.name)),
+            Err(_) => Err(self.cleanup_failed_reference_import(sandbox)),
         }
     }
 
@@ -4057,7 +4085,7 @@ impl EpochCoordinator {
             Ok(result) if result.exit_status == 0 => {
                 let retained = stage_export(request, stage, terminal_barrier_proved);
                 if retained.is_err() {
-                    let _ = self.delete_sandbox(&sandbox.name, Duration::from_secs(120));
+                    self.stop_after_file_failure(&sandbox);
                 }
                 // Retain this exact disk source for successor delivery; never re-export a changed Worker file.
                 retained.map(Some)
@@ -4077,7 +4105,7 @@ impl EpochCoordinator {
                 Err("artifact_file_not_regular")
             }
             Ok(_) | Err(_) => {
-                let _ = self.delete_sandbox(&sandbox.name, Duration::from_secs(120));
+                self.stop_after_file_failure(&sandbox);
                 Err("file.export failed or unknown")
             }
         }

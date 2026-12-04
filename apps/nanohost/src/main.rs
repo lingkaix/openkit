@@ -1081,6 +1081,8 @@ fn prepare_epoch_rebuild(
     evidence: &mut EpochEvidenceWriter,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
+    sandbox_stop::require_prior_mounts_absent(state_root)?;
+    sandbox_stop::require_prior_mounts_absent(run_root)?;
     let recovery = epoch_evidence::observe_recovery_at(state_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
@@ -1176,8 +1178,6 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         .map_err(|_| "nanohost resolver source invalid")?;
     let mut evidence = EpochEvidenceWriter::new(PathBuf::from(EVIDENCE_ROOT))
         .map_err(|_| "nanohost evidence root unavailable")?;
-    sandbox_stop::require_prior_mounts_absent(Path::new("/run/openkit/nanohost"))?;
-    sandbox_stop::require_prior_mounts_absent(Path::new("/var/lib/openkit/nanohost"))?;
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),

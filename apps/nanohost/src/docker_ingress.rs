@@ -18,6 +18,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::{net::UnixStream, task::JoinHandle, time::timeout};
 
+const STARTUP_OWNER: &str = "gateway-bootstrap";
 const OBSERVATION_BOUND: Duration = Duration::from_secs(100);
 const CREATE_BOUND: usize = 2 * 1024 * 1024;
 const RESPONSE_BOUND: usize = 16 * 1024 * 1024;
@@ -52,7 +53,11 @@ impl DockerIngress {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            active: Some(STARTUP_OWNER.to_owned()),
+            entries: BTreeMap::from([(STARTUP_OWNER.to_owned(), Incarnation::default())]),
+            ..State::default()
+        }));
         let serve_state = state.clone();
         let upstream = Arc::new(upstream.to_path_buf());
         let listener = tokio::net::UnixListener::from_std(listener)?;
@@ -87,6 +92,13 @@ impl DockerIngress {
     /// Reports the fixed Gateway listener task, independent of any request.
     pub(crate) fn is_live(&self) -> bool {
         !self.listener.is_finished()
+    }
+
+    /// Revokes stock bootstrap authority as soon as the Gateway proves healthy.
+    pub(crate) fn finish_startup(&self) -> Result<(), &'static str> {
+        self.close(STARTUP_OWNER)?
+            .ok_or("Docker bootstrap mutations remain unproved")?;
+        Ok(())
     }
 
     /// Admits one new name. A stopped name is never admitted again in this Epoch.
@@ -190,7 +202,7 @@ fn operation<'a>(method: &Method, path: &'a str) -> Option<Operation<'a>> {
                 return None;
             }
             match (method, action) {
-                (&Method::GET | &Method::HEAD, Some("json" | "archive"))
+                (&Method::GET | &Method::HEAD, Some("json" | "archive" | "logs"))
                 | (&Method::POST, Some("wait")) => Some(Operation::Read),
                 (
                     &Method::POST,
@@ -234,8 +246,14 @@ impl Drop for Mutation {
 }
 
 enum MutationTarget<'a> {
-    ImagePull,
-    Container(&'a str),
+    ImagePull {
+        pinned: bool,
+    },
+    StartupExtractor(&'a str),
+    Container {
+        name: &'a str,
+        removal: bool,
+    },
     ContainerCreate {
         scope: &'a str,
         native: &'a str,
@@ -254,9 +272,21 @@ impl Mutation {
             let mut shared = state.lock().ok()?;
             let active = shared.active.clone()?;
             match target {
-                MutationTarget::ImagePull => {}
-                MutationTarget::Container(name) => {
-                    if shared.owners.get(name) != Some(&active) {
+                MutationTarget::ImagePull { pinned } => {
+                    if active == STARTUP_OWNER && !pinned {
+                        return None;
+                    }
+                }
+                MutationTarget::StartupExtractor(name) => {
+                    if active != STARTUP_OWNER || shared.owners.contains_key(name) {
+                        return None;
+                    }
+                    shared.owners.insert(name.to_owned(), active.clone());
+                }
+                MutationTarget::Container { name, removal } => {
+                    if (active == STARTUP_OWNER && !removal)
+                        || shared.owners.get(name) != Some(&active)
+                    {
                         return None;
                     }
                 }
@@ -372,37 +402,36 @@ async fn relay_inner(
                 .to_bytes();
             let input: Value =
                 serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let labels = &input["Labels"];
-            if labels["openshell.ai/managed-by"] != "openshell" {
-                return Err(refused);
-            }
-            let native = labels["openshell.ai/sandbox-id"]
-                .as_str()
-                .filter(|name| docker_name(name))
-                .ok_or(refused)?;
+            let name = parts
+                .uri
+                .query()
+                .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("name=")))
+                .filter(|name| docker_name(name));
             let target = if matches!(class, Operation::Create) {
-                let scope = labels["openshell.ai/sandbox-name"]
-                    .as_str()
-                    .ok_or(refused)?;
-                if !matches!(
-                    labels["openshell.ai/isolation-role"].as_str(),
-                    Some("identity" | "staging" | "sandbox" | "supervisor")
-                ) {
-                    return Err(refused);
-                }
-                let name = parts
-                    .uri
-                    .query()
-                    .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("name=")))
-                    .filter(|name| docker_name(name))
-                    .ok_or(refused)?;
+                let name = name.ok_or(refused)?;
                 created = true;
-                MutationTarget::ContainerCreate {
-                    scope,
-                    native,
-                    name,
+                if startup_extractor(name, &input) {
+                    MutationTarget::StartupExtractor(name)
+                } else {
+                    let native = labeled_native(&input).ok_or(refused)?;
+                    let labels = &input["Labels"];
+                    let scope = labels["openshell.ai/sandbox-name"]
+                        .as_str()
+                        .ok_or(refused)?;
+                    if !matches!(
+                        labels["openshell.ai/isolation-role"].as_str(),
+                        Some("identity" | "staging" | "sandbox" | "supervisor")
+                    ) {
+                        return Err(refused);
+                    }
+                    MutationTarget::ContainerCreate {
+                        scope,
+                        native,
+                        name,
+                    }
                 }
             } else {
+                let native = labeled_native(&input).ok_or(refused)?;
                 let name = input["Name"]
                     .as_str()
                     .filter(|name| docker_name(name))
@@ -414,9 +443,14 @@ async fn relay_inner(
         }
         class => {
             let target = match class {
-                Operation::Container(target) => MutationTarget::Container(target),
+                Operation::Container(name) => MutationTarget::Container {
+                    name,
+                    removal: parts.method == Method::DELETE,
+                },
                 Operation::Volume(target) => MutationTarget::Volume(target),
-                _ => MutationTarget::ImagePull,
+                _ => MutationTarget::ImagePull {
+                    pinned: parts.uri.query().is_some_and(pinned_startup_pull),
+                },
             };
             (
                 Either::Left(body),
@@ -480,6 +514,204 @@ async fn relay_inner(
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
 
+fn labeled_native(input: &Value) -> Option<&str> {
+    let labels = &input["Labels"];
+    if labels["openshell.ai/managed-by"] != "openshell" {
+        return None;
+    }
+    labels["openshell.ai/sandbox-id"]
+        .as_str()
+        .filter(|name| docker_name(name))
+}
+
+/// The pinned Gateway extracts one binary from a stopped, unmounted temporary container.
+fn startup_extractor(name: &str, input: &Value) -> bool {
+    name.strip_prefix("openshell-supervisor-extract-")
+        .and_then(|suffix| suffix.split_once('-'))
+        .is_some_and(|(pid, sequence)| {
+            pid.parse::<u32>().is_ok_and(|pid| pid > 0) && sequence.parse::<u64>().is_ok()
+        })
+        && input.as_object().is_some_and(|object| object.len() == 3)
+        && input["Image"]
+            .as_str()
+            .and_then(|image| image.strip_prefix("sha256:"))
+            .is_some_and(container_id)
+        && input["Entrypoint"] == serde_json::json!(["/openshell-sandbox"])
+        && input["Cmd"] == serde_json::json!([])
+}
+
+fn pinned_startup_pull(query: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{query}")) else {
+        return false;
+    };
+    let mut image = None;
+    for (key, value) in url.query_pairs() {
+        if key == "fromImage" && image.is_none() {
+            image = Some(value);
+        } else if key == "fromImage" || !value.is_empty() {
+            return false;
+        }
+    }
+    let pins = [
+        crate::openshell_release::supervisor_image(),
+        crate::openshell_release::sandbox_runtime_image(),
+    ];
+    image.is_some_and(|name| pins.iter().flatten().any(|pin| pin == &name))
+}
+
 fn impossible(error: Infallible) -> BoxError {
     match error {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stock_bootstrap_joins_and_closes_before_sandbox_admission() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "openkit-ingress-bootstrap-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let root = Scratch(root);
+        let daemon_path = root.0.join("daemon");
+        let gate_path = root.0.join("gate");
+        let daemon = tokio::net::UnixListener::bind(&daemon_path).unwrap();
+        let ingress = DockerIngress::start(&gate_path, &daemon_path).unwrap();
+        let name = "openshell-supervisor-extract-42-0";
+        let input = serde_json::json!({
+            "Image": format!("sha256:{}", "a".repeat(64)),
+            "Entrypoint": ["/openshell-sandbox"],
+            "Cmd": [],
+        });
+        let fake_daemon = tokio::spawn(async move {
+            for (method, path, status, response) in [
+                (
+                    Method::POST,
+                    "/images/create".to_owned(),
+                    StatusCode::OK,
+                    "{}".to_owned(),
+                ),
+                (
+                    Method::POST,
+                    "/containers/create".to_owned(),
+                    StatusCode::CREATED,
+                    serde_json::json!({"Id": "b".repeat(64)}).to_string(),
+                ),
+                (
+                    Method::DELETE,
+                    format!("/containers/{name}"),
+                    StatusCode::NO_CONTENT,
+                    String::new(),
+                ),
+            ] {
+                let (socket, _) = daemon.accept().await.unwrap();
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(|request: Request<Incoming>| {
+                            let method = method.clone();
+                            let path = path.clone();
+                            let response = response.clone();
+                            async move {
+                                assert_eq!(request.method(), method);
+                                assert_eq!(request.uri().path(), path);
+                                request.into_body().collect().await.unwrap();
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from(response)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(gate_path)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let pin = crate::openshell_release::sandbox_runtime_image().unwrap();
+        let pull =
+            reqwest::Url::parse_with_params("http://localhost/images/create", [("fromImage", pin)])
+                .unwrap();
+        assert!(ingress.admit("nh-target").is_err());
+        let unknown = client
+            .post("http://localhost/images/create?fromImage=unrelated")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            client.post(pull).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let create = format!("http://localhost/containers/create?name={name}");
+        let mut mounted = input.clone();
+        mounted["HostConfig"] = serde_json::json!({"Binds": ["/var:/tmp"]});
+        assert_eq!(
+            client
+                .post(&create)
+                .body(mounted.to_string())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client
+                .post(&create)
+                .body(input.to_string())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        let container = format!("http://localhost/containers/{name}");
+        assert_eq!(
+            client
+                .post(format!("{container}/start"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client.delete(container).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        fake_daemon.await.unwrap();
+        ingress.finish_startup().unwrap();
+        ingress.admit("nh-target").unwrap();
+        assert_eq!(
+            client
+                .post("http://localhost/containers/create?name=openshell-supervisor-extract-42-1")
+                .body(input.to_string())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
 }
