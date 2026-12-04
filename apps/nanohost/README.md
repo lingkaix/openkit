@@ -155,7 +155,7 @@ Native admission sends and verifies `x-openkit-nanohost-transport-revision` from
 
 Revision 3 readiness attests the private Create receipt store. NanoHost commits a keyed admission before preparing a Sandbox and commits its compact decision before replying. Reconnect reads or retires keys on the receipt paths. The Host keeps the fixed store across Runtime Epoch rebuild. See [Sandbox Create Receipt Store](../../docs/specs/20260802-nanohost_runtime_and_transport.md#sandbox-create-receipt-store).
 
-The receipt store rolls back a verified uncommitted identity write under its store lock. The committed pin and original receipt remain authoritative. Prior Volume availability commits the observed prior generation, layout, scope, target identities and initialization flags in the compact failure digest.
+The receipt store rolls back verified uncommitted identity and receipt writes under its store lock when the committed counterpart is readable. This includes empty or truncated staging files. The committed pin and original receipt remain authoritative. Prior Volume availability commits the observed prior generation, layout, scope, target identities and initialization flags in the compact failure digest.
 
 ## Commands
 

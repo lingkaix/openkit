@@ -1718,8 +1718,8 @@
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 705,
-          "lineEnd": 705
+          "lineStart": 770,
+          "lineEnd": 770
         },
         {
           "name": "definite_create_failures_settle_with_verified_storage_evidence",
@@ -1760,8 +1760,8 @@
         {
           "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 741,
-          "lineEnd": 741
+          "lineStart": 806,
+          "lineEnd": 806
         },
         {
           "name": "consumes a dropped Create result by its original Q on a successor connection",

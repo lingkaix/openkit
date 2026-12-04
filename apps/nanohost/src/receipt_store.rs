@@ -221,6 +221,7 @@ impl ReceiptStore {
         } else {
             store.discard_uncommitted_identity()?;
             store.check_identity()?;
+            store.discard_uncommitted_receipts()?;
             if store.identity.current_physical_epoch != epoch {
                 let mut next = store.identity.clone();
                 next.current_physical_epoch = epoch.to_owned();
@@ -402,7 +403,9 @@ impl ReceiptStore {
         if is_missing(&staging)? {
             return Ok(());
         }
-        let next: StoreIdentity = read_json(&staging, None)?;
+        let Some(next) = read_staging::<StoreIdentity>(&staging, None)? else {
+            return self.discard_staging(&staging);
+        };
         let committed = &self.identity;
         if next.schema_version != committed.schema_version
             || next.identity_id != committed.identity_id
@@ -437,7 +440,49 @@ impl ReceiptStore {
         if !valid {
             return Err(invalid());
         }
-        // Rename is the identity commit point. The prior pin and every receipt stay authoritative.
+        self.discard_staging(&staging)
+    }
+
+    /// Rolls back staged settlement when the original committed receipt is still readable.
+    fn discard_uncommitted_receipts(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix('.'))
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .filter(|key| hex_id(key))
+            else {
+                continue;
+            };
+            // Without a committed Q, staging cannot distinguish interrupted admission from lost history.
+            let Ok(mut committed) = self.read_record(key) else {
+                continue;
+            };
+            let staging = entry.path();
+            let recoverable = match read_staging::<ReceiptRecord>(&staging, Some(MAX_RECEIPT_BYTES))
+            {
+                Ok(None) => true,
+                Ok(Some(next)) if committed.outcome.is_none() => {
+                    committed.outcome = next.outcome.clone();
+                    committed == next
+                        && committed
+                            .outcome
+                            .as_ref()
+                            .is_some_and(CreateOutcome::is_valid)
+                }
+                _ => false,
+            };
+            if recoverable {
+                self.discard_staging(&staging)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the last renamed file authoritative and syncs removal of uncommitted bytes.
+    fn discard_staging(&self, staging: &Path) -> io::Result<()> {
         fs::remove_file(staging)?;
         self.directory.sync_all()
     }
@@ -651,6 +696,26 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: Option<usize>) ->
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+/// A parse failure in a verified staging file is an interrupted write, not a committed record.
+fn read_staging<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max: Option<usize>,
+) -> io::Result<Option<T>> {
+    match read_json(path, max) {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error.get_ref().is_some_and(|cause| {
+                cause
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some_and(|parse| !parse.is_io())
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,6 +849,8 @@ mod tests {
     fn interrupted_identity_writes_preserve_the_committed_pin_and_receipt() {
         for cut in [
             "retirement",
+            "empty",
+            "last-brace",
             "readiness",
             "epoch-rollover",
             "conflicting-pin",
@@ -805,7 +872,7 @@ mod tests {
             let staging = store.root.join(IDENTITY_STAGING);
             let mut next = store.identity.clone();
             match cut {
-                "retirement" => {
+                "retirement" | "empty" | "last-brace" => {
                     next.retired_in_current_epoch.insert(key.clone());
                 }
                 "readiness" => {
@@ -824,7 +891,13 @@ mod tests {
                 .mode(0o600)
                 .open(&staging)
                 .unwrap();
-            file.write_all(&serde_json::to_vec(&next).unwrap()).unwrap();
+            let bytes = serde_json::to_vec(&next).unwrap();
+            let length = match cut {
+                "empty" => 0,
+                "last-brace" => bytes.len() - 1,
+                _ => bytes.len(),
+            };
+            file.write_all(&bytes[..length]).unwrap();
             file.sync_all().unwrap();
             drop(file);
             drop(store);
@@ -846,6 +919,54 @@ mod tests {
                 assert_eq!(reopened.lookup(&key).0, "settled");
                 assert!(!staging.exists());
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_receipt_writes_preserve_the_committed_outcome_and_inventory() {
+        for completed in [false, true] {
+            let fixture = Fixture::new();
+            let epoch = "1".repeat(64);
+            let input = Fixture::command();
+            let key = create_request_id(&input).unwrap();
+            let mut store = fixture.open(&epoch).unwrap();
+            store.admit(&key, &epoch, &input).unwrap();
+            let mut staged = store.read_record(&key).unwrap();
+            let outcome = CreateOutcome::Created {
+                outcome_digest: format!("sha256:{}", "a".repeat(64)),
+            };
+            if completed {
+                store.settle(&key, outcome.clone()).unwrap();
+            }
+            staged.outcome = Some(outcome);
+            let bytes = serde_json::to_vec(&staged).unwrap();
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(store.staging_path(&key))
+                .unwrap();
+            file.write_all(if completed {
+                &bytes[..bytes.len() - 1]
+            } else {
+                &bytes
+            })
+            .unwrap();
+            file.sync_all().unwrap();
+            let committed = fs::read(store.record_path(&key)).unwrap();
+            let inventory = store.retained_page(&mut None).unwrap();
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(store.lookup(&key).0, "unknown");
+            drop(file);
+            drop(store);
+
+            let successor = fixture.open(&"2".repeat(64)).unwrap();
+            assert_eq!(successor.retained_page(&mut None).unwrap(), inventory);
+            assert_eq!(fs::read(successor.record_path(&key)).unwrap(), committed);
+            assert_eq!(
+                successor.lookup(&key).0,
+                if completed { "settled" } else { "admitted" }
+            );
         }
     }
 
