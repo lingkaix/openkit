@@ -1083,7 +1083,7 @@ fn prepare_epoch_rebuild(
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
     sandbox_stop::require_prior_mounts_absent(state_root)?;
     sandbox_stop::require_prior_mounts_absent(run_root)?;
-    let recovery = epoch_evidence::observe_recovery_at(state_root, marker)
+    let recovery = epoch_evidence::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
@@ -1093,7 +1093,7 @@ fn prepare_epoch_rebuild(
     let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
     let prior_epochs = if expired {
-        Some(recovery.prior_epoch_names.join(","))
+        Some(recovery.prior_epoch_names())
     } else {
         recovery.absent_prior_epochs.clone()
     };

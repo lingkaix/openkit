@@ -429,6 +429,9 @@ impl PersistentVolumeStore {
             Some(metadata) => metadata,
             None => self.create_association(&association, request, layout)?,
         };
+        // The first initializing write also fences purge requests for the old generation.
+        metadata.layout_digest = request.layout_digest.clone();
+        metadata.attachment_generation = request.attachment_generation;
         for binding in &request.targets {
             if metadata
                 .targets
@@ -463,8 +466,6 @@ impl PersistentVolumeStore {
                 .initialized = true;
             self.write_metadata(&association, &metadata)?;
         }
-        metadata.layout_digest = request.layout_digest.clone();
-        metadata.attachment_generation = request.attachment_generation;
         metadata.state = "attached".to_string();
         metadata.attachment = Some(StoredAttachment {
             // Existing attachments were identity-checked above; a retry preserves their observations.
@@ -786,53 +787,77 @@ impl PersistentVolumeStore {
         if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return json!({"storageRef": storage_ref, "state": "retained"});
         }
+        let state = self
+            .purge_detached_association(storage_ref, expected_generation)
+            .unwrap_or("unknown");
+        json!({"storageRef": storage_ref, "state": state})
+    }
+
+    fn purge_detached_association(
+        &self,
+        storage_ref: &str,
+        expected_generation: u64,
+    ) -> io::Result<&'static str> {
+        verify_private_directory(&self.root, self.owner_uid)?;
         let association = self.association_path(storage_ref);
         let tomb = self.purging_path(storage_ref);
-        if path_exists_nofollow(&tomb) {
-            let metadata = match self.read_metadata(&tomb) {
-                Ok(metadata) => metadata,
-                Err(_) => return json!({"storageRef": storage_ref, "state": "unknown"}),
+        let association_present = path_present_nofollow(&association)?;
+        if path_present_nofollow(&tomb)? {
+            if association_present {
+                return Ok("unknown");
+            }
+            verify_private_directory(&tomb, self.owner_uid)?;
+            let Ok(metadata) = self.read_identity_metadata(&tomb) else {
+                // After identity unlink, only the empty original tomb can remain.
+                // remove_dir refuses any surviving entries without a readable identity.
+                fs::remove_dir(&tomb)?;
+                sync_purge_directory(&self.root)?;
+                return Ok("purged");
             };
             if metadata.storage_ref != storage_ref
                 || metadata.attachment_generation != expected_generation
                 || metadata.attachment.is_some()
             {
-                return json!({"storageRef": storage_ref, "state": "unknown"});
+                return Ok("unknown");
             }
         } else {
-            if !path_exists_nofollow(&association) {
-                return json!({"storageRef": storage_ref, "state": "purged"});
+            if !association_present {
+                sync_purge_directory(&self.root)?;
+                return Ok("purged");
             }
             let metadata = match self.read_metadata(&association) {
                 Ok(metadata) => metadata,
-                Err(_) => return json!({"storageRef": storage_ref, "state": "retained"}),
+                Err(_) => return Ok("retained"),
             };
             if metadata.storage_ref != storage_ref
                 || metadata.attachment_generation != expected_generation
                 || metadata.attachment.is_some()
             {
-                return json!({"storageRef": storage_ref, "state": "retained"});
+                return Ok("retained");
             }
             if fs::rename(&association, &tomb).is_err() {
-                return json!({"storageRef": storage_ref, "state": "retained"});
-            }
-            if File::open(&self.root)
-                .and_then(|directory| directory.sync_all())
-                .is_err()
-            {
-                return json!({"storageRef": storage_ref, "state": "unknown"});
+                return Ok("retained");
             }
         }
-        let state = if fs::remove_dir_all(&tomb).is_ok()
-            && File::open(&self.root)
-                .and_then(|directory| directory.sync_all())
-                .is_ok()
-        {
-            "purged"
-        } else {
-            "unknown"
-        };
-        json!({"storageRef": storage_ref, "state": state})
+        // Persist the rename before deleting data. Keep the generation readable until the
+        // rest of the tomb has been removed and that removal has been synchronized.
+        sync_purge_directory(&self.root)?;
+        for entry in fs::read_dir(&tomb)? {
+            let entry = entry?;
+            if entry.file_name() == METADATA_NAME {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        sync_purge_directory(&tomb)?;
+        fs::remove_file(tomb.join(METADATA_NAME))?;
+        fs::remove_dir(&tomb)?;
+        sync_purge_directory(&self.root)?;
+        Ok("purged")
     }
 
     fn create_association(
@@ -948,6 +973,11 @@ impl PersistentVolumeStore {
             .map_err(|_| "persistent storage association identity invalid")?;
         verify_private_directory(&association.join("volumes"), self.owner_uid)
             .map_err(|_| "persistent storage volume parent identity invalid")?;
+        self.read_identity_metadata(association)
+    }
+
+    /// Reads the identity after its caller checks the private association or tomb directory.
+    fn read_identity_metadata(&self, association: &Path) -> Result<StorageMetadata, &'static str> {
         let path = association.join(METADATA_NAME);
         let metadata =
             fs::symlink_metadata(&path).map_err(|_| "persistent storage metadata unavailable")?;
@@ -1455,6 +1485,15 @@ fn path_present_nofollow(path: &Path) -> io::Result<bool> {
 
 fn path_exists_nofollow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// Persists rename and removal boundaries without following a replacement symlink.
+fn sync_purge_directory(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?
+        .sync_all()
 }
 
 fn verify_private_directory(path: &Path, uid: u32) -> io::Result<()> {
@@ -3689,6 +3728,101 @@ pub(crate) mod tests {
         fs::remove_file(partial_tomb.join(METADATA_NAME)).unwrap();
         assert_eq!(store.purge("storage-partial", 5)["state"], "unknown");
         assert!(path_exists_nofollow(&partial_tomb));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inv_1049_purge_replays_after_identity_unlink_from_an_empty_tomb() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let tomb = store.purging_path("storage-subject");
+        DirBuilder::new().mode(0o700).create(&tomb).unwrap();
+        let (other, other_volume) = stored_association(&store, "storage-other", "sandbox-other", 9);
+        fs::write(other_volume.join("retain.txt"), b"other generation").unwrap();
+
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        assert!(!path_exists_nofollow(&tomb));
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        assert!(other.is_dir());
+        assert_eq!(
+            fs::read(other_volume.join("retain.txt")).unwrap(),
+            b"other generation"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inv_1049_purge_resumes_with_identity_after_volume_parent_removal() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (association, _) = stored_association(&store, "storage-subject", "sandbox-subject", 4);
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-subject"),
+            ))
+            .unwrap();
+        let tomb = store.purging_path("storage-subject");
+        fs::rename(&association, &tomb).unwrap();
+        fs::remove_dir_all(tomb.join("volumes")).unwrap();
+
+        assert_eq!(store.purge("storage-subject", 3)["state"], "unknown");
+        assert!(tomb.join(METADATA_NAME).is_file());
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        assert!(!path_exists_nofollow(&tomb));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inv_1049_interrupted_additive_seed_fences_the_prior_purge_generation() {
+        let root = temporary_root();
+        let mut store =
+            PersistentVolumeStore::open_at(root.clone(), root.join("never-created.sock"), unsafe {
+                libc::geteuid()
+            })
+            .unwrap();
+        let (association, old_volume) =
+            stored_association(&store, "storage-subject", "sandbox-old", 4);
+        fs::write(old_volume.join("retain.txt"), b"existing bytes").unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-old"),
+            ))
+            .unwrap();
+        let mut layout = stored_layout();
+        layout.targets.insert(0, "/sandbox".into());
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-subject".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 5,
+            layout_digest: layout.layout_digest(),
+            targets: vec![
+                StorageTargetBinding {
+                    target: "/sandbox".into(),
+                    volume_ref: "storage-added-volume".into(),
+                },
+                StorageTargetBinding {
+                    target: "/workspace".into(),
+                    volume_ref: "storage-subject-volume".into(),
+                },
+            ],
+        };
+
+        // The absent private socket stops seeding after the checkpoint.
+        assert_eq!(
+            store.attach("sandbox-next", &request, &layout).unwrap_err(),
+            "persistent storage seed container failed"
+        );
+        let stored = store.read_metadata(&association).unwrap();
+        assert_eq!(stored.state, "initializing");
+        assert_eq!(stored.attachment_generation, 5);
+        assert!(stored.attachment.is_none());
+        assert_eq!(store.purge("storage-subject", 4)["state"], "retained");
+        assert_eq!(
+            fs::read(old_volume.join("retain.txt")).unwrap(),
+            b"existing bytes"
+        );
+        assert_eq!(store.purge("storage-subject", 5)["state"], "purged");
+        assert!(!path_exists_nofollow(&association));
         fs::remove_dir_all(root).unwrap();
     }
 

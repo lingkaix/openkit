@@ -1,5 +1,6 @@
 //! Bounded private evidence for Runtime Epoch invalidation and rebuild timing.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -314,11 +315,16 @@ pub struct RecoveryObservation {
     pub absent_prior_epochs: Option<String>,
     /// Number of residual prior epoch roots observed at startup.
     pub residual_roots: usize,
-    /// Exact root names observed before cleanup or custody.
-    pub prior_epoch_names: Vec<String>,
+    // Each key is an observed Epoch name. The value records whether its state root was present.
+    prior_epochs: BTreeMap<String, bool>,
 }
 
 impl RecoveryObservation {
+    /// Lists the distinct prior Epoch identities observed in either operational root.
+    pub fn prior_epoch_names(&self) -> String {
+        epoch_names(&self.prior_epochs)
+    }
+
     /// Moves expired-interval roots into private custody on each root's own filesystem.
     ///
     /// The old operational marker names the custody set. A process interrupted between
@@ -349,22 +355,19 @@ impl RecoveryObservation {
             &state_custody.join(&name).join(".rebuild-fence-started"),
             started,
         )?;
-        for epoch in &self.prior_epoch_names {
+        for (epoch, &state_observed) in &self.prior_epochs {
             let runtime_path = run_root.join(epoch);
-            match fs::symlink_metadata(&runtime_path) {
-                Ok(metadata) if metadata.file_type().is_dir() => {
-                    crate::credential_carrier::remove_fenced_epoch_carriers(&runtime_path)?;
-                    custody_rename(&runtime_path, &run_custody.join(&name).join(epoch))?;
+            if observed_runtime_root(&runtime_path)? {
+                crate::credential_carrier::remove_fenced_epoch_carriers(&runtime_path)?;
+                custody_rename(&runtime_path, &run_custody.join(&name).join(epoch))?;
+            }
+            if state_observed {
+                let state_path = state_root.join(epoch);
+                if !fs::symlink_metadata(&state_path)?.file_type().is_dir() {
+                    return Err(io::Error::other("prior epoch root changed shape"));
                 }
-                Ok(_) => return Err(io::Error::other("prior runtime root changed shape")),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                custody_rename(&state_path, &state_custody.join(&name).join(epoch))?;
             }
-            let state_path = state_root.join(epoch);
-            if !fs::symlink_metadata(&state_path)?.file_type().is_dir() {
-                return Err(io::Error::other("prior epoch root changed shape"));
-            }
-            custody_rename(&state_path, &state_custody.join(&name).join(epoch))?;
         }
         for (source, custody) in [(state_root, &state_custody), (run_root, &run_custody)] {
             sync_directory(&custody.join(&name))?;
@@ -388,28 +391,31 @@ impl RecoveryObservation {
     /// cannot be removed. A missing runtime root is accepted because `/run` is
     /// independently ephemeral; an observed state root must remain a directory.
     pub fn remove_prior_epoch_roots(&self, state_root: &Path, run_root: &Path) -> io::Result<()> {
-        for name in &self.prior_epoch_names {
-            let runtime_path = run_root.join(name);
-            match fs::symlink_metadata(&runtime_path) {
-                Ok(metadata) if metadata.file_type().is_dir() => {
-                    crate::credential_carrier::remove_fenced_epoch_carriers(&runtime_path)?;
-                    fs::remove_dir_all(&runtime_path)?;
-                }
-                Ok(_) => return Err(io::Error::other("prior runtime root changed shape")),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+        for (epoch, &state_observed) in &self.prior_epochs {
+            let runtime_path = run_root.join(epoch);
+            if observed_runtime_root(&runtime_path)? {
+                crate::credential_carrier::remove_fenced_epoch_carriers(&runtime_path)?;
+                fs::remove_dir_all(&runtime_path)?;
             }
-
-            let state_path = state_root.join(name);
-            match fs::symlink_metadata(&state_path) {
-                Ok(metadata) if metadata.file_type().is_dir() => {
-                    fs::remove_dir_all(&state_path)?;
+            if state_observed {
+                let state_path = state_root.join(epoch);
+                if !fs::symlink_metadata(&state_path)?.file_type().is_dir() {
+                    return Err(io::Error::other("prior epoch root changed shape"));
                 }
-                Ok(_) => return Err(io::Error::other("prior epoch root changed shape")),
-                Err(error) => return Err(error),
+                fs::remove_dir_all(&state_path)?;
             }
         }
         Ok(())
+    }
+}
+
+/// Rechecks the exact runtime root, which may also disappear when /run is cleared.
+fn observed_runtime_root(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other("prior runtime root changed shape")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -496,34 +502,44 @@ fn prune_custody(root: &Path, current: &str) -> io::Result<()> {
 /// Returns an I/O or invalid-data error when observable recovery state cannot be read safely.
 pub(crate) fn observe_recovery_at(
     state_root: &Path,
+    run_root: &Path,
     fence_path: &Path,
 ) -> io::Result<RecoveryObservation> {
     let fence_started = read_fence_started(fence_path)?;
-    let mut prior_epochs = Vec::new();
-    match fs::read_dir(state_root) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    let name = entry.file_name();
-                    if name.to_str().is_some_and(|name| name.starts_with("epoch-")) {
-                        prior_epochs.push(name.to_string_lossy().into_owned());
-                    }
-                }
+    let mut prior_epochs = BTreeMap::new();
+    for (root, state_observed) in [(run_root, false), (state_root, true)] {
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| name.starts_with("epoch-")) else {
+                continue;
+            };
+            if entry.file_type()?.is_dir() {
+                prior_epochs.insert(name.to_owned(), state_observed);
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
     }
-    prior_epochs.sort();
     let residual_roots = prior_epochs.len();
     Ok(RecoveryObservation {
         fence_started,
         absent_prior_epochs: (fence_started.is_none() && residual_roots > 0)
-            .then(|| prior_epochs.join(",")),
+            .then(|| epoch_names(&prior_epochs)),
         residual_roots,
-        prior_epoch_names: prior_epochs,
+        prior_epochs,
     })
+}
+
+fn epoch_names(prior_epochs: &BTreeMap<String, bool>) -> String {
+    prior_epochs
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Reads one optional first-fence timestamp without consulting forensic artifacts.
@@ -729,7 +745,7 @@ mod tests {
         assert_eq!(final_metadata.mtime(), first_metadata.mtime());
         assert_eq!(final_metadata.mtime_nsec(), first_metadata.mtime_nsec());
         assert_eq!(
-            observe_recovery_at(&root.join("state"), &marker)
+            observe_recovery_at(&root.join("state"), &root.join("run"), &marker)
                 .expect("recovery observation")
                 .fence_started,
             Some(first)
@@ -751,7 +767,8 @@ mod tests {
         record_fence_started_at(&marker, UNIX_EPOCH + Duration::from_secs(1))
             .expect("fence marker");
 
-        let recovery = observe_recovery_at(&state, &marker).expect("recovery observation");
+        let recovery =
+            observe_recovery_at(&state, &root.join("run"), &marker).expect("recovery observation");
 
         assert_eq!(recovery.residual_roots, 0);
         assert!(recovery.absent_prior_epochs.is_none());
@@ -832,7 +849,8 @@ mod tests {
         fs::create_dir_all(run_root.join("preserved")).expect("unrelated run root");
 
         let marker = root.join("fence-started");
-        let recovery = observe_recovery_at(&state_root, &marker).expect("prior epoch observation");
+        let recovery =
+            observe_recovery_at(&state_root, &run_root, &marker).expect("prior epoch observation");
         assert_eq!(recovery.residual_roots, 1);
         recovery
             .remove_prior_epoch_roots(&state_root, &run_root)
@@ -845,8 +863,8 @@ mod tests {
 
         let replaced_epoch = "epoch-123-456-1";
         fs::create_dir_all(state_root.join(replaced_epoch)).expect("second prior state root");
-        let recovery =
-            observe_recovery_at(&state_root, &marker).expect("second prior epoch observation");
+        let recovery = observe_recovery_at(&state_root, &run_root, &marker)
+            .expect("second prior epoch observation");
         fs::remove_dir(state_root.join(replaced_epoch)).expect("replace observed epoch root");
         symlink(
             state_root.join("preserved"),

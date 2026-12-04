@@ -15,9 +15,9 @@ The current ratchet counts are `factsWithMultipleWriters: 29` and `holdsWithoutE
 
 The Create outbox and linked consumption belong to O35 and M5. The Host receipt files belong to M8. O31 and M7 pin the Host store on readiness. C4b preserves O17, O18 and O28 exclusions after the exact applied physical fence. S5 owns the covering release for the same attempt and generation. P4 owns the retained storage availability decision.
 
-O24 uses the canonical `sbxi_<uuidv7>` as its runtime ID. O18 retains the original incarnation in the per-package backend binding before Create contact. O35 keys the original Create from that binding and its payload. O31 projects the current canonical `hepoch_<uuidv7>`. O28 retains the exact attachment generation. See [Sandbox Incarnation Map](../specs/20260802-nanohost_runtime_and_transport.md#sandbox-incarnation-map).
+O24 uses the canonical `sbxi_<uuidv7>` as its runtime ID. O18 retains the original incarnation in the per-package backend binding before Create contact. O35 keys the original Create from that binding and its payload. O31 projects the current canonical `hepoch_<uuidv7>`. O28 retains the exact attachment generation. See Sandbox Incarnation Map (`docs/specs/20260802-nanohost_runtime_and_transport.md#sandbox-incarnation-map`).
 
-An authenticated successor stop observation reports physical absence for the original O24 incarnation only. M7 verifies the applied O31 Epoch fence. O17, O18 and the affected O28 claim remain held for S5. See [Physical Epoch Identity And Recovery](../specs/20260802-nanohost_runtime_and_transport.md#physical-epoch-identity-and-recovery).
+An authenticated successor stop observation reports physical absence for the original O24 incarnation only. M7 verifies the applied O31 Epoch fence. O17, O18 and the affected O28 claim remain held for S5. See Physical Epoch Identity And Recovery (`docs/specs/20260802-nanohost_runtime_and_transport.md#physical-epoch-identity-and-recovery`).
 
 ## Boundaries
 
