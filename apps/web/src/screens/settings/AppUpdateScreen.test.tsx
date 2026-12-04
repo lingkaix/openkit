@@ -318,6 +318,8 @@ describe('App update administration', () => {
       })
     );
     expect(screen.queryByText(REQUEST_ID)).not.toBeInTheDocument();
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Start update' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Prepare' })).not.toBeInTheDocument();
     vi.mocked(client.operations['diagnostics.app']).mockResolvedValue(DIAGNOSTICS as never);
@@ -479,6 +481,12 @@ describe('App update administration', () => {
       await user.click(screen.getByRole('button', { name: 'Refresh status' }));
       await screen.findByText('launching');
 
+      vi.mocked(client.operations['diagnostics.app']).mockRejectedValueOnce(
+        new ApiCallError(statusCode, 'private-diagnostics-denial')
+      );
+      vi.mocked(client.operations['app-update.status']).mockRejectedValueOnce(
+        new ApiCallError(statusCode, 'private-status-denial')
+      );
       await user.click(screen.getByRole('switch'));
       await user.click(screen.getByRole('button', { name: 'Start update' }));
       expect(await screen.findByText('Access denied')).toBeInTheDocument();
@@ -487,6 +495,8 @@ describe('App update administration', () => {
       expect(within(container).queryByText('Fresh')).not.toBeInTheDocument();
       expect(within(container).queryByText('Retained')).not.toBeInTheDocument();
       expect(screen.queryByText(/private-start-denial/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-diagnostics-denial/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-status-denial/)).not.toBeInTheDocument();
 
       vi.mocked(client.operations['credential.list']).mockClear();
       vi.mocked(client.operations['diagnostics.app']).mockClear();

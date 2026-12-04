@@ -37,7 +37,6 @@ export function AppUpdateScreen() {
   const [maintenanceConsent, setMaintenanceConsent] = useState(false);
   const [review, setReview] = useState<PrepareAppUpdateResponse | null>(null);
   const [diagnosticsDenied, setDiagnosticsDenied] = useState(false);
-  const [actionError, setActionError] = useState<Error | null>(null);
 
   const adminAccess = useQuery({
     queryKey: ['settings', 'app-update', 'admin-access'],
@@ -61,7 +60,7 @@ export function AppUpdateScreen() {
   });
   const admitted =
     adminAccess.isFetchedAfterMount && adminAccess.isSuccess && adminAccess.fetchStatus === 'idle';
-  const externalDenial = [actionError, adminAccess.error].find(isObservedAccessDenied) ?? null;
+  const externalDenial = isObservedAccessDenied(adminAccess.error) ? adminAccess.error : null;
   const diagnostics = useObservedQuery(
     {
       queryKey: ['settings', 'app-update', 'diagnostics'],
@@ -81,7 +80,11 @@ export function AppUpdateScreen() {
       staleTime: 0,
       refetchOnMount: 'always',
     },
-    { staleAfterMs: 60_000, externalError: externalDenial }
+    {
+      scope: { kind: 'server' },
+      staleAfterMs: 60_000,
+      externalError: externalDenial,
+    }
   );
   useEffect(() => {
     // A transient error clear or a later 500 cannot revoke prior denial evidence.
@@ -96,7 +99,6 @@ export function AppUpdateScreen() {
     }
   }, [diagnostics]);
   const prepare = useMutation({
-    onError: setActionError,
     mutationFn: async () => {
       try {
         return await client.operations['app-update.prepare']({
@@ -122,7 +124,6 @@ export function AppUpdateScreen() {
     },
   });
   const start = useMutation({
-    onError: setActionError,
     mutationFn: async (requestId: string) => {
       try {
         return await client.operations['app-update.start']({ maintenanceConsent: true, requestId });
@@ -152,7 +153,11 @@ export function AppUpdateScreen() {
       enabled: false,
       retry: false,
     },
-    { staleAfterMs: 30_000, externalError: externalDenial }
+    {
+      scope: { kind: 'server' },
+      staleAfterMs: 30_000,
+      externalError: externalDenial,
+    }
   );
 
   const canPrepare = Boolean(
@@ -168,9 +173,7 @@ export function AppUpdateScreen() {
   const binding = reviewBinding(review, status, requestId);
   const error = prepare.error ?? start.error ?? refreshError;
   const denied =
-    diagnosticsDenied ||
-    refresh.kind === 'denied' ||
-    [adminAccess.error, prepare.error, start.error].some(isAccessDenied);
+    diagnosticsDenied || refresh.kind === 'denied' || isAccessDenied(adminAccess.error);
   const unconfigured = isUnconfigured(error);
   const blocked = denied || unconfigured;
 
@@ -201,7 +204,6 @@ export function AppUpdateScreen() {
                 prepare.reset();
                 start.reset();
                 setMaintenanceConsent(false);
-                setActionError(null);
                 void adminAccess.refetch().then((current) => {
                   if (current.isSuccess) {
                     void diagnostics.refetch({ cancelRefetch: false });

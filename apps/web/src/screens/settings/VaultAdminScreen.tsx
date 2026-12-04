@@ -1,13 +1,11 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useIsMutating, useMutation } from '@tanstack/react-query';
-import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import {
   Button,
   Card,
   EmptyState,
   InlineAlert,
-  isObservedAccessDenied,
   ObservedState,
   Page,
   PageHeader,
@@ -31,7 +29,6 @@ function vaultRequestError(error: unknown) {
 export function VaultAdminScreen() {
   const client = useCoreClient();
   const secretWrites = useIsMutating({ mutationKey: ['vault-admin-secret'] });
-  const [operationError, setOperationError] = useState<Error | null>(null);
   const status = useObservedQuery(
     {
       queryKey: ['settings', 'vault-admin'],
@@ -46,8 +43,9 @@ export function VaultAdminScreen() {
       retry: false,
     },
     {
+      // The backend is deployment-owned, and Workspace secret commands depend on the same Vault.
+      scope: [{ kind: 'server' }, { kind: 'workspace' }],
       staleAfterMs: 60_000,
-      externalError: isObservedAccessDenied(operationError) ? operationError : null,
     }
   );
   const operation = useMutation({
@@ -63,13 +61,11 @@ export function VaultAdminScreen() {
       }
     },
     retry: false,
-    onError: (error) => setOperationError(error),
     onSuccess: async () => {
-      setOperationError(null);
       await status.refetch();
     },
   });
-  const denied = status.kind === 'denied' || isObservedAccessDenied(operation.error);
+  const denied = status.kind === 'denied';
   const statusRetained = status.kind === 'observed' && status.retained;
   const busy = status.isFetching || operation.isPending || secretWrites > 0;
   const vault = status.kind === 'observed' ? status.data : undefined;
@@ -79,7 +75,6 @@ export function VaultAdminScreen() {
   /** Recheck current authority and state without replaying a prior mutation. */
   function retry() {
     operation.reset();
-    setOperationError(null);
     void status.refetch();
   }
 

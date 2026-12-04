@@ -21,7 +21,7 @@ function Probe({
   const [externalError, setExternalError] = useState<Error | null>(null);
   const observed = useObservedQuery(
     { queryKey, queryFn, retry: false },
-    { staleAfterMs: 60_000, externalError }
+    { scope: { kind: 'server' }, staleAfterMs: 60_000, externalError }
   );
   return (
     <div>

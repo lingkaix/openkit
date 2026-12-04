@@ -1,0 +1,595 @@
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { QueryClient, QueryClientProvider, type QueryKey } from '@tanstack/react-query';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { ReactNode } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { ObservedState, useObservedQueries, useObservedQuery } from '../primitives';
+import { CoreClientProvider, useCoreClient } from './core-client';
+
+const WORKSPACE_A = 'ws_00000000-0000-7000-8000-00000000000a';
+const WORKSPACE_B = 'ws_00000000-0000-7000-8000-00000000000b';
+
+type Scope = { kind: 'server' } | { kind: 'user' } | { kind: 'workspace'; workspaceId?: string };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function ObservedProbe({
+  queryKey,
+  queryFn,
+  scope,
+  enabled = true,
+}: {
+  queryKey: QueryKey;
+  queryFn: () => Promise<unknown>;
+  scope: Scope | readonly Scope[];
+  enabled?: boolean;
+}) {
+  const observed = useObservedQuery(
+    {
+      queryKey,
+      queryFn,
+      enabled,
+      retry: false,
+    },
+    { staleAfterMs: 60_000, scope }
+  );
+  return (
+    <section data-testid={`probe-${String(queryKey[0])}`}>
+      <p data-testid="kind">{observed.kind}</p>
+      {observed.kind === 'observed' ? (
+        <>
+          <p data-testid="value">{JSON.stringify(observed.data)}</p>
+          <ObservedState
+            observedAt={observed.observedAt}
+            retained={observed.retained}
+            staleAfterMs={60_000}
+          />
+        </>
+      ) : null}
+      <button type="button" onClick={() => void observed.refetch()}>
+        Retry read
+      </button>
+    </section>
+  );
+}
+
+function ObservedFanoutProbe({
+  queryKey,
+  queryFn,
+  scope,
+}: {
+  queryKey: QueryKey;
+  queryFn: () => Promise<unknown>;
+  scope: Scope | readonly Scope[];
+}) {
+  const [observed] = useObservedQueries([{ queryKey, queryFn, retry: false }], {
+    staleAfterMs: 60_000,
+    scope,
+  });
+  return (
+    <section data-testid="fanout-probe">
+      <p data-testid="fanout-kind">{observed?.kind}</p>
+      {observed?.kind === 'observed' ? (
+        <p data-testid="fanout-value">{JSON.stringify(observed.data)}</p>
+      ) : null}
+    </section>
+  );
+}
+
+function CommandButton({ operation, input }: { operation: string; input: unknown }) {
+  const client = useCoreClient();
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void (client.operations as unknown as Record<string, (value: unknown) => Promise<unknown>>)[
+          operation
+        ]!(input).catch(() => undefined);
+      }}
+    >
+      Run command
+    </button>
+  );
+}
+
+function renderOwner({
+  command,
+  input,
+  operations = {},
+  probes,
+  queryClient = new QueryClient(),
+  status = 403,
+}: {
+  command: string;
+  input: unknown;
+  operations?: Record<string, unknown>;
+  probes: ReactNode;
+  queryClient?: QueryClient;
+  status?: 401 | 403;
+}) {
+  const commandMock = vi.fn().mockRejectedValue(new ApiCallError(status, 'private command denial'));
+  const client = {
+    operations: {
+      [command]: commandMock,
+      ...operations,
+    },
+  } as unknown as CoreClient;
+  render(
+    <QueryClientProvider client={queryClient}>
+      <CoreClientProvider client={client}>
+        {probes}
+        <CommandButton operation={command} input={input} />
+      </CoreClientProvider>
+    </QueryClientProvider>
+  );
+  return { client: commandMock, queryClient };
+}
+
+function CaptureCoreClient({ capture }: { capture: (client: CoreClient) => void }) {
+  capture(useCoreClient());
+  return null;
+}
+
+function DiagnosticsProbe() {
+  const client = useCoreClient();
+  return (
+    <ObservedProbe
+      queryKey={['diagnostics-owner']}
+      queryFn={() => client.operations['diagnostics.app']({})}
+      scope={{ kind: 'server' }}
+    />
+  );
+}
+
+describe('client-level command denial invalidation', () => {
+  it.each([
+    {
+      surface: 'AI interface account command',
+      operation: 'provider-subscription.account-delete',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface account create command',
+      operation: 'provider-subscription.account-create',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface account update command',
+      operation: 'provider-subscription.account-update',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface login start command',
+      operation: 'provider-subscription.login-start',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface login cancel command',
+      operation: 'provider-subscription.login-cancel',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface logout command',
+      operation: 'provider-subscription.account-logout',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface Codex settings command',
+      operation: 'provider-subscription.codex-settings',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface use reset command',
+      operation: 'provider-subscription.account-use-reset',
+      input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface profile credential command',
+      operation: 'vault.provider-api-key-set',
+      input: { providerId: 'provider_demo' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface runtime file create command',
+      operation: 'runtime.file-create',
+      input: { id: 'providers/demo.provider.jsonc' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface runtime file command',
+      operation: 'runtime.file-update',
+      input: { id: 'model-catalog.jsonc' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'AI interface runtime file delete command',
+      operation: 'runtime.file-delete',
+      input: { id: 'providers/demo.provider.jsonc' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'Local AI command',
+      operation: 'local-ai.enable',
+      input: { backendId: 'llama-cpp' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'Local AI disable command',
+      operation: 'local-ai.disable',
+      input: { backendId: 'llama-cpp' },
+      scope: { kind: 'server' } as const,
+    },
+    {
+      surface: 'Channels notification command',
+      operation: 'notification.send',
+      input: { deliveryId: 'req_00000000-0000-4000-8000-000000000001' },
+      scope: { kind: 'user' } as const,
+    },
+    {
+      surface: 'Administration sandbox server command',
+      operation: 'worker-environment.activate',
+      input: { confirmation: 'confirmed' },
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: WORKSPACE_A }] as const,
+    },
+    {
+      surface: 'Administration sandbox prepare command',
+      operation: 'worker-environment.prepare',
+      input: { administrationThreadId: 'thread' },
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: WORKSPACE_A }] as const,
+    },
+    {
+      surface: 'Administration sandbox recover command',
+      operation: 'worker-environment.recover',
+      input: { administrationThreadId: 'thread' },
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: WORKSPACE_A }] as const,
+    },
+    {
+      surface: 'Administration sandbox workspace command',
+      operation: 'worker-environment.purge',
+      input: { workspaceId: WORKSPACE_A, storageRef: 'store-1' },
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: WORKSPACE_A }] as const,
+    },
+    {
+      surface: 'Administration submit command',
+      operation: 'administration.conversation-submit',
+      input: { administrationThreadId: 'thread' },
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: WORKSPACE_A }] as const,
+    },
+    {
+      surface: 'Agents health command',
+      operation: 'agent.health-refresh',
+      input: { workspaceId: WORKSPACE_A },
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
+    },
+    {
+      surface: 'Recovery worker command',
+      operation: 'recovery.checkpoint-retry',
+      input: { workspaceId: WORKSPACE_A, threadId: 'thread', turnId: 'turn' },
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
+    },
+    {
+      surface: 'Recovery admission command',
+      operation: 'scheduler.retry',
+      input: { workspaceId: WORKSPACE_A, queueEntryId: 'queue-1' },
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
+    },
+    {
+      surface: 'Recovery cancel admission command',
+      operation: 'scheduler.cancel',
+      input: { workspaceId: WORKSPACE_A, queueEntryId: 'queue-1' },
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
+    },
+    {
+      surface: 'Vault backend command',
+      operation: 'vault.lock',
+      input: {},
+      scope: [{ kind: 'server' }, { kind: 'workspace' }] as const,
+    },
+    {
+      surface: 'Vault grant withdrawal mutation-target command',
+      operation: 'vault.grant-withdraw',
+      input: { workspaceId: WORKSPACE_A, grantId: 'grant-1' },
+      scope: [{ kind: 'server' }, { kind: 'workspace' }] as const,
+    },
+    {
+      surface: 'Workspace Vault secret command',
+      operation: 'vault.secret-create',
+      input: { workspaceId: WORKSPACE_A },
+      scope: [{ kind: 'server' }, { kind: 'workspace' }] as const,
+    },
+    {
+      surface: 'Server Vault secret command',
+      operation: 'vault.server-mcp-secret-create',
+      input: {},
+      scope: [{ kind: 'server' }, { kind: 'workspace' }] as const,
+    },
+    {
+      surface: 'Generative submit command',
+      operation: 'generative-ui.action',
+      input: { workspaceId: WORKSPACE_A, presentationId: 'presentation' },
+      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
+    },
+  ])(
+    '$surface marks its observed owner unverified and refetches it',
+    async ({ operation, input, scope }) => {
+      const user = userEvent.setup();
+      const value = { surface: operation };
+      const refetch = deferred<typeof value>();
+      const queryFn = vi
+        .fn()
+        .mockResolvedValueOnce(value)
+        .mockImplementationOnce(() => refetch.promise)
+        .mockResolvedValue(value);
+      const queryKey = ['observed-surface', operation];
+      renderOwner({
+        command: operation,
+        input,
+        probes: <ObservedProbe queryKey={queryKey} queryFn={queryFn} scope={scope} />,
+      });
+
+      expect(await screen.findByTestId('value')).toBeInTheDocument();
+      expect(screen.getByText('Fresh')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+      await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId('value')).not.toBeInTheDocument();
+      expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+      expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+
+      await act(async () => refetch.resolve(value));
+      expect(await screen.findByTestId('value')).toBeInTheDocument();
+      expect(screen.getByText('Fresh')).toBeInTheDocument();
+    }
+  );
+
+  it('does not refetch observed owners outside a workspace command scope', async () => {
+    const user = userEvent.setup();
+    const operation = 'agent.health-refresh';
+    const input = { workspaceId: WORKSPACE_A };
+    const matching = vi.fn().mockResolvedValue({ owner: 'matching' });
+    const otherWorkspace = vi.fn().mockResolvedValue({ owner: 'other workspace' });
+    const server = vi.fn().mockResolvedValue({ owner: 'server' });
+    const userScope = vi.fn().mockResolvedValue({ owner: 'user' });
+    renderOwner({
+      command: operation,
+      input,
+      probes: (
+        <>
+          <ObservedProbe
+            queryKey={['matching-workspace']}
+            queryFn={matching}
+            scope={{ kind: 'workspace', workspaceId: WORKSPACE_A }}
+          />
+          <ObservedProbe
+            queryKey={['other-workspace']}
+            queryFn={otherWorkspace}
+            scope={{ kind: 'workspace', workspaceId: WORKSPACE_B }}
+          />
+          <ObservedProbe queryKey={['server-owner']} queryFn={server} scope={{ kind: 'server' }} />
+          <ObservedProbe queryKey={['user-owner']} queryFn={userScope} scope={{ kind: 'user' }} />
+        </>
+      ),
+    });
+    await waitFor(() => {
+      expect(matching).toHaveBeenCalledTimes(1);
+      expect(otherWorkspace).toHaveBeenCalledTimes(1);
+      expect(server).toHaveBeenCalledTimes(1);
+      expect(userScope).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+    await waitFor(() => expect(matching).toHaveBeenCalledTimes(2));
+    expect(otherWorkspace).toHaveBeenCalledTimes(1);
+    expect(server).toHaveBeenCalledTimes(1);
+    expect(userScope).toHaveBeenCalledTimes(1);
+  });
+
+  it('refetches a disabled owner that has cached observed data', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const operation = 'app-update.start';
+    const queryKey = ['settings', 'app-update', 'status', 'request-1'];
+    queryClient.setQueryData(queryKey, { stage: 'launching' });
+    const refetch = deferred<{ stage: string }>();
+    const queryFn = vi.fn().mockImplementation(() => refetch.promise);
+    renderOwner({
+      command: operation,
+      input: { requestId: 'request-1' },
+      queryClient,
+      probes: (
+        <ObservedProbe
+          queryKey={queryKey}
+          queryFn={queryFn}
+          scope={{ kind: 'server' }}
+          enabled={false}
+        />
+      ),
+    });
+    expect(await screen.findByTestId('value')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('value')).not.toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+  });
+
+  it('marks a homogeneous observed fan-out unverified through the same rule', async () => {
+    const user = userEvent.setup();
+    const operation = 'runtime.file-update';
+    const refetch = deferred<{ account: string }>();
+    const queryFn = vi
+      .fn()
+      .mockResolvedValueOnce({ account: 'primary' })
+      .mockImplementationOnce(() => refetch.promise)
+      .mockResolvedValue({ account: 'primary' });
+    renderOwner({
+      command: operation,
+      input: { id: 'model-catalog.jsonc' },
+      probes: (
+        <ObservedFanoutProbe
+          queryKey={['account-fanout']}
+          queryFn={queryFn}
+          scope={{ kind: 'server' }}
+        />
+      ),
+    });
+    expect(await screen.findByTestId('fanout-value')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('fanout-value')).not.toBeInTheDocument();
+    expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+  });
+
+  it('treats HTTP 401 as session-wide and refetches server, user, and workspace owners', async () => {
+    const user = userEvent.setup();
+    const operation = 'agent.health-refresh';
+    const workspace = vi.fn().mockResolvedValue({ owner: 'workspace' });
+    const server = vi.fn().mockResolvedValue({ owner: 'server' });
+    const userScope = vi.fn().mockResolvedValue({ owner: 'user' });
+    renderOwner({
+      command: operation,
+      input: { workspaceId: WORKSPACE_A },
+      status: 401,
+      probes: (
+        <>
+          <ObservedProbe
+            queryKey={['workspace-owner-401']}
+            queryFn={workspace}
+            scope={{ kind: 'workspace', workspaceId: WORKSPACE_A }}
+          />
+          <ObservedProbe
+            queryKey={['server-owner-401']}
+            queryFn={server}
+            scope={{ kind: 'server' }}
+          />
+          <ObservedProbe
+            queryKey={['user-owner-401']}
+            queryFn={userScope}
+            scope={{ kind: 'user' }}
+          />
+        </>
+      ),
+    });
+    await waitFor(() => {
+      expect(workspace).toHaveBeenCalledTimes(1);
+      expect(server).toHaveBeenCalledTimes(1);
+      expect(userScope).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+    await waitFor(() => {
+      expect(workspace).toHaveBeenCalledTimes(2);
+      expect(server).toHaveBeenCalledTimes(2);
+      expect(userScope).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('preserves request options when forwarding a command', async () => {
+    const operation = 'agent.health-refresh';
+    const method = vi.fn().mockResolvedValue({});
+    let wrapped: CoreClient | null = null;
+    const client = { operations: { [operation]: method } } as unknown as CoreClient;
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CoreClientProvider client={client}>
+          <CaptureCoreClient capture={(current) => (wrapped = current)} />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    const input = { workspaceId: WORKSPACE_A };
+    const options = { signal: new AbortController().signal };
+    await (
+      wrapped!.operations as unknown as Record<
+        string,
+        (value: unknown, options: unknown) => Promise<unknown>
+      >
+    )[operation]!(input, options);
+    expect(method).toHaveBeenCalledExactlyOnceWith(input, options);
+  });
+
+  it('cancels an in-flight read so its stale value cannot win verification', async () => {
+    const user = userEvent.setup();
+    const operation = 'agent.health-refresh';
+    const first = deferred<{ state: string }>();
+    const second = deferred<{ state: string }>();
+    const queryFn = vi
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    renderOwner({
+      command: operation,
+      input: { workspaceId: WORKSPACE_A },
+      probes: (
+        <ObservedProbe
+          queryKey={['in-flight-owner']}
+          queryFn={queryFn}
+          scope={{ kind: 'workspace', workspaceId: WORKSPACE_A }}
+        />
+      ),
+    });
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(2));
+    first.resolve({ state: 'stale' });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(screen.queryByText(/stale/)).not.toBeInTheDocument();
+    second.resolve({ state: 'verified' });
+    expect(await screen.findByText(/verified/)).toBeInTheDocument();
+    expect(screen.queryByText(/stale/)).not.toBeInTheDocument();
+  });
+
+  it('does not turn a denied verification read into a refetch loop, and Retry is one read', async () => {
+    const user = userEvent.setup();
+    const operation = 'app-update.start';
+    const diagnostics = vi
+      .fn()
+      .mockResolvedValueOnce({ readiness: 'ready' })
+      .mockRejectedValueOnce(new ApiCallError(403, 'private read denial'))
+      .mockResolvedValue({ readiness: 'ready' });
+    const { client: command } = renderOwner({
+      command: operation,
+      input: { requestId: 'request-1' },
+      operations: { 'diagnostics.app': diagnostics },
+      probes: <DiagnosticsProbe />,
+    });
+    expect(await screen.findByTestId('value')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Run command' }));
+    await waitFor(() => expect(screen.getByTestId('kind')).toHaveTextContent('denied'));
+    expect(diagnostics).toHaveBeenCalledTimes(2);
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 25)));
+    expect(diagnostics).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Retained')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry read' }));
+    expect(await screen.findByTestId('value')).toBeInTheDocument();
+    expect(diagnostics).toHaveBeenCalledTimes(3);
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+});

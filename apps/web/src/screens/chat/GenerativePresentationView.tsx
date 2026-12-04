@@ -8,14 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
-import {
-  Card,
-  InlineAlert,
-  ItemCard,
-  isObservedAccessDenied,
-  ObservedState,
-  useObservedQuery,
-} from '../../primitives';
+import { Card, InlineAlert, ItemCard, ObservedState, useObservedQuery } from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import type { ThreadItem } from './data';
 
@@ -46,7 +39,6 @@ export function GenerativePresentationView({
   const presentationKey = ['generative-presentation', itemWorkspaceId, item.presentationId];
   const [refreshed, setRefreshed] = useState(false);
   const [refreshError, setRefreshError] = useState<Error | null>(null);
-  const [submitDenial, setSubmitDenial] = useState<Error | null>(null);
   const query = useObservedQuery(
     {
       queryKey: presentationKey,
@@ -59,9 +51,10 @@ export function GenerativePresentationView({
       retry: false,
     },
     {
+      scope: { kind: 'workspace', workspaceId: itemWorkspaceId ?? undefined },
       staleAfterMs: 60_000,
       observedAt: (presentation) => presentation.observedAt,
-      externalError: submitDenial ?? refreshError,
+      externalError: refreshError,
     }
   );
   const [conflict, setConflict] = useState<string | null>(null);
@@ -123,7 +116,6 @@ export function GenerativePresentationView({
     onSuccess: (result, submitted) => {
       draft.current = readDraft(surface, messages, submitted.context.values);
       setConflict(null);
-      setSubmitDenial(null);
       submitRequestId.current = null;
       setRefreshed(true);
       if (presentation) {
@@ -138,9 +130,6 @@ export function GenerativePresentationView({
       if (error instanceof ApiCallError && error.code !== null) {
         submitRequestId.current = null;
       }
-      setSubmitDenial(
-        error instanceof ApiCallError && isObservedAccessDenied(error) ? error : null
-      );
       setConflict(error instanceof Error ? error.message : 'The record could not be updated.');
     },
   });

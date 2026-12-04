@@ -269,6 +269,7 @@ describe('GenerativePresentationView', () => {
         'generative-ui.action': action,
       },
     } as unknown as CoreClient;
+    const getPresentation = vi.mocked(client.operations['generative-ui.get']);
     const rendered = render(
       <Providers client={client}>
         <GenerativePresentationView item={ITEM} />
@@ -284,6 +285,8 @@ describe('GenerativePresentationView', () => {
     expect(action.mock.calls[1][0].requestId).toBeTruthy();
     expect(action.mock.calls[1][0].requestId).not.toBe(action.mock.calls[0][0].requestId);
 
+    // The command starts verification; deny that read so the owner remains denied.
+    getPresentation.mockRejectedValueOnce(new ApiCallError(403, 'private read denial'));
     action.mockRejectedValueOnce(new ApiCallError(403, 'private submit denial'));
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
     await waitFor(() =>

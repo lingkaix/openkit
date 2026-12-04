@@ -7,7 +7,7 @@ import {
 import { parseReferenceScope } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
-import { useObservedQuery } from '../../primitives';
+import { isObservedAccessDenied, useObservedQuery } from '../../primitives';
 import { chatKeys, threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
@@ -191,7 +191,7 @@ export function useHumanAttention(workspaceId: string | null) {
 }
 
 /** List product-visible agents for one selected Workspace. */
-export function useAgents(workspaceId: string | null, externalError: Error | null = null) {
+export function useAgents(workspaceId: string | null, refreshError: Error | null = null) {
   const client = useCoreClient();
   return useObservedQuery(
     {
@@ -201,7 +201,11 @@ export function useAgents(workspaceId: string | null, externalError: Error | nul
           .agents,
       enabled: Boolean(workspaceId),
     },
-    { staleAfterMs: 5 * 60_000, externalError }
+    {
+      scope: { kind: 'workspace', workspaceId: workspaceId ?? undefined },
+      staleAfterMs: 5 * 60_000,
+      externalError: isObservedAccessDenied(refreshError) ? null : refreshError,
+    }
   );
 }
 
@@ -220,7 +224,10 @@ export function useWorkspaceWorkers(workspaceId: string | null) {
       enabled: Boolean(workspaceId),
       retry: false,
     },
-    { staleAfterMs: 60_000 }
+    {
+      scope: { kind: 'workspace', workspaceId: workspaceId ?? undefined },
+      staleAfterMs: 60_000,
+    }
   );
 }
 
@@ -242,6 +249,7 @@ export function useAgent(workspaceId: string | null, agentId: string, enabled: b
       retry: false,
     },
     {
+      scope: { kind: 'workspace', workspaceId: workspaceId ?? undefined },
       staleAfterMs: 60_000,
       observedAt: (agent) => agent.health.checkedAt ?? null,
     }

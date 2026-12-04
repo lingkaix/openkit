@@ -1,5 +1,6 @@
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { type CoreClient, createCoreClient } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
@@ -10,6 +11,11 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import {
+  isObservedAccessDenied,
+  markObservedOwnersUnverified,
+  type ObservedCommandScope,
+} from '../primitives';
 import {
   type ConnectionPosture,
   isBusyStatus,
@@ -51,6 +57,103 @@ interface ConnectionFailureContextValue {
 
 const ConnectionFailureContext = createContext<ConnectionFailureContextValue | null>(null);
 
+type OperationDenialMetadata = {
+  readonly mutating: boolean;
+  readonly scope: { readonly kind: string; readonly field?: string };
+  readonly mutationTarget?: { readonly kind: string; readonly field: string };
+};
+
+const operationDenialMetadata = OPERATION_DEFINITIONS as unknown as Record<
+  string,
+  OperationDenialMetadata | undefined
+>;
+
+function workspaceCommandScope(input: unknown, field: string): ObservedCommandScope {
+  if (typeof input === 'object' && input !== null) {
+    const workspaceId = (input as Record<string, unknown>)[field];
+    if (typeof workspaceId === 'string' && workspaceId.length > 0)
+      return { kind: 'workspace', workspaceId };
+  }
+  return { kind: 'all' };
+}
+
+/** Projects a mutating operation's declared affected scope without trusting input shape. */
+function commandScopes(
+  operation: string,
+  input: unknown,
+  status: number
+): readonly ObservedCommandScope[] {
+  // HTTP 401 repudiates the session itself, not one operation-local authority boundary.
+  if (status === 401) return [{ kind: 'all' }];
+  const definition = operationDenialMetadata[operation];
+  if (!definition) return [];
+  const scope = definition.mutationTarget ?? definition.scope;
+  if (scope.kind === 'server') return [{ kind: 'server' }];
+  if (scope.kind === 'user') return [{ kind: 'user' }];
+  if (scope.kind === 'body-workspace' && scope.field)
+    return [workspaceCommandScope(input, scope.field)];
+  if (
+    scope.kind === 'opaque-child-workspace' &&
+    'field' in scope &&
+    typeof scope.field === 'string'
+  )
+    return [workspaceCommandScope(input, scope.field)];
+  return [{ kind: 'all' }];
+}
+
+/** Lazily wraps command methods so transport denial reaches the observed-state owner. */
+function wrapCommandOperations(
+  operations: CoreClient['operations'],
+  queryClient: QueryClient
+): CoreClient['operations'] {
+  const wrapped = new Map<unknown, unknown>();
+  return new Proxy(operations, {
+    get(target, property, receiver) {
+      const method = Reflect.get(target, property, receiver) as unknown;
+      const definition =
+        typeof property === 'string' ? operationDenialMetadata[property] : undefined;
+      if (typeof method !== 'function' || definition?.mutating !== true) return method;
+      if (!wrapped.has(property)) {
+        wrapped.set(property, async (input: unknown, ...options: unknown[]) => {
+          try {
+            return await (method as (value: unknown, ...rest: unknown[]) => Promise<unknown>)(
+              input,
+              ...options
+            );
+          } catch (error) {
+            if (isObservedAccessDenied(error)) {
+              const status = (error as { status: number }).status;
+              markObservedOwnersUnverified(
+                queryClient,
+                commandScopes(String(property), input, status)
+              );
+            }
+            throw error;
+          }
+        });
+      }
+      return wrapped.get(property);
+    },
+  }) as CoreClient['operations'];
+}
+
+/** Lazily scopes only the operations member; unrelated client members remain untouched. */
+function withObservedCommandDenials(client: CoreClient, queryClient: QueryClient): CoreClient {
+  let operations: CoreClient['operations'] | null = null;
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      if (property !== 'operations') return Reflect.get(target, property, receiver);
+      if (!operations) {
+        operations = wrapCommandOperations(
+          Reflect.get(target, property, receiver) as CoreClient['operations'],
+          queryClient
+        );
+      }
+      return operations;
+    },
+  });
+}
+
 let defaultClient: CoreClient | null = null;
 
 /** The process-wide client, created against the dev-proxied `/api` origin. */
@@ -65,6 +168,8 @@ export function getDefaultCoreClient(): CoreClient {
 
 /**
  * Provides the composed Core client and app-wide transport failure posture.
+ * This provider must stay inside `QueryClientProvider` because command denial
+ * verification is owned by that query cache.
  *
  * @param client Composed client used by all descendant data hooks.
  * @param children React descendants that consume the client.
@@ -92,10 +197,15 @@ export function CoreClientProvider({
   const clear = useCallback((owner: object) => {
     setFailure((current) => (current?.owner === owner ? null : current));
   }, []);
+  const queryClient = useQueryClient();
+  const scopedClient = useMemo(
+    () => withObservedCommandDenials(client, queryClient),
+    [client, queryClient]
+  );
   const connectionFailure = useMemo(() => ({ failure, report, clear }), [clear, failure, report]);
 
   return (
-    <CoreClientContext.Provider value={client}>
+    <CoreClientContext.Provider value={scopedClient}>
       <ConnectionFailureContext.Provider value={connectionFailure}>
         {children}
       </ConnectionFailureContext.Provider>
