@@ -2955,3 +2955,34 @@ export function commitRepairReservationStep(
   });
   return allowed ? { state: 'reserved-now', reservation } : { state: 'refused', reason: 'budget' };
 }
+
+/** Reconstructs the original writable tuple for an exact retained occurrence after Boot. */
+export function readRetainedExecutionJournalIntent(
+  db: CoreDb | WorkspaceDb,
+  ref: ExecutionStepRef
+): ExecutionJournalIntent {
+  const { root, row, control, invocation, span } = storedStep(db, ref);
+  return {
+    execution: {
+      ref: root.ref,
+      definitionVersion: root.definitionVersion,
+      workId: root.workId,
+      fingerprint: root.fingerprint,
+      exclusionRefs: root.exclusionRefs,
+      span: { ...root.span, endTimeUnixNano: null },
+    },
+    stepId: ref.stepId,
+    parentStepId: row.parent_step_id,
+    control,
+    carriage: invocation.carriage,
+    parent: invocation.parent,
+    inspectedStep:
+      row.inspected_step_id && row.inspected_execution_id
+        ? {
+            execution: { owner: ref.execution.owner, executionId: row.inspected_execution_id },
+            stepId: row.inspected_step_id,
+          }
+        : null,
+    span: { ...span, endTimeUnixNano: null },
+  };
+}

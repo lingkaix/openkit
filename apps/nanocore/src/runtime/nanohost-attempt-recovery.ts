@@ -59,6 +59,7 @@ import {
   isNanoHostAttemptReconnectEligible,
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
+import { readCreateOccurrence } from './nanohost-create-journal.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -325,7 +326,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
   const recovery = input.admittedNanoHostRecovery;
   const now = input.now ?? (() => new Date().toISOString());
   const timestamp = now();
-  for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
+  for (let attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
     if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
     if (!attempt.operationId || attempt.backendId !== input.executionBackend.id) continue;
     if (attempt.terminalCause === 'sandbox-release-refusal') continue;
@@ -342,6 +343,18 @@ export async function classifyNanoHostAttemptsAfterRestart(
       ) {
         await recoverUndeliveredRefusalSuccessor(input, admitted, attempt, true);
         continue;
+      }
+      if (attempt.deadline === null && attempt.phase === 'open') {
+        const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+        try {
+          if (readCreateOccurrence(workspace, attempt))
+            attempt = await markSchedulerExecutionAttemptClosing(coreDb, {
+              attemptId: attempt.attemptId,
+              cause: 'restart-native-recovery',
+            });
+        } finally {
+          workspace.sqlite.close();
+        }
       }
       if (
         admitted.restorePreparationResult &&

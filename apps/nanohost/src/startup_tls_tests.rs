@@ -22,7 +22,7 @@ async fn initial_tls_rejection_exports_epoch_creation_failure() {
     let root = peer.root.join("startup");
     let failure = tokio::time::timeout(
         Duration::from_secs(5),
-        crate::run_sessions(
+        crate::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -97,7 +97,7 @@ async fn initial_tls_io_close_retries_until_authenticated_readiness() {
             .await
             .unwrap();
     };
-    let host = crate::run_sessions(
+    let host = crate::run_sessions_fixture(
         inputs,
         coordinator,
         None,

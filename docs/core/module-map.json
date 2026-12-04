@@ -370,6 +370,12 @@
           "kind": "function",
           "path": "apps/nanocore/src/runtime/scheduler-dispatch-service.ts",
           "line": 52
+        },
+        {
+          "name": "writeWorkerBackendCleanupRecovery",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
+          "line": 1068
         }
       ]
     },
@@ -383,6 +389,7 @@
         "Active Policy quarantine statements"
       ],
       "pathGlobs": [
+        "apps/nanocore/src/runtime/turn-executor-factory.ts",
         "apps/nanocore/src/administrator-cleanup-operations.ts",
         "apps/nanocore/src/runtime/administrator-cleanup-view.ts",
         "apps/nanocore/src/runtime/execution-journal.ts",
@@ -403,7 +410,9 @@
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/control-store-worker-client.ts",
         "apps/nanocore/src/storage/work-observation-recovery.ts",
-        "apps/nanocore/src/storage/schema/execution-journal.ts"
+        "apps/nanocore/src/storage/schema/execution-journal.ts",
+        "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+        "apps/nanocore/src/runtime/nanohost-create-journal.ts"
       ],
       "publicEntryPoints": [
         {
@@ -441,6 +450,24 @@
           "kind": "function",
           "path": "apps/nanocore/src/bootstrap/lock.ts",
           "line": 93
+        },
+        {
+          "name": "bindCreateReceiptRecovery",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+          "line": 585
+        },
+        {
+          "name": "readCreateOccurrence",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-create-journal.ts",
+          "line": 12
+        },
+        {
+          "name": "readCreateSettlementDecision",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-create-journal.ts",
+          "line": 122
         }
       ]
     },
@@ -579,14 +606,15 @@
         "apps/nanocore/src/storage/schema/nanohost-transport-tokens.ts",
         "apps/nanocore/src/storage/schema/vault-*.ts",
         "apps/nanocore/src/storage/schema/worker-image-settlements.ts",
-        "apps/nanocore/src/bootstrap/vault.ts"
+        "apps/nanocore/src/bootstrap/vault.ts",
+        "apps/nanocore/src/runtime/nanohost-create-receipt.ts"
       ],
       "publicEntryPoints": [
         {
           "name": "createProductionNanoHostSessionDispatch",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
-          "line": 738
+          "line": 751
         },
         {
           "name": "registerNanoHostTransportAdmissionRoutes",
@@ -647,13 +675,19 @@
           "kind": "function",
           "path": "apps/nanocore/src/vault/vault-references.ts",
           "line": 94
+        },
+        {
+          "name": "liveCreateReceiptOutcome",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-create-receipt.ts",
+          "line": 88
         }
       ]
     },
     {
       "id": "M8",
       "name": "HostEpochRuntime",
-      "ownedObjects": [],
+      "ownedObjects": ["NanoHost Sandbox Create receipts"],
       "pathGlobs": ["apps/nanohost/src/**/*.rs"],
       "publicEntryPoints": [
         {
@@ -666,13 +700,19 @@
           "name": "create_sandbox",
           "kind": "function",
           "path": "apps/nanohost/src/epoch_coordinator.rs",
-          "line": 2762
+          "line": 2776
         },
         {
           "name": "execute_lifecycle_effect",
           "kind": "function",
           "path": "apps/nanohost/src/epoch_coordinator.rs",
-          "line": 2901
+          "line": 2915
+        },
+        {
+          "name": "ReceiptStore",
+          "kind": "class",
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "line": 116
         }
       ]
     },
@@ -721,6 +761,12 @@
           "kind": "function",
           "path": "apps/nanocore/src/test-support/nanohost-owner.ts",
           "line": 66
+        },
+        {
+          "name": "createStockNanoHostPeer",
+          "kind": "function",
+          "path": "apps/nanocore/src/test-support/stock-nanohost-peer.ts",
+          "line": 36
         }
       ]
     },

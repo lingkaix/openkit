@@ -153,6 +153,8 @@ A malformed `reference.import` file-data entry with a valid request identity fai
 
 Native admission sends and verifies `x-openkit-nanohost-transport-revision` from the same source JSON that Core imports. A missing or different request revision, a typed Core mismatch, or a missing or different success echo produces `nanohost_protocol_mismatch` before readiness or effects. The build embeds that one value; there is no runtime setting or version negotiation. See the [transport owner](../../docs/specs/20260802-nanohost_runtime_and_transport.md#one-authoritative-transport-connection) for its bump rule.
 
+Revision 3 readiness attests the private Create receipt store. NanoHost commits a keyed admission before preparing a Sandbox and commits its compact decision before replying. Reconnect reads or retires keys on the receipt paths. The Host keeps the fixed store across Runtime Epoch rebuild. See [Sandbox Create Receipt Store](../../docs/specs/20260802-nanohost_runtime_and_transport.md#sandbox-create-receipt-store).
+
 ## Commands
 
 The native TLS transport offers only `h2` with both trust sources. Fresh roots, connection startup, TLS/HTTP2 admission, and the complete readiness acknowledgement share the Epoch owner's 120-second deadline, capped by any remaining rebuild deadline. A ready session has no startup timer. Each successor connection attempt gets one deadline, while an outage preserves the already admitted healthy Epoch.

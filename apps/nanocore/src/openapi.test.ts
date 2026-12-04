@@ -57,6 +57,7 @@ const NON_APP_API_ROUTE_PATTERNS = [
   /^\/api\/worker-capabilities(?:\/|$)/,
   /^\/api\/channels\/discord\/interactions$/,
   /^\/api\/nanohost\/transport\/session\/admit$/,
+  /^\/api\/nanohost\/transport\/receipts\/(?:poll|report)$/,
   /^\/api\/nanohost\/transport\/effects\/(?:sandbox\.(?:create|delete)|storage\.(?:inspect|purge)|bridge\.(?:open|close)|image\.(?:acquire|build|inspect)|file\.export|reference\.import|workspace\.collect)(?:\/result)?$/,
   /^\/api\/workspaces(?:\/|$)/,
   /^\/api\/approvals(?:\/|$)/,

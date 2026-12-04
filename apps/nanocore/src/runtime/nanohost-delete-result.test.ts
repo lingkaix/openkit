@@ -169,7 +169,10 @@ async function createFixture() {
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
     expect(
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: 'b'.repeat(64),
+      })
     ).toEqual({ status: 204, body: '' });
   };
   await boot();
@@ -254,7 +257,12 @@ async function createFixture() {
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
-      expect(await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).toEqual({
+      expect(
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch,
+          receiptStoreId: 'b'.repeat(64),
+        })
+      ).toEqual({
         status: 204,
         body: '',
       });

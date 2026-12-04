@@ -200,6 +200,10 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
+import {
   createTestUserDb,
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
@@ -507,23 +511,7 @@ function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
 
 /** Returns the exact host-proved storage attachment for one sandbox.create fixture. */
 function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
-  const storage = request.input.storage as {
-    readonly attachmentGeneration: number;
-    readonly layoutDigest: string;
-    readonly scopeDigest: string;
-    readonly storageRef: string;
-    readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
-  };
-  return {
-    sandboxId: request.input.sandboxId,
-    state: 'created',
-    note: 'ignored',
-    storage: {
-      ...storage,
-      note: 'ignored',
-      targets: storage.targets.map((target) => ({ ...target, initialized: true, note: 'ignored' })),
-    },
-  };
+  return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
 }
 
 /** Inserts one active human user used by factory storage fixtures. */
@@ -1847,7 +1835,12 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -1925,7 +1918,9 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.result(physical, 'sandbox.create', {
         failureCode: 'effect_failed',
+        outcomeDigest: `sha256:${'a'.repeat(64)}`,
         requestId: sandboxCreate.requestId,
+        storageEvidence: { kind: 'unusable' },
       });
       await expect(pendingSandbox).rejects.toMatchObject({
         message: 'NanoHost effect failed: effect_failed.',
@@ -1981,7 +1976,12 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget(runtimeTarget)
       );
 
@@ -6755,7 +6755,12 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb })
         );
         // Project an already observed producer request; never re-run its completed private owner hooks.
@@ -15406,7 +15411,12 @@ describe('createConfiguredTurnExecutor', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget(target)
         );
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -25003,7 +25013,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: anchor.originPhysicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb: f.coreDb })
         );
       }
@@ -25220,7 +25235,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await dispatch.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: anchor.originPhysicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget({ ...target, coreDb: currentDb })
       );
       const waitingEffects = vi.spyOn(dispatch, 'effect');
@@ -25432,7 +25452,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         listener = routes();
         await dispatch.readiness!(
           physical!,
-          Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: anchor.originPhysicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({ ...target, coreDb: currentDb })
         );
         const contacts = vi.spyOn(dispatch, 'effect');
@@ -25574,7 +25599,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       listener = routes();
       await reopened.readiness!(
         physical!,
-        Buffer.from(JSON.stringify({ physicalEpoch: anchor.originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: anchor.originPhysicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         admittedReadinessTarget({ ...target, coreDb: cold })
       );
       await expect(reopened.result(physical!, 'bridge.close', result)).resolves.toBeUndefined();
@@ -29034,7 +29064,12 @@ describe('inert initial private Login exchange through the concrete backend sess
                 throw new Error('The actual private Login path is unavailable.');
               await dispatch.readiness(
                 physical,
-                Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+                Buffer.from(
+                  JSON.stringify({
+                    physicalEpoch: target.physicalEpoch,
+                    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+                  })
+                ),
                 admittedReadinessTarget({
                   coreDb,
                   targetId: target.targetId,
@@ -29272,7 +29307,12 @@ describe('inert initial private Login exchange through the concrete backend sess
         });
         await dispatch.readiness(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: target.physicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           admittedReadinessTarget({
             coreDb,
             targetId: target.targetId,
@@ -30287,7 +30327,12 @@ describe('inert initial private Login exchange through the concrete backend sess
               gateway: native.workerControlGateway, runtime: native.runtime,
             }));
             await successorDispatch.readiness!(physical,
-              Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })), admittedReadinessTarget({
+              Buffer.from(
+                JSON.stringify({
+                  physicalEpoch: target.physicalEpoch,
+                  receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+                })
+              ), admittedReadinessTarget({
                 coreDb, targetId: target.targetId, deploymentId: target.deploymentId,
                 identityId: target.identityId,
               }));
@@ -32118,7 +32163,12 @@ it('fences same-account Login replacement until the actual shared survivor settl
     });
     await dispatch.readiness(
       physical,
-      Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: target.physicalEpoch,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ),
       admittedReadinessTarget({
         coreDb,
         targetId: target.targetId,

@@ -205,6 +205,14 @@ Unreadable, unsupported, or contradictory Workspace SQLite authority, missing re
 - `apps/nanocore/src/security/`
 - `apps/nanocore/src/test-support/`
 
+## Sandbox Create Outbox And Consumption
+
+The Workspace execution journal commits the original Create intent and request ID before the exact Volume reservation and before the scheduler permits delivery. Live and recovery results settle the original occurrence once. If the original step is already ended as unknown, the journal retains it and links its consumption evidence. Core records the verified historical outcome digest independently of the current placement. A retired Host key requires exact retained Core settlement or governed resolution. Missing or conflicting evidence keeps the original exclusions.
+
+Before writing attachment or availability, the Volume owner reconstructs the canonical candidate from the exact retained generation, including inactive targets, and checks the Host digest. A mismatch retains historical settlement and leaves the Volume fenced for its S5/P4 exit. Retry at an advanced generation leaves that generation untouched. A distinct physical Epoch permits no activation of an attachment from the old Epoch.
+
+A proved pre-grant failure can resume after the Volume release or failed-step commit. Boot verifies original attempt and journal evidence and the released generation or the later owner's generation. The C4b branch preserves its original exclusions until the exact applied original-Epoch fence and covering release permit closure in that order. Pending covering release remains an S5 dependency. Core acknowledges receipt retirement only after the exact attempt, journal, Volume, backend session and Workspace barriers establish closure.
+
 ## Implementation Gaps
 
 - Cross-owner command settlement and kernel input proof - The v0.2.0 receipt protocol, input obligations, work-owner publication gate and scoped release qualification await implementation - #947, #767

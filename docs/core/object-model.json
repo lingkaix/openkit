@@ -656,7 +656,8 @@
             "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
             "lineStart": 767,
             "lineEnd": 803
-          }
+          },
+          "note": "S3 holds the original Create attempt and backend anchor across a successor Epoch. An exact applied fence and recorded attempt fence do not release an O28 claim or close the attempt. S5 resumes the same attempt through M5 and the exact M6 covering release."
         },
         {
           "id": "contradictory-final-proof",
@@ -1819,6 +1820,28 @@
               "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
               "lineStart": 76,
               "lineEnd": 89
+            }
+          ]
+        },
+        {
+          "id": "create-receipt-store-pin",
+          "fields": ["receiptStoreId"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "pin authenticated receipt store on readiness",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 369,
+                "lineEnd": 369
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 369,
+              "lineEnd": 369
             }
           ]
         }
@@ -3484,7 +3507,7 @@
             "lineStart": 710,
             "lineEnd": 718
           },
-          "note": "selection refuses unknown storage; when no exact matching attachment and intact inspection exist, this v1 found no ordinary exit"
+          "note": "S3 retains the affected original generation. S5/P4 owns the scheduled exact release and storage availability decision."
         },
         {
           "id": "purge-pending-awaiting-outcome",
@@ -3861,6 +3884,232 @@
             "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
             "lineStart": 48,
             "lineEnd": 49
+          }
+        }
+      ]
+    },
+    {
+      "name": "control_executions & control_execution_steps",
+      "concept": "Sandbox Create outbox and linked consumption",
+      "store": {
+        "kind": "Workspace SQLite tables",
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/execution-journal.ts",
+          "lineStart": 1377,
+          "lineEnd": 1377
+        }
+      },
+      "identity": {
+        "key": "Workspace journal root and Create request ID under the original attempt",
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+          "lineStart": 5863,
+          "lineEnd": 5893
+        },
+        "mintedBy": [
+          {
+            "module": "M5",
+            "operation": "commit original Create before reservation",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+              "lineStart": 5863,
+              "lineEnd": 5893
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "create-outbox-outcome",
+          "fields": ["requestId", "state", "outcomeDigest"],
+          "writers": [
+            {
+              "module": "M5",
+              "operation": "settle the original journal and linked receipt",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-journal.ts",
+                "lineStart": 1377,
+                "lineEnd": 1377
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 166,
+              "lineEnd": 226
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["intent", "completed", "failed", "unknown"],
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+          "lineStart": 166,
+          "lineEnd": 226
+        },
+        "transitions": [
+          {
+            "from": "intent",
+            "to": "completed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 177,
+              "lineEnd": 226
+            }
+          },
+          {
+            "from": "intent",
+            "to": "failed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 177,
+              "lineEnd": 226
+            }
+          },
+          {
+            "from": "intent",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 435,
+              "lineEnd": 473
+            }
+          }
+        ]
+      },
+      "holds": [],
+      "links": [
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["attemptId"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+            "lineStart": 5875,
+            "lineEnd": 5887
+          }
+        },
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["storageRef", "attachmentGeneration"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+            "lineStart": 5882,
+            "lineEnd": 5893
+          }
+        }
+      ]
+    },
+    {
+      "name": "NanoHost Sandbox Create receipts",
+      "concept": "Host-local keyed Create admission and outcome",
+      "store": {
+        "kind": "Host receipt files",
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 116,
+          "lineEnd": 116
+        }
+      },
+      "identity": {
+        "key": "requestId under pinned enrolled Host store instance",
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 247,
+          "lineEnd": 247
+        },
+        "mintedBy": [
+          {
+            "module": "M8",
+            "operation": "admit exact canonical Create",
+            "citation": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 247,
+              "lineEnd": 247
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "create-physical-outcome",
+          "fields": ["outcome", "outcomeDigest", "storageEvidence"],
+          "writers": [
+            {
+              "module": "M8",
+              "operation": "settle before reply",
+              "citation": {
+                "path": "apps/nanohost/src/receipt_store.rs",
+                "lineStart": 297,
+                "lineEnd": 297
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 116,
+              "lineEnd": 116
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["admitted", "settled", "retired"],
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 116,
+          "lineEnd": 116
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "admitted",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 247,
+              "lineEnd": 247
+            }
+          },
+          {
+            "from": "admitted",
+            "to": "settled",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 297,
+              "lineEnd": 297
+            }
+          },
+          {
+            "from": "settled",
+            "to": "retired",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 374,
+              "lineEnd": 374
+            }
+          }
+        ]
+      },
+      "holds": [],
+      "links": [
+        {
+          "to": "nanohost_runtime_targets",
+          "fields": ["receiptStoreId"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+            "lineStart": 369,
+            "lineEnd": 369
+          }
+        },
+        {
+          "to": "control_executions & control_execution_steps",
+          "fields": ["requestId", "outcomeDigest"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+            "lineStart": 166,
+            "lineEnd": 226
           }
         }
       ]

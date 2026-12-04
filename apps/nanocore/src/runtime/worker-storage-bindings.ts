@@ -215,13 +215,13 @@ export async function createAndReserveWorkerStorageAttachment(
   input: Omit<
     Parameters<typeof reserveWorkerStorageAttachment>[1],
     'storageRef' | 'expectedRevision'
-  > & { readonly deploymentId: string },
+  > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const storageRef = allocateEntityId('wst');
+  const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(
     { storageRef, workspaceId: snapshot.workspaceId, contributors: [], attachmentGeneration: 0 },
@@ -285,6 +285,7 @@ export async function activateWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef: string;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
     readonly targets: readonly WorkerStorageTarget[];
   },
   owner?: AdmittedWorkerStorageAttachment
@@ -341,10 +342,16 @@ export async function releaseWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
+    readonly initializedTargets?: readonly WorkerStorageTarget[];
   },
   admitted?: WriteNanoHostStorageRelease
 ): Promise<WorkerStorageBinding> {
-  const snapshot = structuredClone(input);
+  const { initializedTargets, ...facts } = input;
+  const snapshot = {
+    ...structuredClone(facts),
+    ...(initializedTargets ? { initializedTargets: structuredClone([...initializedTargets]) } : {}),
+  };
   if (admitted) {
     // Missing cleanup proof already refuses carriage, before the Native writer can report it.
     if (!snapshot.cleanupProved)

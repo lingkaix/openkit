@@ -34,6 +34,8 @@ This document does not own product behavior, object lifecycle, wire contracts, s
 | N12 SharedProductUtilities | Shared product utilities outside the convergence kernel modules. | None. |
 
 The JSON uses the object-map row names exactly rather than the shorter conceptual C1 nouns. N1-N12 are current non-kernel product-area projections derived from the existing top-level source layout; they are not target deep modules.
+M5 supplies Create lookup selection, receipt consumption and retirement proof through its existing journal and recovery owners. M4 owns attempt and backend-session facts. M6 owns the exact Volume generation and storage transition. M7 carries the lookup and pins the store on the RuntimeTarget. M8 owns receipt file admission, settlement and retirement. M9 exercises the fixed Create carriage with an in-memory Host peer.
+
 ## Public Entry Points
 
 The JSON projection lists each entry-point name, kind, path, and line. The checker validates that each cited file exists and that each cited line is inside that file. A file containing one listed public entry point is treated as a public entry-point file for dependency counting.
@@ -80,7 +82,7 @@ The current projection intentionally retains these overlaps because the inspecte
 | `apps/nanocore/src/lib/store.ts` | M2, M3, N12 |
 | `apps/nanocore/src/policy/test-support/e10-agent-fixture.ts` | M9, N10 |
 | `apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts` | M3, M4, M5 |
-| `apps/nanocore/src/runtime/turn-executor-factory.ts` | M3, M4, M6, M7 |
+| `apps/nanocore/src/runtime/turn-executor-factory.ts` | M3, M4, M5, M6, M7 |
 | `apps/nanocore/src/runtime/worker-governance-turn-executor.ts` | M3, M4, M6 |
 | `apps/nanocore/src/storage/control-store-recovery.ts` | M2, M3, M5 |
 | `apps/nanocore/src/storage/control-store-worker-client.ts` | M1, M2, M3, M4, M5, M6, M7 |

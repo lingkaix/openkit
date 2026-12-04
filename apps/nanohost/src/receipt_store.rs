@@ -1,0 +1,783 @@
+//! NanoHost's durable admission and outcome evidence for one keyed Sandbox Create.
+
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::credential_slots::CredentialSelectionContext;
+
+const ROOT: &str = "/var/lib/openkit/nanohost-receipts";
+const IDENTITY: &str = ".store-identity.json";
+const MAX_RECEIPT_BYTES: usize = 16 * 1024;
+const RETAINED_PAGE_SIZE: usize = 64;
+const RESERVED_OUTCOME_BYTES: usize = 192;
+
+/// Storage evidence for a definite Create failure.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum StorageEvidence {
+    NotTouched,
+    PriorAvailable,
+    DetachedAvailable,
+    Unusable,
+}
+
+/// Fixed-size decision; the digest covers the complete canonical observed outcome.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum CreateOutcome {
+    Created {
+        outcome_digest: String,
+    },
+    EffectFailed {
+        storage_evidence: StorageEvidence,
+        outcome_digest: String,
+    },
+}
+
+impl CreateOutcome {
+    /// Projects the same compact decision used by keyed lookup.
+    pub(crate) fn live_result(&self) -> Value {
+        match self {
+            Self::Created { outcome_digest } => {
+                json!({"state": "created", "outcomeDigest": outcome_digest})
+            }
+            Self::EffectFailed {
+                storage_evidence,
+                outcome_digest,
+            } => json!({
+                "failureCode": "effect_failed",
+                "storageEvidence": storage_evidence,
+                "outcomeDigest": outcome_digest
+            }),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Created { outcome_digest } | Self::EffectFailed { outcome_digest, .. } => {
+                outcome_digest.strip_prefix("sha256:").is_some_and(hex_id)
+            }
+        }
+    }
+}
+
+/// Minimal retained Host commitment for one command, excluding its launch inputs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReceiptRecord {
+    schema_version: u32,
+    request_id: String,
+    operation: String,
+    attempt_id: String,
+    identity_id: String,
+    deployment_id: String,
+    origin_physical_epoch: String,
+    sandbox_id: String,
+    storage_ref: String,
+    attachment_generation: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    outcome: Option<CreateOutcome>,
+    extensions: serde_json::Map<String, Value>,
+}
+
+/// Admission either authorizes a first effect or returns an already settled decision.
+pub(crate) enum CreateAdmission {
+    First,
+    Replay(CreateOutcome),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoreIdentity {
+    schema_version: u32,
+    identity_id: String,
+    deployment_id: String,
+    store_instance_id: String,
+    current_physical_epoch: String,
+    last_readiness_generation: u64,
+    retired_in_current_epoch: BTreeSet<String>,
+}
+
+/// The sole writer holds the root lock for the lifetime of the NanoHost process.
+pub(crate) struct ReceiptStore {
+    root: PathBuf,
+    directory: File,
+    _lock: File,
+    identity: StoreIdentity,
+}
+
+impl ReceiptStore {
+    /// Opens the fixed Host directory, allowing a new identity only before any retained history.
+    pub(crate) fn open_fixed(
+        context: &CredentialSelectionContext,
+        rebuild_marker: &Path,
+        epoch: &str,
+    ) -> io::Result<Self> {
+        Self::open(
+            Path::new(ROOT),
+            Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT),
+            rebuild_marker,
+            context,
+            epoch,
+        )
+    }
+
+    pub(crate) fn open(
+        root: &Path,
+        volume_root: &Path,
+        rebuild_marker: &Path,
+        context: &CredentialSelectionContext,
+        epoch: &str,
+    ) -> io::Result<Self> {
+        if !hex_id(epoch) {
+            return Err(invalid());
+        }
+        match DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => File::open(root.parent().ok_or_else(invalid)?)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)?;
+        check_mode(&directory, 0o700, true)?;
+        directory.sync_all()?;
+        let fresh_lock = is_missing(&root.join(".lock"))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join(".lock"))?;
+        check_mode(&lock, 0o600, false)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = match read_json::<StoreIdentity>(&root.join(IDENTITY), None) {
+            Ok(identity)
+                if identity.schema_version == 1
+                    && identity.identity_id == context.identity_id
+                    && identity.deployment_id == context.deployment_id
+                    && hex_id(&identity.store_instance_id)
+                    && hex_id(&identity.current_physical_epoch)
+                    && identity
+                        .retired_in_current_epoch
+                        .iter()
+                        .all(|key| hex_id(key)) =>
+            {
+                identity
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !fresh_lock
+                    || !is_missing(rebuild_marker)?
+                    || !directory_empty_or_missing(volume_root)?
+                    || fs::read_dir(root)?
+                        .any(|entry| entry.is_err() || entry.unwrap().file_name() != ".lock")
+                {
+                    return Err(invalid());
+                }
+                let mut bytes = [0; 32];
+                SystemRandom::new()
+                    .fill(&mut bytes)
+                    .map_err(|_| invalid())?;
+                StoreIdentity {
+                    schema_version: 1,
+                    identity_id: context.identity_id.clone(),
+                    deployment_id: context.deployment_id.clone(),
+                    store_instance_id: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    current_physical_epoch: epoch.to_owned(),
+                    last_readiness_generation: 0,
+                    retired_in_current_epoch: BTreeSet::new(),
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        let mut store = Self {
+            root: root.to_owned(),
+            directory,
+            _lock: lock,
+            identity,
+        };
+        if is_missing(&root.join(IDENTITY))? {
+            store.write_identity(store.identity.clone())?;
+        } else if store.identity.current_physical_epoch != epoch {
+            store.check_identity()?;
+            let mut next = store.identity.clone();
+            next.current_physical_epoch = epoch.to_owned();
+            next.retired_in_current_epoch.clear();
+            store.write_identity(next)?;
+        }
+        Ok(store)
+    }
+
+    /// Returns the store pin for authenticated readiness.
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.identity.store_instance_id
+    }
+
+    /// Advances the attestation only after Core acknowledged this readiness.
+    pub(crate) fn record_readiness(&mut self, generation: u64) -> io::Result<()> {
+        self.check_identity()?;
+        if generation < self.identity.last_readiness_generation {
+            return Err(invalid());
+        }
+        let mut next = self.identity.clone();
+        next.last_readiness_generation = generation;
+        self.write_identity(next)
+    }
+
+    /// Checks original command identity and commits admission before any local effect.
+    pub(crate) fn admit(
+        &mut self,
+        request_id: &str,
+        origin_epoch: &str,
+        input: &Value,
+    ) -> io::Result<CreateAdmission> {
+        self.check_identity()?;
+        if origin_epoch != self.identity.current_physical_epoch
+            || !hex_id(request_id)
+            || create_request_id(input).as_deref() != Some(request_id)
+            || self.identity.retired_in_current_epoch.contains(request_id)
+            || !is_missing(&self.staging_path(request_id))?
+        {
+            return Err(invalid());
+        }
+        let record = ReceiptRecord {
+            schema_version: 1,
+            request_id: request_id.to_owned(),
+            operation: "sandbox.create".to_owned(),
+            attempt_id: required_id(input, "leaseId")?.to_owned(),
+            identity_id: self.identity.identity_id.clone(),
+            deployment_id: self.identity.deployment_id.clone(),
+            origin_physical_epoch: origin_epoch.to_owned(),
+            sandbox_id: required_id(input, "sandboxId")?.to_owned(),
+            storage_ref: required_id(&input["storage"], "storageRef")?.to_owned(),
+            attachment_generation: input["storage"]["attachmentGeneration"]
+                .as_u64()
+                .filter(|value| (1..=9_007_199_254_740_991).contains(value))
+                .ok_or_else(invalid)?,
+            outcome: None,
+            extensions: serde_json::Map::new(),
+        };
+        match self.read_record(request_id) {
+            Ok(mut previous) => {
+                let outcome = previous.outcome.take().ok_or_else(invalid)?;
+                previous.extensions.clear();
+                if previous != record {
+                    return Err(invalid());
+                }
+                Ok(CreateAdmission::Replay(outcome))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.write_record(&record)?;
+                Ok(CreateAdmission::First)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Persists a proved outcome before the caller can publish it on any connection.
+    pub(crate) fn settle(&self, request_id: &str, outcome: CreateOutcome) -> io::Result<()> {
+        self.check_identity()?;
+        let mut record = self.read_record(request_id)?;
+        if record.origin_physical_epoch != self.identity.current_physical_epoch
+            || record.outcome.is_some()
+            || !outcome.is_valid()
+        {
+            return Err(invalid());
+        }
+        record.outcome = Some(outcome);
+        self.write_record(&record)
+    }
+
+    /// Forms one bounded attestation with a closed disposition for each requested key.
+    pub(crate) fn report(&self, request_ids: &[String]) -> Value {
+        let intact = self.check_identity().is_ok();
+        let reports: Vec<_> = request_ids
+            .iter()
+            .map(|key| {
+                let (status, record) = if intact {
+                    self.lookup(key)
+                } else {
+                    ("unknown", None)
+                };
+                json!({"requestId": key, "status": status, "record": record})
+            })
+            .collect();
+        json!({
+            "schemaVersion": 1,
+            "storeInstanceId": self.identity.store_instance_id,
+            "currentPhysicalEpoch": self.identity.current_physical_epoch,
+            "lastReadinessGeneration": self.identity.last_readiness_generation,
+            "reports": reports
+        })
+    }
+
+    fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
+        if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
+            return ("unknown", None);
+        }
+        if self.identity.retired_in_current_epoch.contains(key) {
+            return ("retired", None);
+        }
+        match self.read_record(key) {
+            Ok(record) if record.outcome.is_some() => ("settled", Some(record)),
+            Ok(record) => ("admitted", Some(record)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ("absent", None),
+            Err(_) => ("unknown", None),
+        }
+    }
+
+    /// Advances a wrapping ASCII cursor without letting unreadable or retained keys starve later keys.
+    pub(crate) fn retained_page(&self, cursor: &mut Option<String>) -> io::Result<Vec<Value>> {
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".json"))
+                && hex_id(key)
+            {
+                keys.push(key.to_owned());
+            }
+        }
+        keys.sort_unstable();
+        let start = cursor
+            .as_ref()
+            .map_or(0, |previous| keys.partition_point(|key| key <= previous));
+        let start = if start == keys.len() { 0 } else { start };
+        let end = (start + RETAINED_PAGE_SIZE).min(keys.len());
+        *cursor = (end < keys.len()).then(|| keys[end - 1].clone());
+        Ok(keys[start..end]
+            .iter()
+            .filter_map(|key| self.read_record(key).ok())
+            .map(|record| json!({"requestId": record.request_id, "attemptId": record.attempt_id}))
+            .collect())
+    }
+
+    /// Retires a verified current-Epoch key before unlinking its receipt.
+    pub(crate) fn ack(&mut self, key: &str) -> io::Result<()> {
+        self.check_identity()?;
+        if !hex_id(key) || !is_missing(&self.staging_path(key))? {
+            return Err(invalid());
+        }
+        let record = match self.read_record(key) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if record.origin_physical_epoch == self.identity.current_physical_epoch
+            && !self.identity.retired_in_current_epoch.contains(key)
+        {
+            let mut next = self.identity.clone();
+            next.retired_in_current_epoch.insert(key.to_owned());
+            self.write_identity(next)?;
+        }
+        fs::remove_file(self.record_path(key))?;
+        self.directory.sync_all()
+    }
+
+    fn check_identity(&self) -> io::Result<()> {
+        if !is_missing(&self.root.join(".store-identity.tmp"))?
+            || read_json::<StoreIdentity>(&self.root.join(IDENTITY), None)? != self.identity
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn read_record(&self, key: &str) -> io::Result<ReceiptRecord> {
+        let record: ReceiptRecord = read_json(&self.record_path(key), Some(MAX_RECEIPT_BYTES))?;
+        if record.schema_version != 1
+            || record.request_id != key
+            || record.operation != "sandbox.create"
+            || record.identity_id != self.identity.identity_id
+            || record.deployment_id != self.identity.deployment_id
+            || !hex_id(&record.origin_physical_epoch)
+            || !valid_id(&record.attempt_id)
+            || !valid_id(&record.sandbox_id)
+            || !valid_id(&record.storage_ref)
+            || !(1..=9_007_199_254_740_991).contains(&record.attachment_generation)
+            || record
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| !outcome.is_valid())
+        {
+            return Err(invalid());
+        }
+        Ok(record)
+    }
+
+    fn record_path(&self, key: &str) -> PathBuf {
+        self.root.join(format!("{key}.json"))
+    }
+
+    fn staging_path(&self, key: &str) -> PathBuf {
+        self.root.join(format!(".{key}.tmp"))
+    }
+
+    fn write_record(&self, record: &ReceiptRecord) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+        if record.outcome.is_none() {
+            bytes.resize(bytes.len() + RESERVED_OUTCOME_BYTES, b' ');
+        }
+        if bytes.len() > MAX_RECEIPT_BYTES {
+            return Err(invalid());
+        }
+        self.write_atomic(
+            &self.staging_path(&record.request_id),
+            &self.record_path(&record.request_id),
+            &bytes,
+        )
+    }
+
+    fn write_identity(&mut self, identity: StoreIdentity) -> io::Result<()> {
+        self.write_atomic(
+            &self.root.join(".store-identity.tmp"),
+            &self.root.join(IDENTITY),
+            &serde_json::to_vec(&identity).map_err(io::Error::other)?,
+        )?;
+        self.identity = identity;
+        Ok(())
+    }
+
+    fn write_atomic(&self, temporary: &Path, destination: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(temporary, destination)?;
+        self.directory.sync_all()
+    }
+}
+
+/// Recreates Core's complete canonical command hash from the private carriage.
+pub(crate) fn create_request_id(input: &Value) -> Option<String> {
+    let identity = |name| input.get(name)?.as_str();
+    Some(canonical_hash(&json!({
+        "backendSessionId": identity("backendSessionId")?,
+        "input": input,
+        "leaseId": identity("leaseId")?,
+        "operation": "sandbox.create",
+        "packageSnapshotId": identity("packageSnapshotId")?,
+    })))
+}
+
+/// Hashes a complete canonical JSON outcome without storing its unbounded target array.
+pub(crate) fn outcome_digest(value: &Value) -> String {
+    format!("sha256:{}", canonical_hash(value))
+}
+
+fn canonical_hash(value: &Value) -> String {
+    let mut json = String::new();
+    canonical_json(value, &mut json);
+    format!("{:x}", Sha256::digest(json.as_bytes()))
+}
+
+fn canonical_json(value: &Value, output: &mut String) {
+    match value {
+        Value::Object(object) => {
+            output.push('{');
+            let mut entries: Vec<_> = object.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).expect("JSON string"));
+                output.push(':');
+                canonical_json(value, output);
+            }
+            output.push('}');
+        }
+        Value::Array(items) => {
+            output.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                canonical_json(item, output);
+            }
+            output.push(']');
+        }
+        value => output.push_str(&value.to_string()),
+    }
+}
+
+/// NanoHost effect identities and digests use unprefixed lowercase SHA-256.
+pub(crate) fn hex_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or_else(invalid)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "NanoHost receipt evidence invalid",
+    )
+}
+
+fn directory_empty_or_missing(path: &Path) -> io::Result<bool> {
+    if is_missing(path)? {
+        return Ok(true);
+    }
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(invalid());
+    }
+    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
+}
+
+fn is_missing(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_mode(file: &File, mode: u32, directory: bool) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if (directory && !metadata.is_dir())
+        || (!directory && !metadata.is_file())
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != mode
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, max: Option<usize>) -> io::Result<T> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    check_mode(&file, 0o600, false)?;
+    let mut bytes = Vec::new();
+    if let Some(limit) = max {
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(invalid());
+        }
+    } else {
+        (&file).read_to_end(&mut bytes)?;
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "openkit-create-receipt-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn open(&self, epoch: &str) -> io::Result<ReceiptStore> {
+            ReceiptStore::open(
+                &self.0.join("receipts"),
+                &self.0.join("volumes"),
+                &self.0.join("fence"),
+                &CredentialSelectionContext {
+                    identity_id: "identity".into(),
+                    deployment_id: "deployment".into(),
+                },
+                epoch,
+            )
+        }
+
+        fn command() -> Value {
+            json!({
+                "backendSessionId": "nh-1111111111111111-2222222222222222",
+                "leaseId": "attempt-one",
+                "packageSnapshotId": "package-one",
+                "sandboxId": "nh-1111111111111111",
+                "environment": {"WITNESS": "transient value"},
+                "storage": {"storageRef": "storage-one", "attachmentGeneration": 1}
+            })
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn admission_survives_restart_without_reexecution_or_retaining_input() {
+        let fixture = Fixture::new();
+        let epoch = "1".repeat(64);
+        let mut store = fixture.open(&epoch).unwrap();
+        assert!(
+            fixture.open(&epoch).is_err(),
+            "a second writer cannot open the store"
+        );
+        let input = Fixture::command();
+        let key = create_request_id(&input).unwrap();
+        assert!(matches!(
+            store.admit(&key, &epoch, &input),
+            Ok(CreateAdmission::First)
+        ));
+        let bytes = fs::read(store.record_path(&key)).unwrap();
+        assert!(
+            !String::from_utf8(bytes)
+                .unwrap()
+                .contains("transient value")
+        );
+        drop(store);
+
+        let mut reopened = fixture.open(&epoch).unwrap();
+        assert_eq!(
+            reopened.report(std::slice::from_ref(&key))["reports"][0]["status"],
+            "admitted"
+        );
+        assert!(reopened.admit(&key, &epoch, &input).is_err());
+        let successor = "2".repeat(64);
+        drop(reopened);
+        let mut new_epoch = fixture.open(&successor).unwrap();
+        assert!(new_epoch.admit(&key, &epoch, &input).is_err());
+        assert_eq!(new_epoch.report(&[key])["reports"][0]["status"], "admitted");
+    }
+
+    #[test]
+    fn compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires() {
+        let fixture = Fixture::new();
+        let epoch = "1".repeat(64);
+        let input = Fixture::command();
+        let key = create_request_id(&input).unwrap();
+        let mut store = fixture.open(&epoch).unwrap();
+        store.admit(&key, &epoch, &input).unwrap();
+        let admitted_bytes = fs::metadata(store.record_path(&key)).unwrap().len();
+        let paths: Vec<_> = (0..32)
+            .map(|index| {
+                json!({
+                    "target": format!("/volume/{index:02}/{}", "\"\\".repeat(2040)),
+                    "volumeRef": format!("volume-{index}"),
+                    "initialized": true
+                })
+            })
+            .collect();
+        let complete = json!({"sandboxId": input["sandboxId"], "state": "created", "storage": {"targets": paths}});
+        assert!(serde_json::to_vec(&complete).unwrap().len() > MAX_RECEIPT_BYTES);
+        let outcome = CreateOutcome::Created {
+            outcome_digest: outcome_digest(&complete),
+        };
+        store.settle(&key, outcome.clone()).unwrap();
+        assert!(fs::metadata(store.record_path(&key)).unwrap().len() <= admitted_bytes);
+        drop(store);
+
+        let mut reopened = fixture.open(&epoch).unwrap();
+        assert!(
+            matches!(reopened.admit(&key, &epoch, &input), Ok(CreateAdmission::Replay(replay)) if replay == outcome)
+        );
+        let mut changed = input.clone();
+        changed["environment"]["WITNESS"] = json!("different");
+        assert!(reopened.admit(&key, &epoch, &changed).is_err());
+        reopened.ack(&key).unwrap();
+        assert_eq!(
+            reopened.report(std::slice::from_ref(&key))["reports"][0]["status"],
+            "retired"
+        );
+        assert!(reopened.admit(&key, &epoch, &input).is_err());
+        assert!(is_missing(&reopened.record_path(&key)).unwrap());
+    }
+
+    #[test]
+    fn retained_page_reaches_the_129th_key_without_retiring_any_other_key() {
+        let fixture = Fixture::new();
+        let epoch = "1".repeat(64);
+        let mut store = fixture.open(&epoch).unwrap();
+        let mut keys = Vec::new();
+        for index in 0..129 {
+            let mut input = Fixture::command();
+            input["leaseId"] = json!(format!("attempt-{index}"));
+            let key = create_request_id(&input).unwrap();
+            store.admit(&key, &epoch, &input).unwrap();
+            keys.push(key);
+        }
+        keys.sort();
+        let mut cursor = None;
+        assert_eq!(store.retained_page(&mut cursor).unwrap().len(), 64);
+        assert_eq!(store.retained_page(&mut cursor).unwrap().len(), 64);
+        let last = store.retained_page(&mut cursor).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0]["requestId"], keys[128]);
+        assert!(cursor.is_none());
+        assert_eq!(
+            store.retained_page(&mut cursor).unwrap()[0]["requestId"],
+            keys[0]
+        );
+    }
+
+    #[test]
+    fn staged_or_unreadable_receipt_and_lost_store_identity_fail_closed() {
+        let fixture = Fixture::new();
+        let epoch = "1".repeat(64);
+        let input = Fixture::command();
+        let key = create_request_id(&input).unwrap();
+        let store = fixture.open(&epoch).unwrap();
+        assert_eq!(
+            store.report(std::slice::from_ref(&key))["reports"][0]["status"],
+            "absent"
+        );
+        fs::write(store.staging_path(&key), b"uncertain").unwrap();
+        assert_eq!(
+            store.report(std::slice::from_ref(&key))["reports"][0]["status"],
+            "unknown"
+        );
+        fs::remove_file(store.staging_path(&key)).unwrap();
+        fs::write(store.record_path(&key), b"unreadable").unwrap();
+        assert_eq!(store.report(&[key])["reports"][0]["status"], "unknown");
+        fs::remove_file(store.root.join(IDENTITY)).unwrap();
+        drop(store);
+        assert!(fixture.open(&epoch).is_err());
+    }
+}

@@ -2,6 +2,8 @@
 
 This directory owns explicit reusable NanoCore test fixtures and no production behavior.
 
+The stock NanoHost Create peer carries revision 3 readiness, compact Create results and receipt lookup and retirement through a supplied native HTTP/2 connection. It counts provider entry independently of result delivery.
+
 ## Boundaries
 
 - `demo-store.ts` imports an empty Demo conversation. Tests that continue retained shared Assistant history call `retainSharedAssistantTurn` for that exact Thread, or explicitly call `retainDemoSharedConversation` when their legacy Demo history has an empty completed reply; unrelated inventory, ordering, revision and refusal fixtures remain empty. New Assistant requests use the canonical private Timeline.

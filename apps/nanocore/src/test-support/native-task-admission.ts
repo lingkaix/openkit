@@ -34,6 +34,7 @@ import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
+import { stockCreateReceipt } from './stock-nanohost-peer.js';
 
 /**
  * Models the peer; native owners fence delivery and release; interrupted finals follow real commands.
@@ -108,7 +109,7 @@ export async function createNativeTaskAdmissionFixture(
     },
   }
 ) {
-  await recordTestNativeRuntimeTarget(coreDb);
+  const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb);
   const fileAdmission =
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
@@ -236,15 +237,8 @@ export async function createNativeTaskAdmissionFixture(
           },
         };
       if (request.kind === 'sandbox.create') {
-        const storage = request.input.storage as { targets: object[] };
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
-          storage: {
-            ...storage,
-            targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-          },
-        };
+        if (!runtimeTarget.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
+        return stockCreateReceipt(request.input, runtimeTarget.physicalEpoch).consumer;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
@@ -322,7 +316,7 @@ export async function createNativeTaskAdmissionFixture(
         outside.integrationBindingRef = undefined;
         return request.kind === 'sandbox.delete'
           ? { state: 'deleted', sandboxId: request.input.sandboxId }
-          : { state: 'deleted' };
+          : { state: 'closed' };
       }
       throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);
     },
@@ -334,7 +328,6 @@ export async function createNativeTaskAdmissionFixture(
     imageBuildInput: unsupported,
   };
   const sessionDispatch = options.nanoHostSessionDispatch ?? peerDispatch;
-  if (options.nanoHostSessionDispatch) sessionDispatch.effect = peerDispatch.effect;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -562,6 +555,7 @@ export async function createNativeTaskAdmissionFixture(
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
             const ready = { nativeHandleState: 'ready', nativeHandleDigest: 'a'.repeat(64) };
+            const pendingHandle = { nativeHandleState: 'pending', nativeHandleDigest: null };
             const operations: Record<string, [string[], string, Record<string, unknown>]> = {
               'session.open': [
                 ['new'],
@@ -569,13 +563,17 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...ready,
+                  ...pendingHandle,
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),
                 },
               ],
-              'turn.start': [['open', 'completed'], 'running', { state: 'started', ...ready }],
+              'turn.start': [
+                ['open', 'completed'],
+                'running',
+                { state: 'started', ...pendingHandle },
+              ],
               'turn.steer': [
                 ['running'],
                 'running',

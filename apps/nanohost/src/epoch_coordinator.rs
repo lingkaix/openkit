@@ -70,10 +70,6 @@ pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
 pub(crate) const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
     "reference.import failed after proved Sandbox cleanup";
 
-/// Definite create failure after native absence, credential cleanup, and attachment release.
-pub(crate) const SANDBOX_CREATE_CLEANUP_PROVED_FAILURE: &str =
-    "sandbox.create failed after proved Sandbox cleanup";
-
 /// Last successful readiness observation, used only by private forensic reports.
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -534,7 +530,7 @@ impl EpochPlan {
 }
 
 /// Derives the private physical-incarnation witness from one fresh epoch name.
-fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
+pub(crate) fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
     format!("{:x}", Sha256::digest(plan.epoch_name.as_bytes()))
 }
 
@@ -2601,6 +2597,24 @@ impl EpochCoordinator {
         self.persistent_volumes
             .inspect_image(digest)
             .map(|layout| layout.result_json())
+    }
+
+    /// Checks the single Sandbox slot before accepting failure evidence from a Create.
+    pub(crate) fn has_no_current_sandbox(&self) -> bool {
+        self.current_sandbox.is_none()
+    }
+
+    /// Removes the writer prepared before a Create that never entered the Gateway.
+    pub(crate) fn release_unsubmitted_storage(
+        &mut self,
+        sandbox_id: &str,
+        request: &StorageAttachmentRequest,
+    ) -> Result<(), &'static str> {
+        if !self.has_no_current_sandbox() || self.credential_carrier.is_some() {
+            return Err("unsubmitted Create writer absence unproved");
+        }
+        self.persistent_volumes
+            .release_unsubmitted_writer(&WriterAbsenceProof(Some(sandbox_id)), request)
     }
 
     /// Verifies the selected image and prepares one exact retained attachment.
@@ -5060,7 +5074,7 @@ mod tests {
             .expect("main production")
             .0;
         let effect = main
-            .find("let executed = execute_effect_command(coordinator, &mut command)")
+            .find("execute_effect_command(coordinator, &mut command)")
             .expect("synchronous effect caller");
         let checkpoint = main[effect..]
             .find("coordinator.check_member_liveness()")

@@ -369,71 +369,73 @@ impl PersistentVolumeStore {
         layout: &ImageStorageLayout,
     ) -> Result<Vec<StorageMount>, &'static str> {
         validate_attachment_request(sandbox_id, request, layout)?;
+        verify_private_directory(&self.root, self.owner_uid)
+            .map_err(|_| "persistent volume root identity invalid")?;
         let association = self.association_path(&request.storage_ref);
-        if path_exists_nofollow(&self.purging_path(&request.storage_ref)) {
+        if path_present_nofollow(&self.purging_path(&request.storage_ref))
+            .map_err(|_| "persistent storage purge lookup unavailable")?
+        {
             return Err("persistent storage purge outcome unknown");
         }
-        let (mut metadata, existing_association) = if path_exists_nofollow(&association) {
-            (self.read_metadata(&association)?, true)
-        } else {
-            (
-                self.create_association(&association, request, layout)?,
-                false,
-            )
-        };
-        if metadata.storage_ref != request.storage_ref
-            || metadata.scope_digest != request.scope_digest
-            || metadata.uid != layout.uid
-            || metadata.gid != layout.gid
-            || metadata.family != layout.family
-            || metadata.version != layout.version
-            || metadata.os != layout.os
-            || metadata.architecture != layout.architecture
-            || metadata.state == "unknown"
-            || (existing_association
-                && metadata.attachment.is_none()
-                && request.attachment_generation <= metadata.attachment_generation)
-            || metadata.attachment.as_ref().is_some_and(|attachment| {
-                attachment.generation != request.attachment_generation
-                    || attachment.sandbox_id != sandbox_id
-                    || metadata.layout_digest != request.layout_digest
-            })
-        {
-            return Err("persistent storage identity conflict");
-        }
+        let previous = path_present_nofollow(&association)
+            .map_err(|_| "persistent storage association lookup unavailable")?
+            .then(|| self.read_metadata(&association))
+            .transpose()?;
         let (available_bytes, _) = filesystem_capacity(&self.root)
             .map_err(|_| "persistent storage capacity unavailable")?;
         if available_bytes == 0 {
             return Err("persistent storage capacity unavailable");
         }
-        for target in &metadata.targets {
-            if !target.initialized {
-                return Err("persistent storage initialization incomplete");
-            }
-            verify_volume_directory(
-                &self.volume_path(&association, &target.volume_ref),
-                metadata.uid,
-                metadata.gid,
-            )
-            .map_err(|_| "persistent storage target unavailable")?;
-        }
-        for binding in &request.targets {
-            if let Some(stored) = metadata
-                .targets
-                .iter()
-                .find(|stored| stored.target == binding.target)
+        if let Some(metadata) = &previous {
+            if metadata.storage_ref != request.storage_ref
+                || metadata.scope_digest != request.scope_digest
+                || metadata.uid != layout.uid
+                || metadata.gid != layout.gid
+                || metadata.family != layout.family
+                || metadata.version != layout.version
+                || metadata.os != layout.os
+                || metadata.architecture != layout.architecture
+                || metadata.state == "unknown"
+                || (metadata.attachment.is_none()
+                    && request.attachment_generation <= metadata.attachment_generation)
+                || metadata.attachment.as_ref().is_some_and(|attachment| {
+                    attachment.generation != request.attachment_generation
+                        || attachment.sandbox_id != sandbox_id
+                        || metadata.layout_digest != request.layout_digest
+                })
             {
-                if stored.volume_ref != binding.volume_ref || !stored.initialized {
-                    return Err("persistent storage target identity conflict");
-                }
-                continue;
+                return Err("persistent storage identity conflict");
             }
+            for target in &metadata.targets {
+                if !target.initialized {
+                    return Err("persistent storage initialization incomplete");
+                }
+                verify_volume_directory(
+                    &self.volume_path(&association, &target.volume_ref),
+                    metadata.uid,
+                    metadata.gid,
+                )
+                .map_err(|_| "persistent storage target unavailable")?;
+            }
+            if request.targets.iter().any(|binding| {
+                metadata.targets.iter().any(|stored| {
+                    (stored.target == binding.target) != (stored.volume_ref == binding.volume_ref)
+                })
+            }) {
+                return Err("persistent storage target identity conflict");
+            }
+        }
+        let mut metadata = match previous {
+            Some(metadata) => metadata,
+            None => self.create_association(&association, request, layout)?,
+        };
+        for binding in &request.targets {
             if metadata
                 .targets
                 .iter()
-                .any(|stored| stored.volume_ref == binding.volume_ref)
+                .any(|stored| stored.target == binding.target)
             {
-                return Err("persistent storage target identity conflict");
+                continue;
             }
             metadata.state = "initializing".to_string();
             metadata.targets.push(StoredTarget {
@@ -460,18 +462,6 @@ impl PersistentVolumeStore {
                 .expect("new target retained")
                 .initialized = true;
             self.write_metadata(&association, &metadata)?;
-        }
-        let requested_targets = request
-            .targets
-            .iter()
-            .map(|binding| binding.target.as_str())
-            .collect::<BTreeSet<_>>();
-        if layout
-            .targets
-            .iter()
-            .any(|target| !requested_targets.contains(target.as_str()))
-        {
-            return Err("persistent storage required target missing");
         }
         metadata.layout_digest = request.layout_digest.clone();
         metadata.attachment_generation = request.attachment_generation;
@@ -632,17 +622,57 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
+    /// Clears the exact writer prepared by an unsubmitted Create.
+    pub(crate) fn release_unsubmitted_writer(
+        &mut self,
+        proof: &crate::epoch_coordinator::WriterAbsenceProof<'_>,
+        request: &StorageAttachmentRequest,
+    ) -> Result<(), &'static str> {
+        validate_opaque_ref(&request.storage_ref)?;
+        verify_private_directory(&self.root, self.owner_uid)
+            .map_err(|_| "persistent storage root unreadable")?;
+        let association = self.association_path(&request.storage_ref);
+        let mut metadata = self.read_metadata(&association)?;
+        if metadata.storage_ref != request.storage_ref
+            || metadata.scope_digest != request.scope_digest
+            || metadata.layout_digest != request.layout_digest
+            || metadata.attachment_generation != request.attachment_generation
+            || !metadata.attachment.as_ref().is_some_and(|writer| {
+                writer.generation == request.attachment_generation
+                    && proof.covers(&writer.sandbox_id)
+            })
+        {
+            return Err("unsubmitted Create writer conflicts with its storage reservation");
+        }
+        metadata.attachment = None;
+        metadata.state = "available".to_string();
+        self.write_metadata(&association, &metadata)
+    }
+
     /// Returns exact association, attachment, initialization, and capacity facts.
     pub fn inspect(&self, storage_ref: &str, expected_generation: u64) -> Value {
+        self.inspect_with_lookup(storage_ref, expected_generation, path_present_nofollow)
+    }
+
+    fn inspect_with_lookup(
+        &self,
+        storage_ref: &str,
+        expected_generation: u64,
+        lookup: impl Fn(&Path) -> io::Result<bool>,
+    ) -> Value {
         if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
             return self.inspect_result(storage_ref, "conflicted", None);
         }
-        if path_exists_nofollow(&self.purging_path(storage_ref)) {
+        if verify_private_directory(&self.root, self.owner_uid).is_err()
+            || !matches!(lookup(&self.purging_path(storage_ref)), Ok(false))
+        {
             return self.inspect_result(storage_ref, "unknown", None);
         }
         let association = self.association_path(storage_ref);
-        if !path_exists_nofollow(&association) {
-            return self.inspect_result(storage_ref, "missing", None);
+        match lookup(&association) {
+            Ok(true) => {}
+            Ok(false) => return self.inspect_result(storage_ref, "missing", None),
+            Err(_) => return self.inspect_result(storage_ref, "unknown", None),
         }
         let metadata = match self.read_metadata(&association) {
             Ok(metadata) => metadata,
@@ -1341,6 +1371,15 @@ fn paths_overlap(left: &str, right: &str) -> bool {
 
 fn component_key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
+/// Reports definite absence separately from unreadable or obstructed storage metadata.
+fn path_present_nofollow(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn path_exists_nofollow(path: &Path) -> bool {
@@ -3208,6 +3247,43 @@ pub(crate) mod tests {
             store.inspect("absent-ref", 1)["state"],
             Value::String("missing".into())
         );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn obstructed_volume_root_does_not_prove_association_absence() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        fs::remove_dir(&root).unwrap();
+        fs::write(&root, b"obstructed storage root").unwrap();
+
+        let inspection = store.inspect("absent-ref", 1);
+
+        assert_eq!(fs::read(&root).unwrap(), b"obstructed storage root");
+        fs::remove_file(root).unwrap();
+        assert_eq!(inspection["state"], "unknown");
+    }
+
+    #[test]
+    fn lookup_eio_cannot_become_missing_even_with_healthy_capacity() {
+        let root = temporary_root();
+        let store = test_store(&root);
+        for failure in [
+            store.purging_path("absent-ref"),
+            store.association_path("absent-ref"),
+        ] {
+            let inspected = store.inspect_with_lookup("absent-ref", 1, |path| {
+                if path == failure {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    path_present_nofollow(path)
+                }
+            });
+            assert_eq!(inspected["state"], "unknown");
+            assert!(inspected["capacity"]["availableBytes"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(store.inspect("absent-ref", 1)["state"], "missing");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir(root).unwrap();
     }

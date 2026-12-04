@@ -184,7 +184,7 @@ Chosen numeric inputs below are calibratable defaults ([Capability Stream Ceilin
 
 ## Compatibility
 
-- **Shared transport revision (`x-openkit-nanohost-transport-revision`)**: Native admission sends the single shared revision from `apps/nanocore/src/auth/nanohost-transport-revision.json` (currently literal `2`, embedded in `apps/nanohost/src/nanocore_session.rs`), and a successful response echoes that exact header. After Token and native physical-connection validation and before generation allocation, NanoCore rejects a missing or unequal value with HTTP `409` and `nanohost_protocol_mismatch`, and NanoHost treats that response or a missing/unequal echo as terminal admission failure before readiness or effect polling. The revision is bumped only when native framing or command contracts change and adds no version negotiation, compatibility range, migration, or retained state.
+- **Shared transport revision (`x-openkit-nanohost-transport-revision`)**: Native admission sends the single shared revision from `apps/nanocore/src/auth/nanohost-transport-revision.json` (currently literal `3`, embedded in `apps/nanohost/src/nanocore_session.rs`), and a successful response echoes that exact header. After Token and native physical-connection validation and before generation allocation, NanoCore rejects a missing or unequal value with HTTP `409` and `nanohost_protocol_mismatch`, and NanoHost treats that response or a missing/unequal echo as terminal admission failure before readiness or effect polling. The revision is bumped only when native framing or command contracts change and adds no version negotiation, compatibility range, migration, or retained state.
 - **Sole authentication and reconnect semantics**: Dedicated bearer NanoHost Token authentication over server-authenticated TLS (or exact same-host loopback HTTP/2) is the sole transport authentication path, with no client certificates, mTLS, `server-admin` token reuse, or alternate authentication path. Transport reconnect restores carriage only after existing owners prove exact identity and lineage, without creating a new NanoHost identity, Runtime Epoch, AgentSession, attempt, Sandbox, Worker process, or Turn.
 - **Cross-language protocol ownership**: `@openkit/protocol` and `@openkit/worker-protocol` own cross-language OpenKit records; `apps/nanohost` consumes only generated language-neutral schemas, fixtures, Rust projections, and bounded transport parsers without creating a second authoritative Rust schema family, importing NanoCore modules, adding an application Web framework, or adding a durable product store.
 - **Pull-only nested HTTP/2 roles and measurement-gated fallback**:
@@ -204,6 +204,14 @@ Chosen numeric inputs below are calibratable defaults ([Capability Stream Ceilin
 - NanoCore native HTTP/2 listener, transport admission/session/token authority, and session dispatch: `apps/nanocore/src/`, `apps/nanocore/src/auth/`, `apps/nanocore/src/runtime/`.
 - Sandbox Integration nested HTTP/2 client, native loopback listener, and Harness control: `packages/worker-shim/src/`.
 - Transport schemas, revision pin, and worker-control protocol definitions: `packages/app-api-schemas/src/`, `packages/protocol/src/`, `packages/worker-protocol/src/`.
+
+## Keyed Sandbox Create Receipts
+
+Revision 3 readiness carries the NanoHost receipt store identity alongside the physical Epoch. The RuntimeTarget pins the first identity and refuses a mismatched one. Create delivery carries the original physical Epoch in `x-openkit-origin-physical-epoch`. The Host checks this Epoch and rederives the request ID before admitting the command.
+
+The authenticated current Host connection posts `receipts/poll` with at most 64 retained request and attempt pairs. Core returns at most eight request IDs to inspect and at most 64 request IDs to retire, or empty HTTP 204. The Host reports each requested key through `receipts/report` with its store identity, current physical Epoch and last acknowledged readiness generation. Reports are at most 192 KiB and carry at most eight entries. A live Create result and a settled lookup carry the same compact outcome. Core acknowledges a report after committing its local evidence so the Host can continue polling. An unsolicited Create result still fails.
+
+A missing receipt, even with matching store identity, physical Epoch and readiness, cannot establish non-delivery. Redelivery requires positive proof covering every prior delivery, quiescence and current launch authority. Legacy Create result-only recovery is replaced by keyed lookup. The fixed non-Create effect paths keep their existing recovery contracts.
 
 ## Implementation Gaps
 

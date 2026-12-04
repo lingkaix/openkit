@@ -317,6 +317,10 @@ Permit user-supplied native harness configuration within existing policy, includ
 - `apps/nanocore/src/storage/`
 - `packages/app-api-schemas/src/`
 
+## Create Failure Evidence
+
+A Create receipt can support an exact Volume release when NanoHost proves that storage was untouched or that the required prior or current generation is available without a writer. Only a verified root with definite absence of both the purge marker and association establishes missing at generation one. Other lookup errors, incomplete initialization, unreadable required metadata and conflicted or attached associations keep the Volume fenced. A detached-available outcome requires all initialized targets to match the complete canonical outcome digest. S5/P4 owns the exit for unusable or mismatched Volume evidence.
+
 ## Implementation Gaps
 
 - Independent volume and contributor recovery - Verified restore, fenced reuse and absent extension-store fixtures await v0.2.0 implementation - #156

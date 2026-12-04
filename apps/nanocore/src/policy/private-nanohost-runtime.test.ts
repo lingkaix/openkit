@@ -579,9 +579,14 @@ it('closes native NanoHost effect delivery after real Token verification and phy
   });
   expect(authority.authoritativeGeneration(config.identityId)).toBe(1);
   const physicalEpoch = randomBytes(32).toString('hex');
-  expect((await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).status).toBe(
-    204
-  );
+  expect(
+    (
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch,
+        receiptStoreId: 'b'.repeat(64),
+      })
+    ).status
+  ).toBe(204);
   expect(createNanoHostCoreReads(storage.value.owner).readTarget(config.identityId)).toMatchObject({
     state: 'ready',
     value: { connectionGeneration: 1, physicalEpoch, ready: true },

@@ -155,6 +155,8 @@ Internal-role Tools keep their original argument schemas and disable provider st
 
 Internal Chat, administration and Goal planning calls keep private cache scope and usage attribution in Gateway dispatch context. They do not send duplicate internal metadata fields to provider-native endpoints; unsupported external request fields still fail admission.
 
+Sandbox Create commits its outbox before the Volume reservation and dispatch grant. NanoCore consumes a live or looked-up Host receipt on the original journal and verifies the complete retained storage generation against the outcome digest before any attachment or availability update. Successor-Epoch closeout holds the original attempt for the S5 covering release. See [Sandbox Create Outbox And Consumption](../../docs/specs/20261019-durable_execution_and_control_store.md#sandbox-create-outbox-and-consumption).
+
 ## Native Operation Slice
 
 [`src/operation-invocation.ts`](src/operation-invocation.ts) joins the shared release-authored operation definitions to existing domain handlers and performs native admission and output validation. The migrated Kernel pair derives HTTP, Core Client, selected Worker MCP and retained CLI projections from one table. The existing Kernel receipt, audit and replay owners remain authoritative. [`src/operation-projections.test.ts`](src/operation-projections.test.ts) composes those real projections over isolated SQLite records and checks the result, replay, credential, child and lineage invariants. The administration provenance proof uses the actual fixed internal Tool assembly in `src/administration/operation-invocation.test.ts`.
