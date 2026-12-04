@@ -92,6 +92,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { initializeTestCore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
@@ -105,7 +106,6 @@ import { commandInputHash, frameControlScalarText } from './control-store-input.
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
-  readAdmittedNanoHostAttempt,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import {
@@ -145,6 +145,7 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
+import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
 import { readServerCallUsageIds } from './server-work-call.js';
@@ -1422,6 +1423,7 @@ const nanoHostReady = {
   ready: true,
   freshEmpty: true,
   physicalEpoch: 'a'.repeat(64),
+  receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
 } as const;
 const nanoHostPlacement = {
   deploymentId: nanoHostTarget.deploymentId,

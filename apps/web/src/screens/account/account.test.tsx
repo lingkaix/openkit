@@ -3474,7 +3474,7 @@ describe('selected-membership self-leave', () => {
     ['idempotency_key_conflict', 409, /request conflict/i],
     ['recovery_required', 500, /recovery required/i],
   ] as const)(
-    'keeps self-leave failure %s truthful without a scan or automatic replay',
+    'keeps self-leave failure %s truthful, resumes Workspace reads, and does not replay leave',
     async (code, status, outcome) => {
       const guards = guardSensitiveSinks([EMAIL]);
       const failure = new ApiCallError(status, `Leave failed for ${EMAIL}.`, { code });
@@ -3504,8 +3504,10 @@ describe('selected-membership self-leave', () => {
       expect(leaveWorkspace).toHaveBeenCalledTimes(1);
       expect(methods.listWorkspaceMembers.mock.calls).toEqual([
         [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' }],
+        [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' }],
       ]);
       expect(methods.listWorkspaceInvitations.mock.calls).toEqual([
+        [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' }],
         [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' }],
       ]);
       expectAuthorizedWorkspaceIds(queryClient, [

@@ -3,10 +3,8 @@ import type { OperationInvocationDependencies } from '../operation-composition.j
 import { OperationError } from '../operation-error.js';
 import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
 import { listQueuedSchedulerAdmissionEntries } from '../scheduler-records.js';
-import {
-  getControlStoreWorkerClient,
-  readAdmittedNanoHostAttempt,
-} from '../storage/control-store-worker-client.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { readAdmittedNanoHostAttempt } from '../storage/nanohost-recovery-native.js';
 
 /** Projects current owners synchronously without yielding between the overlapping count reads. */
 export function observeAppUpdatePreflight(

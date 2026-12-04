@@ -33,6 +33,7 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
@@ -327,7 +328,12 @@ async function preparationFixture() {
   });
   await dispatch.readiness!(
     physical,
-    Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+    Buffer.from(
+      JSON.stringify({
+        physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })
+    ),
     { coreDb: db, ...target, nativeStorage: storage.value }
   );
   return {
@@ -357,7 +363,12 @@ async function preparationFixture() {
       dispatch = composeDispatch();
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         { coreDb: db, ...target, nativeStorage: storage.value }
       );
     },

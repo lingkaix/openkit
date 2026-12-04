@@ -192,7 +192,6 @@ import {
   hasCancelledNanoHostPreparation,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
-  readKernelSchedulerGrantInDb,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind, ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
@@ -400,10 +399,9 @@ import type {
   NanoHostEpochKernelReply,
 } from './nanohost-epoch-kernel-codecs.js';
 import type { NanoHostStore } from './nanohost-port.js';
-import {
-  type NanoHostRecoveryMutation,
-  readNanoHostCleanupOnly,
-  readNanoHostRecoveryLease,
+import type {
+  NanoHostRecoveryMutation,
+  readNanoHostTerminalPhysicalCleanup,
 } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRemoteMcpAudit } from './remote-mcp-audit-codecs.js';
@@ -652,26 +650,6 @@ interface PolicyReadResource {
   call?: PolicyCall;
 }
 
-/** Resolves the first submitted Core grant before reading its recovery evidence in NanoHost. */
-export function readAdmittedNanoHostAttempt(
-  core: CoreDb,
-  sqlite: Database.Database,
-  attempt: SchedulerExecutionAttemptRecord
-) {
-  const { attemptId, agentSessionId, inputRef, bindingRef, operationId } = attempt;
-  if (!operationId || !agentSessionId || !inputRef || !bindingRef || !attempt.deadline)
-    throw new ServerOwnerAdmissionError('recovery-required');
-  const grant = readKernelSchedulerGrantInDb(
-    core,
-    { owner: { kind: 'server' }, executionId: attemptId },
-    operationId
-  );
-  if (!grant?.deadline || grant.backendId !== 'nanohost')
-    throw new ServerOwnerAdmissionError('recovery-required');
-  const lease = { grant, attempt: { ...attempt, agentSessionId, inputRef, bindingRef } };
-  return { lease, ...readNanoHostRecoveryLease(sqlite, lease) };
-}
-
 /** Projects only the six acknowledged Workspace occurrences needed by the Core release owner. */
 async function prepareNanoHostReleaseWorkspace(
   db: WorkspaceDb,
@@ -720,6 +698,7 @@ interface NanoHostOwnerReaders {
     readonly inspect: typeof inspectCoreNanoHostTerminalRelease;
     readonly inspectRecovery: typeof inspectCoreNanoHostRecoveryRelease;
     readonly projectStep: typeof nanoHostTerminalReleaseWorkspaceStep;
+    readonly readPhysicalCleanup: typeof readNanoHostTerminalPhysicalCleanup;
   };
   readonly isEnrollmentAdministrator?: (
     coreDb: CoreDb,
@@ -4030,10 +4009,7 @@ class ControlStoreWorkerClient {
                 if (!session) return null;
                 const current = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
                 if (!current || !mode) return current;
-                const preparation = readNanoHostCleanupOnly(sqlite, attempt);
-                const cleanup = preparation
-                  ? preparation.proof?.physicalCleanup
-                  : readAdmittedNanoHostAttempt(reader, sqlite, attempt).proof.physicalCleanup;
+                const cleanup = terminalRelease.readPhysicalCleanup(reader, sqlite, attempt);
                 return cleanup
                   ? {
                       ...current,

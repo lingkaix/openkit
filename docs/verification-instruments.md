@@ -5,7 +5,7 @@ status: Accepted
 
 ## Purpose, Scope, And Ownership
 
-`docs/verification-instruments.md` owns the evidence layer: which evidence to go and get and what it costs, and whether the verdict it yields can be believed. That is oracle classification and the three responses to a weak oracle, harness admission, the effect-domain and observation-channel rules that decide whether a check can be written at its subject's boundary at all, and the execution-environment rules that bound what a check may require and what it may prove — the container rule and its single exception, the declared-divergence rule, and the real-use host manifest. Which permitted environment an ordinary check runs in, and how two disagreeing results from two permitted environments are reconciled, remain with `docs/toolchain.md`.
+`docs/verification-instruments.md` owns what evidence to obtain, its cost, and verdict reliability. This includes oracle classification and the three responses to a weak oracle, harness admission, effect domains and observation channels for checks at their subject's boundary, and execution rules for containers and their single exception, declared divergence, and the real-use host manifest. Ordinary check environment selection and reconciliation of conflicting results from permitted environments remain with `docs/toolchain.md`.
 
 These rules apply to every deciding instrument this repository relies on, including gate oracles, documentation validators, and review propositions, and not only to instruments that live in test files.
 
@@ -15,7 +15,15 @@ Four independent conditions govern a predicate: obtain its deciding evidence, es
 
 This document does not own the L0-L6 test taxonomy, which layer proves which invariant, test data and fixture hygiene, real-provider opt-in rules, or coverage expectations, all of which belong to `docs/specs/20260529-test_strategy.md` and consume this document rather than restate it. It does not own L6 story-acceptance semantics (`docs/specs/20260529-l6_story_acceptance.md`), the fault-injection program that measures detection power over time (`docs/specs/20260719-verification_calibration.md`), the product's own runtime evaluation loop (`docs/specs/20260909-personal_memory_and_knowledge_learning.md#reflection-and-improvement`), which permitted environment an ordinary check runs in and which image carries it (`docs/toolchain.md`), individual test files, or CI workflow syntax.
 
-This document owns its seven top-level sections and at most 4600 words. Material work loads it when an instrument will decide acceptance, so an unbounded rulebook would still displace the subject it protects. An agent that reaches the ceiling moves the reason for a rule into `docs/engineering-doctrine.md` and never deletes a rule, drops a qualifier, or compresses away a criterion to fit; only an engineer may raise it. `tests/verification-instruments-contract.test.mjs` is its executable projection and holds no authority.
+This document owns its seven top-level sections and at most 4600 words. Material work loads this document when an instrument decides acceptance. An agent that reaches the ceiling moves the reason for a rule into `docs/engineering-doctrine.md` and never deletes a rule, drops a qualifier, or compresses away a criterion to fit; only an engineer may raise it. `tests/verification-instruments-contract.test.mjs` is its executable projection and holds no authority.
+
+### Task Entry Index: Review A Kernel Unit
+
+Follow this reading order.
+
+1. [AGENTS.md](../AGENTS.md), [Reviewer](roles/reviewer.md), this document, [Test Strategy](specs/20260529-test_strategy.md).
+2. [Doctrine](core/doctrine.md), [Fault Tolerance](core/fault-tolerance.md), [Sandbox](core/sandbox.md), [Contract Evolution](core/contract-evolution.md).
+3. [Durable Execution And Control Store](specs/20261019-durable_execution_and_control_store.md), [Retained Format Register](specs/20261017-retained_format_register.md), [Policy Kernel](../packages/policy-kernel/README.md), [Retrieval Kernel](../packages/retrieval-kernel/README.md).
 
 ## Evidence Acquisition
 
@@ -157,11 +165,3 @@ The matrix is enumerated by executable checks; independent review decides only t
 ## Known Debt
 
 None.
-
-## Task Entry Index: Review A Kernel Unit
-
-Use this repository-controlled reading order; it adds no rule.
-
-1. Start with [AGENTS.md](../AGENTS.md), the [reviewer role](roles/reviewer.md), this instrument owner, and [Test Strategy](specs/20260529-test_strategy.md).
-2. Read [Doctrine](core/doctrine.md), [Fault Tolerance](core/fault-tolerance.md), [Sandbox](core/sandbox.md), and [Contract Evolution](core/contract-evolution.md) for the governing risk and compatibility boundaries.
-3. Read [Durable Execution And Control Store](specs/20261019-durable_execution_and_control_store.md), [Retained Format Register](specs/20261017-retained_format_register.md), the [policy-kernel guide](../packages/policy-kernel/README.md), and the [retrieval-kernel guide](../packages/retrieval-kernel/README.md) for the unit under review.

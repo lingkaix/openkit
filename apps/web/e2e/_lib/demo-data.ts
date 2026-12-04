@@ -144,10 +144,12 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
     { readDataRootLayoutMarker },
     { transitionAdmittedNanoHostRuntimeTarget },
     { openAdmittedTestNanoHost },
+    { TEST_CREATE_RECEIPT_STORE_ID },
   ] = await Promise.all([
     import('../../../nanocore/dist/storage/fs-layout.js'),
     import('../../../nanocore/dist/storage/nanohost-transport-owner.js'),
     import('../../../nanocore/dist/test-support/admitted-nanohost.js'),
+    import('../../../nanocore/dist/test-support/stock-nanohost-peer.js'),
   ]);
   await withFixtureNanoHostAdmissionRetry(dataRoot, async (coreDb) => {
     const { value: storage } = await openAdmittedTestNanoHost(coreDb);
@@ -176,6 +178,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
         connectionGeneration === 1
           ? 'a'.repeat(64)
           : connectionGeneration.toString(16).padStart(64, '0'),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       predecessorFenced: true,
       ready: true,
     });

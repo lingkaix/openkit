@@ -714,7 +714,7 @@ import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { acquireDataRootLock } from './dist/bootstrap/lock.js';
 import { listSchedulerExecutionAttemptsForTurn } from './dist/runtime/execution-attempt-records.js';
-import { readAdmittedNanoHostAttempt } from './dist/storage/control-store-worker-client.js';
+import { readAdmittedNanoHostAttempt } from './dist/storage/nanohost-recovery-native.js';
 import {
   inspectServerOwnerFile, openCoreReadDb, serverStoragePath, withStoppedServerOwnerReadConnection,
 } from './dist/storage/db.js';

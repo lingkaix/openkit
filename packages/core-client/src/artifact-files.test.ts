@@ -389,6 +389,27 @@ describe('Artifact binary client bindings', () => {
       await expect(request).rejects.toMatchObject({ status: 403, code: 'workspace_access_denied' });
     }
   );
+
+  it('forwards caller AbortSignal cancellation to GET artifact downloads', async () => {
+    const controller = new AbortController();
+    let observedSignal: AbortSignal | undefined;
+    const client = createCoreClient({
+      baseUrl: 'http://127.0.0.1',
+      fetch: (_input, init) =>
+        new Promise((_resolve, reject) => {
+          observedSignal = init?.signal ?? undefined;
+          observedSignal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true }
+          );
+        }),
+    });
+    const pending = client.artifactFiles.download(selector, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(observedSignal?.aborted).toBe(true);
+  });
 });
 
 /** Supplies current metadata without consuming the command fixture's response sequence. */

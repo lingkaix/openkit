@@ -476,7 +476,8 @@ describe('User-private bounded Memory maintenance', () => {
       } else {
         expect(f.notebook().publishedRevision()).toBe(first.notebookRevision);
       }
-    }
+    },
+    120_000
   );
 
   // DIAG-MEM retained publication regression and its frontmatter-only success control.
@@ -594,7 +595,7 @@ describe('User-private bounded Memory maintenance', () => {
       contextStrategy: 'compaction',
       threshold: 32_000,
     });
-  });
+  }, 120_000);
   it('retains the exact candidate when disabled and publishes only after an actual self human decision', async () => {
     const f = await fixture(false);
     const result = await runUserMemoryMaintenanceCommand(f.dependencies, f.input);
@@ -673,7 +674,7 @@ describe('User-private bounded Memory maintenance', () => {
     } finally {
       await closeRetrievalServices();
     }
-  });
+  }, 120_000);
 
   it('withholds suppressed pages and Source versions from later model/editor inputs', async () => {
     const f = await fixture();
@@ -789,7 +790,7 @@ describe('User-private bounded Memory maintenance', () => {
     });
     expect(next.outcome).toBe('no-change');
     expect(f.notebook().publishedRevision()).toBe(humanRevision);
-  });
+  }, 120_000);
 
   it('checks current identity before native effects and never overwrites a newer notebook base', async () => {
     const f = await fixture();

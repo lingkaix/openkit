@@ -103,6 +103,7 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandInputHash } from './control-store-input.js';
@@ -1054,7 +1055,12 @@ async function actualCleanupDispatcher(
   });
   await dispatch.readiness!(
     connection,
-    Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+    Buffer.from(
+      JSON.stringify({
+        physicalEpoch: target.physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })
+    ),
     {
       coreDb,
       nativeStorage: native.value,
@@ -1189,6 +1195,7 @@ async function readmitOriginalPeer(
     ...coordinates,
     connectionGeneration: allocated.value.connectionGeneration,
     physicalEpoch: session.originPhysicalEpoch,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     ready: true,
     predecessorFenced: true,
     freshEmpty: true,
@@ -1468,6 +1475,7 @@ describe('K8b accepted-final readback', () => {
       ...coordinates,
       connectionGeneration: allocated.value.connectionGeneration,
       physicalEpoch: session.originPhysicalEpoch,
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       ready: true,
       predecessorFenced: true,
       freshEmpty: true,

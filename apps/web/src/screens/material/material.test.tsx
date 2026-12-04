@@ -1727,11 +1727,14 @@ describe('exact Material proposal text', () => {
     const download = vi.fn().mockReturnValue(pending.promise);
     const view = renderProposal(download, fixture);
     expect(await screen.findByText('Loading reviewed proposal text.')).toBeInTheDocument();
-    expect(download).toHaveBeenCalledExactlyOnceWith({
-      workspaceId: WORKSPACE_ID,
-      artifactId: fixture.artifact.id,
-      artifactVersion: 1,
-    });
+    expect(download).toHaveBeenCalledExactlyOnceWith(
+      {
+        workspaceId: WORKSPACE_ID,
+        artifactId: fixture.artifact.id,
+        artifactVersion: 1,
+      },
+      { signal: expect.any(AbortSignal) }
+    );
     pending.resolve(fixture.downloaded());
     await waitFor(() =>
       expect(
@@ -1795,11 +1798,14 @@ describe('exact Material proposal text', () => {
     );
     expect(screen.queryByText(first.text)).not.toBeInTheDocument();
     expect(screen.queryByText(next.text)).not.toBeInTheDocument();
-    expect(download).toHaveBeenLastCalledWith({
-      workspaceId: WORKSPACE_ID,
-      artifactId: next.artifact.id,
-      artifactVersion: 2,
-    });
+    expect(download).toHaveBeenLastCalledWith(
+      {
+        workspaceId: WORKSPACE_ID,
+        artifactId: next.artifact.id,
+        artifactVersion: 2,
+      },
+      { signal: expect.any(AbortSignal) }
+    );
   });
 
   it('refuses oversized metadata, invalid UTF-8 and an oversized actual stream before display', async () => {

@@ -15,6 +15,7 @@ import {
   getNanoHostRuntimeTarget,
   upsertNanoHostRuntimeTarget,
 } from '../runtime/nanohost-runtime-target-records.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 
 const migrationsFolder = fileURLToPath(
@@ -138,6 +139,7 @@ describe('NanoHost extension baseline', () => {
         freshEmpty: true,
         observedAt: '2026-11-20T00:00:01.000Z',
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       };

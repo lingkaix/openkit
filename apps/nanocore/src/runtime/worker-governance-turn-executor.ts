@@ -110,12 +110,14 @@ import {
 } from '../storage/index-rebuild.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
-  matchesNanoHostCleanupInspection,
-  type NanoHostRecoveryMutation,
   type NanoHostUnenqueuedTurnStart,
   type NanoHostWorkerRecoveryState,
   type NanoHostWorkspaceCleanupProof,
   NanoHostWorkspaceCleanupProofSchema,
+} from '../storage/nanohost-recovery-codecs.js';
+import {
+  matchesNanoHostCleanupInspection,
+  type NanoHostRecoveryMutation,
   readNanoHostCleanupOnly,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,

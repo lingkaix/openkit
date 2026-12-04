@@ -1011,12 +1011,13 @@ async function cleanupOriginalPreparation(
   const workspace = openRecoveryWorkspace(coreDb, attempt);
   try {
     assertEnvironmentPackageMatchesSession(workspace.environmentPackage, original.session);
-    // A handed-off original open still owns its binding. The cleanup owner must verify that
-    // open and its retained attachment separately from the unused-anchor exclusion.
+    // Create acceptance and cleanup handoff can both be durable without a Bridge Open.
+    // Only a preparation that advanced beyond its Create can use ready-binding recovery.
     const readyBinding =
       attempt.deadline === null &&
       attempt.disposition === 'accepted' &&
-      original.session.workspaceHandoffState === 'complete'
+      original.session.workspaceHandoffState === 'complete' &&
+      attempt.operationId !== readCreateOccurrence(workspace.db, attempt)?.requestId
         ? true
         : undefined;
     const hasPublishedHandoff = () =>

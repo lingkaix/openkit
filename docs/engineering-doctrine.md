@@ -71,6 +71,8 @@ Iteration latency matters separately from test coverage. Cheap local iterations 
 
 Tests themselves are fallible. A green harness may never have traversed its deciding assertion, a fixture may replace the real subject, and a review question may have no stopping condition. `docs/verification-instruments.md` therefore owns oracle classification, deliberate negative outcomes, effect-domain rules, and real-environment identity. These protections remain applicable when an instrument actually decides work; they are not reasons to manufacture a gate for every task.
 
+A bounded verification contract leaves room to examine the work it governs. When an instrument decides acceptance, an unbounded rulebook would displace the subject it protects.
+
 ## Independence By Consequence
 
 A role has a position and a function. The primary of a scope owns its intent and acceptance, may do any function itself, and delegates side work when the main line needs only its conclusion, which preserves its context budget. A strong primary with cheap, bounded delegates puts the weak link where checks catch its errors. The reverse arrangement, a weak primary consulting a strong advisor, leaves the information channel under the control of the weaker model, which is poor at judging when and what to ask, so capability gaps are filled by choosing the primary well and consulting at objective triggers. A cheap delegate is worth using only when checking its result costs less than producing it.

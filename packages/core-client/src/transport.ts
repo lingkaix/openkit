@@ -48,7 +48,7 @@ export interface ClientTransport {
     schema: TSchema
   ): Promise<z.infer<TSchema>>;
   /** Fetches a successful download response without consuming its body or metadata. */
-  getDownload(path: string): Promise<Response>;
+  getDownload(path: string, options?: ClientRequestOptions): Promise<Response>;
   /** Patches a JSON body and validates a JSON response. */
   patchJson<TInput, TSchema extends z.ZodType>(
     path: string,
@@ -119,18 +119,21 @@ export function createClientTransport(options: ClientTransportOptions): ClientTr
 
   let authentication = new AbortController();
 
+  const combineSignal = (requestOptions?: ClientRequestOptions): AbortSignal =>
+    AbortSignal.any([
+      authentication.signal,
+      ...[options.signal, requestOptions?.signal].filter(
+        (value): value is AbortSignal => value !== undefined
+      ),
+    ]);
+
   /** Replays only complete JSON requests that the authorized server gate definitely refused. */
   const fetchJsonRequest = async (
     path: string,
     init: JsonRequestInit,
     requestOptions?: ClientRequestOptions
   ): Promise<Response> => {
-    const signal = AbortSignal.any([
-      authentication.signal,
-      ...[options.signal, requestOptions?.signal].filter(
-        (value): value is AbortSignal => value !== undefined
-      ),
-    ]);
+    const signal = combineSignal(requestOptions);
     return fetchWithCaptureRetry(url(path), init, {
       fetch: fetcher,
       signal,
@@ -167,11 +170,14 @@ export function createClientTransport(options: ClientTransportOptions): ClientTr
     contractAdmitted = true;
   };
 
-  const getDownload: ClientTransport['getDownload'] = async (path) => {
+  const getDownload: ClientTransport['getDownload'] = async (path, requestOptions) => {
+    const signal = combineSignal(requestOptions);
+    signal.throwIfAborted();
     const response = await fetcher(url(path), {
       credentials: 'include',
       headers: mergeHeaders(),
       method: 'GET',
+      signal,
     });
     if (!response.ok) {
       await parseJsonResponse(response, z.never());
@@ -189,7 +195,7 @@ export function createClientTransport(options: ClientTransportOptions): ClientTr
     if (input !== undefined) await admitContract(requestOptions);
     const response =
       input === undefined
-        ? await getDownload(path)
+        ? await getDownload(path, requestOptions)
         : await fetchJsonRequest(
             path,
             {

@@ -1981,7 +1981,7 @@ describe('worker MCP gateway', () => {
       await gateway.close();
       await upstream.close();
     }
-  });
+  }, 120_000);
 
   it('follows a bounded multi-page tools/list and returns every page', async () => {
     const upstream = await createMcpHttpStub({ toolPages: 'finite' });

@@ -620,6 +620,44 @@ export async function retirePreGrantCreate(
     throw new Error('NanoHost Create pre-grant release is unproved.');
 }
 
+/** Proves that the current Turn already consumed and applied this exact Create. */
+function hasAppliedLiveCreate(
+  coreDb: CoreDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  subject: CreateReceiptSubject,
+  currentPhysicalEpoch: string,
+  readNative: NativeRead
+): boolean {
+  const { create, anchor } = subject;
+  if (
+    attempt.phase !== 'open' ||
+    attempt.disposition !== 'accepted' ||
+    create.originPhysicalEpoch !== currentPhysicalEpoch
+  )
+    return false;
+  const binding = readNative((sqlite) =>
+    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
+  );
+  if (
+    binding?.state !== 'attached' ||
+    binding.attachmentGeneration !== create.generation ||
+    binding.workspaceId !== anchor.workspaceId ||
+    binding.runtimeTargetId !== anchor.runtimeTargetId ||
+    binding.deploymentId !== anchor.deploymentId ||
+    binding.currentAgentSessionId !== anchor.agentSessionId ||
+    binding.currentThreadId !== anchor.threadId ||
+    binding.currentSandboxBindingRef !== anchor.sandboxBindingRef
+  )
+    return false;
+  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+  try {
+    const original = readExecutionJournalInvocation(workspace, create.original.ref);
+    return readCreateSettlementDecision(workspace, original) === 'created';
+  } finally {
+    workspace.sqlite.close();
+  }
+}
+
 /** Supplies bounded lookup correlation and exact retirement proof to authenticated transport. */
 export const bindCreateReceiptRecovery =
   (storageOwner: () => CreateRecoveryStorage | undefined): ReadCreateReceiptRecovery =>
@@ -631,6 +669,14 @@ export const bindCreateReceiptRecovery =
       let subject: ReturnType<typeof readCreateReceiptSubject>;
       try {
         subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);
+        // A live producer can still be preparing Bridge Open after it acknowledges Create.
+        // Leave the receipt retained for ordinary retirement once the Turn closes.
+        if (
+          subject &&
+          subject.create.requestId === attempt.operationId &&
+          hasAppliedLiveCreate(coreDb, attempt, subject, currentPhysicalEpoch, readNative)
+        )
+          continue;
       } catch {
         // This occurrence has no readable exact lineage. Other attempts retain their own lookup.
         continue;

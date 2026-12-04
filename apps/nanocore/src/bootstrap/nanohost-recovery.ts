@@ -44,13 +44,15 @@ import {
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import type {
+  NanoHostCleanupOccurrence,
+  NanoHostUnenqueuedTurnStart,
+} from '../storage/nanohost-recovery-codecs.js';
 import {
   hasExclusiveNanoHostCleanupOnly,
-  type NanoHostCleanupOccurrence,
   type NanoHostPhysicalCleanupReceipt,
   type NanoHostRecoveryMutation,
   NanoHostRecoveryRefusal,
-  type NanoHostUnenqueuedTurnStart,
   prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,

@@ -31,6 +31,7 @@ import { applyMigrations, applyServerOwnerJournal } from '../storage/migrate.js'
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
 
 /** Populates metadata-only fixtures through the raw record leaf; this does not prove native image publication. */
 export function admitTestNativeEnvironment(
@@ -234,11 +235,19 @@ export async function recordTestNativeRuntimeTarget(
 /** Applies an exact RuntimeTarget generation change in a disposable admitted root. */
 export async function transitionTestNativeRuntimeTarget(
   coreDb: CoreDb,
-  original: ControlRuntimeTargetInput
+  original:
+    | Exclude<ControlRuntimeTargetInput, { kind: 'ready' }>
+    | (Omit<Extract<ControlRuntimeTargetInput, { kind: 'ready' }>, 'receiptStoreId'> & {
+        readonly receiptStoreId?: string;
+      })
 ) {
   const { openAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
   const { value: storage } = await openAdmittedTestNanoHost(coreDb);
-  const result = await transitionAdmittedNanoHostRuntimeTarget(storage, original);
+  const normalized: ControlRuntimeTargetInput =
+    original.kind === 'ready'
+      ? { ...original, receiptStoreId: original.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID }
+      : original;
+  const result = await transitionAdmittedNanoHostRuntimeTarget(storage, normalized);
   if (result.state !== 'ready') throw new Error(`NanoHost fixture transition: ${result.reason}`);
   if (!result.value) throw new Error('NanoHost fixture transition has no current target.');
   return result.value;

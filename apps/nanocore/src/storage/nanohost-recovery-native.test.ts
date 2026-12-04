@@ -170,10 +170,10 @@ import {
 } from './core-journal-native.js';
 import { openAdmittedWorkspaceReadDb, openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
+import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
   type NanoHostRecoveryLease,
   type NanoHostRecoveryMutation,
-  type NanoHostWorkerRecoveryState,
   prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
   readNanoHostOrphanCleanup,

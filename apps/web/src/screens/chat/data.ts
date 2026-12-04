@@ -36,6 +36,7 @@ import {
   useObservedQueries,
 } from '../../primitives';
 import { accountGeneration } from '../account/generation';
+import { admitWorkspaceReads } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
 import { useWorkspaceStore } from '../workspace-store';
 import { submitConversationDraft } from './file-drafts';
@@ -411,6 +412,7 @@ export function commitDiscoveredWorkspaces(
   if (workspaceDiscoveryEpoch.get(queryClient) !== epoch) {
     throw new DOMException('The operation was aborted.', 'AbortError');
   }
+  admitWorkspaceReads(items);
   queryClient.setQueryData(chatKeys.workspaceSummaries, items);
   return items.map((entry) => entry.workspace);
 }

@@ -260,10 +260,13 @@ it('edits paused bytes, resumes at an explicit UTC instant, pauses, then confirm
   expect(screen.queryByRole('button', { name: 'Delete Edited schedule' })).not.toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: 'History Edited schedule' }));
   expect(await screen.findByText('No occurrences recorded.')).toBeInTheDocument();
-  expect(operations['automation.history']).toHaveBeenCalledWith({
-    automationId: original.id,
-    limit: 32,
-  });
+  expect(operations['automation.history']).toHaveBeenCalledWith(
+    {
+      automationId: original.id,
+      limit: 32,
+    },
+    { signal: expect.any(AbortSignal) }
+  );
 });
 
 it('shows accepted-but-queued, typed failed attempts, exact ranges and bounded history pagination', async () => {
@@ -333,7 +336,10 @@ it('shows accepted-but-queued, typed failed attempts, exact ranges and bounded h
   await user.click(screen.getByRole('button', { name: 'Load older history' }));
   expect(await screen.findByText(/60 expired instants/)).toBeInTheDocument();
   expect(screen.getByText(/2026-10-15T00:59:00.000Z/)).toBeInTheDocument();
-  expect(history).toHaveBeenLastCalledWith({ automationId: original.id, limit: 32, before: at });
+  expect(history).toHaveBeenLastCalledWith(
+    { automationId: original.id, limit: 32, before: at },
+    { signal: expect.any(AbortSignal) }
+  );
 });
 
 it('blocks duplicate pending actions and isolates late responses after a Workspace switch', async () => {

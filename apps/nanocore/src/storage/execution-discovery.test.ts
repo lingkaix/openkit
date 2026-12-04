@@ -56,6 +56,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import type { NanoHostCoreReads } from './control-kernel-port.js';
 import { controlStoreFor } from './control-store.js';
@@ -437,7 +438,12 @@ describe('Core execution candidate discovery', () => {
       };
       await dispatch.readiness!(
         physicalConnection,
-        Buffer.from(JSON.stringify({ physicalEpoch: originPhysicalEpoch })),
+        Buffer.from(
+          JSON.stringify({
+            physicalEpoch: originPhysicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          })
+        ),
         { ...target, coreDb: db, nativeStorage }
       );
       const sandboxCompatibilityKey = 'b'.repeat(64);

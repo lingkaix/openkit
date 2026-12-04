@@ -49,16 +49,18 @@ function admission(workspace: { id: string; name: string; kind: 'code' }) {
 function ToastHarness({
   client,
   queryClient,
+  route = '/artifacts',
   children,
 }: {
   client: CoreClient;
   queryClient: QueryClient;
+  route?: string;
   children: ReactNode;
 }) {
   return (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={['/artifacts']}>
+        <MemoryRouter initialEntries={[route]}>
           <ToastProvider />
           {children}
         </MemoryRouter>
@@ -76,55 +78,58 @@ afterEach(() => {
 });
 
 describe('timeline toast queue', () => {
-  it('closes a shown toast when that thread navigation becomes denied', async () => {
-    // The first successful read is only a baseline. The toast is the next row.
-    let rows: (typeof ROW)[] = [];
-    let denied = false;
-    const client = {
-      core: { meta: async () => ({}) },
-      operations: {
-        'workspace.list': async () => ({
-          items: [admission({ id: WORKSPACE, name: 'Market research', kind: 'code' })],
-        }),
-        'attention.list': async () => ({ items: rows.map((row) => ({ ...row })) }),
-        'conversation.navigation': async () => {
-          if (denied) throw new ApiCallError(403, 'denied');
-          return {
-            items: [
-              {
-                activity: 'chat',
-                thread: { id: THREAD, name: 'Launch notes' },
-              },
-            ],
-          };
+  it.each(['/artifacts', '/settings/account'] as const)(
+    'closes a shown toast on %s when that thread navigation becomes denied',
+    async (route) => {
+      // The first successful read is only a baseline. The toast is the next row.
+      let rows: (typeof ROW)[] = [];
+      let denied = false;
+      const client = {
+        core: { meta: async () => ({}) },
+        operations: {
+          'workspace.list': async () => ({
+            items: [admission({ id: WORKSPACE, name: 'Market research', kind: 'code' })],
+          }),
+          'attention.list': async () => ({ items: rows.map((row) => ({ ...row })) }),
+          'conversation.navigation': async () => {
+            if (denied) throw new ApiCallError(403, 'denied');
+            return {
+              items: [
+                {
+                  activity: 'chat',
+                  thread: { id: THREAD, name: 'Launch notes' },
+                },
+              ],
+            };
+          },
         },
-      },
-    } as unknown as CoreClient;
-    document.hasFocus = () => true;
-    useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE, selectionUserKey: null });
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <ToastHarness client={client} queryClient={queryClient}>
-        <TimelineToasts />
-      </ToastHarness>
-    );
-    await waitFor(() => {
-      expect(queryClient.getQueryState(['attention', WORKSPACE])?.status).toBe('success');
-    });
-    expect(screen.queryByText(/Review the draft/)).not.toBeInTheDocument();
-    rows = [ROW];
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
-    });
-    expect((await screen.findAllByText(/Review the draft · Launch notes/)).length).toBeGreaterThan(
-      0
-    );
-    denied = true;
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: chatKeys.navigation(WORKSPACE) });
-    });
-    await waitFor(() =>
-      expect(screen.queryAllByText(/Review the draft · Launch notes/)).toHaveLength(0)
-    );
-  });
+      } as unknown as CoreClient;
+      document.hasFocus = () => true;
+      useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE, selectionUserKey: null });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <ToastHarness client={client} queryClient={queryClient} route={route}>
+          <TimelineToasts />
+        </ToastHarness>
+      );
+      await waitFor(() => {
+        expect(queryClient.getQueryState(['attention', WORKSPACE])?.status).toBe('success');
+      });
+      expect(screen.queryByText(/Review the draft/)).not.toBeInTheDocument();
+      rows = [ROW];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
+      });
+      expect(
+        (await screen.findAllByText(/Review the draft · Launch notes/)).length
+      ).toBeGreaterThan(0);
+      denied = true;
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: chatKeys.navigation(WORKSPACE) });
+      });
+      await waitFor(() =>
+        expect(screen.queryAllByText(/Review the draft · Launch notes/)).toHaveLength(0)
+      );
+    }
+  );
 });

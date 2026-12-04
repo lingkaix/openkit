@@ -509,6 +509,7 @@ describe('database setup', () => {
         'ready',
         'fresh_empty',
         'physical_epoch',
+        'receipt_store_id',
         'observed_at',
         'slot_count',
         'last_fresh_ready_at',
