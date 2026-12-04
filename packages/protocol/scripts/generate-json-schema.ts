@@ -17,6 +17,7 @@ import {
   PolicyInvocationV1Schema,
   PolicyWriteOutcomeV1Schema,
   PolicyWriteProposalV1Schema,
+  SandboxAttachmentSelectorSchema,
   SseEventEnvelopeSchema,
   StopReasonSchema,
   ThreadSchema,
@@ -53,6 +54,7 @@ async function main(): Promise<void> {
     'event.schema.json': SseEventEnvelopeSchema,
     'error.schema.json': ApiErrorSchema,
     'meta.schema.json': MetaResponseSchema,
+    'sandbox-attachment-selector.schema.json': SandboxAttachmentSelectorSchema,
   } as const;
 
   for (const [filename, schema] of Object.entries(schemaMap)) {

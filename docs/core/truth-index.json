@@ -1480,8 +1480,8 @@
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1451,
-          "lineEnd": 1451
+          "lineStart": 1457,
+          "lineEnd": 1457
         },
         {
           "kind": "wire-schema",
@@ -1517,8 +1517,8 @@
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1229,
-          "lineEnd": 1229
+          "lineStart": 1235,
+          "lineEnd": 1235
         }
       ],
       "tests": [

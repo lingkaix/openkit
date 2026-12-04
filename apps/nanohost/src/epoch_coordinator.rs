@@ -2603,7 +2603,7 @@ impl EpochCoordinator {
         &self,
         id: &str,
         generation: Option<u64>,
-    ) -> Result<&str, crate::openshell_address::AddressError> {
+    ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress};
 
         let incarnation = self
@@ -2637,7 +2637,7 @@ impl EpochCoordinator {
         if observed.phase != openshell_sdk::SandboxPhase::Ready || observed.name != sandbox.name {
             return Err(AddressError::Conflict);
         }
-        Ok(&sandbox.name)
+        Ok(sandbox)
     }
 
     /// Returns the exact current ready Sandbox name for static bridge composition.
@@ -2783,8 +2783,9 @@ impl EpochCoordinator {
             .ok_or("collection Sandbox unproved")?;
         if command.storage_ref != incarnation.storage.storage_ref
             || command.scope_digest != incarnation.storage.scope_digest
-            || self.prove_incarnation(&incarnation.id, Some(command.attachment_generation))
-                != Ok(command.sandbox_id.as_str())
+            || !self
+                .prove_incarnation(&incarnation.id, Some(command.attachment_generation))
+                .is_ok_and(|sandbox| sandbox.name == command.sandbox_id)
         {
             return Err("collection Sandbox binding conflicts");
         }
@@ -3457,16 +3458,13 @@ impl EpochCoordinator {
     /// Consumes sealed private material without creating any Worker-readable file.
     pub(crate) fn import_static_provider(
         &mut self,
+        sandbox: &SandboxRef,
         request_id: &str,
         relative_path: &Path,
         entry: &crate::sandbox_bridge::ImportEntry,
         metadata: &serde_json::Value,
     ) -> Result<serde_json::Value, &'static str> {
         use crate::openshell_provider::ProviderRefusal;
-        let sandbox = self
-            .current_sandbox
-            .clone()
-            .ok_or("reference.import Provider Sandbox unavailable")?;
         let mut binding = crate::openshell_provider_delivery::prepare_static_binding(metadata)
             .map_err(|_| "reference.import Provider intent invalid")?;
         if metadata.get("expectedReceiptId").is_some() {
@@ -3531,7 +3529,7 @@ impl EpochCoordinator {
                 tokio::time::timeout(
                     Duration::from_secs(90),
                     self.client
-                        .activate_static_provider(&sandbox, &prior, &binding, material),
+                        .activate_static_provider(sandbox, &prior, &binding, material),
                 )
                 .await
                 .unwrap_or(Err(ProviderRefusal::NativeUnproved))
@@ -3555,24 +3553,16 @@ impl EpochCoordinator {
     /// fences the epoch through the existing lifecycle owner.
     pub fn import_reference(
         &mut self,
+        sandbox: &SandboxRef,
         request_id: &str,
         slot: &str,
         relative_path: &Path,
         entry: &crate::sandbox_bridge::ImportEntry,
     ) -> Result<EffectCarriage, &'static str> {
         if matches!(slot, "runtime-credential" | "runtime-credential-replace") {
-            let result = self.import_credential(request_id, slot, relative_path, entry);
-            return match result {
-                Ok(carriage) => Ok(carriage),
-                Err(_) => {
-                    let name = self
-                        .current_sandbox
-                        .as_ref()
-                        .map(|sandbox| sandbox.name.clone())
-                        .ok_or("credential import has no current Sandbox")?;
-                    Err(self.cleanup_failed_reference_import(&name))
-                }
-            };
+            return self
+                .import_credential(sandbox, request_id, slot, relative_path, entry)
+                .map_err(|_| self.cleanup_failed_reference_import(&sandbox.name));
         }
         let (sha256, byte_length, kind) = match entry {
             crate::sandbox_bridge::ImportEntry::File { executable, file } => (
@@ -3586,10 +3576,6 @@ impl EpochCoordinator {
                 ("", 0, FileEffectKind::ImportDirectory)
             }
         };
-        let sandbox = self
-            .current_sandbox
-            .clone()
-            .ok_or("reference.import current sandbox unavailable")?;
         let request = FileEffectRequest {
             artifact_submission: false,
             request_id: request_id.to_string(),
@@ -3667,15 +3653,12 @@ impl EpochCoordinator {
     /// Imports only to an admitted memory inode, then proves the installed mount view.
     fn import_credential(
         &mut self,
+        sandbox: &SandboxRef,
         request_id: &str,
         slot: &str,
         relative_path: &Path,
         entry: &crate::sandbox_bridge::ImportEntry,
     ) -> Result<EffectCarriage, &'static str> {
-        let sandbox = self
-            .current_sandbox
-            .clone()
-            .ok_or("credential import has no current Sandbox")?;
         let crate::sandbox_bridge::ImportEntry::File {
             executable: false,
             file,

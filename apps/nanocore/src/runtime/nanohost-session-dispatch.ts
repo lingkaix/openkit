@@ -13,7 +13,13 @@ import {
   DOCKERFILE_INPUT_MAX_BYTES,
   WorkerCredentialBindingsSchema,
 } from '@openkit/config-schema';
-import { type ActorRef, ActorRefSchema, isEntityId } from '@openkit/protocol';
+import {
+  type ActorRef,
+  ActorRefSchema,
+  isEntityId,
+  REFERENCE_IMPORT_SELECTOR_HEADERS,
+  SandboxAttachmentSelectorSchema,
+} from '@openkit/protocol';
 import {
   createPrivateTree,
   ensureCanonicalDirectoryAsync,
@@ -4067,6 +4073,8 @@ function sendNativeReferenceImport(
         : {}),
       'content-type': FILE_DATA_CONTENT_TYPE,
       'x-openkit-entry-kind': file.entryKind,
+      [REFERENCE_IMPORT_SELECTOR_HEADERS.incarnationId]: file.incarnationId,
+      [REFERENCE_IMPORT_SELECTOR_HEADERS.attachmentGeneration]: String(file.attachmentGeneration),
       [FILE_DATA_HEADERS.relativePath]: encodeRelativePath(file.relativePath),
       [FILE_DATA_HEADERS.requestId]: file.requestId,
       [FILE_DATA_HEADERS.slot]: file.slot,
@@ -4203,6 +4211,8 @@ function requireReferenceImportCommand(
   value: Readonly<Record<string, unknown>>,
   requestId: string
 ): Readonly<{
+  incarnationId: string;
+  attachmentGeneration: number;
   providerBinding?: z.infer<typeof WorkerProviderEffectIntentSchema>;
   relativePath: string;
   requestId: string;
@@ -4226,12 +4236,14 @@ function requireReferenceImportCommand(
     Object.keys(value).some(
       (key) =>
         ![
+          'attachmentGeneration',
           'backendSessionId',
           'body',
           'source',
           'byteLength',
           'entryKind',
           'executable',
+          'incarnationId',
           'leaseId',
           'packageSnapshotId',
           'providerBinding',
@@ -4250,6 +4262,12 @@ function requireReferenceImportCommand(
   }
   const relativePath = readRelativePath(value.relativePath);
   const sandboxId = readBoundedIdentity(value.sandboxId, 'sandbox');
+  const selector = SandboxAttachmentSelectorSchema.safeParse({
+    incarnationId: value.incarnationId,
+    attachmentGeneration: value.attachmentGeneration,
+  });
+  if (!selector.success || nanoHostSandboxId(selector.data.incarnationId) !== sandboxId)
+    throw effectTransportError(400, 'NanoHost import attachment selector is invalid.');
   const slot = readSlot(value.slot);
   const providerBinding =
     value.providerBinding === undefined
@@ -4282,7 +4300,7 @@ function requireReferenceImportCommand(
         'NanoHost directory import requires worker-supply and no file metadata.'
       );
     }
-    return { entryKind: 'directory', relativePath, requestId, sandboxId, slot };
+    return { ...selector.data, entryKind: 'directory', relativePath, requestId, sandboxId, slot };
   }
   if (
     value.entryKind !== 'file' ||
@@ -4310,6 +4328,7 @@ function requireReferenceImportCommand(
     )
       throw effectTransportError(400, 'NanoHost import source is invalid.');
     return {
+      ...selector.data,
       entryKind: 'file',
       executable: value.executable,
       source: source as NanoHostFileImportSource,
@@ -4329,6 +4348,7 @@ function requireReferenceImportCommand(
   )
     throw effectTransportError(409, 'NanoHost import bytes do not match their identity.');
   return {
+    ...selector.data,
     body,
     ...(providerBinding ? { providerBinding } : {}),
     byteLength,

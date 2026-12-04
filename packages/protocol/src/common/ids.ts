@@ -137,6 +137,18 @@ export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hep
 /** Full authority-bearing identity of one Sandbox incarnation. */
 export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
 
+/** Selects the original NanoHost Sandbox attachment for bridge and raw import carriage. */
+export const SandboxAttachmentSelectorSchema = z.strictObject({
+  incarnationId: SandboxIncarnationIdSchema,
+  attachmentGeneration: z.number().int().positive().safe(),
+});
+
+/** Raw reference import projects the same selector as the JSON bridge commands. */
+export const REFERENCE_IMPORT_SELECTOR_HEADERS = {
+  incarnationId: 'x-openkit-incarnation-id',
+  attachmentGeneration: 'x-openkit-attachment-generation',
+} as const;
+
 /** Canonical ks entity identity at a boundary that names its kind. */
 export const KnowledgeSourceIdSchema = z.string().regex(entityIdPattern('ks'));
 
