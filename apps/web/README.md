@@ -447,7 +447,7 @@ The current React baseline includes the app shell, Spectrum 2 light and dark tok
 
 Search message hits preserve Workspace, Thread, and Item identity in the Thread URL; the timeline uses that existing Item anchor to place and focus the matched message.
 
-Thread and Overview approval cards show the bounded summary and the responsible user’s loaded complete exact effect before enabling grant. Unavailable detail states `Exact effect unavailable; approval disabled`; authorized denial and withdrawal stay available under the current request state. Detail is supplied by the existing Thread dashboard, without a preview acknowledgement command.
+Thread and Overview approval cards show the bounded summary and the responsible user’s loaded complete exact effect as labeled plain text before enabling grant, including the scope and lifetime of a Goal domain grant. Unavailable detail states `Exact effect unavailable; approval disabled`; authorized denial and withdrawal stay available under the current request state. Detail is supplied by the existing Thread dashboard, without a preview acknowledgement command.
 
 Prepared Worker environment review displays the measured image identity, the defaults digest and default names before admission. Activation binds both digests in the existing canonical confirmation; values are admitted only by NanoCore after fresh exact-image inspection.
 

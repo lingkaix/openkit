@@ -21,6 +21,12 @@ import {
 import { DecisionSheet } from './decision-sheet';
 
 vi.mock('../../../app/AppShell', () => ({ usePersistentNavigation: () => false }));
+const APPROVAL_DETAIL = JSON.stringify({
+  serverId: 'srv_market',
+  toolName: 'send_price_sheet',
+  argumentsDigest: 'sha256:abc',
+  arguments: { recipient: 'customer@example.com', sendCopy: true },
+});
 const owners: ReturnType<typeof queryOwner>[] = [];
 beforeEach(() => {
   onlineManager.setOnline(true);
@@ -119,7 +125,7 @@ function mountSheet(
         approvalEffect: {
           status: 'available',
           summary: 'Post the summary once',
-          detail: 'Post the exact summary once',
+          detail: APPROVAL_DETAIL,
         },
       },
     ],
@@ -168,6 +174,23 @@ function mountSheet(
 // Same admitted sheet, then the real connection/read-only gate changes. No mock
 // replaces the connection owner or the sheet's command owner.
 describe('TW57FIX sheet admission gates', () => {
+  it('shows the exact approval effect in plain words and keeps both decisions available', async () => {
+    const { tree } = mountSheet('approval');
+    render(tree());
+    const dialog = await screen.findByRole('dialog', { name: 'Decision' });
+    expect(within(dialog).getByText(/Field "serverId": text "srv_market"/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Field "toolName": text "send_price_sheet"/)
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/Field "recipient": text "customer@example\.com"/)
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/Field "sendCopy": boolean yes/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(APPROVAL_DETAIL)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(within(dialog).getByRole('button', { name: 'Deny' })).toBeEnabled();
+  });
+
   it.each(['offline', 'busy', 'read-only'] as const)(
     'blocks approval while %s and explains why',
     async (state) => {

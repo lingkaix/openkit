@@ -17,6 +17,7 @@ import {
 } from '../../primitives/inline-output';
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
+import { plainApprovalEffect } from './approval-effect';
 import type { ThreadItem } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { useDisplayedMessageBody } from './ThreadReadReceipts';
@@ -525,12 +526,19 @@ export function ItemView({
     }
 
     case 'approval-request': {
-      const approvalEffectOversized =
+      const sourceEffectOversized =
         approvalEffect?.status === 'available' &&
         (outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.summary)) ||
           outputExceedsInlineOutputCap(utf8ByteLength(approvalEffect.detail)));
-      const approvalEffectAvailable =
-        approvalEffect?.status === 'available' && !approvalEffectOversized;
+      const plainEffect =
+        approvalEffect?.status === 'available' && !sourceEffectOversized
+          ? plainApprovalEffect(approvalEffect)
+          : null;
+      const approvalEffectOversized = Boolean(
+        sourceEffectOversized ||
+          (plainEffect && outputExceedsInlineOutputCap(utf8ByteLength(plainEffect.detailText)))
+      );
+      const approvalEffectAvailable = Boolean(plainEffect && !approvalEffectOversized);
       return (
         <div aria-live="polite" className="flex flex-col gap-2">
           <p className="text-xs font-bold text-fg">
@@ -579,7 +587,7 @@ export function ItemView({
             {!resolvedApproval &&
               !readOnly &&
               !approvalUnavailableReason &&
-              (approvalEffectAvailable ? (
+              (approvalEffect?.status === 'available' && plainEffect && !approvalEffectOversized ? (
                 <section aria-label="Complete exact effect">
                   <p>
                     {capInlineOutput(
@@ -588,10 +596,10 @@ export function ItemView({
                     )}
                   </p>
                   {capInlineOutput(
-                    utf8ByteLength(approvalEffect.detail),
-                    <pre className="overflow-auto whitespace-pre-wrap break-all">
-                      {approvalEffect.detail}
-                    </pre>
+                    utf8ByteLength(plainEffect.detailText),
+                    <p className="overflow-auto whitespace-pre-wrap break-all">
+                      {plainEffect.detailText}
+                    </p>
                   )}
                 </section>
               ) : (

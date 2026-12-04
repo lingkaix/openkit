@@ -20,6 +20,7 @@ import {
   type StatusTone,
 } from '../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
+import { plainApprovalEffect } from '../chat/approval-effect';
 import {
   threadPath,
   threadRouteState,
@@ -350,18 +351,24 @@ function AttentionListRow({
     (candidate) => candidate.requestId === approval?.approvalRequestId
   );
   const effect = dashboard.isSuccess && !dashboard.isError ? request?.approvalEffect : undefined;
-  const effectOversized =
+  const sourceEffectOversized =
     effect?.status === 'available' &&
     (outputExceedsInlineOutputCap(utf8ByteLength(effect.summary)) ||
       outputExceedsInlineOutputCap(utf8ByteLength(effect.detail)));
+  const plainEffect =
+    effect?.status === 'available' && !sourceEffectOversized ? plainApprovalEffect(effect) : null;
+  const effectOversized = Boolean(
+    sourceEffectOversized ||
+      (plainEffect && outputExceedsInlineOutputCap(utf8ByteLength(plainEffect.detailText)))
+  );
+  const effectAvailable = Boolean(plainEffect && !effectOversized);
   const decidable = row.actions.filter(
     (action) =>
       canDecideInline(row, action) &&
       (!approval ||
         (request?.state === 'pending' &&
           request.canRespond === true &&
-          (action.kind !== 'grant_approval' ||
-            (effect?.status === 'available' && !effectOversized))))
+          (action.kind !== 'grant_approval' || effectAvailable)))
   );
   const showOpen =
     openHref &&
@@ -385,9 +392,11 @@ function AttentionListRow({
           {row.summary ? ` · ${row.summary}` : ''}
         </p>
         {approval &&
-          (effect?.status === 'available' && !effectOversized ? (
+          (plainEffect && !effectOversized ? (
             <section aria-label="Complete exact effect">
-              <pre className="overflow-auto whitespace-pre-wrap break-all">{effect.detail}</pre>
+              <p className="overflow-auto whitespace-pre-wrap break-all">
+                {plainEffect.detailText}
+              </p>
             </section>
           ) : (
             <p>
