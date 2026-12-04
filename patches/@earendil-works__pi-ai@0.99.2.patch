@@ -1,0 +1,47 @@
+diff --git a/dist/api/openai-responses-shared.js b/dist/api/openai-responses-shared.js
+index 3e3b48a9ebea2c4af2fdac58b860380118be73bd..3f5d0dbef82241a03ddd6dc54ede8da868556c22 100644
+--- a/dist/api/openai-responses-shared.js
++++ b/dist/api/openai-responses-shared.js
+@@ -318,6 +318,17 @@ function appendCustomToolCallInput(block, nextInput, close) {
+     return delta;
+ }
+ export async function processResponsesStream(openaiStream, output, stream, model, options) {
++    const pendingArguments = new Set();
++    try {
++        await processResponsesItems(openaiStream, output, stream, model, options, pendingArguments);
++    }
++    finally {
++        // Preserve the partial result of an interrupted call without parsing each prefix.
++        for (const block of pendingArguments)
++            block.arguments = parseStreamingJson(block.partialJson);
++    }
++}
++async function processResponsesItems(openaiStream, output, stream, model, options, pendingArguments) {
+     let sawTerminalResponseEvent = false;
+     const outputSlots = new Map();
+     const reasoningBlocksById = new Map();
+@@ -547,7 +558,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
+             if (!slot || slot.block.partialJson === undefined)
+                 continue;
+             slot.block.partialJson += event.delta;
+-            slot.block.arguments = parseStreamingJson(slot.block.partialJson);
++            pendingArguments.add(slot.block);
+             pushToolCallDelta(slot, event.delta);
+         }
+         else if (event.type === "response.function_call_arguments.done") {
+@@ -557,6 +568,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
+             const previousPartialJson = slot.block.partialJson;
+             slot.block.partialJson = event.arguments;
+             slot.block.arguments = parseStreamingJson(slot.block.partialJson);
++            pendingArguments.delete(slot.block);
+             if (event.arguments.startsWith(previousPartialJson)) {
+                 const delta = event.arguments.slice(previousPartialJson.length);
+                 if (delta.length > 0)
+@@ -608,6 +620,7 @@ export async function processResponsesStream(openaiStream, output, stream, model
+                 slot?.type === "toolCall" &&
+                 slot.block.partialJson !== undefined) {
+                 slot.block.arguments = parseStreamingJson(item.arguments || slot.block.partialJson || "{}");
++                pendingArguments.delete(slot.block);
+                 if (item.namespace !== undefined)
+                     slot.block.namespace = item.namespace;
+                 // Finalize in-place and strip the scratch buffer so replay only
