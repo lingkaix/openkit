@@ -13,6 +13,7 @@ const checkerScripts = {
   'object-model': 'scripts/check-object-model.mjs',
   'module-deps': 'scripts/check-module-deps.mjs',
   'truth-index': 'scripts/check-truth-index.mjs',
+  'test-governance': 'scripts/validate-test-governance.mjs',
 };
 
 function smallCounts() {
@@ -32,6 +33,9 @@ function smallCounts() {
       stale: 3,
       orphans: 1,
       conceptsWithoutTest: 1,
+    },
+    'test-governance': {
+      nanoCoreRawSqlWrites: 7,
     },
   };
 }
@@ -111,7 +115,7 @@ test('passes when every count equals the baseline', (t) => {
   const result = runRatchet(root);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
-  assert.match(result.stdout, /3 checkers/u);
+  assert.match(result.stdout, /4 checkers/u);
   assert.doesNotMatch(result.stdout, /missing checker/u);
 });
 
@@ -147,6 +151,70 @@ test('fails when a count and its baseline both rise above the predecessor', (t) 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /object-model\.holdsWithoutExit baseline 2 is above predecessor 1/u);
   assert.doesNotMatch(result.stderr, /above baseline/u);
+});
+
+test('passes a first-introduced count at the measured value', (t) => {
+  const predecessorCounts = smallCounts();
+  delete predecessorCounts['test-governance'];
+  const counts = smallCounts();
+  const root = writeFixture(t, { baselineCounts: counts, outputCounts: counts });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('fails a first-introduced count above the measured value', (t) => {
+  const predecessorCounts = smallCounts();
+  delete predecessorCounts['test-governance'];
+  const baselineCounts = smallCounts();
+  const outputCounts = smallCounts();
+  baselineCounts['test-governance'].nanoCoreRawSqlWrites = 8;
+  outputCounts['test-governance'].nanoCoreRawSqlWrites = 7;
+  const root = writeFixture(t, { baselineCounts, outputCounts });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /test-governance\.nanoCoreRawSqlWrites is 7, below baseline 8/u);
+});
+
+test('fails when an introduced raw-SQL allowance rises above the predecessor', (t) => {
+  const predecessorCounts = smallCounts();
+  const raised = smallCounts();
+  raised['test-governance'].nanoCoreRawSqlWrites += 1;
+  const root = writeFixture(t, { baselineCounts: raised, outputCounts: smallCounts() });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /test-governance\.nanoCoreRawSqlWrites baseline 8 is above predecessor 7/u
+  );
+});
+
+test('fails when a raw-SQL write and its allowance both rise above the predecessor', (t) => {
+  const predecessorCounts = smallCounts();
+  const raised = smallCounts();
+  raised['test-governance'].nanoCoreRawSqlWrites += 1;
+  const root = writeFixture(t, { baselineCounts: raised, outputCounts: raised });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /test-governance\.nanoCoreRawSqlWrites baseline 8 is above predecessor 7/u
+  );
+  assert.doesNotMatch(result.stderr, /above baseline/u);
+});
+
+test('fails when a predecessor count is removed from the candidate', (t) => {
+  const predecessorCounts = smallCounts();
+  const baselineCounts = smallCounts();
+  delete baselineCounts['test-governance'].nanoCoreRawSqlWrites;
+  const root = writeFixture(t, { baselineCounts, outputCounts: smallCounts() });
+  const predecessorPath = writePredecessor(root, predecessorCounts);
+  const result = runRatchet(root, ['--predecessor', predecessorPath]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /nanoCoreRawSqlWrites is missing/u);
 });
 
 test('passes when the candidate baseline stays at or below the predecessor', (t) => {

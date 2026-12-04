@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Static test-governance checks, one shrink-only NanoCore raw-SQL write count, and one TAP skip assertion for repository tests.
+ * Static test-governance checks, the NanoCore raw-SQL write count for the convergence ratchet, and one TAP skip assertion for repository tests.
  *
- * The platform-interface rule is a bounded enumeration of named surfaces. It cannot catch platform dependence that uses other interfaces, and it does not claim completeness of that residual. The raw-SQL count covers literal semicolon-delimited INSERT, UPDATE, DELETE, and REPLACE statements at the same bounded sites; dynamic SQL and trigger bodies remain outside it.
+ * The platform-interface rule is a bounded enumeration of named surfaces. It cannot catch platform dependence that uses other interfaces, and it does not claim completeness of that residual. The raw-SQL count covers literal semicolon-delimited INSERT, UPDATE, DELETE, and REPLACE statements at the same bounded sites. Dynamic SQL and trigger bodies stay outside it. A template substitution is an unknown expression; the literal spans around it stay visible to the counter.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
@@ -408,10 +408,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'packages/worker-shim/src/adapters/opencode.test.ts',
 ]);
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
-const RAW_SQL_WRITE_BASELINE_PATH = 'scripts/test-storage-coupling-baseline.json';
-const SQL_STATEMENT =
-  /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|BEGIN|COMMIT|ROLLBACK|REPLACE|ATTACH|VACUUM)\b/iu;
-
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const TEST_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
 const IGNORED_DIRECTORIES = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
@@ -482,7 +478,6 @@ export function validateTestGovernance(root) {
   const errors = [];
   const resolvedRoot = resolve(root);
   const hostMappedPaths = hostMappedTestPaths(resolvedRoot);
-  let nanoCoreRawSqlWrites = 0;
   for (const path of testFiles(resolvedRoot)) {
     const text = readFileSync(path, 'utf8');
     const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
@@ -494,15 +489,11 @@ export function validateTestGovernance(root) {
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     const grandfathered = STORAGE_TEST_GRANDFATHERED_PATHS.has(relativePath);
-    const ratchetedNanoCoreTest = isRatchetedNanoCoreTest(relativePath);
     visit(source, (node) => {
       const access = testStorageAccess(node);
       if (!access) return;
       if (!storageOwner && !grandfathered) {
         errors.push(finding(path, source, node, access.message));
-      }
-      if (ratchetedNanoCoreTest && access.kind === 'rawSql') {
-        nanoCoreRawSqlWrites += access.writeCount;
       }
     });
     visit(source, (node) => {
@@ -519,30 +510,68 @@ export function validateTestGovernance(root) {
       }
     });
   }
-  const baseline = readRawSqlWriteBaseline(resolvedRoot);
-  errors.push(...baseline.errors);
-  if (baseline.count !== null) {
-    errors.push(...compareRawSqlWriteBaseline(nanoCoreRawSqlWrites, baseline.count));
-  }
   return errors;
 }
 
 /**
- * Counts top-level write statements in one literal SQL string.
+ * Returns the outer verb of each literal top-level SQLite statement.
  *
- * This is a bounded lexer for the ratchet, not a SQL parser. It skips quoted text and comments so write verbs there stay inert, and it keeps a trigger body inside its CREATE TRIGGER statement.
+ * This is a bounded lexer for the ratchet, not a SQL parser. It skips quoted text, quoted identifiers, and comments; substitutions in templates are unknown expressions, never SQL verbs. CREATE [TEMP|TEMPORARY] TRIGGER is one statement through the END that is not closing a nested CASE expression.
  */
-function sqlWriteStatementCount(statement) {
+function sqlStatementVerbs(statement) {
+  const tokens = sqlTokens(statement);
+  const verbs = [];
+  let current = [];
+  let trigger = null;
+  const finishStatement = () => {
+    const verb = classifySqlStatement(current);
+    if (verb) verbs.push(verb);
+    current = [];
+  };
+
+  for (const token of tokens) {
+    if (trigger) {
+      if (trigger.complete) {
+        if (token.type === 'semicolon') trigger = null;
+        continue;
+      }
+      if (token.type === 'word') {
+        if (token.text === 'CASE') trigger.caseDepth += 1;
+        else if (token.text === 'END') {
+          if (trigger.caseDepth > 0) trigger.caseDepth -= 1;
+          else trigger.complete = true;
+        }
+      }
+      continue;
+    }
+
+    if (token.type === 'semicolon') {
+      finishStatement();
+      continue;
+    }
+    current.push(token);
+    if (isCreateTriggerPrefix(current)) {
+      verbs.push('CREATE');
+      current = [];
+      trigger = { caseDepth: 0, complete: false };
+    }
+  }
+  finishStatement();
+  return verbs;
+}
+
+/** Tokenizes literal SQL while consuming comments, strings, and quoted identifiers. */
+function sqlTokens(statement) {
   const tokens = [];
   let word = '';
   const flushWord = () => {
-    if (word) tokens.push(word.toUpperCase());
+    if (word) tokens.push({ type: 'word', text: word.toUpperCase() });
     word = '';
   };
   let index = 0;
   while (index < statement.length) {
     const char = statement[index];
-    if (/[A-Za-z_]/u.test(char)) {
+    if (/[A-Za-z0-9_]/u.test(char)) {
       word += char;
       index += 1;
       continue;
@@ -559,68 +588,130 @@ function sqlWriteStatementCount(statement) {
       continue;
     }
     if (char === "'" || char === '"' || char === '`') {
-      index += 1;
-      while (index < statement.length) {
-        if (statement[index] === char) {
-          if (statement[index + 1] === char) index += 2;
-          else {
-            index += 1;
-            break;
-          }
-        } else index += 1;
-      }
+      index = consumeQuoted(statement, index, char, char);
+      tokens.push({ type: 'atom' });
       continue;
     }
-    if (char === ';') tokens.push(';');
+    if (char === '[') {
+      index = consumeQuoted(statement, index, ']', ']');
+      tokens.push({ type: 'atom' });
+      continue;
+    }
+    if (char === ';') tokens.push({ type: 'semicolon' });
+    else if (char === '(') tokens.push({ type: 'open' });
+    else if (char === ')') tokens.push({ type: 'close' });
+    else if (char === ',') tokens.push({ type: 'comma' });
     index += 1;
   }
   flushWord();
+  return tokens;
+}
 
-  let count = 0;
-  let statementStart = true;
-  let first = '';
-  let second = '';
-  let triggerBody = false;
-  let previous = '';
-  for (const token of tokens) {
-    if (triggerBody) {
-      if (token === ';' && previous === 'END') {
-        triggerBody = false;
-        statementStart = true;
-        first = '';
-        second = '';
-        previous = '';
-      } else if (token !== ';') previous = token;
-      continue;
+/** Consumes one quoted SQL span, including the SQLite doubled-delimiter escape form. */
+function consumeQuoted(statement, start, endMarker, escapeMarker) {
+  let index = start + 1;
+  while (index < statement.length) {
+    if (statement[index] === endMarker) {
+      if (statement[index + 1] === escapeMarker && statement[index + 1] === endMarker) {
+        index += 2;
+      } else {
+        return index + 1;
+      }
+    } else {
+      index += 1;
     }
-    if (token === ';') {
-      statementStart = true;
-      first = '';
-      second = '';
-      previous = '';
-      continue;
-    }
-    if (!statementStart) continue;
-    if (!first) {
-      first = token;
-      if (/^(?:INSERT|UPDATE|DELETE|REPLACE)$/u.test(first)) count += 1;
-      continue;
-    }
-    second = token;
-    if (first === 'CREATE' && second === 'TRIGGER') triggerBody = true;
-    statementStart = false;
   }
-  return count;
+  return index;
+}
+
+/** Returns whether the tokens seen so far are the prefix of a SQLite trigger definition. */
+function isCreateTriggerPrefix(tokens) {
+  if (tokens.some((token) => token.type !== 'word')) return false;
+  const words = tokens.map((token) => token.text);
+  return (
+    (words.length === 2 && words[0] === 'CREATE' && words[1] === 'TRIGGER') ||
+    (words.length === 3 &&
+      words[0] === 'CREATE' &&
+      (words[1] === 'TEMP' || words[1] === 'TEMPORARY') &&
+      words[2] === 'TRIGGER')
+  );
+}
+
+/** Classifies one semicolon-delimited statement, following a CTE prefix to its outer verb. */
+function classifySqlStatement(tokens) {
+  if (!tokens.length || tokens[0].type !== 'word') return null;
+  if (tokens[0].text !== 'WITH') return tokens[0].text;
+  return cteOuterVerb(tokens);
+}
+
+/** Finds the outer verb after SQLite WITH clause items without treating their inner SELECTs as the statement verb. */
+function cteOuterVerb(tokens) {
+  const wordAt = (index) => (tokens[index]?.type === 'word' ? tokens[index].text : null);
+  const skipGroup = (index) => {
+    if (tokens[index]?.type !== 'open') return -1;
+    let depth = 0;
+    for (; index < tokens.length; index += 1) {
+      if (tokens[index].type === 'open') depth += 1;
+      else if (tokens[index].type === 'close') {
+        depth -= 1;
+        if (depth === 0) return index + 1;
+      }
+    }
+    return -1;
+  };
+
+  let index = 1;
+  if (wordAt(index) === 'RECURSIVE') index += 1;
+  while (index < tokens.length) {
+    if (!['word', 'atom'].includes(tokens[index]?.type)) return null;
+    index += 1;
+    if (tokens[index]?.type === 'open') {
+      index = skipGroup(index);
+      if (index === -1) return null;
+    }
+    if (wordAt(index) !== 'AS') return null;
+    index += 1;
+    if (wordAt(index) === 'NOT' && wordAt(index + 1) === 'MATERIALIZED') index += 2;
+    else if (wordAt(index) === 'MATERIALIZED') index += 1;
+    index = skipGroup(index);
+    if (index === -1) return null;
+    if (tokens[index]?.type === 'comma') {
+      index += 1;
+      continue;
+    }
+    return wordAt(index);
+  }
+  return null;
+}
+
+const SQL_STATEMENT_VERB =
+  /^(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|BEGIN|COMMIT|ROLLBACK|REPLACE|ATTACH|VACUUM)$/u;
+
+/** Counts literal INSERT, UPDATE, DELETE, and REPLACE statements in one SQL string. */
+function sqlWriteStatementCount(statement) {
+  return sqlStatementVerbs(statement).filter((verb) =>
+    /^(?:INSERT|UPDATE|DELETE|REPLACE)$/u.test(verb)
+  ).length;
+}
+
+/** Classifies one literal SQL node. Substitutions are not verbs, and a non-SQL string is not raw SQL. */
+function rawSqlFromLiteral(message, literalNode) {
+  const statement = sqlLiteralText(literalNode);
+  const verbs = sqlStatementVerbs(statement);
+  const writeCount = sqlWriteStatementCount(statement);
+  if (writeCount === 0 && !verbs.some((verb) => SQL_STATEMENT_VERB.test(verb))) return null;
+  return { kind: 'rawSql', message, writeCount };
+}
+
+/** Reconstructs the literal spans of a SQL string or template, with substitutions as unknown expressions. */
+function sqlLiteralText(node) {
+  if (!ts.isTemplateExpression(node)) return node.text;
+  return node.head.text + node.templateSpans.map((span) => ` ${span.literal.text}`).join('');
 }
 
 /** Finds named direct SQLite surfaces, not inert SQL examples or general owner operations. */
 function testStorageAccess(node) {
   const internalHandle = (message) => ({ kind: 'internalHandle', message, write: false });
-  const rawSql = (message, statement) => ({
-    kind: 'rawSql',
-    message,
-    writeCount: sqlWriteStatementCount(statement),
-  });
   if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
     const specifier = node.moduleSpecifier;
     if (
@@ -658,10 +749,7 @@ function testStorageAccess(node) {
       input &&
       (ts.isStringLiteralLike(input) || ts.isTemplateExpression(input))
     ) {
-      const statement = ts.isTemplateExpression(input) ? input.head.text : input.text;
-      if (SQL_STATEMENT.test(statement)) {
-        return rawSql('test executes raw SQL outside a storage owner', statement);
-      }
+      return rawSqlFromLiteral('test executes raw SQL outside a storage owner', input);
     }
   }
   if (
@@ -669,10 +757,7 @@ function testStorageAccess(node) {
     ((ts.isIdentifier(node.tag) && node.tag.text === 'sql') ||
       (ts.isPropertyAccessExpression(node.tag) && node.tag.name.text === 'sql'))
   ) {
-    const statement = ts.isTemplateExpression(node.template)
-      ? node.template.head.text
-      : node.template.text;
-    return rawSql('test uses raw SQL outside a storage owner', statement);
+    return rawSqlFromLiteral('test uses raw SQL outside a storage owner', node.template);
   }
   return null;
 }
@@ -686,7 +771,7 @@ function isRatchetedNanoCoreTest(relativePath) {
 }
 
 /** Counts literal INSERT, UPDATE, DELETE, and REPLACE statements in non-owner NanoCore tests. */
-function scanNanoCoreRawSqlWrites(root) {
+export function scanNanoCoreRawSqlWrites(root) {
   const resolvedRoot = resolve(root);
   let count = 0;
   for (const path of testFiles(resolvedRoot)) {
@@ -704,48 +789,6 @@ function scanNanoCoreRawSqlWrites(root) {
     });
   }
   return count;
-}
-
-/** Compares the measured NanoCore raw-SQL write count with its shrink-only allowance. */
-function compareRawSqlWriteBaseline(actual, allowed, { shrink = false } = {}) {
-  if (actual > allowed) {
-    return [
-      `${RAW_SQL_WRITE_BASELINE_PATH}:1: NanoCore raw-SQL write count increased (${actual} > ${allowed}); use owner setup or a shared builder`,
-    ];
-  }
-  if (!shrink && actual < allowed) {
-    return [
-      `${RAW_SQL_WRITE_BASELINE_PATH}:1: stale NanoCore raw-SQL write allowance (${allowed} > ${actual}); run --refresh-shrink`,
-    ];
-  }
-  return [];
-}
-
-/** Reads and validates the committed NanoCore raw-SQL write allowance. */
-function readRawSqlWriteBaseline(root) {
-  const path = join(root, RAW_SQL_WRITE_BASELINE_PATH);
-  const error = (message) => `${RAW_SQL_WRITE_BASELINE_PATH}:1: ${message}`;
-  if (!existsSync(path)) {
-    return { count: null, errors: [error('missing NanoCore raw-SQL write baseline')] };
-  }
-  let value;
-  try {
-    value = JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    return { count: null, errors: [error('invalid JSON in NanoCore raw-SQL write baseline')] };
-  }
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    Array.isArray(value) ||
-    Object.keys(value).sort().join(',') !== 'nanoCoreRawSqlWrites,schemaVersion' ||
-    value.schemaVersion !== 1 ||
-    !Number.isSafeInteger(value.nanoCoreRawSqlWrites) ||
-    value.nanoCoreRawSqlWrites < 0
-  ) {
-    return { count: null, errors: [error('invalid NanoCore raw-SQL write baseline')] };
-  }
-  return { count: value.nanoCoreRawSqlWrites, errors: [] };
 }
 
 /** Runs one test command exactly once and returns runner-governance failures. */
@@ -1266,37 +1309,14 @@ function main(argv) {
     report(result.errors);
     return;
   }
-  if (argv[0] === '--refresh-shrink') {
-    if (argv.length > 2) {
-      throw Error('Usage: validate-test-governance.mjs [--refresh-shrink] [PATH]');
-    }
-    const root = resolve(argv[1] ?? process.cwd());
-    const actual = scanNanoCoreRawSqlWrites(root);
-    const baseline = readRawSqlWriteBaseline(root);
-    const failures = [...baseline.errors];
-    if (baseline.count !== null) {
-      failures.push(...compareRawSqlWriteBaseline(actual, baseline.count, { shrink: true }));
-    }
-    if (failures.length) {
-      report(failures);
-      return;
-    }
-    const path = join(root, RAW_SQL_WRITE_BASELINE_PATH);
-    const temporary = `${path}.${process.pid}.tmp`;
-    try {
-      writeFileSync(
-        temporary,
-        `${JSON.stringify({ schemaVersion: 1, nanoCoreRawSqlWrites: actual }, null, 2)}\n`,
-        { flag: 'wx' }
-      );
-      renameSync(temporary, path);
-    } finally {
-      rmSync(temporary, { force: true });
-    }
-    report(validateTestGovernance(root));
-    return;
+  const root = resolve(argv[0] ?? process.cwd());
+  const errors = validateTestGovernance(root);
+  report(errors);
+  if (errors.length === 0) {
+    process.stdout.write(
+      `${JSON.stringify({ nanoCoreRawSqlWrites: scanNanoCoreRawSqlWrites(root) }, null, 2)}\n`
+    );
   }
-  report(validateTestGovernance(resolve(argv[0] ?? process.cwd())));
 }
 
 /** Prints findings and selects the CLI exit status. */

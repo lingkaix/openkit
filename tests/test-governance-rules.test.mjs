@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -9,9 +9,6 @@ import { stripVTControlCharacters } from 'node:util';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const governanceScript = join(repoRoot, 'scripts/validate-test-governance.mjs');
-const rawSqlWriteBaselinePath = 'scripts/test-storage-coupling-baseline.json';
-const rawSqlWriteBaseline = (count) =>
-  `${JSON.stringify({ schemaVersion: 1, nanoCoreRawSqlWrites: count }, null, 2)}\n`;
 
 /**
  * Imports the future test-governance module after proving the script exists.
@@ -53,10 +50,7 @@ async function loadGovernance() {
  */
 function writeFixtureRepo(files) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-test-governance-'));
-  const withBaseline = Object.hasOwn(files, rawSqlWriteBaselinePath)
-    ? files
-    : { ...files, [rawSqlWriteBaselinePath]: rawSqlWriteBaseline(0) };
-  for (const [relativePath, body] of Object.entries(withBaseline)) {
+  for (const [relativePath, body] of Object.entries(files)) {
     const path = join(root, relativePath);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, body);
@@ -231,7 +225,6 @@ client.prepare('request UPDATE status');
       allowed: true,
       path: 'apps/nanocore/src/evaluation-candidates.test.ts',
       source: `${rawSql}\n${handle}`,
-      files: { [rawSqlWriteBaselinePath]: rawSqlWriteBaseline(1) },
     },
   ];
   const roots = [];
@@ -257,8 +250,8 @@ client.prepare('request UPDATE status');
   }
 });
 
-test('validateTestGovernance enforces the shrink-only NanoCore raw-SQL write count', async () => {
-  const { validateTestGovernance } = await loadGovernance();
+test('scanNanoCoreRawSqlWrites counts literal writes and ignores reads, schema, and trigger bodies', async () => {
+  const { scanNanoCoreRawSqlWrites } = await loadGovernance();
   const path = 'apps/nanocore/src/evaluation-candidates.test.ts';
   const writes = [
     "db.prepare('INSERT INTO threads (id) VALUES (?)').run('thread-1');",
@@ -274,26 +267,13 @@ test('validateTestGovernance enforces the shrink-only NanoCore raw-SQL write cou
     "db.exec('CREATE TRIGGER example_trigger BEFORE INSERT ON example BEGIN UPDATE example SET id = new.id; END;');",
   ].join('\n');
   const root = writeFixtureRepo({
-    [rawSqlWriteBaselinePath]: rawSqlWriteBaseline(writeCount),
     [path]: `${writes.join('\n')}\n${readsAndSchema}`,
   });
 
   try {
-    assert.deepEqual(validateTestGovernance(root), []);
-
-    writeFileSync(join(root, path), `${writes.join('\n')}\n${writes[0]}`);
-    const growth = validateTestGovernance(root);
-    assert.ok(
-      growth.some((error) => /raw-SQL write count increased/i.test(error)),
-      'an added raw-SQL write in a NanoCore test must fail the ratchet'
-    );
-
+    assert.equal(scanNanoCoreRawSqlWrites(root), writeCount);
     writeFileSync(join(root, path), readsAndSchema);
-    const stale = validateTestGovernance(root);
-    assert.ok(
-      stale.some((error) => /stale/i.test(error) && /raw-SQL write/i.test(error)),
-      'a reduced count requires an explicit shrink-only baseline refresh'
-    );
+    assert.equal(scanNanoCoreRawSqlWrites(root), 0);
   } finally {
     rmSync(root, { force: true, recursive: true });
   }
@@ -315,57 +295,62 @@ test('validateTestGovernance counts raw-SQL writes only in non-owner NanoCore te
   }
 });
 
-test('validateTestGovernance fails closed on a missing or invalid raw-SQL write baseline', async () => {
-  const { validateTestGovernance } = await loadGovernance();
-  const root = writeFixtureRepo({
-    'tests/plain.test.mjs': `import test from 'node:test';
-test('plain', () => {});
-`,
-  });
-
-  try {
-    rmSync(join(root, rawSqlWriteBaselinePath));
-    assert.ok(
-      validateTestGovernance(root).some((error) => /missing/i.test(error)),
-      'a missing baseline was accepted'
-    );
-
-    writeFileSync(join(root, rawSqlWriteBaselinePath), '{}\n');
-    assert.ok(
-      validateTestGovernance(root).some((error) => /invalid/i.test(error)),
-      'an invalid baseline was accepted'
-    );
-  } finally {
-    rmSync(root, { force: true, recursive: true });
-  }
-});
-
-test('validate-test-governance CLI refreshes the raw-SQL write count only downward', () => {
+test('scanNanoCoreRawSqlWrites classifies SQLite statements rather than string prefixes', async (t) => {
+  const { scanNanoCoreRawSqlWrites } = await loadGovernance();
   const path = 'apps/nanocore/src/evaluation-candidates.test.ts';
-  const write = "db.prepare('INSERT INTO threads (id) VALUES (?)').run('thread-1');";
-  const root = writeFixtureRepo({
-    [rawSqlWriteBaselinePath]: rawSqlWriteBaseline(1),
-    [path]: write,
-  });
-  const run = (...args) =>
-    spawnSync(process.execPath, [governanceScript, ...args], { cwd: root, encoding: 'utf8' });
-
-  try {
-    assert.equal(run().status, 0);
-    writeFileSync(join(root, path), '');
-    assert.equal(run().status, 1, 'normal validation keeps a reduced allowance stale');
-    assert.equal(run('--refresh-shrink').status, 0);
-    assert.equal(
-      JSON.parse(readFileSync(join(root, rawSqlWriteBaselinePath), 'utf8')).nanoCoreRawSqlWrites,
-      0
-    );
-
-    writeFileSync(join(root, path), write);
-    const before = readFileSync(join(root, rawSqlWriteBaselinePath), 'utf8');
-    assert.notEqual(run('--refresh-shrink').status, 0, 'refresh refuses count growth');
-    assert.equal(readFileSync(join(root, rawSqlWriteBaselinePath), 'utf8'), before);
-  } finally {
-    rmSync(root, { force: true, recursive: true });
+  const cases = [
+    { name: 'empty statement before a write', sql: '; DELETE FROM t', writes: 1 },
+    {
+      name: 'write inside a savepoint batch',
+      sql: 'SAVEPOINT probe; DELETE FROM t; RELEASE probe',
+      writes: 1,
+    },
+    {
+      name: 'outer write after a CTE',
+      sql: 'WITH doomed AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM doomed)',
+      writes: 1,
+    },
+    {
+      name: 'literal template span after a substitution',
+      source: `const value = 1;\ndb.exec(\`SELECT ${String.fromCharCode(36)}{value}; DELETE FROM t\`);`,
+      writes: 1,
+    },
+    {
+      name: 'bracket-quoted identifier containing a write-looking segment',
+      sql: 'SELECT 1 AS [ignored; UPDATE]',
+      writes: 0,
+    },
+    {
+      name: 'temporary trigger body is not a top-level write',
+      sql: 'CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; UPDATE t SET id=1; END;',
+      writes: 0,
+    },
+    {
+      name: 'trigger body CASE END does not terminate the trigger',
+      sql: 'CREATE TRIGGER tr2 AFTER INSERT ON t BEGIN SELECT CASE WHEN 1 THEN 1 ELSE 0 END; UPDATE t SET id=1; END;',
+      writes: 0,
+    },
+    {
+      name: 'real write after a trigger is still counted',
+      sql: 'CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; UPDATE t SET id=1; END; DELETE FROM t',
+      writes: 1,
+    },
+    {
+      name: 'temporary-full trigger form with a following write',
+      sql: 'CREATE TEMPORARY TRIGGER tr3 AFTER INSERT ON t BEGIN SELECT 1; END; INSERT INTO t (id) VALUES (1)',
+      writes: 1,
+    },
+  ];
+  for (const row of cases) {
+    await t.test(row.name, () => {
+      const source = row.source ?? `db.exec(${JSON.stringify(row.sql)});`;
+      const root = writeFixtureRepo({ [path]: source });
+      try {
+        assert.equal(scanNanoCoreRawSqlWrites(root), row.writes);
+      } finally {
+        rmSync(root, { force: true, recursive: true });
+      }
+    });
   }
 });
 
