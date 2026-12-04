@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
+import { compareCodeUnits } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -124,6 +125,7 @@ import {
 import { registerWorkerControlRoutes } from './worker-control-routes.js';
 import * as workerJournal from './worker-governance-turn-executor.js';
 import {
+  createWorkerStorageBinding,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
 } from './worker-storage-binding-records.js';
@@ -171,6 +173,21 @@ const NOW = '2026-10-05T00:00:00.000Z';
 const DIGEST = 'a'.repeat(64);
 
 /** Reuses the factory tests' fixed-effect double; native work and host effects are outside this crossing. */
+const faultStorageLayout = {
+  family: 'openkit-worker',
+  gid: 1000,
+  uid: 1000,
+  version: '1',
+  targets: [{ target: '/openkit/threads' }, { target: '/sandbox' }, { target: '/workspace' }],
+  workingDirectory: '/tmp/openkit-bootstrap',
+};
+const faultStoragePlatform = { architecture: 'amd64', os: 'linux' } as const;
+const retainedInactiveVolume = {
+  target: '/retained-volume',
+  volumeRef: `wsv_${'1'.repeat(32)}`,
+  initialized: true,
+} as const;
+
 function operationDouble(
   effects: NanoHostSessionEffectRequest[],
   transcript: { events: string },
@@ -202,19 +219,8 @@ function operationDouble(
               defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
               values: {},
             },
-            platform: { architecture: 'amd64', os: 'linux' },
-            storageLayout: {
-              family: 'openkit-worker',
-              gid: 1000,
-              uid: 1000,
-              version: '1',
-              targets: [
-                { target: '/openkit/threads' },
-                { target: '/sandbox' },
-                { target: '/workspace' },
-              ],
-              workingDirectory: '/tmp/openkit-bootstrap',
-            },
+            platform: faultStoragePlatform,
+            storageLayout: faultStorageLayout,
           };
         case 'sandbox.create':
           return stockCreateReceipt(request.input, DIGEST).consumer;
@@ -291,6 +297,7 @@ async function faultFixture({
   beforeStorageAttachment,
   receiptStoreId,
   wireCreate = false,
+  priorVolume = false,
 }: {
   alignFixtureWall?: boolean;
   heartbeatClock?: () => string;
@@ -304,6 +311,8 @@ async function faultFixture({
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
   wireCreate?: boolean;
+  /** Seeds a released G=1 binding before the real scheduler reserves it for Create. */
+  priorVolume?: boolean;
 } = {}) {
   if (orderReleaseRefusalRecycle) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-first-release-fault-'));
@@ -645,8 +654,42 @@ async function faultFixture({
       },
     }
   );
+  const selectedVolume = priorVolume
+    ? mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const binding = createWorkerStorageBinding(
+          { sqlite },
+          {
+            deploymentId: target.deploymentId,
+            layout: { ...faultStorageLayout, platform: faultStoragePlatform },
+            runtimeTargetId: target.identityId,
+            workspaceId: scope.workspaceId,
+          }
+        );
+        sqlite
+          .prepare(`UPDATE worker_storage_bindings
+          SET attachment_generation=1, targets_json=? WHERE storage_ref=?`)
+          .run(
+            JSON.stringify([
+              ...binding.targets.map((target) => ({ ...target, initialized: true })),
+              { ...retainedInactiveVolume, active: false },
+            ]),
+            binding.storageRef
+          );
+        return binding;
+      })
+    : null;
   await createTestQueueEntry(coreDb, {
     backendId: 'nanohost',
+    ...(selectedVolume && {
+      workerStorageChoice: {
+        kind: 'selected',
+        storageRef: selectedVolume.storageRef,
+        expectedRevision: selectedVolume.revision,
+        purpose: 'work',
+        goalId: null,
+        taskId: null,
+      },
+    }),
     queueEntryId: 'fault-queue',
     requestId,
     requestedAgentId: setup.manifest.id,
@@ -5349,7 +5392,7 @@ function s3CreatedOutcome(command: S3CreateCommand) {
 
 /** Projects the same compact failure for live results and durable receipt lookup. */
 function s3FailureOutcome(
-  kind: 'not_touched' | 'detached_available',
+  kind: 'not_touched' | 'prior_available' | 'detached_available',
   storage?: Readonly<Record<string, unknown>>
 ) {
   const failureCode = 'effect_failed';
@@ -8186,6 +8229,98 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         });
         expect(f.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('failed');
         expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      } finally {
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'FIX-1 W5: the prior availability tag alone preserves failure and holds the Volume',
+    async () => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      try {
+        const command = await s3PollCreate(f.post);
+        const { storageRef, attachmentGeneration } = command.storage;
+        const failure = s3FailureOutcome('prior_available');
+        expect(
+          await f.post(s3Paths.createResult, {
+            requestId: command.requestId,
+            ...failure.live,
+          })
+        ).toEqual({ status: 204, body: '' });
+        const occurrence = await s3ReadCreateStep(f.coreDb.dataRoot);
+        expect(occurrence?.step).toMatchObject({
+          state: 'failed',
+          control: { outputRefs: [failure.outcome.outcomeDigest] },
+        });
+        expect(
+          onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toMatchObject({ state: 'unknown', attachmentGeneration, currentSandboxBindingRef: null });
+      } finally {
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness.each(['matching', 'inactive-target-mismatch'] as const)(
+    'FIX-1 W5: Core verifies the %s physical target proof for prior availability',
+    async (evidence) => {
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+        priorVolume: true,
+      });
+      try {
+        const command = await s3PollCreate(f.post);
+        const { storageRef, attachmentGeneration, targets } = command.storage;
+        expect(attachmentGeneration).toBe(2);
+        expect(targets).not.toContainEqual(
+          expect.objectContaining({
+            target: retainedInactiveVolume.target,
+          })
+        );
+        const inactive =
+          evidence === 'matching'
+            ? retainedInactiveVolume
+            : { ...retainedInactiveVolume, volumeRef: `wsv_${'2'.repeat(32)}` };
+        const observed = {
+          ...command.storage,
+          attachmentGeneration: 1,
+          targets: [
+            ...targets.map(({ target, volumeRef }) => ({
+              target: String(target),
+              volumeRef,
+              initialized: true,
+            })),
+            inactive,
+          ].sort((left, right) => compareCodeUnits(left.target, right.target)),
+        };
+        const failure = s3FailureOutcome('prior_available', observed);
+        expect(
+          await f.post(s3Paths.createResult, {
+            requestId: command.requestId,
+            ...failure.live,
+          })
+        ).toEqual({ status: 204, body: '' });
+        expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step).toMatchObject({
+          state: 'failed',
+          control: { outputRefs: [failure.outcome.outcomeDigest] },
+        });
+        expect(
+          onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toMatchObject({
+          state: evidence === 'matching' ? 'idle' : 'unknown',
+          attachmentGeneration,
+          targets: expect.arrayContaining([{ ...retainedInactiveVolume, active: false }]),
+        });
       } finally {
         await s3Close(f);
       }

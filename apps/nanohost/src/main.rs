@@ -397,6 +397,7 @@ fn sandbox_lifecycle_result(
 /// Canonicalizes all observed targets, including retained inactive targets.
 fn create_storage_outcome(
     storage: &StorageAttachmentRequest,
+    generation: u64,
     inspection: &serde_json::Value,
 ) -> serde_json::Value {
     let mut targets = inspection["targets"]
@@ -412,7 +413,7 @@ fn create_storage_outcome(
     });
     serde_json::json!({
         "storageRef": storage.storage_ref,
-        "attachmentGeneration": storage.attachment_generation,
+        "attachmentGeneration": generation,
         "scopeDigest": inspection["scopeDigest"],
         "layoutDigest": inspection["layoutDigest"],
         "targets": targets,
@@ -464,7 +465,7 @@ fn inspect_create_failure(
     {
         return create_failure(
             StorageEvidence::DetachedAvailable,
-            Some(create_storage_outcome(storage, &inspection)),
+            Some(create_storage_outcome(storage, generation, &inspection)),
         );
     }
     if generation > 1 && state == Some("conflicted") {
@@ -473,7 +474,10 @@ fn inspect_create_failure(
             && prior["attachment"].is_null()
             && prior["scopeDigest"] == storage.scope_digest
         {
-            return create_failure(StorageEvidence::PriorAvailable, None);
+            return create_failure(
+                StorageEvidence::PriorAvailable,
+                Some(create_storage_outcome(storage, generation - 1, &prior)),
+            );
         }
     }
     create_failure(StorageEvidence::Unusable, None)
@@ -572,7 +576,7 @@ fn execute_create_command(
     let result = serde_json::json!({
         "sandboxId": sandbox_id,
         "state": "created",
-        "storage": create_storage_outcome(&storage, &inspection),
+        "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
     });
     Ok(CreateOutcome::Created {
         outcome_digest: outcome_digest(&result),

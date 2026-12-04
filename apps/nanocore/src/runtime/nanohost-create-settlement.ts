@@ -289,16 +289,18 @@ async function applyCreateStorage(
       ...target,
       initialized: true,
     }));
+  const priorAvailable =
+    outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'prior_available';
   const storage = {
     storageRef: binding.storageRef,
-    attachmentGeneration: binding.attachmentGeneration,
+    attachmentGeneration: binding.attachmentGeneration - Number(priorAvailable),
     layoutDigest: binding.layoutDigest,
     scopeDigest: binding.scopeDigest,
     targets: binding.targets
       .map(({ active, initialized, target, volumeRef }) => ({
         target,
         volumeRef,
-        initialized: active || initialized,
+        initialized: initialized || (!priorAvailable && active),
       }))
       .sort((left, right) => compareCodeUnits(left.target, right.target)),
   };
@@ -308,12 +310,15 @@ async function applyCreateStorage(
       : {
           failureCode: 'effect_failed',
           storageEvidence:
-            outcome.storageEvidence.kind === 'detached_available'
-              ? { kind: 'detached_available', storage }
+            priorAvailable || outcome.storageEvidence.kind === 'detached_available'
+              ? { kind: outcome.storageEvidence.kind, storage }
               : outcome.storageEvidence,
         };
   if (
     outcome.outcomeDigest !== commandInputHash(candidate) ||
+    (priorAvailable &&
+      (binding.attachmentGeneration === 1 ||
+        binding.targets.some(({ initialized }) => !initialized))) ||
     !sameEpoch ||
     (outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'unusable')
   ) {

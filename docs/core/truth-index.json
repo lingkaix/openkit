@@ -1703,23 +1703,23 @@
           "kind": "retained-type",
           "symbol": "struct ReceiptRecord",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 81,
-          "lineEnd": 81
+          "lineStart": 82,
+          "lineEnd": 82
         },
         {
           "kind": "retained-type",
           "symbol": "enum CreateOutcome",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 41,
-          "lineEnd": 41
+          "lineStart": 42,
+          "lineEnd": 42
         }
       ],
       "tests": [
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 655,
-          "lineEnd": 655
+          "lineStart": 705,
+          "lineEnd": 705
         },
         {
           "name": "definite_create_failures_settle_with_verified_storage_evidence",
@@ -1730,8 +1730,8 @@
         {
           "name": "bounded_outcome_handles_32_max_escaped_targets_across_created_and_detached_failure",
           "path": "apps/nanohost/src/create_receipt_witness_tests.rs",
-          "lineStart": 1816,
-          "lineEnd": 1816
+          "lineStart": 1837,
+          "lineEnd": 1837
         }
       ]
     },
@@ -1760,8 +1760,8 @@
         {
           "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 691,
-          "lineEnd": 691
+          "lineStart": 741,
+          "lineEnd": 741
         },
         {
           "name": "consumes a dropped Create result by its original Q on a successor connection",

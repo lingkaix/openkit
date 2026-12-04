@@ -1447,7 +1447,28 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             assert_eq!(inspection["attachment"], Value::Null);
                         }
                         "prior-available" => {
-                            assert_eq!(store.inspect("storage-one", 1)["state"], "available");
+                            let prior = store.inspect("storage-one", 1);
+                            assert_eq!(prior["state"], "available");
+                            assert_ne!(
+                                prior["targets"][0]["volumeRef"],
+                                "storage-one-moved-volume"
+                            );
+                            assert_eq!(
+                                result["outcomeDigest"],
+                                crate::receipt_store::outcome_digest(&json!({
+                                    "failureCode": "effect_failed",
+                                    "storageEvidence": {
+                                        "kind": "prior_available",
+                                        "storage": {
+                                            "storageRef": "storage-one",
+                                            "attachmentGeneration": 1,
+                                            "scopeDigest": prior["scopeDigest"],
+                                            "layoutDigest": prior["layoutDigest"],
+                                            "targets": prior["targets"],
+                                        },
+                                    },
+                                }))
+                            );
                         }
                         "seed-failure" => {
                             let state = store.inspect("storage-seed", 1)["state"].clone();

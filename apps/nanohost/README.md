@@ -155,6 +155,8 @@ Native admission sends and verifies `x-openkit-nanohost-transport-revision` from
 
 Revision 3 readiness attests the private Create receipt store. NanoHost commits a keyed admission before preparing a Sandbox and commits its compact decision before replying. Reconnect reads or retires keys on the receipt paths. The Host keeps the fixed store across Runtime Epoch rebuild. See [Sandbox Create Receipt Store](../../docs/specs/20260802-nanohost_runtime_and_transport.md#sandbox-create-receipt-store).
 
+The receipt store rolls back a verified uncommitted identity write under its store lock. The committed pin and original receipt remain authoritative. Prior Volume availability commits the observed prior generation, layout, scope, target identities and initialization flags in the compact failure digest.
+
 ## Commands
 
 The native TLS transport offers only `h2` with both trust sources. Fresh roots, connection startup, TLS/HTTP2 admission, and the complete readiness acknowledgement share the Epoch owner's 120-second deadline, capped by any remaining rebuild deadline. A ready session has no startup timer. Each successor connection attempt gets one deadline, while an outage preserves the already admitted healthy Epoch.
