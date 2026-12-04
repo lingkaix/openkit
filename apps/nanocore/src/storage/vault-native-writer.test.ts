@@ -8,6 +8,7 @@ import {
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -226,6 +227,7 @@ describe('Vault credential writer native transitions', () => {
         ...configured,
         connectionGeneration: 1,
         physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,

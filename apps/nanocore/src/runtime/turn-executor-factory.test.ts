@@ -511,8 +511,11 @@ function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
 }
 
 /** Returns the exact host-proved storage attachment for one sandbox.create fixture. */
-function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
-  return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
+function nanoHostSandboxCreated(
+  request: NanoHostSessionEffectRequest,
+  physicalEpoch = 'a'.repeat(64)
+) {
+  return stockCreateReceipt(request.input, physicalEpoch).consumer;
 }
 
 /** Inserts one active human user used by factory storage fixtures. */
@@ -1371,6 +1374,7 @@ function createFactoryNanoHostDispatch(
     onRetirement?: () => void;
     onCollection?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onExport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
+    physicalEpoch?: string | (() => string);
   } = {}
 ): NanoHostSessionDispatch {
   return {
@@ -1388,7 +1392,11 @@ function createFactoryNanoHostDispatch(
         hooks.onInspect?.();
         return nanoHostImageInspection(request);
       }
-      if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
+      if (request.kind === 'sandbox.create') {
+        const epoch =
+          typeof hooks.physicalEpoch === 'function' ? hooks.physicalEpoch() : hooks.physicalEpoch;
+        return nanoHostSandboxCreated(request, epoch);
+      }
       if (request.kind === 'bridge.open') {
         return { accepted: true, integrationReady: true, state: 'open' };
       }
@@ -1490,8 +1498,8 @@ async function failLivePartialSandboxActivation(
     .prepare(
       `INSERT INTO nanohost_runtime_targets (
          target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
+         predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
     )
     .run(
       `target_${label}`,
@@ -1606,8 +1614,8 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
     .prepare(
       `INSERT INTO nanohost_runtime_targets (
          target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+         predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+       ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
     )
     .run(
       `target_${label}`,
@@ -1911,7 +1919,7 @@ describe('createConfiguredTurnExecutor', () => {
         packageSnapshotId: identity.packageSnapshotId,
         storage: { storageRef: 'wst_00000000-0000-748a-8c09-e3eb26ff4e25' },
       });
-      const pendingSandbox = dispatch.effect(sandboxCreate);
+      const pendingSandbox = dispatch.effect({ ...sandboxCreate, consumeResult: async () => {} });
       void pendingSandbox.catch(() => undefined);
       await expect(dispatch.poll(physical, 'sandbox.create')).resolves.toEqual({
         ...sandboxCreate.input,
@@ -2635,10 +2643,10 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
                target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_never_polled', 'identity_never_polled',
                        'deployment_never_polled', 1, 1, 1, 1,
-                       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-08-21T00:00:00.000Z'));
         await createNanoHostHarnessRuntime(coreDb, {
@@ -2826,8 +2834,8 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_factory_restore', 'identity_factory_restore', 'deployment_factory_restore', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_factory_restore', 'identity_factory_restore', 'deployment_factory_restore', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       await createNanoHostHarnessRuntime(coreDb, {
@@ -3190,8 +3198,8 @@ describe('createConfiguredTurnExecutor', () => {
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
            target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
+           predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+         ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
       )
       .run(
         `target_${label}`,
@@ -4783,8 +4791,8 @@ describe('createConfiguredTurnExecutor', () => {
     try {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, ?, 1)`)
+        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count)
+        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`)
         .run('a'.repeat(64), new Date().toISOString()));
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -5105,8 +5113,8 @@ describe('createConfiguredTurnExecutor', () => {
       try {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, ?, 1)`)
+        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count)
+        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`)
           .run('a'.repeat(64), new Date().toISOString()));
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: core,
@@ -10760,8 +10768,8 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_restart_same_epoch', 'identity_restart_same_epoch', 'deployment_restart_same_epoch', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_restart_same_epoch', 'identity_restart_same_epoch', 'deployment_restart_same_epoch', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-09-06T00:00:00.000Z'));
       const layout = {
@@ -11556,8 +11564,8 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_absent_cleanup', 'identity_absent_cleanup', 'deployment_absent_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_absent_cleanup', 'identity_absent_cleanup', 'deployment_absent_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-08-21T00:00:00.000Z'));
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -11714,9 +11722,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
                target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_pending_cleanup', 'identity_pending_cleanup',
-                       'deployment_pending_cleanup', 1, 1, 1, 1, ?, ?, 1)`
+                       'deployment_pending_cleanup', 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('a'.repeat(64), timestamp));
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -11944,9 +11952,9 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_reserved_cleanup', 'identity_reserved_cleanup',
-                     'deployment_reserved_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     'deployment_reserved_cleanup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run(failureAt));
       const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -12170,9 +12178,9 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_post_fence', 'identity_post_fence',
-                     'deployment_post_fence', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     'deployment_post_fence', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       const initialRuntime = createConfiguredWorkerLifecycleRuntime({
@@ -12488,8 +12496,8 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_lookup', 'identity_lookup', 'deployment_lookup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_lookup', 'identity_lookup', 'deployment_lookup', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -12663,8 +12671,8 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_harness_unknown', 'identity_harness_unknown', 'deployment_harness_unknown', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_harness_unknown', 'identity_harness_unknown', 'deployment_harness_unknown', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       await createNanoHostHarnessRuntime(coreDb, {
@@ -12728,8 +12736,8 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_factory_compatibility', 'identity_factory_compatibility', 'deployment_factory_compatibility', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_factory_compatibility', 'identity_factory_compatibility', 'deployment_factory_compatibility', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -13888,9 +13896,9 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_human_gate', 'identity_human_gate', 'deployment_human_gate',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-09-03T00:00:00.000Z'));
       let environmentPackage = await completeNanoHostPackage({
@@ -14965,8 +14973,8 @@ describe('createConfiguredTurnExecutor', () => {
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
            target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+           predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
       )
       .run(
         'target_factory_pre_bridge_failure',
@@ -15065,8 +15073,8 @@ describe('createConfiguredTurnExecutor', () => {
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
            target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+           predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+         ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
       )
       .run(
         'target_factory_reservation_failure',
@@ -16044,9 +16052,9 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_resume_open', 'identity_resume_open', 'deployment_resume_open',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-09-06T00:00:00.000Z'));
       const createBackend = () => {
@@ -16217,9 +16225,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
                target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_ready_open', 'identity_ready_open', 'deployment_ready_open',
-                       1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                       1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-09-06T00:00:00.000Z'));
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -16403,9 +16411,9 @@ describe('createConfiguredTurnExecutor', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_restored_proof', 'identity_restored_proof', 'deployment_restored_proof',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-09-06T00:00:00.000Z'));
       const createBackend = () => {
@@ -20588,9 +20596,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
            ) VALUES ('target_idle_eviction', 'identity_idle_eviction', 'deployment_idle_eviction',
-                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                     1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-09-06T00:00:00.000Z'));
         const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -21670,9 +21678,9 @@ describe('createConfiguredTurnExecutor', () => {
     try {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`INSERT INTO nanohost_runtime_targets (
         target_id, identity_id, deployment_id, connection_generation,
-        predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+        predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
       ) VALUES ('target_capacity_guard', 'identity_capacity_guard', '${deploymentId}',
-        83, 1, 1, 1, '${'a'.repeat(64)}', '2026-10-02T10:09:16.893Z', 1)`));
+        83, 1, 1, 1, '${'a'.repeat(64)}', '${TEST_CREATE_RECEIPT_STORE_ID}', '2026-10-02T10:09:16.893Z', 1)`));
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.166.0',
@@ -21774,6 +21782,18 @@ describe('createConfiguredTurnExecutor', () => {
       });
       let transcriptEvent: unknown;
       const nativeDispatch = createFactoryNanoHostDispatch(effects, {
+        physicalEpoch: () =>
+          readAdmittedTestNanoHost(
+            coreDb,
+            (sqlite) =>
+              (
+                sqlite
+                  .prepare(
+                    'SELECT physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = ?'
+                  )
+                  .get('target_capacity_guard') as { physicalEpoch: string }
+              ).physicalEpoch
+          ),
         onExport: async (request) => {
           const stagingPath = join(mkdtempSync(join(tmpdir(), 'round33-export-')), 'complete');
           const bytes = Buffer.from(
@@ -22460,9 +22480,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
                target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_capacity_guard', 'identity_capacity_guard',
-                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-09-06T00:00:00.000Z'));
         await createNanoHostHarnessRuntime(coreDb, {
@@ -22682,9 +22702,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .prepare(
             `INSERT INTO nanohost_runtime_targets (
                target_id, identity_id, deployment_id, connection_generation,
-               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_capacity_guard', 'identity_capacity_guard',
-                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+                       'deployment_capacity_guard', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
           .run('2026-09-06T00:00:00.000Z'));
         await createNanoHostHarnessRuntime(coreDb, {
@@ -23686,8 +23706,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES ('target_credentials', 'identity_credentials', 'deployment_credentials', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES ('target_credentials', 'identity_credentials', 'deployment_credentials', 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       const runtime = createConfiguredWorkerLifecycleRuntime({
@@ -23824,8 +23844,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         .prepare(
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
-             predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-           ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 1)`
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
+           ) VALUES (?, ?, ?, 1, 1, 1, 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
         )
         .run(
           'target_factory_dns_sandbox',
@@ -26970,7 +26990,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           coreDb,
           env: {},
-          nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+          nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects, {
+            physicalEpoch: laterEpoch,
+          }),
           workerControlGateway: new WorkerControlGateway(),
         });
         const native = (fresh.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;

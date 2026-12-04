@@ -29,6 +29,7 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
@@ -236,6 +237,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
         predecessorFenced: true,
         ready: true,
         physicalEpoch: original.originPhysicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       }
     );
   sqlite

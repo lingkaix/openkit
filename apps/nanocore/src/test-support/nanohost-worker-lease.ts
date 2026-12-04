@@ -41,6 +41,7 @@ import {
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
 
 /**
  * Retains an already-decided submission for fixtures that start after Core policy admission.
@@ -302,14 +303,15 @@ export function submitTestNanoHostWorkerLease(
           sqlite
             .prepare(`INSERT INTO nanohost_runtime_targets (
           target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
-          ready, fresh_empty, physical_epoch, observed_at, slot_count, last_fresh_ready_at
-        ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, 1, ?)`)
+          ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count, last_fresh_ready_at
+        ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, 1, ?)`)
             .run(
               targetId,
               targetId,
               deploymentId,
               Number(grant.generation),
               epoch,
+              TEST_CREATE_RECEIPT_STORE_ID,
               createdAt,
               createdAt
             );

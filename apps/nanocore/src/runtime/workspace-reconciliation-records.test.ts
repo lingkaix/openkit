@@ -15,6 +15,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
@@ -112,6 +113,7 @@ describe('workspace reconciliation records', () => {
             ready: true,
             predecessorFenced: true,
             physicalEpoch: 'a'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
           })
         ).resolves.toMatchObject({ state: 'ready' });
         // This fixture seeds the original anchor that the mixed K7 writer still holds.

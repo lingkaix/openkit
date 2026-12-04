@@ -92,6 +92,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { initializeTestCore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
@@ -1422,6 +1423,7 @@ const nanoHostReady = {
   ready: true,
   freshEmpty: true,
   physicalEpoch: 'a'.repeat(64),
+  receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
 } as const;
 const nanoHostPlacement = {
   deploymentId: nanoHostTarget.deploymentId,

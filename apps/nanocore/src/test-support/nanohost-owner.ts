@@ -34,6 +34,13 @@ import type {
   ControlRuntimeTargetResult,
 } from '../storage/runtime-target-codecs.js';
 import { type StorageResult, storageRequestId } from '../storage/storage-owner.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
+
+type TestRuntimeTargetTransitionInput =
+  | Exclude<ControlRuntimeTargetInput, { kind: 'ready' }>
+  | (Omit<Extract<ControlRuntimeTargetInput, { kind: 'ready' }>, 'receiptStoreId'> & {
+      readonly receiptStoreId?: string;
+    });
 
 type HarnessTuple = Parameters<AdmittedNanoHostTransportStorage['owner']['harnessLifecycle']>[0];
 type LocalTransportTuple = Exclude<
@@ -57,7 +64,7 @@ function ready<Value>(value: Value) {
 interface NanoHostFixtureOwner {
   readonly storage: AdmittedNanoHostTransportStorage;
   readonly sqlite: Database.Database;
-  transition(input: ControlRuntimeTargetInput): Promise<ControlRuntimeTargetResult>;
+  transition(input: TestRuntimeTargetTransitionInput): Promise<ControlRuntimeTargetResult>;
   reopen(): Promise<void>;
   setup(write: (sqlite: Database.Database) => void): void;
 }
@@ -267,8 +274,12 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
     get sqlite() {
       return reader;
     },
-    async transition(input: ControlRuntimeTargetInput) {
-      const result = await transitionAdmittedNanoHostRuntimeTarget(storage, input);
+    async transition(input: TestRuntimeTargetTransitionInput) {
+      const normalized: ControlRuntimeTargetInput =
+        input.kind === 'ready'
+          ? { ...input, receiptStoreId: input.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID }
+          : input;
+      const result = await transitionAdmittedNanoHostRuntimeTarget(storage, normalized);
       if (result.state !== 'ready') throw new Error(result.reason);
       return result.value;
     },

@@ -37,6 +37,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
@@ -218,6 +219,7 @@ async function fixture() {
     predecessorFenced: true,
     ready: true,
     physicalEpoch: 'a'.repeat(64),
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: CREATED,
   });
   return { coreDb, dataRoot, actor, token };
@@ -638,6 +640,7 @@ describe('administrator runtime cleanup view', () => {
       identityId: successor.identityId,
       targetId: successor.targetId,
       physicalEpoch: 'e'.repeat(64),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       freshEmpty: true,
       predecessorFenced: true,
       ready: true,

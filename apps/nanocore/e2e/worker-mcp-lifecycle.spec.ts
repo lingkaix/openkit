@@ -43,6 +43,10 @@ import {
 } from '@openkit/protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
+import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../dist/test-support/stock-nanohost-peer.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -331,6 +335,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
+      physicalEpoch: 'a'.repeat(64),
       workspaceId,
       threadId,
       requestId: smokeRequestId,
@@ -347,6 +352,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
+      physicalEpoch: 'a'.repeat(64),
       ...sibling,
       requestId: randomUUID(),
       callFile,
@@ -418,6 +424,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
       h2,
+      physicalEpoch: 'b'.repeat(64),
       workspaceId,
       threadId,
       requestId: randomUUID(),
@@ -530,7 +537,10 @@ async function connectWorkerPeer(input: {
       h2,
       'POST',
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({ physicalEpoch: input.physicalEpoch }),
+      JSON.stringify({
+        physicalEpoch: input.physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      }),
       { 'content-type': 'application/json' }
     );
     assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));
@@ -556,6 +566,7 @@ async function stopWorkerPeer(harness: NanoCoreHarness, closed: Promise<void>): 
 async function runPublicWorkerMcpTurn(input: {
   app: PublicApp;
   h2: ClientHttp2Session;
+  physicalEpoch: string;
   workspaceId: string;
   threadId: string;
   requestId: string;
@@ -639,15 +650,7 @@ async function runPublicWorkerMcpTurn(input: {
   const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
-    sandboxId,
-    state: 'created',
-    storage: {
-      ...sandbox.command.storage,
-      targets: sandbox.command.storage.targets.map((target) => ({
-        ...target,
-        initialized: true,
-      })),
-    },
+    ...stockCreateReceipt({ ...sandbox.command }, input.physicalEpoch).live,
   });
 
   const bridge = await waitForEffect(h2, 'bridge.open', () => taskFailure);

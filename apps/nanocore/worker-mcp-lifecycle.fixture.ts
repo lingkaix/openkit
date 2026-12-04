@@ -66,6 +66,7 @@ import {
 import { observeNativeTaskStartup } from './src/test-support/native-task-admission.js';
 import { operationRequest } from './src/test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identity.js';
+import { stockCreateReceipt } from './src/test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from './src/workspace-membership.js';
 
 // openkit-test-platform: posix
@@ -267,17 +268,7 @@ export async function assertCapturedOutcome(
         };
       }
       if (request.kind === 'sandbox.create') {
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
-          storage: {
-            ...request.input.storage,
-            targets: request.input.storage.targets.map((target) => ({
-              ...target,
-              initialized: true,
-            })),
-          },
-        };
+        return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
       }
       if (request.kind === 'workspace.collect') {
         // This source-less fixture accepts the real empty baseline before native Turn admission.

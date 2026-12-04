@@ -6424,7 +6424,13 @@ describe('nanocore server', () => {
             store,
             workspaceDb,
           })
-        ).rejects.toThrow('Required retained runtime provenance is missing.');
+        ).rejects.toMatchObject({
+          code: 'recovery_required',
+          status: 409,
+          cause: expect.objectContaining({
+            message: 'Required retained runtime provenance is missing.',
+          }),
+        });
         expect(
           getWorkerCheckpoint(
             workspaceDb,

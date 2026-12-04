@@ -35,6 +35,7 @@ import {
   upsertNanoHostRuntimeTarget,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 
@@ -106,6 +107,7 @@ function withHarnessOwner(
             ...target,
             freshEmpty: true,
             physicalEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             predecessorFenced: true,
             ready: true,
           }
