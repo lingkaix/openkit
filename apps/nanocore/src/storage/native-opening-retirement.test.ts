@@ -40,6 +40,7 @@ import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.j
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   createTestStore,
   disposeTestStore,
@@ -823,6 +824,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     freshEmpty: true,
     predecessorFenced: true,
     physicalEpoch: 'a'.repeat(64),
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: new Date().toISOString(),
   });
   if (ready.state !== 'ready' || !ready.value) throw new Error('W1 target readiness failed.');

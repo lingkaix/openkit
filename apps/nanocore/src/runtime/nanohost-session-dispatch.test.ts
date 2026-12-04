@@ -43,7 +43,10 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
@@ -4426,7 +4429,10 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     const post = (path: string, body: unknown) => postOn(client, path, body);
     const epoch = 'a'.repeat(64);
     expect(
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: epoch })
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: epoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })
     ).toEqual({ status: 204, body: '' });
     return {
       root,

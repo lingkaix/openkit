@@ -1416,7 +1416,7 @@ describe('Worker environment operations', () => {
     expect(purgeCalls).toBe(1);
   });
 
-  it.fails('S4P W5 — reruns both S1 HP28 pending purge inspection outcomes (available to idle and missing/unknown to unknown with purgedAt null) while leaving sibling untouched', async () => {
+  it('S4P W5 — reruns both S1 HP28 pending purge inspection outcomes (available to idle and missing/unknown to unknown with purgedAt null) while leaving sibling untouched', async () => {
     let inspectOutcome: 'available' | 'missing' | 'unknown' = 'available';
     let inspectCalls = 0;
     let purgeCalls = 0;

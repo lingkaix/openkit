@@ -28,6 +28,7 @@ import {
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createAttemptAbandonmentStorage } from './attempt-abandonment.test-support.js';
@@ -424,6 +425,7 @@ it.fails('S4P W3 — refuses cold attempt-abandonment Workspace open without a p
       freshEmpty: true,
       predecessorFenced: true,
       physicalEpoch: 'a'.repeat(64),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: new Date().toISOString(),
     });
     if (ready.state !== 'ready' || !ready.value) throw new Error('Target readiness failed.');
