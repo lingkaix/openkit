@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { useWorkspaceStore } from '../workspace-store';
+import { chatKeys } from './data';
 
 const PERSISTENT_NAV_QUERY = '(min-width: 800px)';
 const WORKSPACE_ID = 'ws_019a0000-0000-7000-8000-000000000101';
@@ -14,6 +15,7 @@ const ASSISTANT_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000103';
 const DRAFT_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000104';
 const RECEIVING_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000105';
 const GOAL_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000106';
+const RUNNING_TURN_ID = 'tu_019a0000-0000-7000-8000-000000000301';
 const SHARED_SOURCE_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000107';
 /** A private Knowledge Manager Thread: a private chat row that is not the Assistant Timeline. */
 const KNOWLEDGE_THREAD_ID = 'th_019a0000-0000-7000-8000-000000000108';
@@ -264,6 +266,9 @@ interface ClientOptions {
   goal?: ReturnType<typeof goalView>;
   workerEnvironments?: ReturnType<typeof sharedEnvironment>[];
   workerEnvironmentList?: ReturnType<typeof vi.fn>;
+  dashboard?: ReturnType<typeof vi.fn>;
+  targetsRead?: ReturnType<typeof vi.fn>;
+  steer?: ReturnType<typeof vi.fn>;
 }
 
 /** Builds the minimal Core Client used by the routed shell, lists, dialogs, and timelines. */
@@ -316,11 +321,14 @@ function makeClient(options: ClientOptions = {}): CoreClient {
       'thread.list': vi.fn().mockResolvedValue({ items: options.threads ?? [] }),
       'thread.create': createThread,
       'conversation.submit': submitConversation,
-      'conversation.targets': vi
-        .fn()
-        .mockResolvedValue(
-          (options.targets ?? targetCatalog()) as ReturnType<typeof targetCatalog>
-        ),
+      'conversation.targets':
+        options.targetsRead ??
+        vi
+          .fn()
+          .mockResolvedValue(
+            (options.targets ?? targetCatalog()) as ReturnType<typeof targetCatalog>
+          ),
+      'task.steer': options.steer ?? vi.fn(),
       'task.start': vi.fn(),
       'worker-environment.list':
         options.workerEnvironmentList ??
@@ -332,18 +340,20 @@ function makeClient(options: ClientOptions = {}): CoreClient {
           ) ?? null,
       })),
       'thread.read': vi.fn().mockImplementation(async ({ threadId }) => readThread(threadId)),
-      'thread.dashboard': vi.fn().mockImplementation(async ({ threadId }) => ({
-        turns: [],
-        pendingRequests: [],
-        artifacts: [],
-        taskInputs: [],
-        participants: [],
-        thread: readThread(threadId),
-        viewerUserId: null,
-        workStatus: null,
-        composer: { disabled: false, defaultAgentId: null },
-        itemLog: { href: '' },
-      })),
+      'thread.dashboard':
+        options.dashboard ??
+        vi.fn().mockImplementation(async ({ threadId }) => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: readThread(threadId),
+          viewerUserId: null,
+          workStatus: null,
+          composer: { disabled: false, defaultAgentId: null },
+          itemLog: { href: '' },
+        })),
       'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
       'artifact.list': vi.fn().mockResolvedValue({ items: [] }),
       'goal.create': options.goalCreate ?? vi.fn().mockResolvedValue(goal),
@@ -360,16 +370,19 @@ function makeClient(options: ClientOptions = {}): CoreClient {
  */
 function renderAt(path: string, client: CoreClient) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <AppRoutes />
-          <Location />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[path]}>
+            <AppRoutes />
+            <Location />
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    ),
+  };
 }
 
 /**
@@ -858,6 +871,123 @@ describe('P3 Assistant composer', () => {
       )
     );
     expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
+  });
+
+  it('withholds Retry when a refused new-Turn send meets a running Task', async () => {
+    const user = userEvent.setup();
+    const submitConversation = vi.fn().mockRejectedValue(new ApiCallError(400, 'Invalid request'));
+    const steer = vi.fn().mockResolvedValue({ delivery: 'accepted' });
+    let board = {
+      turns: [] as Array<Record<string, unknown>>,
+      pendingRequests: [],
+      artifacts: [],
+      taskInputs: [],
+      participants: [],
+      thread: threadRecord(DRAFT_THREAD_ID, 'Task draft'),
+      viewerUserId: null,
+      workStatus: null,
+      composer: { disabled: false, defaultAgentId: null },
+      itemLog: { href: '' },
+    };
+    let catalog: {
+      workspaceId: string;
+      threadId: string;
+      defaultTargetRef: string;
+      targets: Array<{
+        targetRef: string;
+        kind: string;
+        label: string;
+        description: string;
+        availability: 'available';
+        unavailableReason: null;
+        threadId: string | null;
+        profileId: null;
+        logicalModels: (typeof NEW_TASK_TARGET)['logicalModels'];
+        defaultLogicalModelId: string;
+        activeTurnId?: string;
+        steerAvailability?: 'available';
+        steerUnavailableReason?: null;
+      }>;
+    } = {
+      workspaceId: WORKSPACE_ID,
+      threadId: DRAFT_THREAD_ID,
+      defaultTargetRef: NEW_TASK_TARGET.targetRef,
+      targets: [NEW_TASK_TARGET],
+    };
+    const { queryClient } = renderAt(
+      `/w/${WORKSPACE_ID}/t/${DRAFT_THREAD_ID}`,
+      makeClient({
+        navigation: [navigationRow(DRAFT_THREAD_ID, 'Task draft', 'task')],
+        submitConversation,
+        steer,
+        dashboard: vi.fn(async () => board),
+        targetsRead: vi.fn(async () => catalog),
+      })
+    );
+
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Intended for a new turn');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    const requestId = submitConversation.mock.calls[0]?.[0]?.requestId;
+
+    board = {
+      ...board,
+      turns: [
+        {
+          id: RUNNING_TURN_ID,
+          owner: { kind: 'workspace', workspaceId: WORKSPACE_ID },
+          threadId: DRAFT_THREAD_ID,
+          triggerActor: { kind: 'user', id: USER_ID },
+          items: [],
+          error: null,
+          configVersion: null,
+          startedAt: TIMESTAMP,
+          completedAt: null,
+          durationMs: null,
+          status: 'running',
+        },
+      ],
+    };
+    catalog = {
+      ...catalog,
+      defaultTargetRef: 'running-worker',
+      targets: [
+        {
+          ...NEW_TASK_TARGET,
+          targetRef: 'running-worker',
+          kind: 'running-worker',
+          label: 'Running worker',
+          description: 'This conversation',
+          threadId: DRAFT_THREAD_ID,
+          activeTurnId: RUNNING_TURN_ID,
+          steerAvailability: 'available',
+          steerUnavailableReason: null,
+        },
+      ],
+    };
+    queryClient.setQueryData(chatKeys.dashboard(WORKSPACE_ID, DRAFT_THREAD_ID), board);
+    queryClient.setQueryData(chatKeys.conversationTargets(WORKSPACE_ID, DRAFT_THREAD_ID), catalog);
+
+    const steerButton = await screen.findByRole('button', { name: 'Steer' });
+    expect(steerButton).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    expect(input).toHaveValue('Intended for a new turn');
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    expect(steer).not.toHaveBeenCalled();
+
+    await user.click(steerButton);
+    await waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+    expect(steer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: DRAFT_THREAD_ID,
+        turnId: RUNNING_TURN_ID,
+        requestId,
+        input: 'Intended for a new turn',
+      })
+    );
+    expect(submitConversation).toHaveBeenCalledTimes(1);
   });
 
   it('retries only the route read when the accepted starter send disconnects while opening', async () => {

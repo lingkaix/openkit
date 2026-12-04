@@ -42,11 +42,12 @@ import { InlineAlert } from './states';
 import { useSteerController } from './steer-context';
 import { appendTranscript, VoiceInputControl, type VoiceTranscribe } from './voice-input';
 
-/** Submits the live Composer draft. A definite refusal uses this instead of a captured copy. */
+/** New-Turn submit owned by the mounted Composer. It never follows the form into steer. */
+let submitNewTurnDraft: (() => void) | null = null;
+
+/** Submits the live Composer draft as a new Turn. A running Task cannot turn this into steer. */
 export function submitCurrentComposerDraft(): void {
-  document
-    .querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')
-    ?.form?.requestSubmit();
+  submitNewTurnDraft?.();
 }
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -320,6 +321,16 @@ export function Composer({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const onVoiceBusy = useCallback((busy: boolean) => setVoiceBusy(busy), []);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const submitNewTurnRef = useRef<() => void>(() => {});
+  useLayoutEffect(() => {
+    const invoke = () => {
+      submitNewTurnRef.current();
+    };
+    submitNewTurnDraft = invoke;
+    return () => {
+      if (submitNewTurnDraft === invoke) submitNewTurnDraft = null;
+    };
+  }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const restoreMessageFocus = useRef(false);
   const confirmingFileHandoff = useRef(false);
@@ -612,6 +623,12 @@ export function Composer({
       }
       return;
     }
+    await submitNewTurn();
+  }
+
+  /** New-Turn admission only. Steer stays on the explicit Steer control above. */
+  async function submitNewTurn() {
+    if (live?.mode === 'keep-draft' || live?.mode === 'steer') return;
     if (!canSubmit || !onSubmit) return;
     const draft: ComposerDraft = {
       ...(files.length ? { files: [...files] } : {}),
@@ -655,6 +672,9 @@ export function Composer({
       onSubmit
     );
   }
+  submitNewTurnRef.current = () => {
+    void submitNewTurn();
+  };
 
   /** One existing work handoff confirmation admits only the exact displayed brief and selected files. */
   function confirmFileHandoff() {

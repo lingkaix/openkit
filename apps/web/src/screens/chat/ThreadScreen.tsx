@@ -19,6 +19,7 @@ import {
   TextField,
   ToggleButton,
 } from '../../primitives';
+import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
@@ -253,6 +254,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       : undefined;
   const submissionFailureKind =
     submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
+  const newTurnHeld = useSteerController()?.live != null;
   // Holds the unknown request across the pending Check. The mutation itself is pending
   // then, so its error class cannot keep the freeze. A later unknown error restores it.
   const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
@@ -783,14 +785,18 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     error={submission.error}
                     threadVisibility={thread.data?.visibility}
                     requestId={submission.variables?.draft.requestId}
-                    onRetry={() => {
-                      if (submissionFailureKind !== 'unknown') {
-                        submitCurrentComposerDraft();
-                        return;
-                      }
-                      const draft = submission.variables?.draft;
-                      if (draft) void submitConversation(draft);
-                    }}
+                    onRetry={
+                      submissionFailureKind === 'unknown'
+                        ? () => {
+                            const draft = submission.variables?.draft;
+                            if (draft) void submitConversation(draft);
+                          }
+                        : newTurnHeld
+                          ? undefined
+                          : () => {
+                              submitCurrentComposerDraft();
+                            }
+                    }
                     onEdit={() => {
                       document
                         .querySelector<HTMLTextAreaElement>('textarea[name="message"], textarea')
