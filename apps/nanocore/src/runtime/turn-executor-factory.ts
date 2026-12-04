@@ -22,6 +22,7 @@ import {
   isSealedTurnTerminal,
   readRetainedV1,
   responsibleUserIdForActor,
+  SandboxPhysicalStopResultSchema,
   type WorkOwner,
   workspaceIdForOwner,
 } from '@openkit/protocol';
@@ -3601,6 +3602,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<NanoHostClaimedCleanupResult> {
     const anchor = this.findDurableBackendSession(identity);
     if (!anchor) throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
+    if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch)
+      return this.observeFencedSandboxStop(anchor, carriage);
     if (this.liveClaimedCleanup.has(identity.packageSnapshotId))
       throw new Error('NanoHost cleanup already has a live claim owner.');
     const captureObservers = new Map<string, ReturnType<typeof observeWorkspaceCaptureWrites>>();
@@ -3647,9 +3650,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cleanupTarget: occurrence,
         ...(observeUnknown ? { consumeUnknown: observeUnknown } : {}),
         consumeResult: async (result) => {
-          if (result.sandboxId !== sandboxId || result.state !== 'deleted')
+          if (
+            result.sandboxId !== sandboxId ||
+            result.incarnationId !==
+              nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
+            result.originPhysicalEpoch !== occurrence.physicalEpoch ||
+            result.observingPhysicalEpoch !== occurrence.physicalEpoch ||
+            result.state !== 'deleted' ||
+            result.proofKind !== 'exact'
+          )
             throw new Error('NanoHost retained cleanup result contradicts the original request.');
-          await this.settleReopenedCreateCleanup(session, occurrence.deleteRequestId, sandboxId);
+          await this.settleReopenedCreateCleanup(session, occurrence.deleteRequestId, result);
           await accept({ kind: 'deleted', requestId: occurrence.deleteRequestId });
         },
       },
@@ -3661,13 +3672,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async settleReopenedCreateCleanup(
     session: WorkerBackendSessionRecord,
     requestId: string,
-    sandboxId: string
+    result: Readonly<Record<string, unknown>>
   ): Promise<void> {
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
     if (attempt.deadline !== null) return;
     const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
     const scope = { dataRoot: workspace.dataRoot, workspaceId: workspace.workspaceId };
-    const digest = commandInputHash({ sandboxId, state: 'deleted' });
+    const { resourceSummary: _diagnostic, ...physicalResult } = result;
+    const digest = commandInputHash(physicalResult);
     let original: ExecutionInvocation;
     let intent: ExecutionJournalIntent;
     let existing: ExecutionInvocation | null;
@@ -3729,6 +3741,52 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (existing?.state !== 'completed')
       await endWorkerTurnJournalStep(store, scope, consume, 'completed', [digest]);
+  }
+
+  /** Re-proves only the admitted historical stop. S5 owns every logical transition after this. */
+  private async observeFencedSandboxStop(
+    session: WorkerBackendSessionRecord,
+    carriage: NanoHostCleanupCarriage
+  ): Promise<Extract<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>> {
+    const original = carriage.stopOccurrence;
+    const observer = carriage.target;
+    if (
+      !this.sessionDispatch ||
+      !original ||
+      original.physicalEpoch !== session.originPhysicalEpoch ||
+      original.targetId !== session.runtimeTargetId ||
+      original.deploymentId !== session.deploymentId
+    )
+      throw new NanoHostCleanupFencePendingError();
+    const request = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
+      attemptId: session.attemptId,
+      sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+    });
+    if (request.requestId !== original.deleteRequestId)
+      throw new NanoHostCleanupFencePendingError();
+    carriage.assertCurrent();
+    const { resourceSummary: _diagnostic, ...result } = requireNanoHostResultObject(
+      await this.sessionDispatch.effect({
+        ...request,
+        stopObservation: { original, observer },
+        beforeDelivery: () => carriage.assertCurrent,
+        consumeResult: async () => carriage.assertCurrent(),
+        signal: AbortSignal.timeout(15_000),
+      })
+    );
+    carriage.assertCurrent();
+    const proof = SandboxPhysicalStopResultSchema.parse({
+      ...result,
+      requestId: request.requestId,
+    });
+    if (proof.state !== 'deleted' || proof.proofKind !== 'epoch-fenced')
+      throw new NanoHostCleanupFencePendingError();
+    const { identityId, deploymentId, targetId, connectionGeneration } = observer;
+    return {
+      kind: 'epoch-fenced',
+      proof,
+      observer: { identityId, deploymentId, targetId, connectionGeneration },
+    };
   }
 
   /** Clears Turn staging and retains its inspected cleanup handle through the release fence. */
@@ -3828,25 +3886,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (durableSandbox && durableSandbox.sandboxBindingRef !== anchor.sandboxBindingRef))
       )
         throw new Error('NanoHost cleanup no longer owns the original physical Sandbox.');
-      if (recovery && epoch && recovery.carriage.target.physicalEpoch !== epoch) {
-        this.requireLaterFreshRuntimeTarget(identity.runtimeTargetId, epoch, identity.deploymentId);
-        if (durableSandbox) {
-          await this.handoffSandboxAgentSessionProofs(durableSandbox.sandboxBindingRef);
-          if (recovery.carriage.retainFencedSandbox) recovery.carriage.assertCurrent();
-          await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
-          if (!recovery.carriage.retainFencedSandbox)
-            await removeNanoHostSandboxRuntimeByBinding(
-              this.harnessWriter(),
-              durableSandbox.sandboxBindingRef
-            );
-          this.forgetSharedSandbox(durableSandbox.sandboxCompatibilityKey);
-        } else {
-          await this.releaseWorkerStorageForFailedMaterialization(pendingStorage);
-        }
-        recovery.carriage.assertCurrent();
-        recovery.prove({ kind: 'fenced-absence', originPhysicalEpoch: epoch });
-        return;
-      }
       const provedScope = [
         session?.sharedHarness.sandbox,
         ...[...this.sessions.values()].map((candidate) => candidate.sharedHarness.sandbox),
@@ -3910,7 +3949,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('NanoHost cleanup identity contradicts its physical Sandbox.');
       // A retained idle invocation can consume its actual result without renewed contact.
-      // Missing result evidence still requires the existing later-Epoch absence proof.
+      // Missing result evidence keeps the original hold for the covering-release owner.
       if (
         !session &&
         durableSandbox &&
@@ -3938,33 +3977,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (resultOnly) {
           this.cleanupRecoveryResults.set(identity.packageSnapshotId, resultOnly);
         } else {
-          this.requireLaterFreshRuntimeTarget(
-            durableSandbox.runtimeTargetId,
-            durableSandbox.originPhysicalEpoch,
-            identity.deploymentId
-          );
-          // Physical absence does not erase accepted native proof or its immutable storage lineage.
-          await this.handoffSandboxAgentSessionProofs(durableSandbox.sandboxBindingRef);
-          await this.releaseWorkerStorageForSandbox(durableSandbox.sandboxBindingRef);
-          await removeNanoHostSandboxRuntimeByBinding(
-            this.harnessWriter(),
-            durableSandbox.sandboxBindingRef
-          );
-          this.forgetSharedSandbox(durableSandbox.sandboxCompatibilityKey);
-          return;
+          throw new NanoHostCleanupFencePendingError();
         }
       }
       if (durableCleanupFailure) {
-        this.requireLaterFreshRuntimeTarget(
-          durableCleanupFailure.runtimeTargetId,
-          durableCleanupFailure.originPhysicalEpoch,
-          identity.deploymentId
-        );
-        await this.releaseWorkerStorageForFailedMaterialization(
-          this.findWorkerStorageForFailedMaterialization(durableCleanupFailure)
-        );
-        this.livePartialMaterializations.delete(identity.packageSnapshotId);
-        return;
+        throw new NanoHostCleanupFencePendingError();
       }
       const livePartial = this.livePartialMaterializations.get(identity.packageSnapshotId);
       if (!session && livePartial) {
@@ -4482,13 +4499,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         .catch(() => {});
       return;
     }
-    if (this.readCurrentPhysicalEpoch(identity.runtimeTargetId) !== originPhysicalEpoch)
-      this.requireLaterFreshRuntimeTarget(
-        identity.runtimeTargetId,
-        originPhysicalEpoch,
-        identity.deploymentId
-      );
-    else this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
+    if (!sameEpoch) throw new NanoHostCleanupFencePendingError();
+    this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
     const storage = this.readNanoHost((owner) =>
       getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
     );
@@ -10259,58 +10271,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost cleanup physical Epoch anchor is unavailable.');
     }
     return requireStoredNanoHostPhysicalEpoch(backendSession.originPhysicalEpoch);
-  }
-
-  /** Requires a different fresh physical Epoch before an unknown cleanup can settle. */
-  private requireLaterFreshRuntimeTarget(
-    runtimeTargetId: string,
-    originPhysicalEpoch: string,
-    deploymentId: string
-  ): void {
-    requireStoredNanoHostPhysicalEpoch(originPhysicalEpoch);
-    const runtimeTarget = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT deployment_id AS deploymentId, predecessor_fenced AS predecessorFenced,
-                ready, fresh_empty AS freshEmpty, physical_epoch AS physicalEpoch
-         FROM nanohost_runtime_targets
-         WHERE target_id = ?`
-        )
-        .get(runtimeTargetId)
-    ) as
-      | {
-          readonly deploymentId: string;
-          readonly freshEmpty: number;
-          readonly physicalEpoch: string | null;
-          readonly predecessorFenced: number;
-          readonly ready: number;
-        }
-      | undefined;
-    if (
-      !runtimeTarget ||
-      runtimeTarget.deploymentId !== deploymentId ||
-      runtimeTarget.predecessorFenced !== 1 ||
-      runtimeTarget.ready !== 1 ||
-      runtimeTarget.freshEmpty !== 1 ||
-      !runtimeTarget.physicalEpoch ||
-      !isEntityId('hepoch', runtimeTarget.physicalEpoch) ||
-      runtimeTarget.physicalEpoch === originPhysicalEpoch
-    ) {
-      // Only coherent same-Epoch exclusion is an expected wait; every other proof refusal stays ordinary.
-      if (
-        runtimeTarget?.deploymentId === deploymentId &&
-        runtimeTarget.predecessorFenced === 1 &&
-        runtimeTarget.ready === 1 &&
-        runtimeTarget.freshEmpty === 1 &&
-        runtimeTarget.physicalEpoch &&
-        isEntityId('hepoch', runtimeTarget.physicalEpoch) &&
-        runtimeTarget.physicalEpoch === originPhysicalEpoch
-      )
-        throw new NanoHostCleanupFencePendingError();
-      throw new Error(
-        'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
-      );
-    }
   }
 
   /** Reads one exact current authenticated physical Epoch. */

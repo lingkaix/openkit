@@ -462,16 +462,14 @@ export async function cleanupNanoHostPreparation(
       assertCurrent,
       cleanupOnly: true,
       captureReadOnly: true,
+      ...(occurrence ? { stopOccurrence: occurrence } : {}),
       admit: (command) => {
         assertCurrent();
         if (!continuation) throw new ControlProductPreconditionError();
         continuation.admit(command);
       },
     });
-    if (
-      result.kind === 'idle-deleted' ||
-      (result.kind === 'deleted' && !continuation?.admittedDelete(result.requestId))
-    )
+    if (result.kind !== 'deleted' || !continuation?.admittedDelete(result.requestId))
       throw new ControlProductPreconditionError();
   } catch (error) {
     if (canClaim && !(error instanceof ControlProductPreconditionError))
@@ -754,23 +752,20 @@ export function bindBootNanoHostAttemptRecovery(
           throw new ControlProductPreconditionError();
       };
       assertCurrent();
-      const result =
-        close && !close.absence
-          ? null
-          : await cleanupOwners.cleanupClaimedBackendSession(identity, {
-              target,
-              assertCurrent,
-              admit: () => {
-                throw new ControlProductPreconditionError();
-              },
-              ...(close ? { retainFencedSandbox: true } : {}),
-            });
-      if (
-        result &&
-        (result.kind !== 'fenced-absence' ||
-          result.originPhysicalEpoch !== session.originPhysicalEpoch)
-      )
+      if (proof.cleanupOccurrence) {
+        await cleanupOwners.cleanupClaimedBackendSession(identity, {
+          target,
+          assertCurrent,
+          admit: () => {
+            throw new ControlProductPreconditionError();
+          },
+          stopOccurrence: proof.cleanupOccurrence,
+        });
+        // S5 reads the scoped physical report under this original claim. The Epoch fence
+        // alone cannot create a terminal cleanup disposition.
         return hold;
+      }
+      if (!close || close.absence) return hold;
       assertCurrent();
       return settleCleanup(
         {
@@ -780,9 +775,11 @@ export function bindBootNanoHostAttemptRecovery(
           kind: 'transition',
           target,
           toState: 'physical-cleaned',
-          cleanupResult: close
-            ? { kind: 'harness-close', operationId: close.operationId, sequence: close.sequence }
-            : result!,
+          cleanupResult: {
+            kind: 'harness-close',
+            operationId: close.operationId,
+            sequence: close.sequence,
+          },
           observedAt: now(),
         },
         close ? () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId) : undefined
@@ -976,9 +973,7 @@ export function bindBootNanoHostAttemptRecovery(
         });
         if (
           (result.kind === 'deleted' && !continuation.admittedDelete(result.requestId)) ||
-          (result.kind === 'fenced-absence' &&
-            (result.originPhysicalEpoch !== session.originPhysicalEpoch ||
-              result.originPhysicalEpoch === target.physicalEpoch))
+          result.kind === 'epoch-fenced'
         )
           return hold;
       } catch (error) {

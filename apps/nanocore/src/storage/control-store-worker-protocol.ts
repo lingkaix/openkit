@@ -901,10 +901,6 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
           requestId: z.string().regex(/^[a-f0-9]{64}$/),
           observedAt: z.iso.datetime({ precision: 3 }),
         }),
-        z.strictObject({
-          kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: NanoHostPhysicalEpochSchema,
-        }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
       ])
@@ -981,10 +977,6 @@ const cleanupOnlyClassification = z.strictObject({
         z.strictObject({
           kind: z.literal('deleted'),
           requestId: z.string().regex(/^[a-f0-9]{64}$/),
-        }),
-        z.strictObject({
-          kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: NanoHostPhysicalEpochSchema,
         }),
       ]),
     }),

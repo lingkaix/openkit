@@ -224,22 +224,9 @@ export class ExecutionReconciler {
       if (operation === 'sandbox.delete')
         deleted = readConsumedIdleDelete(db, session) ?? undefined;
     }
-    const currentTarget = nanoHost.readTarget(session.runtimeTargetId);
-    const target = currentTarget.state === 'ready' ? currentTarget.value : null;
-    const absent =
-      target?.deploymentId === session.deploymentId &&
-      target.predecessorFenced &&
-      target.ready &&
-      target.freshEmpty &&
-      target.physicalEpoch &&
-      isEntityId('hepoch', target.physicalEpoch) &&
-      target.physicalEpoch !== session.originPhysicalEpoch;
-    if (residentBinding !== undefined && (deleted || absent)) {
+    if (residentBinding !== undefined && deleted) {
       const resident = nanoHost.readResident(residentBinding);
-      if (resident.state === 'ready' && resident.value === null)
-        return absent
-          ? { kind: 'fenced-absence', originPhysicalEpoch: session.originPhysicalEpoch }
-          : (deleted ?? null);
+      if (resident.state === 'ready' && resident.value === null) return deleted;
     }
     return null;
   }
@@ -344,7 +331,7 @@ export class ExecutionReconciler {
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
-      return { ...selected, action: 'release' };
+      throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {

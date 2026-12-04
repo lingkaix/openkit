@@ -660,15 +660,21 @@ fn execute_effect_command(
                 serde_json::json!({"failureCode": "effect_failed"})
             } else {
                 match coordinator.stop_incarnation(incarnation, origin, name) {
-                    Ok(true) => serde_json::json!({
-                        "state": "deleted",
-                        "proofKind": "exact",
-                        "sandboxId": name,
-                        "incarnationId": incarnation,
-                        "originPhysicalEpoch": origin,
-                        "observingPhysicalEpoch": coordinator.physical_epoch(),
-                    }),
-                    Ok(false) => serde_json::json!({"state": "stop-pending"}),
+                    Ok(proof) if proof.state == "deleted" => {
+                        let mut result = serde_json::json!({
+                            "state": "deleted",
+                            "proofKind": "exact",
+                            "sandboxId": name,
+                            "incarnationId": incarnation,
+                            "originPhysicalEpoch": origin,
+                            "observingPhysicalEpoch": coordinator.physical_epoch(),
+                        });
+                        if let Some(summary) = proof.resource_summary {
+                            result["resourceSummary"] = summary;
+                        }
+                        result
+                    }
+                    Ok(_) => serde_json::json!({"state": "stop-pending"}),
                     Err(_) => serde_json::json!({"failureCode": "effect_failed"}),
                 }
             };
@@ -1013,6 +1019,42 @@ fn execute_effect_command(
     result
 }
 
+/// Answers an original-target question on a successor after the outside startup barrier.
+fn observe_prior_epoch_stop(
+    coordinator: &EpochCoordinator,
+    receipt_store: &ReceiptStore,
+    command: &PolledEffectCommand,
+) -> ExecutedEffectResult {
+    let scoped = || {
+        let name = command.input["sandboxId"].as_str()?;
+        let origin = command.origin_physical_epoch.as_deref()?;
+        let incarnation = command.input["incarnationId"].as_str()?;
+        (openshell_address::sandbox_name(incarnation).as_deref() == Ok(name)
+            && openshell_address::incarnation_from_backend_binding(
+                command.input["backendSessionId"].as_str()?,
+                command.input["packageSnapshotId"].as_str()?,
+            ) == Some(incarnation)
+            && origin != coordinator.physical_epoch())
+        .then_some((origin, incarnation, name))
+    };
+    let Some((origin, incarnation, name)) = scoped() else {
+        return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
+    };
+    if !coordinator.can_observe_predecessor_absence()
+        || !matches!(receipt_store.recognizes_stop_origin(origin, name), Ok(true))
+    {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    }
+    ExecutedEffectResult::Json(serde_json::json!({
+        "state": "deleted",
+        "proofKind": "epoch-fenced",
+        "sandboxId": name,
+        "incarnationId": incarnation,
+        "originPhysicalEpoch": origin,
+        "observingPhysicalEpoch": coordinator.physical_epoch(),
+    }))
+}
+
 /// Applies the existing reconnect retention rule to the actual pending-result slot.
 fn clear_pending_after_failure(
     pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
@@ -1134,6 +1176,8 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         .map_err(|_| "nanohost resolver source invalid")?;
     let mut evidence = EpochEvidenceWriter::new(PathBuf::from(EVIDENCE_ROOT))
         .map_err(|_| "nanohost evidence root unavailable")?;
+    sandbox_stop::require_prior_mounts_absent(Path::new("/run/openkit/nanohost"))?;
+    sandbox_stop::require_prior_mounts_absent(Path::new("/var/lib/openkit/nanohost"))?;
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
@@ -1614,6 +1658,11 @@ async fn run_sessions(
                             let executed = match create_admission {
                                 Some(CreateAdmission::Replay(ref outcome)) => {
                                     Ok(ExecutedEffectResult::Create(outcome.clone()))
+                                }
+                                _ if command.kind == RuntimeEffectKind::DeleteSandbox
+                                    && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
+                                {
+                                    Ok(observe_prior_epoch_stop(coordinator, receipt_store, &command))
                                 }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };

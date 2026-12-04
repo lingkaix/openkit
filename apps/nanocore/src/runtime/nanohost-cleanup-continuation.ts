@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
+import type { z } from 'zod';
 import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
 import type {
+  NanoHostCleanupOccurrence,
   NanoHostRecoveryLease,
   NanoHostWorkerRecoveryState,
 } from '../storage/nanohost-recovery-native.js';
@@ -48,10 +51,10 @@ export interface NanoHostCleanupCarriage {
   readonly target: NanoHostRuntimeTargetRecord;
   readonly admit: (command: NanoHostCleanupCommand) => void;
   readonly assertCurrent: () => void;
+  /** The original admitted occurrence permits an observation after an applied Epoch fence. */
+  readonly stopOccurrence?: NanoHostCleanupOccurrence;
   /** Native-only expiry must preserve capture sources without publishing them. */
   readonly captureReadOnly?: boolean;
-  /** The absence CAS still needs the original Harness slot. It removes the fenced projection. */
-  readonly retainFencedSandbox?: true;
   /** The original materialization has no Native Worker submission. */
   readonly cleanupOnly?: true;
 }
@@ -60,7 +63,17 @@ export interface NanoHostCleanupCarriage {
 export type NanoHostClaimedCleanupResult =
   | { readonly kind: 'deleted'; readonly requestId: string }
   | { readonly kind: 'idle-deleted'; readonly requestId: string; readonly observedAt: string }
-  | { readonly kind: 'fenced-absence'; readonly originPhysicalEpoch: string };
+  | {
+      readonly kind: 'epoch-fenced';
+      readonly proof: Extract<
+        z.output<typeof SandboxPhysicalStopResultSchema>,
+        { state: 'deleted' }
+      >;
+      readonly observer: Pick<
+        NanoHostCleanupCarriage['target'],
+        'identityId' | 'deploymentId' | 'targetId' | 'connectionGeneration'
+      >;
+    };
 
 /** The producer withdrew its dispatch right for this exact winning settled final. */
 export class NanoHostCleanupFinalWon extends Error {

@@ -119,6 +119,7 @@ pub(crate) struct ReceiptStore {
     directory: File,
     _lock: File,
     identity: StoreIdentity,
+    previous_epoch: Option<String>,
 }
 
 impl ReceiptStore {
@@ -217,6 +218,7 @@ impl ReceiptStore {
             directory,
             _lock: lock,
             identity,
+            previous_epoch: None,
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
@@ -225,6 +227,7 @@ impl ReceiptStore {
             store.check_identity()?;
             store.discard_uncommitted_receipts()?;
             if store.identity.current_physical_epoch != epoch {
+                store.previous_epoch = Some(store.identity.current_physical_epoch.clone());
                 let mut next = store.identity.clone();
                 next.current_physical_epoch = epoch.to_owned();
                 next.retired_in_current_epoch.clear();
@@ -232,6 +235,39 @@ impl ReceiptStore {
             }
         }
         Ok(store)
+    }
+
+    /// Recognizes an original from this authenticated receipt store after the startup barrier.
+    ///
+    /// Older Epochs remain eligible through the original retained Create receipt. Retired or
+    /// unrecognized scope remains pending. This read cannot issue or replay any command.
+    pub(crate) fn recognizes_stop_origin(
+        &self,
+        origin: &str,
+        sandbox_id: &str,
+    ) -> io::Result<bool> {
+        self.check_identity()?;
+        if origin == self.identity.current_physical_epoch {
+            return Ok(false);
+        }
+        if self.previous_epoch.as_deref() == Some(origin) {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(&self.root)?.take(4096) {
+            let name = entry?.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|key| hex_id(key))
+            else {
+                continue;
+            };
+            let receipt = self.read_record(key)?;
+            if receipt.origin_physical_epoch == origin && receipt.sandbox_id == sandbox_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns the store pin for authenticated readiness.

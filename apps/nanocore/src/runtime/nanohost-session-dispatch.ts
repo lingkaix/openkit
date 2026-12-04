@@ -41,6 +41,7 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
@@ -319,6 +320,14 @@ export interface NanoHostSessionRouteRequest {
 export interface NanoHostSessionEffectRequest {
   /** Private claim authority for the first recovery cleanup and its exact continuation. */
   readonly cleanupCarriage?: NanoHostCleanupCarriage;
+  /** Original admitted stop pin and current observer. This permits only read-only reproof. */
+  readonly stopObservation?: {
+    readonly original: NanoHostCleanupTarget & {
+      readonly deleteRequestId: string;
+      readonly physicalEpoch: string;
+    };
+    readonly observer: NanoHostCleanupTarget;
+  };
   /** Private preparation lineage; never copied into a command body. */
   readonly imageSettlement?: WorkerImageSettlementIdentity;
   /** Authenticated administrative provenance and current authorization; never carried on the wire. */
@@ -569,6 +578,7 @@ export interface NanoHostSessionDispatch {
 /** One process-local pending effect owned by the dispatcher. */
 interface PendingNanoHostEffect {
   readonly cleanupTarget?: NanoHostCleanupTarget;
+  readonly stopObservation?: NanoHostSessionEffectRequest['stopObservation'];
   /** Original allowance, retained to distinguish an ended producer from a live one. */
   readonly signal?: AbortSignal | undefined;
   readonly deliveryDeadlineUnixMs?: number | undefined;
@@ -608,7 +618,7 @@ interface PendingNanoHostEffect {
   resolve: (result: unknown) => void;
   accepted: boolean;
   imageBuildInputServed?: boolean;
-  /** Physical Epoch current when this command entered the dispatch queue. */
+  /** Original physical Epoch. An authorized stop observation can use an authenticated successor. */
   originPhysicalEpoch?: string;
   resultOnlyGroup?: NanoHostResultOnlyGroup;
 }
@@ -1078,7 +1088,21 @@ export function createNanoHostSessionDispatch(
         if (!readiness) {
           throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
         }
-        const originPhysicalEpoch = requireCurrentReadiness(readiness);
+        const observingPhysicalEpoch = requireCurrentReadiness(readiness);
+        let originPhysicalEpoch = observingPhysicalEpoch;
+        if (request.stopObservation) {
+          if (
+            operation !== 'sandbox.delete' ||
+            request.cleanupCarriage ||
+            !request.beforeDelivery ||
+            request.requestId !== request.stopObservation.original.deleteRequestId
+          )
+            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
+          originPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
+            request.stopObservation.original.physicalEpoch
+          );
+          requireStopObservation(readiness, request.stopObservation);
+        }
         let imageExecution: PendingNanoHostEffect['imageExecution'];
         if (operation === 'image.acquire' && request.imageSettlement) {
           const coreDb = input.coreDb!;
@@ -1232,6 +1256,7 @@ export function createNanoHostSessionDispatch(
           pendingEffects.set(operation, {
             telemetryContext: captureTelemetryContext(),
             ...(request.cleanupCarriage ? { cleanupTarget: request.cleanupCarriage.target } : {}),
+            stopObservation: request.stopObservation,
             ...(collectionAbort ? { collectionAbort } : {}),
             accepted: false,
             signal: request.signal,
@@ -1564,7 +1589,8 @@ export function createNanoHostSessionDispatch(
         pending.command &&
         !(operation === 'sandbox.create' && pending.accepted) &&
         pending.originPhysicalEpoch !== undefined &&
-        pending.originPhysicalEpoch !== pollingPhysicalEpoch
+        (pending.stopObservation?.observer.physicalEpoch ?? pending.originPhysicalEpoch) !==
+          pollingPhysicalEpoch
       ) {
         await removePendingEffectGroup(pendingEffects, operation, pending);
         pending.reject(
@@ -1621,6 +1647,8 @@ export function createNanoHostSessionDispatch(
             !matchesCleanupTarget(pending.cleanupTarget, pollingReadiness)
           )
             throw new Error('NanoHost recovery cleanup generation changed before delivery.');
+          if (pending.stopObservation)
+            requireStopObservation(pollingReadiness, pending.stopObservation);
           assertOwner?.();
         } catch (cause) {
           await removePendingEffectGroup(pendingEffects, operation, pending);
@@ -2275,6 +2303,34 @@ function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
   );
 }
 
+/** Checks the exact enrolled target and applied original M7 fence for successor observations. */
+function requireStopObservation(
+  readiness: NanoHostPhysicalReadiness,
+  observation: NonNullable<NanoHostSessionEffectRequest['stopObservation']>
+): void {
+  const { original, observer } = observation;
+  requireCurrentReadiness(readiness);
+  if (
+    !matchesCleanupTarget(observer, readiness) ||
+    original.targetId !== observer.targetId ||
+    original.identityId !== observer.identityId ||
+    original.deploymentId !== observer.deploymentId ||
+    original.physicalEpoch === observer.physicalEpoch ||
+    original.connectionGeneration >= observer.connectionGeneration ||
+    !readAppliedNanoHostPhysicalEpochFence(
+      readiness.runtimeTarget.coreDb,
+      {
+        deploymentId: original.deploymentId,
+        runtimeTargetId: original.targetId,
+        physicalEpoch: original.physicalEpoch,
+        minimumGeneration: original.connectionGeneration,
+      },
+      null
+    )
+  )
+    throw effectTransportError(409, 'NanoHost stop observation lacks the original applied fence.');
+}
+
 function assertCurrentReadiness(
   readiness: NanoHostPhysicalReadiness,
   target: ReturnType<typeof getNanoHostRuntimeTarget>
@@ -2342,7 +2398,8 @@ function canDiscardCleanedDeleteResult(
     readiness.runtimeTarget.coreDb !== coreDb ||
     !/^[0-9a-f]{64}$/.test(requestId) ||
     typeof result.sandboxId !== 'string' ||
-    result.state !== 'deleted'
+    result.state !== 'deleted' ||
+    result.proofKind !== 'exact'
   )
     return false;
   requireCurrentReadiness(readiness);
@@ -2598,6 +2655,18 @@ async function settleNanoHostCorrelatedResult(
         'NanoHost retained effect result has a different physical Epoch.'
       );
   }
+  if (pending.stopObservation) {
+    const readiness = readyPhysicalConnections.get(physicalConnection);
+    if (
+      !readiness ||
+      pending.acceptedConnection !== physicalConnection ||
+      (!isExactEffectFailure &&
+        resultBody.state !== 'stop-pending' &&
+        resultBody.proofKind !== 'epoch-fenced')
+    )
+      throw effectTransportError(409, 'NanoHost stop observation has a conflicting observer.');
+    requireStopObservation(readiness, pending.stopObservation);
+  }
   if (pending.cleanupTarget) {
     const readiness = readyPhysicalConnections.get(physicalConnection);
     if (!readiness || !matchesCleanupTarget(pending.cleanupTarget, readiness))
@@ -2671,8 +2740,12 @@ async function settleNanoHostCorrelatedResult(
   }
   if (operation === 'sandbox.delete' && resultBody.state === 'stop-pending') {
     const readiness = readyPhysicalConnections.get(physicalConnection);
-    if (!readiness || requireCurrentReadiness(readiness) !== pending.originPhysicalEpoch)
-      throw effectTransportError(409, 'NanoHost pending stop is outside the original Epoch.');
+    if (
+      !readiness ||
+      requireCurrentReadiness(readiness) !==
+        (pending.stopObservation?.observer.physicalEpoch ?? pending.originPhysicalEpoch)
+    )
+      throw effectTransportError(409, 'NanoHost pending stop is outside the selected Epoch.');
     await removePendingEffectGroup(pendingEffects, operation, pending);
     completedEffects.set(operation, {
       redeliveredConnection: physicalConnection,
@@ -2709,6 +2782,7 @@ async function settleNanoHostCorrelatedResult(
     (resultBody.sandboxId !== pending.command.sandboxId ||
       resultBody.incarnationId !== pending.command.incarnationId ||
       resultBody.originPhysicalEpoch !== pending.originPhysicalEpoch ||
+      resultBody.proofKind !== (pending.stopObservation ? 'epoch-fenced' : 'exact') ||
       resultBody.state !== 'deleted')
   ) {
     throw effectTransportError(409, 'NanoHost delete result disagrees with its command.');
