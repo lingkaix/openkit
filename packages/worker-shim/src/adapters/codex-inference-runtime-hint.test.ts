@@ -92,6 +92,36 @@ describe('worker inference runtime hints', () => {
     });
   });
 
+  it('accepts an omitted request kind when validated parent lineage establishes a native child', () => {
+    const fixture = createCodexRuntimeHintFixture({
+      request_kind: undefined,
+      parent_thread_id: '018f2f55-7f6d-7d95-a4d0-5f4b6f2b5e04',
+    });
+
+    expect(
+      readCodexInferenceRuntimeHint(fixture.headers, { client_metadata: fixture.clientMetadata })
+    ).toEqual({
+      nativeSessionId: fixture.turnMetadata.session_id,
+      nativeThreadId: fixture.turnMetadata.thread_id,
+      nativeTurnId: fixture.turnMetadata.turn_id,
+      parentNativeThreadId: fixture.turnMetadata.parent_thread_id,
+      runtimeFamily: 'codex',
+    });
+  });
+
+  it('rejects a malformed request kind even when parent lineage is present', () => {
+    for (const requestKind of [null, 'unknown', 'memory']) {
+      const fixture = createCodexRuntimeHintFixture({
+        request_kind: requestKind,
+        parent_thread_id: '018f2f55-7f6d-7d95-a4d0-5f4b6f2b5e04',
+      });
+
+      expect(() =>
+        readCodexInferenceRuntimeHint(fixture.headers, { client_metadata: fixture.clientMetadata })
+      ).toThrow('Worker inference runtime hint is invalid.');
+    }
+  });
+
   it('normalizes custom Codex sub-agent labels without retaining the label', () => {
     const fixture = createCodexRuntimeHintFixture({ subagent_kind: 'other' }, 'private-role-name');
 

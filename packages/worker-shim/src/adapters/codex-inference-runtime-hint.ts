@@ -69,7 +69,6 @@ function readCodexInferenceRuntimeHint(
   const nativeThreadId = readBoundedString(parsed.thread_id);
   const nativeTurnId = readOptionalBoundedString(parsed.turn_id);
   const parentNativeThreadId = readOptionalBoundedString(parsed.parent_thread_id);
-  const requestKind = requireWorkerResponsesRequestKind(parsed.request_kind);
   const canonicalSubagentKind = readSubagentKind(parsed.subagent_kind);
 
   requireProjection(clientMetadata.session_id, nativeSessionId);
@@ -85,6 +84,10 @@ function readCodexInferenceRuntimeHint(
     clientMetadata['x-openai-subagent'],
     headers.get('x-openai-subagent')
   );
+  const requestKind = readWorkerResponsesRequestKind(
+    parsed.request_kind,
+    parentNativeThreadId !== undefined
+  );
 
   const nativeCacheLineageId = Object.hasOwn(request, 'prompt_cache_key')
     ? readBoundedString(request.prompt_cache_key)
@@ -97,19 +100,24 @@ function readCodexInferenceRuntimeHint(
     ...(nativeTurnId ? { nativeTurnId } : {}),
     ...(parentNativeThreadId ? { parentNativeThreadId } : {}),
     runtimeFamily: 'codex',
-    requestKind,
+    ...(requestKind ? { requestKind } : {}),
     ...(subagentKind ? { subagentKind } : {}),
   };
 }
 
 /**
- * Requires one request kind emitted by the pinned Codex Responses worker path.
+ * Reads one request kind emitted by the pinned Codex Responses worker path.
  *
  * @param value Canonical request kind.
- * @returns The validated native request phase.
- * @throws Error when the request cannot belong to the supported worker Responses path.
+ * @param allowOmitted Whether validated parent lineage already establishes a native child.
+ * @returns The validated native request phase, or undefined only for that native child omission.
+ * @throws Error when the phase is malformed or a non-child omits it.
  */
-function requireWorkerResponsesRequestKind(value: unknown): 'turn' | 'prewarm' | 'compaction' {
+function readWorkerResponsesRequestKind(
+  value: unknown,
+  allowOmitted: boolean
+): 'turn' | 'prewarm' | 'compaction' | undefined {
+  if (value === undefined && allowOmitted) return undefined;
   if (value !== 'turn' && value !== 'prewarm' && value !== 'compaction') {
     throw invalidRuntimeHint();
   }
