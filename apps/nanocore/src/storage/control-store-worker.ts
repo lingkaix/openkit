@@ -322,6 +322,7 @@ import {
   readControlSchemaApplicationInput,
   type ServerOwnerDescriptor,
   type ServerWorkKernelReply,
+  type UnscopedOpenFile,
 } from './control-store-worker-protocol.js';
 import { applyRepairWorkerCommand } from './control-store-worker-repair.js';
 import {
@@ -5952,6 +5953,25 @@ async function preserveServerOwnerBeforeMigration(
   }
 }
 
+/** Rechecks the client's exact unscoped OPEN selection before using it for SQLite. */
+function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boolean {
+  try {
+    const directory = realpathSync(dirname(path));
+    if (join(directory, basename(path)) !== binding.path) return false;
+    const parent = lstatSync(directory);
+    const leaf = lstatSync(binding.path, { throwIfNoEntry: false });
+    return (
+      parent.isDirectory() &&
+      `${parent.dev}:${parent.ino}` === binding.parent &&
+      (leaf
+        ? leaf.isFile() && leaf.nlink === 1 && `${leaf.dev}:${leaf.ino}` === binding.leaf
+        : binding.leaf === null)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function openDatabase(request: OpenRequest): Promise<void> {
   if (databases.has(request.database)) {
     reply(failure(request.id, 'invalid-request'));
@@ -5971,6 +5991,10 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   let contentMount = request.contentMount;
   const dataRoot = request.dataRoot === undefined ? undefined : realpathSync(request.dataRoot);
   const split = request.serverOwner;
+  if (request.unscopedFile && !isUnscopedOpenFileCurrent(request.path, request.unscopedFile)) {
+    reply(failure(request.id, 'invalid-request'));
+    return;
+  }
   if (split?.owner === 'server-work') {
     contentMount = {
       root: join(dataRoot!, 'server', 'evidence', 'backend'),
@@ -5980,9 +6004,10 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   }
   const path = split
     ? serverStoragePath(dataRoot!, split.owner)
-    : request.create && !existsSync(request.path)
-      ? join(realpathSync(dirname(request.path)), basename(request.path))
-      : realpathSync(request.path);
+    : (request.unscopedFile?.path ??
+      (request.create && !existsSync(request.path)
+        ? join(realpathSync(dirname(request.path)), basename(request.path))
+        : realpathSync(request.path)));
   if (split) {
     if (path !== request.path || request.database !== `server-owner:${path}`)
       throw new ServerOwnerAdmissionError('unsupported');

@@ -1700,6 +1700,13 @@ const serverWorkOwnerResultSchema = z.discriminatedUnion('kind', [
 /** One result from the original Server work mutation's covering FULL commit. */
 export type ServerWorkOwnerMutationResult = z.infer<typeof serverWorkOwnerResultSchema>;
 
+/** The canonical destination and its physical identity selected by an unscoped OPEN. */
+export interface UnscopedOpenFile {
+  readonly path: string;
+  readonly parent: string;
+  readonly leaf: string | null;
+}
+
 /**
  * Trusted internal database-worker requests.
  *
@@ -1730,6 +1737,8 @@ export type ControlWorkerCommand =
           readonly dataRoot?: string;
           /** Admitted private Storage binding; never derived from an incoming content locator. */
           readonly contentMount?: ControlProductContentMount;
+          /** Transient physical proof from the client's unscoped admission gate. */
+          readonly unscopedFile?: UnscopedOpenFile;
         }
       | {
           readonly operation: 'app-kernel';
@@ -3432,6 +3441,7 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
           'serverOwner',
           'migrateServerOwner',
           'communicationExpiryPolicy',
+          'unscopedFile',
         ]
       ) &&
       typeof value.path === 'string' &&
@@ -3439,6 +3449,17 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       typeof value.create === 'boolean' &&
       (value.dataRoot === undefined ||
         (typeof value.dataRoot === 'string' && isAbsolute(value.dataRoot))) &&
+      (value.unscopedFile === undefined ||
+        (value.dataRoot === undefined &&
+          isRecord(value.unscopedFile) &&
+          exactFields(value.unscopedFile, ['path', 'parent', 'leaf']) &&
+          typeof value.unscopedFile.path === 'string' &&
+          isAbsolute(value.unscopedFile.path) &&
+          typeof value.unscopedFile.parent === 'string' &&
+          /^\d+:\d+$/.test(value.unscopedFile.parent) &&
+          (value.unscopedFile.leaf === null ||
+            (typeof value.unscopedFile.leaf === 'string' &&
+              /^\d+:\d+$/.test(value.unscopedFile.leaf))))) &&
       (value.migrateServerOwner === undefined ||
         (value.migrateServerOwner === true && value.serverOwner !== undefined && !value.create)) &&
       (value.communicationExpiryPolicy === undefined ||

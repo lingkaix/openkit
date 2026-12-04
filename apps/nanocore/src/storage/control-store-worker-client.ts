@@ -340,6 +340,7 @@ import {
   type ServerWorkKernelInput,
   type ServerWorkOwnerMutation,
   type ServerWorkOwnerMutationResult,
+  type UnscopedOpenFile,
 } from './control-store-worker-protocol.js';
 import {
   type ControlCoreImageResult,
@@ -516,7 +517,7 @@ class NanoHostServingAcknowledgementTimeout extends ControlStoreWorkerError {
 }
 
 type Success = Extract<ControlWorkerReply, { status: 'ok' }>;
-type OpenCommand = Extract<ControlWorkerCommand, { operation: 'open' }>;
+type OpenCommand = Omit<Extract<ControlWorkerCommand, { operation: 'open' }>, 'unscopedFile'>;
 type WorkerControlFinalStage = NonNullable<
   Extract<ControlWorkerCommand, { operation: 'worker-control-final-status' }>['nanoHostFinal']
 >;
@@ -2684,7 +2685,8 @@ class ControlStoreWorkerClient {
   /** Reserves physical identity before posting; unrelated openings never wait for another native ACK. */
   private reserveOpening(
     command: Omit<OpenCommand, 'operation'>,
-    serverFile: Stats | undefined
+    serverFile: Stats | undefined,
+    unscopedFile?: UnscopedOpenFile
   ): {
     path: string;
     identity: string | undefined;
@@ -2694,7 +2696,9 @@ class ControlStoreWorkerClient {
     let identity: string | undefined;
     try {
       let incoming: Stats | undefined;
-      if (command.serverOwner) {
+      if (unscopedFile) {
+        path = unscopedFile.path;
+      } else if (command.serverOwner) {
         path = serverStoragePath(command.dataRoot!, command.serverOwner.owner);
         if (command.path !== path || command.database !== `server-owner:${path}`)
           throw new ServerOwnerAdmissionError('unsupported');
@@ -2709,7 +2713,7 @@ class ControlStoreWorkerClient {
           ? realpathSync(command.path)
           : join(realpathSync(dirname(command.path)), basename(command.path));
       }
-      identity = incoming ? `${incoming.dev}:${incoming.ino}` : undefined;
+      identity = unscopedFile?.leaf ?? (incoming ? `${incoming.dev}:${incoming.ino}` : undefined);
       // Incoming identity is read first: an alias of a newly initialized file implies
       // that its earlier reserved path can now supply that inode, even before ACK.
       for (const opening of this.openings.values()) {
@@ -6243,10 +6247,7 @@ class ControlStoreWorkerClient {
     recovery?: ControlFrozenNativeCall
   ): WorkspaceWriterLease | undefined {
     const { dataRoot, productOwner } = command;
-    if (!dataRoot || productOwner?.kind !== 'workspace') {
-      if (!dataRoot) this.refuseUnscopedWorkspaceWriter(command.path);
-      return;
-    }
+    if (!dataRoot || productOwner?.kind !== 'workspace') return;
     const { workspaceId } = productOwner;
     const owner = this.workspaceMutations(dataRoot);
     if (this.databaseHolds.get(command.database)?.rawCapture)
@@ -6292,25 +6293,37 @@ class ControlStoreWorkerClient {
     }
   }
 
-  /** Existing generic SQLite fixtures may open private files, never a registered Workspace. */
-  private refuseUnscopedWorkspaceWriter(path: string): void {
-    let canonical: string;
+  /** Selects a private physical destination or refuses an unscoped registered or ambiguous file. */
+  private admitUnscopedWriter(path: string): UnscopedOpenFile {
+    let binding: UnscopedOpenFile;
+    const name = basename(path);
     try {
-      canonical = realpathSync(path);
+      const directory = realpathSync(dirname(path));
+      const parent = lstatSync(directory);
+      const canonical = join(directory, name);
+      const leaf = lstatSync(canonical, { throwIfNoEntry: false });
+      if (!parent.isDirectory() || (leaf && (!leaf.isFile() || leaf.nlink !== 1)))
+        throw new Error('Physical database identity is ambiguous.');
+      binding = {
+        path: canonical,
+        parent: `${parent.dev}:${parent.ino}`,
+        leaf: leaf ? `${leaf.dev}:${leaf.ino}` : null,
+      };
     } catch {
-      return; // The existing opening reservation checks missing files and dangling links.
+      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const dbDirectory = dirname(canonical);
+    const dbDirectory = dirname(binding.path);
     const workspace = dirname(dbDirectory);
     const workspaces = dirname(workspace);
     if (
-      basename(canonical) !== 'workspace.sqlite' ||
+      name !== 'workspace.sqlite' ||
       basename(dbDirectory) !== 'db' ||
       basename(workspaces) !== 'workspaces'
     )
-      return;
+      return binding;
     try {
-      if (!this.readWorkspaceWriterRegistry(dirname(workspaces), basename(workspace))) return;
+      if (!this.readWorkspaceWriterRegistry(dirname(workspaces), basename(workspace)))
+        return binding;
     } catch {
       // An unreadable registry cannot authorize this unscoped open.
     }
@@ -6440,10 +6453,18 @@ class ControlStoreWorkerClient {
     recovery: ControlFrozenNativeCall | undefined
   ): Promise<void> {
     const binding = structuredClone(command);
-    const physical = this.reserveOpening(binding, serverFile);
+    const unscopedFile =
+      binding.dataRoot === undefined ? this.admitUnscopedWriter(binding.path) : undefined;
+    const physical = this.reserveOpening(binding, serverFile, unscopedFile);
     this.assertParentOpenAdmission(binding, physical.path);
     const submit = () =>
-      this.request({ ...binding, operation: 'open' }, undefined, physical.host, false, recovery);
+      this.request(
+        { ...binding, operation: 'open', ...(unscopedFile ? { unscopedFile } : {}) },
+        undefined,
+        physical.host,
+        false,
+        recovery
+      );
     const opening: Opening = {
       command: binding,
       ...physical,
@@ -10866,6 +10887,12 @@ class ControlStoreWorkerClient {
       this.assertFrozenCall(entry.command, entry.recovery, opening, entry);
       if (entry.command.operation === 'open' && entry.recovery && 'binding' in entry.recovery)
         this.assertFrozenWorkspaceWriter(entry.recovery);
+      if (
+        entry.command.operation === 'open' &&
+        entry.command.unscopedFile &&
+        !isDeepStrictEqual(this.admitUnscopedWriter(entry.command.path), entry.command.unscopedFile)
+      )
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     } catch (error) {
       const members = entry.cohort?.frame.requests.map(
         (request) => this.pending.get(request.id)!

@@ -2,16 +2,18 @@
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { gzipSync } from 'node:zlib';
@@ -39,6 +41,7 @@ const probe = vi.hoisted(() => ({
   facts: undefined as undefined | { canonical: string; captureId: string; gate: SharedArrayBuffer },
   events: [] as Record<string, unknown>[],
   onPhase: undefined as undefined | ((phase: string) => Promise<void>),
+  onGenericOpenPost: undefined as undefined | (() => void),
   errors: [] as string[],
   mainPhase: 'setup',
   workerOrdinal: 0,
@@ -223,6 +226,8 @@ vi.mock('node:worker_threads', async (load) => {
               operation: message.operation,
               database: message.database,
             });
+          if (message?.operation === 'open' && message.database === 'generic')
+            probe.onGenericOpenPost?.();
           return post(message, ...args);
         };
       }
@@ -309,6 +314,7 @@ const roots: string[] = [];
 const handles: { sqlite: Database.Database }[] = [];
 afterEach(async () => {
   probe.onPhase = undefined;
+  probe.onGenericOpenPost = undefined;
   for (const handle of handles.splice(0)) if (handle.sqlite.open) handle.sqlite.close();
   await shutdownControlStoreWorkerClient();
   probe.facts = undefined;
@@ -874,3 +880,81 @@ it('S4P FIX-2 refuses an unscoped Native OPEN of a registered canonical Workspac
     )
   ).toEqual([]);
 });
+
+it('S4P FIX-3 refuses a cold unscoped OPEN through a hard link outside the Workspace layout', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  const alias = join(f.root, 'alias.sqlite');
+  const original = readFileSync(f.canonical);
+  linkSync(f.canonical, alias);
+  const boundary = record('cold-unscoped-alias-open');
+
+  await expect
+    .soft(client.open({ database: 'generic', path: alias, create: false }))
+    .rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
+  expect.soft(probe.events.filter((event) => isGenericOpenAfter(event, boundary))).toEqual([]);
+  expect(readFileSync(f.canonical)).toEqual(original);
+  expect(readFileSync(alias)).toEqual(original);
+});
+
+it('S4P FIX-3 refuses unscoped creation at a missing registered Workspace leaf', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  rmSync(f.canonical);
+  expect(statSync(dirname(f.canonical)).isDirectory()).toBe(true);
+  const boundary = record('missing-registered-leaf-open');
+
+  await expect
+    .soft(client.open({ database: 'generic', path: f.canonical, create: true }))
+    .rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
+  expect.soft(probe.events.filter((event) => isGenericOpenAfter(event, boundary))).toEqual([]);
+  expect(existsSync(f.canonical)).toBe(false);
+});
+
+it.each(['posting hold', 'native delivery'] as const)(
+  'S4P FIX-3 refuses a cold unscoped OPEN if its parent changes at %s',
+  async (cut) => {
+    const f = await fixture(false);
+    const client = getControlStoreWorkerClient();
+    const parent = join(f.root, 'private');
+    const path = join(parent, 'new.sqlite');
+    mkdirSync(parent);
+    const original = statSync(parent).ino;
+    const changeParent = () => {
+      renameSync(parent, join(f.root, 'displaced'));
+      mkdirSync(parent);
+    };
+    const resume = cut === 'posting hold' ? await client.pauseForDataRootBackup() : undefined;
+    if (!resume) probe.onGenericOpenPost = changeParent;
+    const boundary = record('unscoped-open');
+    const refusal = expect
+      .soft(client.open({ database: 'generic', path, create: true }))
+      .rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
+    if (resume) {
+      try {
+        changeParent();
+      } finally {
+        resume();
+      }
+    }
+
+    await refusal;
+    expect(statSync(parent).ino).not.toBe(original);
+    expect
+      .soft(probe.events.filter((event) => isGenericOpenAfter(event, boundary)))
+      .toHaveLength(resume ? 0 : 1);
+    expect(existsSync(path)).toBe(false);
+  }
+);
+
+/** Selects actual unscoped OPEN posts after the cold fixture is ready. */
+function isGenericOpenAfter(event: Record<string, unknown>, boundary: number): boolean {
+  return (
+    Number(event.order) > boundary &&
+    event.kind === 'native-post' &&
+    event.database === 'generic' &&
+    event.operation === 'open'
+  );
+}
