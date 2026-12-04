@@ -7032,6 +7032,12 @@ describe('First run (board 18)', () => {
       'href',
       '/settings/workspaces/new'
     );
+    expect(screen.getByText('Create a Worker agent')).toBeInTheDocument();
+    expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /Open Administration/i })[0]).toHaveAttribute(
+      'href',
+      '/settings/administration'
+    );
   });
 
   it('offers a calm ready path when a workspace already exists', async () => {

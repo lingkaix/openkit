@@ -116,6 +116,32 @@ export function FirstRunScreen() {
             </Link>
           }
         />
+        <SetupRow
+          step={3}
+          title="Create a Worker agent"
+          help="Ask the private administration conversation in Administration to create and prepare a Worker agent. It uses the existing administration and Worker environment operations."
+          trailing={
+            <Link
+              to="/settings/administration"
+              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              Open Administration
+            </Link>
+          }
+        />
+        <SetupRow
+          step={4}
+          title="Activate owner-direct Policy"
+          help="Review the shipped first human proposal in Administration, then apply it. Application and reload are separate; a proposal alone does not activate owner-direct."
+          trailing={
+            <Link
+              to="/settings/administration"
+              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              Open Administration
+            </Link>
+          }
+        />
       </Card>
     </Page>
   );
