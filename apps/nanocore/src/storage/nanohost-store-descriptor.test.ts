@@ -216,7 +216,7 @@ describe('NanoHost extension baseline', () => {
         fenceNanoHostRuntimeTargetAfterRestart(owner, '2026-11-20T00:00:02.000Z')
       )();
       expect(stopped).toMatchObject({ connectionGeneration: 1, physicalEpoch: null, ready: false });
-      expect(() => publishReady(readiness)).toThrow(/stale/);
+      expect(() => publishReady(readiness)).toThrow(/generation cannot become ready/);
     } finally {
       sqlite.close();
     }

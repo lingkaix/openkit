@@ -20,7 +20,7 @@ import {
   createNanoHostEffectRequest,
   nanoHostCleanupEffectInput,
 } from '../runtime/nanohost-effect-identity.js';
-import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-harness-records.js';
+import { readNanoHostOriginalSandboxBinding } from '../runtime/nanohost-original-placement.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';

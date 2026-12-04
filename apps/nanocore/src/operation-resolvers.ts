@@ -47,7 +47,7 @@ import {
 import { readPendingOperationLineage } from './pending-request-operations.js';
 import { PolicyInterception } from './policy/interception.js';
 import { requireSchedulerExecutionAttempt } from './runtime/execution-attempt-records.js';
-import { readRecoveryOperationLineage } from './runtime/worker-recovery.js';
+import { readRecoveryOperationLineage } from './runtime/worker-recovery-lineage.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';

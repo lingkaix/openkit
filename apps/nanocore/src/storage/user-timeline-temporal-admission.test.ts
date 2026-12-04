@@ -13,6 +13,7 @@ import {
   createOpenKitAccessTokenRecord,
   getOpenKitAccessTokenRecord,
 } from '../auth/access-token-store.js';
+import * as operationResolvers from '../operation-resolvers.js';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -36,10 +37,6 @@ const seen = vi.hoisted(() => ({
   openCaptured: undefined as (() => void) | undefined,
   releaseOpen: undefined as (() => void) | undefined,
   gate: undefined as SharedArrayBuffer | undefined,
-  pauseThread: '',
-  admissions: 0,
-  admissionCaptured: undefined as (() => void) | undefined,
-  admissionRelease: undefined as Promise<void> | undefined,
   releaseAdmission: undefined as (() => void) | undefined,
 }));
 
@@ -55,29 +52,6 @@ vi.mock('better-sqlite3', async (load) => {
         return sqlite;
       },
     }),
-  };
-});
-
-// Delay only return from the second actual admission. Its original credential, scope and
-// Thread checks execute unchanged first; no authority or result is fabricated.
-vi.mock('../operation-resolvers.js', async (load) => {
-  const actual = await load<typeof import('../operation-resolvers.js')>();
-  const { OPERATION_DEFINITIONS } = await import('@openkit/app-api-schemas');
-  return {
-    ...actual,
-    admitOperation: async (...args: Parameters<typeof actual.admitOperation>) => {
-      const admitted = await actual.admitOperation(...args);
-      if (
-        seen.pauseThread &&
-        args[0] === OPERATION_DEFINITIONS['thread.timeline'] &&
-        (args[1] as { threadId?: string }).threadId === seen.pauseThread &&
-        ++seen.admissions === 2
-      ) {
-        seen.admissionCaptured?.();
-        await seen.admissionRelease;
-      }
-      return admitted;
-    },
   };
 });
 
@@ -215,10 +189,6 @@ afterEach(async () => {
     seen.openCaptured = undefined;
     seen.releaseOpen = undefined;
     seen.gate = undefined;
-    seen.pauseThread = '';
-    seen.admissions = 0;
-    seen.admissionCaptured = undefined;
-    seen.admissionRelease = undefined;
     seen.releaseAdmission = undefined;
   }
 });
@@ -260,11 +230,11 @@ function source(path: string) {
     sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
   };
 }
-async function reached(boundary: Promise<void>, request: Promise<unknown>, label: string) {
+async function reached(boundary: Promise<void>, request: Promise<Response>, label: string) {
   await Promise.race([
     boundary,
-    request.then(() => {
-      throw new Error(`Public Timeline settled before ${label}.`);
+    request.then((response) => {
+      throw new Error(`Public Timeline settled with status ${response.status} before ${label}.`);
     }),
   ]);
 }
@@ -443,10 +413,18 @@ it('retains the actual User reader through Timeline current-admission continuati
   const captured = holdOriginalOpen();
   const admission = deferred();
   const release = deferred();
-  seen.pauseThread = f.thread.id;
-  seen.admissionCaptured = admission.resolve;
-  seen.admissionRelease = release.promise;
+  let admissions = 0;
   seen.releaseAdmission = release.resolve;
+  // Delay only return from the real repeat admission, after its credential, scope and Thread checks.
+  const admit = operationResolvers.admitOperation;
+  vi.spyOn(operationResolvers, 'admitOperation').mockImplementation(async (...args) => {
+    const admitted = await admit(...args);
+    if (admitted.input?.threadId === f.thread.id && ++admissions === 2) {
+      admission.resolve();
+      await release.promise;
+    }
+    return admitted;
+  });
   const reading = f.request('thread.timeline', { ...f.selectors, anchor: { kind: 'catch-up' } });
   pending.push(reading);
   await reached(captured, reading, 'the genuine successful User OPEN reply');
@@ -455,11 +433,11 @@ it('retains the actual User reader through Timeline current-admission continuati
   await native.observe(f.path); // The actual selected native receiver is live after its real OPEN.
   seen.releaseOpen!();
   await reached(admission.promise, reading, 'return from the actual second Timeline admission');
-  expect(seen.admissions).toBeGreaterThan(1);
+  expect(admissions).toBe(2);
   const liveReaders = seen.readers.filter((reader) => reader.open);
   report('reader-at-real-admission-continuation', {
     selectedOriginalOpen: true,
-    actualAdmissionCount: seen.admissions,
+    actualAdmissionCount: admissions,
     actualReaderOpen: liveReaders.length > 0,
     actualMainReaders: seen.readers.length,
   });
@@ -534,7 +512,7 @@ it('retains the actual User reader through Timeline current-admission continuati
   clean(f.path);
   expect(source(f.path)).toEqual(f.originalSource);
   report('physical-close-after-timeline-continuation', {
-    actualAdmissionCount: seen.admissions,
+    actualAdmissionCount: admissions,
     actualProjections: projections,
     nativeCloseCalls: Atomics.load(gate, 1),
     nativePhysicalCloses: Atomics.load(gate, 2),

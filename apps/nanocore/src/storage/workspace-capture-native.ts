@@ -4,7 +4,7 @@ import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-r
 import {
   type NanoHostOriginalSandboxBinding,
   readNanoHostOriginalSandboxBinding,
-} from '../runtime/nanohost-harness-records.js';
+} from '../runtime/nanohost-original-placement.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import {

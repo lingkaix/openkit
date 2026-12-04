@@ -329,6 +329,7 @@ import {
   ControlCoreNanoHostFinalInputSchema,
   CoreJournalRefusal,
 } from './core-journal-codecs.js';
+import * as coreJournalReads from './core-journal-native.js';
 import {
   admitNanoHostFirstSubmissionInDb,
   admitNanoHostWorkerFinalInDb,
@@ -2462,7 +2463,8 @@ function applyNanoHostOwnerMutation(
                       { sqlite: native },
                       workspace,
                       lease,
-                      classification.target
+                      classification.target,
+                      coreJournalReads
                     )
                   )
                 : null;
@@ -2624,7 +2626,8 @@ function applyNanoHostOwnerMutation(
                         pkg.snapshot,
                         attempt,
                         coordinates,
-                        input.target
+                        input.target,
+                        coreJournalReads
                       )
                     : undefined;
                 if ((input.readyBinding || input.unenqueued) && !readyBindingProof)
@@ -2659,7 +2662,8 @@ function applyNanoHostOwnerMutation(
                     pkg.snapshot,
                     attempt,
                     coordinates,
-                    input.target
+                    input.target,
+                    coreJournalReads
                   );
                 let fencedUnactivated = false;
                 if (providerImport) {
@@ -5228,7 +5232,7 @@ function flush(owner: OwnedDatabase): void {
                             lease,
                             undefined,
                             undefined,
-                            core
+                            { core, reads: coreJournalReads }
                           ),
                       })
               ),

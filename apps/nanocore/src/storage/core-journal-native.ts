@@ -101,9 +101,11 @@ import {
   hasSettledOriginalHarnessClose,
   matchConsumedNanoHostDelete,
   readNanoHostReadyBindingCleanup,
+} from '../runtime/nanohost-harness-records.js';
+import {
   readOriginalNanoHostDeleteAddress,
   readOriginalNanoHostPlacementForAttempt,
-} from '../runtime/nanohost-harness-records.js';
+} from '../runtime/nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from '../runtime/nanohost-physical-epoch.js';
 import {
   createNanoHostPlacementRetirementReceipt,
@@ -247,6 +249,16 @@ import {
   listWorkspaceMaterializationRecords,
   requireCompleteBackendWorkspaceHandleHandoff,
 } from './workspace-handoff-read.js';
+
+// Bind the same Core proof readers when the Core writer calls a Native read directly.
+const coreJournalReads = {
+  hasAppliedOriginalEpochFence,
+  isRetiredOriginalAgentSessionBinding,
+  matchesNanoHostTerminalFence,
+  readAppliedOriginalEpochFenceRef,
+  readQualifiedFencedNanoHostCloseout,
+  requireCorePlacementWriterAbsence,
+};
 
 function requireNanoHostEvidence<T>(result: StorageResult<'nanohost', T> | undefined): T {
   if (result?.state !== 'ready')
@@ -2904,7 +2916,12 @@ function readCoreNanoHostAttemptAbandonment(
   const fenceRef = lostReceiver
     ? attempt.fenceRef!
     : `worker-backend:${attempt.attemptId}:${cleanup.observedAt}`;
-  if (!verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, fenceRef, undefined, db))
+  if (
+    !verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, fenceRef, undefined, {
+      core: db,
+      reads: coreJournalReads,
+    })
+  )
     return null;
 
   const executions = readers.workspace.sqlite
@@ -3305,7 +3322,8 @@ function readCoreNanoHostUnsubmittedRelease(
         pkg.snapshot,
         attempt,
         retained,
-        target
+        target,
+        coreJournalReads
       )
     )
       return null;
@@ -3317,7 +3335,8 @@ function readCoreNanoHostUnsubmittedRelease(
       pkg.snapshot,
       attempt,
       retained,
-      target
+      target,
+      coreJournalReads
     );
     const original =
       !providerImport &&
@@ -3584,7 +3603,7 @@ function readCoreNanoHostRecoveryRelease(
           lease,
           input.fenceRef,
           undefined,
-          db
+          { core: db, reads: coreJournalReads }
         ))
     )
       return null;
@@ -3667,7 +3686,10 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
         ) ||
         (!receiptExists && !hasCoveredOriginalBackendBinding(db, native, lease)))) ||
     (!receiptExists &&
-      !verifyNanoHostTerminalDrainAndRevocation(native, lease, input.fenceRef, true, db)) ||
+      !verifyNanoHostTerminalDrainAndRevocation(native, lease, input.fenceRef, true, {
+        core: db,
+        reads: coreJournalReads,
+      })) ||
     !native.readonly ||
     !workspace.sqlite.readonly ||
     workspace.workspaceId !== attempt.workspaceId ||
@@ -4076,13 +4098,10 @@ export function releaseCoreNanoHostRecoveryInDb(
         input.fenceRef,
         physical.observedAt
       ) ||
-      !verifyNanoHostTerminalDrainAndRevocation(
-        readers.native,
-        lease,
-        input.fenceRef,
-        undefined,
-        db
-      )
+      !verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, input.fenceRef, undefined, {
+        core: db,
+        reads: coreJournalReads,
+      })
     )
       return { state: 'unknown' };
   }
@@ -5021,7 +5040,8 @@ export function reserveCoreIdleCleanupInDb(
           pkg.snapshot,
           attempt,
           original,
-          target
+          target,
+          coreJournalReads
         );
       if (
         !providerImport ||

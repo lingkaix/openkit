@@ -227,6 +227,8 @@ export function submitTestNanoHostWorkerLease(
     readonly readyTarget?: NanoHostRuntimeTargetRecord;
     /** Deployment of the production placement. The submit always carries its placement digest. */
     readonly placementDeploymentId?: string;
+    /** A fixture exercising cleanup carriage can retain a canonical Sandbox-backed identity. */
+    readonly backendSessionId?: string;
   } = {}
 ) {
   const readyTarget = fixture.readyTarget;
@@ -332,7 +334,7 @@ export function submitTestNanoHostWorkerLease(
             agentSessionId,
             inputRef,
             deploymentId,
-            `fixture-backend-${attemptId}`,
+            fixture.backendSessionId ?? `fixture-backend-${attemptId}`,
             `fixture-staging-${attemptId}`,
             createdAt,
             createdAt,

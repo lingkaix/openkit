@@ -152,6 +152,14 @@ export function nanoHostCleanupEffectInput(
   return { attemptId, sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId) };
 }
 
+/** Requires a non-empty bounded opaque identity. */
+export function requireNanoHostOpaqueIdentity(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 512) {
+    throw new Error(`NanoHost ${label} is invalid.`);
+  }
+  return value;
+}
+
 /** Recovers the embedded Core Sandbox correlation from one backend attempt identity, not a provider address. */
 export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
   if (!/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/.test(backendSessionId)) {

@@ -63,10 +63,8 @@ import {
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
-import {
-  readNanoHostThreadAgentSessionBinding,
-  readOriginalNanoHostPlacementForAttempt,
-} from './nanohost-harness-records.js';
+import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from './nanohost-original-placement.js';
 import { isNanoHostPhysicalEpoch } from './nanohost-physical-epoch.js';
 import {
   getNanoHostRuntimeTarget,
@@ -601,13 +599,25 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             ? requireRecoveryTarget(recovery, session)
             : undefined;
         if (recovery.settleClaimAbsence && session.state === 'launching') {
-          const currentTarget = readRecovery(recovery, (sqlite) =>
-            getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
-          );
-          if (
-            currentTarget?.physicalEpoch &&
-            currentTarget.physicalEpoch !== session.originPhysicalEpoch
-          ) {
+          const currentTarget = readRecovery(recovery, (sqlite) => {
+            const candidate = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+            return candidate?.ready &&
+              candidate.freshEmpty &&
+              candidate.predecessorFenced &&
+              candidate.deploymentId === session.deploymentId &&
+              hasAppliedOriginalEpochFence(
+                coreDb,
+                sqlite,
+                candidate,
+                session.originPhysicalEpoch
+              ) &&
+              inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, session.attemptId).state ===
+                'settled'
+              ? candidate
+              : null;
+          });
+          if (currentTarget) {
+            // Native-only and contradictory finals still belong to the exact final readback.
             // Ordinary final recovery still owns publication of pending capture evidence.
             // Once collection is complete or its original capture disposed, prove absence first.
             const workspace = openRecoveryWorkspace(coreDb, native);

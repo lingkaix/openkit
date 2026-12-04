@@ -291,7 +291,7 @@ import {
 import {
   readNanoHostOriginalSandboxBinding,
   readOriginalNanoHostPlacementForAttempt,
-} from './nanohost-harness-records.js';
+} from './nanohost-original-placement.js';
 import * as harnessRecords from './nanohost-harness.js';
 import {
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -5503,8 +5503,13 @@ it.each(['permanent closure', 'foreign Delete refusal', 'same Epoch reconnect re
             });
           }
         } catch (error) {
-          expect(readProjectAStorage()).toContainEqual(original);
-          expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
+          // Keep the successor failure even when retirement committed before that failure.
+          try {
+            expect(readProjectAStorage()).toContainEqual(original);
+            expect(readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId)).toBeNull();
+          } catch (retirementError) {
+            throw new AggregateError([error, retirementError], 'Successor failed after original placement changed.', { cause: error });
+          }
           throw new Error('Successor cannot reuse the held unmarked placement.', { cause: error });
         }
         const closure = readCorePlacementRetirement(coreDb, sandboxBindingRef, placement.sandboxRuntimeId);

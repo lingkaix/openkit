@@ -3,7 +3,7 @@ import { compareCodeUnits } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { readCorePlacementRetirement } from '../runtime/core-journal-records.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostPlacementForAttempt } from '../runtime/nanohost-original-placement.js';
 import { encodeNanoHostPlacementRetirementRef } from '../runtime/nanohost-placement-retirement.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';

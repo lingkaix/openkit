@@ -86,6 +86,7 @@ import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import {
+  prepareNanoHostCleanupOccurrence,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
@@ -179,6 +180,7 @@ import type {
   ExecutionJournalSpan,
 } from './execution-step-journal.js';
 import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
+import { nanoHostSandboxId } from './nanohost-capture-anchors.js';
 import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
@@ -1573,7 +1575,10 @@ describe('persisted execution journal contracts', () => {
           workerInferenceTokenHash: 'b'.repeat(64),
           workerCapabilityTokenHash: 'c'.repeat(64),
         },
-        { placementDeploymentId: readDataRootLayoutMarker(f.root).deploymentId }
+        {
+          placementDeploymentId: readDataRootLayoutMarker(f.root).deploymentId,
+          backendSessionId: `${nanoHostSandboxId(commandInputHash('recovery-original-binding'))}-${commandInputHash(turnId).slice(7, 23)}`,
+        }
       );
       if (accepted) {
         expect(
@@ -1598,12 +1603,12 @@ describe('persisted execution journal contracts', () => {
       });
       const { lease } = readRetainedNanoHostSubmission(f.db, attempt.attemptId)!;
       const { grant } = lease;
-      // The original lease precedes this authenticated fresh Epoch. Its absence is a real
-      // receipt input to the current Native writer, independently of the Core release fixture.
+      // The original peer reconnects and can acknowledge its exact Delete. The Core
+      // release test does not use a later-Epoch absence in place of writer detachment.
       const originalTarget = readAdmittedTestNanoHost(f.db, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
       );
-      if (!originalTarget) throw new Error('The original fixture RuntimeTarget is missing.');
+      if (!originalTarget?.physicalEpoch) throw new Error('The original fixture Epoch is missing.');
       const allocated = await transitionTestNativeRuntimeTargetFields('allocate', f.db, {
         ...originalTarget,
         observedAt,
@@ -1611,7 +1616,7 @@ describe('persisted execution journal contracts', () => {
       const target = await transitionTestNativeRuntimeTargetFields('ready', f.db, {
         ...allocated,
         observedAt,
-        physicalEpoch: testEntityId('hepoch', 'epoch-f'),
+        physicalEpoch: originalTarget.physicalEpoch,
         freshEmpty: true,
         predecessorFenced: true,
         ready: true,
@@ -1625,15 +1630,18 @@ describe('persisted execution journal contracts', () => {
           const { session, proof } = readAdmittedTestNanoHost(f.db, (sqlite) =>
             readNanoHostRecoveryLease(sqlite, lease)
           );
+          const occurrence = prepareNanoHostCleanupOccurrence(session, target, 'sandbox.delete');
           const ack = await native.owner.classifyRecovery({
             ...stage,
-            ...(stage.kind === 'transition' && stage.toState === 'physical-cleaned'
-              ? {
-                  cleanupResult: {
-                    kind: 'fenced-absence' as const,
-                    originPhysicalEpoch: session.originPhysicalEpoch,
-                  },
-                }
+            ...(stage.kind === 'transition'
+              ? stage.toState === 'physical-cleaned'
+                ? {
+                    cleanupResult: {
+                      kind: 'deleted' as const,
+                      requestId: occurrence.deleteRequestId,
+                    },
+                  }
+                : { cleanupOccurrence: occurrence }
               : {}),
             lease,
             expectedSession: session,

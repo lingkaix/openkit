@@ -228,9 +228,9 @@ import {
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
 import {
   matchConsumedNanoHostDelete,
-  readOriginalNanoHostDeleteAddress,
   requireReleasedLoginPredecessor,
 } from './nanohost-harness-records.js';
+import { readOriginalNanoHostDeleteAddress } from './nanohost-original-placement.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
@@ -1403,10 +1403,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!current) {
       let blockingBinding: { readonly agentSessionId: string } | null | undefined;
       try {
-        blockingBinding = this.backend.readThreadAgentSessionBinding?.({
-          threadId: input.turn.threadId,
-          workspaceId: workspaceIdForOwner(input.turn.owner),
-        });
+        const readBinding = () =>
+          this.backend.readThreadAgentSessionBinding?.({
+            threadId: input.turn.threadId,
+            workspaceId: workspaceIdForOwner(input.turn.owner),
+          });
+        // A covered release can hold the Native reader while it commits the original slot.
+        // Join its acknowledgement before making the successor's fresh Thread decision.
+        blockingBinding = this.workerControlGateway
+          ? await this.workerControlGateway.afterWorkerControlAcknowledgement(readBinding)
+          : readBinding();
       } catch (error) {
         if (error instanceof WorkerGovernanceCapacityUnavailableError) throw error;
         throw new TurnStartValidationError(

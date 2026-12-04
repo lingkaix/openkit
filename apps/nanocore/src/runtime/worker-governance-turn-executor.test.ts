@@ -18106,19 +18106,21 @@ describe('credential carrier unified Vault operation acceptance', () => {
             ? { kind: 'public' as const, actor: { kind: 'local' as const, userId: LOCAL_USER_ID } }
             : worker(revokeId);
           let removed: unknown;
+          let removalFailure: unknown;
           rejected = false;
           await invoke('vault.binding-revoke', revokeInput, revokeEntry).then(
             (value) => {
               removed = value;
             },
-            () => {
+            (error: unknown) => {
               rejected = true;
+              removalFailure = error;
             }
           );
           expect(revokeCalls).toBe(1);
-          expect(rejected === removalUnknown, 'unproved removal was reported as completed').toBe(
-            true
-          );
+          if (rejected && !removalUnknown)
+            throw new Error('Proved removal was refused.', { cause: removalFailure });
+          expect(rejected, 'unproved removal was reported as completed').toBe(removalUnknown);
           expect(
             getVaultGrant(fixture.coreDb, grantId)?.status === 'active',
             'binding revoke incorrectly revoked the reusable grant'

@@ -801,9 +801,12 @@ describe('Core execution candidate discovery', () => {
     const discovery = vi
       .spyOn(journalOwner, 'listExecutionCandidates')
       .mockImplementation((...args) => {
-        read(...args);
-        // These projections isolate invalidation scheduling, not pending-resident selection.
-        const page = { candidates: [...projections], next: continued ? null : 'scheduling-cut' };
+        // Override the ordinary projections and cursor; keep the owner's unmarked placements.
+        const page = {
+          ...read(...args),
+          candidates: [...projections],
+          next: continued ? null : 'scheduling-cut',
+        };
         continued = true;
         discovered.push(...page.candidates.map(({ ref }) => ref.execution.executionId));
         if (args[1] !== null && args[1] !== undefined && !injected) {

@@ -1386,13 +1386,27 @@ describe('Core cancellation-only final admission', () => {
       await expectAsyncRefusal(fixture, () =>
         fixture.gateway.recordFinalStatus(finalInput(fixture))
       );
-      await fixture.reconnectFreshTarget();
+      const retained = requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID);
+      // With an outstanding claim the original peer can reconnect, but only its exact
+      // result may settle it. A later Epoch must not supersede a different retained fence.
+      if (contradiction === 'cleanup-pending')
+        await fixture.reconnectFreshTarget(backend.originPhysicalEpoch);
+      else await fixture.reconnectFreshTarget();
       const boot = bootRecovery(fixture, ports);
       if (contradiction === 'cleanup-pending' || contradiction === 'fenced') {
-        expect(await maintenanceFailures(fixture, boot.input)).toEqual([
-          'NanoHost recovery has no exact physical cleanup acknowledgement.',
+        if (!retained.deadline) throw new Error('Expected the original submitted deadline.');
+        const deadline = retained.deadline;
+        const maintenance =
+          contradiction === 'cleanup-pending' ? { ...boot.input, now: () => deadline } : boot.input;
+        expect(await maintenanceFailures(fixture, maintenance)).toEqual([
+          contradiction === 'fenced'
+            ? 'NanoHost recovery has no exact physical absence acknowledgement.'
+            : 'NanoHost recovery has no exact physical cleanup acknowledgement.',
         ]);
-        expect(boot.cleanup).toHaveBeenCalledTimes(contradiction === 'fenced' ? 1 : 0);
+        expect(boot.cleanup).not.toHaveBeenCalled();
+        expect(requireSchedulerExecutionAttempt(fixture.coreDb, ATTEMPT_ID).fenceRef).toBe(
+          retained.fenceRef
+        );
         expect(boot.physical).not.toHaveBeenCalled();
         expect(launchedBackend(fixture)).toMatchObject({
           state: contradiction === 'fenced' ? 'launching' : 'cleanup-pending',
