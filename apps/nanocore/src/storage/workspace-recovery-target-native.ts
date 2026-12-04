@@ -12,6 +12,7 @@ import { OperationError } from '../operation-error.js';
 import { cancelSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   getWorkspaceRegistryLifecycleFact,
+  insertInitialWorkspaceMember,
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
@@ -104,11 +105,7 @@ export function applyControlRecoveryTargetRegistration(
       map!.accountMap.memberMappings.map((pair) => pair.targetAccountId)
     )) {
       if (userId === input.targetOwnerId) continue;
-      core.sqlite
-        .prepare(
-          "INSERT INTO workspace_members (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at) VALUES (?,?,'active',NULL,?,NULL,1,?,?)"
-        )
-        .run(workspaceId, userId, now, now, now);
+      insertInitialWorkspaceMember(core, workspaceId, userId, now, 'move');
     }
   } else {
     const rows = core.sqlite

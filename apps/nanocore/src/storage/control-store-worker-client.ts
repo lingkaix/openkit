@@ -230,7 +230,7 @@ import {
   type ControlMaterialCommandResult,
   prepareControlMaterialTransfer,
 } from '../workspace-materials.js';
-import { getWorkspaceInvitation } from '../workspace-sharing.js';
+import { getWorkspaceInvitation, getWorkspaceRegistryFact } from '../workspace-sharing.js';
 import type {
   ControlAccessTokenVerification,
   ControlAccessTokenVerificationResult,
@@ -275,6 +275,7 @@ import {
   type ControlProductEntry,
   closeWorkspaceProductReadHandles,
   drainMainScopeReadHandles,
+  openControlStoreProductReadHandle,
   reserveMainScopeReadAcquisition,
 } from './control-store-product-records.js';
 import {
@@ -3935,66 +3936,99 @@ class ControlStoreWorkerClient {
         });
       };
 
+      // The attempt selects a Workspace address. Ordinary Workspace admission owns the writer.
       const withWorkspaceForAttempt = async <Value>(
         attemptId: string,
         run: (workspaceIdentity: string) => Promise<Value>
       ): Promise<Value> => {
-        const reader = openCoreReadDb(root);
-        let workspaceId: string;
+        let lease: WorkspaceMutationLease | undefined;
         try {
-          workspaceId = requireSchedulerExecutionAttempt(reader, attemptId).workspaceId;
-        } finally {
-          reader.sqlite.close();
-        }
-        const workspaceScope = nativeProductScope(root, { kind: 'workspace', workspaceId });
-        const workspaceKey = `workspace:${workspaceDbPath(root, workspaceId)}`;
-        if (!this.openings.has(workspaceKey))
-          await this.open({
+          const reader = openCoreReadDb(root);
+          try {
+            const workspaceId = requireSchedulerExecutionAttempt(reader, attemptId).workspaceId;
+            const owner = this.workspaceMutations(root);
+            const release = this.enterScope(owner, workspaceId, 'ordinary');
+            if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
+            lease = { owner, workspaceId, release };
+            assertScopeAdmitted(root, 'workspace', workspaceId);
+            if (!getWorkspaceRegistryFact(reader, workspaceId))
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          } finally {
+            reader.sqlite.close();
+          }
+
+          const { workspaceId } = lease;
+          const scope = nativeProductScope(root, { kind: 'workspace', workspaceId });
+          const workspaceKey = `workspace:${scope.path}`;
+          const command = {
             database: workspaceKey,
-            path: workspaceScope.path,
+            path: scope.path,
             dataRoot: root,
             create: false,
-            initialize: 'workspace',
-            productOwner: workspaceScope.owner,
-            contentMount: workspaceScope.contentMount,
-          });
-        const workspace = this.openings.get(workspaceKey);
-        const workspaceIdentity = workspace?.identity;
-        if (
-          !workspace?.acknowledged ||
-          !workspaceIdentity ||
-          workspace.command.initialize !== 'workspace' ||
-          workspace.command.productOwner?.kind !== 'workspace' ||
-          workspace.command.productOwner.workspaceId !== workspaceId ||
-          workspace.host.failed ||
-          workspace.retirement
-        )
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-        if (this.databaseHolds.has(workspaceKey))
-          throw new ControlStoreWorkerError('busy', 'not-committed');
-
-        return this.runOperation(
-          async () => {
-            const resume = await this.pauseForDataRootBackup(workspaceKey);
-            try {
+            initialize: 'workspace' as const,
+            productOwner: scope.owner,
+            contentMount: scope.contentMount,
+          };
+          return await this.runOperation(
+            async () => {
+              const physical = readPhysicalDatabaseIdentity(scope.path);
               if (
-                this.openings.get(workspaceKey) !== workspace ||
+                !physical.file.isFile() ||
+                physical.file.nlink !== 1 ||
+                physical.path !== scope.path
+              )
+                throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+              let workspace = this.openings.get(workspaceKey);
+              if (!workspace) {
+                // Some admitted preparation scopes have not published a product row yet.
+                // Verify the scoped ledger here; each operation validates its own retained lineage.
+                openControlStoreProductReadHandle(scope.path, scope.owner).close();
+                await this.openFrozen(command);
+                workspace = this.openings.get(workspaceKey);
+              } else {
+                await workspace.promise;
+              }
+              if (
+                !workspace?.acknowledged ||
+                workspace.identity !== physical.identity ||
+                workspace.path !== scope.path ||
+                workspace.command.initialize !== 'workspace' ||
+                workspace.command.productOwner?.kind !== 'workspace' ||
+                workspace.command.productOwner.workspaceId !== workspaceId ||
                 workspace.host.failed ||
                 workspace.retirement
               )
                 throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-              return await run(workspaceIdentity);
-            } finally {
-              resume();
-            }
-          },
-          undefined,
-          database,
-          undefined,
-          undefined,
-          undefined,
-          workspace.command
-        );
+              if (this.databaseHolds.has(workspaceKey))
+                throw new ControlStoreWorkerError('busy', 'not-committed');
+
+              const resume = await this.pauseForDataRootBackup(workspaceKey);
+              try {
+                const current = readPhysicalDatabaseIdentity(scope.path);
+                if (
+                  this.openings.get(workspaceKey) !== workspace ||
+                  workspace.host.failed ||
+                  workspace.retirement ||
+                  current.path !== physical.path ||
+                  current.identity !== physical.identity ||
+                  current.file.nlink !== 1
+                )
+                  throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+                return await run(physical.identity);
+              } finally {
+                resume();
+              }
+            },
+            undefined,
+            database,
+            undefined,
+            undefined,
+            lease,
+            command
+          );
+        } finally {
+          lease?.release();
+        }
       };
 
       const releaseTerminalScopes: NanoHostOwnerBinding['releaseTerminalScopes'] = async (

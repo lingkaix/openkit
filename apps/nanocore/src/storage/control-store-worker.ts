@@ -60,7 +60,7 @@ import {
   applyControlNanoHostTransport,
   applyNanoHostTransportMutation,
 } from '../auth/nanohost-transport-native.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { isCanonicalUserActive, setUserPersonalWorkspaceIdInDb } from '../auth/user-lifecycle.js';
 import { assertWritable, mapAppSqliteError } from '../generative-kernel/app-model.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
@@ -4770,7 +4770,11 @@ function flush(owner: OwnedDatabase): void {
             };
           } else if (request.operation === 'private-workspace') {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlPrivateWorkspaceInDb(owner.scopeDb, request.input);
+            const result = applyControlPrivateWorkspaceInDb(
+              owner.scopeDb,
+              request.input,
+              setUserPersonalWorkspaceIdInDb
+            );
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,

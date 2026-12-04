@@ -706,6 +706,25 @@ export function acceptAppliedWorkspaceSnapshot(
     );
 }
 
+/** Rebinds the source-scan identity only while the same cursor has no accepted base or head. */
+export function continueUnacceptedWorkspaceBaselineIdentity(
+  db: WorkspaceDb,
+  identity: WorkspaceCollectionIdentity,
+  expectedIdentityJson: string
+): void {
+  db.sqlite
+    .prepare(`UPDATE workspace_snapshot_cursors SET baseline_identity_json=?
+    WHERE workspace_id=? AND storage_ref=? AND work_slot=?
+      AND accepted_base_json IS NULL AND head_json IS NULL AND baseline_identity_json=?`)
+    .run(
+      JSON.stringify(identity),
+      db.workspaceId,
+      identity.storageRef,
+      identity.workSlot,
+      expectedIdentityJson
+    );
+}
+
 /** Reads the original initialization lineage independently of later capture or apply heads. */
 export function readWorkspaceBaselineIdentity(
   db: WorkspaceDb,

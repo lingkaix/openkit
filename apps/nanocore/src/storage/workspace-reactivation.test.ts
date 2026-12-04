@@ -1094,7 +1094,7 @@ try {
     120_000
   );
 
-  it.fails('S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture', async () => {
+  it('S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture', async () => {
     const f = await fixture();
     const wsPath = workspaceDbPath(f.dataRoot, workspaceId);
     const original = snapshot(f);

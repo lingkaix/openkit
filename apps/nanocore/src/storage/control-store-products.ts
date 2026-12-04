@@ -84,6 +84,7 @@ import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
   preserveDescriptiveRecord,
+  writeWorkspaceProductRevision,
 } from './workspace-file-records.js';
 
 export { assertControlProductWriter } from './control-store-product-records.js';
@@ -559,6 +560,10 @@ function applyProducts(
         ];
       }
       decode(kind, replacement, owner);
+      if (kind === 'workspace') {
+        writeWorkspaceProductRevision(sqlite, id, input.expectedRevision, replacement);
+        continue;
+      }
       const columns: Record<string, string | number | null> = {
         id,
         schema_version: 1,

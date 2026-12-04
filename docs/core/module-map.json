@@ -88,7 +88,9 @@
         "workspace_quarantine_records",
         "workspace_reconciliation_records",
         "workspace_members",
-        "workspace_invitations"
+        "workspace_invitations",
+        "backend_workspace_handles",
+        "workspace_snapshot_cursors"
       ],
       "pathGlobs": [
         "apps/nanocore/src/workspace-*.ts",
@@ -163,6 +165,12 @@
           "kind": "function",
           "path": "apps/nanocore/src/runtime/workspace-sync-operations.ts",
           "line": 95
+        },
+        {
+          "name": "writeWorkspaceProductRevision",
+          "kind": "function",
+          "path": "apps/nanocore/src/storage/workspace-file-records.ts",
+          "line": 802
         }
       ]
     },

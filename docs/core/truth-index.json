@@ -31,6 +31,12 @@
           "lineStart": 683,
           "lineEnd": 683,
           "name": "transfers ownership to an active member without changing either membership revision or removing the former owner"
+        },
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 952,
+          "lineEnd": 952,
+          "name": "S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched"
         }
       ]
     },
@@ -61,6 +67,12 @@
           "lineStart": 55,
           "lineEnd": 55,
           "name": "persists one owner-independent workspace tree without a user storage scope"
+        },
+        {
+          "path": "apps/nanocore/src/storage/workspace-reactivation.test.ts",
+          "lineStart": 1097,
+          "lineEnd": 1097,
+          "name": "S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture"
         }
       ]
     },
@@ -211,6 +223,12 @@
           "lineStart": 596,
           "lineEnd": 596,
           "name": "removes and leaves equal memberships with owner and revision safeguards"
+        },
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 952,
+          "lineEnd": 952,
+          "name": "S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched"
         }
       ]
     },
