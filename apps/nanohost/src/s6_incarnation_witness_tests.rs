@@ -125,8 +125,15 @@ pub(super) fn effect_request_id(operation: &str, input: &Value) -> String {
     )
 }
 
+/// Derives the canonical per-package backend session binding from a full incarnation and package snapshot.
+pub(super) fn backend_session_id_for(incarnation_id: &str, package_snapshot_id: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(package_snapshot_id.as_bytes()));
+    format!("{incarnation_id}-{}", &digest[..16])
+}
+
 pub(super) fn create_command_for(
     coordinator: &EpochCoordinator,
+    incarnation_id: &str,
     sandbox_id: &str,
     attempt_seq: u64,
     storage_ref: &str,
@@ -147,24 +154,21 @@ pub(super) fn create_command_for(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("sha256:{}", "b".repeat(64)));
+    let package_snapshot_id = format!("aepsnap_s6_{attempt_seq}");
+    let backend_session_id = backend_session_id_for(incarnation_id, &package_snapshot_id);
     let obj = input.as_object_mut().unwrap();
     obj.remove("requestId");
     obj.insert("credentialBindings".into(), json!([]));
+    obj.insert("incarnationId".into(), json!(incarnation_id));
     obj.insert("sandboxId".into(), json!(sandbox_id));
-    obj.insert(
-        "backendSessionId".into(),
-        json!(format!("{sandbox_id}-{attempt_seq:016x}")),
-    );
+    obj.insert("backendSessionId".into(), json!(backend_session_id));
     obj.insert(
         "leaseId".into(),
         json!(format!(
             "attempt_019af584-0000-7abc-8123-{attempt_seq:012x}"
         )),
     );
-    obj.insert(
-        "packageSnapshotId".into(),
-        json!(format!("aepsnap_s6_{attempt_seq}")),
-    );
+    obj.insert("packageSnapshotId".into(), json!(package_snapshot_id));
     obj.insert(
         "storage".into(),
         json!({
@@ -183,6 +187,7 @@ pub(super) fn create_command_for(
 pub(super) fn delete_command_for(create_cmd: &Value) -> Value {
     let mut input = json!({
         "backendSessionId": create_cmd["backendSessionId"],
+        "incarnationId": create_cmd["incarnationId"],
         "leaseId": create_cmd["leaseId"],
         "packageSnapshotId": create_cmd["packageSnapshotId"],
         "sandboxId": create_cmd["sandboxId"],
@@ -192,8 +197,15 @@ pub(super) fn delete_command_for(create_cmd: &Value) -> Value {
     input
 }
 
-pub(super) fn open_bridge_command_for(integration_ref: &str, binding_ref: &str) -> Value {
+pub(super) fn open_bridge_command_for(
+    incarnation_id: &str,
+    attachment_generation: u64,
+    integration_ref: &str,
+    binding_ref: &str,
+) -> Value {
     let mut input = json!({
+        "attachmentGeneration": attachment_generation,
+        "incarnationId": incarnation_id,
         "sandboxBindingRef": binding_ref,
         "sandboxIntegrationBindingRef": integration_ref,
     });
@@ -211,7 +223,9 @@ pub(super) fn open_bridge_command_for(integration_ref: &str, binding_ref: &str) 
 
 pub(super) fn close_bridge_command_for(create_cmd: &Value) -> Value {
     let mut input = json!({
+        "attachmentGeneration": create_cmd["storage"]["attachmentGeneration"],
         "backendSessionId": create_cmd["backendSessionId"],
+        "incarnationId": create_cmd["incarnationId"],
         "leaseId": create_cmd["leaseId"],
         "packageSnapshotId": create_cmd["packageSnapshotId"],
         "sandboxId": create_cmd["sandboxId"],
@@ -273,10 +287,22 @@ fn grpc_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn encode_sandbox_response(id: &str, name: &str, phase: u8) -> Vec<u8> {
+fn encode_sandbox_response(
+    id: &str,
+    name: &str,
+    workspace: &str,
+    labels: &HashMap<String, String>,
+    phase: u8,
+) -> Vec<u8> {
     let mut meta = Vec::new();
     meta.extend_from_slice(&proto_len_field(0x0a, id.as_bytes()));
     meta.extend_from_slice(&proto_len_field(0x12, name.as_bytes()));
+    for (k, v) in labels {
+        let mut entry = proto_len_field(0x0a, k.as_bytes());
+        entry.extend_from_slice(&proto_len_field(0x12, v.as_bytes()));
+        meta.extend_from_slice(&proto_len_field(0x22, &entry));
+    }
+    meta.extend_from_slice(&proto_len_field(0x3a, workspace.as_bytes()));
     let status = [0x30, phase];
     let mut sb = proto_len_field(0x0a, &meta);
     sb.extend_from_slice(&proto_len_field(0x1a, &status));
@@ -608,12 +634,18 @@ pub(super) async fn start_stock_gateway_peer(
                                     .lock()
                                     .unwrap()
                                     .insert(name.clone(), (id.clone(), labels.clone()));
-                                ("0", encode_sandbox_response(&id, &name, 1))
+                                (
+                                    "0",
+                                    encode_sandbox_response(&id, &name, "default", &labels, 1),
+                                )
                             }
                             "GetSandbox" => {
                                 let guard = state_req.lock().unwrap();
-                                if let Some((id, _)) = guard.get(&name) {
-                                    ("0", encode_sandbox_response(id, &name, 2))
+                                if let Some((id, labels)) = guard.get(&name) {
+                                    (
+                                        "0",
+                                        encode_sandbox_response(id, &name, "default", labels, 2),
+                                    )
                                 } else {
                                     ("5", Vec::new())
                                 }
@@ -715,13 +747,31 @@ pub(super) async fn start_stock_gateway_peer(
     )
 }
 
-/// Drives a scripted loopback H2 Core peer over `crate::run_sessions` until `expected_results`
+/// Drives a scripted loopback H2 Core peer over `crate::run_sessions_fixture` until `expected_results`
 /// effect results are posted or the Host exits.
-async fn run_scripted_host_session(
+pub(super) async fn run_scripted_host_session(
     root: &S6Root,
     coordinator: EpochCoordinator,
     commands: Vec<(&'static str, Value)>,
     expected_results: usize,
+) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
+    run_scripted_host_session_with_timeout(
+        root,
+        coordinator,
+        commands,
+        expected_results,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+/// Drives a scripted loopback H2 Core peer over `crate::run_sessions_fixture` with an explicit timeout.
+pub(super) async fn run_scripted_host_session_with_timeout(
+    root: &S6Root,
+    coordinator: EpochCoordinator,
+    commands: Vec<(&'static str, Value)>,
+    expected_results: usize,
+    timeout: Duration,
 ) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
     let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
     let results = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
@@ -834,14 +884,17 @@ async fn run_scripted_host_session(
                             };
                             if let Some(cmd) = next {
                                 let mut resp = http::Response::builder().status(200);
-                                if path == "/api/nanohost/transport/effects/sandbox.create"
-                                    && let Some(origin_epoch) = ready_req
-                                        .lock()
-                                        .unwrap()
-                                        .last()
-                                        .and_then(|r| r.get("physicalEpoch"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
+                                if matches!(
+                                    path.as_str(),
+                                    "/api/nanohost/transport/effects/sandbox.create"
+                                        | "/api/nanohost/transport/effects/sandbox.delete"
+                                ) && let Some(origin_epoch) = ready_req
+                                    .lock()
+                                    .unwrap()
+                                    .last()
+                                    .and_then(|r| r.get("physicalEpoch"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
                                 {
                                     resp = resp
                                         .header("x-openkit-origin-physical-epoch", origin_epoch);
@@ -877,7 +930,7 @@ async fn run_scripted_host_session(
     tokio::pin!(host);
     let outcome = tokio::select! {
         res = &mut host => Err(format!("{}", res.unwrap_err())),
-        waited = tokio::time::timeout(Duration::from_secs(5), done_rx) => {
+        waited = tokio::time::timeout(timeout, done_rx) => {
             if waited.is_err() {
                 Err(format!(
                     "timed out waiting for {expected_results} results; got={} queue_rem={}",
@@ -965,6 +1018,7 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                         .spawn()
                         .expect("real NanoCore producer peer must start"),
                 );
+                let mut child_stdin = child.0.stdin.take().unwrap();
                 let stdout: std::os::fd::OwnedFd = child.0.stdout.take().unwrap().into();
                 let mut lines = BufReader::new(tokio::fs::File::from_std(stdout.into())).lines();
                 let startup_line = tokio::time::timeout(Duration::from_secs(20), lines.next_line())
@@ -983,6 +1037,8 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                     "/sandbox".into(),
                     "/workspace".into(),
                 ];
+                let w1_uid = w1_layout.uid;
+                let w1_gid = w1_layout.gid;
                 coordinator.fixture_storage_layout = Some(w1_layout);
                 let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
                 coordinator.fixture_gateway(sdk);
@@ -1032,22 +1088,85 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                     tokio::time::Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
                 );
                 tokio::pin!(host);
-                let observed_line = tokio::select! {
-                    _res = &mut host => {
-                        tokio::time::timeout(Duration::from_secs(15), lines.next_line())
-                            .await
-                            .expect("timed out waiting for Core sandbox.create observation after host decode")
-                            .unwrap()
-                            .expect("Core observation JSON line")
+                let volumes_root = root.0.join("volumes");
+                let observed: Value = loop {
+                    let next_line = tokio::select! {
+                        _res = &mut host => {
+                            tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+                                .await
+                                .expect("timed out waiting for Core sandbox.create observation after host decode")
+                                .unwrap()
+                                .expect("Core observation JSON line")
+                        }
+                        line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()) => {
+                            line.expect("timed out waiting for Core sandbox.create observation")
+                                .unwrap()
+                                .expect("Core observation JSON line")
+                        }
+                    };
+                    let msg: Value = serde_json::from_str(&next_line).unwrap();
+                    if msg["event"] == "create-enqueued" {
+                        // Seed initialized target directories for Core's freshly minted storageRef
+                        // so unit-test PersistentVolumeStore::attach does not invoke `/usr/bin/docker`
+                        // against `unix:///missing` before reaching the guarded Gateway CreateSandbox.
+                        let storage = &msg["storage"];
+                        let storage_ref = storage["storageRef"].as_str().unwrap();
+                        let storage_key = format!("{:x}", Sha256::digest(storage_ref.as_bytes()));
+                        let assoc_dir = volumes_root.join(storage_key);
+                        let vol_parent = assoc_dir.join("volumes");
+                        fs::create_dir_all(&vol_parent).unwrap();
+                        fs::set_permissions(&assoc_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                        fs::set_permissions(&vol_parent, fs::Permissions::from_mode(0o700))
+                            .unwrap();
+                        let mut targets_meta = Vec::new();
+                        for entry in storage["targets"].as_array().unwrap() {
+                            let target = entry["target"].as_str().unwrap();
+                            let volume_ref = entry["volumeRef"].as_str().unwrap();
+                            let volume_key =
+                                format!("{:x}", Sha256::digest(volume_ref.as_bytes()));
+                            let vdir = vol_parent.join(volume_key);
+                            fs::create_dir_all(&vdir).unwrap();
+                            fs::set_permissions(&vdir, fs::Permissions::from_mode(0o700)).unwrap();
+                            targets_meta.push(json!({
+                                "initialized": true,
+                                "target": target,
+                                "volumeRef": volume_ref,
+                            }));
+                        }
+                        let meta_path = assoc_dir.join("identity.json");
+                        fs::write(
+                            &meta_path,
+                            serde_json::to_vec_pretty(&json!({
+                                "schemaVersion": 1,
+                                "storageRef": storage_ref,
+                                "scopeDigest": storage["scopeDigest"],
+                                "layoutDigest": storage["layoutDigest"],
+                                "uid": w1_uid,
+                                "gid": w1_gid,
+                                "family": "openkit-worker",
+                                "version": "1",
+                                "os": "linux",
+                                "architecture": "arm64",
+                                "attachmentGeneration": storage["attachmentGeneration"],
+                                "state": "attached",
+                                "attachment": {
+                                    "generation": storage["attachmentGeneration"],
+                                    "sandboxId": msg["sandboxId"],
+                                },
+                                "targets": targets_meta,
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600)).unwrap();
+                        use std::io::Write as _;
+                        child_stdin.write_all(b"ok\n").unwrap();
+                        child_stdin.flush().unwrap();
+                        continue;
                     }
-                    line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()) => {
-                        line.expect("timed out waiting for Core sandbox.create observation")
-                            .unwrap()
-                            .expect("Core observation JSON line")
-                    }
+                    break msg;
                 };
                 drop(child);
-                let observed: Value = serde_json::from_str(&observed_line).unwrap();
                 let wire_create = &observed["wireCreatePayload"];
                 let wire_sbxi = wire_create
                     .get("incarnationId")
@@ -1122,11 +1241,24 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                 coordinator.fixture_gateway(sdk);
 
                 // Step 1: Admit original incarnation A on VECTOR_NH_NAME at G = 2.
-                let create_a = create_command_for(&coordinator, VECTOR_NH_NAME, 1, "storage-one", 2);
+                let create_a = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                );
                 // Step 2: Inject a distinct actionable original mapping to the SAME short name
                 // VECTOR_NH_NAME (short-name collision) while A is active.
-                let colliding_create =
-                    create_command_for(&coordinator, VECTOR_NH_NAME, 99, "storage-one", 3);
+                let colliding_create = create_command_for(
+                    &coordinator,
+                    SECOND_SBXI,
+                    VECTOR_NH_NAME,
+                    99,
+                    "storage-one",
+                    3,
+                );
                 // Step 3: Arm a provider native_id discrepancy on DeleteSandbox for VECTOR_NH_NAME.
                 faults
                     .lock()
@@ -1135,7 +1267,7 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                     .insert(VECTOR_NH_NAME.to_owned(), "foreign-native-999".to_owned());
                 let delete_a = delete_command_for(&create_a);
 
-                let (_outcome, _readiness, results, _) = run_scripted_host_session(
+                let (outcome, _readiness, results, _) = run_scripted_host_session(
                     &root,
                     coordinator,
                     vec![
@@ -1159,17 +1291,17 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
                     .filter(|(m, _, _)| m == "CreateSandbox")
                     .cloned()
                     .collect();
+                // S6 W1: colliding Create must return a typed conflict WITHOUT fencing the Epoch
+                // (base rejects canonical L2 incarnationId / fences on collision), and the single
+                // CreateSandbox must bind full `openkit.dev/sbxi` label!
+                assert!(
+                    results.len() >= 2 && results[1].1.get("failureCode").is_some(),
+                    "S6 W1: colliding Create must return a typed conflict without fencing the Epoch, got outcome={outcome:?} results={results:?}"
+                );
                 assert_eq!(
                     create_rpcs.len(),
                     1,
                     "S6 W1: short-name collision must refuse before provider contact"
-                );
-                // S6 W1: colliding Create must return a typed conflict WITHOUT fencing the Epoch
-                // (base fences the Epoch with IdentityMismatch), and the single CreateSandbox must
-                // bind full `openkit.dev/sbxi` label!
-                assert!(
-                    results.len() >= 2 && results[1].1.get("failureCode").is_some(),
-                    "S6 W1: colliding Create must return a typed conflict without fencing the Epoch, got results={results:?}"
                 );
                 // Verify the physical writer for storage-one is STILL attached to A (G=2) after
                 // the provider native_id discrepancy (zero foreign release).
@@ -1220,17 +1352,26 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 .await;
                 coordinator.fixture_gateway(sdk);
 
-                // Use `sandbox-one` so `collection_fixture`'s test selector resolves cleanly into
-                // the real `ExecSandbox` -> `CreateSshSession` -> `ForwardTcp` -> `RevokeSshSession`
-                // bridge lifecycle without modifying production `epoch_coordinator.rs`.
-                let create_a = create_command_for(&coordinator, "sandbox-one", 1, "storage-one", 2);
-                let open_a =
-                    open_bridge_command_for("integration-binding-w2-1", "sandbox-binding-w2-1");
+                let create_a = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                );
+                let open_a = open_bridge_command_for(
+                    VECTOR_SBXI,
+                    2,
+                    "integration-binding-w2-1",
+                    "sandbox-binding-w2-1",
+                );
                 let close_a = close_bridge_command_for(&create_a);
-                // Stale same-short-name Close (distinct lineage on same "sandbox-one").
+                // Stale same-short-name Close (distinct lineage and generation on VECTOR_NH_NAME).
                 let stale_close = close_bridge_command_for(&create_command_for(
                     &coordinator,
-                    "sandbox-one",
+                    SECOND_SBXI,
+                    VECTOR_NH_NAME,
                     88,
                     "storage-one",
                     1,
@@ -1249,11 +1390,11 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                     4,
                 )
                 .await;
-                // First three commands (`sandbox.create`, `bridge.open`, valid `bridge.close`)
-                // must have executed cleanly through the stock Gateway protocol peer.
+                // S6 W2 deciding check: stale same-short-name Close (results[3]) must return a
+                // typed binding conflict WITHOUT fencing the Epoch or terminating the session!
                 assert!(
-                    results.len() >= 3,
-                    "S6 W2: Create -> Open -> Close must complete before stale Close guard check: {outcome:?} results={results:?}"
+                    outcome.is_ok() && results.len() == 4 && results[3].1.get("failureCode").is_some(),
+                    "S6 W2: stale same-short-name Close must return a typed binding conflict without fencing the Epoch, got outcome={outcome:?} results={results:?}"
                 );
                 assert!(
                     saw_harness_poll,
@@ -1282,12 +1423,6 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
                 assert_eq!(
                     inspected["state"], "attached",
                     "S6 W2: bridge.close must leave the physical writer held"
-                );
-                // S6 W2 deciding check: stale same-short-name Close (results[3]) must return a
-                // typed binding conflict WITHOUT fencing the Epoch or terminating the session!
-                assert!(
-                    outcome.is_ok() && results.len() == 4 && results[3].1.get("failureCode").is_some(),
-                    "S6 W2: stale same-short-name Close must return a typed binding conflict without fencing the Epoch, got outcome={outcome:?} results={results:?}"
                 );
             });
     });
@@ -1320,12 +1455,20 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                 let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
                 coordinator.fixture_gateway(sdk);
 
-                let create_a = create_command_for(&coordinator, VECTOR_NH_NAME, 1, "storage-one", 2);
+                let create_a = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                );
                 let delete_a = delete_command_for(&create_a);
                 // Late Create replay for the SAME stopped original Q after stop (also proves S3
-                // keyed Create receipt is absent on base 824a8c5c6 and closed ingress does not persist).
+                // keyed Create receipt is absent on base and closed ingress does not persist).
                 let mut late_create_after_stop = create_command_for(
                     &coordinator,
+                    VECTOR_SBXI,
                     VECTOR_NH_NAME,
                     1,
                     "storage-one",
@@ -1358,10 +1501,6 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                     3,
                 )
                 .await;
-                assert!(
-                    outcome.is_ok(),
-                    "S6 W3: session must complete create -> stop -> late replay cleanly: {outcome:?} results={results:?}"
-                );
 
                 let create_rpcs: Vec<_> = gateway
                     .calls
@@ -1373,10 +1512,9 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                     .collect();
                 // S6 W3: at most ONE provider CreateSandbox for the stopped original incarnation;
                 // closed ingress must persist after stop and refuse late Create replay!
-                assert_eq!(
-                    create_rpcs.len(),
-                    1,
-                    "S6 W3: late Create replay for a stopped original must invoke at most one provider CreateSandbox (closed ingress must persist after stop), got {} creates and results={results:?}",
+                assert!(
+                    outcome.is_ok() && create_rpcs.len() == 1,
+                    "S6 W3: late Create replay for a stopped original must invoke at most one provider CreateSandbox (closed ingress must persist after stop), got outcome={outcome:?} creates={} results={results:?}",
                     create_rpcs.len()
                 );
             });
@@ -1507,9 +1645,23 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                 let address_b = v1_address_for(SECOND_SBXI);
                 assert_ne!(address_a, address_b);
 
-                let create_a = create_command_for(&coordinator, &address_a, 1, "storage-one", 2);
+                let create_a = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    &address_a,
+                    1,
+                    "storage-one",
+                    2,
+                );
                 let delete_a = delete_command_for(&create_a);
-                let create_b = create_command_for(&coordinator, &address_b, 2, "storage-one", 3);
+                let create_b = create_command_for(
+                    &coordinator,
+                    SECOND_SBXI,
+                    &address_b,
+                    2,
+                    "storage-one",
+                    3,
+                );
 
                 let (outcome, readiness, captured, _) = run_scripted_host_session(
                     &root,
@@ -1522,6 +1674,18 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     3,
                 )
                 .await;
+                let stop_reply = captured.get(1).map(|(_, body)| body);
+                let proof_kind = stop_reply.and_then(|reply| {
+                    reply
+                        .get("proofKind")
+                        .or_else(|| reply.pointer("/proof/kind"))
+                        .and_then(Value::as_str)
+                });
+                assert_eq!(
+                    proof_kind,
+                    Some("exact"),
+                    "S6 W10: same-Epoch stop must report proofKind='exact', got outcome={outcome:?} reply={stop_reply:?}"
+                );
                 assert!(
                     outcome.is_ok(),
                     "serial A -> stop -> B failed: {outcome:?} results={captured:?}"
@@ -1543,17 +1707,6 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                         .iter()
                         .any(|(m, n, _)| m == "CreateSandbox" && n == &address_b),
                     "B must be admitted on the same Epoch after A stops"
-                );
-
-                let stop_reply = &captured[1].1;
-                let proof_kind = stop_reply
-                    .get("proofKind")
-                    .or_else(|| stop_reply.pointer("/proof/kind"))
-                    .and_then(Value::as_str);
-                assert_eq!(
-                    proof_kind,
-                    Some("exact"),
-                    "S6 W10: same-Epoch stop must report proofKind='exact', got {stop_reply}"
                 );
                 assert!(
                     epoch_before.starts_with("hepoch_"),
