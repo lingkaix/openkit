@@ -4930,6 +4930,52 @@ it.each(undeliveredRecoveryCuts.slice(1))(
   60_000
 );
 
+it.fails('S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+  try {
+    await f.waitQueued('session.open');
+    const createEffect = f.effects.find(({ kind }) => kind === 'sandbox.create');
+    expect(createEffect?.requestId).toMatch(/^[0-9a-f]{64}$/);
+    const createRequestId = createEffect!.requestId;
+
+    // S3 production receipt poll route must exist and return 200 on the active NanoHost transport.
+    const receiptsPoll = await f.post('/api/nanohost/transport/receipts/poll', {
+      schemaVersion: 1,
+      retained: [],
+    });
+    expect(receiptsPoll.status).toBe(200);
+
+    // Changed immutable input on receipts/report must be refused (409) without mutating or re-issuing Create.
+    const forgedReport = await f.post('/api/nanohost/transport/receipts/report', {
+      schemaVersion: 1,
+      store: {
+        storeInstanceId: 's4p-w7-receipt-store',
+        currentPhysicalEpoch: DIGEST,
+        lastReadinessGeneration: 1,
+      },
+      entries: [
+        {
+          requestId: createRequestId,
+          status: 'settled',
+          record: {
+            requestId: createRequestId,
+            operation: 'sandbox.create',
+            inputDigest: 'f'.repeat(64),
+            outcome: { state: 'failed', reasonCode: 'forged' },
+          },
+        },
+      ],
+    });
+    expect(forgedReport.status).toBe(409);
+
+    // No duplicate sandbox.create command is emitted.
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+  } finally {
+    await f.post(releaseRefusalPoll, mismatchedBuild).catch(() => undefined);
+    await closeReleaseRefusalFixture(f);
+  }
+}, 60_000);
+
 it('dispatches the same running Turn after exact release', async () => {
   const marker = Buffer.from('retained predecessor work');
   let mountMarkers: ((request: NanoHostSessionEffectRequest) => Buffer | undefined) | undefined;

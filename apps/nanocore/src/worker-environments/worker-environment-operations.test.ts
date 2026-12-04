@@ -1400,6 +1400,133 @@ describe('Worker environment operations', () => {
     expect(purgeCalls).toBe(1);
   });
 
+  it.fails('S4P W5 — reruns both S1 HP28 pending purge inspection outcomes (available to idle and missing/unknown to unknown with purgedAt null) while leaving sibling untouched', async () => {
+    let inspectOutcome: 'available' | 'missing' | 'unknown' = 'available';
+    let inspectCalls = 0;
+    let purgeCalls = 0;
+    const fixture = await createFixture({
+      inspectStorage: async ({ binding }) => {
+        inspectCalls += 1;
+        return {
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          state: inspectOutcome,
+          storageRef: binding.storageRef,
+          targets: binding.targets.map((target) => ({
+            initialized: target.initialized,
+            target: target.target,
+            volumeRef: target.volumeRef,
+          })),
+        };
+      },
+      purgeStorage: async () => {
+        purgeCalls += 1;
+        throw new Error('Pending inspection recovery must never redispatch purgeStorage.');
+      },
+    });
+    const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
+    const siblingReserved = await createAndReserveWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        agentSessionId: testEntityId('as', 'session_sibling_hp28'),
+        authorizeContributor: () => true,
+        deploymentId: 'deployment_1',
+        layout: LAYOUT,
+        now: NOW,
+        purpose: 'work',
+        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        runtimeTargetId: 'target_1',
+        threadId: fixture.threadId,
+        workspaceId: fixture.workspaceId,
+      },
+      owner
+    );
+    await activateWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        attachmentGeneration: siblingReserved.attachmentGeneration,
+        expectedRevision: siblingReserved.revision,
+        sandboxBindingRef: 'sandbox-binding-sibling',
+        storageRef: siblingReserved.storageRef,
+        targets: siblingReserved.targets.map((target) => ({ ...target, initialized: true })),
+      },
+      owner
+    );
+    const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const siblingBefore = await releaseWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        attachmentGeneration: siblingReserved.attachmentGeneration,
+        cleanupProved: true,
+        expectedRevision: siblingReserved.revision + 1,
+        sandboxBindingRef: 'sandbox-binding-sibling',
+        storageRef: siblingReserved.storageRef,
+      },
+      nativeOwner.releaseIdleSandboxStorage
+    );
+
+    const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, nativeOwner);
+    const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
+
+    // Outcome 1: orphaned purge-pending inspects as available -> returns to idle with purgedAt null.
+    const pendingAvailable = await decisions.markPending({
+      authorizePurge: () => true,
+      expectedRevision: fixture.binding.revision,
+      hasSurvivingReferences: () => false,
+      storageRef: fixture.binding.storageRef,
+    });
+    inspectOutcome = 'available';
+    const availableResult = await fixture.operations.purge(context, {
+      confirmation: `purge-worker-environment:${pendingAvailable.storageRef}:${pendingAvailable.revision}`,
+      expectedRevision: pendingAvailable.revision,
+      requestId: '00000000-0000-4000-8000-000000000501',
+      storageRef: pendingAvailable.storageRef,
+    });
+    expect(availableResult).toMatchObject({
+      outcome: 'retained',
+      environment: { state: 'idle', revision: pendingAvailable.revision + 1 },
+    });
+    expect(
+      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+      )
+    ).toMatchObject({ state: 'idle', purgedAt: null });
+
+    // Outcome 2: orphaned purge-pending inspects as missing -> settles as unknown with purgedAt null.
+    const pendingMissing = await decisions.markPending({
+      authorizePurge: () => true,
+      expectedRevision: pendingAvailable.revision + 1,
+      hasSurvivingReferences: () => false,
+      storageRef: fixture.binding.storageRef,
+    });
+    inspectOutcome = 'missing';
+    const missingResult = await fixture.operations.purge(context, {
+      confirmation: `purge-worker-environment:${pendingMissing.storageRef}:${pendingMissing.revision}`,
+      expectedRevision: pendingMissing.revision,
+      requestId: '00000000-0000-4000-8000-000000000502',
+      storageRef: pendingMissing.storageRef,
+    });
+    expect(missingResult).toMatchObject({
+      outcome: 'unknown',
+      environment: { state: 'unknown', revision: pendingMissing.revision + 1 },
+    });
+    expect(
+      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+      )
+    ).toMatchObject({ state: 'unknown', purgedAt: null });
+
+    expect(inspectCalls).toBe(2);
+    expect(purgeCalls).toBe(0);
+    expect(
+      readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: siblingBefore.storageRef })
+      )
+    ).toEqual(siblingBefore);
+  });
+
   it('settles an uncertain purge as unknown and does not redispatch it', async () => {
     let purgeCalls = 0;
     const fixture = await createFixture({

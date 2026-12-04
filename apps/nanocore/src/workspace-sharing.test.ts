@@ -948,4 +948,75 @@ describe('Workspace sharing lifecycle', () => {
       status: 'active',
     });
   });
+
+  it('S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched', async () => {
+    const { recordWorkspaceOwnerMembership } = await import('./workspace-membership.js');
+    const coreDb = openTestDb();
+    const ownerA = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
+    const memberA = 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8';
+    const adminUser = 'usr_00000000-0000-768a-8658-44c33d82c1f5';
+    const wsA = 'ws_00000000-0000-7978-8378-5b5c5e93f76d';
+    const wsB = 'ws_00000000-0000-7b70-9226-5a63046ecd09';
+    insertUser(coreDb, ownerA, 'owner-a@example.com');
+    insertUser(coreDb, memberA, 'member-a@example.com');
+    insertUser(coreDb, adminUser, 'admin@example.com');
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsA, ownerUserId: ownerA });
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsB, ownerUserId: ownerA });
+    insertMember(coreDb, wsA, memberA, 'active');
+
+    const snapshotWs = (workspaceId: string) => ({
+      registry: coreDb.sqlite
+        .prepare(
+          'SELECT workspace_id, owner_user_id, revision, status FROM workspace_registry WHERE workspace_id = ?'
+        )
+        .get(workspaceId),
+      members: coreDb.sqlite
+        .prepare(
+          'SELECT user_id, status, revision FROM workspace_members WHERE workspace_id = ? ORDER BY user_id'
+        )
+        .all(workspaceId),
+    });
+    const siblingBefore = snapshotWs(wsB);
+    const now = new Date('2026-10-20T00:00:00.000Z');
+
+    // Duplicate registration of wsA must not reset owner or clobber membership.
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsA, ownerUserId: ownerA });
+    expect(snapshotWs(wsA).registry).toMatchObject({ owner_user_id: ownerA, revision: 1 });
+
+    // Owner transfer advances wsA revision 1 -> 2.
+    const transferred = mutate(coreDb, () =>
+      transferWorkspaceOwnership({
+        authorization: workspaceMembershipDecisionFixture(coreDb, ownerA, wsA),
+        coreDb,
+        actorUserId: ownerA,
+        expectedRegistryRevision: 1,
+        now,
+        targetUserId: memberA,
+        workspaceId: wsA,
+      })
+    );
+    expect(transferred).toEqual({
+      kind: 'transferred',
+      registry: { ownerUserId: memberA, registryRevision: 2, workspaceId: wsA },
+    });
+
+    // Racing stale restored/recovery remap against revision 1 refuses with revision_conflict without mutating wsA.
+    const wsAAfterTransfer = snapshotWs(wsA);
+    const staleRemap = mutate(coreDb, () =>
+      recoverWorkspaceAccess({
+        action: 'transfer-ownership-to-self',
+        administratorUserId: adminUser,
+        coreDb,
+        expectedRegistryRevision: 1,
+        now,
+        workspaceId: wsA,
+      })
+    );
+    expect(staleRemap).toMatchObject({
+      kind: 'revision_conflict',
+      recovery: { registryRevision: 2 },
+    });
+    expect(snapshotWs(wsA)).toEqual(wsAAfterTransfer);
+    expect(snapshotWs(wsB)).toEqual(siblingBefore);
+  });
 });
