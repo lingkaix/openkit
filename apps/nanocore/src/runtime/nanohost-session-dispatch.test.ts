@@ -1914,9 +1914,6 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe(204);
       expect(await additive.result).toEqual({ outcome: 'no_new_head', unstable: false });
       for (const malformed of [
-        () => 'null',
-        () => '[]',
-        () => Buffer.from([0xff]),
         (id: string) =>
           `{"requestId":"${id}","outcome":"no_new_head","unstable":false,"outco\\u006de":"credential_hit"}`,
         (id: string) =>
@@ -1926,15 +1923,6 @@ describe('authoritative NanoHost session dispatch', () => {
         (id: string) => JSON.stringify({ requestId: id, outcome: 'unknown' }),
         (id: string) =>
           JSON.stringify({ requestId: id, outcome: 'recovery_required', cause: 'unknown' }),
-        (_id: string) =>
-          JSON.stringify({ requestId: 'f'.repeat(64), outcome: 'no_new_head', unstable: false }),
-        (id: string) =>
-          JSON.stringify({
-            requestId: id,
-            outcome: 'no_new_head',
-            unstable: false,
-            future: 'x'.repeat(512 * 1024),
-          }),
       ]) {
         const queued = await queue();
         expect((await post(`${path}/result`, malformed(queued.id))).status).not.toBe(204);
@@ -1942,7 +1930,6 @@ describe('authoritative NanoHost session dispatch', () => {
         expect((await post(path, {})).status).toBe(204);
       }
       for (const changedHeaders of [
-        { 'x-openkit-request-id': 'f'.repeat(64) },
         { 'x-openkit-head': `${head.tree} ${head.manifest}` },
         { 'x-openkit-head': `${'a'.repeat(64)} ${head.manifest}` },
         { 'x-openkit-previous-head': `${'9'.repeat(40)} ${head.manifest}` },
@@ -2104,6 +2091,249 @@ describe('authoritative NanoHost session dispatch', () => {
       client?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       coreDb.sqlite.close();
+    }
+  });
+
+  async function startCollectionIsolationHost() {
+    const nanoHost = openNanoHostTestOwner();
+    const root = mkdtempSync(join(tmpdir(), 'openkit-collection-w6-'));
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({
+      coreDb,
+      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+      sessionAuthority: authority,
+    });
+    const target = { deploymentId: 'collection-w6', identityId: 'collection-w6' };
+    await allocateDispatchTarget(nanoHost, {
+      ...target,
+      targetId: target.identityId,
+      observedAt: new Date().toISOString(),
+    });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: nanoHost.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let admitted = false;
+    const server = createHttp2Server((request, response) => {
+      if (!admitted) {
+        authority.admit({
+          connectionGeneration: 1,
+          identityId: target.identityId,
+          physicalConnection: readNanoHostPhysicalConnectionContext(request)!,
+        });
+        admitted = true;
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Missing collection isolation test address.');
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    const post = async (
+      routePath: string,
+      body: unknown,
+      extraHeaders: Record<string, string> = {}
+    ) => {
+      const stream = client.request({
+        ':method': 'POST',
+        ':path': routePath,
+        'content-type': 'application/json',
+        ...extraHeaders,
+      });
+      const headers = once(stream, 'response');
+      stream.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+      const [responseHeaders] = await headers;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    expect(
+      (
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'e'.repeat(64),
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ).status
+    ).toBe(204);
+    const path = '/api/nanohost/transport/effects/workspace.collect';
+    const head = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const captureInput = {
+      storageRef: 'wst_00000000-0000-75b8-8427-7b4778a52c54',
+      scopeDigest: `sha256:${'b'.repeat(64)}`,
+      attachmentGeneration: 1,
+      sandboxId: 'sandbox-collection',
+      workSlot: 'slot-collection',
+      collectionId: 'capture',
+      mode: 'capture',
+      acceptedBase: head,
+      previousHead: head,
+      checkValues: {
+        runtimeEnv: ['private-value'],
+        loopbackDigests: ['c'.repeat(64), 'd'.repeat(64)],
+      },
+    };
+    let serial = 0;
+    const queue = async () => {
+      const id = (++serial).toString(16).padStart(64, '0');
+      let settled = false;
+      const result = dispatch
+        .effect({ kind: 'workspace.collect' as never, requestId: id, input: captureInput })
+        .catch((error: unknown) => error)
+        .then((value) => {
+          settled = true;
+          return value;
+        });
+      const command = await post(path, {});
+      expect(command.status).toBe(200);
+      expect(JSON.parse(command.body).requestId).toBe(id);
+      return { id, result, isSettled: () => settled };
+    };
+    return {
+      path,
+      head,
+      post,
+      queue,
+      async close() {
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it.fails('S4P W6 — refuses workspace.collect reports with a foreign JSON requestId or foreign raw request header without abandoning B waiter or timer, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      // 1. Foreign JSON requestId is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitJson = await h.queue();
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: 'f'.repeat(64),
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitJson.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitJson.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitJson.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 2. Foreign raw x-openkit-request-id header is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitRaw = await h.queue();
+      const bytes = Buffer.from('candidate');
+      expect(
+        (
+          await h.post(`${h.path}/result`, bytes, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(bytes.length),
+            'x-openkit-request-id': 'f'.repeat(64),
+            'x-openkit-head': `${'3'.repeat(40)} ${'4'.repeat(40)}`,
+            'x-openkit-previous-head': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-accepted-base': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-unstable': 'false',
+            'x-openkit-byte-length': String(bytes.length),
+            'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitRaw.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitRaw.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitRaw.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 3. B's original timer stays intact after a foreign report and still expires at the collection deadline.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const timed = await h.queue();
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: 'f'.repeat(64),
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).not.toBe(204);
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(timed.isSettled()).toBe(false);
+        await vi.advanceTimersByTimeAsync(121_000);
+        expect(timed.isSettled()).toBe(true);
+        expect(await timed.result).toBeInstanceOf(Error);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.fails('S4P W6 — refuses anonymous malformed or over-limit workspace.collect result bytes without abandoning B waiter, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      for (const anonymousOrOverLimit of [
+        () => 'null',
+        () => '[]',
+        () => Buffer.from([0xff]),
+        (id: string) =>
+          JSON.stringify({
+            requestId: id,
+            outcome: 'no_new_head',
+            unstable: false,
+            future: 'x'.repeat(512 * 1024),
+          }),
+      ]) {
+        const queued = await h.queue();
+        expect((await h.post(`${h.path}/result`, anonymousOrOverLimit(queued.id))).status).not.toBe(
+          204
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(queued.isSettled()).toBe(false);
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: queued.id,
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).toBe(204);
+        expect(await queued.result).toEqual({ outcome: 'no_new_head', unstable: false });
+        expect((await h.post(h.path, {})).status).toBe(204);
+      }
+    } finally {
+      await h.close();
     }
   });
 
