@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
-import { posix } from 'node:path';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import type { Turn } from '@openkit/protocol';
-import { Bash, InMemoryFs, parse } from 'just-bash';
+import { InMemoryFs } from 'just-bash';
 import type { KnowledgeNotebook } from './notebook.js';
 import { NotebookError, validateNotebookFiles } from './notebook.js';
 import type { NotebookEdit } from './notebook-publication.js';
@@ -29,7 +33,7 @@ export const NOTEBOOK_EDITING_LIMITS = {
 } as const;
 
 /** Only interpreted file/text commands are supplied; optional runtimes and effects stay absent. */
-const COMMANDS = [
+export const NOTEBOOK_EDITING_COMMANDS = [
   'cat',
   'printf',
   'echo',
@@ -77,6 +81,9 @@ const COMMANDS = [
   'sha256sum',
 ] as const;
 
+/** Memory ceiling for the isolated interpreter; the 32 MiB workspace stays well inside it. */
+const NOTEBOOK_EDITING_WORKER_MEMORY_MB = 256;
+
 /** Only native categories cross the Tool boundary; exception text and paths stay private. */
 function scriptRefusal(
   category: 'syntax_error' | 'limit_exceeded' | 'path_refused' | 'command_unsupported' | 'failed'
@@ -85,7 +92,7 @@ function scriptRefusal(
 }
 
 /** All data lives in memory; the mutation boundary also protects omitted immutable base members. */
-class NotebookEditingFs extends InMemoryFs {
+export class NotebookEditingFs extends InMemoryFs {
   private changed = new Set<string>();
 
   constructor(
@@ -267,6 +274,118 @@ export function notebookEditingDeadline(
   return Date.parse(turn.startedAt) + limit;
 }
 
+/** Initial volatile-tree state crossing into the dedicated interpreter thread once per editing workspace. */
+export interface NotebookEditingWorkerData {
+  readonly initial: Record<string, string>;
+  readonly basePaths: readonly string[];
+  readonly selected: readonly string[];
+}
+
+/** Serialized interpreter operation; the facade's busy fence gives each ID one in-flight receiver. */
+export type NotebookEditingWorkerRequest =
+  | {
+      readonly kind: 'execute';
+      readonly id: number;
+      readonly script: string;
+      readonly maxExecutionTimeMs: number;
+    }
+  | { readonly kind: 'snapshot'; readonly id: number };
+
+type NotebookWorkerReply = {
+  readonly id: number;
+  readonly kind: 'executed' | 'snapshot' | 'error';
+  readonly exitCode?: number;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly syntaxError?: boolean;
+  readonly files?: Record<string, string>;
+  readonly name?: string;
+  readonly syntax?: boolean;
+  readonly notebook?: {
+    readonly code: 'invalid_request' | 'conflict' | 'recovery_required' | 'review_required';
+    readonly currentRevision?: string;
+    readonly diagnostics?: readonly string[];
+  };
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((entry) => typeof entry === 'string');
+}
+
+function decodeWorkerReply(value: unknown): NotebookWorkerReply | undefined {
+  if (!isRecord(value) || typeof value.id !== 'number' || !Number.isInteger(value.id)) return;
+  if (value.kind === 'executed') {
+    if (
+      typeof value.exitCode !== 'number' ||
+      typeof value.stdout !== 'string' ||
+      typeof value.stderr !== 'string' ||
+      typeof value.syntaxError !== 'boolean'
+    )
+      return;
+  } else if (value.kind === 'snapshot') {
+    if (!isStringRecord(value.files)) return;
+  } else if (value.kind === 'error') {
+    if (
+      typeof value.name !== 'string' ||
+      typeof value.syntax !== 'boolean' ||
+      (value.notebook !== undefined && !isRecord(value.notebook)) ||
+      (isRecord(value.notebook) && typeof value.notebook.code !== 'string')
+    )
+      return;
+  } else return;
+  return value as NotebookWorkerReply;
+}
+
+/** Starts one isolated interpreter owner using the same compiled/test/source entry rules as other NanoCore workers. */
+function startNotebookEditingWorker(workerData: NotebookEditingWorkerData): Worker {
+  const options = {
+    workerData,
+    resourceLimits: {
+      maxOldGenerationSizeMb: NOTEBOOK_EDITING_WORKER_MEMORY_MB,
+      maxYoungGenerationSizeMb: 32,
+    },
+  };
+  let worker: Worker;
+  if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
+    worker = new Worker(
+      pathToFileURL(
+        join(tmpdir(), 'nanocore-worker', 'dist', 'knowledge', 'notebook-agent-editing-worker.js')
+      ),
+      options
+    );
+  } else if (import.meta.url.endsWith('.ts')) {
+    const loader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href;
+    const entry = new URL('./notebook-agent-editing-worker.ts', import.meta.url).href;
+    worker = new Worker(
+      `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entry)}); });`,
+      { ...options, eval: true }
+    );
+  } else {
+    worker = new Worker(new URL('./notebook-agent-editing-worker.js', import.meta.url), options);
+  }
+  worker.unref();
+  return worker;
+}
+
+function namedError(name: string): Error {
+  return Object.assign(new Error(name), { name });
+}
+
+function throwWorkerReplyError(reply: NotebookWorkerReply): never {
+  if (reply.notebook)
+    throw new NotebookError(
+      reply.notebook.code,
+      reply.notebook.currentRevision,
+      reply.notebook.diagnostics
+    );
+  if (reply.syntax) throw new SyntaxError();
+  throw namedError(reply.name || 'NotebookWorkerError');
+}
+
 /** Native admission pins all authority and exact bytes before exposing these two KM operations. */
 export function createNotebookAgentEditing<Result extends { readonly outcome: string }>(input: {
   readonly notebook: KnowledgeNotebook;
@@ -313,9 +432,102 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
       (id) => `@sources/${id}.md`
     ),
   ]);
-  const fs = new NotebookEditingFs(initial, basePaths, selected);
+  let worker: Worker | undefined;
+  let workerGone = false;
+  let lifetimeTimer: NodeJS.Timeout | undefined;
+  let nextRequestId = 0;
+  const pending = new Map<
+    number,
+    {
+      readonly resolve: (reply: NotebookWorkerReply) => void;
+      readonly reject: (error: Error) => void;
+      readonly timer: NodeJS.Timeout;
+      readonly abort: () => void;
+    }
+  >();
+  const settle = (id: number, error?: Error, reply?: NotebookWorkerReply) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    input.signal.removeEventListener('abort', entry.abort);
+    if (pending.size === 0) worker?.unref();
+    if (error) entry.reject(error);
+    else entry.resolve(reply!);
+  };
+  const disposeWorker = () => {
+    workerGone = true;
+    if (lifetimeTimer) clearTimeout(lifetimeTimer);
+    input.signal.removeEventListener('abort', abortLifetime);
+    const current = worker;
+    worker = undefined;
+    if (current) void current.terminate().catch(() => undefined);
+  };
+  const terminateWith = (id: number, error: Error) => {
+    settle(id, error);
+    disposeWorker();
+  };
+  const abortLifetime = () => disposeWorker();
+  const failWorker = () => {
+    const error = namedError('NotebookWorkerError');
+    for (const id of [...pending.keys()]) settle(id, error);
+    disposeWorker();
+  };
+  const ensureWorker = (): Worker => {
+    if (workerGone) throw namedError('NotebookWorkerError');
+    if (worker) return worker;
+    const current = startNotebookEditingWorker({
+      initial,
+      basePaths: [...basePaths],
+      selected: [...selected],
+    });
+    worker = current;
+    input.signal.addEventListener('abort', abortLifetime, { once: true });
+    lifetimeTimer = setTimeout(
+      () => {
+        // An active request has its own same-deadline timeout, which keeps the limit refusal category.
+        if (pending.size === 0) disposeWorker();
+      },
+      Math.max(1, input.deadlineMs - Date.now())
+    );
+    lifetimeTimer.unref();
+    current.on('message', (value: unknown) => {
+      const reply = decodeWorkerReply(value);
+      if (!reply) failWorker();
+      else settle(reply.id, undefined, reply);
+    });
+    current.once('error', failWorker);
+    current.once('exit', failWorker);
+    return current;
+  };
+  const invokeWorker = (
+    request:
+      | { readonly kind: 'execute'; readonly script: string; readonly maxExecutionTimeMs: number }
+      | { readonly kind: 'snapshot' },
+    timeoutMs: number
+  ): Promise<NotebookWorkerReply> => {
+    const current = ensureWorker();
+    const id = ++nextRequestId;
+    return new Promise((resolve, reject) => {
+      const abort = () => terminateWith(id, new DOMException('AbortError', 'AbortError'));
+      const timer = setTimeout(
+        () => terminateWith(id, namedError('ExecutionLimitError')),
+        Math.max(1, timeoutMs)
+      );
+      timer.unref();
+      pending.set(id, { resolve, reject, timer, abort });
+      input.signal.addEventListener('abort', abort, { once: true });
+      current.ref();
+      try {
+        current.postMessage({ ...request, id });
+      } catch {
+        terminateWith(id, namedError('NotebookWorkerError'));
+      }
+    });
+  };
   let ended = false;
   let busy = false;
+  let scriptExecuted = false;
   const assertOpen = () => {
     input.signal.throwIfAborted();
     if (ended || busy || Date.now() >= input.deadlineMs) throw new NotebookError('invalid_request');
@@ -334,41 +546,28 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
         throw scriptRefusal('limit_exceeded');
       busy = true;
       try {
-        // Each interpreter shares only the admitted filesystem, not shell variables, plugins or ambient state.
-        const bash = new Bash({
-          fs,
-          cwd: '/notebook',
-          env: {},
-          commands: [...COMMANDS],
-          executionLimitProfile: 'hardened',
-          executionLimits: {
-            maxSourceBytes: NOTEBOOK_EDITING_LIMITS.scriptBytes,
-            maxOutputSize: NOTEBOOK_EDITING_LIMITS.outputBytes,
-            maxFileSystemBytes: NOTEBOOK_EDITING_LIMITS.workspaceBytes,
-            maxExecutionTimeMs: Math.max(1, Math.min(10_000, input.deadlineMs - Date.now())),
-          },
-        });
-        const result = await bash.exec(request.script, { signal: input.signal, rawScript: true });
-        // The interpreter folds parser errors into exit 2; a command can also exit 2 normally.
-        if (result.exitCode === 2) {
-          try {
-            parse(request.script);
-          } catch {
-            throw scriptRefusal('syntax_error');
-          }
-        }
-        const stdout = Buffer.from(result.stdout)
+        const remainingMs = Math.max(1, input.deadlineMs - Date.now());
+        const maxExecutionTimeMs = Math.min(10_000, remainingMs);
+        // Force termination is reserved for the Turn deadline; the shorter per-call cap is enforced inside the interpreter so reaching it cannot discard this Turn's volatile filesystem.
+        scriptExecuted = true;
+        const reply = await invokeWorker(
+          { kind: 'execute', script: request.script, maxExecutionTimeMs },
+          remainingMs
+        );
+        if (reply.kind === 'error') throwWorkerReplyError(reply);
+        if (reply.syntaxError) throw scriptRefusal('syntax_error');
+        const stdout = Buffer.from(reply.stdout ?? '')
           .subarray(0, NOTEBOOK_EDITING_LIMITS.outputBytes)
           .toString('utf8');
-        const stderr = Buffer.from(result.stderr)
+        const stderr = Buffer.from(reply.stderr ?? '')
           .subarray(0, NOTEBOOK_EDITING_LIMITS.outputBytes - Buffer.byteLength(stdout))
           .toString('utf8');
         return {
-          exitCode: result.exitCode,
+          exitCode: reply.exitCode ?? 1,
           stdout,
           stderr,
           truncated:
-            Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) >=
+            Buffer.byteLength(reply.stdout ?? '') + Buffer.byteLength(reply.stderr ?? '') >=
             NOTEBOOK_EDITING_LIMITS.outputBytes,
         };
       } catch (error) {
@@ -398,10 +597,20 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
         throw new NotebookError('invalid_request');
       busy = true;
       try {
-        const files: Record<string, string> = {};
-        for (const path of fs.getAllPaths()) {
-          if (!path.startsWith('/notebook/') || !(await fs.stat(path)).isFile) continue;
-          files[path.slice('/notebook/'.length)] = await fs.readFile(path);
+        let files = fixedFiles;
+        if (scriptExecuted) {
+          try {
+            const reply = await invokeWorker(
+              { kind: 'snapshot' },
+              Math.max(1, input.deadlineMs - Date.now())
+            );
+            if (reply.kind === 'error') throwWorkerReplyError(reply);
+            files = reply.files ?? {};
+          } catch (error) {
+            input.signal.throwIfAborted();
+            if (error instanceof NotebookError) throw error;
+            throw new NotebookError('invalid_request');
+          }
         }
         validateNotebookFiles(files, true);
         const changes = [...new Set([...selected, ...Object.keys(files)])]
@@ -413,6 +622,7 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
         input.revalidate();
         if (!changes.length) {
           ended = true;
+          disposeWorker();
           return { outcome: 'no_change' };
         }
         const result = await input.submit({
@@ -421,7 +631,10 @@ export function createNotebookAgentEditing<Result extends { readonly outcome: st
           changes,
           summary: request.summary,
         });
-        if (result.outcome === 'published' || result.outcome === 'review_required') ended = true;
+        if (result.outcome === 'published' || result.outcome === 'review_required') {
+          ended = true;
+          disposeWorker();
+        }
         return result;
       } finally {
         busy = false;
