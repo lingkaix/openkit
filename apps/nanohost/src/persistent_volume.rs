@@ -593,16 +593,19 @@ impl PersistentVolumeStore {
         let mut matches = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|_| "persistent storage root unreadable")?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            let name = entry.file_name();
+            let Some(name) = name
+                .to_str()
+                .filter(|name| crate::receipt_store::hex_id(name))
+            else {
+                // Only canonical association paths can own a physical writer. Leave purge tombs alone.
                 continue;
             };
-            if name.starts_with('.') {
-                continue;
-            }
             let path = entry.path();
-            let Ok(metadata) = self.read_metadata(&path) else {
-                continue;
-            };
+            let metadata = self.read_metadata(&path)?;
+            if component_key(&metadata.storage_ref) != name {
+                return Err("persistent storage association conflicts with its path");
+            }
             if metadata
                 .attachment
                 .as_ref()
@@ -616,8 +619,13 @@ impl PersistentVolumeStore {
         }
         for (path, mut metadata) in matches {
             metadata.attachment = None;
-            metadata.state = "available".to_string();
+            if metadata.state != "unknown" {
+                metadata.state = "available".to_string();
+            }
             self.write_metadata(&path, &metadata)?;
+            if self.read_metadata(&path)? != metadata {
+                return Err("persistent storage writer detach readback conflicts");
+            }
         }
         Ok(())
     }
@@ -2056,8 +2064,11 @@ fn decode_metadata(bytes: &[u8]) -> Result<StorageMetadata, &'static str> {
         .collect::<BTreeSet<_>>()
         .len()
         == targets.len();
+    // Byte quarantine can coexist with a known writer. Only a physical proof clears the writer.
     let attachment_consistent = match (&attachment, state.as_str()) {
-        (Some(attachment), "attached") => attachment.generation == attachment_generation,
+        (Some(attachment), "attached" | "unknown") => {
+            attachment.generation == attachment_generation
+        }
         (None, "initializing" | "available" | "unknown") => true,
         _ => false,
     };

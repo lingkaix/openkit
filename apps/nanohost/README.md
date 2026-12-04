@@ -157,6 +157,8 @@ Revision 3 readiness attests the private Create receipt store. NanoHost commits 
 
 The receipt store rolls back verified uncommitted identity and receipt writes under its store lock when the committed counterpart is readable. This includes empty or truncated staging files. The committed pin and original receipt remain authoritative. Prior Volume availability commits the observed prior generation, layout, scope, target identities and initialization flags in the compact failure digest.
 
+An unreadable Volume association cannot prove writer detach. A qualified physical detach clears the original writer while preserving the quarantine state of uncertain retained bytes.
+
 ## Commands
 
 The native TLS transport offers only `h2` with both trust sources. Fresh roots, connection startup, TLS/HTTP2 admission, and the complete readiness acknowledgement share the Epoch owner's 120-second deadline, capped by any remaining rebuild deadline. A ready session has no startup timer. Each successor connection attempt gets one deadline, while an outage preserves the already admitted healthy Epoch.
