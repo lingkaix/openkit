@@ -204,12 +204,13 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let physical_epoch = coordinator.physical_epoch().to_owned();
     let host = crate::run_sessions_fixture(inputs, coordinator, fence_started, deadline);
     tokio::pin!(host);
-    let (socket, _) = tokio::select! {
-        result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
-        socket = listener.accept() => socket.unwrap(),
-    };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(ready_peer(socket, ready_tx));
+    // Drive Core's accept outside the Host future's task. A blocking provider health check
+    // must not delay the fixture's accept wakeup until the Host startup deadline.
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        ready_peer(socket, ready_tx).await;
+    });
     let ready = tokio::select! {
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
@@ -454,3 +455,6 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     );
     assert!(!run.exists());
 }
+
+#[path = "s6_incarnation_witness_tests.rs"]
+mod s6_incarnation_witness_tests;
