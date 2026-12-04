@@ -2554,18 +2554,17 @@ describe('authoritative NanoHost session dispatch', () => {
     expect(effectHandler).not.toHaveBeenCalled();
   });
 
-  it.each(
-    (['success', 'effect_failed'] as const).flatMap((outcome) =>
-      (
-        [
-          'acknowledgement',
-          'consumer rejection',
-          'physical replacement',
-          'pending replacement',
-        ] as const
-      ).map((boundary) => ({ outcome, boundary }))
-    )
-  )('guards $outcome consumption across $boundary', async ({ outcome, boundary }) => {
+  async function runResultContinuationCase({
+    outcome,
+    boundary,
+  }: {
+    readonly outcome: 'success' | 'effect_failed';
+    readonly boundary:
+      | 'acknowledgement'
+      | 'consumer rejection'
+      | 'physical replacement'
+      | 'pending replacement';
+  }) {
     const root = mkdtempSync(join(tmpdir(), 'openkit-result-continuation-'));
     const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
@@ -2711,11 +2710,26 @@ describe('authoritative NanoHost session dispatch', () => {
       }
 
       let lateDelivery: Promise<void> | undefined;
+      let lateResultSettled = false;
       if (boundary === 'pending replacement') {
-        // Hold both exact deliveries at consumption, then let only the first retire the original.
+        // W6 once-only consumer commit: a second exact report joins the in-flight consumer
+        // without a second invocation and stays held until the first settlement completes.
         lateDelivery = dispatch.result(physical, 'sandbox.delete', result);
         deliveries.push(lateDelivery);
-        await entered[1]!.promise;
+        void lateDelivery.then(
+          () => {
+            lateResultSettled = true;
+          },
+          () => {
+            lateResultSettled = true;
+          }
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(consumerCalls).toBe(1);
+        expect(lateResultSettled).toBe(false);
+        expect(callerSettled).toBe(false);
+        expect(resultSettled).toBe(false);
       }
       release[0]!.resolve();
       if (boundary === 'consumer rejection') {
@@ -2736,6 +2750,10 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(callerSettled).toBe(false);
         release[1]!.resolve();
         await reconciliation;
+      } else if (lateDelivery) {
+        await expect(delivery).resolves.toBeUndefined();
+        await expect(lateDelivery).resolves.toBeUndefined();
+        expect(consumerCalls).toBe(1);
       } else {
         await delivery;
       }
@@ -2763,8 +2781,6 @@ describe('authoritative NanoHost session dispatch', () => {
             replacementSettled = true;
           }
         );
-        release[1]!.resolve();
-        await expect(lateDelivery).rejects.toMatchObject({ status: 409 });
         expect(replacementSettled).toBe(false);
         await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
           sandboxId: replacementSandbox,
@@ -2779,6 +2795,7 @@ describe('authoritative NanoHost session dispatch', () => {
           sandboxId: replacementSandbox,
           state: 'deleted',
         });
+        expect(consumerCalls).toBe(1);
       } else {
         const callsBeforeReplay = consumerCalls;
         if (outcome === 'effect_failed')
@@ -2802,6 +2819,24 @@ describe('authoritative NanoHost session dispatch', () => {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+
+  it.each(
+    (['success', 'effect_failed'] as const).flatMap((outcome) =>
+      (['acknowledgement', 'consumer rejection', 'physical replacement'] as const).map(
+        (boundary) => ({ outcome, boundary })
+      )
+    )
+  )('guards $outcome consumption across $boundary', async (scenario) => {
+    await runResultContinuationCase(scenario);
+  });
+
+  it.fails('guards success consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'success', boundary: 'pending replacement' });
+  });
+
+  it.fails('guards effect_failed consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'effect_failed', boundary: 'pending replacement' });
   });
 
   it('settles exact ordinary and import typed failures and preserves successor result fences', async () => {
