@@ -1,8 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import type { SubmitAdministrationConversationResponse } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
@@ -10,27 +12,35 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
+import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { quickChatWorkspaceIdForUser } from '../lib/store.js';
 import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
-import { createConversationService } from '../mode-entry-routes.js';
+import { createConversationService, recoverWorkspaceAssistantTurns } from '../mode-entry-routes.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import {
+  appendWorkObservation,
+  ObservationCollectionStoppedError,
+} from '../storage/work-observations.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { openTestServerWork } from '../test-support/server-work-store.js';
+import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import type { AdministrationEnvironmentTools } from './administration-tools.js';
 
 type ModelResponse = Awaited<ReturnType<LLMGatewayProviderDispatcher['createResponses']>>;
 const cleanup: (() => void)[] = [];
 afterEach(async () => {
-  await shutdownControlStoreWorkerClient();
+  await shutdownTestStoreWorker();
   for (const close of cleanup.splice(0)) close();
 });
 
@@ -452,6 +462,7 @@ async function fixture(
     receipts: store.listCommandRequests(),
   });
   return {
+    dataRoot,
     coreDb,
     actor,
     app,
@@ -960,4 +971,1030 @@ it('E8 keeps person-only report preparation outside the actual Administration mo
     f.release.resolve(answer());
     await pending.catch(() => undefined);
   }
+});
+
+const administrationCrashProducer = String.raw`
+import { readFileSync } from 'node:fs';
+import { Hono } from 'hono';
+import { createRuntimeConfigManager } from './src/config/runtime-config.ts';
+import { RuntimeConfigFileService } from './src/config/runtime-config-files.ts';
+import { FsStore, quickChatWorkspaceIdForUser } from './src/lib/store.ts';
+import { createConversationService } from './src/mode-entry-routes.ts';
+import { registerOperationJsonRoutes } from './src/operation-json-routes.ts';
+import { openCoreDb, openWorkspaceDb } from './src/storage/db.ts';
+import { applyScopedMigrations } from './src/storage/migrate.ts';
+import { operationRequest } from './src/test-support/operation-request.ts';
+
+const { cut, dataRoot, actor, workspaceId, threadId, requestId, proposal } =
+  JSON.parse(readFileSync(0, 'utf8'));
+const coreDb = openCoreDb(dataRoot);
+const store = new FsStore({ dataRoot });
+const manager = createRuntimeConfigManager({ dataRoot });
+const files = new RuntimeConfigFileService({
+  dataRoot,
+  userId: actor.userId,
+  workspaceIds: [workspaceId],
+  runtimeConfigManager: manager,
+  readRuntimeConfigStatus: () => manager.status(),
+});
+let providerCalls = 0;
+let toolCalls = 0;
+let currentTurnId = null;
+
+const stop = (boundary, turnId = currentTurnId) =>
+  new Promise((resolve) =>
+    process.stdout.write(
+      JSON.stringify({ boundary, turnId, providerCalls, toolCalls }) + '\n',
+      resolve
+    )
+  ).then(() => process.exit(23));
+
+const originalCreateTurn = store.createTurn.bind(store);
+store.createTurn = async (...args) => {
+  if (cut === 'before-turn-creation') await stop(cut, null);
+  const created = await originalCreateTurn(...args);
+  currentTurnId = created.id;
+  if (cut === 'after-turn-before-user-item') await stop(cut, created.id);
+  return created;
+};
+
+const originalCreateArtifact = store.createArtifact.bind(store);
+store.createArtifact = async (...args) => {
+  toolCalls += 1;
+  return originalCreateArtifact(...args);
+};
+
+const originalCreateItem = store.createItem.bind(store);
+store.createItem = async (...args) => {
+  const created = await originalCreateItem(...args);
+  if (cut === 'after-answer-item-before-terminal' && created.type === 'assistant-message') {
+    await stop(cut, created.turnId);
+  }
+  return created;
+};
+
+const originalPublishSettled = store.publishSettledTurnItem.bind(store);
+store.publishSettledTurnItem = async (...args) => {
+  const published = await originalPublishSettled(...args);
+  if (cut === 'after-refusal-item-before-terminal' && published.type === 'status') {
+    await stop(cut, published.turnId);
+  }
+  return published;
+};
+
+const originalCompleteTurn = store.completeTurn.bind(store);
+store.completeTurn = async (...args) => {
+  const completed = await originalCompleteTurn(...args);
+  if (cut === 'after-terminal-commit-before-reply') await stop(cut, completed.id);
+  return completed;
+};
+
+const createResponses = async () => {
+  providerCalls += 1;
+  if (cut === 'during-loop-after-counted-tool') {
+    if (providerCalls === 1) {
+      return {
+        id: 'synthetic_administration_proposal',
+        object: 'response',
+        status: 'completed',
+        output: [
+          {
+            type: 'function_call',
+            call_id: 'policy_candidate',
+            name: 'administration_configuration_propose',
+            arguments: JSON.stringify(proposal),
+          },
+        ],
+      };
+    }
+    await stop(cut, currentTurnId);
+  }
+  if (cut === 'after-refusal-item-before-terminal') {
+    return {
+      id: 'synthetic_administration_empty',
+      object: 'response',
+      status: 'completed',
+      output: [],
+    };
+  }
+  return {
+    id: 'synthetic_administration_answer',
+    object: 'response',
+    status: 'completed',
+    output: [
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'Administration completed before reply loss.' }],
+      },
+    ],
+  };
+};
+
+const resolveGatewayProvider = () => ({
+  id: 'synthetic',
+  kind: 'custom',
+  displayName: 'Synthetic transport',
+  baseUrl: 'https://provider.invalid/v1',
+  models: ['model'],
+  modelMetadata: {
+    model: {
+      family: 'test',
+      limit: { context: 500_000, output: 30_000 },
+      modalities: { input: ['text'], output: ['text'] },
+      tool_call: true,
+    },
+  },
+  adapterId: 'synthetic',
+  apiKey: 'unused-synthetic-fixture',
+  requiresApiKey: false,
+  gatewayCapabilities: { chatCompletions: 'native', responses: 'native' },
+});
+const inflightCommands = new WeakMap();
+const repositoryWorkspaceDb = (id) => {
+  const db = openWorkspaceDb(dataRoot, id);
+  applyScopedMigrations(db);
+  return db;
+};
+const unexpected = () => {
+  throw new Error('Unexpected Worker effect domain in Administration crash producer.');
+};
+const conversationService = createConversationService({
+  coreDb,
+  inflightCommands,
+  llmGatewayDispatcher: { createResponses, createChatCompletion: unexpected },
+  repositoryWorkspaceDb,
+  resolveGatewayProvider,
+  runtimeConfig: () => manager.current(),
+  runtimeConfigManager: manager,
+  startModeWorkerTurn: unexpected,
+  workerCoordinatorCandidates: unexpected,
+});
+const app = new Hono();
+app.use('*', async (context, next) => {
+  context.set('actor', actor);
+  await next();
+});
+registerOperationJsonRoutes({
+  app,
+  coreDb,
+  store,
+  requestStore: () => store,
+  inflightCommands,
+  repositoryWorkspaceDb,
+  conversationService,
+  administrationServices: {
+    coreDb,
+    environmentToolsForTurn: () =>
+      ['list', 'status', 'prepare', 'recover'].map((operation) => ({
+        name: 'worker-environment.' + operation,
+        description: 'Unavailable Worker environment effect domain.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        execute: unexpected,
+      })),
+    inflightCommands,
+    llmGatewayDispatcher: { createResponses },
+    mode: 'server',
+    quickChatWorkspaceIdForUser,
+    runtimeConfigFiles: () => files,
+    reloadRuntimeConfig: unexpected,
+    resolveGatewayProvider,
+    runtimeConfig: () => manager.current(),
+  },
+});
+
+const [path, init] = operationRequest(
+  'administration.conversation-submit',
+  {},
+  {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      requestId,
+      threadId,
+      input: 'Prepare the inactive Policy candidate. Do not apply it.',
+    }),
+  }
+);
+await app.request(new Request(new URL(path, 'http://localhost'), init));
+throw new Error('Producer returned without hitting cut ' + cut);
+`;
+
+type AdministrationCrashCut =
+  | 'before-turn-creation'
+  | 'after-turn-before-user-item'
+  | 'during-loop-after-counted-tool'
+  | 'after-answer-item-before-terminal'
+  | 'after-refusal-item-before-terminal'
+  | 'after-terminal-commit-before-reply';
+
+/** Reopens one stopped Administration root with fresh Core, Store, and counted provider/tool spies. */
+async function reopenAdministrationRoot(dataRoot: string, actor: Actor, workspaceId: string) {
+  const coreDb = openCoreDb(dataRoot);
+  cleanup.push(() => {
+    if (coreDb.sqlite.open) coreDb.sqlite.close();
+  });
+  const manager = createRuntimeConfigManager({ dataRoot });
+  const serverWork = await openTestServerWork(coreDb, manager);
+  cleanup.push(retainTestServerWorkReader(serverWork.reader));
+  const store = serverWork.store;
+  const files = new RuntimeConfigFileService({
+    dataRoot,
+    userId: actor.userId,
+    workspaceIds: [workspaceId],
+    runtimeConfigManager: manager,
+    readRuntimeConfigStatus: () => manager.status(),
+  });
+  let toolExecutions = 0;
+  const originalCreateArtifact = store.createArtifact.bind(store);
+  vi.spyOn(store, 'createArtifact').mockImplementation(async (...args) => {
+    toolExecutions += 1;
+    return originalCreateArtifact(...args);
+  });
+  const createResponses = vi.fn<LLMGatewayProviderDispatcher['createResponses']>(async () =>
+    answer('Fresh request answered after recovery.')
+  );
+  const resolveGatewayProvider = (): ResolvedLLMProviderConfig => ({
+    id: 'synthetic',
+    kind: 'custom',
+    displayName: 'Synthetic transport',
+    baseUrl: 'https://provider.invalid/v1',
+    models: ['model'],
+    modelMetadata: {
+      model: {
+        family: 'test',
+        limit: { context: 500_000, output: 30_000 },
+        modalities: { input: ['text'], output: ['text'] },
+        tool_call: true,
+      },
+    },
+    adapterId: 'synthetic',
+    apiKey: 'unused-synthetic-fixture',
+    requiresApiKey: false,
+    gatewayCapabilities: { chatCompletions: 'native', responses: 'native' },
+  });
+  const inflightCommands = new WeakMap();
+  const openedWorkspaceDbs: ReturnType<typeof openWorkspaceDb>[] = [];
+  cleanup.push(() => {
+    for (const db of openedWorkspaceDbs) if (db.sqlite.open) db.sqlite.close();
+  });
+  const repositoryWorkspaceDb = (id: string) => {
+    const db = openWorkspaceDb(dataRoot, id);
+    openedWorkspaceDbs.push(db);
+    applyScopedMigrations(db);
+    return db;
+  };
+  const unexpected = () => {
+    throw new Error('Unexpected Worker effect domain in reopened Administration root.');
+  };
+  const conversationService = createConversationService({
+    coreDb,
+    inflightCommands,
+    llmGatewayDispatcher: { createResponses, createChatCompletion: unexpected },
+    repositoryWorkspaceDb,
+    resolveGatewayProvider,
+    runtimeConfig: () => manager.current(),
+    runtimeConfigManager: manager,
+    startModeWorkerTurn: unexpected,
+    workerCoordinatorCandidates: unexpected,
+  });
+  const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', async (context, next) => {
+    context.set('actor', actor);
+    await next();
+  });
+  registerOperationJsonRoutes({
+    app,
+    coreDb,
+    store,
+    requestStore: () => store,
+    inflightCommands,
+    repositoryWorkspaceDb,
+    conversationService,
+    administrationServices: {
+      coreDb,
+      environmentToolsForTurn: () =>
+        ['list', 'status', 'prepare', 'recover'].map((operation) => ({
+          name: `worker-environment.${operation}`,
+          description: 'Unavailable Worker environment effect domain.',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          execute: () => {
+            toolExecutions += 1;
+            throw new Error('Unexpected environment Tool call.');
+          },
+        })) as unknown as AdministrationEnvironmentTools,
+      inflightCommands,
+      llmGatewayDispatcher: { createResponses },
+      mode: 'server',
+      quickChatWorkspaceIdForUser,
+      runtimeConfigFiles: () => files,
+      reloadRuntimeConfig: unexpected,
+      resolveGatewayProvider,
+      runtimeConfig: () => manager.current(),
+    },
+  });
+  const submit = (requestId: string, threadId: string, inputText: string) => {
+    const [path, init] = operationRequest(
+      'administration.conversation-submit',
+      {},
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestId, threadId, input: inputText }),
+      }
+    );
+    return app.request(new Request(new URL(path, 'http://localhost'), init));
+  };
+  return {
+    coreDb,
+    store,
+    app,
+    submit,
+    createResponses,
+    get toolExecutions() {
+      return toolExecutions;
+    },
+    retained: (threadId: string) => ({
+      turns: store.listThreadTurns(workspaceId, threadId),
+      items: store.listThreadItems(workspaceId, threadId),
+      artifacts: store.listArtifacts(workspaceId),
+      receipts: store.listCommandRequests(),
+    }),
+  };
+}
+
+/** Runs the rooted Administration submit route in a child process and stops at the named cut. */
+async function runStoppedAdministrationCut(cut: AdministrationCrashCut) {
+  const f = await fixture();
+  const { dataRoot, actor, workspaceId, thread, request, proposal } = f;
+  await shutdownTestStoreWorker();
+  f.coreDb.sqlite.close();
+  const child = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', '-e', administrationCrashProducer],
+    {
+      cwd: fileURLToPath(new URL('../../', import.meta.url)),
+      encoding: 'utf8',
+      timeout: 60_000,
+      input: JSON.stringify({
+        cut,
+        dataRoot,
+        actor,
+        workspaceId,
+        threadId: thread.id,
+        requestId: request.requestId,
+        proposal,
+      }),
+    }
+  );
+  expect(child.status, child.stderr).toBe(23);
+  const stoppedLine = child.stdout
+    .trim()
+    .split('\n')
+    .find((line) => line.startsWith(`{"boundary":"${cut}",`));
+  expect(stoppedLine, child.stdout).toBeDefined();
+  const stopped = JSON.parse(stoppedLine!) as {
+    boundary: AdministrationCrashCut;
+    turnId: string | null;
+    providerCalls: number;
+    toolCalls: number;
+  };
+  return {
+    dataRoot,
+    actor,
+    workspaceId,
+    threadId: thread.id,
+    requestId: request.requestId,
+    input: request.input,
+    stopped,
+  };
+}
+
+describe('HP19 orphaned Administration conversation recovery', () => {
+  it('leaves no orphan when stopped before Turn creation and serves the original Thread on reopen', async () => {
+    const cut = await runStoppedAdministrationCut('before-turn-creation');
+    expect(cut.stopped).toMatchObject({ turnId: null, providerCalls: 0, toolCalls: 0 });
+    const reopened = await reopenAdministrationRoot(cut.dataRoot, cut.actor, cut.workspaceId);
+    expect(reopened.retained(cut.threadId).turns).toEqual([]);
+
+    await recoverWorkspaceAssistantTurns(reopened.store);
+    expect(reopened.retained(cut.threadId).turns).toEqual([]);
+    expect(reopened.createResponses).not.toHaveBeenCalled();
+    expect(reopened.toolExecutions).toBe(0);
+
+    const freshResponse = await reopened.submit(cut.requestId, cut.threadId, cut.input);
+    expect(freshResponse.status).toBe(200);
+    const body = (await freshResponse.json()) as SubmitAdministrationConversationResponse;
+    expect(body, JSON.stringify(body)).toMatchObject({
+      outcome: 'answered',
+      turn: { status: 'completed' },
+    });
+    expect(reopened.createResponses).toHaveBeenCalledTimes(1);
+  }, 90_000);
+
+  for (const {
+    cut,
+    expectedProviderCalls,
+    expectedToolCalls,
+    expectedItems,
+    expectedArtifacts,
+  } of [
+    {
+      cut: 'after-turn-before-user-item',
+      expectedProviderCalls: 0,
+      expectedToolCalls: 0,
+      expectedItems: 0,
+      expectedArtifacts: 0,
+    },
+    {
+      cut: 'during-loop-after-counted-tool',
+      expectedProviderCalls: 2,
+      expectedToolCalls: 1,
+      expectedItems: 2,
+      expectedArtifacts: 1,
+    },
+    {
+      cut: 'after-answer-item-before-terminal',
+      expectedProviderCalls: 1,
+      expectedToolCalls: 0,
+      expectedItems: 2,
+      expectedArtifacts: 0,
+    },
+    {
+      cut: 'after-refusal-item-before-terminal',
+      expectedProviderCalls: 1,
+      expectedToolCalls: 0,
+      expectedItems: 2,
+      expectedArtifacts: 0,
+    },
+  ] as const) {
+    it.fails(`interrupts an orphaned Administration Turn stopped at ${cut} without repeating effects and unblocks the Thread`, async () => {
+      const crashed = await runStoppedAdministrationCut(cut);
+      expect(crashed.stopped.providerCalls).toBe(expectedProviderCalls);
+      expect(crashed.stopped.toolCalls).toBe(expectedToolCalls);
+      const turnId = crashed.stopped.turnId!;
+      expect(turnId).toEqual(expect.any(String));
+
+      const reopened = await reopenAdministrationRoot(
+        crashed.dataRoot,
+        crashed.actor,
+        crashed.workspaceId
+      );
+      const beforeBoot = reopened.retained(crashed.threadId);
+      expect(beforeBoot.turns).toMatchObject([{ id: turnId, status: 'running' }]);
+      expect(beforeBoot.items).toHaveLength(expectedItems);
+      expect(beforeBoot.artifacts).toHaveLength(expectedArtifacts);
+
+      await recoverWorkspaceAssistantTurns(reopened.store);
+
+      expect(reopened.createResponses).not.toHaveBeenCalled();
+      expect(reopened.toolExecutions).toBe(0);
+      const interrupted = reopened.store.getTurn(crashed.workspaceId, crashed.threadId, turnId);
+      expect(interrupted).toMatchObject({
+        id: turnId,
+        status: 'interrupted',
+        error: { code: 'recovery_required' },
+      });
+      const terminalEvents = reopened.store
+        .getTurnEvents(turnId)
+        .filter((event) => event.event === 'turn.completed');
+      expect(terminalEvents).toHaveLength(1);
+      expect(terminalEvents[0]!.data).toMatchObject({
+        type: 'turn-completed',
+        stopReason: 'aborted',
+        turn: { id: turnId, status: 'interrupted' },
+      });
+      expect(reopened.retained(crashed.threadId).items).toEqual(beforeBoot.items);
+      expect(reopened.retained(crashed.threadId).artifacts).toEqual(beforeBoot.artifacts);
+
+      // Old-key replay returns 409 recovery_required without minting a receipt or rerunning Tools.
+      const oldReplay = await reopened.submit(crashed.requestId, crashed.threadId, crashed.input);
+      expect(oldReplay.status).toBe(409);
+      expect(await oldReplay.json()).toMatchObject({ code: 'recovery_required' });
+      expect(
+        reopened
+          .retained(crashed.threadId)
+          .receipts.filter((receipt) => receipt.requestId === crashed.requestId)
+      ).toHaveLength(0);
+      expect(reopened.createResponses).not.toHaveBeenCalled();
+      expect(reopened.toolExecutions).toBe(0);
+      expect(reopened.retained(crashed.threadId).items).toEqual(beforeBoot.items);
+      expect(reopened.retained(crashed.threadId).artifacts).toEqual(beforeBoot.artifacts);
+
+      // A fresh authorized request on the same Thread creates and completes its own Turn.
+      const freshKey = randomUUID();
+      const freshResponse = await reopened.submit(
+        freshKey,
+        crashed.threadId,
+        'Continue Administration after recovery.'
+      );
+      expect(freshResponse.status).toBe(200);
+      const freshBody = (await freshResponse.json()) as SubmitAdministrationConversationResponse;
+      expect(freshBody, JSON.stringify(freshBody)).toMatchObject({
+        outcome: 'answered',
+        turn: { threadId: crashed.threadId, status: 'completed' },
+      });
+      expect(freshBody.turn.id).not.toBe(turnId);
+      expect(reopened.createResponses).toHaveBeenCalledTimes(1);
+      expect(reopened.toolExecutions).toBe(0);
+
+      // A repeated startup scan skips already sealed Turns.
+      const decidedTurn = reopened.store.getTurn(crashed.workspaceId, crashed.threadId, turnId);
+      await recoverWorkspaceAssistantTurns(reopened.store);
+      expect(reopened.store.getTurn(crashed.workspaceId, crashed.threadId, turnId)).toEqual(
+        decidedTurn
+      );
+      expect(
+        reopened.store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed')
+      ).toHaveLength(1);
+    }, 90_000);
+  }
+
+  it('preserves the original terminal tuple and replays the receipt when stopped after terminal commit before reply', async () => {
+    const crashed = await runStoppedAdministrationCut('after-terminal-commit-before-reply');
+    expect(crashed.stopped).toMatchObject({ providerCalls: 1, toolCalls: 0 });
+    const turnId = crashed.stopped.turnId!;
+
+    const reopened = await reopenAdministrationRoot(
+      crashed.dataRoot,
+      crashed.actor,
+      crashed.workspaceId
+    );
+    const beforeBoot = reopened.retained(crashed.threadId);
+    expect(beforeBoot.turns).toMatchObject([{ id: turnId, status: 'completed' }]);
+    const beforeTerminalEvents = reopened.store
+      .getTurnEvents(turnId)
+      .filter((event) => event.event === 'turn.completed');
+    expect(beforeTerminalEvents).toHaveLength(1);
+
+    await recoverWorkspaceAssistantTurns(reopened.store);
+
+    expect(reopened.store.getTurn(crashed.workspaceId, crashed.threadId, turnId)).toEqual(
+      beforeBoot.turns[0]
+    );
+    expect(
+      reopened.store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed')
+    ).toEqual(beforeTerminalEvents);
+    expect(reopened.retained(crashed.threadId).items).toEqual(beforeBoot.items);
+    expect(reopened.createResponses).not.toHaveBeenCalled();
+
+    const replay = await reopened.submit(crashed.requestId, crashed.threadId, crashed.input);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({
+      outcome: 'answered',
+      turn: { id: turnId, status: 'completed' },
+    });
+    expect(reopened.createResponses).not.toHaveBeenCalled();
+    expect(reopened.toolExecutions).toBe(0);
+    expect(reopened.retained(crashed.threadId).items).toEqual(beforeBoot.items);
+
+    const freshResponse = await reopened.submit(
+      randomUUID(),
+      crashed.threadId,
+      'Submit a second Administration request.'
+    );
+    expect(freshResponse.status).toBe(200);
+    const freshBody = (await freshResponse.json()) as SubmitAdministrationConversationResponse;
+    expect(freshBody, JSON.stringify(freshBody)).toMatchObject({
+      outcome: 'answered',
+      turn: { threadId: crashed.threadId, status: 'completed' },
+    });
+    expect(reopened.createResponses).toHaveBeenCalledTimes(1);
+  }, 90_000);
+
+  it.fails('resumes the Boot sweep after stopping between two Administration Turn commits without rewriting the sealed Turn', async () => {
+    const f = await fixture();
+    const secondThread = await f.store.createThread(
+      f.workspaceId,
+      'Second Administration',
+      undefined,
+      'administration',
+      { visibility: 'private', privateOwnerUserId: f.actor.userId }
+    );
+    const firstTurn = await f.store.createTurn(
+      f.workspaceId,
+      f.thread.id,
+      'First Administration request',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant' }
+    );
+    const secondTurn = await f.store.createTurn(
+      f.workspaceId,
+      secondThread.id,
+      'Second Administration request',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant' }
+    );
+    await shutdownTestStoreWorker();
+    f.coreDb.sqlite.close();
+
+    const firstBoot = await reopenAdministrationRoot(f.dataRoot, f.actor, f.workspaceId);
+    const completeWorkspaceTurn = firstBoot.store.completeWorkspaceTurn.bind(firstBoot.store);
+    let completedCount = 0;
+    const stopAfterFirst = vi
+      .spyOn(firstBoot.store, 'completeWorkspaceTurn')
+      .mockImplementation(async (...args) => {
+        if (completedCount >= 1) {
+          throw new ControlStoreWorkerError('unavailable', 'unknown');
+        }
+        completedCount += 1;
+        return completeWorkspaceTurn(...args);
+      });
+
+    await expect(recoverWorkspaceAssistantTurns(firstBoot.store)).rejects.toBeInstanceOf(
+      ControlStoreWorkerError
+    );
+    expect(completedCount).toBe(1);
+    stopAfterFirst.mockRestore();
+    expect(isScopeAdmitted(f.dataRoot, 'workspace', f.workspaceId)).toBe(true);
+
+    const statusesAfterInterruptedSweep = [firstTurn.id, secondTurn.id].map(
+      (id) => firstBoot.store.getTurnById(id).status
+    );
+    expect(statusesAfterInterruptedSweep.sort()).toEqual(['interrupted', 'running']);
+    const sealedId = [firstTurn.id, secondTurn.id].find(
+      (id) => firstBoot.store.getTurnById(id).status === 'interrupted'
+    )!;
+    const remainingId = sealedId === firstTurn.id ? secondTurn.id : firstTurn.id;
+    const sealedSnapshot = firstBoot.store.getTurnById(sealedId);
+    const sealedEvents = firstBoot.store
+      .getTurnEvents(sealedId)
+      .filter((event) => event.event === 'turn.completed');
+    expect(sealedEvents).toHaveLength(1);
+
+    await shutdownTestStoreWorker();
+    firstBoot.coreDb.sqlite.close();
+
+    const secondBoot = await reopenAdministrationRoot(f.dataRoot, f.actor, f.workspaceId);
+    await recoverWorkspaceAssistantTurns(secondBoot.store);
+
+    expect(secondBoot.store.getTurnById(sealedId)).toEqual(sealedSnapshot);
+    expect(
+      secondBoot.store.getTurnEvents(sealedId).filter((event) => event.event === 'turn.completed')
+    ).toEqual(sealedEvents);
+    expect(secondBoot.store.getTurnById(remainingId)).toMatchObject({
+      id: remainingId,
+      status: 'interrupted',
+      error: { code: 'recovery_required' },
+    });
+    expect(
+      secondBoot.store
+        .getTurnEvents(remainingId)
+        .filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+
+    for (const targetThreadId of [f.thread.id, secondThread.id]) {
+      const response = await secondBoot.submit(
+        randomUUID(),
+        targetThreadId,
+        'Fresh Administration request after resumed sweep.'
+      );
+      expect(response.status).toBe(200);
+    }
+  });
+
+  it.fails('publishes interrupted with observation_limit_reached when the orphaned Administration Turn has a retained observation cutoff', async () => {
+    const crashed = await runStoppedAdministrationCut('during-loop-after-counted-tool');
+    const turnId = crashed.stopped.turnId!;
+    const workspaceDb = openWorkspaceDb(crashed.dataRoot, crashed.workspaceId);
+    applyScopedMigrations(workspaceDb);
+    try {
+      await expect(
+        appendWorkObservation(workspaceDb, {
+          threadId: crashed.threadId,
+          turnId,
+          bodies: [],
+          observation: {
+            id: randomUUID(),
+            corr: 'c'.repeat(61_440),
+            ts: '2026-10-18T00:00:01.000Z',
+            type: 'model.observed',
+            obs: 'llm-gateway',
+            payload: {
+              attempt: 0,
+              runtimeOriginRef: null,
+              content: { state: 'off' },
+              direction: 'request',
+              event: 'request',
+              providerRef: 'synthetic',
+              model: 'model',
+              systemPromptDigest: `sha256:${'a'.repeat(64)}`,
+              sampling: {
+                temperature: null,
+                topP: null,
+                maxOutputTokens: null,
+                reasoningEffort: null,
+                reasoningSummary: null,
+                reasoningContext: null,
+              },
+            },
+          },
+        })
+      ).rejects.toBeInstanceOf(ObservationCollectionStoppedError);
+    } finally {
+      await shutdownTestStoreWorker();
+      workspaceDb.sqlite.close();
+    }
+
+    const reopened = await reopenAdministrationRoot(
+      crashed.dataRoot,
+      crashed.actor,
+      crashed.workspaceId
+    );
+    await recoverWorkspaceAssistantTurns(reopened.store);
+
+    expect(reopened.store.getTurn(crashed.workspaceId, crashed.threadId, turnId)).toMatchObject({
+      id: turnId,
+      status: 'interrupted',
+      error: { code: 'observation_limit_reached' },
+    });
+    expect(
+      reopened.store.getTurnEvents(turnId).filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+    expect(reopened.createResponses).not.toHaveBeenCalled();
+
+    const oldReplay = await reopened.submit(crashed.requestId, crashed.threadId, crashed.input);
+    expect(oldReplay.status).toBe(409);
+    expect(await oldReplay.json()).toMatchObject({ code: 'recovery_required' });
+    expect(reopened.createResponses).not.toHaveBeenCalled();
+
+    const freshResponse = await reopened.submit(
+      randomUUID(),
+      crashed.threadId,
+      'Continue after cutoff interruption.'
+    );
+    expect(freshResponse.status).toBe(200);
+    expect(reopened.createResponses).toHaveBeenCalledTimes(1);
+  }, 90_000);
+
+  it.fails('interrupts both Quick Chat conversation and private Administration Assistant orphans while leaving other Turn owners untouched', async () => {
+    const f = await fixture();
+    const conversationThread = await f.store.createThread(f.workspaceId, 'Quick Chat conversation');
+    const quickChatOrphan = await f.store.createTurn(
+      f.workspaceId,
+      conversationThread.id,
+      'Quick Chat prompt',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: QUICK_CHAT_AGENT_ID }
+    );
+    const adminOrphan = await f.store.createTurn(
+      f.workspaceId,
+      f.thread.id,
+      'Administration prompt',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant' }
+    );
+
+    const prepareThread = await f.store.createThread(
+      f.workspaceId,
+      'Environment prepare owner',
+      undefined,
+      'administration',
+      { visibility: 'private', privateOwnerUserId: f.actor.userId }
+    );
+    const prepareTurn = await f.store.createTurn(
+      f.workspaceId,
+      prepareThread.id,
+      'Prepare Worker environment',
+      { kind: 'user', id: f.actor.userId },
+      null
+    );
+
+    await shutdownTestStoreWorker();
+    f.coreDb.sqlite.close();
+
+    const reopened = await reopenAdministrationRoot(f.dataRoot, f.actor, f.workspaceId);
+    await recoverWorkspaceAssistantTurns(reopened.store);
+
+    expect(reopened.store.getTurnById(quickChatOrphan.id)).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'recovery_required' },
+    });
+    expect(reopened.store.getTurnById(adminOrphan.id)).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'recovery_required' },
+    });
+    expect(reopened.store.getTurnById(prepareTurn.id)).toMatchObject({
+      status: 'running',
+      error: null,
+    });
+  });
+
+  it('leaves non-conversation Administration command owners, unidentified roles, and non-personal Workspaces untouched', async () => {
+    const f = await fixture();
+    const mkAdminThread = (name: string) =>
+      f.store.createThread(f.workspaceId, name, undefined, 'administration', {
+        visibility: 'private',
+        privateOwnerUserId: f.actor.userId,
+      });
+
+    // Direct worker-environment.prepare and worker-environment.activate shapes with partial Items.
+    const prepareThread = await mkAdminThread('Direct prepare');
+    const prepareTurn = await f.store.createTurn(
+      f.workspaceId,
+      prepareThread.id,
+      'Prepare Worker environment',
+      { kind: 'user', id: f.actor.userId },
+      null
+    );
+    await f.store.createItem({
+      id: allocateEntityId('it'),
+      owner: { kind: 'workspace', workspaceId: f.workspaceId },
+      threadId: prepareThread.id,
+      turnId: prepareTurn.id,
+      type: 'status',
+      level: 'info',
+      status: 'completed',
+      title: 'Preparing Worker environment',
+      summary: 'Worker environment preparation request accepted.',
+      createdAt: prepareTurn.startedAt!,
+      completedAt: prepareTurn.startedAt!,
+    });
+
+    const activateThread = await mkAdminThread('Direct activate');
+    const activateTurn = await f.store.createTurn(
+      f.workspaceId,
+      activateThread.id,
+      'Activate Worker environment',
+      { kind: 'user', id: f.actor.userId },
+      null
+    );
+    await f.store.createItem({
+      id: allocateEntityId('it'),
+      owner: { kind: 'workspace', workspaceId: f.workspaceId },
+      threadId: activateThread.id,
+      turnId: activateTurn.id,
+      type: 'status',
+      level: 'info',
+      status: 'completed',
+      title: 'Activating Worker environment',
+      summary: 'Activating prepared Worker environment.',
+      createdAt: activateTurn.startedAt!,
+      completedAt: activateTurn.startedAt!,
+    });
+
+    // Person-authored report draft shape with partial draft Artifact.
+    const draftThread = await mkAdminThread('Private report draft');
+    const draftTurn = await f.store.createTurn(
+      f.workspaceId,
+      draftThread.id,
+      'Prepare a local private report draft',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      {
+        agentId: null,
+        agentSessionId: null,
+        executorKind: 'person',
+        externallyInfluenced: true,
+        triggerSource: {
+          kind: 'user-input',
+          summary: 'Person requested a local private report draft.',
+        },
+      }
+    );
+    const draftBody = '# Draft report';
+    const draftRequestId = randomUUID();
+    await f.store.createArtifact({
+      id: allocateEntityId('ar'),
+      workspaceId: f.workspaceId,
+      threadId: draftThread.id,
+      turnId: draftTurn.id,
+      kind: 'report',
+      title: 'Private operator draft — unsubmitted and unverified',
+      status: 'draft',
+      summary: 'Local draft only; inspect the producing Turn for preparation status.',
+      version: 1,
+      content: { format: 'markdown', body: draftBody },
+      contentDigest: `sha256:${createHash('sha256').update(draftBody, 'utf8').digest('hex')}`,
+      origin: {
+        kind: 'turn-output',
+        threadId: draftThread.id,
+        turnId: draftTurn.id,
+        requestId: draftRequestId,
+      },
+      lastMutationRequestId: draftRequestId,
+      createdAt: draftTurn.startedAt!,
+      updatedAt: draftTurn.startedAt!,
+    });
+
+    // Different Turn trigger actor than privateOwnerUserId, and Session-bound Turn.
+    const differentOwnerThread = await mkAdminThread('Different trigger user');
+    const differentOwnerTurn = await f.store.createTurn(
+      f.workspaceId,
+      differentOwnerThread.id,
+      'Foreign user trigger',
+      { kind: 'user', id: allocateEntityId('usr') },
+      null,
+      { agentId: 'assistant' }
+    );
+    const sessionBoundThread = await mkAdminThread('Session bound');
+    const agentSession = await f.store.createAgentSession({
+      id: allocateEntityId('as'),
+      workspaceId: f.workspaceId,
+      threadId: sessionBoundThread.id,
+      agentId: 'assistant',
+      status: 'created',
+      message: null,
+      configVersion: null,
+      environmentPackageSnapshotId: null,
+      policySnapshotId: 'policy:v1',
+      sessionCompatibilityKey: 'compat:v1',
+      workspaceRoots: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const sessionBoundTurn = await f.store.createTurn(
+      f.workspaceId,
+      sessionBoundThread.id,
+      'Session bound run',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant', agentSessionId: agentSession.id }
+    );
+
+    // Unidentified / security role without stock producer.
+    const securityRoleThread = await mkAdminThread('Unidentified role');
+    const securityRoleTurn = await f.store.createTurn(
+      f.workspaceId,
+      securityRoleThread.id,
+      'Investigate',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'security-investigation' }
+    );
+
+    // Config-versioned Turn and triggered Turn in private administration Threads.
+    const configThread = await mkAdminThread('Config pinned');
+    const configTurn = await f.store.createTurn(
+      f.workspaceId,
+      configThread.id,
+      'Configured run',
+      { kind: 'user', id: f.actor.userId },
+      1,
+      { agentId: 'assistant' }
+    );
+    const triggeredThread = await mkAdminThread('Triggered run');
+    const triggeredTurn = await f.store.createTurn(
+      f.workspaceId,
+      triggeredThread.id,
+      'Scheduled run',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      {
+        agentId: 'assistant',
+        triggerSource: { kind: 'automation', summary: 'Recurring check.' },
+      }
+    );
+
+    // Non-personal code Workspace with an administration-shaped Turn.
+    const codeWorkspace = f.store.listWorkspaces().find((ws) => ws.kind === 'code')!;
+    const codeThread = await f.store.createThread(
+      codeWorkspace.id,
+      'Project admin lookalike',
+      undefined,
+      'administration',
+      { visibility: 'private', privateOwnerUserId: f.actor.userId }
+    );
+    const codeTurn = await f.store.createTurn(
+      codeWorkspace.id,
+      codeThread.id,
+      'Wrong Workspace kind',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant' }
+    );
+
+    await shutdownTestStoreWorker();
+    f.coreDb.sqlite.close();
+
+    const reopened = await reopenAdministrationRoot(f.dataRoot, f.actor, f.workspaceId);
+    await recoverWorkspaceAssistantTurns(reopened.store);
+
+    for (const untouched of [
+      prepareTurn,
+      activateTurn,
+      draftTurn,
+      differentOwnerTurn,
+      sessionBoundTurn,
+      securityRoleTurn,
+      configTurn,
+      triggeredTurn,
+      codeTurn,
+    ]) {
+      expect(reopened.store.getTurnById(untouched.id)).toMatchObject({
+        id: untouched.id,
+        status: 'running',
+        error: null,
+      });
+      expect(
+        reopened.store
+          .getTurnEvents(untouched.id)
+          .filter((event) => event.event === 'turn.completed')
+      ).toHaveLength(0);
+    }
+  });
 });

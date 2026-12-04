@@ -3543,6 +3543,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inspect_distinguishes_intact_detached_surviving_purging_tomb_and_removed_volume() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (association, volume) = stored_association(&store, "storage-hp28", "sandbox-hp28", 6);
+        fs::write(volume.join("retained.txt"), b"intact").unwrap();
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-hp28"),
+            ))
+            .unwrap();
+
+        let intact = store.inspect("storage-hp28", 6);
+        assert_eq!(intact["state"], "available");
+        assert!(intact["attachment"].is_null());
+        assert_eq!(intact["targets"][0]["initialized"], true);
+
+        let tomb = store.purging_path("storage-hp28");
+        fs::rename(&association, &tomb).unwrap();
+        assert!(crate::nanocore_session::clear_lost_effect_result(
+            crate::epoch_coordinator::RuntimeEffectKind::PurgeStorage
+        ));
+        let fenced = store.inspect("storage-hp28", 6);
+        assert_eq!(fenced["state"], "unknown");
+        assert!(path_exists_nofollow(&tomb));
+
+        assert_eq!(store.purge("storage-hp28", 6)["state"], "purged");
+        assert!(!path_exists_nofollow(&tomb));
+        let removed = store.inspect("storage-hp28", 6);
+        assert_eq!(removed["state"], "missing");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_identity_read_is_unknown_and_does_not_rewrite_metadata() {
         let root = temporary_root();
         let store = test_store(&root);

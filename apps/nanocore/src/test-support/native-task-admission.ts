@@ -65,6 +65,8 @@ export async function createNativeTaskAdmissionFixture(
      * exact same envelope. The default fixture Worker posts its final once.
      */
     retryAmbiguousFinal?: boolean;
+    /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
+    stockFreshSessionHandle?: boolean;
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
@@ -555,6 +557,8 @@ export async function createNativeTaskAdmissionFixture(
               bindings.set(command.harnessInstanceId, harness);
             }
             let binding = harness.get(agentSessionId);
+            const freshSessionOpen =
+              !binding && command.operation === 'session.open' && !command.body.nativeResume;
             if (!binding && command.operation === 'session.open') {
               binding = { state: 'new', turnId: null };
               harness.set(agentSessionId, binding);
@@ -562,6 +566,7 @@ export async function createNativeTaskAdmissionFixture(
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
             const ready = { nativeHandleState: 'ready', nativeHandleDigest: 'a'.repeat(64) };
+            const pending = { nativeHandleState: 'pending', nativeHandleDigest: null };
             const operations: Record<string, [string[], string, Record<string, unknown>]> = {
               'session.open': [
                 ['new'],
@@ -569,13 +574,22 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...ready,
+                  ...(options.stockFreshSessionHandle && freshSessionOpen ? pending : ready),
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),
                 },
               ],
-              'turn.start': [['open', 'completed'], 'running', { state: 'started', ...ready }],
+              'turn.start': [
+                ['open', 'completed'],
+                'running',
+                {
+                  state: 'started',
+                  ...(options.stockFreshSessionHandle && binding.state === 'open'
+                    ? pending
+                    : ready),
+                },
+              ],
               'turn.steer': [
                 ['running'],
                 'running',
