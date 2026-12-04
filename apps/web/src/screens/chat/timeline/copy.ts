@@ -223,6 +223,8 @@ export const timelineCopy = {
   outOfDate: 'This page is out of date. Reload to continue.',
   sending: 'Sending',
   notSent: "Couldn't send that message. Try again.",
+  privateContextPermissionDenied:
+    "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration.",
   sendUnknown: "We couldn't confirm OpenKit received this. Check.",
   keepDraft:
     'This Task is busy. Your message stays here. Send it when the run ends, or stop the run first.',

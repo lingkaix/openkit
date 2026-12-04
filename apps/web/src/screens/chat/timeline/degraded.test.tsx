@@ -217,6 +217,49 @@ describe('send states', () => {
     expect(submit.mock.calls[1]?.[0].requestId).toBe('req-original');
   });
 
+  it('names the administrator route for a private context permission refusal', () => {
+    render(
+      <SendFailure
+        error={
+          new ApiCallError(403, 'Conversation context permission is unavailable.', {
+            code: 'context_permission_denied',
+          })
+        }
+        threadVisibility="private"
+        requestId="req-original"
+        onRetry={() => {}}
+        onEdit={() => {}}
+      />
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+    );
+    expect(screen.getByRole('alert')).not.toHaveTextContent(
+      "Couldn't send that message. Try again."
+    );
+    expect(screen.getByRole('alert')).not.toHaveTextContent(
+      'Conversation context permission is unavailable.'
+    );
+  });
+
+  it('does not attribute a workspace context permission refusal to owner-direct', () => {
+    render(
+      <SendFailure
+        error={
+          new ApiCallError(403, 'Conversation context permission is unavailable.', {
+            code: 'context_permission_denied',
+          })
+        }
+        threadVisibility="workspace"
+        requestId="req-original"
+        onRetry={() => {}}
+        onEdit={() => {}}
+      />
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't send that message. Try again.");
+    expect(screen.getByRole('alert')).not.toHaveTextContent('owner-direct');
+  });
+
   it('keeps the draft when the task is busy', () => {
     render(
       <SendFailure

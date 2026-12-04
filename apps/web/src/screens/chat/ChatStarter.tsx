@@ -22,6 +22,7 @@ import {
   useSendTurn,
   useWorkspaces,
 } from './data';
+import { privateContextPermissionDeniedCopy } from './timeline/degraded';
 import { composerDraftKey } from './timeline/draft-undo';
 import { composerVoice } from './voice';
 
@@ -56,6 +57,15 @@ export function ChatStarter() {
   } | null>(null);
   const { failed: disconnected, retry: retryConnection } = useConnection();
   const createOwner = create.variables?.workspaceId === workspaceId;
+  const starterRefusalCopy =
+    create.isSuccess &&
+    send.isError &&
+    create.variables?.workspaceId === workspaceId &&
+    send.variables?.workspaceId === workspaceId &&
+    send.variables?.threadId === create.data?.id &&
+    create.variables?.draft.requestId === send.variables?.draft.requestId
+      ? privateContextPermissionDeniedCopy(send.error, create.data.visibility)
+      : null;
   const conversations = navigation.data ?? [];
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
@@ -140,6 +150,7 @@ export function ChatStarter() {
         </p>
       </div>
 
+      {starterRefusalCopy ? <InlineAlert message={starterRefusalCopy} /> : null}
       {createOwner && create.isError ? (
         <InlineAlert
           message="Couldn't start that chat. Try again."
