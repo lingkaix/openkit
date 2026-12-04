@@ -147,6 +147,7 @@ import {
   encodeExecutionJournalValue,
   executionJournalProcessWitness,
   hasIdleCleanupExecution,
+  nanoHostCreateReservationRef,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readRetainedExecutionJournalIntent,
@@ -5942,7 +5943,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ).requestId!;
       const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
       const scope = { dataRoot: this.coreDb.dataRoot, workspaceId: createAttempt.workspaceId };
-      const outbox = await beginWorkerTurnJournalStep(
+      const preparedReservation = nanoHostCreateReservationRef(
+        requestId,
+        plannedGeneration,
+        'prepared'
+      );
+      let outbox = await beginWorkerTurnJournalStep(
         store,
         scope,
         createAttempt.turnId,
@@ -5955,6 +5961,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         },
         {
           attemptId,
+          additionalAuthorityRef: preparedReservation,
           operationId: requestId,
           deadline: new Date(Date.now() + 300_000).toISOString(),
           target: {
@@ -5982,6 +5989,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originPhysicalEpoch,
           authorizeContributor
         );
+        const requested = nanoHostCreateReservationRef(requestId, plannedGeneration, 'requested');
+        const requestIntent = {
+          ...outbox,
+          control: {
+            ...outbox.control,
+            authorityRefs: outbox.control.authorityRefs.map((ref) =>
+              ref === preparedReservation ? requested : ref
+            ),
+          },
+        };
+        // The Workspace owner acknowledges the request record before Native can see the reserve.
+        const recorded = await store.writeWorkspaceExecutionJournalIntent(
+          scope.workspaceId,
+          requestIntent
+        );
+        if (recorded.state !== 'intent' || !recorded.control.authorityRefs.includes(requested))
+          throw new Error('NanoHost Create reservation request is unavailable.');
+        outbox = requestIntent;
         storageBinding =
           choice?.kind === 'selected'
             ? await reserveWorkerStorageAttachment(

@@ -6023,12 +6023,11 @@ async function s3ReserveNextGeneration(
 }
 
 /**
- * Starts a `faultFixture` and freezes the live Turn right at pre-grant `C1a` (before O28 reserve)
- * or `C1b` (after O28 reserve, before the O17 `sandbox.create` operation grant), after prior
- * `image.acquire` acceptance has already committed.
+ * Freezes the live Turn after accepted image preparation, at the original Q intent, the
+ * write-ahead reservation request, or the Native reservation before the Create operation grant.
  */
 async function s3StartAtPreGrantCut(
-  stage: 'C1a' | 'C1b',
+  stage: 'C1a' | 'requested' | 'C1b',
   registerCleanup?: (cleanup: () => Promise<void>) => void
 ) {
   const reached = Promise.withResolvers<void>();
@@ -6036,18 +6035,37 @@ async function s3StartAtPreGrantCut(
   void parked.promise.catch(() => undefined);
   let sawReserve = false;
   let spy: { mockRestore(): void } | undefined;
+  if (stage !== 'C1b') {
+    let writes = 0;
+    spy = cutRefusalRequest(
+      (request) => {
+        if (
+          request.operation !== 'journal' ||
+          request.input?.kind !== 'intent' ||
+          typeof request.input.inputJson !== 'string'
+        )
+          return false;
+        const intent = JSON.parse(request.input.inputJson) as { carriage?: { operation?: string } };
+        return (
+          intent.carriage?.operation === 'sandbox.create' && ++writes === (stage === 'C1a' ? 1 : 2)
+        );
+      },
+      async (post) => {
+        await post();
+        spy?.mockRestore();
+        reached.resolve();
+        return parked.promise;
+      }
+    );
+  }
   const f = await faultFixture({
     wireCreate: true,
     registerCleanup,
     receiptStoreId: S3_STORE_ID,
     useLayoutDeploymentId: true,
     beforeStorageAttachment: async (input) => {
-      if (input.kind !== 'create-and-reserve' && input.kind !== 'reserve') return;
-      if (stage === 'C1a') {
-        reached.resolve();
-        await parked.promise;
+      if (stage !== 'C1b' || !['create-and-reserve', 'reserve-existing'].includes(input.kind))
         return;
-      }
       if (!sawReserve) {
         sawReserve = true;
         spy = cutRefusalRequest(
@@ -7411,6 +7429,105 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         expect(volumeCount(core.db)).toBe(0);
         await s3ExpectNoCreate(core.post);
         expect(await core.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
+      } finally {
+        releaseParked();
+        await core?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'FIX-3 W10: a real C1b holds when Native storage is restored before Q failure',
+    async () => {
+      const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
+      let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const id = testEntityId('attempt', 'fault-lease');
+        expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('intent');
+        const binding = onNative(f.coreDb, ({ sqlite }) =>
+          sqlite
+            .prepare(`SELECT state, attachment_generation AS generation, storage_ref AS storageRef
+                      FROM worker_storage_bindings`)
+            .get()
+        ) as { storageRef: string };
+        expect(binding).toMatchObject({ state: 'reserved', generation: 1 });
+        core = await s3ColdCore(f);
+        mutateAdmittedTestNanoHost(core.db, (sqlite) => {
+          sqlite
+            .prepare('DELETE FROM worker_storage_contributors WHERE storage_ref=?')
+            .run(binding.storageRef);
+          expect(
+            sqlite
+              .prepare('DELETE FROM worker_storage_bindings WHERE storage_ref=?')
+              .run(binding.storageRef).changes
+          ).toBe(1);
+        });
+        await core.boot();
+        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect(
+          await s3RunMaintenanceToCut(
+            core,
+            (request) => request.operation === 'journal' && request.input?.kind === 'settle',
+            true
+          )
+        ).toBe(true);
+        expect((await s3ReadCreateStep(core.db.dataRoot))?.step.state).toBe('failed');
+        expect(onNative(core.db, (owner) => getWorkerBackendSession(owner, id))?.state).not.toBe(
+          'cleaned'
+        );
+        await core.close();
+        core = await s3ColdCore(f);
+        await core.boot();
+        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        await core.maintenance();
+        await core.boot();
+        await core.maintenance();
+        await s3ExpectNoCreate(core.post);
+        expect(
+          requireSchedulerExecutionAttempt(core.db, id).phase,
+          'original C1b release was never proved'
+        ).toBe('closing');
+      } finally {
+        releaseParked();
+        await core?.close();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
+  s3Witness(
+    'FIX-3 W2: a committed reservation request holds before Native receives it',
+    async () => {
+      const { f, releaseParked } = await s3StartAtPreGrantCut('requested');
+      let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+      try {
+        const id = testEntityId('attempt', 'fault-lease');
+        const readBindingCount = (db: CoreDb) =>
+          onNative(db, ({ sqlite }) =>
+            sqlite.prepare('SELECT count(*) FROM worker_storage_bindings').pluck().get()
+          );
+        const original = await s3ReadCreateStep(f.coreDb.dataRoot);
+        expect(original?.step.state).toBe('intent');
+        expect(original?.step.control.authorityRefs).toContain(
+          `worker-storage:reservation:${original?.step.carriage.requestId}:1:requested`
+        );
+        expect(readBindingCount(f.coreDb)).toBe(0);
+        core = await s3ColdCore(f);
+        await core.boot();
+        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        await core.maintenance();
+        await core.boot();
+        await core.maintenance();
+        await s3ExpectNoCreate(core.post);
+        expect((await s3ReadCreateStep(core.db.dataRoot))?.step.state).toBe('failed');
+        expect(requireSchedulerExecutionAttempt(core.db, id).phase).toBe('closing');
+        expect(onNative(core.db, (owner) => getWorkerBackendSession(owner, id))?.state).not.toBe(
+          'cleaned'
+        );
+        expect(readBindingCount(core.db)).toBe(0);
       } finally {
         releaseParked();
         await core?.close();

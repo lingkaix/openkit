@@ -1214,15 +1214,56 @@ export function createExecutionStepJournalReader(
   };
 }
 
+const createReservationPrefix = 'worker-storage:reservation:';
+
+/** Identifies the tracked reservation on the exact original Create step. */
+export function nanoHostCreateReservationRef(
+  requestId: string,
+  generation: string | number,
+  state: 'prepared' | 'requested'
+): string {
+  return `${createReservationPrefix}${requestId}:${generation}:${state}`;
+}
+
+/** Reads Core's reservation record without inferring it from a Native binding. */
+export function readNanoHostCreateReservationState(
+  control: ExecutionStepControl,
+  carriage: ExecutionInvocation['carriage']
+): 'prepared' | 'requested' | null {
+  if (control.kind !== 'materialize' || carriage.operation !== 'sandbox.create') return null;
+  const refs = control.authorityRefs.filter((ref) => ref.startsWith(createReservationPrefix));
+  if (refs.length === 0) return null;
+  const requestId = carriage.requestId;
+  const generation = control.inputRefs[3];
+  if (
+    refs.length !== 1 ||
+    refs[0] !== control.authorityRefs.at(-1) ||
+    control.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+    !requestId ||
+    !/^[0-9a-f]{64}$/.test(requestId) ||
+    control.operationId !== requestId ||
+    !control.attemptId ||
+    !generation ||
+    !/^[1-9][0-9]*$/.test(generation) ||
+    !Number.isSafeInteger(Number(generation))
+  )
+    throw new Error('NanoHost Create reservation record conflicts.');
+  if (refs[0] === nanoHostCreateReservationRef(requestId, generation, 'prepared'))
+    return 'prepared';
+  if (refs[0] === nanoHostCreateReservationRef(requestId, generation, 'requested'))
+    return 'requested';
+  throw new Error('NanoHost Create reservation record conflicts.');
+}
+
+const verifiedKernelStep = Symbol('verified-kernel-step');
+
 /**
- * Persists one immutable intent before any queue or external wait in the caller's owning transaction.
+ * Persists the original intent in its owning transaction and advances the exact Create reservation reference.
  * @param db Existing owning Core or Workspace connection inside its write transaction.
  * @param input Exact root, original authority and separate stable invocation identity.
  * @returns Retained invocation; an identical repeat does not renew its clock or revision.
  * @throws For changed identity/input, closed authority, malformed values or absent transaction.
  */
-const verifiedKernelStep = Symbol('verified-kernel-step');
-
 export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
@@ -1303,10 +1344,30 @@ export function writeExecutionJournalIntent(
   const previous = db.sqlite
     .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
     .get(admission.ref.executionId, input.stepId);
+  const reservation = readNanoHostCreateReservationState(control, input.carriage);
   if (previous) {
     const stored = storedStep(db, ref);
+    const sameControl = isDeepStrictEqual(stored.control, control);
+    // The original outbox identity stays fixed. Advance only its prepared reservation reference.
+    const markReservation =
+      !sameControl &&
+      reservation === 'requested' &&
+      stored.row.state === 'intent' &&
+      stored.root.phase === 'open' &&
+      isDeepStrictEqual(stored.control, {
+        ...control,
+        authorityRefs: control.authorityRefs.map((authorityRef) =>
+          authorityRef.startsWith(createReservationPrefix)
+            ? nanoHostCreateReservationRef(
+                input.carriage.requestId!,
+                control.inputRefs[3]!,
+                'prepared'
+              )
+            : authorityRef
+        ),
+      });
     if (
-      !isDeepStrictEqual(stored.control, control) ||
+      (!sameControl && !markReservation) ||
       !isDeepStrictEqual(stored.invocation.parent, input.parent) ||
       !isDeepStrictEqual(stored.invocation.carriage, input.carriage) ||
       stored.row.parent_step_id !== input.parentStepId ||
@@ -1316,8 +1377,21 @@ export function writeExecutionJournalIntent(
       !isDeepStrictEqual(stored.span, span)
     )
       throw new Error('Execution invocation input conflicts.');
+    if (markReservation) {
+      db.sqlite
+        .prepare(
+          `UPDATE control_execution_steps SET control_json = json_set(control_json, '$.authorityRefs[#-1]', ?)
+           WHERE execution_id = ? AND step_id = ?`
+        )
+        .run(control.authorityRefs.at(-1)!, ref.execution.executionId, ref.stepId);
+      db.sqlite
+        .prepare('UPDATE control_executions SET revision = revision + 1 WHERE id = ?')
+        .run(ref.execution.executionId);
+    }
     return readExecutionJournalInvocation(db, ref);
   }
+  if (reservation === 'requested')
+    throw new Error('NanoHost Create reservation request needs its original outbox.');
   const exists = db.sqlite
     .prepare('SELECT 1 FROM control_executions WHERE id = ?')
     .get(admission.ref.executionId);
