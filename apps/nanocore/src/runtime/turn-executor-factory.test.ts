@@ -267,6 +267,9 @@ import {
 import * as nanoHostEffectIdentity from './nanohost-effect-identity.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import * as harnessRecords from './nanohost-harness.js';
@@ -514,6 +517,8 @@ function nanoHostImageInspection(request: NanoHostSessionEffectRequest) {
 function nanoHostSandboxCreated(request: NanoHostSessionEffectRequest) {
   return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
 }
+
+const FACTORY_RESIDENT_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 /** Inserts one active human user used by factory storage fixtures. */
 function insertFactoryUser(coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>, userId: string): void {
@@ -1366,6 +1371,7 @@ function seedAcceptedRetainedSlot(
 function createFactoryNanoHostDispatch(
   effects: NanoHostSessionEffectRequest[],
   hooks: {
+    physicalEpoch?: string;
     onImport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onInspect?: () => void;
     onRetirement?: () => void;
@@ -1388,7 +1394,10 @@ function createFactoryNanoHostDispatch(
         hooks.onInspect?.();
         return nanoHostImageInspection(request);
       }
-      if (request.kind === 'sandbox.create') return nanoHostSandboxCreated(request);
+      if (request.kind === 'sandbox.create')
+        return hooks.physicalEpoch
+          ? stockCreateReceipt(request.input, hooks.physicalEpoch).consumer
+          : nanoHostSandboxCreated(request);
       if (request.kind === 'bridge.open') {
         return { accepted: true, integrationReady: true, state: 'open' };
       }
@@ -3157,6 +3166,7 @@ describe('createConfiguredTurnExecutor', () => {
     const localUserId = options.localIdentity ? ensureLocalUser(coreDb) : undefined;
     const effects: NanoHostSessionEffectRequest[] = options.effects ?? [];
     const sessionDispatch = createFactoryNanoHostDispatch(effects, {
+      physicalEpoch: FACTORY_RESIDENT_EPOCH,
       onCollection: options.onCollection,
       onImport: options.onImport,
       onExport: options.onExport,
@@ -3190,14 +3200,16 @@ describe('createConfiguredTurnExecutor', () => {
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
            target_id, identity_id, deployment_id, connection_generation,
-           predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
-         ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 1)`
+           predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+           observed_at, slot_count
+         ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, ?, 1)`
       )
       .run(
         `target_${label}`,
         `identity_${label}`,
         readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
-        'a'.repeat(64),
+        FACTORY_RESIDENT_EPOCH,
+        TEST_CREATE_RECEIPT_STORE_ID,
         '2026-09-06T00:00:00.000Z'
       ));
     const providerConfiguration =
@@ -6550,9 +6562,16 @@ describe('createConfiguredTurnExecutor', () => {
         const result = carried
           ? await deliver(connectionOrRequest, carried)
           : await deliver(request);
-        // The outside receiver completes the original delete with the Sandbox it removed.
+        // The outside receiver proves the original stopped Sandbox in the same Epoch.
         return request.kind === 'sandbox.delete'
-          ? { state: 'deleted', sandboxId: request.input.sandboxId }
+          ? {
+              state: 'deleted',
+              proofKind: 'exact',
+              incarnationId: request.input.incarnationId,
+              sandboxId: request.input.sandboxId,
+              originPhysicalEpoch: cleanupAnchor.originPhysicalEpoch,
+              observingPhysicalEpoch: cleanupAnchor.originPhysicalEpoch,
+            }
           : result;
       };
       // Invoke the existing wider-cleanup producer with the resident's actual identities.
@@ -6758,7 +6777,7 @@ describe('createConfiguredTurnExecutor', () => {
           physical,
           Buffer.from(
             JSON.stringify({
-              physicalEpoch: 'a'.repeat(64),
+              physicalEpoch: FACTORY_RESIDENT_EPOCH,
               receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             })
           ),
@@ -6848,21 +6867,36 @@ describe('createConfiguredTurnExecutor', () => {
       const volumeIds = new Map<string, string>();
       const entityIds = new Map<string, string>();
       const entityCounts = new Map<string, number>();
+      const sandboxIds = new Map<string, string>();
+      const backendSessionIds = new Map<string, string>();
+      const normalizeEntityId = (kind: string, value: string) => {
+        const existing = entityIds.get(value);
+        if (existing !== undefined) return existing;
+        const ordinal = (entityCounts.get(kind) ?? 0) + 1;
+        entityCounts.set(kind, ordinal);
+        const normalized = `${kind}_00000000-0000-7000-8000-${ordinal.toString(16).padStart(12, '0')}`;
+        entityIds.set(value, normalized);
+        return normalized;
+      };
+      // The short locator and backend session are derived from the same normalized incarnation.
+      for (const { request } of captured) {
+        const { input } = request;
+        if (typeof input.backendSessionId !== 'string') continue;
+        if (typeof input.packageSnapshotId !== 'string')
+          throw new Error('Captured backend session has no package snapshot identity.');
+        const incarnation = nanoHostIncarnationIdFromBackendSessionId(input.backendSessionId);
+        const normalized = normalizeEntityId('sbxi', incarnation);
+        sandboxIds.set(nanoHostSandboxId(incarnation), nanoHostSandboxId(normalized));
+        backendSessionIds.set(
+          input.backendSessionId,
+          nanoHostBackendSessionId(normalized, input.packageSnapshotId)
+        );
+      }
       const normalized = JSON.parse(
         JSON.stringify(fixture, (key, value) => {
           if (typeof value === 'string' && key !== 'storageRef') {
             const kind = ENTITY_KINDS.find((candidate) => isEntityId(candidate, value));
-            if (kind) {
-              if (!entityIds.has(value)) {
-                const ordinal = (entityCounts.get(kind) ?? 0) + 1;
-                entityCounts.set(kind, ordinal);
-                entityIds.set(
-                  value,
-                  `${kind}_00000000-0000-7000-8000-${ordinal.toString(16).padStart(12, '0')}`
-                );
-              }
-              return entityIds.get(value);
-            }
+            if (kind) return normalizeEntityId(kind, value);
           }
           if (value?.type === 'Buffer')
             return { type: 'Buffer', hex: Buffer.from(value.data).toString('hex') };
@@ -6871,12 +6905,12 @@ describe('createConfiguredTurnExecutor', () => {
             return 'a'.repeat(64);
           }
           if (key === 'backendSessionId') {
-            expect(value).toMatch(/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/);
-            return `nh-${'1'.repeat(16)}-${'2'.repeat(16)}`;
+            expect(backendSessionIds.has(value)).toBe(true);
+            return backendSessionIds.get(value);
           }
           if (key === 'sandboxId') {
-            expect(value).toMatch(/^nh-[0-9a-f]{16}$/);
-            return `nh-${'1'.repeat(16)}`;
+            expect(sandboxIds.has(value)).toBe(true);
+            return sandboxIds.get(value);
           }
           if (key === 'storageRef') {
             expect(value).toMatch(entityIdPattern('wst'));

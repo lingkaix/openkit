@@ -18,10 +18,10 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import { commandInputHash } from './idempotent-command.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
@@ -75,9 +75,7 @@ export function readConsumedIdleDelete(
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [
-      commandInputHash({ sandboxId, state: 'deleted' }),
-    ]) ||
+    !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]) ||
     !hasCoreIdleCleanupConsumption(db, original)
   )
     return null;
@@ -335,7 +333,11 @@ export class ExecutionReconciler {
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
-      if (operation === 'sandbox.delete') return { ...selected, action: 'release' };
+      if (operation === 'sandbox.delete') {
+        if (!isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]))
+          throw new NanoHostCleanupFencePendingError();
+        return { ...selected, action: 'release' };
+      }
       const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
         attemptId: session.attemptId,
         sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),

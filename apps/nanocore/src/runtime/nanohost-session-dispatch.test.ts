@@ -1335,20 +1335,28 @@ describe('authoritative NanoHost session dispatch', () => {
                             ? { releaseIdentity: TEST_WORKER_RELEASE_IDENTITY }
                             : {}),
                         }
-                      : {
-                          sandboxId: fixture.command.sandboxId,
-                          state: 'deleted',
-                          ...(storage
-                            ? {
-                                storage: {
-                                  ...storage,
-                                  targets: (storage.targets as Record<string, unknown>[]).map(
-                                    (entry) => ({ ...entry, initialized: true })
-                                  ),
-                                },
-                              }
-                            : {}),
-                        };
+                      : kind === 'sandbox.delete'
+                        ? consumedDelete(
+                            {
+                              incarnationId: String(fixture.command.incarnationId),
+                              sandboxId: String(fixture.command.sandboxId),
+                            },
+                            EPOCH_A
+                          )
+                        : {
+                            sandboxId: fixture.command.sandboxId,
+                            state: 'closed',
+                            ...(storage
+                              ? {
+                                  storage: {
+                                    ...storage,
+                                    targets: (storage.targets as Record<string, unknown>[]).map(
+                                      (entry) => ({ ...entry, initialized: true })
+                                    ),
+                                  },
+                                }
+                              : {}),
+                          };
           const extended: Record<string, unknown> = {
             ...resultCore,
             requestId: request.requestId,

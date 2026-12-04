@@ -89,6 +89,7 @@ import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
@@ -4479,6 +4480,7 @@ function requireReleaseRefusalHandoff(
       original.carriage.bindingRef !== order.bindingRef ||
       original.control.attemptId !== attempt.attemptId ||
       !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
+      !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(anchor)]) ||
       !hasCoreIdleCleanupConsumption(db, original)
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
