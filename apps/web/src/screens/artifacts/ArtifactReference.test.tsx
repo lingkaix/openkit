@@ -80,6 +80,10 @@ describe('ArtifactReference inline output cap', () => {
         </CoreClientProvider>
       </QueryClientProvider>
     );
+    expect(screen.getByRole('link', { name: 'Open version 2' })).toHaveAttribute(
+      'href',
+      `/artifacts?workspaceId=${workspaceId}&artifact=${artifactId}&version=2`
+    );
     await user.click(screen.getByRole('button', { name: 'View content' }));
     const open = await screen.findByRole('link', { name: 'Open output' });
     expect(open).toHaveAttribute(

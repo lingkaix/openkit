@@ -354,6 +354,10 @@ export interface ThreadStreamProps {
   threadId: string;
   /** When true (runtime disconnected), inline approval and input actions are read-only. */
   readOnly?: boolean;
+  /** Focus the owning screen's existing Composer for a text follow-up. */
+  onFollowUp?: () => void;
+  /** Current reason the owning screen's Composer cannot accept input. */
+  followUpUnavailableReason?: string;
   /** Empty-state title when the thread has no items yet. */
   emptyTitle?: string;
   /** Exact retained Turn selected by a link; lookup never starts or repairs work. */
@@ -420,6 +424,8 @@ export function ThreadStream({
   workspaceId,
   threadId,
   readOnly,
+  onFollowUp,
+  followUpUnavailableReason,
   emptyTitle,
   focusTurnId,
   panelHost,
@@ -1701,6 +1707,8 @@ export function ThreadStream({
           if (submitAnswers.variables) submitAnswers.mutate(submitAnswers.variables);
         }}
         emphasizePrimary={emphasized.has(item.id)}
+        onFollowUp={onFollowUp}
+        followUpUnavailableReason={followUpUnavailableReason}
       />
     );
   }

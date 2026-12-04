@@ -66,6 +66,14 @@ export interface ThreadScreenProps {
   mode: 'chat' | 'task';
 }
 
+/** Focuses the one Composer text control owned by this Thread screen. */
+function focusComposerMessage(): void {
+  const textarea = document.querySelector<HTMLTextAreaElement>(
+    'textarea[name="message"], textarea'
+  );
+  textarea?.focus();
+}
+
 /**
  * Thread screen (WP-4) — boards 02/03 (chat) and 04 (task).
  *
@@ -370,6 +378,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           (target) => target.kind === 'new-task-worker' && target.availability === 'available'
         ))
       : undefined;
+
+  const composerDisabledReason = disconnected
+    ? 'OpenKit needs a connection.'
+    : submission?.status === 'error' &&
+        classifySendFailure(submission.error) === 'kept' &&
+        (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
+      ? timelineCopy.keepDraft
+      : targets.isError
+        ? "Couldn't load conversation agents."
+        : candidateUnavailable
+          ? 'The selected candidate is unavailable or has changed.'
+          : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
+            ? 'Checking the selected candidate.'
+            : undefined;
 
   async function submitConversation(draft: ComposerDraft) {
     const result = send.mutateAsync({ workspaceId: workspaceId ?? '', threadId, draft });
@@ -679,6 +701,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       replace: historyModeForHref(location.pathname, href) === 'replace',
                     })
                   }
+                  onFollowUp={focusComposerMessage}
+                  followUpUnavailableReason={composerDisabledReason}
                   sheets={sheets}
                   updatesHost={updatesHost}
                   chromeHost={chromeHost}
@@ -810,21 +834,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }))}
                   variant={mode === 'chat' ? 'assistant' : undefined}
                   workerEnvironments={workerEnvironments}
-                  disabledReason={
-                    disconnected
-                      ? 'OpenKit needs a connection.'
-                      : submission?.status === 'error' &&
-                          classifySendFailure(submission.error) === 'kept' &&
-                          (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
-                        ? timelineCopy.keepDraft
-                        : targets.isError
-                          ? "Couldn't load conversation agents."
-                          : candidateUnavailable
-                            ? 'The selected candidate is unavailable or has changed.'
-                            : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
-                              ? 'Checking the selected candidate.'
-                              : undefined
-                  }
+                  disabledReason={composerDisabledReason}
                   voice={composerVoice({
                     client,
                     workspaceId,
