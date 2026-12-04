@@ -1595,6 +1595,7 @@ async function failLivePartialSandboxActivation(
     cleanup,
     coreDb,
     effects,
+    environmentPackage,
     expectResultOnly,
     identity,
     leaseId,
