@@ -892,7 +892,7 @@ describe('E7 actual Administration entry classification', () => {
     }
   );
 
-  it.fails('S4P W4 — reruns S1 HP19 Boot sweep on an orphaned private Administration Turn, preserves sibling Thread, and accepts a fresh request on the same Administration Thread', async () => {
+  it('S4P W4 — reruns S1 HP19 Boot sweep on an orphaned private Administration Turn, preserves sibling Thread, and accepts a fresh request on the same Administration Thread', async () => {
     const { recoverWorkspaceAssistantTurns } = await import('../mode-entry-routes.js');
     const f = await fixture();
     const siblingThread = await f.store.createThread(

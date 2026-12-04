@@ -10,6 +10,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { describe, expect, it, vi } from 'vitest';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
 import {
   fenceNanoHostEpochBeforeSuccessor,
@@ -673,7 +674,7 @@ describe('native no-Turn epoch fence', () => {
             settleNanoHostEpochInvalidation,
             stageNanoHostEpochInvalidation,
           } = await import(workerData.fenceModule);
-          const { placementGen1, intent1, receipt1, oldEpoch, nextEpoch } = workerData;
+          const { placementGen1, intent1, receipt1, oldEpoch, nextEpoch, receiptStoreId } = workerData;
           let db = new Database(workerData.databasePath, { fileMustExist: true });
           const reopen = () => {
             db.close();
@@ -694,6 +695,7 @@ describe('native no-Turn epoch fence', () => {
             ready: true,
             freshEmpty: true,
             physicalEpoch,
+            receiptStoreId,
             observedAt,
           });
           const readTargetRow = () =>
@@ -782,6 +784,7 @@ describe('native no-Turn epoch fence', () => {
             receipt1,
             oldEpoch,
             nextEpoch,
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             sqlite: require.resolve('better-sqlite3'),
             fenceModule: new URL(
               '../../dist/storage/nanohost-epoch-invalidation-native.js',

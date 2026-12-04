@@ -40,6 +40,7 @@ import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.j
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   createTestStore,
   disposeTestStore,
@@ -823,6 +824,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     freshEmpty: true,
     predecessorFenced: true,
     physicalEpoch: 'a'.repeat(64),
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: new Date().toISOString(),
   });
   if (ready.state !== 'ready' || !ready.value) throw new Error('W1 target readiness failed.');
@@ -1041,7 +1043,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
 }
 
 describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
-  it.fails('refuses terminal-release cold-open without a phantom native opening while retirement holds closed admission and after Core reopen', async () => {
+  it('refuses terminal-release cold-open without a phantom native opening while retirement holds closed admission and after Core reopen', async () => {
     const f = await prepareColdTerminalReleaseAttempt('openkit-s4p-w1-retire-wins-');
     refuseScope(f.dataRoot, { scope: 'workspace', id: f.workspaceId, check: 'database' });
     const pausedBeforeRegistry = Promise.withResolvers<void>();
