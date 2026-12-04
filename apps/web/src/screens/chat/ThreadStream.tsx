@@ -27,7 +27,6 @@ import {
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
-import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
 import { openHrefForRow } from '../workspace/data';
 import { plainApprovalEffect } from './approval-effect';
