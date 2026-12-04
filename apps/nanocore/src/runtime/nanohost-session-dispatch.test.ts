@@ -89,7 +89,7 @@ function fixtureIncarnation(key: string) {
   };
 }
 
-/** Exact stop proof for a same-Epoch delete. Setup only; assertions keep their own expected objects. */
+/** Posted stop proof. The schema requires the request id on this object. */
 function deleteProof(
   scope: { readonly incarnationId: string; readonly sandboxId: string },
   requestId: string,
@@ -103,6 +103,36 @@ function deleteProof(
     sandboxId: scope.sandboxId,
     originPhysicalEpoch: epoch,
     observingPhysicalEpoch: epoch,
+  };
+}
+
+/** Caller-facing stop proof. The product drops requestId after correlating the command. */
+function consumedDelete(
+  scope: { readonly incarnationId: string; readonly sandboxId: string },
+  epoch: string
+) {
+  return {
+    state: 'deleted' as const,
+    proofKind: 'exact' as const,
+    incarnationId: scope.incarnationId,
+    sandboxId: scope.sandboxId,
+    originPhysicalEpoch: epoch,
+    observingPhysicalEpoch: epoch,
+  };
+}
+
+/** Polled delete or bridge.close command. Every scope field is part of the expected value. */
+function scopedCommand(
+  scope: ReturnType<typeof fixtureIncarnation>,
+  requestId: string,
+  attachmentGeneration = false
+) {
+  return {
+    incarnationId: scope.incarnationId,
+    backendSessionId: scope.backendSessionId,
+    sandboxId: scope.sandboxId,
+    ...(attachmentGeneration ? { attachmentGeneration: scope.attachmentGeneration } : {}),
+    requestId,
   };
 }
 
@@ -196,6 +226,7 @@ it.each([
       const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
       const originalScope = fixtureIncarnation('original-sandbox');
       const command = { kind: 'sandbox.delete', requestId: 'c'.repeat(64) } as const;
+      const proof = deleteProof(originalScope, command.requestId, ready.physicalEpoch!);
       const claim = {
         lease: { grant: { attemptId: 'cleanup-test', operationId: 'submit-test' } },
         session: { state: 'cleanup-pending', backendSessionId: 'original-sandbox' },
@@ -242,16 +273,10 @@ it.each([
             consumeResult,
           },
         ]);
-        await expect(
-          dispatch.result(
-            connection,
-            command.kind,
-            deleteProof(originalScope, command.requestId, ready.physicalEpoch!)
-          )
-        ).resolves.toBeUndefined();
+        await expect(dispatch.result(connection, command.kind, proof)).resolves.toBeUndefined();
         await expect(later).resolves.toEqual({
           kind: 'sandbox.delete',
-          result: { sandboxId: originalScope.sandboxId, state: 'deleted' },
+          result: consumedDelete(originalScope, ready.physicalEpoch!),
         });
         expect(consumeResult).toHaveBeenCalledOnce();
         await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
@@ -320,19 +345,11 @@ it.each([
         expect(continuation.withdraw(final)).toBeNull();
         if (transferred)
           expect(() => continuation.admit(command)).toThrow('no live dispatch right');
-        await expect(dispatch.poll(connection, command.kind)).resolves.toEqual({
-          sandboxId: originalScope.sandboxId,
-          requestId: command.requestId,
-        });
-        await dispatch.result(
-          connection,
-          command.kind,
-          deleteProof(originalScope, command.requestId, ready.physicalEpoch!)
+        await expect(dispatch.poll(connection, command.kind)).resolves.toEqual(
+          scopedCommand(originalScope, command.requestId)
         );
-        await expect(result).resolves.toEqual({
-          sandboxId: originalScope.sandboxId,
-          state: 'deleted',
-        });
+        await dispatch.result(connection, command.kind, proof);
+        await expect(result).resolves.toEqual(consumedDelete(originalScope, ready.physicalEpoch!));
       } else {
         await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
         await expect(result).rejects.toThrow();
@@ -436,13 +453,16 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       const importBody = Buffer.from('raw-body-canary');
       const importId = 'e'.repeat(64);
+      const importScope = fixtureIncarnation('private-import-canary');
       let imported: Promise<unknown> | undefined;
       app.post('/import/:id', (c) => {
         imported = dispatch.effect({
           kind: 'reference.import',
           requestId: importId,
           input: {
-            sandboxId: 'fixture-sandbox',
+            incarnationId: importScope.incarnationId,
+            attachmentGeneration: importScope.attachmentGeneration,
+            sandboxId: importScope.sandboxId,
             slot: 'worktree',
             entryKind: 'file',
             executable: false,
@@ -531,7 +551,7 @@ describe('authoritative NanoHost session dispatch', () => {
           tracestate: 'vendor=private-header-canary',
         };
         expect((await post(`${path}/result`, response, returned)).headers[':status']).toBe(204);
-        await expect(result).resolves.toEqual({ sandboxId: command.sandboxId, state: 'deleted' });
+        await expect(result).resolves.toEqual(consumedDelete(traceScope, EPOCH_A));
         // An acknowledged duplicate is delivery replay, not another effect acceptance.
         expect((await post(`${path}/result`, response, returned)).headers[':status']).toBe(204);
         const idle = await post(path, {});
@@ -577,7 +597,7 @@ describe('authoritative NanoHost session dispatch', () => {
             const importResult = {
               requestId: importId,
               byteLength: importBody.length,
-              reference: 'sandbox://fixture-sandbox/worktree/fixture.txt',
+              reference: `sandbox://${importScope.sandboxId}/worktree/fixture.txt`,
             };
             expect(
               (
@@ -721,7 +741,9 @@ describe('authoritative NanoHost session dispatch', () => {
         const path = `/api/nanohost/transport/effects/${kind}`;
         const command = await post(path, {});
         expect(command.status).toBe(200);
-        expect(JSON.parse(command.body)).toMatchObject({ requestId, sandboxId });
+        expect(JSON.parse(command.body)).toEqual(
+          scopedCommand(scope, requestId, kind === 'bridge.close')
+        );
         return { path, requestId, sandboxId, incarnationId: scope.incarnationId, result };
       };
 
@@ -753,8 +775,10 @@ describe('authoritative NanoHost session dispatch', () => {
       const completed = await complete.result;
       // Soft comparisons let the independent fallback and receipt assertions run on baseline.
       expect.soft(completed).toEqual({
-        sandboxId: complete.sandboxId,
-        state: 'deleted',
+        ...consumedDelete(
+          { incarnationId: complete.incarnationId, sandboxId: complete.sandboxId },
+          EPOCH_A
+        ),
         resourceSummary: summary,
       });
 
@@ -796,8 +820,10 @@ describe('authoritative NanoHost session dispatch', () => {
         })
       ).toEqual({ status: 204, body: '' });
       expect.soft(await partial.result).toEqual({
-        sandboxId: partial.sandboxId,
-        state: 'deleted',
+        ...consumedDelete(
+          { incarnationId: partial.incarnationId, sandboxId: partial.sandboxId },
+          EPOCH_A
+        ),
         resourceSummary: sparseSummary,
       });
 
@@ -828,7 +854,12 @@ describe('authoritative NanoHost session dispatch', () => {
             ...resourceFields,
           })
         ).toEqual({ status: 204, body: '' });
-        expect(await pending.result).toEqual({ sandboxId: pending.sandboxId, state: 'deleted' });
+        expect(await pending.result).toEqual(
+          consumedDelete(
+            { incarnationId: pending.incarnationId, sandboxId: pending.sandboxId },
+            EPOCH_A
+          )
+        );
       }
       const bridge = await queue('bridge.close');
       expect(
@@ -839,7 +870,10 @@ describe('authoritative NanoHost session dispatch', () => {
           resourceSummary: summary,
         })
       ).toEqual({ status: 204, body: '' });
-      expect(await bridge.result).toEqual({ sandboxId: bridge.sandboxId, state: 'closed' });
+      expect(await bridge.result).toEqual({
+        sandboxId: bridge.sandboxId,
+        state: 'closed',
+      });
 
       const failed = await queue();
       expect(
@@ -1654,10 +1688,17 @@ describe('authoritative NanoHost session dispatch', () => {
         const requestId = 'b'.repeat(64);
         const retainedScope = fixtureIncarnation('retained-cleanup');
         const sandboxId = retainedScope.sandboxId;
-        const body = { sandboxId, state: kind === 'bridge.close' ? 'closed' : 'deleted' };
+        const observed =
+          kind === 'sandbox.delete'
+            ? consumedDelete(retainedScope, epoch)
+            : { sandboxId, state: 'closed' as const };
+        const posted =
+          kind === 'sandbox.delete'
+            ? deleteProof(retainedScope, requestId, epoch)
+            : { sandboxId, state: 'closed' as const, requestId };
         const consumer = vi.fn(async (value: unknown) => {
           const index = consumer.mock.calls.length - 1;
-          expect(value).toEqual(body);
+          expect(value).toEqual(observed);
           if (index > 1) throw new Error('Unexpected extra original consumption.');
           entered[index]!.resolve();
           await commit[index]!.promise;
@@ -1679,7 +1720,9 @@ describe('authoritative NanoHost session dispatch', () => {
           consumeResult: consumer,
         });
         void original.catch(() => undefined);
-        await expect(dispatch.poll(physical, kind)).resolves.toEqual({ sandboxId, requestId });
+        await expect(dispatch.poll(physical, kind)).resolves.toEqual(
+          scopedCommand(retainedScope, requestId, kind === 'bridge.close')
+        );
         const expectation = {
           kind,
           requestId,
@@ -1723,10 +1766,7 @@ describe('authoritative NanoHost session dispatch', () => {
             },
           })
         ).rejects.toThrow(/pending|enqueued|busy/i);
-        const result =
-          kind === 'sandbox.delete'
-            ? deleteProof(retainedScope, requestId, epoch)
-            : { ...body, requestId };
+        const result = posted;
         const refused = dispatch.result(physical, kind, result);
         deliveries.push(refused);
         void refused.catch(() => undefined);
@@ -1764,7 +1804,7 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(replacementConsumer).not.toHaveBeenCalled();
         commit[1]!.resolve();
         await retried;
-        await expect(retained).resolves.toEqual({ kind, result: body });
+        await expect(retained).resolves.toEqual({ kind, result: observed });
         expect(acknowledged).toBe(true);
         await expect(original).rejects.toThrow(/allowance ended/);
         await expect(dispatch.result(physical, kind, result)).resolves.toBeUndefined();
@@ -2479,13 +2519,13 @@ describe('authoritative NanoHost session dispatch', () => {
       const requestId = 'b'.repeat(64);
       const continuationScope = fixtureIncarnation('continuation-sandbox');
       const sandboxId = continuationScope.sandboxId;
-      const body =
+      const observed =
         outcome === 'effect_failed'
-          ? { failureCode: 'effect_failed' }
-          : { sandboxId, state: 'deleted' };
+          ? { failureCode: 'effect_failed' as const }
+          : consumedDelete(continuationScope, epoch);
       const result =
         outcome === 'effect_failed'
-          ? { ...body, requestId }
+          ? { failureCode: 'effect_failed' as const, requestId }
           : deleteProof(continuationScope, requestId, epoch);
       const consumerError = new Error('Exact consumer acknowledgement refused.');
       let consumerCalls = 0;
@@ -2502,7 +2542,7 @@ describe('authoritative NanoHost session dispatch', () => {
         },
         consumeResult: async (value) => {
           const index = consumerCalls++;
-          expect(value).toEqual(body);
+          expect(value).toEqual(observed);
           if (index > 1) throw new Error('Unexpected third original receipt consumption.');
           entered[index]!.resolve();
           await release[index]!.promise;
@@ -2518,10 +2558,9 @@ describe('authoritative NanoHost session dispatch', () => {
           callerSettled = true;
         }
       );
-      await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
-        sandboxId,
-        requestId,
-      });
+      await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual(
+        scopedCommand(continuationScope, requestId)
+      );
       const delivery = dispatch.result(physical, 'sandbox.delete', result);
       deliveries.push(delivery);
       void delivery.then(
@@ -2614,7 +2653,7 @@ describe('authoritative NanoHost session dispatch', () => {
       }
       if (outcome === 'effect_failed')
         await expect(original).rejects.toMatchObject({ status: 500 });
-      else await expect(original).resolves.toEqual(body);
+      else await expect(original).resolves.toEqual(observed);
       expect(callerSettled).toBe(true);
       expect(authority.mayCarryWork(physical)).toBe(true);
 
@@ -2644,19 +2683,15 @@ describe('authoritative NanoHost session dispatch', () => {
         release[1]!.resolve();
         await expect(lateDelivery).rejects.toMatchObject({ status: 409 });
         expect(replacementSettled).toBe(false);
-        await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
-          sandboxId: replacementSandbox,
-          requestId: replacementId,
-        });
+        await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual(
+          scopedCommand(replacementScope, replacementId)
+        );
         await dispatch.result(
           physical,
           'sandbox.delete',
           deleteProof(replacementScope, replacementId, epoch)
         );
-        await expect(replacement).resolves.toEqual({
-          sandboxId: replacementSandbox,
-          state: 'deleted',
-        });
+        await expect(replacement).resolves.toEqual(consumedDelete(replacementScope, epoch));
       } else {
         const callsBeforeReplay = consumerCalls;
         if (outcome === 'effect_failed')
@@ -2878,6 +2913,8 @@ describe('authoritative NanoHost session dispatch', () => {
         requestId: bridgeRequestId,
       });
       await expect(dispatch.poll(successorPhysical, 'bridge.open')).resolves.toEqual({
+        incarnationId: bridgeScope.incarnationId,
+        attachmentGeneration: bridgeScope.attachmentGeneration,
         sandboxBindingRef: 'sandbox-binding-special',
         sandboxIntegrationBindingRef: 'harness-binding-special',
         requestId: bridgeRequestId,
@@ -4125,12 +4162,7 @@ it('recovers the exact accepted sandbox.delete result after dispatcher recreatio
   const producer = new AbortController();
   const releaseScope = fixtureIncarnation('release-refusal-sandbox');
   const reference = {
-    sandboxId: releaseScope.sandboxId,
     requestId: '6'.repeat(64),
-  };
-  const result = {
-    sandboxId: reference.sandboxId,
-    state: 'deleted',
   };
   const proof = deleteProof(releaseScope, reference.requestId, f.epoch);
   try {
@@ -4146,7 +4178,9 @@ it('recovers the exact accepted sandbox.delete result after dispatcher recreatio
         },
       })
       .catch((error: unknown) => error);
-    await expect(f.dispatch.poll(f.physical(), kind)).resolves.toMatchObject(reference);
+    await expect(f.dispatch.poll(f.physical(), kind)).resolves.toEqual(
+      scopedCommand(releaseScope, reference.requestId)
+    );
     producer.abort(new Error('Original Core producer ended before reading the result.'));
     await expect(original).resolves.toBeInstanceOf(Error);
 
@@ -4178,8 +4212,11 @@ it('recovers the exact accepted sandbox.delete result after dispatcher recreatio
     const retained = restarted.expectResultOnly!([newExpectation]);
     await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
     await restarted.result(f.physical(), kind, proof);
-    await expect(retained).resolves.toEqual({ kind, result });
-    expect(consume).toHaveBeenCalledExactlyOnceWith(result);
+    await expect(retained).resolves.toEqual({
+      kind,
+      result: consumedDelete(releaseScope, f.epoch),
+    });
+    expect(consume).toHaveBeenCalledExactlyOnceWith(consumedDelete(releaseScope, f.epoch));
     await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
   } finally {
     producer.abort();
@@ -4496,7 +4533,7 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
       // The route has no wait to enter: it answers while the acknowledgement stays held.
       expect(await settled).toEqual({ status: 204, body: '' });
       expect(heldCalls).toBe(0);
-      expect(await outcome).toEqual({ sandboxId, state: 'deleted' });
+      expect(await outcome).toEqual(consumedDelete(waitScope, EPOCH_A));
       expect(executions).toBe(1);
       expect(authority.mayCarryWork(physicalConnection!)).toBe(true);
     } finally {
