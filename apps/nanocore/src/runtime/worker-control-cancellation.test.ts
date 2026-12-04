@@ -1395,10 +1395,20 @@ describe('Core cancellation-only final admission', () => {
       const boot = bootRecovery(fixture, ports);
       if (contradiction === 'cleanup-pending' || contradiction === 'fenced') {
         if (!retained.deadline) throw new Error('Expected the original submitted deadline.');
-        const deadline = retained.deadline;
-        const maintenance =
-          contradiction === 'cleanup-pending' ? { ...boot.input, now: () => deadline } : boot.input;
-        expect(await maintenanceFailures(fixture, maintenance)).toEqual([
+        if (contradiction === 'cleanup-pending') {
+          expect(boot.input.now()).toBe(fixture.now);
+          expect(fixture.now < retained.deadline).toBe(true);
+          expect(await maintenanceFailures(fixture, boot.input)).toEqual([
+            'NanoHost recovery retains the original cancellation final allowance.',
+          ]);
+          expect(boot.cleanup).not.toHaveBeenCalled();
+          expect(boot.physical).not.toHaveBeenCalled();
+          expect(physicalCleanupReceipt(fixture)).toBeNull();
+          // CANCEL-FINAL-HOLD: Only the attempt deadline exits this hold. It does not prove
+          // the existing physical cleanup claim settled or authorize a replacement claim.
+          vi.setSystemTime(new Date(retained.deadline));
+        }
+        expect(await maintenanceFailures(fixture, boot.input)).toEqual([
           contradiction === 'fenced'
             ? 'NanoHost recovery has no exact physical absence acknowledgement.'
             : 'NanoHost recovery has no exact physical cleanup acknowledgement.',
@@ -1429,10 +1439,11 @@ describe('Core cancellation-only final admission', () => {
     }
   }
 
-  it.each(['cleanup-pending', 'fenced'] as const)(
-    contradictoryFinalEvidenceTest,
-    checkContradictoryFinalEvidence
-  );
+  it('holds same-Epoch cleanup-pending until the original attempt deadline', () =>
+    checkContradictoryFinalEvidence('cleanup-pending'));
+
+  it('does not wait for a real-backend first final with existing fenced evidence', () =>
+    checkContradictoryFinalEvidence('fenced'));
 
   // CARRIED(t-release-min): Worker storage original placement requires qualified release proof.
   describe.skipIf(process.env.OPENKIT_CARRIED_T_RELEASE_MIN !== '1')(
