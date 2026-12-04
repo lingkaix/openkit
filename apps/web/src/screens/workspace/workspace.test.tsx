@@ -1401,7 +1401,7 @@ describe('Needs you (board 07)', () => {
       expect(await screen.findByText(row.title)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Open workspace changes' })).toHaveAttribute(
         'href',
-        '/workspace-changes'
+        '/workspace-changes?workspace=ws_00000000-0000-73c3-900f-8d310e4ba201'
       );
       expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
     }
@@ -2653,6 +2653,225 @@ describe('Needs you (board 07)', () => {
       } finally {
         window.matchMedia = originalMatchMedia;
       }
+    });
+
+    function admissions(
+      workspaces: ReadonlyArray<{
+        id: string;
+        name: string;
+        kind: string;
+        status: string;
+        counts: typeof WORKSPACE_COUNTS;
+        createdAt: string;
+        updatedAt: string;
+      }>
+    ) {
+      return {
+        items: workspaces.map((workspace) => ({
+          membershipStatus: 'active' as const,
+          accessCause: 'membership' as const,
+          workspace,
+          isOwner: true,
+          membershipRevision: 1,
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          registryRevision: 1,
+        })),
+      };
+    }
+
+    function emptySyncOperations() {
+      return {
+        'sync.review-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.input-snapshot-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.materialization-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.backend-handle-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.output-manifest-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.change-set-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.staged-review-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.apply-plan-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.apply-result-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.reconciliation-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.quarantine-list': vi.fn().mockResolvedValue({ items: [] }),
+      };
+    }
+
+    it('opens a Workspace review destination in the Workspace that raised it', async () => {
+      const user = userEvent.setup();
+      const reviewRow = {
+        id: 'workspace-review:wr_b',
+        kind: 'workspace_review',
+        workspaceId: WORKSPACE_B.id,
+        title: 'Review workspace B changes',
+        summary: 'Staged worker changes are waiting.',
+        severity: 'needs_input',
+        createdAt: TIMESTAMP_OLD,
+        recommendedAction: 'Review the staged workspace changes.',
+        source: {
+          type: 'workspace_review',
+          reviewId: 'wr_b',
+          changeSetId: 'cs_b',
+          workspaceId: WORKSPACE_B.id,
+          status: 'pending',
+        },
+        actions: [{ kind: 'open_artifact', label: 'Open review', method: 'GET' }],
+      };
+      const sync = emptySyncOperations();
+      const listReview = sync['sync.review-list'];
+      const byWorkspace = <T,>(a: T, b: T) =>
+        vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+            workspaceId === WORKSPACE_B.id ? b : a
+          );
+      const client = makeClient({
+        operations: {
+          ...sync,
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': byWorkspace({ items: [] }, { items: [reviewRow] }),
+          'conversation.navigation': byWorkspace({ items: [] }, { items: [] }),
+          'workspace.dashboard': byWorkspace(
+            {
+              ...finished(WORKSPACE_A.id, A_DONE_THREAD, 'Market summary', TIMESTAMP_OLD),
+              recentCompletions: [],
+            },
+            {
+              ...finished(WORKSPACE_B.id, B_DONE_THREAD, 'Audit notes', TIMESTAMP_NEW),
+              recentCompletions: [],
+            }
+          ),
+        },
+      });
+      useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_A.id });
+      renderApp('/needs-you', client);
+
+      await user.click(await screen.findByRole('link', { name: 'Open workspace changes' }));
+      await waitFor(() => expect(listReview).toHaveBeenCalled());
+      expect(listReview).toHaveBeenCalledWith({ workspaceId: WORKSPACE_B.id });
+    });
+
+    it('drops a Workspace attention row and its actions after that Workspace refresh is denied', async () => {
+      const denied = new ApiCallError(403, 'Workspace access denied.', {
+        code: 'workspace_access_denied',
+      });
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+          if (workspaceId !== WORKSPACE_B.id) return { items: [] };
+          return { items: [B_QUESTION_ROW] };
+        });
+      const client = makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText('Choose the audit scope')).toBeInTheDocument();
+
+      listAttention.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId !== WORKSPACE_B.id) return { items: [] };
+        throw denied;
+      });
+      await act(() =>
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(WORKSPACE_B.id) })
+      );
+
+      expect(await screen.findByText(/Couldn't load what needs you/i)).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByText('Choose the audit scope')).not.toBeInTheDocument()
+      );
+      expect(screen.queryByRole('link', { name: 'Open thread' })).not.toBeInTheDocument();
+    });
+
+    it.each(['desktop', 'phone'] as const)(
+      'shows first-use guidance from the signed-in personal-only %s landing',
+      async (layout) => {
+        const originalMatchMedia = window.matchMedia;
+        if (layout === 'phone') {
+          window.matchMedia = ((query: string) => ({
+            matches: query !== '(min-width: 800px)',
+            media: query,
+            onchange: null,
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+            addListener: () => undefined,
+            removeListener: () => undefined,
+            dispatchEvent: () => true,
+          })) as unknown as typeof window.matchMedia;
+        }
+        try {
+          const personal = { ...WORKSPACE_A, kind: 'personal' as const, name: 'Quick Chat' };
+          const user = userEvent.setup();
+          renderApp(
+            '/',
+            makeClient({
+              operations: {
+                'workspace.list': vi.fn().mockResolvedValue(admissions([personal])),
+              },
+            })
+          );
+          const welcome = await screen.findByRole('link', { name: 'Welcome' });
+          await user.click(welcome);
+          expect(await screen.findByText('Create a Worker agent')).toBeInTheDocument();
+          expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
+        } finally {
+          window.matchMedia = originalMatchMedia;
+        }
+      }
+    );
+
+    it('shows Workspace discovery failure with retry instead of indefinite loading', async () => {
+      const user = userEvent.setup();
+      const listWorkspaces = vi
+        .fn()
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]))
+        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockResolvedValue(admissions([WORKSPACE_A]));
+      const client = makeClient({
+        operations: { 'workspace.list': listWorkspaces },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
+
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      expect(await screen.findByText("Couldn't load workspaces.")).toBeInTheDocument();
+      expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
+      expect(listWorkspaces).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps row focus when Workspace discovery adds another Workspace', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const task = workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis');
+      const navigation = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [task] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'conversation.navigation': navigation,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      const open = await screen.findByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(navigation).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
     });
   });
 });

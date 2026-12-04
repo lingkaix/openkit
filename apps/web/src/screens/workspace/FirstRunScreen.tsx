@@ -61,9 +61,11 @@ export function FirstRunScreen() {
     );
   }
 
-  const hasWorkspace = (workspaces.data?.length ?? 0) > 0;
+  const hasProjectWorkspace = (workspaces.data ?? []).some(
+    (workspace) => workspace.kind !== 'personal'
+  );
 
-  if (hasWorkspace) {
+  if (hasProjectWorkspace) {
     return (
       <Page>
         <PageHeader
@@ -119,7 +121,7 @@ export function FirstRunScreen() {
         <SetupRow
           step={3}
           title="Create a Worker agent"
-          help="Ask the private administration conversation in Administration to create and prepare a Worker agent. It uses the existing administration and Worker environment operations."
+          help="In the private administration conversation, create the Agent manifest with runtime.file-create, prepare that exact file revision, then activate the Worker agent in Administration."
           trailing={
             <Link
               to="/settings/administration"
@@ -132,7 +134,7 @@ export function FirstRunScreen() {
         <SetupRow
           step={4}
           title="Activate owner-direct Policy"
-          help="Review the shipped first human proposal in Administration, then apply it. Application and reload are separate; a proposal alone does not activate owner-direct."
+          help="Ask the private administration conversation to read current server Policy and propose the unchanged document. Review the resulting presets, apply the candidate, then verify reload: applied."
           trailing={
             <Link
               to="/settings/administration"

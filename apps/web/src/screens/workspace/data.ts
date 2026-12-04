@@ -15,6 +15,7 @@ import {
   useMemberWorkspaces,
   useWorkspaces,
 } from '../chat/data';
+import { isDeniedRead } from '../chat/timeline/degraded';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
 /**
@@ -197,6 +198,13 @@ function humanAttentionQuery(client: CoreClient, workspaceId: string | null) {
 }
 
 /** List unified Needs you attention rows for one Workspace. */
+/** Removes retained data after authority denial while preserving the read's error and retry state. */
+export function withoutDeniedReadData<
+  T extends { data?: unknown; isError: boolean; error: unknown },
+>(query: T): T {
+  return query.isError && isDeniedRead(query.error) ? { ...query, data: undefined } : query;
+}
+
 export function useHumanAttention(workspaceId: string | null) {
   const client = useCoreClient();
   return useQuery(humanAttentionQuery(client, workspaceId));
@@ -213,7 +221,12 @@ export function useHumanAttentionCount(workspaceIds: readonly string[]): number 
   const client = useCoreClient();
   return useQueries({
     queries: workspaceIds.map((workspaceId) => humanAttentionQuery(client, workspaceId)),
-    combine: (results) => results.reduce((count, result) => count + (result.data?.length ?? 0), 0),
+    combine: (results) =>
+      results.reduce(
+        (count, result) =>
+          count + (result.isError && isDeniedRead(result.error) ? 0 : (result.data?.length ?? 0)),
+        0
+      ),
   });
 }
 

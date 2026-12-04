@@ -1,5 +1,5 @@
 import { ApiCallError, createRequestId, type WorkspaceRecord } from '@openkit/core-client';
-import { type ReactNode, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
@@ -45,8 +45,10 @@ import {
   useHumanAttention,
   useMemberWorkspaces,
   useWorkspaceDashboard,
+  useWorkspaces,
   type WorkspaceDashboard,
   waitingLabel,
+  withoutDeniedReadData,
 } from './data';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
@@ -73,32 +75,108 @@ const ACTIVITY_LABEL: Record<ConversationItem['activity'], string> = {
  *
  * Leads with Needs-you attention, then every ongoing Task and Goal from viewer
  * conversation navigation. `attention.list`, `conversation.navigation`, and
- * `workspace.dashboard` each read one Workspace, so one nested reader observes the
- * existing operation for each member Workspace and the screen merges only their rows.
+ * `workspace.dashboard` each read one Workspace. The screen observes those existing
+ * reads for every member Workspace and merges only their rows.
  * Approvals Allow or Deny inline; Goal and Workspace review stay inspect-first. Honors
  * §9.13: skeleton, "You're all caught up", error+retry, and stale counts / disabled
  * actions when disconnected.
  */
 export function OverviewScreen() {
+  const workspaceDiscovery = useWorkspaces();
   const workspaces = useMemberWorkspaces();
-  // The mutation observer stays above the variable-depth Workspace reader chain so a
-  // Workspace arriving or leaving cannot discard a pending or retryable decision.
+  // The decision mutation and this page stay mounted while member Workspaces arrive
+  // or leave. Keyed readers observe the existing per-Workspace queries beside the page.
   const decide = useDecideAttention();
   const { failed: disconnected } = useConnection();
+  const memberWorkspaces = workspaces ?? [];
+  const readsById = useRef(new Map<string, WorkspaceOverviewRead>());
+  const [readVersion, setReadVersion] = useState(0);
+  const publishRead = useCallback((workspaceId: string, read: WorkspaceOverviewRead | null) => {
+    const current = readsById.current;
+    if (read === null) {
+      if (!current.delete(workspaceId)) return;
+    } else {
+      current.set(workspaceId, read);
+    }
+    setReadVersion((version) => version + 1);
+  }, []);
+  const reads = memberWorkspaces.flatMap((workspace) => {
+    void readVersion;
+    const read = readsById.current.get(workspace.id);
+    return read ? [read] : [];
+  });
 
   return (
-    <WorkspaceOverviewReads workspaces={workspaces ?? []}>
-      {(reads) => (
-        <OverviewBody
-          workspaces={workspaces ?? []}
-          reads={reads}
-          discoveryPending={workspaces === null}
-          decide={decide}
-          disconnected={disconnected}
-        />
-      )}
-    </WorkspaceOverviewReads>
+    <>
+      {memberWorkspaces.map((workspace) => (
+        <WorkspaceOverviewReadSlot key={workspace.id} workspace={workspace} onRead={publishRead} />
+      ))}
+      <OverviewBody
+        workspaces={memberWorkspaces}
+        reads={reads}
+        discoveryPending={workspaces === null && !workspaceDiscovery.isError}
+        discoveryError={workspaceDiscovery.isError}
+        retryDiscovery={() => void workspaceDiscovery.refetch()}
+        decide={decide}
+        disconnected={disconnected}
+      />
+    </>
   );
+}
+
+/** Observes one Workspace's existing reads without moving the page that renders them. */
+function WorkspaceOverviewReadSlot({
+  workspace,
+  onRead,
+}: {
+  workspace: WorkspaceRecord;
+  onRead: (workspaceId: string, read: WorkspaceOverviewRead | null) => void;
+}) {
+  const attention = withoutDeniedReadData(useHumanAttention(workspace.id));
+  const navigationQuery = withoutDeniedReadData(useConversationNavigation(workspace.id));
+  const navigation =
+    navigationQuery.isError && isDeniedRead(navigationQuery.error)
+      ? { ...navigationQuery, hasNextPage: false }
+      : navigationQuery;
+  const workspaceDashboard = withoutDeniedReadData(useWorkspaceDashboard(workspace.id));
+  const readRef = useRef<WorkspaceOverviewRead>({
+    workspace,
+    attention,
+    navigation,
+    workspaceDashboard,
+  });
+  readRef.current = { workspace, attention, navigation, workspaceDashboard };
+  const signature = [
+    workspace.id,
+    workspace.name,
+    workspace.kind,
+    attention.dataUpdatedAt,
+    attention.errorUpdatedAt,
+    attention.fetchStatus,
+    attention.isFetching,
+    attention.status,
+    navigation.dataUpdatedAt,
+    navigation.errorUpdatedAt,
+    navigation.fetchStatus,
+    navigation.isFetching,
+    navigation.hasNextPage,
+    navigation.isFetchingNextPage,
+    navigation.status,
+    workspaceDashboard.dataUpdatedAt,
+    workspaceDashboard.errorUpdatedAt,
+    workspaceDashboard.fetchStatus,
+    workspaceDashboard.isFetching,
+    workspaceDashboard.status,
+  ].join('|');
+  // Query objects are new every render. The signature republishes only when a read field changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the trigger; the read comes from the ref
+  useEffect(() => {
+    onRead(workspace.id, readRef.current);
+  }, [onRead, signature, workspace.id]);
+  useEffect(() => {
+    return () => onRead(workspace.id, null);
+  }, [onRead, workspace.id]);
+  return null;
 }
 
 type WorkspaceOverviewRead = {
@@ -107,48 +185,6 @@ type WorkspaceOverviewRead = {
   navigation: ReturnType<typeof useConversationNavigation>;
   workspaceDashboard: ReturnType<typeof useWorkspaceDashboard>;
 };
-
-/**
- * Observes the three existing per-Workspace reads through a fixed-depth render chain.
- * TanStack Query owns every server cache; this component only composes their observers.
- */
-function WorkspaceOverviewReads({
-  workspaces,
-  index = 0,
-  reads = [],
-  children,
-}: {
-  workspaces: readonly WorkspaceRecord[];
-  index?: number;
-  reads?: readonly WorkspaceOverviewRead[];
-  children: (reads: readonly WorkspaceOverviewRead[]) => ReactNode;
-}) {
-  if (index >= workspaces.length) return <>{children(reads)}</>;
-  const workspace = workspaces[index]!;
-  return (
-    <OneWorkspaceOverviewRead key={workspace.id} workspace={workspace}>
-      {(read) => (
-        <WorkspaceOverviewReads workspaces={workspaces} index={index + 1} reads={[...reads, read]}>
-          {children}
-        </WorkspaceOverviewReads>
-      )}
-    </OneWorkspaceOverviewRead>
-  );
-}
-
-/** Calls each per-Workspace hook once; the recursion, not a changing hook count, supplies N Workspaces. */
-function OneWorkspaceOverviewRead({
-  workspace,
-  children,
-}: {
-  workspace: WorkspaceRecord;
-  children: (read: WorkspaceOverviewRead) => ReactNode;
-}) {
-  const attention = useHumanAttention(workspace.id);
-  const navigation = useConversationNavigation(workspace.id);
-  const workspaceDashboard = useWorkspaceDashboard(workspace.id);
-  return <>{children({ workspace, attention, navigation, workspaceDashboard })}</>;
-}
 
 /** Compares text in descending code-unit order for ISO instants and durable identifiers. */
 function compareDescendingText(left: string, right: string): number {
@@ -185,16 +221,24 @@ function OverviewBody({
   workspaces,
   reads,
   discoveryPending,
+  discoveryError,
+  retryDiscovery,
   decide,
   disconnected,
 }: {
   workspaces: readonly WorkspaceRecord[];
   reads: readonly WorkspaceOverviewRead[];
   discoveryPending: boolean;
+  discoveryError: boolean;
+  retryDiscovery: () => void;
   decide: ReturnType<typeof useDecideAttention>;
   disconnected: boolean;
 }) {
   const severalWorkspaces = workspaces.length > 1;
+  const showWelcome =
+    !discoveryPending &&
+    !discoveryError &&
+    !workspaces.some((workspace) => workspace.kind !== 'personal');
   const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
   const attentionReadByWorkspace = new Map(
     reads.map((read) => [read.workspace.id, read.attention] as const)
@@ -309,6 +353,7 @@ function OverviewBody({
   const workspaceDashboardErrors = reads.filter((read) => read.workspaceDashboard.isError);
   const caughtUp =
     !discoveryPending &&
+    !discoveryError &&
     reads.every((read) => read.attention.isSuccess) &&
     reads.every((read) => read.navigation.isSuccess) &&
     needsYouCount === 0;
@@ -343,6 +388,14 @@ function OverviewBody({
         subtitle="Ongoing Tasks and Goals, and anything that needs a decision."
         actions={
           <span className="flex items-center gap-2">
+            {showWelcome ? (
+              <Link
+                to="/first-run"
+                className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                Welcome
+              </Link>
+            ) : null}
             <CountBadge count={needsYouCount} label="need you" />
             {disconnected ? <StatusLight tone="notice">Counts may be stale</StatusLight> : null}
           </span>
@@ -359,6 +412,9 @@ function OverviewBody({
           />
         ) : null}
 
+        {discoveryError ? (
+          <InlineAlert message="Couldn't load workspaces." onRetry={retryDiscovery} />
+        ) : null}
         {showAttentionSkeleton ? <Skeleton lines={4} /> : null}
         {attentionErrors.map((read) => (
           <InlineAlert

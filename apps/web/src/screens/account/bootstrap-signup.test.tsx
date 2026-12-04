@@ -319,4 +319,18 @@ describe('server bootstrap sign-up', () => {
     fireEvent.submit(screen.getByRole('form', { name: /account access/i }));
     expect(consume).toHaveBeenCalledTimes(1);
   });
+
+  it('requires fresh bootstrap token input after leaving bootstrap entry', async () => {
+    const { client } = makeClient({});
+    renderGate(client);
+    const user = userEvent.setup();
+
+    await screen.findByRole('form', { name: /account access/i });
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+    await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+
+    expect(screen.getByLabelText('Bootstrap token')).toHaveValue('');
+  });
 });

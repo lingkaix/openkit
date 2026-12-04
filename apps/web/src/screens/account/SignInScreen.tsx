@@ -319,6 +319,7 @@ export function SignInScreen() {
                 onPress={() => {
                   setMode(signingUp ? 'signIn' : 'signUp');
                   setPassword('');
+                  setBootstrapToken('');
                   setBootstrapRequired(false);
                   mutation.reset();
                 }}

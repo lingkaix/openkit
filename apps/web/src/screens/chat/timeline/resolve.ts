@@ -279,8 +279,9 @@ function resolveAttention(
   const source = ref.source;
   if (source.type === 'workspace_recovery') {
     const recordId = source.reconciliationRecordId;
+    const params = new URLSearchParams();
+    params.set('workspace', source.workspaceId);
     if (typeof recordId === 'string' && recordId.length > 0) {
-      const params = new URLSearchParams();
       params.set('recovery', recordId);
       return {
         path: '/workspace-changes',
@@ -291,15 +292,17 @@ function resolveAttention(
     }
     return {
       path: '/workspace-changes',
-      search: '',
+      search: params.toString(),
       focus: null,
       notice: timelineNotices.opensWorkspaceChanges,
     };
   }
   if (source.type === 'workspace_review') {
+    const params = new URLSearchParams();
+    params.set('workspace', source.workspaceId);
     return {
       path: '/workspace-changes',
-      search: '',
+      search: params.toString(),
       focus: null,
       notice: timelineNotices.opensWorkspaceChanges,
     };
