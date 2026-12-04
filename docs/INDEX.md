@@ -43,12 +43,15 @@ and are not listed here.
 - `docs/core/identity.md` — This document defines OpenKit identity semantics.
 - `docs/core/knowledge.md` — This document defines OpenKit knowledge semantics.
 - `docs/core/mediation.md` — This document defines OpenKit mediation semantics for operation definition and invocation, worker capability supply, and internal-role Tool projection.
+- `docs/core/module-map.md` — This document records the current NanoCore and NanoHost module projection used by the v0.2.1 convergence baseline.
+- `docs/core/object-model.md` — This document is a current-state evidence projection, not a new core design aspect and not design authority.
 - `docs/core/policy.md` — This document defines OpenKit policy and permission semantics.
 - `docs/core/protocol.md` — This document defines stable OpenKit core protocol semantics.
 - `docs/core/runtime-model.md` — This document defines OpenKit runtime semantics.
 - `docs/core/sandbox.md` — This document defines OpenKit sandbox semantics.
 - `docs/core/security.md` — This document coordinates OpenKit security: the trust boundaries, the threat model, the security-specific principles, the finding concepts and the limits…
 - `docs/core/storage.md` — This document records the storage principles and key concepts for OpenKit across two explicit layers of one persistence module: Layer 1 (System State And Work…
+- `docs/core/truth-index.md` — This document is the human-readable projection of `docs/core/truth-index.json`.
 - `docs/core/vault.md` — This document defines OpenKit secret vault semantics.
 - `docs/core/work-model.md` — Owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 

@@ -201,12 +201,4 @@ Promote an idea into `docs/core/` only when the concept is clear enough to becom
 
 Do not promote implementation-specific fields before the abstract model is agreed. Keep adapter-native, provider-native, route-specific, schema-specific, database-specific, and UI-specific details in accepted specifications, package guides, generated OpenAPI artifacts, or implementation docs unless they need a stable core abstraction.
 
-An engineer-approved decision or accepted surviving authority must authorize a Core retirement before execution. Only an auditor performs the final metadata transition and archive move, after every canonical term, principle, invariant, open point, related specification, and inbound current-guidance link has an explicit disposition.
-
-When historical retention is necessary, the auditor moves the final document under `docs/core/retired/` and produces one non-authorizing audit record in the same change. The audit records the accepted decision, exact source and archive paths, complete authority-criterion receiver inventory, every inbound current-guidance link disposition, and final SHA-256. No archived Core document exists today, so do not create that directory or its validator support until a real retirement requires it.
-
-A retained Core archive uses `status: Retired`, `current-guidance: None`, and `decision-evidence` linking the same-change retirement audit. It includes a substantive `Lifecycle Reason` explaining why its authority ended and how its authority-bearing criteria were disposed, plus a distinct substantive `Retention Reason` naming the historical evidence worth keeping.
-
-The retirement change freezes the archived Core document. It is never edited, renamed, moved again, or deleted; later observations use a new audit record, and renewed authority uses `status: Accepted` in a new active Core document at a different repository-relative path.
-
-Archived `Superseded`, `Retired`, and `Rejected` specs may preserve history, but they are not active decision logs. New durable decisions should either update the relevant core document or be recorded in a current spec at the root of `docs/specs/`.
+An engineer-approved decision or accepted surviving authority must authorize a Core retirement before execution. Retirement deletes the ended document in the change that lands its replacement or removal, after every canonical term, principle, invariant, related specification, and inbound link has an explicit disposition. Git retains history; no `docs/core/retired/` directory, terminal status, archive metadata, or byte freeze applies. The retirement change updates the required aspect set, term index, reading order, and inbound references in the same change.

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "kind": "openkit-convergence-ratchet-baseline/v1",
+  "checkers": {
+    "object-model": {
+      "checkerCommit": "94ca98d1f7bfc8070fe0e1221c6de18bc91590ba",
+      "counts": {
+        "factsWithMultipleWriters": 29,
+        "holdsWithoutExit": 5
+      }
+    },
+    "module-deps": {
+      "checkerCommit": "eb1ad6f7dca101cc4ca219104accc438bf6bb777",
+      "counts": {
+        "filesWithoutModule": 150,
+        "filesInTwoModules": 23,
+        "forbiddenEdges": 1375,
+        "nonPublicCrossModuleImports": 2321
+      }
+    },
+    "truth-index": {
+      "checkerCommit": "a10c63d56c073dbe7ab41eba54c68739918ff955",
+      "counts": {
+        "duplicates": 10,
+        "stale": 4,
+        "orphans": 0,
+        "conceptsWithoutTest": 0
+      }
+    }
+  }
+}
