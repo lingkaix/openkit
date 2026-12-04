@@ -48,6 +48,7 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   createTestCoreDb,
   createTestStore,
@@ -255,7 +256,7 @@ async function createTransportWitnessFixture() {
   }
 
   const deletePath = '/api/nanohost/transport/effects/sandbox.delete';
-  const boot = async (physicalEpoch = 'a'.repeat(64)) => {
+  const boot = async (physicalEpoch = HEPOCH_ONE) => {
     client?.destroy();
     releaseAck?.();
     heldAck = undefined;
@@ -283,7 +284,10 @@ async function createTransportWitnessFixture() {
     registerNanoHostSessionEffectRoutes({ app, dispatch });
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
-    return post('/api/nanohost/transport/session/readiness', { physicalEpoch });
+    return post('/api/nanohost/transport/session/readiness', {
+      physicalEpoch,
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    });
   };
 
   const readiness = await boot();
@@ -401,7 +405,10 @@ async function createTransportWitnessFixture() {
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
-      return post('/api/nanohost/transport/session/readiness', { physicalEpoch });
+      return post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      });
     },
     holdNextDeleteResultAck(payload: unknown) {
       heldAck = new Promise<void>((resolve) => {
@@ -513,7 +520,10 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
       const fixture = await createTransportWitnessFixture();
       // S3's keyed Create receipt surface (`/api/nanohost/transport/receipts/poll`) is not on base 824a8c5c6.
       // S6 W3 composes with S3's Create receipt plus resident reservation across cuts.
-      const receiptPoll = await fixture.post('/api/nanohost/transport/receipts/poll', {});
+      const receiptPoll = await fixture.post('/api/nanohost/transport/receipts/poll', {
+        schemaVersion: 1,
+        retained: [],
+      });
       expect(
         receiptPoll.status,
         `S6 W3 requires S3 Create receipt route (absent on 824a8c5c6), got status=${receiptPoll.status}`
