@@ -1,13 +1,21 @@
 import {
   AppSearchResponseSchema,
   CancelSchedulerAdmissionResponseSchema,
+  ConversationNavigationResponseSchema,
   InterruptedWorkerStateSchema,
   RetryInterruptedWorkerCheckpointResponseSchema,
   RetrySchedulerAdmissionResponseSchema,
   SchedulerAdmissionReadModelSchema,
+  ThreadDashboardResponseSchema,
+  ThreadTimelineResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, createCoreClient } from '@openkit/core-client';
-import { ArtifactSchema, ArtifactVersionSchema } from '@openkit/protocol';
+import {
+  ArtifactSchema,
+  ArtifactVersionSchema,
+  ProductTurnSchema,
+  ThreadSchema,
+} from '@openkit/protocol';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -243,6 +251,67 @@ const SEARCH_THREAD = {
   secret: POISON_SECRET,
   localPath: HOST_PATH,
 };
+
+const SEARCH_ITEM = {
+  ...AppSearchResponseSchema.parse({
+    items: [
+      {
+        kind: 'item',
+        id: 'it_00000000-0000-7d3e-8e2a-8c9311ebf401',
+        title: 'The pricing decision is in the exact message.',
+        workspaceId: WORKSPACE.id,
+        threadId: 'th_00000000-0000-7a11-8f8d-f62c3c768201',
+      },
+    ],
+  }).items[0]!,
+  secret: POISON_SECRET,
+  localPath: HOST_PATH,
+};
+const SEARCH_LONG_TEXT =
+  `The pricing decision is in the exact message. ${'Evidence and caveats fill the long answer. '.repeat(40)}`.trimEnd();
+const SEARCH_LONG_ITEM = {
+  ...AppSearchResponseSchema.parse({
+    items: [
+      {
+        kind: 'item',
+        id: 'it_00000000-0000-7d3e-8e2a-8c9311ebf402',
+        title: SEARCH_LONG_TEXT,
+        workspaceId: WORKSPACE.id,
+        threadId: SEARCH_ITEM.threadId,
+      },
+    ],
+  }).items[0]!,
+  secret: POISON_SECRET,
+  localPath: HOST_PATH,
+};
+const SEARCH_ITEM_TURN_ID = 'tu_00000000-0000-7d42-8ac9-cbb17582f301';
+const SEARCH_VIEWER_ID = 'usr_00000000-0000-7000-8000-000000000001';
+const SEARCH_THREAD_RECORD = ThreadSchema.parse({
+  id: SEARCH_ITEM.threadId,
+  owner: { kind: 'workspace', workspaceId: WORKSPACE.id },
+  name: 'Pricing research thread',
+  preview: 'Pricing research thread',
+  status: 'active',
+  entryPath: 'conversation',
+  visibility: 'workspace',
+  createdAt: TIMESTAMP,
+  updatedAt: TIMESTAMP,
+});
+
+function searchNavigation() {
+  return ConversationNavigationResponseSchema.parse({
+    items: [
+      {
+        thread: SEARCH_THREAD_RECORD,
+        activity: 'chat',
+        state: 'idle',
+        lastActivityAt: TIMESTAMP,
+        unreadCount: 0,
+      },
+    ],
+    nextCursor: null,
+  });
+}
 
 const EMPTY_SEARCH = AppSearchResponseSchema.parse({ items: [] });
 const SEARCH_CROSS_WORKSPACE = {
@@ -2342,6 +2411,218 @@ describe('Recovery and search', () => {
     expect(within(retryRow).queryByRole('button', { name: 'Retry' })).toBeNull();
     await user.click(within(retryRow).getByRole('button', { name: /inspect/i }));
     expect(retryRow).toHaveTextContent('Retry interrupted worker turn');
+    poisonDom();
+  });
+
+  it('opens an item search hit at its exact message and keeps the owning Thread name visible', async () => {
+    const client = makeClient({
+      'app.search': vi.fn().mockResolvedValue({ items: [SEARCH_ITEM] }),
+      'conversation.navigation': vi.fn().mockResolvedValue(searchNavigation()),
+    });
+    renderApp(`/search?q=${SEARCH_QUERY}`, client);
+
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const link = await within(main).findByRole('link', { name: /pricing research thread/i });
+    expect(link).toHaveAttribute(
+      'href',
+      `/w/${WORKSPACE.id}/t/${SEARCH_ITEM.threadId}?item=${SEARCH_ITEM.id}`
+    );
+    expect(link).toHaveTextContent(SEARCH_ITEM.title);
+    poisonDom();
+  });
+
+  it('places a long message preview after clicking its search hit', async () => {
+    const user = userEvent.setup();
+    const owner = { kind: 'workspace' as const, workspaceId: WORKSPACE.id };
+    const previewItem = {
+      id: SEARCH_LONG_ITEM.id,
+      turnId: SEARCH_ITEM_TURN_ID,
+      type: 'assistant-message' as const,
+      placement: 'narrative' as const,
+      status: 'completed' as const,
+      createdAt: TIMESTAMP,
+      completedAt: TIMESTAMP,
+      actor: null,
+      detail: {
+        kind: 'preview' as const,
+        text: SEARCH_LONG_TEXT,
+        field: 'text' as const,
+        sizeBytes: 5_000,
+        side: 'head' as const,
+        truncated: true,
+      },
+      steer: null,
+    };
+    const run = {
+      id: SEARCH_ITEM_TURN_ID,
+      admissionOrder: 1,
+      status: 'completed' as const,
+      triggerActor: { kind: 'user' as const, id: SEARCH_VIEWER_ID },
+      agentId: null,
+      triggerSource: null,
+      startedAt: TIMESTAMP,
+      completedAt: TIMESTAMP,
+      durationMs: 60_000,
+      error: null,
+      long: false,
+      narrative: [previewItem],
+      plan: null,
+      noteItemIds: [],
+      finalItemId: SEARCH_LONG_ITEM.id,
+      narrativeCursor: null,
+      statistics: {
+        steps: 0,
+        failedStepCount: 0,
+        failedCommandCount: 0,
+        filesChanged: 0,
+        messages: 1,
+        itemCounts: {},
+        coverage: 'complete' as const,
+      },
+      interruptedBy: { visibility: 'available' as const, actor: null },
+      restrictedReferences: false,
+    };
+    const timelinePage = ThreadTimelineResponseSchema.parse({
+      workspaceId: WORKSPACE.id,
+      threadId: SEARCH_ITEM.threadId,
+      view: 'runs',
+      runs: [run],
+      items: [],
+      beforeCursor: null,
+      afterCursor: null,
+      itemWindow: {
+        turnId: SEARCH_ITEM_TURN_ID,
+        items: [previewItem],
+        beforeCursor: null,
+        afterCursor: null,
+      },
+      anchor: { turnId: SEARCH_ITEM_TURN_ID, itemId: SEARCH_LONG_ITEM.id },
+      catchUpAnchor: null,
+      earlierUnread: null,
+      digest: { lines: [], coverage: 'complete' },
+      restrictedReferences: false,
+    });
+    const itemPage = ThreadTimelineResponseSchema.parse({
+      ...timelinePage,
+      view: 'items',
+      runs: [],
+      items: [previewItem],
+      itemWindow: null,
+      anchor: null,
+    });
+    const dashboard = ThreadDashboardResponseSchema.parse({
+      thread: SEARCH_THREAD_RECORD,
+      viewerUserId: SEARCH_VIEWER_ID,
+      participants: [],
+      turns: [
+        ProductTurnSchema.parse({
+          id: SEARCH_ITEM_TURN_ID,
+          owner,
+          threadId: SEARCH_ITEM.threadId,
+          triggerActor: { kind: 'user', id: SEARCH_VIEWER_ID },
+          items: [],
+          error: null,
+          configVersion: null,
+          startedAt: TIMESTAMP,
+          completedAt: TIMESTAMP,
+          durationMs: 60_000,
+          status: 'completed',
+        }),
+      ],
+      artifacts: [],
+      workStatus: {
+        selectedAgentId: null,
+        activeTurnStatus: 'completed',
+        pendingApprovalCount: 0,
+        pendingQuestionCount: 0,
+        latestArtifact: null,
+      },
+      composer: { disabled: false, defaultAgentId: null },
+      itemLog: { href: '/api/app/operations/thread.timeline' },
+      taskInputs: [],
+      pendingRequests: [],
+    });
+    const timelineRead = vi
+      .fn()
+      .mockImplementation((input: Parameters<CoreClient['operations']['thread.timeline']>[0]) =>
+        Promise.resolve(input.view === 'items' ? itemPage : timelinePage)
+      );
+    const client = makeClient({
+      'app.search': vi.fn().mockResolvedValue({ items: [SEARCH_LONG_ITEM] }),
+      'conversation.navigation': vi.fn().mockResolvedValue(searchNavigation()),
+      'thread.read': vi.fn().mockResolvedValue(SEARCH_THREAD_RECORD),
+      'thread.dashboard': vi.fn().mockResolvedValue(dashboard),
+      'thread.timeline': timelineRead,
+      'conversation.targets': vi.fn().mockResolvedValue({
+        workspaceId: WORKSPACE.id,
+        threadId: SEARCH_ITEM.threadId,
+        targets: [],
+        defaultTargetRef: null,
+      }),
+      'thread.read-state': vi
+        .fn()
+        .mockResolvedValue({ scope: 'window', readItemIds: [], unreadItemIds: [] }),
+      'thread.mark-read': vi.fn().mockResolvedValue({ scope: 'window', acknowledgedItemIds: [] }),
+      'artifact.list': vi.fn().mockResolvedValue({ items: [] }),
+    });
+    let pathname = '';
+    const scrolled: HTMLElement[] = [];
+    const scrollIntoView = vi.fn(function (this: HTMLElement) {
+      scrolled.push(this);
+    });
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollIntoView,
+    });
+    try {
+      renderApp(`/search?q=${SEARCH_QUERY}`, client, (next) => {
+        pathname = next;
+      });
+      const main = await screen.findByRole('main', { name: 'Workspace' });
+      const link = await within(main).findByRole('link', { name: /pricing research thread/i });
+
+      await user.click(link);
+
+      await waitFor(() =>
+        expect(pathname).toBe(
+          `/w/${WORKSPACE.id}/t/${SEARCH_LONG_ITEM.threadId}?item=${SEARCH_LONG_ITEM.id}`
+        )
+      );
+      await waitFor(() =>
+        expect(timelineRead.mock.calls[0]?.[0]).toEqual({
+          workspaceId: WORKSPACE.id,
+          threadId: SEARCH_LONG_ITEM.threadId,
+          anchor: { kind: 'item', itemId: SEARCH_LONG_ITEM.id },
+        })
+      );
+      expect(await screen.findByText(SEARCH_LONG_TEXT)).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          scrolled.some((element) => element.getAttribute('data-preview') === SEARCH_LONG_ITEM.id)
+        ).toBe(true)
+      );
+      await waitFor(() => {
+        const previewRow = scrolled.findLast(
+          (element) => element.getAttribute('data-preview') === SEARCH_LONG_ITEM.id
+        );
+        expect(previewRow).toBeDefined();
+        expect(previewRow).toHaveFocus();
+      });
+      const previewRow = scrolled.findLast(
+        (element) => element.getAttribute('data-preview') === SEARCH_LONG_ITEM.id
+      );
+      expect(previewRow).toHaveTextContent(SEARCH_LONG_TEXT);
+      expect(document.querySelectorAll(`[data-preview="${SEARCH_LONG_ITEM.id}"]`)).toHaveLength(1);
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
+    } finally {
+      Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+        configurable: true,
+        writable: true,
+        value: originalScrollIntoView,
+      });
+    }
     poisonDom();
   });
 

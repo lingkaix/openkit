@@ -393,7 +393,7 @@ function RunEntryBody({
     return (previews ?? [])
       .filter((preview) => preview.placement === placement && preview.afterItemId === afterItemId)
       .map((preview) => (
-        <div key={preview.id} className="ok-prose" data-preview={preview.id}>
+        <div key={preview.id} className="ok-prose" data-preview={preview.id} tabIndex={-1}>
           {capInlineOutput(utf8ByteLength(preview.text), <p>{preview.text}</p>)}
           {preview.truncated && onShowFullText ? (
             <ActionButton isQuiet size="sm" onPress={() => onShowFullText(preview)}>

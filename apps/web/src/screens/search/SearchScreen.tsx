@@ -134,8 +134,7 @@ export function SearchScreen() {
 
   function titleOf(result: SearchResult): string {
     if (!result.snippet) return result.title;
-    const threadId = result.path.split('/').pop() ?? '';
-    return threadNames.get(`${result.workspaceId}:${decodeURIComponent(threadId)}`) ?? 'Message';
+    return threadNames.get(`${result.workspaceId}:${result.threadId}`) ?? 'Message';
   }
 
   return (

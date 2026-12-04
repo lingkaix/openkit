@@ -75,6 +75,7 @@ import {
   openDecisionsAfter,
   orderNeedsYou,
   scopeNeedsYou,
+  timelineItemElement,
   toNeedsYouRow,
 } from './timeline/needs-you';
 import { nowFromThread, nowStepFromDashboard } from './timeline/now';
@@ -152,14 +153,22 @@ function liveItemSignature(items: readonly ThreadItem[]): string {
     .join('\n');
 }
 
-/** Narrative previews plus Level-2 and plan previews the run read kept beside them. */
+/**
+ * Narrative previews plus Level-2 and plan previews the run read kept beside them.
+ * The first read wins when an anchored Level-2 window overlaps the narrative.
+ */
 function displayedPreviews(
   narrative: readonly TimelineItem[],
   plan: TimelineItem | null,
   level2Items: readonly TimelineItem[]
 ) {
   const planPreview = plan?.detail.kind === 'preview' ? [plan] : [];
-  return narrativePreviews([...narrative, ...level2Items, ...planPreview]);
+  const seen = new Set<string>();
+  return narrativePreviews([...narrative, ...level2Items, ...planPreview]).filter((preview) => {
+    if (seen.has(preview.id)) return false;
+    seen.add(preview.id);
+    return true;
+  });
 }
 
 function policyRows(items: readonly TimelineItem[] | undefined) {
@@ -868,7 +877,7 @@ export function ThreadStream({
     null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: rememberExpanded is recreated each render; openedAnchor records the one expand.
   useEffect(() => {
-    if (!anchoredItemId || historyLoading || feedItems.length === 0) return;
+    if (!anchoredItemId || historyLoading) return;
     const item = feedItems.find((candidate) => candidate.id === anchoredItemId);
     const sheetStep = Boolean(item && isStepItem(item) && lens !== 'full' && phone);
     if (itemLocated.current === anchoredItemId) {
@@ -922,7 +931,7 @@ export function ThreadStream({
     if (focused) {
       itemLocated.current = anchoredItemId;
       anchoredElement.current =
-        document.getElementById(`timeline-item-${anchoredItemId}`) ??
+        timelineItemElement(anchoredItemId) ??
         (item
           ? document.querySelector<HTMLElement>(
               `[data-timeline-entry="${CSS.escape(item.turnId)}"]`

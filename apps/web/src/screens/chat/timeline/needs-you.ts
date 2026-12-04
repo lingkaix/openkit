@@ -121,22 +121,28 @@ export function needsYouActivation(row: NeedsYouRow): NeedsYouActivation {
   return { type: 'none' };
 }
 
+/** The loaded complete row or bounded preview row for one exact Item. */
+export function timelineItemElement(itemId: string): HTMLElement | null {
+  const complete = document.getElementById(`timeline-item-${itemId}`);
+  if (complete instanceof HTMLElement) return complete;
+  return document.querySelector<HTMLElement>(`[data-preview="${CSS.escape(itemId)}"]`);
+}
+
 /** Scroll to the card and move focus to it. False when that card is not loaded. */
 export function focusTimelineItem(itemId: string): boolean {
-  return focusElement(`timeline-item-${itemId}`);
+  return focusElement(timelineItemElement(itemId));
 }
 
 /** Scroll to a Goal card. False when that card is not on the board. */
 export function focusGoalCard(cardId: string): boolean {
-  return focusElement(`goal-card-${cardId}`);
+  return focusElement(document.getElementById(`goal-card-${cardId}`));
 }
 
-function focusElement(id: string): boolean {
-  const element = document.getElementById(id);
+function focusElement(element: HTMLElement | null): boolean {
   if (!(element instanceof HTMLElement)) return false;
   element.scrollIntoView?.({ block: 'center' });
   element.focus();
-  return true;
+  return document.activeElement === element;
 }
 
 export interface AttentionWalkEntry<TItem> {
