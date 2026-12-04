@@ -942,7 +942,12 @@ function replayConversationCommand(
       resultKind: metadata.resultKind,
       status: metadata.status,
     };
-  } catch {
+  } catch (error) {
+    if (record.response.conversationMetadata?.resultKind === 'worker-turn')
+      throw taskCheckpointRecoveryRefusal(
+        error,
+        'The Chat command receipt does not match its durable Turn lineage.'
+      );
     throw new TurnStartValidationError(
       'recovery_required',
       record.response.conversationMetadata?.resultKind === 'knowledge-answer' &&
@@ -1136,11 +1141,10 @@ async function replayTaskModeCommand(
     }
 
     throw new Error('Task command does not name a current direct Task Turn.');
-  } catch {
-    throw new TurnStartValidationError(
-      'recovery_required',
-      'The Task command receipt does not match its durable owner lineage.',
-      409
+  } catch (error) {
+    throw taskCheckpointRecoveryRefusal(
+      error,
+      'The Task command receipt does not match its durable owner lineage.'
     );
   }
 }
@@ -1150,27 +1154,12 @@ async function replayTaskModeCommand(
  * @param input Existing exact checkpoint and product owners.
  * @throws TurnStartValidationError when retained owners contradict the recovery proof.
  */
-async function publishCheckpointNeverSubmittedFailure(input: {
-  readonly coreDb: CoreDb;
-  readonly store: FsStore;
-  readonly workspaceDb: WorkspaceDb;
-  readonly checkpoint: WorkerCheckpointRecord;
-}): Promise<void> {
-  try {
-    if (
-      !hasWorkerCheckpointNeverSubmittedProof(
-        input.coreDb,
-        input.store,
-        input.workspaceDb,
-        input.checkpoint
-      )
-    )
-      return;
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint contradicts its preparation proof.');
-  }
-  const turn = input.store.getTurnById(input.checkpoint.turnId);
-  const session = input.store.getAgentSession(input.checkpoint.workerSessionId!);
+async function publishCheckpointNeverSubmittedFailure(input: TaskCheckpointOwners): Promise<void> {
+  if (!hasTaskCheckpointNeverSubmittedProof(input)) return;
+  const { turn, session } = readTaskCheckpointProof(() => ({
+    turn: input.store.getTurnById(input.checkpoint.turnId),
+    session: input.store.getAgentSession(input.checkpoint.workerSessionId!),
+  }));
   await terminalizeGovernedWorkerTurn({
     store: input.store,
     turnId: turn.id,
@@ -1188,7 +1177,10 @@ async function publishCheckpointNeverSubmittedFailure(input: {
     input.store,
     input.workspaceDb,
     input.checkpoint
-  );
+  ).catch((error: unknown) => {
+    if (error instanceof ControlStoreWorkerError) throw error;
+    throw taskCheckpointRecoveryRefusal(error);
+  });
 }
 
 /** Exact command and retained owners for direct Task checkpoint recovery. */
@@ -1209,6 +1201,67 @@ type TaskCheckpointOwners = Pick<
   DirectTaskCheckpointRecoveryInput,
   'coreDb' | 'store' | 'workspaceDb' | 'checkpoint'
 >;
+
+/** Uses the same refusal for contradictory checkpoint reads in Boot and command replay. */
+function taskCheckpointRecoveryRefusal(
+  error: unknown,
+  message = 'The Task checkpoint has no complete recovery proof.'
+): TurnStartValidationError {
+  if (error instanceof TurnStartValidationError && error.code === 'recovery_required') return error;
+  const refusal = directTaskModeRecoveryError(
+    error instanceof OperationError && error.code === 'recovery_required' ? error.message : message
+  );
+  refusal.cause = error;
+  return refusal;
+}
+
+/** Keeps durable proof failures inside the checkpoint owner's typed boundary. */
+function readTaskCheckpointProof<Value>(read: () => Value): Value {
+  try {
+    return read();
+  } catch (error) {
+    throw taskCheckpointRecoveryRefusal(error);
+  }
+}
+
+/** Checks the exact accepted failed-start alternative without granting any write authority. */
+function hasTaskCheckpointNeverSubmittedProof(input: TaskCheckpointOwners): boolean {
+  const { coreDb, store, workspaceDb, checkpoint } = input;
+  return readTaskCheckpointProof(() =>
+    hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
+  );
+}
+
+/** Reads the exact retained terminal outcome under the typed checkpoint boundary. */
+function readTaskCheckpointStopReason(input: TaskCheckpointOwners): StopReason {
+  const { coreDb, store, workspaceDb, checkpoint } = input;
+  return readTaskCheckpointProof(() =>
+    recoverWorkerCheckpointStopReason(coreDb, store, workspaceDb, checkpoint)
+  );
+}
+
+/** Reuses Boot classification for closed restart checkpoints encountered by command replay. */
+async function recoverReplayWorkerCheckpoint(
+  owners: Omit<TaskCheckpointOwners, 'checkpoint'>,
+  lineage: Pick<WorkerCheckpointRecord, 'workspaceId' | 'threadId' | 'turnId'>
+): Promise<void> {
+  const { coreDb, workspaceDb } = owners;
+  const { workspaceId, threadId, turnId } = lineage;
+  const checkpoint = readTaskCheckpointProof(() =>
+    getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId)
+  );
+  if (!checkpoint) return;
+  const input = { ...owners, checkpoint };
+  if (
+    hasTaskCheckpointNeverSubmittedProof(input) ||
+    readTaskCheckpointProof(() =>
+      listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint).some(
+        (attempt) => attempt.terminalCause === 'restart-before-effects'
+      )
+    )
+  )
+    await classifyDirectTaskCheckpointAfterSchedulerRecovery(input);
+}
 
 type TaskCheckpointRepairResults = {
   projection: StartTaskModeResponse;
@@ -1245,11 +1298,13 @@ async function joinTaskCheckpointRepair<K extends keyof TaskCheckpointRepairResu
     return await active.result;
   }
   // A maintenance scan can hold a snapshot across an earlier checkpoint's asynchronous repair.
-  const current = getWorkerCheckpoint(
-    input.workspaceDb,
-    checkpoint.workspaceId,
-    checkpoint.threadId,
-    checkpoint.turnId
+  const current = readTaskCheckpointProof(() =>
+    getWorkerCheckpoint(
+      input.workspaceDb,
+      checkpoint.workspaceId,
+      checkpoint.threadId,
+      checkpoint.turnId
+    )
   );
   if (!isDeepStrictEqual(current, checkpoint))
     throw directTaskModeRecoveryError('The Task checkpoint changed before terminal repair.');
@@ -1346,7 +1401,6 @@ async function projectDirectTaskModeCheckpoint(
   await publishCheckpointNeverSubmittedFailure(input);
   const turn = input.store.getTurn(input.workspaceId, input.threadId, input.turnId);
 
-  let stopReason: StopReason;
   let stage = checkpoint.stage;
   let evidence = parseWorkerCheckpointEvidence(checkpoint.diagnosticsSummary);
   const currentEvidence = taskModeEvidenceForTurn(
@@ -1359,16 +1413,7 @@ async function projectDirectTaskModeCheckpoint(
   const recoveringAcceptedFinalStatus =
     stage === 'running_worker' && checkpoint.stopReason === null;
 
-  try {
-    stopReason = recoverWorkerCheckpointStopReason(
-      input.coreDb,
-      input.store,
-      input.workspaceDb,
-      checkpoint
-    );
-  } catch {
-    throw directTaskModeRecoveryError('The Task checkpoint has no complete worker closeout.');
-  }
+  const stopReason = readTaskCheckpointStopReason(input);
   if (recoveringAcceptedFinalStatus) {
     const contextAssembly = parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary);
     evidence = {
@@ -1434,11 +1479,30 @@ async function projectDirectTaskModeCheckpoint(
 /** Collects a proved terminal Task or observes that another collector already removed it. */
 async function collectProvenTaskCheckpoint(
   workspaceDb: WorkspaceDb,
-  input: Omit<ClearWorkerCheckpointAfterTerminalStateInput, 'skipRuntimeProvenance'>
+  input: Omit<
+    ClearWorkerCheckpointAfterTerminalStateInput,
+    'skipRuntimeProvenance' | 'verifyNeverSubmittedCommand'
+  >
 ): Promise<boolean> {
+  const { coreDb, store } = input;
   return (
-    (await clearWorkerCheckpointAfterTerminalState(workspaceDb, input)) ||
-    !getWorkerCheckpoint(workspaceDb, input.workspaceId, input.threadId, input.turnId)
+    (await clearWorkerCheckpointAfterTerminalState(workspaceDb, {
+      ...input,
+      ...(coreDb && store
+        ? {
+            verifyNeverSubmittedCommand: (checkpoint, attemptId) =>
+              readTaskCheckpointProof(() =>
+                requireOriginalWorkerAdmissionAudit(
+                  { coreDb, store, workspaceDb, checkpoint },
+                  attemptId
+                )
+              ),
+          }
+        : {}),
+    })) ||
+    !readTaskCheckpointProof(() =>
+      getWorkerCheckpoint(workspaceDb, input.workspaceId, input.threadId, input.turnId)
+    )
   );
 }
 
@@ -1452,6 +1516,22 @@ async function collectProvenTaskCheckpoint(
 export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
   input: TaskCheckpointOwners
 ): Promise<'complete' | 'live'> {
+  try {
+    return await classifyTaskCheckpoint(input);
+  } catch (error) {
+    // A posted writer supplies its own constraint and acknowledgement result.
+    if (
+      error instanceof ControlStoreWorkerError ||
+      (error instanceof AggregateError &&
+        error.errors.some((failure: unknown) => failure instanceof ControlStoreWorkerError))
+    )
+      throw error;
+    throw taskCheckpointRecoveryRefusal(error);
+  }
+}
+
+/** Joins one restart checkpoint to its retained command, Turn and execution owners. */
+async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'complete' | 'live'> {
   const { checkpoint } = input;
   const attempts = listSchedulerExecutionAttemptsForTurn(input.coreDb, {
     workspaceId: checkpoint.workspaceId,
@@ -1619,10 +1699,6 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
   if (!hasClosedDirectTaskGateReceipt(input.store, turn)) {
     throw directTaskModeRecoveryError('The closed Task Gate has no response command receipt.');
   }
-  if (needsOriginalReceipt && !hasOriginalTaskAdmissionAudit(input, admission.triggerActor))
-    throw directTaskModeRecoveryError(
-      'The boot Task has no exact original command receipt and Audit.'
-    );
   // The exact receipt and completed terminal proof allow collection by a peer.
   if (!recoveredCheckpoint) return 'complete';
   if (!receipt) {
@@ -1689,37 +1765,50 @@ export async function classifyDirectTaskCheckpointAfterSchedulerRecovery(
   return 'complete';
 }
 
-/** Proves the original direct Task admission tuple again after terminal recovery has yielded. */
-function hasOriginalTaskAdmissionAudit(input: TaskCheckpointOwners, actor: ActorRef): boolean {
-  const { workspaceId, threadId, turnId, requestId, requestInputHash } = input.checkpoint;
-  try {
-    const receipt = input.store.getCommandRequest(
-      'task.start',
-      requestId,
-      { actorId: actor.id, workspaceId, threadId },
-      input.workspaceDb
-    );
-    if (
-      receipt?.inputHash !== requestInputHash ||
-      receipt.response.kind !== 'turn' ||
-      receipt.response.id !== turnId
-    )
-      return false;
-    const rows = input.workspaceDb.sqlite
-      .prepare(`SELECT * FROM audit_events WHERE workspace_id=? AND thread_id=? AND turn_id=?
-        AND request_id=? AND category='command' AND action='task.start' LIMIT 2`)
-      .all(workspaceId, threadId, turnId, requestId);
-    if (rows.length !== 1) return false;
-    const audit = auditEventFromRow(rows[0]);
-    return (
-      audit.outcome === 'succeeded' &&
-      audit.resource === `turn:${turnId}` &&
-      audit.createdAt === receipt.createdAt &&
-      isDeepStrictEqual(audit.actor, actor)
-    );
-  } catch {
-    return false;
-  }
+/** Proves the original Task or conversation command and its receiving Turn's admission Audit. */
+function requireOriginalWorkerAdmissionAudit(input: TaskCheckpointOwners, attemptId: string): void {
+  const { checkpoint, coreDb, store, workspaceDb } = input;
+  const { workspaceId, threadId, turnId, requestId, requestInputHash } = checkpoint;
+  const { triggerActor: actor } = requireSchedulerExecutionAttemptAdmissionContext(
+    coreDb,
+    attemptId
+  );
+  const receipt =
+    turnId === directTaskModeTurnId(actor.id, workspaceId, threadId, requestId)
+      ? store.getCommandRequest(
+          'task.start',
+          requestId,
+          { actorId: actor.id, workspaceId, threadId },
+          workspaceDb
+        )
+      : findExactConversationWorkerOwnerReceipt(store, {
+          actorId: actor.id,
+          workspaceId,
+          receivingThreadId: threadId,
+          requestId,
+          requestInputHash,
+          turnId,
+        });
+  if (
+    receipt?.inputHash !== requestInputHash ||
+    receipt.response.kind !== 'turn' ||
+    receipt.response.id !== turnId
+  )
+    throw directTaskModeRecoveryError('The Task checkpoint has no exact original command receipt.');
+
+  // A selected Worker can receive the Turn in a different Thread from the receipt scope.
+  const rows = workspaceDb.sqlite
+    .prepare(`SELECT * FROM audit_events WHERE workspace_id=? AND thread_id=? AND turn_id=?
+      AND request_id=? AND category='command' AND action=? LIMIT 2`)
+    .all(workspaceId, threadId, turnId, requestId, receipt.command);
+  const audit = rows.length === 1 ? auditEventFromRow(rows[0]) : null;
+  if (
+    audit?.outcome !== 'succeeded' ||
+    audit.resource !== `turn:${turnId}` ||
+    audit.createdAt !== receipt.createdAt ||
+    !isDeepStrictEqual(audit.actor, actor)
+  )
+    throw directTaskModeRecoveryError('The Task checkpoint has no exact original admission Audit.');
 }
 
 /** Repairs the checkpoint and collects it after the exact conversation receipt is proved. */
@@ -1740,12 +1829,7 @@ async function classifyConversationWorkerCheckpoint(
     return 'live';
   }
   const conversationTurn = input.store.getTurnById(checkpoint.turnId);
-  const neverSubmitted = hasWorkerCheckpointNeverSubmittedProof(
-    input.coreDb,
-    input.store,
-    input.workspaceDb,
-    checkpoint
-  );
+  const neverSubmitted = hasTaskCheckpointNeverSubmittedProof(input);
   if (neverSubmitted) {
     const resultItem = conversationTurn.items.find(
       (item) => item.id === deriveEntityId('it', ['worker-result', conversationTurn.id])
@@ -1760,12 +1844,7 @@ async function classifyConversationWorkerCheckpoint(
       throw directTaskModeRecoveryError('The conversation Worker result is contradictory.');
     await publishCheckpointNeverSubmittedFailure(input);
   }
-  const stopReason = recoverWorkerCheckpointStopReason(
-    input.coreDb,
-    input.store,
-    input.workspaceDb,
-    checkpoint
-  );
+  const stopReason = readTaskCheckpointStopReason(input);
   if (neverSubmitted)
     await persistConversationWorkerResultItem(
       input.store,
@@ -4952,25 +5031,18 @@ export function createConversationService({
           const downstream = record.response.conversationMetadata?.downstream;
           if (coreDb && record.response.conversationMetadata?.resultKind === 'worker-turn') {
             const receivingWorkspaceId = record.response.conversationMetadata.receivingWorkspaceId;
-            const workerDb = repositoryWorkspaceDb(receivingWorkspaceId);
+            const workerDb = readTaskCheckpointProof(() =>
+              repositoryWorkspaceDb(receivingWorkspaceId)
+            );
             try {
-              const checkpoint = getWorkerCheckpoint(
-                workerDb,
-                receivingWorkspaceId,
-                record.response.conversationMetadata.receivingThreadId,
-                record.response.id
+              await recoverReplayWorkerCheckpoint(
+                { coreDb, store, workspaceDb: workerDb },
+                {
+                  workspaceId: receivingWorkspaceId,
+                  threadId: record.response.conversationMetadata.receivingThreadId,
+                  turnId: record.response.id,
+                }
               );
-              if (
-                checkpoint &&
-                hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workerDb, checkpoint)
-              ) {
-                await classifyDirectTaskCheckpointAfterSchedulerRecovery({
-                  coreDb,
-                  store,
-                  workspaceDb: workerDb,
-                  checkpoint,
-                });
-              }
             } finally {
               workerDb.sqlite.close();
             }
@@ -5959,13 +6031,17 @@ export function createTaskStartOperation({
      */
     async function closeoutTaskCommand(workspaceDb: WorkspaceDb): Promise<void> {
       const turnId = directTaskModeTurnId(actorId, workspaceId, threadId, taskInput.requestId);
-      const checkpoint = getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId);
+      const checkpoint = readTaskCheckpointProof(() =>
+        getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId)
+      );
       if (!checkpoint) return;
-      const receipt = store.getCommandRequest('task.start', taskInput.requestId, {
-        actorId,
-        workspaceId,
-        threadId,
-      });
+      const receipt = readTaskCheckpointProof(() =>
+        store.getCommandRequest('task.start', taskInput.requestId, {
+          actorId,
+          workspaceId,
+          threadId,
+        })
+      );
       if (
         !receipt ||
         receipt.inputHash !== requestInputHash ||
@@ -6321,20 +6397,12 @@ export function createTaskStartOperation({
             record.response.kind === 'turn' &&
             record.response.id === turnId
           ) {
-            const workspaceDb = repositoryWorkspaceDb(workspaceId);
+            const workspaceDb = readTaskCheckpointProof(() => repositoryWorkspaceDb(workspaceId));
             try {
-              const checkpoint = getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId);
-              if (
-                checkpoint &&
-                hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
-              ) {
-                await classifyDirectTaskCheckpointAfterSchedulerRecovery({
-                  coreDb,
-                  store,
-                  workspaceDb,
-                  checkpoint,
-                });
-              }
+              await recoverReplayWorkerCheckpoint(
+                { coreDb, store, workspaceDb },
+                { workspaceId, threadId, turnId }
+              );
             } finally {
               workspaceDb.sqlite.close();
             }
@@ -6355,24 +6423,23 @@ export function createTaskStartOperation({
                 } catch {
                   if (!coreDb || turn.status !== 'failed')
                     throw directTaskModeRecoveryError('The original Task worker closeout failed.');
-                  const workspaceDb = repositoryWorkspaceDb(workspaceId);
+                  const workspaceDb = readTaskCheckpointProof(() =>
+                    repositoryWorkspaceDb(workspaceId)
+                  );
                   try {
-                    const checkpoint = getWorkerCheckpoint(
-                      workspaceDb,
-                      workspaceId,
-                      threadId,
-                      turnId
+                    const checkpoint = readTaskCheckpointProof(() =>
+                      getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId)
                     );
                     // Only proved execution refusal may reach durable replay after this observer rejects; a started closeout retains its own failure.
                     if (
                       checkpoint?.stage !== 'running_worker' ||
                       checkpoint.stopReason !== null ||
-                      !hasWorkerCheckpointNeverSubmittedProof(
+                      !hasTaskCheckpointNeverSubmittedProof({
                         coreDb,
                         store,
                         workspaceDb,
-                        checkpoint
-                      )
+                        checkpoint,
+                      })
                     )
                       throw directTaskModeRecoveryError(
                         'The original Task worker closeout failed.'
@@ -6394,9 +6461,9 @@ export function createTaskStartOperation({
 
       resolveReceiptPublished();
       if (coreDb && !backgroundCloseout && !joinedCloseout) {
-        const workspaceDb = repositoryWorkspaceDb(workspaceId);
+        const workspaceDb = readTaskCheckpointProof(() => repositoryWorkspaceDb(workspaceId));
         try {
-          const turn = store.getTurnById(result.turn.id);
+          const turn = readTaskCheckpointProof(() => store.getTurnById(result.turn.id));
           if (
             turn.id === directTaskModeTurnId(actorId, workspaceId, threadId, taskInput.requestId) &&
             turn.status !== 'pending' &&
@@ -6416,11 +6483,13 @@ export function createTaskStartOperation({
             // A caller that joined an in-flight admission can reach this point without a replay receipt.
             const record =
               replayReceipt ??
-              store.getCommandRequest('task.start', taskInput.requestId, {
-                actorId,
-                workspaceId,
-                threadId,
-              });
+              readTaskCheckpointProof(() =>
+                store.getCommandRequest('task.start', taskInput.requestId, {
+                  actorId,
+                  workspaceId,
+                  threadId,
+                })
+              );
             if (
               !record ||
               record.inputHash !== requestInputHash ||
@@ -6457,27 +6526,22 @@ export function createTaskStartOperation({
       }
 
       if (coreDb) {
-        const workspaceDb = repositoryWorkspaceDb(workspaceId);
+        const workspaceDb = readTaskCheckpointProof(() => repositoryWorkspaceDb(workspaceId));
         let checkpoint: WorkerCheckpointRecord | null = null;
         try {
-          checkpoint = getWorkerCheckpoint(
-            workspaceDb,
-            workspaceId,
-            threadId,
-            directTaskModeTurnId(actorId, workspaceId, threadId, taskInput.requestId)
+          checkpoint = readTaskCheckpointProof(() =>
+            getWorkerCheckpoint(
+              workspaceDb,
+              workspaceId,
+              threadId,
+              directTaskModeTurnId(actorId, workspaceId, threadId, taskInput.requestId)
+            )
           );
         } finally {
           workspaceDb.sqlite.close();
         }
-        if (checkpoint?.requestId === taskInput.requestId) {
-          throw new TurnStartValidationError(
-            'recovery_required',
-            redactInternalAgentText(
-              publishedErrorMessage(error, error instanceof Error ? undefined : String(error))
-            ),
-            409
-          );
-        }
+        if (checkpoint?.requestId === taskInput.requestId)
+          throw taskCheckpointRecoveryRefusal(error);
       }
 
       console.error(

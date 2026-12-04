@@ -550,9 +550,15 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1227,
-          "lineEnd": 1227,
+          "lineStart": 1267,
+          "lineEnd": 1267,
           "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
+          "lineStart": 1806,
+          "lineEnd": 1806,
+          "name": "collects a cold conversation checkpoint only with its exact original admission Audit"
         }
       ]
     },

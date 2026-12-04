@@ -203,6 +203,11 @@ export interface ClearWorkerCheckpointAfterTerminalStateInput {
   readonly coreDb?: CoreDb;
   /** Original product store; supplied with Core only by the initiating checkpoint owner. */
   readonly store?: FsStore;
+  /** Rechecks the original command after closing a never-submitted Worker journal. */
+  readonly verifyNeverSubmittedCommand?: (
+    checkpoint: WorkerCheckpointRecord,
+    attemptId: string
+  ) => void;
 }
 
 /**
@@ -274,7 +279,9 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     !stagedInput ||
     stagedInput.originalInvocationId !== (admission.requestId ?? admission.queueEntryId)
   )
-    throw new Error('Never-submitted checkpoint has no exact original Workspace input.');
+    throw workerCheckpointProofRefusal(
+      'Never-submitted checkpoint has no exact original Workspace input.'
+    );
   const originalText = stagedInput.text;
   const preparation = JSON.parse(attempt.preparationInputJson);
   if (
@@ -322,7 +329,9 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary)?.contextDigest !==
       checkpoint.contextDigest
   )
-    throw new Error('Never-submitted checkpoint has contradictory input or product lineage.');
+    throw workerCheckpointProofRefusal(
+      'Never-submitted checkpoint has contradictory input or product lineage.'
+    );
   const native = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
     sqlite
       .transaction(() => {
@@ -492,7 +501,9 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     (session.status === 'failed' &&
       (session.updatedAt !== completedAt || (turn.error && session.message !== turn.error.message)))
   )
-    throw new Error('Never-submitted checkpoint has contradictory terminal publication.');
+    throw workerCheckpointProofRefusal(
+      'Never-submitted checkpoint has contradictory terminal publication.'
+    );
   return true;
 }
 
@@ -502,6 +513,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
  * @param store Original product owner and native journal writer.
  * @param db Original Workspace journal and immutable package owner.
  * @param checkpoint Exact accepted command checkpoint; never authorizes another execution.
+ * @returns The original restart attempt after the journal closes, when this path applies.
  * @throws Error for missing, extra, unknown or conflicting authority or obligations.
  */
 export async function cancelNeverAllocatedWorkerJournal(
@@ -509,7 +521,7 @@ export async function cancelNeverAllocatedWorkerJournal(
   store: FsStore,
   db: WorkspaceDb,
   checkpoint: WorkerCheckpointRecord
-): Promise<void> {
+): Promise<SchedulerExecutionAttemptRecord | undefined> {
   const attempt = listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint).find(
     (row) => !isSchedulerExecutionBusyRefusal(row)
   );
@@ -564,6 +576,7 @@ export async function cancelNeverAllocatedWorkerJournal(
   root = await reader.readExecution(ref);
   if (root.phase !== 'closed' || root.openSteps.length || root.exclusionRefs.length)
     throw new Error('Native no-allocation root remains unresolved.');
+  return attempt;
 }
 
 /**
@@ -633,24 +646,24 @@ export function recoverWorkerCheckpointStopReason(
   try {
     turn = store.getTurn(checkpoint.workspaceId, checkpoint.threadId, checkpoint.turnId);
   } catch {
-    throw new Error('Worker checkpoint is missing its Turn owner.');
+    throw workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.');
   }
   if (!checkpoint.workerSessionId || turn.agentSessionId !== checkpoint.workerSessionId) {
-    throw new Error('Worker checkpoint has no exact AgentSession owner.');
+    throw workerCheckpointProofRefusal('Worker checkpoint has no exact AgentSession owner.');
   }
 
   let agentSession: ReturnType<FsStore['getAgentSession']>;
   try {
     agentSession = store.getAgentSession(checkpoint.workerSessionId);
   } catch {
-    throw new Error('Worker checkpoint is missing its AgentSession.');
+    throw workerCheckpointProofRefusal('Worker checkpoint is missing its AgentSession.');
   }
   if (
     agentSession.workspaceId !== checkpoint.workspaceId ||
     agentSession.threadId !== checkpoint.threadId ||
     turn.agentId !== agentSession.agentId
   ) {
-    throw new Error('Worker AgentSession contradicts its checkpoint lineage.');
+    throw workerCheckpointProofRefusal('Worker AgentSession contradicts its checkpoint lineage.');
   }
 
   const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
@@ -660,20 +673,22 @@ export function recoverWorkerCheckpointStopReason(
   }).filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
   const attempt = attempts[0];
   if (attempts.length !== 1 || !attempt || attempt.agentSessionId !== checkpoint.workerSessionId) {
-    throw new Error('Worker checkpoint has no exact execution attempt.');
+    throw workerCheckpointProofRefusal('Worker checkpoint has no exact execution attempt.');
   }
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
   if (admission.requestId !== checkpoint.requestId) {
-    throw new Error('Worker scheduler admission contradicts its command owner.');
+    throw workerCheckpointProofRefusal('Worker scheduler admission contradicts its command owner.');
   }
 
   let stopReason = checkpoint.stopReason;
   if (stopReason && checkpoint.stage !== workerTurnStageForStopReason(stopReason)) {
-    throw new Error('Worker checkpoint contradicts its recorded StopReason.');
+    throw workerCheckpointProofRefusal('Worker checkpoint contradicts its recorded StopReason.');
   }
   if (attempt.inputRef || agentSession.environmentPackageSnapshotId) {
     if (!attempt.inputRef) {
-      throw new Error('Worker environment package contradicts its checkpoint lineage.');
+      throw workerCheckpointProofRefusal(
+        'Worker environment package contradicts its checkpoint lineage.'
+      );
     }
     let environmentPackage: ReturnType<typeof requireAgentEnvironmentPackageSnapshot>['snapshot'];
     try {
@@ -685,10 +700,11 @@ export function recoverWorkerCheckpointStopReason(
         checkpoint.workerSessionId,
         attempt.inputRef
       );
-      if (!record) throw new Error('Missing original worker environment package.');
+      if (!record)
+        throw workerCheckpointProofRefusal('Missing original worker environment package.');
       environmentPackage = record.snapshot;
     } catch {
-      throw new Error('Worker checkpoint is missing its environment package.');
+      throw workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.');
     }
     if (
       !isDeepStrictEqual(environmentPackage.scope.triggerActor, admission.triggerActor) ||
@@ -699,7 +715,9 @@ export function recoverWorkerCheckpointStopReason(
       environmentPackage.scope.requestId !== checkpoint.requestId ||
       attempt.inputRef !== environmentPackage.snapshotId
     ) {
-      throw new Error('Worker environment package contradicts its checkpoint lineage.');
+      throw workerCheckpointProofRefusal(
+        'Worker environment package contradicts its checkpoint lineage.'
+      );
     }
     // A closed attempt with an exact fence or a verified no-enqueue receipt proves release.
     // The product terminal event supplies the canonical StopReason.
@@ -708,7 +726,7 @@ export function recoverWorkerCheckpointStopReason(
       !(turn.status === 'failed' && hasWorkerCheckpointImageRefusalRelease(coreDb, attempt)) &&
       !hasWorkerCheckpointNeverSubmittedProof(coreDb, store, workspaceDb, checkpoint)
     )
-      throw new Error('Worker checkpoint has no complete execution closeout.');
+      throw workerCheckpointProofRefusal('Worker checkpoint has no complete execution closeout.');
   } else if (
     !stopReason ||
     checkpoint.stage === 'preparing' ||
@@ -718,7 +736,9 @@ export function recoverWorkerCheckpointStopReason(
     attempt.operationId !== null ||
     attempt.inputRef !== null
   ) {
-    throw new Error('Pre-effect worker checkpoint has no definite terminal closeout.');
+    throw workerCheckpointProofRefusal(
+      'Pre-effect worker checkpoint has no definite terminal closeout.'
+    );
   }
   const events = store.getTurnEvents(checkpoint.turnId);
   const terminalEvents = events.filter(
@@ -726,10 +746,10 @@ export function recoverWorkerCheckpointStopReason(
   );
   const terminalEvent = terminalEvents[0];
   if (terminalEvents.length !== 1 || terminalEvent?.data.type !== 'turn-completed')
-    throw new Error('Worker checkpoint has no exact product terminal event.');
+    throw workerCheckpointProofRefusal('Worker checkpoint has no exact product terminal event.');
   const productStopReason = terminalEvent.data.stopReason;
   if (stopReason && stopReason !== productStopReason)
-    throw new Error('Worker checkpoint contradicts its product terminal event.');
+    throw workerCheckpointProofRefusal('Worker checkpoint contradicts its product terminal event.');
   stopReason = productStopReason;
   if (
     terminalEvent.workspaceId !== checkpoint.workspaceId ||
@@ -741,11 +761,13 @@ export function recoverWorkerCheckpointStopReason(
     terminalEvent.data.turn.agentId !== turn.agentId ||
     !isDeepStrictEqual(terminalEvent.data.turn.triggerActor, turn.triggerActor)
   ) {
-    throw new Error('Worker product terminal event contradicts its checkpoint lineage.');
+    throw workerCheckpointProofRefusal(
+      'Worker product terminal event contradicts its checkpoint lineage.'
+    );
   }
 
   if (!stopReason) {
-    throw new Error('Worker checkpoint has no canonical StopReason.');
+    throw workerCheckpointProofRefusal('Worker checkpoint has no canonical StopReason.');
   }
 
   const closedApprovalGate = classifyClosedWorkerApprovalGate(store, turn);
@@ -757,7 +779,9 @@ export function recoverWorkerCheckpointStopReason(
     checkpoint.threadId
   );
   if (terminalEvent.requestId !== publicationRequestId) {
-    throw new Error('Worker product terminal event contradicts its command owner.');
+    throw workerCheckpointProofRefusal(
+      'Worker product terminal event contradicts its command owner.'
+    );
   }
   const expectedTurnStatus = closedApprovalGate
     ? closedApprovalGate.stopReason === 'aborted'
@@ -795,7 +819,9 @@ export function recoverWorkerCheckpointStopReason(
       (event) => event.sequence >= closeoutSequence && !sessionEvents.includes(event)
     )
   ) {
-    throw new Error('Worker AgentSession publication contradicts its checkpoint lineage.');
+    throw workerCheckpointProofRefusal(
+      'Worker AgentSession publication contradicts its checkpoint lineage.'
+    );
   }
   const sessionEvent = sessionEvents.at(-1);
   if (sessionEvent) {
@@ -812,7 +838,9 @@ export function recoverWorkerCheckpointStopReason(
       sessionEvent.data.agentSession.threadId !== checkpoint.threadId ||
       Date.parse(sessionEvent.data.agentSession.updatedAt) > Date.parse(sessionEvent.timestamp)
     ) {
-      throw new Error('Worker AgentSession publication contradicts its checkpoint lineage.');
+      throw workerCheckpointProofRefusal(
+        'Worker AgentSession publication contradicts its checkpoint lineage.'
+      );
     }
     const publishedSession = sessionEvent.data.agentSession;
     // The terminalization owner can lose the Session event write yet publish turn.completed.
@@ -835,12 +863,16 @@ export function recoverWorkerCheckpointStopReason(
       sessionEvent.sequence < terminalEvent.sequence &&
       Date.parse(sessionEvent.timestamp) <= Date.parse(terminalEvent.timestamp);
     if (!precedingPublication && !repairedPublication) {
-      throw new Error('Worker AgentSession publication contradicts its checkpoint lineage.');
+      throw workerCheckpointProofRefusal(
+        'Worker AgentSession publication contradicts its checkpoint lineage.'
+      );
     }
     const retained =
       !closedApprovalGate && Boolean(attempt.inputRef) && publishedSession.status === 'idle';
     if (publishedSession.status !== expectedAgentSessionStatus && !retained) {
-      throw new Error('Worker generic closeout contradicts its canonical StopReason.');
+      throw workerCheckpointProofRefusal(
+        'Worker generic closeout contradicts its canonical StopReason.'
+      );
     }
     expectedAgentSessionStatus = publishedSession.status;
     // Idle reclamation may close the binding after this Turn finished.
@@ -851,7 +883,9 @@ export function recoverWorkerCheckpointStopReason(
       Date.parse(agentSession.updatedAt) > Date.parse(terminalEvent.timestamp);
     if (closedLater) expectedAgentSessionStatus = 'closed';
     else if (agentSession.updatedAt !== publishedSession.updatedAt) {
-      throw new Error('Worker generic closeout contradicts its canonical StopReason.');
+      throw workerCheckpointProofRefusal(
+        'Worker generic closeout contradicts its canonical StopReason.'
+      );
     }
   }
   if (
@@ -863,9 +897,16 @@ export function recoverWorkerCheckpointStopReason(
     terminalEvents[0]?.data.type !== 'turn-completed' ||
     terminalEvents[0].data.stopReason !== stopReason
   ) {
-    throw new Error('Worker generic closeout contradicts its canonical StopReason.');
+    throw workerCheckpointProofRefusal(
+      'Worker generic closeout contradicts its canonical StopReason.'
+    );
   }
   return stopReason;
+}
+
+/** Carries an owned and bounded proof diagnostic to the checkpoint recovery boundary. */
+function workerCheckpointProofRefusal(message: string): OperationError {
+  return new OperationError('recovery_required', message, 409);
 }
 
 /**
@@ -1146,8 +1187,15 @@ export async function clearWorkerCheckpointAfterTerminalState(
     }
   }
 
-  if (input.coreDb && input.store)
-    await cancelNeverAllocatedWorkerJournal(input.coreDb, input.store, workspaceDb, checkpoint);
+  if (input.coreDb && input.store) {
+    const original = await cancelNeverAllocatedWorkerJournal(
+      input.coreDb,
+      input.store,
+      workspaceDb,
+      checkpoint
+    );
+    if (original) input.verifyNeverSubmittedCommand?.(checkpoint, original.attemptId);
+  }
   const removed = await getControlStoreWorkerClient().workspaceCapability(workspaceDb, {
     kind: 'checkpoint',
     input: { kind: 'clear-terminal', ...checkpoint },

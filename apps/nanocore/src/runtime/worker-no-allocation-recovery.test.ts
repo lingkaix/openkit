@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../app.js';
 import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -49,6 +50,7 @@ import {
 } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { conversationBody } from '../test-support/mode-entry-fixture.js';
 import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
@@ -57,6 +59,7 @@ import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
+import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
@@ -625,6 +628,7 @@ import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identit
 
 const {
   busySiblingFirst,
+  conversationPayload,
   cut,
   dataRoot,
   setup,
@@ -747,10 +751,10 @@ const app = createApp({
 });
 const response = await app.request(
   ...operationRequest(
-    'task.start',
+    conversationPayload ? 'conversation.submit' : 'task.start',
     { workspaceId, threadId },
     {
-      body: JSON.stringify({
+      body: conversationPayload ?? JSON.stringify({
         requestId,
         input: 'Start Task and stop at anchored preparation boundary.',
       }),
@@ -786,7 +790,11 @@ type Hp16Cut =
 /** Runs the rooted HP16 Task producer (cold or after a completed compatible resident Turn) and reopens owners. */
 async function stoppedAnchoredWorker(
   cut: Hp16Cut = 'anchor-ack',
-  options: { busySiblingFirst?: boolean; residentFirst?: boolean } = {}
+  options: {
+    busySiblingFirst?: boolean;
+    residentFirst?: boolean;
+    conversationTarget?: 'new-task-worker' | 'running-worker';
+  } = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-hp16-anchor-'));
   let coreDb = openCoreDb(dataRoot);
@@ -889,6 +897,16 @@ async function stoppedAnchoredWorker(
   const targetRequestId = options.residentFirst
     ? '0190f4c8-0000-7000-8000-000000000996'
     : requestId;
+  const conversationPayload = options.conversationTarget
+    ? conversationBody({
+        requestId: targetRequestId,
+        targetRef:
+          options.conversationTarget === 'running-worker'
+            ? `running-worker:${encodeURIComponent(DEMO_THREAD_ID)}:${encodeURIComponent(setup.manifest.id)}`
+            : 'new-task-worker',
+        input: 'Start Task and stop at anchored preparation boundary.',
+      })
+    : undefined;
   await shutdownTestStoreWorker();
   workspaceDb.sqlite.close();
   coreDb.sqlite.close();
@@ -900,6 +918,7 @@ async function stoppedAnchoredWorker(
     timeout: 60_000,
     input: JSON.stringify({
       busySiblingFirst: Boolean(options.busySiblingFirst),
+      conversationPayload,
       cut,
       dataRoot,
       setup,
@@ -976,7 +995,7 @@ async function stoppedAnchoredWorker(
       .all(originalRoot.id) as Array<{ id: string; state: string; control: string }>;
   const originalSteps = steps();
   const checkpoint = () =>
-    getWorkerCheckpoint(workspaceDb, DEMO_WORKSPACE_ID, DEMO_THREAD_ID, turnId);
+    getWorkerCheckpoint(workspaceDb, DEMO_WORKSPACE_ID, originalAttempt.threadId, turnId);
   const backendSession = (id = attemptId) =>
     readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, id));
   const rawBackendRow = (id = attemptId) =>
@@ -1164,6 +1183,27 @@ async function stoppedAnchoredWorker(
       recoveryInput,
       backendSpies,
       classifyCheckpoint,
+      replayConversation() {
+        const app = createApp({
+          coreDb,
+          dataRoot,
+          store,
+          turnExecutor: runtime.turnExecutor,
+          localUserId: FIXTURE_LOCAL_USER_ID,
+          nanoHostStorage,
+          agentManifests: [setup.manifest],
+          gatewayConfig,
+          providerRegistry,
+          openKitConfig: { defaults: { defaultAgentId: setup.manifest.id } },
+        });
+        return app.request(
+          ...operationRequest(
+            'conversation.submit',
+            { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID },
+            { body: conversationPayload }
+          )
+        );
+      },
       async runBootAndMaintenance(hooks?: {
         afterBootScheduler?: () => Promise<void>;
         beforeCheckpoint?: () => Promise<void>;
@@ -1721,6 +1761,82 @@ describe('HP16 unused Worker preparation anchor recovery', () => {
       expect.objectContaining({ state: 'intent' }),
       expect.objectContaining({ state: 'intent' }),
     ]);
+    f.assertZeroHostEffects(boot.backendSpies);
+  }, 120_000);
+});
+
+describe('HP16 conversation checkpoint review regressions', () => {
+  it('returns a typed recovery refusal when replaying a warm resident Worker at the anchor cut', async () => {
+    const f = await stoppedAnchoredWorker('anchor-ack', {
+      residentFirst: true,
+      conversationTarget: 'running-worker',
+    });
+    const boot = f.buildProductionRecovery();
+    await expect(boot.runBootAndMaintenance()).rejects.toThrow();
+    expect(f.backendSession()?.state).toBe('cleaned');
+    expect(f.checkpoint()).not.toBeNull();
+
+    const replay = await boot.replayConversation();
+    expect(replay.status).toBe(409);
+    await expect(replay.json()).resolves.toMatchObject({ code: 'recovery_required' });
+    expect(f.checkpoint()).not.toBeNull();
+    f.assertZeroHostEffects(boot.backendSpies);
+  }, 120_000);
+
+  it('classifies a cold conversation with a retained route as a typed Boot hold', async () => {
+    const f = await stoppedAnchoredWorker('anchor-ack', { conversationTarget: 'new-task-worker' });
+    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+      sqlite
+        .prepare(
+          'UPDATE worker_backend_sessions SET worker_route_binding_json=? WHERE attempt_id=?'
+        )
+        .run(JSON.stringify({ version: 1, boundAt: '2026-10-18T00:00:00.000Z' }), f.attemptId)
+    );
+    const boot = f.buildProductionRecovery();
+    await expect(boot.runBootAndMaintenance()).rejects.toMatchObject({
+      name: TurnStartValidationError.name,
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(f.backendSession()?.state).toBe('materializing');
+    expect(f.checkpoint()).not.toBeNull();
+    f.assertZeroHostEffects(boot.backendSpies);
+  }, 120_000);
+
+  it('collects a cold conversation checkpoint only with its exact original admission Audit', async () => {
+    const f = await stoppedAnchoredWorker('anchor-ack', { conversationTarget: 'new-task-worker' });
+    const returned = f.workspaceDb.sqlite
+      .prepare(
+        "DELETE FROM audit_events WHERE request_id=? AND action='conversation.submit' RETURNING *"
+      )
+      .all(f.targetRequestId) as Record<string, string | number | null>[];
+    expect(returned).toHaveLength(1);
+    const audit = returned[0]!;
+    const boot = f.buildProductionRecovery();
+    await expect(boot.runBootAndMaintenance()).rejects.toMatchObject({
+      name: TurnStartValidationError.name,
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(f.checkpoint()).not.toBeNull();
+    expect(f.backendSession()?.state).toBe('cleaned');
+
+    const fields = Object.keys(audit);
+    const restore = f.workspaceDb.sqlite.prepare(
+      `INSERT INTO audit_events (${fields.join(',')}) VALUES (${fields.map(() => '?').join(',')})`
+    );
+    restore.run(...fields.map((field) => (field === 'resource' ? 'turn:other' : audit[field])));
+    await expect(boot.classifyCheckpoint()).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(f.checkpoint()).not.toBeNull();
+
+    f.workspaceDb.sqlite
+      .prepare('UPDATE audit_events SET resource=? WHERE audit_event_id=?')
+      .run(audit.resource, audit.audit_event_id);
+    await expect(boot.classifyCheckpoint()).resolves.toBe('complete');
+    expect(f.checkpoint()).toBeNull();
     f.assertZeroHostEffects(boot.backendSpies);
   }, 120_000);
 });
