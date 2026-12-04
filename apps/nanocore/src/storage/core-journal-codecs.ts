@@ -2,6 +2,7 @@ import {
   ActorRefSchema,
   AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
+  NanoHostPhysicalEpochSchema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -141,7 +142,7 @@ export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObje
   agentSessionId: AgentSessionIdSchema,
   inputRef: text,
   bindingRef: text,
-  target: imageTarget.extend({ physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/) }),
+  target: imageTarget.extend({ physicalEpoch: NanoHostPhysicalEpochSchema }),
   observedAt: z.iso.datetime().optional(),
 });
 
@@ -159,7 +160,7 @@ export const ControlNanoHostFirstSubmissionInputSchema = z
         runtimeTargetId: text,
         identityId: text,
         deploymentId: text,
-        physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+        physicalEpoch: NanoHostPhysicalEpochSchema,
         connectionGeneration: z.number().int().positive().safe(),
       })
       .strict(),
@@ -399,7 +400,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
           identityId: text,
           deploymentId: text,
           connectionGeneration: z.number().int().positive().safe(),
-          physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/u),
+          physicalEpoch: NanoHostPhysicalEpochSchema,
         })
         .strict(),
     })

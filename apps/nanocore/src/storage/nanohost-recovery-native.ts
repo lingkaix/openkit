@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, readRetainedV1 } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -1252,7 +1252,7 @@ export function verifyNanoHostPreparationCleanupPlacement(
     target.freshEmpty &&
     target.predecessorFenced &&
     target.physicalEpoch !== null &&
-    /^[a-f0-9]{64}$/.test(target.physicalEpoch) &&
+    isEntityId('hepoch', target.physicalEpoch) &&
     includesCleanupPlacement(lease, session, receipt, target)
   );
 }
@@ -1276,7 +1276,7 @@ export function readNanoHostPhysicalCleanupReceipt(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.deploymentId !== session.deploymentId ||
     !isDeepStrictEqual(target, expectedTarget)
   )
@@ -1548,7 +1548,7 @@ export function applyNanoHostRecoveryMutation(
       !target.freshEmpty ||
       !target.predecessorFenced ||
       !target.physicalEpoch ||
-      !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+      !isEntityId('hepoch', target.physicalEpoch) ||
       target.deploymentId !== session.deploymentId ||
       attempt.phase === 'open' ||
       !includesOriginalCleanupGeneration(input.lease, session, {

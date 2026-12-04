@@ -174,7 +174,7 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
 
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41
 /// canonical ASCII identity bytes precede truncation to the first 80 bits.
-fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
+pub(crate) fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
     if !canonical_v7(incarnation, "sbxi_") {
         return Err(AddressError::Conflict);
     }
@@ -196,8 +196,8 @@ fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
     Ok(name)
 }
 
-/// Protocol Identifiers And Enums, typed runtime identities.
-fn canonical_v7(value: &str, prefix: &str) -> bool {
+/// Checks the exact protocol grammar of one typed UUIDv7 runtime identity.
+pub(crate) fn canonical_v7(value: &str, prefix: &str) -> bool {
     let Some(uuid) = value.strip_prefix(prefix).map(str::as_bytes) else {
         return false;
     };

@@ -1,6 +1,6 @@
 /** Native backend-session records and Core attempt-bound operations. */
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -311,7 +311,7 @@ export function recordWorkerBackendSessionMaterializing(
       runtimeTarget.ready !== 1 ||
       runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(runtimeTarget.physicalEpoch)
+      !isEntityId('hepoch', runtimeTarget.physicalEpoch)
     ) {
       throw new BackendSessionRefusal(
         'Worker backend materialization requires current physical Epoch authority.'

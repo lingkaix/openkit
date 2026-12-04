@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import type {
   NanoHostEffectOperation,
   NanoHostSessionEffectRequest,
@@ -31,6 +31,11 @@ export function createNanoHostEffectRequest(
           leaseId: attemptId,
           packageSnapshotId: identity.packageSnapshotId,
           ...carriedInput,
+          ...(operation === 'bridge.close' || operation === 'sandbox.delete'
+            ? {
+                incarnationId: nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId),
+              }
+            : {}),
         };
   // Request lineage is retained; credential integrity and comparison material
   // stays in private carriage and must not become a secret fingerprint.
@@ -105,10 +110,53 @@ export function stableNanoHostEffectJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/** Recovers the embedded physical Sandbox identity from one backend attempt identity. */
-export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
-  if (!/^nh-[0-9a-f]{16}-[0-9a-f]{16}$/.test(backendSessionId)) {
+/**
+ * Reads the full Sandbox incarnation retained in the original Native backend binding.
+ * The suffix distinguishes per-package sessions that use the same physical Sandbox.
+ */
+export function nanoHostIncarnationIdFromBackendSessionId(backendSessionId: string): string {
+  const separator = backendSessionId.lastIndexOf('-');
+  const incarnationId = backendSessionId.slice(0, separator);
+  if (
+    !isEntityId('sbxi', incarnationId) ||
+    !/^[0-9a-f]{16}$/.test(backendSessionId.slice(separator + 1))
+  )
     throw new Error('NanoHost backend session identity is invalid.');
+  return incarnationId;
+}
+
+/** Produces the per-package attempt identity for one admitted Sandbox incarnation. */
+export function nanoHostBackendSessionId(incarnationId: string, packageSnapshotId: string): string {
+  if (!isEntityId('sbxi', incarnationId))
+    throw new Error('NanoHost Sandbox incarnation identity is invalid.');
+  const suffix = createHash('sha256').update(packageSnapshotId).digest('hex').slice(0, 16);
+  return `${incarnationId}-${suffix}`;
+}
+
+/** Projects the OpenShell v1 locator from a full incarnation. The locator confers no authority. */
+export function nanoHostSandboxId(incarnationId: string): string {
+  if (!isEntityId('sbxi', incarnationId))
+    throw new Error('NanoHost Sandbox incarnation identity is invalid.');
+  const hash = createHash('sha256')
+    .update('openkit/openshell-sandbox-name/v1\0')
+    .update(incarnationId)
+    .digest();
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  let name = 'nh-';
+  let group = 0;
+  let bits = 0;
+  for (const byte of hash.subarray(0, 10)) {
+    group = (group << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      name += alphabet[(group >>> bits) & 31];
+    }
   }
-  return backendSessionId.slice(0, 19);
+  return name;
+}
+
+/** Projects the provider locator of the original incarnation retained by this backend attempt. */
+export function nanoHostSandboxIdFromBackendSessionId(backendSessionId: string): string {
+  return nanoHostSandboxId(nanoHostIncarnationIdFromBackendSessionId(backendSessionId));
 }

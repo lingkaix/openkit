@@ -131,6 +131,12 @@ export const InvitationIdSchema = z.string().regex(entityIdPattern('inv'));
 /** Canonical dep entity identity at a boundary that names its kind. */
 export const DeploymentIdSchema = z.string().regex(entityIdPattern('dep'));
 
+/** Full authority-bearing identity of one NanoHost physical Epoch. */
+export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hepoch'));
+
+/** Full authority-bearing identity of one Sandbox incarnation. */
+export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
+
 /** Canonical ks entity identity at a boundary that names its kind. */
 export const KnowledgeSourceIdSchema = z.string().regex(entityIdPattern('ks'));
 

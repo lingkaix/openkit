@@ -11,7 +11,7 @@ import {
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from '@openkit/app-api-schemas';
-import { RequestIdSchema } from '@openkit/protocol';
+import { isEntityId, RequestIdSchema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { listServerAuditEvents } from './audit-events.js';
 import { requireCurrentDeploymentAdmin } from './auth/access-token-store.js';
@@ -462,7 +462,7 @@ function readRefusalJournalFence(
     target.allocationRef !== bindingRef ||
     fence.control.physicalFenceRefs.length !== 1 ||
     !epoch ||
-    !/^[a-f0-9]{64}$/u.test(epoch) ||
+    !isEntityId('hepoch', epoch) ||
     fence.control.authorityRefs.length !== 1 ||
     !sandboxRuntimeId ||
     sandboxRuntimeId.length > 512 ||

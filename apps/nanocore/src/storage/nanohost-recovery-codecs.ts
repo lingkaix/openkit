@@ -1,4 +1,4 @@
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { NanoHostPhysicalEpochSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Millisecond precision for retained NanoHost recovery evidence. */
@@ -10,7 +10,7 @@ export const NanoHostCleanupOccurrenceSchema = z.strictObject({
   identityId: z.string().min(1),
   deploymentId: z.string().min(1),
   connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   firstOperation: z.enum(['bridge.close', 'sandbox.delete']),
   firstRequestId: z.string().regex(/^[a-f0-9]{64}$/),
   deleteRequestId: z.string().regex(/^[a-f0-9]{64}$/),
@@ -34,7 +34,7 @@ export type NanoHostUnenqueuedTurnStart = z.output<typeof NanoHostUnenqueuedTurn
 /** Physical cleanup evidence shared by claimed and cleanup-only recovery. */
 export const nanoHostPhysicalCleanupSchema = z.strictObject({
   connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   observedAt: nanoHostRecoveryClockSchema,
 });
 

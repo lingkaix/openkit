@@ -7,6 +7,7 @@ import {
   ActorRefSchema,
   isEntityId,
   KernelAuditEventSchema,
+  NanoHostPhysicalEpochSchema,
   PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   PolicyResourceV1Schema,
@@ -2050,7 +2051,7 @@ export const HarnessLoginContextSchema = z
     leaseId: z.string().min(1).max(512),
     turnSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   })
   .strict();
@@ -2082,7 +2083,7 @@ export const HarnessLoginRemovalSchema = z
     agentSessionRuntimeBindingId: z.string().min(1).max(512),
     harnessInstanceId: z.string().min(1).max(512),
     runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: z.string().regex(/^[0-9a-f]{64}$/),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
     connectionGeneration: z.number().int().positive().safe(),
     deadline: z.iso.datetime({ precision: 3 }),
     operationId: z.string().regex(/^[0-9a-f]{64}$/),

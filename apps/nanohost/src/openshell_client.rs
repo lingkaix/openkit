@@ -307,6 +307,11 @@ impl LifecycleEffectRequest {
         &self.request_id
     }
 
+    /// Returns the original attempt lineage admitted for this request.
+    pub(crate) fn attempt_lineage(&self) -> &str {
+        &self.authority_id
+    }
+
     /// Returns the exact sandbox identity.
     pub fn sandbox_id(&self) -> &str {
         &self.sandbox_id

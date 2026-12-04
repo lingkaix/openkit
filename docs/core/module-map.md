@@ -36,6 +36,8 @@ This document does not own product behavior, object lifecycle, wire contracts, s
 The JSON uses the object-map row names exactly rather than the shorter conceptual C1 nouns. N1-N12 are current non-kernel product-area projections derived from the existing top-level source layout; they are not target deep modules.
 M5 supplies Create lookup selection, receipt consumption and retirement proof through its existing journal and recovery owners. M4 owns attempt and backend-session facts. M6 owns the exact Volume generation and storage transition. M7 carries the lookup and pins the store on the RuntimeTarget. M8 owns receipt file admission, settlement and retirement. M9 exercises the fixed Create carriage with an in-memory Host peer.
 
+M6 selects a fresh or admitted Sandbox incarnation before effects. M4 persists that selection in the existing backend session. M5 correlates the original Create. M7 verifies incarnation and Epoch scope at carriage, and M8 holds the original reservation and stamps the provider labels.
+
 ## Public Entry Points
 
 The JSON projection lists each entry-point name, kind, path, and line. The checker validates that each cited file exists and that each cited line is inside that file. A file containing one listed public entry point is treated as a public entry-point file for dependency counting.

@@ -497,6 +497,12 @@ fn execute_create_command(
     };
     let parsed = (|| {
         let sandbox_id = required("sandboxId")?;
+        let incarnation_id = required("incarnationId")?;
+        if openshell_address::sandbox_name(incarnation_id).as_deref() != Ok(sandbox_id)
+            || command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch())
+        {
+            return Err("sandbox Create scope invalid");
+        }
         let image_digest = required("imageDigest")?;
         let request = LifecycleEffectRequest::new(
             &command.request_id,
@@ -522,6 +528,7 @@ fn execute_create_command(
         }
         Ok((
             sandbox_id,
+            incarnation_id,
             image_digest,
             request,
             spec,
@@ -530,18 +537,34 @@ fn execute_create_command(
             storage,
         ))
     })();
-    let Ok((sandbox_id, image_digest, request, spec, credentials, policy, storage)) = parsed else {
+    let Ok((
+        sandbox_id,
+        incarnation_id,
+        image_digest,
+        request,
+        mut spec,
+        credentials,
+        policy,
+        storage,
+    )) = parsed
+    else {
         return Ok(create_failure(StorageEvidence::NotTouched, None));
     };
-    if !coordinator.has_no_current_sandbox() {
-        return Err("sandbox Create availability unproved");
+    if coordinator
+        .reserve_incarnation(incarnation_id, &request, &storage, &mut spec.labels)
+        .is_err()
+    {
+        return Ok(create_failure(StorageEvidence::NotTouched, None));
     }
     let mut mounts = match coordinator.prepare_storage(sandbox_id, image_digest, &storage) {
         Ok(mounts) => mounts,
         Err("persistent storage seed cleanup uncertain") => {
             return Err("persistent storage seed cleanup uncertain");
         }
-        Err(_) => return Ok(inspect_create_failure(coordinator, &storage)),
+        Err(_) => {
+            coordinator.retire_unmaterialized_incarnation(&request);
+            return Ok(inspect_create_failure(coordinator, &storage));
+        }
     };
     if coordinator
         .prepare_credentials(sandbox_id, image_digest, credentials, &mut mounts)
@@ -553,11 +576,13 @@ fn execute_create_command(
         {
             return Ok(create_failure(StorageEvidence::Unusable, None));
         }
+        coordinator.retire_unmaterialized_incarnation(&request);
         return Ok(inspect_create_failure(coordinator, &storage));
     }
     match coordinator.execute_lifecycle_effect(&request, Some(spec), Some(policy), mounts, None) {
         Ok(_) => {}
         Err(environment_provider::LifecycleEffectError::CreateCleanupProved) => {
+            coordinator.retire_unmaterialized_incarnation(&request);
             return Ok(inspect_create_failure(coordinator, &storage));
         }
         Err(environment_provider::LifecycleEffectError::Epoch(_)) => {
@@ -628,13 +653,23 @@ fn execute_effect_command(
             let outcome = execute_create_command(coordinator, command)?;
             Ok(ExecutedEffectResult::Create(outcome))
         }
-        RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
+        RuntimeEffectKind::DeleteSandbox => {
+            // Gateway deletion cannot qualify same-Epoch physical stop. Keep the original reserved.
+            Err("sandbox stop remains pending")
+        }
+        RuntimeEffectKind::CloseBridge => {
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
             let sandbox_id = string("sandboxId")?;
-            let kind = if command.kind == RuntimeEffectKind::DeleteSandbox {
-                LifecycleEffectKind::DeleteSandbox
-            } else {
-                LifecycleEffectKind::CloseBridge
-            };
+            if coordinator.incarnation_bridge_subject(incarnation_id, generation) != Ok(sandbox_id)
+            {
+                return Ok(ExecutedEffectResult::Json(
+                    serde_json::json!({"failureCode": "effect_failed"}),
+                ));
+            }
+            let kind = LifecycleEffectKind::CloseBridge;
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 string("leaseId")?,
@@ -653,10 +688,14 @@ fn execute_effect_command(
         RuntimeEffectKind::OpenBridge => {
             let sandbox_integration_binding_ref =
                 string("sandboxIntegrationBindingRef")?.to_string();
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
             let sandbox_id = coordinator
-                .current_sandbox_name()
-                .map_err(|_| "bridge.open has no current Sandbox")?
-                .to_string();
+                .incarnation_bridge_subject(incarnation_id, generation)
+                .map_err(|_| "bridge.open binding conflicts with the original Sandbox")?
+                .to_owned();
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 &sandbox_integration_binding_ref,

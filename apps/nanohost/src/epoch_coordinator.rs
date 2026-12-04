@@ -176,6 +176,22 @@ fn compose_epoch_name(discriminator: &[u8; 16]) -> String {
     format!("epoch-{discriminator}")
 }
 
+/// Adds the RFC 9562 timestamp, version and variant to one fresh random discriminator.
+fn epoch_uuid_v7(mut bytes: [u8; 16], now: SystemTime) -> io::Result<[u8; 16]> {
+    let milliseconds = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis())
+        .filter(|time| *time <= 0xffff_ffff_ffff)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Epoch timestamp out of range")
+        })?;
+    bytes[..6].copy_from_slice(&(milliseconds as u64).to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(bytes)
+}
+
 /// Runtime backend accepted by NanoHost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeBackend {
@@ -324,6 +340,7 @@ impl EpochMemberSpec {
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct EpochPlan {
     epoch_name: String,
+    physical_epoch: String,
     epoch_root: PathBuf,
     run_root: PathBuf,
     containerd_socket: PathBuf,
@@ -349,8 +366,17 @@ impl EpochPlan {
         gateway: &Path,
         nameservers: &[Ipv4Addr],
     ) -> io::Result<Self> {
-        let discriminator = fresh_epoch_discriminator()?;
+        let discriminator = epoch_uuid_v7(fresh_epoch_discriminator()?, SystemTime::now())?;
         let epoch_name = compose_epoch_name(&discriminator);
+        let hex = &epoch_name["epoch-".len()..];
+        let physical_epoch = format!(
+            "hepoch_{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
         let epoch_root = state_root.join(&epoch_name);
         let run_root = run_root.join(&epoch_name);
         let containerd_socket = run_root.join("containerd.sock");
@@ -462,6 +488,7 @@ impl EpochPlan {
         ];
         Ok(Self {
             epoch_name,
+            physical_epoch,
             epoch_root,
             run_root,
             containerd_socket,
@@ -529,9 +556,9 @@ impl EpochPlan {
     }
 }
 
-/// Derives the private physical-incarnation witness from one fresh epoch name.
+/// Returns the identity allocated once for this physical Epoch.
 pub(crate) fn physical_epoch_for_plan(plan: &EpochPlan) -> String {
-    format!("{:x}", Sha256::digest(plan.epoch_name.as_bytes()))
+    plan.physical_epoch.clone()
 }
 
 /// Closed certainty-loss points retained for an accepted sandbox create.
@@ -1362,6 +1389,7 @@ pub struct EpochCoordinator {
     bridge: Option<OpenSandboxBridge>,
     route_projection: OuterRouteProjection,
     current_sandbox: Option<SandboxRef>,
+    admitted_incarnation: Option<SandboxIncarnation>,
     worker_bootstrap_monitor: Option<WorkerBootstrapMonitor>,
     #[cfg(test)]
     collection_scan_root: PathBuf,
@@ -1376,6 +1404,14 @@ pub struct EpochCoordinator {
     /// Substitutes immutable Docker image observations while retaining real attachment operations.
     #[cfg(test)]
     pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
+}
+
+/// One Epoch-local original reservation, held even when the provider reply is lost.
+struct SandboxIncarnation {
+    id: String,
+    original_request: String,
+    attempt: String,
+    storage: StorageAttachmentRequest,
 }
 
 /// Wakes the outer session when the member monitor has decided to fence.
@@ -2370,6 +2406,7 @@ impl EpochCoordinator {
             bridge: None,
             route_projection: OuterRouteProjection::new(),
             current_sandbox: None,
+            admitted_incarnation: None,
             worker_bootstrap_monitor: None,
             #[cfg(test)]
             collection_scan_root: PathBuf::from(crate::workspace_collect::WORKSPACE_SCAN_ROOT),
@@ -2421,6 +2458,89 @@ impl EpochCoordinator {
     /// Returns the epoch-retained outer route projection for successor rebinding.
     pub fn outer_route_projection(&self) -> OuterRouteProjection {
         self.route_projection.clone()
+    }
+
+    /// Reserves the original incarnation before the first attachment or provider effect.
+    pub(crate) fn reserve_incarnation(
+        &mut self,
+        id: &str,
+        request: &LifecycleEffectRequest,
+        storage: &StorageAttachmentRequest,
+        labels: &mut std::collections::HashMap<String, String>,
+    ) -> Result<(), crate::openshell_address::AddressError> {
+        use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
+
+        if self.admitted_incarnation.is_some() || self.current_sandbox.is_some() {
+            return Err(AddressError::Conflict);
+        }
+        let scope = ProviderScope {
+            gateway: "epoch-local",
+            workspace: "default",
+            host_epoch: &self.physical_epoch,
+        };
+        let mut rows = [IncarnationRow {
+            scope,
+            incarnation: id,
+            mapping_version: 1,
+            create_intent: request.request_id(),
+            native_id: None,
+            attachment_generation: storage.attachment_generation,
+            stopped: false,
+        }];
+        let address = BoundAddress::from_rows(scope, &mut rows, id)?;
+        if address.name() != request.sandbox_id() {
+            return Err(AddressError::Conflict);
+        }
+        address.create_labels(request.request_id(), labels)?;
+        self.admitted_incarnation = Some(SandboxIncarnation {
+            id: id.to_owned(),
+            original_request: request.request_id().to_owned(),
+            attempt: request.attempt_lineage().to_owned(),
+            storage: storage.clone(),
+        });
+        Ok(())
+    }
+
+    /// Unwinds only the original admission after a definite no-Sandbox result.
+    pub(crate) fn retire_unmaterialized_incarnation(&mut self, request: &LifecycleEffectRequest) {
+        if self.current_sandbox.is_none()
+            && self
+                .admitted_incarnation
+                .as_ref()
+                .is_some_and(|incarnation| {
+                    incarnation.original_request == request.request_id()
+                        && incarnation.attempt == request.attempt_lineage()
+                })
+        {
+            self.admitted_incarnation = None;
+        }
+    }
+
+    /// Resolves a bridge command only for its original incarnation and attachment generation.
+    pub(crate) fn incarnation_bridge_subject(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Result<&str, crate::openshell_address::AddressError> {
+        use crate::openshell_address::{AddressError, EPOCH_LABEL, INCARNATION_LABEL};
+
+        let incarnation = self
+            .admitted_incarnation
+            .as_ref()
+            .ok_or(AddressError::Conflict)?;
+        let sandbox = self
+            .current_sandbox
+            .as_ref()
+            .ok_or(AddressError::Conflict)?;
+        if incarnation.id != id
+            || incarnation.storage.attachment_generation != generation
+            || sandbox.labels.get(INCARNATION_LABEL).map(String::as_str) != Some(id)
+            || sandbox.labels.get(EPOCH_LABEL).map(String::as_str) != Some(&self.physical_epoch)
+            || sandbox.id.is_empty()
+        {
+            return Err(AddressError::Conflict);
+        }
+        Ok(&sandbox.name)
     }
 
     /// Returns the exact current ready Sandbox name for static bridge composition.
@@ -2487,7 +2607,7 @@ impl EpochCoordinator {
                 renewed_writer_proof: None,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
-                physical_epoch: "a".repeat(64),
+                physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),
                 startup_context: opentelemetry::trace::SpanContext::empty_context(),
                 run_root: root.join("epoch"),
                 epoch_root: root.to_path_buf(),
@@ -2495,6 +2615,7 @@ impl EpochCoordinator {
                 bridge: None,
                 route_projection: OuterRouteProjection::new(),
                 current_sandbox: None,
+                admitted_incarnation: None,
                 worker_bootstrap_monitor: None,
                 collection_scan_root: root.join("scans"),
                 collection_test_sandbox: Some("sandbox-one".into()),
@@ -6556,16 +6677,18 @@ mod tests {
             .and_then(std::ffi::OsStr::to_str)
             .expect("ASCII epoch name");
         assert_eq!(first.run_root().file_name(), first.epoch_root().file_name());
-        assert_eq!(
-            first_physical_epoch,
-            format!("{:x}", Sha256::digest(epoch_name.as_bytes()))
-        );
+        assert!(crate::nanocore_session::is_physical_epoch(
+            &first_physical_epoch
+        ));
         assert_eq!(first_physical_epoch, physical_epoch_for_plan(&first));
-        assert_eq!(first_physical_epoch.len(), 64);
-        assert!(
+        assert_eq!(
             first_physical_epoch
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                .strip_prefix("hepoch_")
+                .expect("canonical prefix")
+                .replace('-', ""),
+            epoch_name
+                .strip_prefix("epoch-")
+                .expect("private path prefix")
         );
         assert_ne!(first_physical_epoch, physical_epoch_for_plan(&replacement));
     }
