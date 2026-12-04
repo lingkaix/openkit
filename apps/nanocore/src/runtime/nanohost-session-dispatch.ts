@@ -1429,6 +1429,7 @@ export function createNanoHostSessionDispatch(
           const retained = pendingEffects.get(
             effectOccurrenceKey(expectation.kind, expectation.requestId)
           );
+          const command = selectCommandEffect(pendingEffects, expectation.kind);
           if (!retained) additions += 1;
           if (
             !['bridge.close', 'image.acquire', 'image.build', 'sandbox.delete'].includes(
@@ -1440,7 +1441,8 @@ export function createNanoHostSessionDispatch(
             ) ||
             (retained
               ? !canAdoptCleanupResult(expectations, expectation, retained)
-              : effectOccurrenceIsReserved(pendingEffects, expectation.requestId))
+              : (command && !command.resultOnlyGroup) ||
+                effectOccurrenceIsReserved(pendingEffects, expectation.requestId))
           ) {
             throw new Error(
               'NanoHost result-only expectation conflicts with current effect state.'
@@ -2720,6 +2722,12 @@ async function settleNanoHostCorrelatedResult(
       )
     )
       return;
+    const command = selectCommandEffect(pendingEffects, operation);
+    if (command && !command.resultOnlyGroup)
+      throw effectTransportError(
+        400,
+        'NanoHost effect result requestId or operation does not match.'
+      );
     throw new Error('NanoHost effect result does not match a pending request.');
   }
   if (!pending.accepted && !pending.resultOnlyGroup)

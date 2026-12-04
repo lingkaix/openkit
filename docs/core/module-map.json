@@ -732,7 +732,7 @@
           "name": "createProductionNanoHostSessionDispatch",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",
-          "line": 751
+          "line": 789
         },
         {
           "name": "registerNanoHostTransportAdmissionRoutes",

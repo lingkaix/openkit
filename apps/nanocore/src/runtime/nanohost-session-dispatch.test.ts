@@ -2831,11 +2831,11 @@ describe('authoritative NanoHost session dispatch', () => {
     await runResultContinuationCase(scenario);
   });
 
-  it.fails('guards success consumption across pending replacement', async () => {
+  it('guards success consumption across pending replacement', async () => {
     await runResultContinuationCase({ outcome: 'success', boundary: 'pending replacement' });
   });
 
-  it.fails('guards effect_failed consumption across pending replacement', async () => {
+  it('guards effect_failed consumption across pending replacement', async () => {
     await runResultContinuationCase({ outcome: 'effect_failed', boundary: 'pending replacement' });
   });
 

@@ -598,14 +598,14 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1266,
-          "lineEnd": 1266,
+          "lineStart": 1318,
+          "lineEnd": 1318,
           "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1805,
-          "lineEnd": 1805,
+          "lineStart": 1857,
+          "lineEnd": 1857,
           "name": "collects a cold conversation checkpoint only with its exact original admission Audit"
         },
         {
@@ -1584,8 +1584,8 @@
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
-          "lineStart": 4971,
-          "lineEnd": 4971,
+          "lineStart": 5006,
+          "lineEnd": 5006,
           "name": "enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation"
         },
         {
@@ -1620,8 +1620,8 @@
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
-          "lineStart": 4701,
-          "lineEnd": 4701,
+          "lineStart": 4736,
+          "lineEnd": 4736,
           "name": "registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result"
         },
         {
