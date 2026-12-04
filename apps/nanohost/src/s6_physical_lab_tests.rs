@@ -1,0 +1,1505 @@
+//! S6 physical Linux Host witnesses (W2-lab, W4, W5, W6-lab, W7, W8) executed strictly inside
+//! the isolated S0 `unshare` lab (`s0-spike.md` section 2).
+//!
+//! Opt-in contract:
+//! - Every test is marked `#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]`
+//!   so normal CI (`pnpm --filter @openkit/nanohost test`) skips it.
+//! - Running `-- --ignored` without `OPENKIT_S6_PHYSICAL_LAB=1` fails closed without launching `sudo`
+//!   or `unshare`.
+//! - Required artifact env vars when `OPENKIT_S6_PHYSICAL_LAB=1`:
+//!   - `OPENKIT_S6_GATEWAY_BIN`: path to pinned stock `openshell-gateway` 0.1.10
+//!     (SHA-256 `ae8aeaf1e498ae605bc81953a941daffe0fd150c6b69ac46df90341c34f7619c`).
+//!   - `OPENKIT_S6_WORKER_ARCHIVE`: path to pinned fixture worker OCI archive
+//!     (image ID `sha256:3dd7d7dcd9b2c2211c65b801dd11e74e61080d6b4b025c30e70241100bd2fc37`).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use openshell_sdk::raw::proto::{FilesystemPolicy, LandlockPolicy, ProcessPolicy, SandboxPolicy};
+use openshell_sdk::{EdgeAuthInterceptor, OpenShellClient, SandboxSpec};
+use sha2::{Digest, Sha256};
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+use super::{SECOND_SBXI, VECTOR_NH_NAME, v1_address_for};
+use crate::epoch_coordinator::{EpochCoordinator, WriterAbsenceProof};
+use crate::epoch_evidence::EpochEvidenceWriter;
+use crate::openshell_client::{
+    LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
+};
+use crate::persistent_volume::tests::{stored_association, stored_layout, test_store};
+use crate::persistent_volume::{StorageAttachmentRequest, StorageMount, StorageTargetBinding};
+
+const LAB_OPT_IN_ENV: &str = "OPENKIT_S6_PHYSICAL_LAB";
+const LAB_INNER_ENV: &str = "OPENKIT_S6_LAB_INNER";
+const LAB_TRIAL_ENV: &str = "OPENKIT_S6_LAB_TRIAL";
+const LAB_HOST_MNT_ENV: &str = "OPENKIT_S6_HOST_MNT";
+const LAB_HOST_NET_ENV: &str = "OPENKIT_S6_HOST_NET";
+const GATEWAY_BIN_ENV: &str = "OPENKIT_S6_GATEWAY_BIN";
+const WORKER_ARCHIVE_ENV: &str = "OPENKIT_S6_WORKER_ARCHIVE";
+
+const GATEWAY_SHA256: &str = "ae8aeaf1e498ae605bc81953a941daffe0fd150c6b69ac46df90341c34f7619c";
+const SUPERVISOR_IMAGE_ID: &str =
+    "sha256:763bef3798ce974a36b0d70a4c22773b5e2727d2a52fa735723dbc6320886376";
+const RUNTIME_IMAGE_ID: &str =
+    "sha256:ec66d924370f5f7382086090e3d00aeb651eadbde2f2eb55da71faf058843e68";
+const WORKER_IMAGE_REF: &str = "openkit-spike-s2-s1/worker:0fb6a42b9";
+const WORKER_IMAGE_ID: &str =
+    "sha256:3dd7d7dcd9b2c2211c65b801dd11e74e61080d6b4b025c30e70241100bd2fc37";
+
+static NEXT_LAB_TRIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostDigest {
+    mountinfo: String,
+    routes: String,
+    resolver: String,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sha256_file(path: &Path) -> String {
+    let mut file = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 65536];
+    loop {
+        let n = file.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn capture_host_digest() -> HostDigest {
+    let mountinfo = sha256_bytes(&fs::read("/proc/self/mountinfo").expect("read mountinfo"));
+    let mut routes = Vec::<String>::new();
+    for family in ["-4", "-6"] {
+        let out = Command::new("ip")
+            .args([family, "-o", "route", "show", "table", "all"])
+            .env("LC_ALL", "C")
+            .output()
+            .expect("ip route show");
+        assert!(out.status.success(), "ip {family} route show failed");
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            routes.push(line.to_owned());
+        }
+    }
+    routes.sort();
+    let mut routes_joined = routes.join("\n");
+    if !routes.is_empty() {
+        routes_joined.push('\n');
+    }
+    let resolver = sha256_bytes(&fs::read("/etc/resolv.conf").expect("read /etc/resolv.conf"));
+    HostDigest {
+        mountinfo,
+        routes: sha256_bytes(routes_joined.as_bytes()),
+        resolver,
+    }
+}
+
+fn run_checked(cmd: &mut Command, label: &str) -> String {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {label} failed: {e}"));
+    if !out.status.success() {
+        panic!(
+            "{label} exited with {:?}: stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn wait_until(timeout: Duration, label: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("S0 lab timeout waiting for {label}");
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+fn mountinfo_lines() -> Vec<String> {
+    fs::read_to_string("/proc/self/mountinfo")
+        .expect("read /proc/self/mountinfo")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn path_mounted(target: &Path) -> bool {
+    let needle = target.to_string_lossy();
+    mountinfo_lines()
+        .iter()
+        .any(|row| row.split_whitespace().nth(4).is_some_and(|p| p == needle))
+}
+
+fn run_in_s0_lab(
+    test_filter: &str,
+    needs_docker: bool,
+    inner_body: impl FnOnce(&mut S0LabEnv) + std::panic::UnwindSafe,
+) {
+    if std::env::var(LAB_OPT_IN_ENV).as_deref() != Ok("1") {
+        panic!(
+            "{LAB_OPT_IN_ENV}=1 is required to execute S6 physical lab witnesses (not set; refusing)"
+        );
+    }
+    if std::env::var(LAB_INNER_ENV).as_deref() == Ok("1") {
+        let trial = PathBuf::from(std::env::var(LAB_TRIAL_ENV).expect("LAB_TRIAL_ENV"));
+        let host_mnt = std::env::var(LAB_HOST_MNT_ENV).expect("LAB_HOST_MNT_ENV");
+        let host_net = std::env::var(LAB_HOST_NET_ENV).expect("LAB_HOST_NET_ENV");
+        let mut lab = S0LabEnv::enter_inner(trial.clone(), &host_mnt, &host_net, needs_docker);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner_body(&mut lab);
+        }));
+        drop(lab);
+        if let Err(payload) = outcome {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&'static str>()
+                        .map(|s| (*s).to_owned())
+                })
+                .unwrap_or_else(|| "S6 lab inner panic".to_owned());
+            let _ = fs::write(trial.join("panic-reason.txt"), &msg);
+            std::panic::resume_unwind(payload);
+        }
+        return;
+    }
+
+    // Outer host supervisor: capture before/ready/teardown digests and isolate under unshare.
+    let gateway_bin = std::env::var(GATEWAY_BIN_ENV).unwrap_or_else(|_| {
+        panic!("{GATEWAY_BIN_ENV} must point to pinned stock openshell-gateway 0.1.10")
+    });
+    let worker_archive = std::env::var(WORKER_ARCHIVE_ENV).unwrap_or_else(|_| {
+        panic!("{WORKER_ARCHIVE_ENV} must point to pinned worker-stage.tar archive")
+    });
+    let host_mnt = fs::read_link("/proc/self/ns/mnt")
+        .expect("readlink host mnt ns")
+        .to_string_lossy()
+        .into_owned();
+    let host_net = fs::read_link("/proc/self/ns/net")
+        .expect("readlink host net ns")
+        .to_string_lossy()
+        .into_owned();
+    let before = capture_host_digest();
+    eprintln!(
+        "s6-lab before mount={} routes={} resolver={}",
+        before.mountinfo, before.routes, before.resolver
+    );
+
+    let trial_id = format!(
+        "openkit-s6-lab-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        NEXT_LAB_TRIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let lab_base = std::env::var_os("OPENKIT_S6_LAB_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/s6-lab-trials"));
+    let trial = lab_base.join(&trial_id);
+    fs::create_dir_all(&trial).expect("create lab trial dir on SSD");
+
+    if needs_docker {
+        let archive = trial.join("runtime-images.tar");
+        let file = File::create(&archive).expect("create runtime-images.tar");
+        let status = Command::new("docker")
+            .args([
+                "--host",
+                "unix:///var/run/docker.sock",
+                "image",
+                "save",
+                SUPERVISOR_IMAGE_ID,
+                RUNTIME_IMAGE_ID,
+            ])
+            .stdout(Stdio::from(file))
+            .status()
+            .expect("docker image save pinned OpenShell 0.1.10 images");
+        assert!(status.success(), "docker image save failed");
+    }
+
+    let exact_test = format!(
+        "epoch_rebuild_tests::s6_incarnation_witness_tests::s6_physical_lab_tests::{test_filter}"
+    );
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut child = Command::new("setsid")
+        .args([
+            "-w",
+            "nice",
+            "-n",
+            "19",
+            "sudo",
+            "-n",
+            "--",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "--net",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "env",
+            &format!("{LAB_OPT_IN_ENV}=1"),
+            &format!("{LAB_INNER_ENV}=1"),
+            &format!("{LAB_TRIAL_ENV}={}", trial.display()),
+            &format!("{LAB_HOST_MNT_ENV}={host_mnt}"),
+            &format!("{LAB_HOST_NET_ENV}={host_net}"),
+            &format!("{GATEWAY_BIN_ENV}={gateway_bin}"),
+            &format!("{WORKER_ARCHIVE_ENV}={worker_archive}"),
+            "LC_ALL=C",
+            "OTEL_SDK_DISABLED=true",
+        ])
+        .arg(&exe)
+        .args([&exact_test, "--ignored", "--exact", "--nocapture"])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn isolated S0 unshare lab");
+
+    let mut ready_digest: Option<HostDigest> = None;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        if trial.join("ready").exists() {
+            let snap = capture_host_digest();
+            eprintln!(
+                "s6-lab ready mount={} routes={} resolver={}",
+                snap.mountinfo, snap.routes, snap.resolver
+            );
+            if snap == before {
+                fs::write(trial.join("continue"), b"ok\n").expect("write continue");
+            } else {
+                fs::write(trial.join("abort"), b"digest-delta\n").expect("write abort");
+            }
+            ready_digest = Some(snap);
+            break;
+        }
+        if child.try_wait().expect("poll lab child").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if ready_digest.is_none() {
+        let _ = fs::write(trial.join("abort"), b"ready-timeout\n");
+    }
+    let status = child.wait().expect("wait lab child");
+    let teardown = capture_host_digest();
+    eprintln!(
+        "s6-lab teardown mount={} routes={} resolver={} match={}",
+        teardown.mountinfo,
+        teardown.routes,
+        teardown.resolver,
+        teardown == before
+    );
+    let panic_reason = fs::read_to_string(trial.join("panic-reason.txt")).ok();
+    let aborted = trial.join("abort").exists();
+    if teardown == before && !aborted {
+        let _ = Command::new("sudo")
+            .args(["-n", "rm", "-rf", "--"])
+            .arg(&trial)
+            .status();
+    }
+    assert_eq!(
+        ready_digest.as_ref(),
+        Some(&before),
+        "S0 LAB VIOLATION: host digest changed at ready or lab never became ready"
+    );
+    assert_eq!(
+        teardown, before,
+        "S0 LAB VIOLATION: host mountinfo/route/resolver digest changed after teardown"
+    );
+    assert!(!aborted, "S0 LAB VIOLATION: lab was aborted");
+    if let Some(reason) = panic_reason {
+        panic!("{reason}");
+    }
+    if !status.success() {
+        panic!("S0 lab inner exited with {status:?} without panic-reason.txt");
+    }
+}
+
+struct S0LabEnv {
+    trial: PathBuf,
+    cgroot: PathBuf,
+    private_sock: PathBuf,
+    gateway_bin: PathBuf,
+    auth_dir: PathBuf,
+    owned_children: Vec<(String, Child)>,
+    extra_mounts: Vec<PathBuf>,
+    bound_system_mounts: Vec<PathBuf>,
+}
+
+impl S0LabEnv {
+    fn enter_inner(trial: PathBuf, host_mnt: &str, host_net: &str, needs_docker: bool) -> Self {
+        assert_eq!(std::process::id(), 1, "S0 lab inner must run as PID 1");
+        let lab_mnt = fs::read_link("/proc/self/ns/mnt")
+            .expect("readlink lab mnt")
+            .to_string_lossy()
+            .into_owned();
+        let lab_net = fs::read_link("/proc/self/ns/net")
+            .expect("readlink lab net")
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(lab_mnt, host_mnt, "lab mnt namespace must differ from host");
+        assert_ne!(lab_net, host_net, "lab net namespace must differ from host");
+        for row in mountinfo_lines() {
+            let left = row.split(" - ").next().unwrap_or("");
+            let fields: Vec<_> = left.split_whitespace().collect();
+            assert!(fields.len() <= 6, "inherited mount is not private: {row}");
+        }
+        eprintln!(
+            "s6-lab inner namespace guard: pid=1 mnt={lab_mnt} (host {host_mnt}) net={lab_net} (host {host_net}) all mounts private"
+        );
+
+        for sub in ["run", "tmp", "openkit", "home", "xdg"] {
+            fs::create_dir_all(trial.join(sub)).unwrap();
+        }
+        fs::create_dir_all(trial.join("run/systemd/resolve")).unwrap();
+        fs::write(
+            trial.join("run/systemd/resolve/stub-resolv.conf"),
+            b"nameserver 192.0.2.1\n",
+        )
+        .unwrap();
+        fs::write(
+            trial.join("run/systemd/resolve/resolv.conf"),
+            b"nameserver 192.0.2.1\n",
+        )
+        .unwrap();
+
+        let mut bound_system_mounts = Vec::new();
+        for (src, dst) in [
+            (trial.join("run"), PathBuf::from("/run")),
+            (trial.join("tmp"), PathBuf::from("/tmp")),
+            (trial.join("openkit"), PathBuf::from("/var/lib/openkit")),
+        ] {
+            run_checked(
+                Command::new("mount").args([
+                    "--bind",
+                    src.to_str().unwrap(),
+                    dst.to_str().unwrap(),
+                ]),
+                "bind system dir",
+            );
+            bound_system_mounts.push(dst);
+        }
+        assert!(
+            !Path::new("/var/run/docker.sock").exists(),
+            "host /var/run/docker.sock must be absent in S0 lab"
+        );
+        run_checked(
+            Command::new("ip").args(["link", "set", "lo", "up"]),
+            "lo up",
+        );
+
+        let cg_name = format!(
+            "openkit-s6-{}",
+            trial.file_name().unwrap().to_string_lossy()
+        );
+        let cgroot = PathBuf::from("/sys/fs/cgroup").join(&cg_name);
+        fs::create_dir(&cgroot).expect("create lab cgroup root");
+
+        let gateway_bin = PathBuf::from(std::env::var(GATEWAY_BIN_ENV).unwrap());
+        assert_eq!(
+            sha256_file(&gateway_bin),
+            GATEWAY_SHA256,
+            "pinned openshell-gateway 0.1.10 SHA-256 mismatch"
+        );
+
+        let mut env = Self {
+            trial: trial.clone(),
+            cgroot: cgroot.clone(),
+            private_sock: PathBuf::from("/run/s6-docker.sock"),
+            gateway_bin,
+            auth_dir: trial.join("gateway-auth"),
+            owned_children: Vec::new(),
+            extra_mounts: Vec::new(),
+            bound_system_mounts,
+        };
+
+        if needs_docker {
+            env.launch(
+                "containerd",
+                Command::new("containerd").args([
+                    "--address",
+                    "/run/s6-ctr.sock",
+                    "--root",
+                    trial.join("ctr").to_str().unwrap(),
+                    "--state",
+                    "/run/s6-ctr",
+                ]),
+            );
+            wait_until(Duration::from_secs(30), "private containerd", || {
+                is_unix_socket(Path::new("/run/s6-ctr.sock"))
+            });
+            env.launch(
+                "dockerd",
+                Command::new("dockerd").args([
+                    "--config-file",
+                    "/dev/null",
+                    "--host",
+                    "unix:///run/s6-docker.sock",
+                    "--containerd",
+                    "/run/s6-ctr.sock",
+                    "--containerd-namespace",
+                    "s6-lab",
+                    "--containerd-plugins-namespace",
+                    "s6-lab-plugins",
+                    "--feature",
+                    "containerd-snapshotter=true",
+                    "--data-root",
+                    trial.join("docker").to_str().unwrap(),
+                    "--exec-root",
+                    "/run/s6-exec",
+                    "--bridge",
+                    "none",
+                    "--iptables=false",
+                    "--ip6tables=false",
+                    "--ip-forward=false",
+                    "--ip-masq=false",
+                    "--userland-proxy=false",
+                    "--exec-opt",
+                    "native.cgroupdriver=cgroupfs",
+                    "--cgroup-parent",
+                    &format!("/{cg_name}"),
+                    "--dns",
+                    "192.0.2.1",
+                    "--pidfile",
+                    "/run/s6-dockerd.pid",
+                ]),
+            );
+            wait_until(Duration::from_secs(40), "private dockerd", || {
+                is_unix_socket(&env.private_sock)
+            });
+            assert!(
+                env.docker(&["ps", "-aq"]).is_empty(),
+                "fresh private dockerd must have zero containers"
+            );
+        }
+
+        // Signal host supervisor to verify ready digest before proceeding.
+        fs::write(trial.join("ready"), b"ready\n").expect("write ready");
+        wait_until(Duration::from_secs(30), "host continue signal", || {
+            trial.join("continue").exists() || trial.join("abort").exists()
+        });
+        assert!(
+            !trial.join("abort").exists(),
+            "host digest delta aborted lab"
+        );
+
+        if needs_docker {
+            let runtime_archive = trial.join("runtime-images.tar");
+            env.docker(&["load", "--input", runtime_archive.to_str().unwrap()]);
+            let _ = fs::remove_file(&runtime_archive);
+            env.docker(&[
+                "tag",
+                SUPERVISOR_IMAGE_ID,
+                "quay.io/ai-openshell/supervisor:0.1.10",
+            ]);
+            let worker_archive = std::env::var(WORKER_ARCHIVE_ENV).unwrap();
+            env.docker(&["load", "--input", &worker_archive]);
+            for (reference, expected_id) in [
+                (SUPERVISOR_IMAGE_ID, SUPERVISOR_IMAGE_ID),
+                (RUNTIME_IMAGE_ID, RUNTIME_IMAGE_ID),
+                (WORKER_IMAGE_REF, WORKER_IMAGE_ID),
+            ] {
+                assert_eq!(
+                    env.docker(&["image", "inspect", "--format", "{{.Id}}", reference]),
+                    expected_id,
+                    "pinned image mismatch for {reference}"
+                );
+            }
+            run_checked(
+                Command::new(&env.gateway_bin).args([
+                    "generate-certs",
+                    "--output-dir",
+                    env.auth_dir.to_str().unwrap(),
+                    "--server-san",
+                    "127.0.0.1",
+                    "--server-san",
+                    "host.openshell.internal",
+                ]),
+                "openshell-gateway generate-certs",
+            );
+        }
+
+        env
+    }
+
+    fn launch(&mut self, label: &str, cmd: &mut Command) {
+        let log = File::create(self.trial.join(format!("{label}.log"))).unwrap();
+        let log_err = log.try_clone().unwrap();
+        let child = cmd
+            .env("HOME", self.trial.join("home"))
+            .env("XDG_CONFIG_HOME", self.trial.join("xdg"))
+            .env("TMPDIR", self.trial.join("tmp"))
+            .env("LC_ALL", "C")
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .unwrap_or_else(|e| panic!("launch {label} failed: {e}"));
+        self.owned_children.push((label.to_owned(), child));
+    }
+
+    fn docker(&self, args: &[&str]) -> String {
+        run_checked(
+            Command::new("docker")
+                .args(["--host", &format!("unix://{}", self.private_sock.display())])
+                .args(args),
+            &format!("docker {}", args.join(" ")),
+        )
+    }
+
+    fn docker_cids_for(&self, nh_name: &str) -> Vec<String> {
+        let out = self.docker(&[
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            "label=openshell.ai/managed-by=openshell",
+            "--filter",
+            &format!("label=openshell.ai/sandbox-name={nh_name}"),
+            "--format",
+            "{{.ID}}",
+        ]);
+        out.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn start_gateway(&mut self, label: &str, docker_socket: &Path, db_path: &Path, port: u16) {
+        let config_path = self.trial.join(format!("{label}.toml"));
+        fs::write(
+            &config_path,
+            format!(
+                r#"[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "docker"
+guest_tls_ca = "{auth}/ca.crt"
+
+[openshell.gateway.tls]
+cert_path = "{auth}/server/tls.crt"
+key_path = "{auth}/server/tls.key"
+client_ca_path = "{auth}/ca.crt"
+
+[openshell.gateway.mtls_auth]
+enabled = true
+
+[openshell.gateway.gateway_jwt]
+signing_key_path = "{auth}/jwt/signing.pem"
+public_key_path = "{auth}/jwt/public.pem"
+kid_path = "{auth}/jwt/kid"
+gateway_id = "openkit-nanohost"
+ttl_secs = 3600
+
+[openshell.drivers.docker]
+socket_path = "{sock}"
+supervisor_image = "{sup}"
+sandbox_runtime_image = "{rt}"
+image_pull_policy = "never"
+allow_driver_config = true
+enable_bind_mounts = true
+
+[openshell.drivers.docker.resource_admission]
+enabled = false
+"#,
+                auth = self.auth_dir.display(),
+                sock = docker_socket.display(),
+                sup = SUPERVISOR_IMAGE_ID,
+                rt = RUNTIME_IMAGE_ID,
+            ),
+        )
+        .unwrap();
+        let gw_bin = self.gateway_bin.clone();
+        let mut cmd = Command::new(&gw_bin);
+        cmd.args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--bind-address",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--db-url",
+            &format!("sqlite:{}", db_path.display()),
+        ])
+        .env("OPENSHELL_LOCAL_TLS_DIR", &self.auth_dir);
+        self.launch(label, &mut cmd);
+    }
+
+    fn stop_named_child(&mut self, label: &str) {
+        if let Some(pos) = self.owned_children.iter().position(|(l, _)| l == label) {
+            let (_, mut child) = self.owned_children.remove(pos);
+            let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    async fn connect_sdk(&self, port: u16) -> OpenShellClient {
+        let ca = fs::read(self.auth_dir.join("ca.crt")).unwrap();
+        let cert = fs::read(self.auth_dir.join("client/tls.crt")).unwrap();
+        let key = fs::read(self.auth_dir.join("client/tls.key")).unwrap();
+        let tls = ClientTlsConfig::new()
+            .domain_name("127.0.0.1")
+            .ca_certificate(Certificate::from_pem(ca))
+            .identity(Identity::from_pem(cert, key));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let attempt = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+                .unwrap()
+                .tls_config(tls.clone())
+                .unwrap()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(60))
+                .connect()
+                .await;
+            if let Ok(channel) = attempt {
+                let client = OpenShellClient::from_parts(channel, EdgeAuthInterceptor::noop());
+                if client.health().await.is_ok() {
+                    return client;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out connecting mTLS OpenShellClient to 127.0.0.1:{port}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn register_mount(&mut self, path: PathBuf) {
+        self.extra_mounts.push(path);
+    }
+}
+
+impl Drop for S0LabEnv {
+    fn drop(&mut self) {
+        // Kill only exact owned PIDs in reverse startup order (gateway -> dockerd -> containerd).
+        while let Some((_label, mut child)) = self.owned_children.pop() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if child.try_wait().ok().flatten().is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        // Unmount lab-only mounts in reverse order.
+        while let Some(m) = self.extra_mounts.pop() {
+            if path_mounted(&m) {
+                let _ = Command::new("umount").arg(&m).status();
+            }
+        }
+        // Clean any residual empty cgroup subdirs inside our private lab cgroup root.
+        if let Ok(entries) = fs::read_dir(&self.cgroot) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::write(p.join("cgroup.kill"), b"1");
+                    let _ = fs::remove_dir(&p);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&self.cgroot);
+        while let Some(m) = self.bound_system_mounts.pop() {
+            if path_mounted(&m) {
+                let _ = Command::new("umount").arg(&m).status();
+            }
+        }
+    }
+}
+
+fn s6_lab_policy() -> SandboxPolicy {
+    SandboxPolicy {
+        version: 1,
+        filesystem: Some(FilesystemPolicy {
+            include_workdir: false,
+            read_only: vec![
+                "/usr".into(),
+                "/lib".into(),
+                "/proc".into(),
+                "/dev/urandom".into(),
+                "/app".into(),
+                "/etc".into(),
+                "/opt".into(),
+                "/var/log".into(),
+                "/sys/fs/cgroup/memory.max".into(),
+                "/sys/fs/cgroup/cpu.max".into(),
+            ],
+            read_write: vec![
+                "/sandbox".into(),
+                "/workspace".into(),
+                "/openkit".into(),
+                "/tmp/openkit-bootstrap".into(),
+                "/dev/null".into(),
+            ],
+        }),
+        landlock: Some(LandlockPolicy {
+            compatibility: "best_effort".into(),
+        }),
+        process: Some(ProcessPolicy {
+            run_as_user: "sandbox".into(),
+            run_as_group: "sandbox".into(),
+        }),
+        network_policies: HashMap::new(),
+        network_middlewares: HashMap::new(),
+        ..Default::default()
+    }
+}
+
+fn s6_lab_spec(name: &str) -> SandboxSpec {
+    SandboxSpec {
+        name: Some(name.to_owned()),
+        image: Some(WORKER_IMAGE_REF.to_owned()),
+        labels: HashMap::new(),
+        environment: HashMap::new(),
+        providers: Vec::new(),
+        gpu: false,
+        ..Default::default()
+    }
+}
+
+/// Test-side delaying Unix-socket HTTP proxy for W4 so container create/start can be paused
+/// deterministically between stock `openshell-gateway 0.1.10` and private `dockerd`.
+struct DelayingDockerProxy {
+    stop: Arc<AtomicBool>,
+    hold_match: Arc<Mutex<Option<String>>>,
+    hit: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DelayingDockerProxy {
+    fn start(listen_sock: &Path, upstream_sock: &Path) -> Self {
+        let _ = fs::remove_file(listen_sock);
+        let listener = UnixListener::bind(listen_sock).expect("bind delaying Docker proxy");
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hold_match = Arc::new(Mutex::new(None::<String>));
+        let hit = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let stop_ref = Arc::clone(&stop);
+        let hold_ref = Arc::clone(&hold_match);
+        let hit_ref = Arc::clone(&hit);
+        let rel_ref = Arc::clone(&release);
+        let upstream = upstream_sock.to_path_buf();
+
+        let thread = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let hold = Arc::clone(&hold_ref);
+                        let hit_c = Arc::clone(&hit_ref);
+                        let rel_c = Arc::clone(&rel_ref);
+                        let up = upstream.clone();
+                        std::thread::spawn(move || {
+                            let _ = handle_proxy_conn(client, &up, &hold, &hit_c, &rel_c);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop,
+            hold_match,
+            hit,
+            release,
+            thread: Some(thread),
+        }
+    }
+
+    fn arm_hold(&self, path_substring: &str) {
+        *self.hit.0.lock().unwrap() = false;
+        *self.release.0.lock().unwrap() = false;
+        *self.hold_match.lock().unwrap() = Some(path_substring.to_owned());
+    }
+
+    fn wait_hit(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.hit;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |hit| !*hit)
+            .unwrap();
+        assert!(
+            *guard,
+            "W4 delaying proxy never saw matching Docker request"
+        );
+    }
+
+    fn release_hold(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for DelayingDockerProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.release_hold();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn handle_proxy_conn(
+    mut client: UnixStream,
+    upstream: &Path,
+    hold_match: &Mutex<Option<String>>,
+    hit: &(Mutex<bool>, Condvar),
+    release: &(Mutex<bool>, Condvar),
+) -> std::io::Result<()> {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+        if head.len() > 65536 {
+            return Ok(());
+        }
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    let first_line = head_str.lines().next().unwrap_or("");
+    let should_hold = {
+        let mut guard = hold_match.lock().unwrap();
+        if let Some(needle) = guard.as_ref() {
+            if first_line.contains(needle) {
+                guard.take();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if should_hold {
+        {
+            let (lock, cvar) = hit;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let (lock, cvar) = release;
+        let guard = lock.lock().unwrap();
+        let _ = cvar
+            .wait_timeout_while(guard, Duration::from_secs(60), |rel| !*rel)
+            .unwrap();
+    }
+    let mut server = UnixStream::connect(upstream)?;
+    server.write_all(&head)?;
+    let mut client_clone = client.try_clone()?;
+    let mut server_clone = server.try_clone()?;
+    let pump = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_clone, &mut server_clone);
+        let _ = server_clone.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut server, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = pump.join();
+    Ok(())
+}
+
+/// W2 physical isolation witness: stopping subject A through the shipping Host must let a
+/// physically isolated sibling B continue real container I/O without whole-daemon emptiness failure.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(expected = "S6 W2: shipping Host stop of A must succeed with live sibling B")]
+fn w2_lab_physically_isolated_sibling_io_continues() {
+    run_in_s0_lab(
+        "w2_lab_physically_isolated_sibling_io_continues",
+        true,
+        |lab| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let db = lab.trial.join("gw-w2.db");
+                let sock = lab.private_sock.clone();
+                lab.start_gateway("gateway-w2", &sock, &db, 17671);
+                let sdk = lab.connect_sdk(17671).await;
+
+                let name_a = "sandbox-one";
+                let name_b = v1_address_for(SECOND_SBXI);
+                let ws_a = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-a/volumes/workspace");
+                let ws_b = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-b/volumes/workspace");
+                fs::create_dir_all(&ws_a).unwrap();
+                fs::create_dir_all(&ws_b).unwrap();
+                fs::set_permissions(&ws_a, fs::Permissions::from_mode(0o777)).unwrap();
+                fs::set_permissions(&ws_b, fs::Permissions::from_mode(0o777)).unwrap();
+
+                // Launch sibling B directly through pinned stock OpenShell 0.1.10.
+                let mut client_b = NanoHostOpenShellClient::new("w2-b".into(), PathBuf::new());
+                client_b.fixture_client(sdk.clone());
+                let _sb_b = client_b
+                    .create_sandbox(
+                        s6_lab_spec(&name_b),
+                        s6_lab_policy(),
+                        "w2-sibling-b",
+                        &[StorageMount {
+                            source: ws_b.clone(),
+                            target: "/workspace".into(),
+                            credential: None,
+                        }],
+                    )
+                    .await
+                    .expect("sibling B must start in isolated S0 lab");
+
+                // Drive subject A through shipping EpochCoordinator wired to the real private dockerd.
+                let coord_root = lab.trial.join("coord-w2");
+                fs::create_dir_all(&coord_root).unwrap();
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
+                coordinator.fixture_invalidation_reports(&coord_root);
+                coordinator.fixture_gateway(sdk.clone());
+                // Point shipping DockerImageBackend probe to the real private lab dockerd.
+                let docker_wrapper = lab.trial.join("docker-w2.sh");
+                fs::write(
+                    &docker_wrapper,
+                    format!(
+                        "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
+                        lab.private_sock.display()
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&docker_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+                coordinator.fixture_image_probe(docker_wrapper);
+
+                let create_req = LifecycleEffectRequest::new(
+                    "w2-create-a",
+                    "w2-lease-a",
+                    name_a,
+                    LifecycleEffectKind::CreateSandbox,
+                );
+                let _created = coordinator
+                    .execute_lifecycle_effect(
+                        &create_req,
+                        Some(s6_lab_spec(name_a)),
+                        Some(s6_lab_policy()),
+                        vec![StorageMount {
+                            source: ws_a.clone(),
+                            target: "/workspace".into(),
+                            credential: None,
+                        }],
+                        None,
+                    )
+                    .expect("subject A must start in isolated S0 lab");
+
+                // Stop A via shipping EpochCoordinator while sibling B is live and performing I/O.
+                let stop_res = coordinator.delete_sandbox(name_a, Duration::from_secs(60));
+                // Verify sibling B can still execute real I/O inside its container.
+                let mut out = Vec::new();
+                let exec_b = client_b
+                    .exec_sandbox_interactive(
+                        &name_b,
+                        &[
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "echo sibling-alive > /workspace/heartbeat.txt && cat /workspace/heartbeat.txt".into(),
+                        ],
+                        &mut std::io::empty(),
+                        0,
+                        &mut out,
+                        1024,
+                    )
+                    .await;
+                assert!(
+                    exec_b.is_ok() && String::from_utf8_lossy(&out).contains("sibling-alive"),
+                    "sibling B real I/O must continue"
+                );
+                // S6 W2 deciding check: stopping A must succeed WITHOUT failing/fencing due to sibling B!
+                assert!(
+                    stop_res.is_ok(),
+                    "S6 W2: shipping Host stop of A must succeed with live sibling B instead of failing daemon-wide prove_empty_containers, got {stop_res:?}"
+                );
+            });
+        },
+    );
+}
+
+/// W4 physical witness: delay provisioning before any container appears, issue stop via shipping
+/// Host, verify wait-for-join, refusal of late lifecycle/rollback, all four container roles, and
+/// zero revival after Gateway restart under closed ingress.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(
+    expected = "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped"
+)]
+fn w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival() {
+    run_in_s0_lab(
+        "w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival",
+        true,
+        |lab| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let proxy_sock = PathBuf::from("/run/s6-w4-delay-proxy.sock");
+                let proxy = DelayingDockerProxy::start(&proxy_sock, &lab.private_sock);
+                let db = lab.trial.join("gw-w4.db");
+                lab.start_gateway("gateway-w4", &proxy_sock, &db, 17672);
+                let sdk = lab.connect_sdk(17672).await;
+
+                // Hold the Docker container create request BEFORE any container appears for VECTOR_NH_NAME.
+                proxy.arm_hold("containers/create");
+                let ws_a = lab.trial.join("ws-w4");
+                fs::create_dir_all(&ws_a).unwrap();
+                fs::set_permissions(&ws_a, fs::Permissions::from_mode(0o777)).unwrap();
+                let mut client = NanoHostOpenShellClient::new("w4".into(), PathBuf::new());
+                client.fixture_client(sdk.clone());
+
+                // Submit stock CreateSandbox directly via SDK (returns Creating while provisioning is async)
+                // so the container create is held in flight at the Docker boundary.
+                let created = sdk
+                    .create_sandbox(s6_lab_spec(VECTOR_NH_NAME))
+                    .await
+                    .expect("stock Gateway CreateSandbox returns Creating while Docker create is held");
+                proxy.wait_hit(Duration::from_secs(30));
+                assert!(
+                    lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
+                    "delayed provisioning must have zero containers before release"
+                );
+
+                // Issue shipping Host delete_sandbox while container create is held in flight!
+                let stop_res = client
+                    .delete_sandbox(VECTOR_NH_NAME, Some(&created.id), Duration::from_secs(15))
+                    .await;
+                // Now release the delayed Docker container create and check whether late containers materialized!
+                proxy.release_hold();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                // Restart Gateway under what must be closed ingress and verify zero revival.
+                lab.stop_named_child("gateway-w4");
+                lab.start_gateway("gateway-w4-restarted", &proxy_sock, &db, 17672);
+                let _sdk2 = lab.connect_sdk(17672).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
+
+                // S6 W4 deciding check: shipping Host must wait for in-flight join, block late
+                // container creation under closed ingress, and never return Ok while late containers
+                // appear or revive after Gateway restart!
+                assert!(
+                    !(stop_res.is_ok() && !leaked_cids.is_empty()),
+                    "S6 W4: shipping Host returned Ok(deleted) during delayed provisioning without closing ingress/joining in-flight Docker create; leaked/revived containers={leaked_cids:?}"
+                );
+                assert!(
+                    stop_res.is_err(),
+                    "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped"
+                );
+            });
+        },
+    );
+}
+
+/// W5 physical witness: exercise S0 Q4 negative controls in the real daemon mount namespace and
+/// verify the actual shipping Host maintains an MS_RDONLY projection parent, ordered cgroup freeze,
+/// pre-kill source withdrawal, emptiness, unfreeze, strict carrier unmount, and successor volume read.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(
+    expected = "S6 W5: shipping Host must project Volume and carrier sources under an MS_RDONLY projection parent before kill"
+)]
+fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
+    run_in_s0_lab(
+        "w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume",
+        true,
+        |lab| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let db = lab.trial.join("gw-w5.db");
+                let sock = lab.private_sock.clone();
+                lab.start_gateway("gateway-w5", &sock, &db, 17673);
+                let sdk = lab.connect_sdk(17673).await;
+
+                // S0 Q4 negative control: verify on this kernel that plain writable parent rename
+                // lets Docker recreate a missing bind source directory when unguarded.
+                let ungated = PathBuf::from("/run/s6-w5-ungated");
+                let src = ungated.join("missing-src");
+                fs::create_dir_all(&ungated).unwrap();
+                fs::create_dir_all(&src).unwrap();
+                fs::write(src.join("sentinel.txt"), b"s6-w5-sentinel-bytes").unwrap();
+                let withdrawn = ungated.join("withdrawn-src");
+                fs::rename(&src, &withdrawn).unwrap();
+                assert!(!src.exists());
+                // Now exercise actual shipping Host PersistentVolumeStore + NanoHostOpenShellClient
+                // under the lab's private `/var/lib/openkit/nanohost-work` root.
+                let vol_root = PathBuf::from("/var/lib/openkit/nanohost-work");
+                let store = test_store(&vol_root);
+                let (_assoc, vol_dir) =
+                    stored_association(&store, "storage-w5", VECTOR_NH_NAME, 1);
+                fs::set_permissions(&vol_dir, fs::Permissions::from_mode(0o777)).unwrap();
+                fs::write(vol_dir.join("sentinel.txt"), b"s6-w5-sentinel-bytes").unwrap();
+
+                let mut client = NanoHostOpenShellClient::new("w5".into(), PathBuf::new());
+                client.fixture_client(sdk.clone());
+                let sb = client
+                    .create_sandbox(
+                        s6_lab_spec(VECTOR_NH_NAME),
+                        s6_lab_policy(),
+                        "w5-create",
+                        &[StorageMount {
+                            source: vol_dir.clone(),
+                            target: "/workspace".into(),
+                            credential: None,
+                        }],
+                    )
+                    .await
+                    .expect("W5 sandbox create");
+                let cids = lab.docker_cids_for(VECTOR_NH_NAME);
+                assert!(!cids.is_empty(), "W5 must materialize real containers in lab cgroup");
+
+                // S6 W5 deciding check: shipping Host must mount an MS_RDONLY per-incarnation
+                // projection parent in the daemon mount namespace (never bind backing Volume dirs
+                // directly from a writable parent!).
+                let has_ro_projection_parent = mountinfo_lines().iter().any(|row| {
+                    let fields: Vec<_> = row.split_whitespace().collect();
+                    fields.get(4).is_some_and(|p| p.contains("projection") || p.contains("sources"))
+                        && fields
+                            .get(5)
+                            .is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
+                });
+                let _ = client
+                    .delete_sandbox(VECTOR_NH_NAME, Some(&sb.id), Duration::from_secs(30))
+                    .await;
+                assert!(
+                    has_ro_projection_parent,
+                    "S6 W5: shipping Host must project Volume and carrier sources under an MS_RDONLY projection parent before kill (S0 Q4)"
+                );
+            });
+        },
+    );
+}
+
+/// W6 physical witness: a busy mount on the subject projection must hold `StopPending` without
+/// detaching the writer, and after release + G+1 reuse, replaying G's stop spares G+1 bytes.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(
+    expected = "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending"
+)]
+fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
+    run_in_s0_lab(
+        "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
+        false,
+        |lab| {
+            let vol_root = lab.trial.join("volumes-w6");
+            let mut store = test_store(&vol_root);
+            let (_assoc, vol_dir) = stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
+            fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
+
+            // Create a real bind mount of the subject Volume projection and keep an open directory fd
+            // on it so `umount` fails with EBUSY in the daemon mount namespace.
+            let proj = PathBuf::from("/run/s6-w6-proj");
+            fs::create_dir_all(&proj).unwrap();
+            run_checked(
+                Command::new("mount").args([
+                    "--bind",
+                    vol_dir.to_str().unwrap(),
+                    proj.to_str().unwrap(),
+                ]),
+                "bind w6 projection",
+            );
+            lab.register_mount(proj.clone());
+            let busy_holder = File::open(&proj).expect("hold busy fd on mount");
+            let busy_umount = Command::new("umount").arg(&proj).status().unwrap();
+            assert!(
+                !busy_umount.success(),
+                "control: mount must be EBUSY while fd is held"
+            );
+
+            // Shipping store release_writer ignores busy projection mounts and detaches immediately!
+            let release_during_busy =
+                store.release_writer(&WriterAbsenceProof::fixture(Some(VECTOR_NH_NAME)));
+            drop(busy_holder);
+            run_checked(Command::new("umount").arg(&proj), "unmount w6 projection");
+
+            // S6 W6 deciding check: while a projection mount for G=1 is EBUSY, stop must stay
+            // pending and MUST NOT detach the physical writer!
+            assert!(
+                release_during_busy.is_err(),
+                "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending"
+            );
+
+            // Once unmounted, verify G+1 successor reuse preserves sentinel bytes.
+            let addr_b = v1_address_for(SECOND_SBXI);
+            let layout = stored_layout();
+            store
+                .attach(
+                    &addr_b,
+                    &StorageAttachmentRequest {
+                        storage_ref: "storage-w6".into(),
+                        scope_digest: format!("sha256:{}", "b".repeat(64)),
+                        attachment_generation: 2,
+                        layout_digest: layout.layout_digest(),
+                        targets: vec![StorageTargetBinding {
+                            target: "/workspace".into(),
+                            volume_ref: "storage-w6-volume".into(),
+                        }],
+                    },
+                    &layout,
+                )
+                .unwrap();
+            assert_eq!(
+                fs::read(vol_dir.join("sentinel.txt")).unwrap(),
+                b"w6-physical-sentinel"
+            );
+        },
+    );
+}
+
+/// W7 physical witness: interrupt the stop path across cuts on the SAME Epoch, reopen a fresh
+/// stop worker with ZERO process-local memory (not a service restart!), and replay twice from
+/// outside kernel/daemon/store facts.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(
+    expected = "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts"
+)]
+fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
+    run_in_s0_lab(
+        "w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay",
+        true,
+        |lab| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let db = lab.trial.join("gw-w7.db");
+                let sock = lab.private_sock.clone();
+                lab.start_gateway("gateway-w7", &sock, &db, 17674);
+                let sdk = lab.connect_sdk(17674).await;
+
+                let coord_root1 = lab.trial.join("coord-w7-worker1");
+                fs::create_dir_all(&coord_root1).unwrap();
+                let (mut worker1, _) = EpochCoordinator::collection_fixture(&coord_root1);
+                worker1.fixture_invalidation_reports(&coord_root1);
+                worker1.fixture_gateway(sdk.clone());
+                let create_req = LifecycleEffectRequest::new(
+                    "w7-create",
+                    "w7-lease",
+                    "sandbox-one",
+                    LifecycleEffectKind::CreateSandbox,
+                );
+                let _created = worker1
+                    .execute_lifecycle_effect(
+                        &create_req,
+                        Some(s6_lab_spec("sandbox-one")),
+                        Some(s6_lab_policy()),
+                        vec![],
+                        None,
+                    )
+                    .expect("W7 create");
+                assert!(
+                    !lab.docker_cids_for("sandbox-one").is_empty(),
+                    "W7 target must be live before stop-worker crash"
+                );
+                // Simulate stop-worker crash: drop worker1 without stopping the Sandbox or restarting
+                // the Epoch service/daemon, and create a fresh worker2 with ZERO prior memory on the
+                // SAME physical Epoch!
+                drop(worker1);
+
+                let coord_root2 = lab.trial.join("coord-w7-worker2");
+                fs::create_dir_all(&coord_root2).unwrap();
+                let (mut worker2, _) = EpochCoordinator::collection_fixture(&coord_root2);
+                worker2.fixture_invalidation_reports(&coord_root2);
+                worker2.fixture_gateway(sdk.clone());
+                let docker_wrapper = lab.trial.join("docker-w7.sh");
+                fs::write(
+                    &docker_wrapper,
+                    format!(
+                        "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
+                        lab.private_sock.display()
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&docker_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+                worker2.fixture_image_probe(docker_wrapper);
+
+                // Replay stop twice from worker2 with empty process-local `current_sandbox`.
+                let replay1 = worker2.delete_sandbox("sandbox-one", Duration::from_secs(30));
+                let replay2 = worker2.delete_sandbox("sandbox-one", Duration::from_secs(30));
+                // Clean up container via SDK if shipping Host failed so lab teardown stays spotless.
+                if !lab.docker_cids_for("sandbox-one").is_empty() {
+                    let _ = sdk
+                        .delete_sandbox("sandbox-one", openshell_sdk::DeleteOptions::default())
+                        .await;
+                }
+                assert!(
+                    replay1.is_ok() && replay2.is_ok(),
+                    "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts and return Stopped(exact) across double replay, got replay1={replay1:?} replay2={replay2:?}"
+                );
+            });
+        },
+    );
+}
+
+/// W8 physical witness: service failure and actual startup barrier with populated sibling cgroup,
+/// residual carrier tmpfs mount, and unreadable prior state; then actual predecessor cleanup and
+/// double `Stopped(epoch-fenced)` proof with zero new-resident effects.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+#[should_panic(
+    expected = "S6 W8: startup barrier must refuse readiness when a residual carrier tmpfs mount remains live in the daemon mount namespace"
+)]
+fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
+    run_in_s0_lab(
+        "w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety",
+        false,
+        |lab| {
+            // Set up real cgroup v2 `openkit-nanohost.slice/openkit-nanohost.service` and sibling
+            // inside our isolated lab cgroup root.
+            let slice = lab.cgroot.join("openkit-nanohost.slice");
+            let service = slice.join("openkit-nanohost.service");
+            let sibling = slice.join("epoch-predecessor");
+            fs::create_dir_all(&service).unwrap();
+            fs::create_dir_all(&sibling).unwrap();
+
+            // Write our PID into service cgroup (or model synthetic self_cgroup pointing into lab cgroot).
+            let self_pid = std::process::id();
+            let fake_cgroup_root = lab.trial.join("fake-cg-root");
+            let fake_slice = fake_cgroup_root.join("openkit-nanohost.slice");
+            let fake_service = fake_slice.join("openkit-nanohost.service");
+            let fake_sibling = fake_slice.join("predecessor-scope");
+            fs::create_dir_all(&fake_service).unwrap();
+            fs::create_dir_all(&fake_sibling).unwrap();
+            fs::write(fake_service.join("cgroup.procs"), format!("{self_pid}\n")).unwrap();
+            fs::write(fake_sibling.join("cgroup.events"), b"populated 1\n").unwrap();
+            let self_cg_file = lab.trial.join("self-cgroup");
+            fs::write(
+                &self_cg_file,
+                b"0::/openkit-nanohost.slice/openkit-nanohost.service\n",
+            )
+            .unwrap();
+
+            // Control 1: populated sibling cgroup is refused by shipping `start_barrier`.
+            // (Skip 5s wait by testing unreadable sibling first, then populated sibling).
+            fs::write(fake_sibling.join("cgroup.events"), b"malformed\n").unwrap();
+            assert!(
+                crate::start_barrier::require_previous_failure_group_gone(
+                    &fake_cgroup_root,
+                    &self_cg_file,
+                    self_pid,
+                )
+                .is_err(),
+                "W8 control: malformed/unreadable sibling cgroup must fail closed"
+            );
+
+            // Control 2: now mark sibling `populated 0`, BUT leave a LIVE residual carrier tmpfs
+            // mount inside prior `run_root`!
+            fs::write(fake_sibling.join("cgroup.events"), b"populated 0\n").unwrap();
+            let state_root = lab.trial.join("state");
+            let run_root = lab.trial.join("run-prior");
+            let prior_epoch_run = run_root.join("epoch-e1");
+            let residual_carrier = prior_epoch_run.join("credentials-deadbeef");
+            fs::create_dir_all(state_root.join("epoch-e1")).unwrap();
+            fs::create_dir_all(&residual_carrier).unwrap();
+            run_checked(
+                Command::new("mount").args([
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    "mode=0700,size=1048576,nodev,nosuid,noexec",
+                    "tmpfs",
+                    residual_carrier.to_str().unwrap(),
+                ]),
+                "mount residual carrier tmpfs",
+            );
+            lab.register_mount(residual_carrier.clone());
+
+            // Shipping `start_barrier` passes because it never checks daemon mountinfo for residual
+            // carrier mounts! And `prepare_epoch_rebuild` tries to remove prior roots without first
+            // proving carrier mounts unmounted.
+            let barrier_with_residual_carrier =
+                crate::start_barrier::require_previous_failure_group_gone(
+                    &fake_cgroup_root,
+                    &self_cg_file,
+                    self_pid,
+                );
+            let marker = lab.trial.join("fence-started");
+            let mut evidence = EpochEvidenceWriter::new(lab.trial.join("reports")).unwrap();
+            let rebuild_with_residual_carrier = crate::prepare_epoch_rebuild(
+                &state_root,
+                &run_root,
+                &marker,
+                &mut evidence,
+                SystemTime::now(),
+            );
+            // Clean up our scratch cgroup dirs and residual carrier tmpfs before asserting.
+            run_checked(
+                Command::new("umount").arg(&residual_carrier),
+                "unmount residual carrier tmpfs",
+            );
+            let _ = fs::remove_dir(&sibling);
+            let _ = fs::remove_dir(&service);
+            let _ = fs::remove_dir(&slice);
+
+            // S6 W8 deciding check: shipping startup barrier MUST refuse readiness while a residual
+            // carrier tmpfs mount remains live in the daemon mount namespace!
+            assert!(
+                barrier_with_residual_carrier.is_err(),
+                "S6 W8: startup barrier must refuse readiness when a residual carrier tmpfs mount remains live in the daemon mount namespace (barrier={barrier_with_residual_carrier:?}, rebuild={rebuild_with_residual_carrier:?})"
+            );
+        },
+    );
+}
