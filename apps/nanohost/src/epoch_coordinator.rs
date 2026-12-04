@@ -1379,6 +1379,7 @@ pub struct EpochCoordinator {
     image_backend: DockerImageBackend,
     persistent_volumes: PersistentVolumeStore,
     renewed_writer_proof: Option<WriterAbsenceProof<'static>>,
+    predecessor_absence_qualified: bool,
     credential_carrier: Option<crate::credential_carrier::CredentialCarrier>,
     static_provider_bindings: Vec<crate::openshell_provider_delivery::StaticProviderBinding>,
     physical_epoch: String,
@@ -2139,8 +2140,16 @@ async fn sandbox_delete_with_observation(
     Result<LifecycleEffectResult, EpochFault>,
     Option<serde_json::Value>,
 ) {
+    let summary = observe_sandbox_before_stop(observation, operation_deadline).await;
+    (deletion.await, summary)
+}
+
+async fn observe_sandbox_before_stop(
+    observation: impl std::future::Future<Output = Option<serde_json::Value>>,
+    operation_deadline: tokio::time::Instant,
+) -> Option<serde_json::Value> {
     let now = tokio::time::Instant::now();
-    let summary = if now < operation_deadline {
+    if now < operation_deadline {
         let collection_deadline = operation_deadline.min(now + Duration::from_secs(1));
         tokio::time::timeout_at(collection_deadline, observation)
             .await
@@ -2149,8 +2158,7 @@ async fn sandbox_delete_with_observation(
     } else {
         drop(observation);
         None
-    };
-    (deletion.await, summary)
+    }
 }
 
 impl EpochCoordinator {
@@ -2428,6 +2436,7 @@ impl EpochCoordinator {
             image_backend,
             persistent_volumes,
             renewed_writer_proof: Some(renewed_writer_proof),
+            predecessor_absence_qualified: false,
             credential_carrier: None,
             static_provider_bindings: Vec::new(),
             physical_epoch,
@@ -2486,8 +2495,14 @@ impl EpochCoordinator {
             }
             self.persistent_volumes.release_writer(proof)?;
             self.renewed_writer_proof = None;
+            self.predecessor_absence_qualified = true;
         }
         Ok(())
+    }
+
+    /// The authenticated successor can observe a recognized original without touching this Epoch's writer.
+    pub(crate) fn can_observe_predecessor_absence(&self) -> bool {
+        self.predecessor_absence_qualified && !self.monitor.member_failure_signal.is_failed()
     }
 
     /// Returns the epoch-retained outer route projection for successor rebinding.
@@ -2700,8 +2715,13 @@ impl EpochCoordinator {
         id: &str,
         origin: &str,
         name: &str,
-    ) -> Result<bool, crate::openshell_address::AddressError> {
+    ) -> Result<LifecycleEffectOutput, crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, sandbox_name};
+
+        let pending = || LifecycleEffectOutput {
+            state: "stop-pending".to_owned(),
+            resource_summary: None,
+        };
 
         if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
             return Err(AddressError::Conflict);
@@ -2709,7 +2729,14 @@ impl EpochCoordinator {
         if let Some(stopped) = self.stopped_incarnations.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
             let original = stopped.clone();
-            return Ok(self.prove_stopped_incarnation(&original, name).is_ok());
+            return Ok(if self.prove_stopped_incarnation(&original, name).is_ok() {
+                LifecycleEffectOutput {
+                    state: "deleted".to_owned(),
+                    resource_summary: None,
+                }
+            } else {
+                pending()
+            });
         }
         let original = self
             .admitted_incarnation
@@ -2720,33 +2747,38 @@ impl EpochCoordinator {
             .stop_deadline
             .get_or_insert_with(|| Instant::now() + Duration::from_secs(90));
         let original = original.clone();
-        let stopped = self.stop_original(&original, name);
-        if let Err(stage) = stopped {
-            eprintln!("nanohost Sandbox stop pending: {stage}");
-            if self
-                .docker_ingress
-                .as_ref()
-                .is_none_or(|ingress| !ingress.is_live())
-                || self
-                    .source_projection
+        let resource_summary = match self.stop_original(&original, name) {
+            Ok(summary) => summary,
+            Err(stage) => {
+                eprintln!("nanohost Sandbox stop pending: {stage}");
+                if self
+                    .docker_ingress
                     .as_ref()
-                    .is_none_or(|sources| sources.require_closed_gate().is_err())
-            {
-                let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
+                    .is_none_or(|ingress| !ingress.is_live())
+                    || self
+                        .source_projection
+                        .as_ref()
+                        .is_none_or(|sources| sources.require_closed_gate().is_err())
+                {
+                    let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
+                }
+                return Ok(pending());
             }
-            return Ok(false);
-        }
+        };
         self.current_sandbox = None;
         self.admitted_incarnation = None;
         self.stopped_incarnations.insert(id.to_owned(), original);
-        Ok(true)
+        Ok(LifecycleEffectOutput {
+            state: "deleted".to_owned(),
+            resource_summary,
+        })
     }
 
     fn stop_original(
         &mut self,
         original: &SandboxIncarnation,
         name: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<serde_json::Value>, &'static str> {
         let deadline = original
             .stop_deadline
             .ok_or("original Sandbox stop allowance unavailable")?;
@@ -2790,6 +2822,16 @@ impl EpochCoordinator {
                     admitted,
                 ))
         })?;
+        let resource_summary = tokio::task::block_in_place(|| {
+            self.runtime.block_on(observe_sandbox_before_stop(
+                crate::resource_summary::observe_before_delete(
+                    self.image_backend.docker_socket(),
+                    native,
+                    name,
+                ),
+                deadline.into(),
+            ))
+        });
         containers.freeze(deadline)?;
         sources.withdraw(name)?;
         if let Some(carrier) = &self.credential_carrier {
@@ -2811,7 +2853,7 @@ impl EpochCoordinator {
         // Private Provider cleanup remains separate hygiene. It must finish before reuse.
         self.remove_credentials_after_absence()
             .map_err(|_| "Sandbox Provider cleanup unproved")?;
-        Ok(())
+        Ok(resource_summary)
     }
 
     fn prove_stopped_incarnation(
@@ -2914,6 +2956,7 @@ impl EpochCoordinator {
                 image_backend: DockerImageBackend::new(root.join("missing-docker")),
                 persistent_volumes,
                 renewed_writer_proof: None,
+                predecessor_absence_qualified: false,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
                 physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),

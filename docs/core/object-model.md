@@ -17,6 +17,8 @@ The Create outbox and linked consumption belong to O35 and M5. The Host receipt 
 
 O24 uses the canonical `sbxi_<uuidv7>` as its runtime ID. O18 retains the original incarnation in the per-package backend binding before Create contact. O35 keys the original Create from that binding and its payload. O31 projects the current canonical `hepoch_<uuidv7>`. O28 retains the exact attachment generation. See [Sandbox Incarnation Map](../specs/20260802-nanohost_runtime_and_transport.md#sandbox-incarnation-map).
 
+An authenticated successor stop observation reports physical absence for the original O24 incarnation only. M7 verifies the applied O31 Epoch fence. O17, O18 and the affected O28 claim remain held for S5. See [Physical Epoch Identity And Recovery](../specs/20260802-nanohost_runtime_and_transport.md#physical-epoch-identity-and-recovery).
+
 ## Boundaries
 
 This file does not own object semantics, does not promote implementation details into the abstract core model, and does not authorize product-code changes. It does not replace the conceptual owners indexed by the core README. It excludes external test doubles and does not treat test-only writers as production writers. Citations are current-head evidence and can become stale when code moves; the checker detects missing paths and impossible line ranges but cannot prove semantic completeness.

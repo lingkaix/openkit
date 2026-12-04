@@ -1784,8 +1784,8 @@
         {
           "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 808,
-          "lineEnd": 808
+          "lineStart": 844,
+          "lineEnd": 844
         },
         {
           "name": "consumes a dropped Create result by its original Q on a successor connection",

@@ -697,7 +697,10 @@ export type CleanupOnlyNanoHostMutation =
   | { readonly kind: 'claim'; readonly occurrence: NanoHostCleanupOccurrence }
   | { readonly kind: 'failed' }
   | { readonly kind: 'create-failed' }
-  | { readonly kind: 'result'; readonly result: NanoHostClaimedCleanupResult }
+  | {
+      readonly kind: 'result';
+      readonly result: Extract<NanoHostClaimedCleanupResult, { kind: 'deleted' }>;
+    }
   | { readonly kind: 'image'; readonly decision: NonNullable<CleanupOnlyRecovery['imageDecision']> }
   | { readonly kind: 'finish' };
 
@@ -890,13 +893,6 @@ export function applyNanoHostCleanupOnlyMutation(
     });
   }
   const { result } = mutation;
-  const absent =
-    result.kind === 'fenced-absence' &&
-    result.originPhysicalEpoch === session.originPhysicalEpoch &&
-    target.physicalEpoch !== session.originPhysicalEpoch &&
-    (!proof?.occurrence ||
-      (target.identityId === proof.occurrence.identityId &&
-        target.connectionGeneration > proof.occurrence.connectionGeneration));
   const deleted =
     result.kind === 'deleted' &&
     proof?.occurrence &&
@@ -910,7 +906,7 @@ export function applyNanoHostCleanupOnlyMutation(
   if (
     !['cleanup-failed', 'cleanup-pending'].includes(session.state) ||
     proof?.physicalCleanup ||
-    (!absent && !deleted)
+    !deleted
   )
     throw new Error('Unused NanoHost claim has no original result.');
   if (session.state === 'cleanup-failed')
@@ -930,9 +926,7 @@ export function applyNanoHostCleanupOnlyMutation(
     occurrence: proof?.occurrence ?? null,
     ...(readyBindingProof ? { readyBindingProof } : {}),
     physicalCleanup: {
-      connectionGeneration: deleted
-        ? proof!.occurrence!.connectionGeneration
-        : target.connectionGeneration,
+      connectionGeneration: proof!.occurrence!.connectionGeneration,
       physicalEpoch: target.physicalEpoch,
       observedAt,
     },
@@ -1014,7 +1008,7 @@ export type NanoHostRecoveryMutation = {
       readonly cleanupOccurrence?: NanoHostCleanupOccurrence | undefined;
       readonly cleanupUnknownRequestId?: string | undefined;
       readonly cleanupResult?:
-        | NanoHostClaimedCleanupResult
+        | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>
         | NanoHostWorkspaceCleanupProof
         | z.output<typeof NanoHostHarnessCloseProofSchema>
         | undefined;
@@ -1630,13 +1624,6 @@ export function applyNanoHostRecoveryMutation(
             target.physicalEpoch === session.originPhysicalEpoch &&
             result.observedAt === observedAt &&
             isDeepStrictEqual(cleanupReaders?.readIdleDelete?.(session), result);
-          break;
-        case 'fenced-absence':
-          proved =
-            sameTarget &&
-            result.originPhysicalEpoch === session.originPhysicalEpoch &&
-            target.physicalEpoch !== result.originPhysicalEpoch &&
-            (!proof.cleanupUnknownAt || target.observedAt > proof.cleanupUnknownAt);
           break;
         case 'harness-close':
           proved =

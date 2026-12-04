@@ -224,6 +224,17 @@ fn mount_rows() -> Result<Vec<(PathBuf, bool)>, &'static str> {
         .collect()
 }
 
+/// Checks the start namespace before any former Epoch root can be removed or placed in custody.
+pub(crate) fn require_prior_mounts_absent(root: &Path) -> Result<(), &'static str> {
+    if mount_rows()?
+        .iter()
+        .any(|(mount, _)| mount != root && mount.starts_with(root))
+    {
+        return Err("NanoHost prior Epoch still has descendant mounts");
+    }
+    Ok(())
+}
+
 pub(crate) fn mount_present(path: &Path) -> Result<bool, &'static str> {
     Ok(mount_rows()?.iter().any(|(mount, _)| mount == path))
 }
