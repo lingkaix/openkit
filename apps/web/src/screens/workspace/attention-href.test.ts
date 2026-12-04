@@ -74,7 +74,7 @@ describe('attention row links', () => {
           },
         })
       )
-    ).toBe('/workspace-changes?recovery=wrr_1');
+    ).toBe('/workspace-changes?workspace=ws_1&recovery=wrr_1');
   });
 
   it('does not link knowledge', () => {

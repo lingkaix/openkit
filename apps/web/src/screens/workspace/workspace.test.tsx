@@ -2842,6 +2842,88 @@ describe('Needs you (board 07)', () => {
       expect(listWorkspaces).toHaveBeenCalledTimes(3);
     });
 
+    function bothWorkspaceAttention(listAttention: ReturnType<typeof vi.fn>) {
+      return makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': listAttention,
+        },
+      });
+    }
+
+    /** B's next attention read is empty; A's row stays. */
+    function emptyBAttention(listAttention: ReturnType<typeof vi.fn>) {
+      listAttention.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+        return { items: [] };
+      });
+    }
+
+    it('drops a Workspace attention row when its refetch stays on the same millisecond', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-07-21T12:00:00.000Z'));
+      try {
+        const listAttention = vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+            if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+            return { items: [B_QUESTION_ROW] };
+          });
+        const queryClient = renderApp('/needs-you', bothWorkspaceAttention(listAttention));
+        expect(
+          await screen.findByRole('heading', { name: 'Choose the audit scope' })
+        ).toBeInTheDocument();
+        const key = workspaceKeys.attention(WORKSPACE_B.id);
+        const updatedAt = queryClient.getQueryState(key)?.dataUpdatedAt;
+        expect(updatedAt).toBe(Date.now());
+
+        emptyBAttention(listAttention);
+        await act(async () => {
+          await queryClient.refetchQueries({ queryKey: key });
+        });
+
+        expect(queryClient.getQueryData(key)).toEqual([]);
+        expect(queryClient.getQueryState(key)?.dataUpdatedAt).toBe(updatedAt);
+        await waitFor(() =>
+          expect(
+            screen.queryByRole('heading', { name: 'Choose the audit scope' })
+          ).not.toBeInTheDocument()
+        );
+        expect(screen.getByRole('heading', { name: 'Answer required' })).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('drops a Workspace attention row when the query cache replaces it at the same updatedAt', async () => {
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+          if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+          return { items: [B_QUESTION_ROW] };
+        });
+      const queryClient = renderApp('/needs-you', bothWorkspaceAttention(listAttention));
+      expect(
+        await screen.findByRole('heading', { name: 'Choose the audit scope' })
+      ).toBeInTheDocument();
+      const key = workspaceKeys.attention(WORKSPACE_B.id);
+      const updatedAt = queryClient.getQueryState(key)?.dataUpdatedAt;
+      expect(typeof updatedAt).toBe('number');
+
+      act(() => {
+        queryClient.setQueryData(key, [], { updatedAt });
+      });
+
+      expect(queryClient.getQueryData(key)).toEqual([]);
+      expect(queryClient.getQueryState(key)?.dataUpdatedAt).toBe(updatedAt);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('heading', { name: 'Choose the audit scope' })
+        ).not.toBeInTheDocument()
+      );
+      expect(screen.getByRole('heading', { name: 'Answer required' })).toBeInTheDocument();
+    });
+
     it('keeps row focus when Workspace discovery adds another Workspace', async () => {
       const first = admissions([WORKSPACE_A]);
       const both = admissions([WORKSPACE_A, WORKSPACE_B]);
@@ -2867,6 +2949,37 @@ describe('Needs you (board 07)', () => {
       await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
       await waitFor(() =>
         expect(navigation).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps an Open thread focused when Workspace discovery adds another Workspace', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [OPEN_ONLY_ROW] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      const open = await screen.findByRole('link', { name: 'Open thread' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(listAttention).toHaveBeenCalledWith(
           expect.objectContaining({ workspaceId: WORKSPACE_B.id })
         )
       );

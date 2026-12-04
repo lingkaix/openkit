@@ -210,7 +210,7 @@ describe('timeline object resolver', () => {
         requiredHumanDecision: null,
       }),
     });
-    expect(hrefOf(recovery)).toBe('/workspace-changes?recovery=wrr_1');
+    expect(hrefOf(recovery)).toBe('/workspace-changes?workspace=ws_1&recovery=wrr_1');
     expect(recovery).toMatchObject({ focus: 'recovery-wrr_1', notice: null });
     const knowledge = resolve({
       kind: 'attention',
