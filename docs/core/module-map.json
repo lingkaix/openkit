@@ -705,6 +705,30 @@
       ],
       "publicEntryPoints": [
         {
+          "name": "retireNanoHostRuntimeTargetEpoch",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+          "line": 558
+        },
+        {
+          "name": "writeNanoHostRuntimeTargetEpochState",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+          "line": 590
+        },
+        {
+          "name": "revokeRunBoundAccessTokensInDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/auth/access-token-store.ts",
+          "line": 855
+        },
+        {
+          "name": "revokeUserAccessTokensInDb",
+          "kind": "function",
+          "path": "apps/nanocore/src/auth/access-token-store.ts",
+          "line": 864
+        },
+        {
           "name": "createProductionNanoHostSessionDispatch",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.ts",

@@ -1780,9 +1780,9 @@
               "module": "M7",
               "operation": "begin epoch retirement",
               "citation": {
-                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
-                "lineStart": 364,
-                "lineEnd": 387
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 558,
+                "lineEnd": 587
               }
             }
           ],
@@ -1802,18 +1802,18 @@
               "module": "M7",
               "operation": "begin epoch retirement and initialize the fence",
               "citation": {
-                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
-                "lineStart": 362,
-                "lineEnd": 374
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 558,
+                "lineEnd": 587
               }
             },
             {
               "module": "M7",
               "operation": "compare-and-set the fence for staging and settlement",
               "citation": {
-                "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
-                "lineStart": 385,
-                "lineEnd": 393
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 590,
+                "lineEnd": 623
               }
             }
           ],
@@ -1944,7 +1944,7 @@
           "state": "epoch-retirement-fenced",
           "exit": {
             "kind": "epoch invalidation settlement or successor epoch",
-            "summary": "The epoch-invalidation owner writes and settles vault_epoch_fence_json; a successor fresh-ready epoch supersedes the old physical incarnation.",
+            "summary": "M7 commits the original Native retirement, applies its exact Core Vault receipt, and settles the same Native fence. A fresh successor Epoch can become eligible after its own admission.",
             "evidence": {
               "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts",
               "lineStart": 364,
@@ -1963,10 +1963,10 @@
           "exit": null,
           "evidence": {
             "path": "apps/nanocore/src/storage/command-request-records.ts",
-            "lineStart": 211,
+            "lineStart": 215,
             "lineEnd": 235
           },
-          "note": "the guard says reconnecting the same physical Epoch does not reopen the retired writer; only a distinct physical Epoch can proceed"
+          "note": "Terminal for the original physical Epoch. The retained Core request permanently prevents that Epoch from delegating a Vault writer after reconnect. A distinct physical Epoch gets a separate readiness and eligibility decision. Absence still requires the exact applied original receipt."
         }
       ],
       "links": [

@@ -996,16 +996,6 @@ export function fenceNanoHostEpochInDb(
   return { state: 'settled', receipt: writeNanoHostEpochFenceReceipt(db, intent) };
 }
 
-/** The closed legacy RuntimeTarget path cannot make an independently verified epoch decision. */
-export function fenceVaultCredentialWritersForEpoch(
-  db: CoreDb,
-  _targetId: string,
-  _physicalEpoch: string
-): never {
-  assertControlProductWriter(db.sqlite);
-  throw new ControlProductPreconditionError();
-}
-
 /** Repeats the exact pending holder and current use authority in the receipt transaction. */
 function activateVaultCredentialWriter(
   db: CoreDb,

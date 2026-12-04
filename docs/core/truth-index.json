@@ -1583,6 +1583,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
+          "lineStart": 4971,
+          "lineEnd": 4971,
+          "name": "enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation"
+        },
+        {
           "path": "apps/nanocore/src/runtime/nanohost-effect-first-carriage.test.ts",
           "lineStart": 354,
           "lineEnd": 354,
@@ -1612,6 +1618,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
+          "lineStart": 4701,
+          "lineEnd": 4701,
+          "name": "registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result"
+        },
         {
           "path": "apps/nanocore/src/runtime/nanohost-credential-effect-identity.test.ts",
           "lineStart": 10,
@@ -1764,6 +1776,12 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 609,
+          "lineEnd": 609,
+          "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
+        },
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
           "lineStart": 139,
           "lineEnd": 139,
           "name": "inspects a committed fence after acknowledgement loss without sending it twice"
@@ -1799,6 +1817,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 5040,
+          "lineEnd": 5040,
+          "name": "S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold"
+        },
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",

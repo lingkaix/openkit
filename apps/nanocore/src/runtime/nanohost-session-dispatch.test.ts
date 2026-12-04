@@ -1859,7 +1859,10 @@ describe('authoritative NanoHost session dispatch', () => {
       ).not.toBe(204);
       expect(await invalidBaseline.result).toBeInstanceOf(Error);
       const abandoned = await queue();
-      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(physicalConnection!);
+      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(
+        physicalConnection!,
+        abandoned.id
+      );
       oldDelivery.abandon();
       expect(await abandoned.result).toBeInstanceOf(Error);
       const independent = await queue();
@@ -1964,7 +1967,10 @@ describe('authoritative NanoHost session dispatch', () => {
       try {
         const phased = await queue();
         await vi.advanceTimersByTimeAsync(119000);
-        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          phased.id
+        );
         await vi.advanceTimersByTimeAsync(2000);
         expect(phasedDelivery.signal?.aborted).toBe(false);
         expect(
@@ -1987,14 +1993,17 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(await lost.result).toBeInstanceOf(Error);
         expect((await post(path, {})).status).toBe(204);
         const absolute = await queue();
-        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          absolute.id
+        );
         await vi.advanceTimersByTimeAsync(119000);
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, absolute.id);
         await vi.advanceTimersByTimeAsync(1000);
         expect(absoluteDelivery.signal?.aborted).toBe(true);
         expect(await absolute.result).toBeInstanceOf(Error);
         const interrupted = await queue();
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, interrupted.id);
         const cancel = vi.fn();
         let markReading!: () => void;
         const reading = new Promise<void>((resolve) => {
@@ -2213,7 +2222,7 @@ describe('authoritative NanoHost session dispatch', () => {
     };
   }
 
-  it.fails('S4P W6 — refuses workspace.collect reports with a foreign JSON requestId or foreign raw request header without abandoning B waiter or timer, then accepts B exact result once', async () => {
+  it('S4P W6 — refuses workspace.collect reports with a foreign JSON requestId or foreign raw request header without abandoning B waiter or timer, then accepts B exact result once', async () => {
     const h = await startCollectionIsolationHost();
     try {
       // 1. Foreign JSON requestId is refused while B's waiter remains intact and accepts B's exact result once.
@@ -2299,7 +2308,7 @@ describe('authoritative NanoHost session dispatch', () => {
     }
   });
 
-  it.fails('S4P W6 — refuses anonymous malformed or over-limit workspace.collect result bytes without abandoning B waiter, then accepts B exact result once', async () => {
+  it('S4P W6 — refuses anonymous malformed or over-limit workspace.collect result bytes without abandoning B waiter, then accepts B exact result once', async () => {
     const h = await startCollectionIsolationHost();
     try {
       for (const anonymousOrOverLimit of [
@@ -4689,7 +4698,7 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     };
   }
 
-  it.fails('registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result', async () => {
+  it('registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result', async () => {
     const h = await startW6Http2Host();
     try {
       const reqA = '1'.padStart(64, 'a');
@@ -4767,7 +4776,7 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     }
   });
 
-  it.fails('holds A result/ACK at the port while probing selection for distinct-subject B of the same operation kind without cross-resolution', async () => {
+  it('holds A result/ACK at the port while probing selection for distinct-subject B of the same operation kind without cross-resolution', async () => {
     const h = await startW6Http2Host();
     const holdA = Promise.withResolvers<void>();
     const enteredA = Promise.withResolvers<void>();

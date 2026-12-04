@@ -2,6 +2,8 @@
 
 The scheduler record owner compares queued or admitted status inside the original Core attempt transaction. The Native backend-session owner compares the prior recovery bytes or exact state and clock on the original attempt. Sandbox, Harness and Session-binding writes remain in the Harness record owner after their existing binding, physical Epoch and idle-occupancy checks.
 
+The NanoHost dispatcher selects effect results by fixed operation and original request ID. The existing carriage bound permits one queued command per operation and distinct result-only waiters within the shared pending limit. The final first-write callback repeats current session, physical Epoch and delivery authority. A retained receipt joins its exact consumer before acknowledgement. Collection refusal leaves other occurrences and their deadlines intact.
+
 Boot and standalone App composition use the same production NanoHost dispatcher with guarded first carriage enabled. `nanohost-effect-first-carriage.test.ts` exercises all fixed poll routes and one-shot build input through that constructor. Exact image non-enqueue proof becomes the existing environment `unavailable` refusal; known image settlement is read first, and prior intent or uncertain delivery remains result-only or fenced. Transport qualification remains tracked by [#951](https://github.com/lingkaix/openkit/issues/951).
 
 The native Goal Knowledge ask/tell fixture uses the seeded `index` page identity as its one-term title query. Fresh Workspace and Server notebooks have no Goal facts. The fixture keeps both real page reads, scope-qualified citations, separate Knowledge Manager usage, and shared Goal lineage assertions.

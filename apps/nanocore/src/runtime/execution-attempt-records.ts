@@ -9,8 +9,8 @@ import {
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { revokeRunBoundAccessTokensInDb } from '../auth/access-token-store.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { revokeRunBoundAccessTokensInDb } from '../auth/run-bound-access-token-native.js';
 import {
   type CoreSchedulerQueueEntry,
   listQueuedSchedulerAdmissionEntries,

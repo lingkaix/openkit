@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   mutateNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
+  retireNanoHostRuntimeTargetEpoch,
+  writeNanoHostRuntimeTargetEpochState,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import {
@@ -359,36 +361,29 @@ export function beginNanoHostEpochRetirement(
     receipt: null,
     lastTransition: previous?.lastTransition,
   };
-  const changed = sqlite
-    .prepare(
-      `UPDATE nanohost_runtime_targets SET ready = 0, fresh_empty = 0, physical_epoch = NULL,
-        vault_epoch_fence_json = ? WHERE target_id = ? AND connection_generation = ?
-        AND physical_epoch = ? AND vault_epoch_fence_json IS ?`
+  if (
+    !retireNanoHostRuntimeTargetEpoch(
+      { sqlite },
+      {
+        targetId: placement.runtimeTargetId,
+        deploymentId: placement.deploymentId,
+        identityId: target.identityId,
+        generation: target.generation,
+        physicalEpoch: placement.physicalEpoch,
+        expected: target.epochFence,
+        next: JSON.stringify(fence),
+      }
     )
-    .run(
-      JSON.stringify(fence),
-      placement.runtimeTargetId,
-      target.generation,
-      target.physicalEpoch,
-      target.epochFence
-    );
-  if (changed.changes !== 1)
+  )
     throw new RuntimeTargetRefusal('NanoHost epoch retirement lost its original target.');
 }
 
 function replaceTargetState(
   sqlite: Database.Database,
-  targetId: string,
-  previous: string | null,
+  original: EpochTargetRow,
   next: z.infer<typeof retainedTargetState>
 ): void {
-  const changed = sqlite
-    .prepare(
-      `UPDATE nanohost_runtime_targets SET vault_epoch_fence_json = ?
-        WHERE target_id = ? AND vault_epoch_fence_json IS ?`
-    )
-    .run(JSON.stringify(next), targetId, previous);
-  if (changed.changes !== 1)
+  if (!writeNanoHostRuntimeTargetEpochState({ sqlite }, original, JSON.stringify(next)))
     throw new RuntimeTargetRefusal('NanoHost epoch fence lost its original record.');
 }
 
@@ -401,14 +396,15 @@ export function stageNanoHostEpochInvalidation(
   const intent = epochIntent.parse(input);
   const target = readTarget(sqlite, intent.target.runtimeTargetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!fence || !matchesEpochIntent(fence.placement, intent))
+  if (!target || !fence || !matchesEpochIntent(fence.placement, intent))
     throw new RuntimeTargetRefusal('NanoHost epoch fence intent has no exact retiring placement.');
   if (fence.intent) {
     if (!isDeepStrictEqual(fence.intent, intent))
       throw new RuntimeTargetRefusal('NanoHost epoch fence intent replay conflicts.');
     return;
   }
-  replaceTargetState(sqlite, intent.target.runtimeTargetId, target?.epochFence ?? null, {
+  assertRetiringTarget(target, fence.placement);
+  replaceTargetState(sqlite, target, {
     ...fence,
     intent,
   });
@@ -454,7 +450,7 @@ export function settleNanoHostEpochInvalidation(
   const targetId = receipt.intent.target.runtimeTargetId;
   const target = readTarget(sqlite, targetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!fence?.intent || !matchesNanoHostEpochReceipt(fence.intent, receipt))
+  if (!target || !fence?.intent || !matchesNanoHostEpochReceipt(fence.intent, receipt))
     throw new RuntimeTargetRefusal('NanoHost epoch fence receipt has no exact original intent.');
   if (fence.receipt) {
     if (!isDeepStrictEqual(fence.receipt, receipt))
@@ -462,7 +458,7 @@ export function settleNanoHostEpochInvalidation(
     return;
   }
   assertRetiringTarget(target, fence.placement);
-  replaceTargetState(sqlite, targetId, target?.epochFence ?? null, { ...fence, receipt });
+  replaceTargetState(sqlite, target, { ...fence, receipt });
 }
 
 /** Guards generation replacement and prevents a fenced generation from returning to readiness. */
@@ -509,17 +505,30 @@ export function applyNanoHostRuntimeTargetMutation(
   assertNanoHostEpochTransition(target, retained, original.input);
   const value = mutateNanoHostRuntimeTarget({ sqlite }, original.input);
   if (value) {
-    replaceTargetState(sqlite, value.targetId, target?.epochFence ?? null, {
-      schemaVersion: 1,
-      placement: fence,
-      intent: retained?.intent ?? null,
-      receipt: retained?.receipt ?? null,
-      lastTransition: {
-        occurrenceId: original.occurrenceId,
-        originalDigest: sha256CanonicalJson(original),
-        result: value,
+    replaceTargetState(
+      sqlite,
+      {
+        targetId: value.targetId,
+        identityId: value.identityId,
+        deploymentId: value.deploymentId,
+        physicalEpoch: value.physicalEpoch,
+        generation: value.connectionGeneration,
+        ready: value.ready ? 1 : 0,
+        freshEmpty: value.freshEmpty ? 1 : 0,
+        epochFence: target?.epochFence ?? null,
       },
-    });
+      {
+        schemaVersion: 1,
+        placement: fence,
+        intent: retained?.intent ?? null,
+        receipt: retained?.receipt ?? null,
+        lastTransition: {
+          occurrenceId: original.occurrenceId,
+          originalDigest: sha256CanonicalJson(original),
+          result: value,
+        },
+      }
+    );
   }
   return { state: 'ready', value };
 }

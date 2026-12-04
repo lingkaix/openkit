@@ -182,7 +182,7 @@ describe('canonical user lifecycle', () => {
   });
 
   it('S4P W7 — revoking one run-bound access token leaves another run token for the same user active while user disable revokes the entire authorized set', async () => {
-    const { revokeRunBoundAccessTokensInDb } = await import('./run-bound-access-token-native.js');
+    const { revokeRunBoundAccessTokensInDb } = await import('./access-token-store.js');
     const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w7-run-token-'));
     const coreDb = openCoreDb(root);
     try {
