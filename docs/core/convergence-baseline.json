@@ -3,14 +3,14 @@
   "kind": "openkit-convergence-ratchet-baseline/v1",
   "checkers": {
     "object-model": {
-      "checkerCommit": "a1eec181bb5ca8a146f652a25da29869e9e1dccb",
+      "checkerCommit": "94ca98d1f7bfc8070fe0e1221c6de18bc91590ba",
       "counts": {
-        "factsWithMultipleWriters": 27,
-        "holdsWithoutExit": 6
+        "factsWithMultipleWriters": 29,
+        "holdsWithoutExit": 5
       }
     },
     "module-deps": {
-      "checkerCommit": "08220a22216436ca32de22b1503360b264fb5dde",
+      "checkerCommit": "eb1ad6f7dca101cc4ca219104accc438bf6bb777",
       "counts": {
         "filesWithoutModule": 150,
         "filesInTwoModules": 23,
@@ -19,12 +19,12 @@
       }
     },
     "truth-index": {
-      "checkerCommit": "13a42c5664ce2f760f89dddb113f8ff8876a306d",
+      "checkerCommit": "a10c63d56c073dbe7ab41eba54c68739918ff955",
       "counts": {
         "duplicates": 10,
-        "stale": 16,
-        "orphans": 2,
-        "conceptsWithoutTest": 1
+        "stale": 4,
+        "orphans": 0,
+        "conceptsWithoutTest": 0
       }
     }
   }
