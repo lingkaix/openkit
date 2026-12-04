@@ -3776,6 +3776,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const durableSandbox = this.findDurableSandboxBinding(identity);
     const durableBackend =
       session || durableSandbox ? null : this.findDurableBackendSession(identity);
+    // A journaled Create preparation has its own receipt and cleanup claim owner.
+    // Generic result-only recovery cannot register a Delete that has never been claimed.
+    if (durableBackend && !recovery) {
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+      if (attempt.phase !== 'closed' && attempt.deadline === null && attempt.operationId) {
+        const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
+        try {
+          if (readCreateOccurrence(workspace, attempt)?.requestId === attempt.operationId)
+            throw new NanoHostCleanupFencePendingError();
+        } finally {
+          workspace.sqlite.close();
+        }
+      }
+    }
     const durableCleanupFailure =
       durableBackend?.state === 'cleanup-failed' ? durableBackend : null;
     const pendingStorage =

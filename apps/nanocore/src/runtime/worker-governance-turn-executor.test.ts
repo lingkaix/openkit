@@ -14270,9 +14270,21 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     workingDirectory: '/tmp/openkit-bootstrap',
                   },
                 };
-              case 'sandbox.create':
+              case 'sandbox.create': {
                 externalSandbox = String(request.input.sandboxId);
+                const original = native.value.owner.readRuntimeTarget('runtime-target-test');
+                if (
+                  original.state !== 'ready' ||
+                  !original.value?.physicalEpoch ||
+                  !request.consumeResult
+                )
+                  throw new Error('The fixture requires the original Create result consumer.');
+                // Lose the reply to materialization after Core consumes the exact Create receipt.
+                await request.consumeResult(
+                  stockCreateReceipt(request.input, original.value.physicalEpoch).consumer
+                );
                 throw new Error('materialize failed after external effect');
+              }
               case 'bridge.close':
               case 'sandbox.delete':
                 expect(request.input.sandboxId).toBe(externalSandbox);
@@ -14456,8 +14468,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
         });
         expect(attempt).toMatchObject({
           phase: failTeardown || releaseInterrupted ? 'closing' : 'closed',
-          // Cleanup fences the possible effect; it never proves that the prior materialization was absent.
-          disposition: 'unknown',
+          // Cleanup proves the stop without rewriting the consumed Create decision.
+          disposition: 'accepted',
           fenceRef: failTeardown || releaseInterrupted ? null : expect.any(String),
           ...(failTeardown || releaseInterrupted ? {} : { outcomeRef: `turn:${turn.id}:failed` }),
         });
@@ -14565,7 +14577,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 }
               )
             )
-          ).toMatchObject({ state: 'unknown' });
+          ).toMatchObject({
+            state: 'attached',
+            attachmentGeneration: 1,
+            currentSandboxBindingRef: sandboxBindingRef,
+          });
         } else {
           expect(original?.proof?.physicalCleanup?.observedAt).toEqual(expect.any(String));
           expect(attempt.fenceRef).toBe(
