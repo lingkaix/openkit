@@ -8,6 +8,7 @@ import { parseReferenceScope } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
+import { workspaceReadSignal } from '../account/leave-scope';
 import { chatKeys, threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
@@ -181,10 +182,15 @@ export function useHumanAttention(workspaceId: string | null) {
   const client = useCoreClient();
   return useQuery({
     queryKey: workspaceKeys.attention(workspaceId ?? ''),
-    queryFn: async () =>
-      sortByWaitingTime(
-        (await client.operations['attention.list']({ workspaceId: workspaceId as string })).items
-      ),
+    queryFn: async ({ signal }) => {
+      const readSignal = workspaceReadSignal(workspaceId as string, signal);
+      const result = await client.operations['attention.list'](
+        { workspaceId: workspaceId as string },
+        { signal: readSignal }
+      );
+      readSignal.throwIfAborted();
+      return sortByWaitingTime(result.items);
+    },
     enabled: Boolean(workspaceId),
     refetchInterval: 5_000,
     refetchIntervalInBackground: false,

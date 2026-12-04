@@ -9,6 +9,7 @@ import { clearDashboardClockSamples } from '../chat/timeline/clock-offset';
 import { resetToastPolicy } from '../chat/timeline/toast-policy';
 import { useWorkspaceStore } from '../workspace-store';
 import { advanceAccountGeneration } from './generation';
+import { admitWorkspaceReads, resetDepartedWorkspaces } from './leave-scope';
 
 /** The single TanStack owner for protected account admission reads. */
 export const accountAdmissionKey = ['account', 'authorized-workspaces'] as const;
@@ -194,6 +195,7 @@ export function useAccountAdmission(options?: { readonly enabled?: boolean }) {
       const result = await client.operations['workspace.list']({}, { signal });
       // Reading the signal lets an account transition cancel this fetch before a late response commits.
       signal.throwIfAborted();
+      admitWorkspaceReads(result.items);
       offerReusableAdmission(queryClient, result);
       return result;
     },
@@ -259,6 +261,7 @@ export function useAccountMutation() {
     },
     onSuccess: (_data, variables) => {
       advanceAccountGeneration();
+      resetDepartedWorkspaces();
       clearDashboardClockSamples();
       toastQueue.clear();
       resetToastPolicy();

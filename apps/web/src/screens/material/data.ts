@@ -3,6 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+import { workspaceReadSignal } from '../account/leave-scope';
 import { useCurrentWorkspaceId } from '../chat/data';
 
 /** The server-owned Workspace Material projection used by the screen. */
@@ -121,20 +122,23 @@ export function useMaterialProposalText(workspaceId: string, artifact: GetArtifa
         (content.mediaType !== 'text/markdown' && content.mediaType !== 'text/plain')
       )
         throw new Error('The reviewed proposal text is unavailable.');
-      signal.throwIfAborted();
-      const download = await client.artifactFiles.download({
-        workspaceId,
-        artifactId: artifact.id,
-        artifactVersion: artifact.version,
-      });
+      const readSignal = workspaceReadSignal(workspaceId, signal);
+      const download = await client.artifactFiles.download(
+        {
+          workspaceId,
+          artifactId: artifact.id,
+          artifactVersion: artifact.version,
+        },
+        { signal: readSignal }
+      );
       const reader = download.body.getReader();
       const hash = sha256.create();
       const cancel = () => {
         void reader.cancel().catch(() => undefined);
       };
-      signal.addEventListener('abort', cancel, { once: true });
+      readSignal.addEventListener('abort', cancel, { once: true });
       try {
-        signal.throwIfAborted();
+        readSignal.throwIfAborted();
         if (
           download.byteLength !== content.byteLength ||
           download.contentDigest !== artifact.contentDigest
@@ -146,7 +150,7 @@ export function useMaterialProposalText(workspaceId: string, artifact: GetArtifa
         let byteLength = 0;
         while (true) {
           const { done, value } = await reader.read();
-          signal.throwIfAborted();
+          readSignal.throwIfAborted();
           if (done) break;
           if (value.byteLength === 0) continue;
           if (value.byteLength > content.byteLength - byteLength)
@@ -163,7 +167,7 @@ export function useMaterialProposalText(workspaceId: string, artifact: GetArtifa
           throw new Error('The reviewed proposal text is unavailable.');
         return parts.join('');
       } finally {
-        signal.removeEventListener('abort', cancel);
+        readSignal.removeEventListener('abort', cancel);
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
         hash.destroy();

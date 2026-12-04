@@ -8,7 +8,7 @@ import {
   operationHttpPath,
 } from '@openkit/app-api-schemas';
 import { ProtocolValidationError } from './errors.js';
-import type { ClientTransport } from './transport.js';
+import type { ClientRequestOptions, ClientTransport } from './transport.js';
 
 /** Exact immutable file bytes and verified response metadata; no full-body allocation. */
 export interface ArtifactFileDownload {
@@ -35,11 +35,14 @@ export interface ArtifactFileClient {
     body: BodyInit
   ): Promise<{ artifactId: string; artifactVersion: 1 }>;
   /** Downloads exactly one requested immutable version as a stream. */
-  download(input: {
-    readonly workspaceId: string;
-    readonly artifactId: string;
-    readonly artifactVersion: number;
-  }): Promise<ArtifactFileDownload>;
+  download(
+    input: {
+      readonly workspaceId: string;
+      readonly artifactId: string;
+      readonly artifactVersion: number;
+    },
+    options?: ClientRequestOptions
+  ): Promise<ArtifactFileDownload>;
   /** Builds a normal browser download URL; browser navigation uses current cookie authentication. */
   browserDownloadUrl(input: {
     readonly workspaceId: string;
@@ -92,13 +95,14 @@ export function createArtifactFileClient(transport: ClientTransport): ArtifactFi
         ImportWorkspaceArtifactResponseSchema
       );
     },
-    download: async (input) => {
+    download: async (input, options) => {
       const metadata = OPERATION_DEFINITIONS['artifact.download'].inputSchema.parse(input);
       const query = new URLSearchParams(
         Object.entries(metadata).map(([key, value]) => [key, String(value)])
       );
       const response = await transport.getDownload(
-        `${operationHttpPath('artifact.download')}?${query}`
+        `${operationHttpPath('artifact.download')}?${query}`,
+        options
       );
       const declaredByteLength = response.headers.get('x-openkit-byte-length');
       const declaredContentLength = response.headers.get('content-length');

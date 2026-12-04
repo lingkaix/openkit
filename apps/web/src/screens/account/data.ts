@@ -5,7 +5,8 @@ import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
 import {
-  haltWorkspaceReads,
+  beginWorkspaceLeave,
+  completeWorkspaceLeave,
   resumeWorkspaceReads,
   watchWorkspaceLeave,
   workspaceQueryFilter,
@@ -542,7 +543,7 @@ export function useSelfLeave() {
       watchWorkspaceLeave(queryClient);
       const scoped = workspaceQueryFilter(variables.workspaceId);
       const cancelled = queryClient.cancelQueries(scoped);
-      haltWorkspaceReads(variables.workspaceId);
+      beginWorkspaceLeave(variables.workspaceId);
       await cancelled;
       await queryClient.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
       await queryClient.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
@@ -556,8 +557,10 @@ export function useSelfLeave() {
         const departed =
           failure.resource === 'membership' &&
           (failure.current as AccountWorkspaceMember | undefined)?.status === 'removed';
-        if (departed) queryClient.removeQueries(scoped);
-        else {
+        if (departed) {
+          completeWorkspaceLeave(variables.workspaceId);
+          queryClient.removeQueries(scoped);
+        } else {
           resumeWorkspaceReads(variables.workspaceId);
           void queryClient.invalidateQueries(scoped);
           void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
@@ -567,6 +570,7 @@ export function useSelfLeave() {
       }
     },
     onSuccess: ({ member }) => {
+      completeWorkspaceLeave(member.workspaceId);
       queryClient.removeQueries(workspaceQueryFilter(member.workspaceId));
       settleMembership(member);
     },

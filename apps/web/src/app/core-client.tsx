@@ -1,5 +1,5 @@
 import { type CoreClient, createCoreClient } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
@@ -10,7 +10,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { bindWorkspaceFetch } from '../screens/account/leave-scope';
+import { bindWorkspaceFetch, watchWorkspaceLeave } from '../screens/account/leave-scope';
 import {
   type ConnectionPosture,
   isBusyStatus,
@@ -79,6 +79,8 @@ export function CoreClientProvider({
   client: CoreClient;
   children: ReactNode;
 }) {
+  const queryClient = useContext(QueryClientContext);
+  if (queryClient) watchWorkspaceLeave(queryClient);
   const [failure, setFailure] = useState<ConnectionFailure | null>(null);
   const report = useCallback(
     (
