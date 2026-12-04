@@ -19,6 +19,7 @@ import {
   isEntityId,
   REFERENCE_IMPORT_SELECTOR_HEADERS,
   SandboxAttachmentSelectorSchema,
+  SandboxPhysicalStopResultSchema,
 } from '@openkit/protocol';
 import {
   createPrivateTree,
@@ -1653,8 +1654,8 @@ export function createNanoHostSessionDispatch(
       let command = { ...originalCommand };
       if (telemetryHeaders) {
         injectTelemetryContext(pending.telemetryContext, telemetryHeaders);
-        if (operation === 'sandbox.create')
-          telemetryHeaders['x-openkit-origin-physical-epoch'] = pollingPhysicalEpoch;
+        if (operation === 'sandbox.create' || operation === 'sandbox.delete')
+          telemetryHeaders['x-openkit-origin-physical-epoch'] = pending.originPhysicalEpoch!;
       }
       if (operation === 'image.build') {
         const { dockerfile: _dockerfile, ...metadata } = command;
@@ -2667,6 +2668,20 @@ async function settleNanoHostCorrelatedResult(
     }
     if (pending.imageSettlementDeferred || pending.resultOnlyGroup)
       console.info('nanohost image settlement recovered');
+  }
+  if (operation === 'sandbox.delete' && resultBody.state === 'stop-pending') {
+    const readiness = readyPhysicalConnections.get(physicalConnection);
+    if (!readiness || requireCurrentReadiness(readiness) !== pending.originPhysicalEpoch)
+      throw effectTransportError(409, 'NanoHost pending stop is outside the original Epoch.');
+    await removePendingEffectGroup(pendingEffects, operation, pending);
+    completedEffects.set(operation, {
+      redeliveredConnection: physicalConnection,
+      requestId,
+      resultJson,
+    });
+    // The original allowance and exclusion stay held. This reply settles delivery only.
+    pending.reject(effectTransportError(409, 'NanoHost Sandbox stop remains pending.'));
+    return;
   }
   if (isExactEffectFailure) {
     await pending.consumeResult?.(resultBody);
@@ -5001,28 +5016,33 @@ function readNanoHostEffectResult(
     case 'image.build':
       return resultFields(result, ['requestId', 'digest']);
     case 'sandbox.delete': {
-      const receipt = resultFields(result, [
-        'requestId',
-        'sandboxId',
-        'incarnationId',
-        'originPhysicalEpoch',
-        'observingPhysicalEpoch',
-        'proofKind',
-        'state',
-      ]);
+      if (result.state === 'stop-pending') {
+        const pending = SandboxPhysicalStopResultSchema.safeParse(result);
+        if (!pending.success)
+          throw effectTransportError(409, 'NanoHost pending stop result is invalid.');
+        return pending.data;
+      }
+      const proof = SandboxPhysicalStopResultSchema.safeParse(
+        resultFields(result, [
+          'requestId',
+          'sandboxId',
+          'incarnationId',
+          'originPhysicalEpoch',
+          'observingPhysicalEpoch',
+          'proofKind',
+          'state',
+        ])
+      );
       if (
-        receipt.state !== 'deleted' ||
-        !isEntityId('sbxi', receipt.incarnationId) ||
-        receipt.sandboxId !== nanoHostSandboxId(receipt.incarnationId) ||
-        !isEntityId('hepoch', receipt.originPhysicalEpoch) ||
-        !isEntityId('hepoch', receipt.observingPhysicalEpoch) ||
-        (receipt.proofKind !== 'exact' && receipt.proofKind !== 'epoch-fenced') ||
-        (receipt.proofKind === 'exact') !==
-          (receipt.originPhysicalEpoch === receipt.observingPhysicalEpoch)
+        !proof.success ||
+        proof.data.state !== 'deleted' ||
+        proof.data.sandboxId !== nanoHostSandboxId(proof.data.incarnationId) ||
+        (proof.data.proofKind === 'exact') !==
+          (proof.data.originPhysicalEpoch === proof.data.observingPhysicalEpoch)
       )
         throw effectTransportError(409, 'NanoHost stop result has no valid physical proof scope.');
       const summary = NanoHostResourceSummarySchema.safeParse(result.resourceSummary);
-      return summary.success ? { ...receipt, resourceSummary: summary.data } : receipt;
+      return summary.success ? { ...proof.data, resourceSummary: summary.data } : proof.data;
     }
     case 'bridge.close':
       return resultFields(result, ['requestId', 'sandboxId', 'state']);

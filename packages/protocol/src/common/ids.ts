@@ -143,6 +143,23 @@ export const SandboxAttachmentSelectorSchema = z.strictObject({
   attachmentGeneration: z.number().int().positive().safe(),
 });
 
+/** A physical stop receipt contains the observing and original Epochs or preserves the hold. */
+export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
+  z.strictObject({
+    requestId: z.string().regex(/^[0-9a-f]{64}$/),
+    state: z.literal('stop-pending'),
+  }),
+  z.strictObject({
+    requestId: z.string().regex(/^[0-9a-f]{64}$/),
+    state: z.literal('deleted'),
+    proofKind: z.enum(['exact', 'epoch-fenced']),
+    incarnationId: SandboxIncarnationIdSchema,
+    sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
+    originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+    observingPhysicalEpoch: NanoHostPhysicalEpochSchema,
+  }),
+]);
+
 /** Raw reference import projects the same selector as the JSON bridge commands. */
 export const REFERENCE_IMPORT_SELECTOR_HEADERS = {
   incarnationId: 'x-openkit-incarnation-id',

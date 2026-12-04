@@ -630,6 +630,69 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
+    /// Detaches only the original association and writer after outside stop proof.
+    pub(crate) fn detach_stopped_writer(
+        &mut self,
+        sandbox_id: &str,
+        request: &StorageAttachmentRequest,
+    ) -> Result<(), &'static str> {
+        let (path, mut metadata) = self.read_stopped_writer(request)?;
+        if metadata.attachment_generation == request.attachment_generation
+            && let Some(writer) = &metadata.attachment
+        {
+            if writer.sandbox_id != sandbox_id {
+                return Err("Sandbox physical writer conflicts with its reservation");
+            }
+            metadata.attachment = None;
+            if metadata.state != "unknown" {
+                metadata.state = "available".into();
+            }
+            self.write_metadata(&path, &metadata)?;
+        }
+        self.require_stopped_writer_detached(sandbox_id, request)
+    }
+
+    /// A historical observation can prove the original writer gone without touching a successor.
+    pub(crate) fn require_stopped_writer_detached(
+        &self,
+        sandbox_id: &str,
+        request: &StorageAttachmentRequest,
+    ) -> Result<(), &'static str> {
+        let (_, metadata) = self.read_stopped_writer(request)?;
+        if metadata.attachment.as_ref().is_some_and(|writer| {
+            writer.sandbox_id == sandbox_id || writer.generation <= request.attachment_generation
+        }) {
+            return Err("Sandbox original physical writer remains");
+        }
+        Ok(())
+    }
+
+    fn read_stopped_writer(
+        &self,
+        request: &StorageAttachmentRequest,
+    ) -> Result<(PathBuf, StorageMetadata), &'static str> {
+        validate_opaque_ref(&request.storage_ref)?;
+        verify_private_directory(&self.root, self.owner_uid)
+            .map_err(|_| "Sandbox Volume root unavailable")?;
+        if !matches!(
+            path_present_nofollow(&self.purging_path(&request.storage_ref)),
+            Ok(false)
+        ) {
+            return Err("Sandbox Volume purge remains unresolved");
+        }
+        let path = self.association_path(&request.storage_ref);
+        let metadata = self.read_metadata(&path)?;
+        if metadata.storage_ref != request.storage_ref
+            || metadata.scope_digest != request.scope_digest
+            || metadata.attachment_generation < request.attachment_generation
+            || (metadata.attachment_generation == request.attachment_generation
+                && metadata.layout_digest != request.layout_digest)
+        {
+            return Err("Sandbox Volume identity conflicts with the original");
+        }
+        Ok((path, metadata))
+    }
+
     /// Clears the exact writer prepared by an unsubmitted Create.
     pub(crate) fn release_unsubmitted_writer(
         &mut self,
