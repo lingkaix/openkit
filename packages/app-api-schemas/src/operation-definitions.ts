@@ -398,6 +398,8 @@ export const NON_API_EXPOSURE_DEFINITIONS = {
   'ALL /api/worker-capabilities/*': sourceExposure('auth'),
   'POST /api/worker-capabilities/mcp/_list-servers': sourceExposure('mcp', 'worker-mcp'),
   'POST /api/worker-capabilities/mcp/:serverId': sourceExposure('mcp', 'worker-mcp'),
+  'POST /api/nanohost/transport/receipts/poll': sourceExposure('nanohost', 'nanohost'),
+  'POST /api/nanohost/transport/receipts/report': sourceExposure('nanohost', 'nanohost'),
   'POST /api/nanohost/transport/effects/image.build/input': sourceExposure('nanohost', 'nanohost'),
   'POST /api/nanohost/transport/effects/sandbox.create': sourceExposure('nanohost', 'nanohost'),
   'POST /api/nanohost/transport/effects/sandbox.create/result': sourceExposure(

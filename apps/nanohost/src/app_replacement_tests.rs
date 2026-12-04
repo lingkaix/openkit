@@ -201,7 +201,7 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         "fixture must retain the live Harness bridge before shutdown"
     );
 
-    let host = crate::run_sessions(
+    let host = crate::run_sessions_fixture(
         inputs,
         coordinator,
         None,

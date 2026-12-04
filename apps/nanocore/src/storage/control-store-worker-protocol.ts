@@ -965,8 +965,10 @@ const cleanupOnlyClassification = z.strictObject({
   observedAt: z.iso.datetime({ precision: 3 }),
   target: ControlRuntimeTargetResultSchema.unwrap().strict(),
   classification: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('retire-unused') }),
     z.strictObject({ kind: z.literal('claim'), occurrence: NanoHostCleanupOccurrenceSchema }),
     z.strictObject({ kind: z.literal('failed') }),
+    z.strictObject({ kind: z.literal('create-failed') }),
     z.strictObject({ kind: z.literal('finish') }),
     z.strictObject({
       kind: z.literal('image'),

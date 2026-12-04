@@ -1,0 +1,184 @@
+[
+  {
+    "name": "fixture-canonical",
+    "command": {
+      "kind": "sandbox.create",
+      "requestId": "1b65b5d92a531465610319ba3e16cdd56968093aa99d6140e36f125005f68cc5",
+      "input": {
+        "backendSessionId": "nh-1111111111111111-2222222222222222",
+        "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
+        "packageSnapshotId": "snapshot_producer_pin",
+        "credentialBindings": [],
+        "environment": {},
+        "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "policyIntent": {
+          "additionalFilesystemGrants": [
+            {
+              "access": "read-only",
+              "path": "/openkit/sessions"
+            },
+            {
+              "access": "read-write",
+              "path": "/workspace/worktrees/wsl_5ab65a2b8a289fa27d69b76fad6527e1"
+            }
+          ],
+          "additionalNetworkEndpoints": [
+            {
+              "access": "read-only",
+              "allowEncodedSlash": true,
+              "binaries": ["/usr/local/bin/node"],
+              "host": "packages.example.com",
+              "name": "scoped_package_read",
+              "port": 443,
+              "protocol": "rest"
+            }
+          ]
+        },
+        "sandboxId": "nh-1111111111111111",
+        "storage": {
+          "attachmentGeneration": 1,
+          "layoutDigest": "sha256:a33512fffa3932fb8f3b989b67f3790fbf4b5d66f69d0e3c2b6eb9ae1f02b87c",
+          "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
+          "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
+          "targets": [
+            {
+              "target": "/openkit/threads",
+              "volumeRef": "wsv_00000000000000000000000000000001"
+            },
+            {
+              "target": "/sandbox",
+              "volumeRef": "wsv_00000000000000000000000000000002"
+            },
+            {
+              "target": "/workspace",
+              "volumeRef": "wsv_00000000000000000000000000000003"
+            }
+          ]
+        }
+      }
+    },
+    "expectedOutcome": "admit"
+  },
+  {
+    "name": "escaped-environment",
+    "command": {
+      "kind": "sandbox.create",
+      "requestId": "bb1253f71b50b7fe2493540f1001597b55bd3745a0505d9497f265e1db5c1864",
+      "input": {
+        "backendSessionId": "nh-1111111111111111-2222222222222222",
+        "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
+        "packageSnapshotId": "snapshot_producer_pin",
+        "credentialBindings": [],
+        "environment": {
+          "OPENKIT_S3_WITNESS": "quote\" backslash\\ newline\n tab\t control\u0001 e-acuteé emoji😀 slash/"
+        },
+        "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "policyIntent": {
+          "additionalFilesystemGrants": [
+            {
+              "access": "read-only",
+              "path": "/openkit/sessions"
+            },
+            {
+              "access": "read-write",
+              "path": "/workspace/worktrees/wsl_5ab65a2b8a289fa27d69b76fad6527e1"
+            }
+          ],
+          "additionalNetworkEndpoints": [
+            {
+              "access": "read-only",
+              "allowEncodedSlash": true,
+              "binaries": ["/usr/local/bin/node"],
+              "host": "packages.example.com",
+              "name": "scoped_package_read",
+              "port": 443,
+              "protocol": "rest"
+            }
+          ]
+        },
+        "sandboxId": "nh-1111111111111111",
+        "storage": {
+          "attachmentGeneration": 1,
+          "layoutDigest": "sha256:a33512fffa3932fb8f3b989b67f3790fbf4b5d66f69d0e3c2b6eb9ae1f02b87c",
+          "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
+          "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
+          "targets": [
+            {
+              "target": "/openkit/threads",
+              "volumeRef": "wsv_00000000000000000000000000000001"
+            },
+            {
+              "target": "/sandbox",
+              "volumeRef": "wsv_00000000000000000000000000000002"
+            },
+            {
+              "target": "/workspace",
+              "volumeRef": "wsv_00000000000000000000000000000003"
+            }
+          ]
+        }
+      }
+    },
+    "expectedOutcome": "admit"
+  },
+  {
+    "name": "mutated-input",
+    "command": {
+      "kind": "sandbox.create",
+      "requestId": "1b65b5d92a531465610319ba3e16cdd56968093aa99d6140e36f125005f68cc5",
+      "input": {
+        "backendSessionId": "nh-1111111111111111-2222222222222222",
+        "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
+        "packageSnapshotId": "snapshot_producer_pin",
+        "credentialBindings": [],
+        "environment": {},
+        "imageDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "policyIntent": {
+          "additionalFilesystemGrants": [
+            {
+              "access": "read-only",
+              "path": "/openkit/sessions"
+            },
+            {
+              "access": "read-write",
+              "path": "/workspace/worktrees/wsl_5ab65a2b8a289fa27d69b76fad6527e1"
+            }
+          ],
+          "additionalNetworkEndpoints": [
+            {
+              "access": "read-only",
+              "allowEncodedSlash": true,
+              "binaries": ["/usr/local/bin/node"],
+              "host": "packages.example.com",
+              "name": "scoped_package_read",
+              "port": 443,
+              "protocol": "rest"
+            }
+          ]
+        },
+        "sandboxId": "nh-1111111111111111",
+        "storage": {
+          "attachmentGeneration": 1,
+          "layoutDigest": "sha256:a33512fffa3932fb8f3b989b67f3790fbf4b5d66f69d0e3c2b6eb9ae1f02b87c",
+          "scopeDigest": "sha256:b1972271ce78ebae26eec398a1259a340c7dc7f8b41a30dde2717b6bd4feb530",
+          "storageRef": "wst_00000000-0000-7ac8-9f6c-13552db6aa87",
+          "targets": [
+            {
+              "target": "/openkit/threads",
+              "volumeRef": "wsv_00000000000000000000000000000001"
+            },
+            {
+              "target": "/sandbox",
+              "volumeRef": "wsv_00000000000000000000000000000002"
+            },
+            {
+              "target": "/workspace",
+              "volumeRef": "wsv_00000000000000000000000000000003"
+            }
+          ]
+        }
+      }
+    },
+    "expectedOutcome": "refuse-request-id-mismatch"
+  }
+]

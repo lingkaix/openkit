@@ -7851,6 +7851,7 @@ export async function beginWorkerTurnJournalStep(
     inspectedStep?: ExecutionStepRef;
     target?: ExecutionStepControl['target'];
     inputRefs?: ExecutionStepControl['inputRefs'];
+    additionalAuthorityRef?: string;
   }
 ): Promise<ExecutionJournalIntent> {
   const workspaceDb = openAdmittedWorkspaceReadDb(
@@ -7937,6 +7938,14 @@ export async function beginWorkerTurnJournalStep(
         }),
         ...(correlation?.target !== undefined ? { target: correlation.target } : {}),
         ...(correlation?.inputRefs === undefined ? {} : { inputRefs: correlation.inputRefs }),
+        ...(correlation?.additionalAuthorityRef === undefined
+          ? {}
+          : {
+              authorityRefs: [
+                ...invocation.control.authorityRefs,
+                correlation.additionalAuthorityRef,
+              ],
+            }),
         invocationId: randomUUID(),
         outputRefs: [],
         ...(correlation
@@ -7985,8 +7994,19 @@ export async function endWorkerTurnJournalStep(
   );
   let settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1];
   try {
-    const { root } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
+    const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
     const { control, parent, carriage, inspectedStep } = intent;
+    const ref = { execution: root.ref, stepId: intent.stepId };
+    // A reservation request advancing after this read makes the settlement revision stale.
+    if (
+      control.kind === 'materialize' &&
+      carriage.operation === 'sandbox.create' &&
+      !isDeepStrictEqual(
+        control.authorityRefs,
+        (await reader.readInvocation(ref)).control.authorityRefs
+      )
+    )
+      throw new Error('NanoHost Create reservation changed before settlement.');
     const acknowledgedHarnessWait =
       control.operationId === null &&
       parent === null &&
@@ -8013,7 +8033,7 @@ export async function endWorkerTurnJournalStep(
         ? { control, parent, carriage, inspectedStep }
         : undefined;
     settlement = {
-      ref: { execution: root.ref, stepId: intent.stepId },
+      ref,
       expectedExecutionRevision: root.revision,
       state,
       outputRefs,

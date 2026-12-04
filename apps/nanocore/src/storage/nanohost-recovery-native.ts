@@ -4,11 +4,17 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText, readRetainedV1, WorkspaceIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
+import {
+  isSchedulerExecutionBusyRefusal,
+  listSchedulerExecutionAttemptsByTurnId,
+  requireSchedulerExecutionAttempt,
+  type SchedulerExecutionAttemptRecord,
+} from '../runtime/execution-attempt-records.js';
 import {
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
+  readUnusedWorkerTurnJournal,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import {
@@ -17,6 +23,10 @@ import {
 } from '../runtime/nanohost-attempt-clocks.js';
 import type { NanoHostExecutionAttemptRecord } from '../runtime/nanohost-attempt-records.js';
 import type { NanoHostClaimedCleanupResult } from '../runtime/nanohost-cleanup-continuation.js';
+import {
+  readCreateOccurrence,
+  readCreateSettlementDecision,
+} from '../runtime/nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
@@ -35,13 +45,23 @@ import {
   readNanoHostWorkerLease,
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
+  workerBackendLineageFromRuntimeImage,
+  writeWorkerBackendCleanupRecovery,
 } from '../runtime/worker-backend-session-records.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
-import { assertControlProductWriter } from './control-store-product-records.js';
+import {
+  assertControlProductWriter,
+  ControlProductPreconditionError,
+} from './control-store-product-records.js';
 import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
-import type { WorkspaceDb } from './db.js';
+import type { CoreDb, WorkspaceDb } from './db.js';
+import {
+  listBackendWorkspaceHandles,
+  listWorkspaceMaterializationRecords,
+} from './workspace-handoff-read.js';
 
 const clock = z.iso.datetime({ precision: 3 });
 /** Retains the original transport pin on the existing Native recovery claim. */
@@ -124,7 +144,8 @@ export function readNanoHostCleanupOnly(
     ].includes(session.state) ||
     (attempt.phase === 'closed' &&
       (attempt.operationId === null
-        ? attempt.deadline !== null || attempt.terminalCause !== 'turn-start-failed'
+        ? attempt.deadline !== null ||
+          !['turn-start-failed', 'restart-before-effects'].includes(attempt.terminalCause ?? '')
         : session.state !== 'cleaned' || (attempt.deadline !== null && !attempt.fenceRef))) ||
     (attempt.phase !== 'closed' && (attempt.phase !== 'closing' || !attempt.operationId)) ||
     sqlite
@@ -143,6 +164,179 @@ export function readNanoHostCleanupOnly(
   return { session, proof: proof?.data ?? null };
 }
 
+/** Proves local retirement or its readback without deriving physical absence from a closed attempt. */
+export function readRestartUnusedNanoHostPreparation(
+  core: CoreDb,
+  sqlite: Database.Database,
+  workspace: WorkspaceDb,
+  pkg: AgentEnvironmentPackage,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  if (
+    attempt.phase !== 'closed' ||
+    attempt.disposition !== 'not_accepted' ||
+    attempt.terminalCause !== 'restart-before-effects' ||
+    attempt.operationId !== null ||
+    attempt.deadline !== null ||
+    attempt.fenceRef !== null ||
+    attempt.outcomeRef !== null ||
+    workspace.workspaceId !== attempt.workspaceId ||
+    core.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(attempt.attemptId)
+  )
+    return;
+  const original = readNanoHostCleanupOnly(sqlite, attempt);
+  if (!original || original.proof) return;
+  const { session } = original;
+  const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+  const admission = requireSchedulerExecutionAttemptAdmissionContext(core, attempt.attemptId);
+  const journal = readUnusedWorkerTurnJournal(workspace, attempt, pkg);
+  const { kind: _kind, ...expectedBackendLineage } = workerBackendLineageFromRuntimeImage(
+    pkg.runtime.image,
+    pkg.runtime.environment?.imageDigest
+  );
+  if (
+    !target ||
+    target.deploymentId !== session.deploymentId ||
+    admission.status !== 'admitted' ||
+    admission.requestedAgentId !== pkg.agent.agentId ||
+    (admission.requestId ?? null) !== pkg.scope.requestId ||
+    !isDeepStrictEqual(admission.triggerActor, pkg.scope.triggerActor) ||
+    pkg.snapshotId !== session.packageSnapshotId ||
+    pkg.scope.workspaceId !== session.workspaceId ||
+    pkg.scope.threadId !== session.threadId ||
+    pkg.scope.turnId !== session.turnId ||
+    pkg.scope.agentSessionId !== session.agentSessionId ||
+    pkg.backend.preferred !== session.backendKind ||
+    !isDeepStrictEqual(session.backendLineage, expectedBackendLineage) ||
+    !journal ||
+    journal.materialize.control.target?.targetId !== target.targetId ||
+    session.workspaceHandoffState !== 'pending' ||
+    (session.state === 'materializing'
+      ? !journal.untouched || session.physicalCleanedAt !== null
+      : session.state !== 'cleaned' || !session.physicalCleanedAt) ||
+    core.sqlite
+      .prepare(`SELECT 1 FROM scheduler_execution_attempts
+        WHERE attempt_id<>? AND phase<>'closed'
+          AND (turn_id=? OR agent_session_id=? OR binding_ref=?) LIMIT 1`)
+      .get(attempt.attemptId, session.turnId, session.agentSessionId, session.sandboxBindingRef) ||
+    core.sqlite
+      .prepare(
+        'SELECT 1 FROM scheduler_admission_entries WHERE turn_id=? AND queue_entry_id<>? LIMIT 1'
+      )
+      .get(session.turnId, attempt.queueEntryId) ||
+    sqlite
+      .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id=? OR package_snapshot_id=?
+      UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id=? OR package_snapshot_id=?
+      UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id=? OR package_snapshot_id=? LIMIT 1`)
+      .get(
+        session.turnId,
+        session.packageSnapshotId,
+        session.turnId,
+        session.packageSnapshotId,
+        session.turnId,
+        session.packageSnapshotId
+      ) ||
+    listBackendWorkspaceHandles(workspace, session.workspaceId).some(
+      (row) => row.packageSnapshotId === pkg.snapshotId
+    ) ||
+    listWorkspaceMaterializationRecords(workspace, session.workspaceId).some(
+      (row) => row.packageSnapshotId === pkg.snapshotId
+    )
+  )
+    return;
+  const siblings = listSchedulerExecutionAttemptsByTurnId(core, session.turnId);
+  const attemptIndex = siblings.findIndex((row) => row.attemptId === attempt.attemptId);
+  const readSubmittedSibling = core.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?');
+  const readSiblingBinding = sqlite.prepare(`SELECT 1 FROM agent_session_runtime_bindings
+    WHERE current_attempt_id=? OR agent_session_id=? LIMIT 1`);
+  if (
+    siblings.some(
+      (sibling, index) =>
+        sibling.attemptId !== attempt.attemptId &&
+        (!isSchedulerExecutionBusyRefusal(sibling) ||
+          index >= attemptIndex ||
+          sibling.createdAt > attempt.createdAt ||
+          sibling.deadline !== null ||
+          sibling.outcomeRef !== null ||
+          sibling.fenceRef !== null ||
+          readSubmittedSibling.get(sibling.attemptId) ||
+          getWorkerBackendSession({ sqlite }, sibling.attemptId) ||
+          readSiblingBinding.get(sibling.attemptId, sibling.agentSessionId))
+    )
+  )
+    return;
+  // Workspace ordering already excludes incoming image and storage effects. Verify retained
+  // occupants independently, because a reservation under the same Session could still conflict.
+  if (
+    sqlite
+      .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+      UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>?
+      UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
+      .get(
+        session.sandboxBindingRef,
+        session.sandboxBindingRef,
+        session.attemptId,
+        session.sandboxBindingRef
+      )
+  )
+    return;
+  const residents = sqlite
+    .prepare(`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+      s.sandbox_binding_ref AS bindingRef, s.runtime_target_id AS targetId,
+      s.origin_physical_epoch AS originPhysicalEpoch
+    FROM agent_session_runtime_bindings b
+    JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
+    WHERE b.agent_session_id=? AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
+      AND b.lifecycle_state='open' AND h.active_turn_count=0 LIMIT 2`)
+    .all(session.agentSessionId) as {
+    workspaceId: string;
+    threadId: string;
+    bindingRef: string;
+    targetId: string;
+    originPhysicalEpoch: string;
+  }[];
+  const resident = residents[0];
+  if (residents.length > 1) return;
+  const predecessor =
+    resident &&
+    (sqlite
+      .prepare(`SELECT attempt_id AS id FROM worker_backend_sessions
+    WHERE sandbox_binding_ref=? AND workspace_id=? AND thread_id=? AND agent_session_id=?
+      AND runtime_target_id=? AND deployment_id=? AND origin_physical_epoch=? AND state='cleaned' LIMIT 2`)
+      .all(
+        resident.bindingRef,
+        session.workspaceId,
+        session.threadId,
+        session.agentSessionId,
+        session.runtimeTargetId,
+        session.deploymentId,
+        session.originPhysicalEpoch
+      ) as { id: string }[] | undefined);
+  if (
+    resident &&
+    (resident.workspaceId !== session.workspaceId ||
+      resident.threadId !== session.threadId ||
+      resident.targetId !== session.runtimeTargetId ||
+      resident.originPhysicalEpoch !== session.originPhysicalEpoch ||
+      predecessor?.length !== 1 ||
+      requireSchedulerExecutionAttempt(core, predecessor[0]!.id).phase !== 'closed')
+  )
+    return;
+  if (
+    sqlite
+      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
+      WHERE current_attempt_id=? OR current_turn_id=? OR (?=0 AND agent_session_id=?) LIMIT 1`)
+      .get(session.attemptId, session.turnId, residents.length, session.agentSessionId) ||
+    sqlite
+      .prepare(`SELECT 1 FROM worker_storage_bindings WHERE current_agent_session_id=?
+      AND (state<>'attached' OR current_sandbox_binding_ref IS NULL OR current_sandbox_binding_ref IS NOT ?) LIMIT 1`)
+      .get(session.agentSessionId, resident?.bindingRef ?? null)
+  )
+    return;
+  return { ...original, target };
+}
+
 /**
  * Selects the original preparation from its retained Workspace occurrence and Native placement.
  * Committed-release inspection uses the original create after Core proves the release receipt.
@@ -155,35 +349,53 @@ export function readNanoHostPreparationOccurrence(
   session: WorkerBackendSessionRecord,
   target: NanoHostRuntimeTargetRecord,
   cleanup: ReturnType<typeof readNanoHostCleanupOnly>,
-  attachmentCheck: 'current' | 'committed-release' | 'revoked-before-submit' = 'current'
-): 'image' | 'sandbox-create' | undefined {
+  attachmentCheck:
+    | 'current'
+    | 'committed-release'
+    | 'revoked-before-submit'
+    | 'restart-before-submit' = 'current'
+): 'image' | 'sandbox-create' | 'create-failed' | undefined {
   if (attempt.deadline !== null || !attempt.operationId) return;
   if (
     createNanoHostInitialImageRequest(session, attempt.attemptId, pkg).requestId ===
     attempt.operationId
   )
-    return 'image';
-  const rows = workspace.sqlite
-    .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
-      FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
-      WHERE e.work_id=? AND e.definition_version=?
-        AND json_extract(s.control_json,'$.attemptId')=?
-        AND json_extract(s.control_json,'$.kind')='materialize'
-        AND json_extract(s.invocation_json,'$.carriage.operation')='sandbox.create'
-        AND json_extract(s.invocation_json,'$.carriage.requestId')=? LIMIT 2`)
-    .all(
-      attempt.turnId,
-      WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
-      attempt.attemptId,
-      attempt.operationId
-    ) as { executionId: string; stepId: string }[];
-  if (rows.length !== 1) return;
-  const { executionId, stepId } = rows[0]!;
-  const original = readExecutionJournalInvocation(workspace, {
-    execution: { owner: { kind: 'workspace', workspaceId: workspace.workspaceId }, executionId },
-    stepId,
-  });
-  if (attachmentCheck === 'revoked-before-submit') {
+    return attachmentCheck === 'restart-before-submit' ? undefined : 'image';
+  const create = readCreateOccurrence(workspace, attempt);
+  if (!create) return;
+  const { original } = create;
+  const advanced = attempt.operationId !== create.requestId;
+  if (attachmentCheck === 'restart-before-submit' && !advanced) return;
+  if (advanced) {
+    const rows = workspace.sqlite
+      .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+        WHERE execution_id=? AND ordinal>?
+          AND json_extract(control_json,'$.attemptId')=?
+          AND json_extract(control_json,'$.kind')='materialize'
+          AND json_extract(invocation_json,'$.carriage.operation')='bridge.open'
+          AND json_extract(invocation_json,'$.carriage.requestId')=? LIMIT 2`)
+      .all(
+        original.ref.execution.executionId,
+        create.ordinal,
+        attempt.attemptId,
+        attempt.operationId
+      ) as {
+      stepId: string;
+    }[];
+    if (rows.length !== 1) return;
+    const bridge = readExecutionJournalInvocation(workspace, {
+      execution: original.ref.execution,
+      stepId: rows[0]!.stepId,
+    });
+    if (
+      bridge.control.operationId !== attempt.operationId ||
+      bridge.carriage.bindingRef !== attempt.bindingRef
+    )
+      return;
+  }
+  const completedHandoff =
+    attachmentCheck === 'revoked-before-submit' || attachmentCheck === 'restart-before-submit';
+  if (completedHandoff) {
     const root = readExecutionJournalRoot(workspace, original.ref.execution);
     if (
       root.phase !== 'open' ||
@@ -202,6 +414,7 @@ export function readNanoHostPreparationOccurrence(
     )
       return;
   }
+  const decision = readCreateSettlementDecision(workspace, original);
   const [
     turnId,
     packageSnapshotId,
@@ -213,12 +426,12 @@ export function readNanoHostPreparationOccurrence(
   ] = original.control.inputRefs;
   if (
     original.control.kind !== 'materialize' ||
-    !['unknown', 'completed'].includes(original.state) ||
+    decision === null ||
     original.control.attemptId !== attempt.attemptId ||
     original.control.workId !== attempt.turnId ||
-    original.control.operationId !== attempt.operationId ||
+    original.control.operationId !== create.requestId ||
     original.carriage.operation !== 'sandbox.create' ||
-    original.carriage.requestId !== attempt.operationId ||
+    original.carriage.requestId !== create.requestId ||
     original.carriage.bindingRef !== session.sandboxBindingRef ||
     original.control.target?.backendKind !== 'nanohost' ||
     original.control.target?.targetId !== target.targetId ||
@@ -243,6 +456,30 @@ export function readNanoHostPreparationOccurrence(
       target.physicalEpoch !== epoch)
   )
     return;
+  if (decision === 'effect_failed') {
+    if (
+      advanced ||
+      target.physicalEpoch !== session.originPhysicalEpoch ||
+      (attachmentCheck !== 'current' && attachmentCheck !== 'committed-release')
+    )
+      return;
+    const binding = getWorkerStorageBinding({ sqlite }, { storageRef });
+    if (
+      !binding ||
+      binding.runtimeTargetId !== session.runtimeTargetId ||
+      binding.deploymentId !== session.deploymentId ||
+      binding.workspaceId !== session.workspaceId ||
+      binding.attachmentGeneration < Number(generation) ||
+      (binding.attachmentGeneration === Number(generation) &&
+        binding.state !== 'idle' &&
+        (binding.state !== 'unknown' ||
+          binding.currentAgentSessionId !== session.agentSessionId ||
+          binding.currentThreadId !== session.threadId ||
+          binding.currentSandboxBindingRef !== null))
+    )
+      return;
+    return 'create-failed';
+  }
   if (attachmentCheck === 'committed-release') return 'sandbox-create';
   const attachment = getWorkerStorageBinding({ sqlite }, { storageRef });
   if (
@@ -250,11 +487,25 @@ export function readNanoHostPreparationOccurrence(
     attachment.workspaceId !== session.workspaceId ||
     attachment.deploymentId !== session.deploymentId ||
     attachment.runtimeTargetId !== session.runtimeTargetId ||
-    attachment.attachmentGeneration <= 0 ||
-    String(attachment.attachmentGeneration) !== generation ||
-    (attachmentCheck === 'revoked-before-submit' &&
-      (attachment.state !== 'attached' ||
-        attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
+    attachment.attachmentGeneration < Number(generation)
+  )
+    return;
+  const { occurrence, physicalCleanup } = cleanup?.proof ?? {};
+  const sameEpochCleanup =
+    occurrence?.physicalEpoch === epoch &&
+    physicalCleanup?.physicalEpoch === epoch &&
+    target.physicalEpoch === epoch &&
+    occurrence.connectionGeneration === physicalCleanup.connectionGeneration &&
+    physicalCleanup.observedAt === session.physicalCleanedAt &&
+    occurrence.targetId === target.targetId &&
+    occurrence.identityId === target.identityId &&
+    occurrence.deploymentId === target.deploymentId;
+  if (attachment.attachmentGeneration > Number(generation))
+    return !completedHandoff && sameEpochCleanup ? 'sandbox-create' : undefined;
+  if (
+    completedHandoff &&
+    (attachment.state !== 'attached' ||
+      attachment.currentSandboxBindingRef !== session.sandboxBindingRef)
   )
     return;
   const retained = attachment.state === 'idle' && cleanup?.proof?.occurrence;
@@ -463,8 +714,10 @@ export function readUnenqueuedNanoHostCleanup(
 
 /** The cleanup-only command uses the same Native row and fixed physical transport. */
 export type CleanupOnlyNanoHostMutation =
+  | { readonly kind: 'retire-unused' }
   | { readonly kind: 'claim'; readonly occurrence: NanoHostCleanupOccurrence }
   | { readonly kind: 'failed' }
+  | { readonly kind: 'create-failed' }
   | { readonly kind: 'result'; readonly result: NanoHostClaimedCleanupResult }
   | { readonly kind: 'image'; readonly decision: NonNullable<CleanupOnlyRecovery['imageDecision']> }
   | { readonly kind: 'finish' };
@@ -477,10 +730,40 @@ export function applyNanoHostCleanupOnlyMutation(
   target: NanoHostRuntimeTargetRecord,
   observedAt: string,
   readyBindingProof?: string,
-  revokedBeforeSubmit = false
+  handoffCleanup = false
 ): WorkerBackendSessionRecord {
   assertControlProductWriter(sqlite);
   const current = readNanoHostCleanupOnly(sqlite, attempt);
+  if (mutation.kind === 'retire-unused') {
+    if (
+      !current ||
+      current.proof ||
+      attempt.terminalCause !== 'restart-before-effects' ||
+      current.session.workspaceHandoffState !== 'pending' ||
+      !isDeepStrictEqual(getNanoHostRuntimeTarget({ sqlite }, target.targetId), target)
+    )
+      throw new ControlProductPreconditionError();
+    if (current.session.state === 'cleaned') return current.session;
+    if (current.session.state !== 'materializing') throw new ControlProductPreconditionError();
+    // These transitions retire a proved unused anchor in one commit, without a physical receipt.
+    const owner = { sqlite };
+    const key = { attemptId: attempt.attemptId, now: () => clock.parse(observedAt) };
+    transitionWorkerBackendSessionState(owner, {
+      ...key,
+      fromState: 'materializing',
+      toState: 'cleanup-pending',
+    });
+    transitionWorkerBackendSessionState(owner, {
+      ...key,
+      fromState: 'cleanup-pending',
+      toState: 'physical-cleaned',
+    });
+    return transitionWorkerBackendSessionState(owner, {
+      ...key,
+      fromState: 'physical-cleaned',
+      toState: 'cleaned',
+    });
+  }
   if (
     !current ||
     (readyBindingProof
@@ -500,10 +783,43 @@ export function applyNanoHostCleanupOnlyMutation(
   const owner = { sqlite };
   const key = { attemptId: attempt.attemptId, now: () => clock.parse(observedAt) };
   const write = (value: CleanupOnlyRecovery) => {
-    sqlite
-      .prepare('UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?')
-      .run(canonicalJsonText(value), attempt.attemptId);
+    writeWorkerBackendCleanupRecovery(owner, attempt.attemptId, canonicalJsonText(value));
   };
+  if (mutation.kind === 'create-failed') {
+    if (
+      attempt.deadline !== null ||
+      attempt.phase !== 'closing' ||
+      proof ||
+      session.state !== 'materializing' ||
+      session.workspaceHandoffState !== 'pending' ||
+      target.physicalEpoch !== session.originPhysicalEpoch ||
+      sqlite
+        .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+        .get(session.sandboxBindingRef)
+    )
+      throw new Error('Failed Create no longer owns the original preparation.');
+    transitionWorkerBackendSessionState(owner, {
+      ...key,
+      fromState: 'materializing',
+      toState: 'cleanup-pending',
+    });
+    const settled = transitionWorkerBackendSessionState(owner, {
+      ...key,
+      fromState: 'cleanup-pending',
+      toState: 'physical-cleaned',
+    });
+    write({
+      kind: 'cleanup-only',
+      version: 1,
+      occurrence: null,
+      physicalCleanup: {
+        connectionGeneration: target.connectionGeneration,
+        physicalEpoch: target.physicalEpoch,
+        observedAt,
+      },
+    });
+    return settled;
+  }
   if (mutation.kind === 'image') {
     if (
       attempt.deadline !== null ||
@@ -548,7 +864,7 @@ export function applyNanoHostCleanupOnlyMutation(
       proof ||
       !['materializing', 'materialized'].includes(session.state) ||
       session.workspaceHandoffState !==
-        (readyBindingProof || revokedBeforeSubmit ? 'complete' : 'pending') ||
+        (readyBindingProof || handoffCleanup ? 'complete' : 'pending') ||
       !isDeepStrictEqual(
         prepareNanoHostCleanupOccurrence(session, target, mutation.occurrence.firstOperation),
         mutation.occurrence
@@ -766,12 +1082,20 @@ export type NanoHostRecoveryMutation = {
 
 /** Identifies a definite recovery authority refusal with a fixed, safe diagnostic. */
 export class NanoHostRecoveryRefusal extends Error {
-  constructor(readonly reason: 'missing-lease' | 'reconnect-authority' | 'image-outcome-unknown') {
+  constructor(
+    readonly reason:
+      | 'missing-lease'
+      | 'reconnect-authority'
+      | 'image-outcome-unknown'
+      | 'unused-preparation-unproved'
+  ) {
     super(
       {
         'missing-lease': 'NanoHost recovery has no original native lease.',
         'reconnect-authority': 'NanoHost heartbeat has no exact reconnect authority.',
         'image-outcome-unknown': 'NanoHost original image outcome needs evidence.',
+        'unused-preparation-unproved':
+          'NanoHost unused preparation requires original no-effect evidence.',
       }[reason]
     );
   }

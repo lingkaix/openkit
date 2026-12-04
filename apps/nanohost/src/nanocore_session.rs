@@ -85,6 +85,10 @@ pub(crate) const NANOHOST_TRANSPORT_REVISION: &str =
 /// Exact revision carriage on the single native admission exchange.
 pub(crate) const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transport-revision";
 const REQUEST_ID_HEADER: &str = "x-openkit-request-id";
+const ORIGIN_EPOCH_HEADER: &str = "x-openkit-origin-physical-epoch";
+const RECEIPTS_POLL_PATH: &str = "/api/nanohost/transport/receipts/poll";
+const RECEIPTS_REPORT_PATH: &str = "/api/nanohost/transport/receipts/report";
+const RECEIPTS_REPORT_MAX: usize = 192 * 1024;
 const SLOT_HEADER: &str = "x-openkit-slot";
 const RELATIVE_PATH_HEADER: &str = "x-openkit-relative-path";
 const ENTRY_KIND_HEADER: &str = "x-openkit-entry-kind";
@@ -434,6 +438,8 @@ pub struct PolledEffectCommand {
     pub kind: RuntimeEffectKind,
     /// Opaque owner-derived request identity echoed by NanoHost.
     pub request_id: String,
+    /// Required original Epoch for a Create command.
+    pub origin_physical_epoch: Option<String>,
     /// Operation-specific bounded body with the selector removed from consideration.
     pub input: serde_json::Value,
     /// Complete verified entry for the one `reference.import` direction.
@@ -1546,6 +1552,7 @@ pub async fn run_outer_session<IO, R, D, F>(
     reconnect_after: Option<u64>,
     readiness: (
         &str,
+        &str,
         tokio::time::Instant,
         Option<Arc<crate::live_inspection::InspectionState>>,
         R,
@@ -1558,11 +1565,12 @@ where
     D: FnOnce(u64, h2::client::SendRequest<Bytes>) -> F,
     F: Future<Output = Result<(), OuterSessionFailure>>,
 {
-    let (physical_epoch, startup_deadline, inspection, readiness_gate) = readiness;
+    let (physical_epoch, receipt_store_id, startup_deadline, inspection, readiness_gate) =
+        readiness;
     let _inspection_lifetime = inspection
         .as_ref()
         .map(|state| crate::live_inspection::ConnectionObservation::new(Arc::clone(state)));
-    if !is_physical_epoch(physical_epoch) {
+    if !is_physical_epoch(physical_epoch) || !crate::receipt_store::hex_id(receipt_store_id) {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
             OuterSessionOperation::None,
@@ -1571,7 +1579,9 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let readiness_body = Bytes::from(format!(r#"{{"physicalEpoch":"{physical_epoch}"}}"#));
+    let readiness_body = Bytes::from(format!(
+        r#"{{"physicalEpoch":"{physical_epoch}","receiptStoreId":"{receipt_store_id}"}}"#
+    ));
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret
@@ -2188,7 +2198,7 @@ async fn poll_effect_command_once(
     if kind == RuntimeEffectKind::ImportReference {
         return poll_reference_import(authority, sender, path, staging_root, deadline).await;
     }
-    let (status, body, trace_context) =
+    let (status, body, trace_context, origin_physical_epoch) =
         match send_effect_request(authority, sender, path, b"{}", None).await {
             Ok(response) => response,
             Err((status, _)) if kind == RuntimeEffectKind::OpenBridge && !live_bridge => {
@@ -2208,6 +2218,7 @@ async fn poll_effect_command_once(
                         | "effect response failed"
                 );
                 let error = if first_poll
+                    && kind != RuntimeEffectKind::CreateSandbox
                     && matches!(
                         error,
                         "effect request body send failed" | "effect response failed"
@@ -2365,6 +2376,23 @@ async fn poll_effect_command_once(
         }
     }
     let mut input = input;
+    if kind == RuntimeEffectKind::CreateSandbox {
+        if origin_physical_epoch
+            .as_deref()
+            .is_none_or(|epoch| !is_physical_epoch(epoch))
+        {
+            return Err(OuterSessionFailure::terminal(
+                OuterSessionStage::Poll,
+                operation,
+                Some(StatusCode::CONFLICT.as_u16()),
+                "sandbox Create origin Epoch invalid",
+            ));
+        }
+        input
+            .as_object_mut()
+            .expect("verified Create body")
+            .remove("requestId");
+    }
     if kind == RuntimeEffectKind::BuildImage {
         let object = input
             .as_object()
@@ -2414,6 +2442,7 @@ async fn poll_effect_command_once(
     Ok(Some(PolledEffectCommand {
         kind,
         request_id,
+        origin_physical_epoch,
         input,
         trace_context,
         file_data: None,
@@ -2778,6 +2807,7 @@ async fn poll_reference_import(
     Ok(Some(PolledEffectCommand {
         kind: RuntimeEffectKind::ImportReference,
         request_id,
+        origin_physical_epoch: None,
         input: provider_binding.map_or_else(
             || serde_json::json!({}),
             |binding| serde_json::json!({"providerBinding": binding}),
@@ -2829,7 +2859,7 @@ pub async fn submit_effect_result(
         return Err(terminal_without_status("effect result body exceeded bound"));
     }
     loop {
-        let (status, response, _) =
+        let (status, response, _, _) =
             match send_effect_request(authority, sender, path, &body, Some(&command.trace_context))
                 .await
             {
@@ -2871,6 +2901,17 @@ pub async fn submit_effect_result(
             // Keep the single completed result; never re-execute its command or poll another effect.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && command.kind == RuntimeEffectKind::CreateSandbox
+        {
+            return Err(OuterSessionFailure::reconnect(
+                OuterSessionStage::Result,
+                operation,
+                Some(status.as_u16()),
+                "Create receipt settlement deferred",
+                None,
+            ));
         }
         if status != StatusCode::NO_CONTENT || !response.is_empty() {
             return Err(OuterSessionFailure::terminal(
@@ -3264,13 +3305,158 @@ fn decode_hex(byte: u8) -> Result<u8, &'static str> {
 ///
 /// Failures carry the received status, if any, and a fixed non-secret reason;
 /// response-body failure must not erase headers already received.
+/// Transfers one fair page of retained keys and settles one bounded query batch.
+pub(crate) async fn exchange_create_receipts(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    store: &mut crate::receipt_store::ReceiptStore,
+    cursor: &mut Option<String>,
+) -> Result<bool, OuterSessionFailure> {
+    let retained = store.retained_page(cursor).map_err(|_| {
+        receipt_exchange_failure(
+            OuterSessionStage::Poll,
+            None,
+            "receipt inventory unavailable",
+            false,
+        )
+    })?;
+    let body = serde_json::to_vec(&serde_json::json!({"schemaVersion": 1, "retained": retained}))
+        .expect("receipt poll serializable");
+    let (status, response) = receipt_request(authority, sender, RECEIPTS_POLL_PATH, &body).await?;
+    if status == StatusCode::NO_CONTENT && response.is_empty() {
+        return Ok(false);
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ReceiptPoll {
+        schema_version: u32,
+        queries: Vec<String>,
+        ack_request_ids: Vec<String>,
+    }
+    let poll = serde_json::from_slice::<ReceiptPoll>(&response)
+        .ok()
+        .filter(|poll| {
+            status == StatusCode::OK
+                && poll.schema_version == 1
+                && poll.queries.len() <= 8
+                && poll.ack_request_ids.len() <= 64
+                && poll
+                    .queries
+                    .iter()
+                    .chain(&poll.ack_request_ids)
+                    .all(|key| crate::receipt_store::hex_id(key))
+        })
+        .ok_or_else(|| {
+            receipt_exchange_failure(
+                OuterSessionStage::Poll,
+                Some(status),
+                "receipt poll response invalid",
+                false,
+            )
+        })?;
+    for key in &poll.ack_request_ids {
+        store.ack(key).map_err(|_| {
+            receipt_exchange_failure(
+                OuterSessionStage::Poll,
+                None,
+                "receipt retirement unavailable",
+                false,
+            )
+        })?;
+    }
+    if !poll.queries.is_empty() {
+        let report =
+            serde_json::to_vec(&store.report(&poll.queries)).expect("receipt report serializable");
+        if report.len() > RECEIPTS_REPORT_MAX {
+            return Err(receipt_exchange_failure(
+                OuterSessionStage::Result,
+                None,
+                "receipt report exceeded bound",
+                false,
+            ));
+        }
+        let (status, response) =
+            receipt_request(authority, sender, RECEIPTS_REPORT_PATH, &report).await?;
+        if status != StatusCode::NO_CONTENT || !response.is_empty() {
+            return Err(receipt_exchange_failure(
+                OuterSessionStage::Result,
+                Some(status),
+                "receipt report rejected",
+                false,
+            ));
+        }
+    }
+    Ok(true)
+}
+
+async fn receipt_request(
+    authority: &str,
+    sender: &mut h2::client::SendRequest<Bytes>,
+    path: &str,
+    body: &[u8],
+) -> Result<(StatusCode, BytesMut), OuterSessionFailure> {
+    let stage = if path == RECEIPTS_POLL_PATH {
+        OuterSessionStage::Poll
+    } else {
+        OuterSessionStage::Result
+    };
+    let (status, response, _, _) = send_effect_request(authority, sender, path, body, None)
+        .await
+        .map_err(|(status, reason)| {
+            receipt_exchange_failure(
+                stage,
+                status,
+                reason,
+                matches!(
+                    reason,
+                    "effect connection closed"
+                        | "effect request send failed"
+                        | "effect request body send failed"
+                        | "effect response failed"
+                ),
+            )
+        })?;
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(receipt_exchange_failure(
+            stage,
+            Some(status),
+            "receipt exchange deferred",
+            true,
+        ));
+    }
+    Ok((status, response))
+}
+
+fn receipt_exchange_failure(
+    stage: OuterSessionStage,
+    status: Option<StatusCode>,
+    reason: &'static str,
+    reconnect: bool,
+) -> OuterSessionFailure {
+    let status = status.map(|status| status.as_u16());
+    if reconnect {
+        OuterSessionFailure::reconnect(
+            stage,
+            OuterSessionOperation::CreateSandbox,
+            status,
+            reason,
+            None,
+        )
+    } else {
+        OuterSessionFailure::terminal(stage, OuterSessionOperation::CreateSandbox, status, reason)
+    }
+}
+
 async fn send_effect_request(
     authority: &str,
     sender: &mut h2::client::SendRequest<Bytes>,
     path: &str,
     body: &[u8],
     context: Option<&opentelemetry::Context>,
-) -> Result<(StatusCode, BytesMut, opentelemetry::Context), (Option<StatusCode>, &'static str)> {
+) -> Result<
+    (StatusCode, BytesMut, opentelemetry::Context, Option<String>),
+    (Option<StatusCode>, &'static str),
+> {
     let mut request = Request::builder()
         .method(Method::POST)
         .uri(format!("{}{}", authority.trim_end_matches('/'), path))
@@ -3295,9 +3481,15 @@ async fn send_effect_request(
         .await
         .map_err(|_| (None, "effect response failed"))?;
     let context = crate::telemetry::extract(response.headers());
+    let mut origin = response.headers().get_all(ORIGIN_EPOCH_HEADER).iter();
+    let origin_physical_epoch = origin
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|_| origin.next().is_none())
+        .map(str::to_owned);
     let status = response.status();
     let bytes = collect_effect_response_body(status, response.into_body()).await?;
-    Ok((status, bytes, context))
+    Ok((status, bytes, context, origin_physical_epoch))
 }
 
 /// Collects a complete control response using the existing in-flight byte limit.
@@ -3670,14 +3862,17 @@ mod tests {
                 let server = tokio::spawn(async move {
                     let mut connection = h2::server::handshake(server_io).await.unwrap();
                     let (_, mut respond) = connection.accept().await.unwrap().unwrap();
-                    let mut headers = Response::builder().status(200).header(
-                        "content-type",
-                        if raw_import {
-                            FILE_CONTENT_TYPE
-                        } else {
-                            "application/json"
-                        },
-                    );
+                    let mut headers = Response::builder()
+                        .status(200)
+                        .header(ORIGIN_EPOCH_HEADER, "a".repeat(64))
+                        .header(
+                            "content-type",
+                            if raw_import {
+                                FILE_CONTENT_TYPE
+                            } else {
+                                "application/json"
+                            },
+                        );
                     if raw_import {
                         headers = headers
                             .header("content-length", body.len().to_string())
@@ -4020,6 +4215,7 @@ mod tests {
             let command = PolledEffectCommand {
                 kind,
                 request_id: "a".repeat(64),
+                origin_physical_epoch: None,
                 input: serde_json::json!({}),
                 trace_context: opentelemetry::Context::new(),
                 file_data: None,
@@ -4174,6 +4370,7 @@ mod tests {
         let command = PolledEffectCommand {
             kind: RuntimeEffectKind::ExportFile,
             request_id: request.request_id.clone(),
+            origin_physical_epoch: None,
             input: serde_json::json!({"maxByteLength": 1024}),
             trace_context: opentelemetry::Context::new(),
             file_data: None,
@@ -5719,6 +5916,7 @@ mod tests {
         let command = PolledEffectCommand {
             kind: RuntimeEffectKind::AcquireImage,
             request_id,
+            origin_physical_epoch: None,
             input: serde_json::json!({ "imageReference": "openkit/worker:test" }),
             trace_context: opentelemetry::Context::new(),
             file_data: None,
@@ -5827,6 +6025,8 @@ mod tests {
         NotRequested,
     }
 
+    const TEST_RECEIPT_STORE_ID: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const TEST_PHYSICAL_EPOCH: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -5879,7 +6079,7 @@ mod tests {
                 } else {
                     assert_eq!(
                         request_bytes.as_ref(),
-                        format!(r#"{{"physicalEpoch":"{TEST_PHYSICAL_EPOCH}"}}"#).as_bytes()
+                        format!(r#"{{"physicalEpoch":"{TEST_PHYSICAL_EPOCH}","receiptStoreId":"{TEST_RECEIPT_STORE_ID}"}}"#).as_bytes()
                     );
                 }
 
@@ -6042,9 +6242,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    TEST_PHYSICAL_EPOCH,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = cursor;
                     for _ in 0..2 {
@@ -6096,9 +6300,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    TEST_PHYSICAL_EPOCH,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = cursor;
                     poll_effect_command(
@@ -6141,9 +6349,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 0;
                 poll_effect_command(
@@ -6274,10 +6486,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    gate_ran.set(true);
-                    Ok(None)
-                }),
+                (
+                    TEST_PHYSICAL_EPOCH,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    || {
+                        gate_ran.set(true);
+                        Ok(None)
+                    },
+                ),
                 |_, _| async {
                     dispatch_ran.set(true);
                     Ok(())
@@ -6389,10 +6607,16 @@ mod tests {
                     &context,
                     &presentation,
                     None,
-                    (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                        gate_ran.set(true);
-                        Ok(None)
-                    }),
+                    (
+                        TEST_PHYSICAL_EPOCH,
+                        TEST_RECEIPT_STORE_ID,
+                        test_startup_deadline(),
+                        None,
+                        || {
+                            gate_ran.set(true);
+                            Ok(None)
+                        },
+                    ),
                     |_, _| async {
                         dispatch_ran.set(true);
                         Ok(())
@@ -6444,10 +6668,16 @@ mod tests {
                 &context,
                 &presentation,
                 None,
-                (physical_epoch, test_startup_deadline(), None, move || {
-                    readiness_gate_observation.store(true, Ordering::Relaxed);
-                    Ok(None)
-                }),
+                (
+                    physical_epoch,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    move || {
+                        readiness_gate_observation.store(true, Ordering::Relaxed);
+                        Ok(None)
+                    },
+                ),
                 move |_, _| async move {
                     dispatch_observation.store(true, Ordering::Relaxed);
                     Ok(())
@@ -6476,9 +6706,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 first_dispatch.store(true, Ordering::Relaxed);
                 Ok(())
@@ -6504,9 +6738,13 @@ mod tests {
             &context,
             &presentation,
             Some(1),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             move |_, _| async move {
                 successor_dispatch.store(true, Ordering::Relaxed);
                 Err(OuterSessionFailure::terminal(
@@ -6565,6 +6803,7 @@ mod tests {
             None,
             (
                 TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
                 test_startup_deadline(),
                 None,
                 move || {
@@ -6671,9 +6910,13 @@ mod tests {
             &context,
             &presentation,
             reconnect_after,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 poll_effect_command(
@@ -6694,7 +6937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nhc_imp_5c_successor_first_poll_physical_close_is_terminal() {
+    async fn create_first_poll_physical_close_reconnects_on_initial_and_successor_sessions() {
         let initial = first_poll_physical_close_after_readiness(None).await;
         assert_eq!(
             initial.disposition(),
@@ -6706,8 +6949,8 @@ mod tests {
             let successor = first_poll_physical_close_after_readiness(Some(predecessor)).await;
             assert_eq!(
                 successor.disposition(),
-                OuterSessionDisposition::Terminal,
-                "physical connection loss after an authoritative successor starts its first poll must not enter the reconnect loop"
+                OuterSessionDisposition::Reconnect,
+                "the successor can inspect the original Create receipt after a lost poll"
             );
         }
     }
@@ -6718,6 +6961,7 @@ mod tests {
         let command = PolledEffectCommand {
             kind: RuntimeEffectKind::CreateSandbox,
             request_id: "a".repeat(64),
+            origin_physical_epoch: None,
             input: serde_json::json!({}),
             trace_context: opentelemetry::Context::new(),
             file_data: None,
@@ -6744,9 +6988,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(true);
                 submit_effect_result(
@@ -6797,9 +7045,13 @@ mod tests {
             &context,
             &presentation,
             Some(7),
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = effect_cursor_start(false);
                 assert!(
@@ -6840,6 +7092,7 @@ mod tests {
         let command = PolledEffectCommand {
             kind: RuntimeEffectKind::CreateSandbox,
             request_id: "a".repeat(64),
+            origin_physical_epoch: None,
             input: serde_json::json!({}),
             trace_context: opentelemetry::Context::new(),
             file_data: None,
@@ -6876,9 +7129,13 @@ mod tests {
                 &context,
                 &presentation,
                 Some(7),
-                (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                    Ok(None)
-                }),
+                (
+                    TEST_PHYSICAL_EPOCH,
+                    TEST_RECEIPT_STORE_ID,
+                    test_startup_deadline(),
+                    None,
+                    || Ok(None),
+                ),
                 |_, mut sender| async move {
                     let mut cursor = effect_cursor_start(has_retained_result);
                     if has_retained_result {
@@ -6950,9 +7207,13 @@ mod tests {
             &context,
             &presentation,
             None,
-            (TEST_PHYSICAL_EPOCH, test_startup_deadline(), None, || {
-                Ok(None)
-            }),
+            (
+                TEST_PHYSICAL_EPOCH,
+                TEST_RECEIPT_STORE_ID,
+                test_startup_deadline(),
+                None,
+                || Ok(None),
+            ),
             |_, mut sender| async move {
                 let mut cursor = 2;
                 poll_effect_command(
@@ -7369,6 +7630,7 @@ mod tests {
             let mut command = PolledEffectCommand {
                 kind: received.kind,
                 request_id: received.request_id.clone(),
+                origin_physical_epoch: None,
                 input: received.input.clone(),
                 trace_context: opentelemetry::Context::new(),
                 file_data: None,
@@ -7385,6 +7647,7 @@ mod tests {
             let command = dispatched_command.unwrap_or(PolledEffectCommand {
                 kind: RuntimeEffectKind::CollectWorkspace,
                 request_id: collect_request_id(),
+                origin_physical_epoch: None,
                 input: serde_json::json!({}),
                 trace_context: opentelemetry::Context::new(),
                 file_data: None,
@@ -8305,6 +8568,7 @@ mod tests {
         let command = PolledEffectCommand {
             kind: RuntimeEffectKind::CollectWorkspace,
             request_id: collect_request_id(),
+            origin_physical_epoch: None,
             input: serde_json::json!({}),
             trace_context: opentelemetry::Context::new(),
             file_data: None,

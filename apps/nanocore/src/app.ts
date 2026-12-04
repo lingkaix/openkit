@@ -218,6 +218,7 @@ import type {
   IdempotentCommandReceipt,
   InflightIdempotentCommand,
 } from './runtime/idempotent-command.js';
+import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
 import {
   hasQueuedNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
@@ -1543,6 +1544,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const nanoHostSessionDispatch =
     options.nanoHostSessionDispatch ??
     createProductionNanoHostSessionDispatch({
+      readCreateReceiptRecovery: bindCreateReceiptRecovery(() =>
+        nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined
+      ),
       fileAdmission,
       nativeStorage: nanoHostStorage,
       ...(options.coreDb ? { coreDb: options.coreDb } : {}),

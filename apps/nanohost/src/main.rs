@@ -35,6 +35,7 @@ mod openshell_provider_refresh;
 use openshell_policy::render_sandbox_policy;
 mod openshell_release;
 mod persistent_volume;
+mod receipt_store;
 mod resource_summary;
 mod sandbox_bridge;
 mod start_barrier;
@@ -68,6 +69,9 @@ use openshell_client::{
 use openshell_sdk::SandboxSpec;
 use openshell_sdk::raw::proto::SandboxPolicy;
 use persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest, StorageTargetBinding};
+use receipt_store::{
+    CreateAdmission, CreateOutcome, ReceiptStore, StorageEvidence, outcome_digest,
+};
 use sandbox_bridge::{
     FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
     RetainedExportResult,
@@ -78,23 +82,6 @@ fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> boo
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
             || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
-}
-
-/// Only the storage owner's failures after proved cleanup can settle without ending the Epoch.
-fn is_definite_seed_failure(command: &PolledEffectCommand, error: &str) -> bool {
-    command.kind == RuntimeEffectKind::CreateSandbox
-        && matches!(
-            error,
-            persistent_volume::IMAGE_SEED_REJECTED
-                | persistent_volume::IMAGE_SEED_COPY_FAILED
-                | persistent_volume::IMAGE_SEED_EXTRACTION_FAILED
-        )
-}
-
-/// Only complete create cleanup permits request-scoped failure without ending the Epoch.
-fn is_definite_create_failure(command: &PolledEffectCommand, error: &str) -> bool {
-    command.kind == RuntimeEffectKind::CreateSandbox
-        && error == epoch_coordinator::SANDBOX_CREATE_CLEANUP_PROVED_FAILURE
 }
 
 /// Parsed and verified NanoHost outer-session deployment inputs.
@@ -196,6 +183,8 @@ fn parse_nanohost_session_inputs(
 
 /// One completed effect retained until its matching result is acknowledged.
 enum ExecutedEffectResult {
+    /// Compact Create evidence, committed by the session before reply.
+    Create(CreateOutcome),
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
     /// Complete verified raw export tuple eligible for exact successor resend.
@@ -405,6 +394,195 @@ fn sandbox_lifecycle_result(
     result
 }
 
+/// Canonicalizes all observed targets, including retained inactive targets.
+fn create_storage_outcome(
+    storage: &StorageAttachmentRequest,
+    generation: u64,
+    inspection: &serde_json::Value,
+) -> serde_json::Value {
+    let mut targets = inspection["targets"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    targets.sort_by(|left, right| {
+        left["target"]
+            .as_str()
+            .unwrap_or_default()
+            .encode_utf16()
+            .cmp(right["target"].as_str().unwrap_or_default().encode_utf16())
+    });
+    serde_json::json!({
+        "storageRef": storage.storage_ref,
+        "attachmentGeneration": generation,
+        "scopeDigest": inspection["scopeDigest"],
+        "layoutDigest": inspection["layoutDigest"],
+        "targets": targets,
+    })
+}
+
+/// Commits the identity of the complete local failure evidence without retaining its target array.
+fn create_failure(evidence: StorageEvidence, storage: Option<serde_json::Value>) -> CreateOutcome {
+    let mut evidence_body = serde_json::to_value(evidence).expect("closed storage evidence tag");
+    if let Some(storage) = storage {
+        evidence_body["storage"] = storage;
+    }
+    CreateOutcome::EffectFailed {
+        storage_evidence: evidence,
+        outcome_digest: outcome_digest(&serde_json::json!({
+            "failureCode": "effect_failed",
+            "storageEvidence": evidence_body,
+        })),
+    }
+}
+
+/// Classifies a no-Sandbox outcome from exact physical Volume evidence.
+fn inspect_create_failure(
+    coordinator: &EpochCoordinator,
+    storage: &StorageAttachmentRequest,
+) -> CreateOutcome {
+    if !coordinator.has_no_current_sandbox() {
+        return create_failure(StorageEvidence::Unusable, None);
+    }
+    let generation = storage.attachment_generation;
+    let inspection = coordinator.inspect_storage(&storage.storage_ref, generation);
+    let state = inspection["state"].as_str();
+    if generation == 1 && state == Some("missing") {
+        return create_failure(StorageEvidence::NotTouched, None);
+    }
+    if state == Some("available")
+        && inspection["attachment"].is_null()
+        && inspection["scopeDigest"] == storage.scope_digest
+        && inspection["layoutDigest"] == storage.layout_digest
+        && inspection["targets"].as_array().is_some_and(|targets| {
+            storage.targets.iter().all(|expected| {
+                targets.iter().any(|target| {
+                    target["target"] == expected.target
+                        && target["volumeRef"] == expected.volume_ref
+                        && target["initialized"] == true
+                })
+            })
+        })
+    {
+        return create_failure(
+            StorageEvidence::DetachedAvailable,
+            Some(create_storage_outcome(storage, generation, &inspection)),
+        );
+    }
+    if generation > 1 && state == Some("conflicted") {
+        let prior = coordinator.inspect_storage(&storage.storage_ref, generation - 1);
+        if prior["state"] == "available"
+            && prior["attachment"].is_null()
+            && prior["scopeDigest"] == storage.scope_digest
+        {
+            return create_failure(
+                StorageEvidence::PriorAvailable,
+                Some(create_storage_outcome(storage, generation - 1, &prior)),
+            );
+        }
+    }
+    create_failure(StorageEvidence::Unusable, None)
+}
+
+/// Enters the Create owners after pure parsing, with a typed definite or uncertain outcome.
+fn execute_create_command(
+    coordinator: &mut EpochCoordinator,
+    command: &PolledEffectCommand,
+) -> Result<CreateOutcome, &'static str> {
+    let input = &command.input;
+    let required = |name: &str| {
+        input[name]
+            .as_str()
+            .filter(|value| !value.is_empty() && !value.contains(['\r', '\n', '\0']))
+            .ok_or("sandbox Create input invalid")
+    };
+    let parsed = (|| {
+        let sandbox_id = required("sandboxId")?;
+        let image_digest = required("imageDigest")?;
+        let request = LifecycleEffectRequest::new(
+            &command.request_id,
+            required("leaseId")?,
+            sandbox_id,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let spec = SandboxSpec {
+            name: Some(sandbox_id.to_owned()),
+            image: Some(image_digest.to_owned()),
+            labels: HashMap::new(),
+            environment: parse_sandbox_environment(input.get("environment"))?,
+            providers: Vec::new(),
+            gpu: false,
+            ..Default::default()
+        };
+        let credentials = credential_carrier::parse_bindings(input.get("credentialBindings"))?;
+        let policy =
+            render_sandbox_policy(input.get("policyIntent").ok_or("sandbox policy missing")?)?;
+        let storage = parse_storage_attachment(input.get("storage"))?;
+        if !storage_targets_allowed(&policy, &storage) {
+            return Err("sandbox storage targets not writable by policy");
+        }
+        Ok((
+            sandbox_id,
+            image_digest,
+            request,
+            spec,
+            credentials,
+            policy,
+            storage,
+        ))
+    })();
+    let Ok((sandbox_id, image_digest, request, spec, credentials, policy, storage)) = parsed else {
+        return Ok(create_failure(StorageEvidence::NotTouched, None));
+    };
+    if !coordinator.has_no_current_sandbox() {
+        return Err("sandbox Create availability unproved");
+    }
+    let mut mounts = match coordinator.prepare_storage(sandbox_id, image_digest, &storage) {
+        Ok(mounts) => mounts,
+        Err("persistent storage seed cleanup uncertain") => {
+            return Err("persistent storage seed cleanup uncertain");
+        }
+        Err(_) => return Ok(inspect_create_failure(coordinator, &storage)),
+    };
+    if coordinator
+        .prepare_credentials(sandbox_id, image_digest, credentials, &mut mounts)
+        .is_err()
+    {
+        if coordinator
+            .release_unsubmitted_storage(sandbox_id, &storage)
+            .is_err()
+        {
+            return Ok(create_failure(StorageEvidence::Unusable, None));
+        }
+        return Ok(inspect_create_failure(coordinator, &storage));
+    }
+    match coordinator.execute_lifecycle_effect(&request, Some(spec), Some(policy), mounts, None) {
+        Ok(_) => {}
+        Err(environment_provider::LifecycleEffectError::CreateCleanupProved) => {
+            return Ok(inspect_create_failure(coordinator, &storage));
+        }
+        Err(environment_provider::LifecycleEffectError::Epoch(_)) => {
+            return Err("lifecycle effect failed");
+        }
+    }
+    let inspection =
+        coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
+    if inspection["state"] != "attached"
+        || inspection["attachment"]["sandboxId"] != sandbox_id
+        || inspection["scopeDigest"] != storage.scope_digest
+        || inspection["layoutDigest"] != storage.layout_digest
+    {
+        return Err("sandbox storage attachment proof unavailable");
+    }
+    let result = serde_json::json!({
+        "sandboxId": sandbox_id,
+        "state": "created",
+        "storage": create_storage_outcome(&storage, storage.attachment_generation, &inspection),
+    });
+    Ok(CreateOutcome::Created {
+        outcome_digest: outcome_digest(&result),
+    })
+}
+
 /// Calls the one existing local owner selected by a fixed effect path.
 ///
 /// # Errors
@@ -446,36 +624,16 @@ fn execute_effect_command(
             .ok_or("effect command field invalid")
     };
     let result = match command.kind {
-        RuntimeEffectKind::CreateSandbox
-        | RuntimeEffectKind::DeleteSandbox
-        | RuntimeEffectKind::CloseBridge => {
-            if command.kind == RuntimeEffectKind::CreateSandbox
-                && command.input.as_object().is_none_or(|object| {
-                    object.keys().any(|key| {
-                        ![
-                            "backendSessionId",
-                            "credentialBindings",
-                            "environment",
-                            "imageDigest",
-                            "leaseId",
-                            "packageSnapshotId",
-                            "policyIntent",
-                            "requestId",
-                            "sandboxId",
-                            "storage",
-                        ]
-                        .contains(&key.as_str())
-                    })
-                })
-            {
-                return Err("sandbox.create contains unowned field");
-            }
+        RuntimeEffectKind::CreateSandbox => {
+            let outcome = execute_create_command(coordinator, command)?;
+            Ok(ExecutedEffectResult::Create(outcome))
+        }
+        RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
             let sandbox_id = string("sandboxId")?;
-            let kind = match command.kind {
-                RuntimeEffectKind::CreateSandbox => LifecycleEffectKind::CreateSandbox,
-                RuntimeEffectKind::DeleteSandbox => LifecycleEffectKind::DeleteSandbox,
-                RuntimeEffectKind::CloseBridge => LifecycleEffectKind::CloseBridge,
-                _ => unreachable!("closed lifecycle branch"),
+            let kind = if command.kind == RuntimeEffectKind::DeleteSandbox {
+                LifecycleEffectKind::DeleteSandbox
+            } else {
+                LifecycleEffectKind::CloseBridge
             };
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
@@ -483,102 +641,14 @@ fn execute_effect_command(
                 sandbox_id,
                 kind,
             );
-            let credential_bindings = if command.kind == RuntimeEffectKind::CreateSandbox {
-                credential_carrier::parse_bindings(command.input.get("credentialBindings"))?
-            } else {
-                Vec::new()
-            };
-            let create_spec = if command.kind == RuntimeEffectKind::CreateSandbox {
-                Some(SandboxSpec {
-                    name: Some(sandbox_id.to_string()),
-                    image: Some(string("imageDigest")?.to_string()),
-                    labels: HashMap::new(),
-                    environment: parse_sandbox_environment(command.input.get("environment"))?,
-                    providers: Vec::new(),
-                    gpu: false,
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
-            let create_policy = if command.kind == RuntimeEffectKind::CreateSandbox {
-                Some(render_sandbox_policy(
-                    command
-                        .input
-                        .get("policyIntent")
-                        .ok_or("sandbox policy missing")?,
-                )?)
-            } else {
-                None
-            };
-            let storage_attachment = if command.kind == RuntimeEffectKind::CreateSandbox {
-                Some(parse_storage_attachment(command.input.get("storage"))?)
-            } else {
-                None
-            };
-            let mut storage_mounts = if let Some(storage) = &storage_attachment {
-                if !create_policy
-                    .as_ref()
-                    .is_some_and(|policy| storage_targets_allowed(policy, storage))
-                {
-                    return Err("sandbox storage targets not writable by policy");
-                }
-                coordinator.prepare_storage(sandbox_id, string("imageDigest")?, storage)?
-            } else {
-                Vec::new()
-            };
-            if command.kind == RuntimeEffectKind::CreateSandbox {
-                coordinator.prepare_credentials(
-                    sandbox_id,
-                    string("imageDigest")?,
-                    credential_bindings,
-                    &mut storage_mounts,
-                )?;
-            }
             let state = coordinator
-                .execute_lifecycle_effect(
-                    &request,
-                    create_spec,
-                    create_policy,
-                    storage_mounts,
-                    None,
-                )
-                .map_err(|error| match error {
-                    environment_provider::LifecycleEffectError::CreateCleanupProved => {
-                        epoch_coordinator::SANDBOX_CREATE_CLEANUP_PROVED_FAILURE
-                    }
-                    environment_provider::LifecycleEffectError::Epoch(_) => {
-                        "lifecycle effect failed"
-                    }
-                })?;
-            let mut result = sandbox_lifecycle_result(command.kind, sandbox_id, state);
-            if let Some(storage) = storage_attachment {
-                let inspection = coordinator
-                    .inspect_storage(&storage.storage_ref, storage.attachment_generation);
-                if inspection.get("state").and_then(serde_json::Value::as_str) != Some("attached")
-                    || inspection
-                        .get("attachment")
-                        .and_then(|attachment| attachment.get("sandboxId"))
-                        .and_then(serde_json::Value::as_str)
-                        != Some(sandbox_id)
-                {
-                    return Err("sandbox storage attachment proof unavailable");
-                }
-                result
-                    .as_object_mut()
-                    .expect("lifecycle result object")
-                    .insert(
-                        "storage".to_string(),
-                        serde_json::json!({
-                            "storageRef": storage.storage_ref,
-                            "attachmentGeneration": storage.attachment_generation,
-                            "scopeDigest": inspection.get("scopeDigest"),
-                            "layoutDigest": inspection.get("layoutDigest"),
-                            "targets": inspection.get("targets"),
-                        }),
-                    );
-            }
-            Ok(ExecutedEffectResult::Json(result))
+                .execute_lifecycle_effect(&request, None, None, Vec::new(), None)
+                .map_err(|_| "lifecycle effect failed")?;
+            Ok(ExecutedEffectResult::Json(sandbox_lifecycle_result(
+                command.kind,
+                sandbox_id,
+                state,
+            )))
         }
         RuntimeEffectKind::OpenBridge => {
             let sandbox_integration_binding_ref =
@@ -1000,6 +1070,12 @@ async fn run() -> Result<(), NanoHostRunFailure> {
             return Err("nanohost epoch planning failed".into());
         }
     };
+    let receipt_store = ReceiptStore::open_fixed(
+        &session_inputs.selection_context,
+        &session_inputs.rebuild_marker,
+        &epoch_coordinator::physical_epoch_for_plan(&plan),
+    )
+    .map_err(|_| "nanohost receipt store unavailable")?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
     let persistent_volume_store =
         match PersistentVolumeStore::open_fixed(plan.docker_socket().to_path_buf()) {
@@ -1028,7 +1104,14 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         startup_deadline,
     )
     .map_err(|_| "nanohost epoch startup failed")?;
-    run_sessions(session_inputs, coordinator, fence_started, startup_deadline).await
+    run_sessions(
+        session_inputs,
+        coordinator,
+        receipt_store,
+        fence_started,
+        startup_deadline,
+    )
+    .await
 }
 
 /// Copies one observed member failure onto the fixed member-failure cause.
@@ -1129,6 +1212,7 @@ fn commit_acknowledged_readiness(
 async fn run_sessions(
     session_inputs: NanoHostSessionInputs,
     mut coordinator: EpochCoordinator,
+    mut receipt_store: ReceiptStore,
     mut fence_started: Option<SystemTime>,
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
@@ -1137,6 +1221,7 @@ async fn run_sessions(
     let mut reconnect_after = None;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
     let mut pending_result: Option<(PolledEffectCommand, ExecutedEffectResult)> = None;
+    let mut retained_cursor = None;
     loop {
         let presentation = nanocore_session::select_and_present_credential(
             &session_inputs.slot_paths,
@@ -1226,10 +1311,11 @@ async fn run_sessions(
         };
         let readiness_fence = fence_started;
         let physical_epoch = coordinator.physical_epoch().to_string();
+        let receipt_store_id = receipt_store.instance_id().to_owned();
         let member_failure = coordinator.member_failure_signal();
         let session_result = nanocore_session::scope_member_failure(
             member_failure.clone(),
-            nanocore_session::run_outer_session(
+            Box::pin(nanocore_session::run_outer_session(
             io,
             &session_inputs.rendezvous_url,
             &selection_context,
@@ -1237,6 +1323,7 @@ async fn run_sessions(
             reconnect_after,
             (
                 &physical_epoch,
+                &receipt_store_id,
                 startup_deadline,
                 coordinator.inspection_state(),
                 move || {
@@ -1261,13 +1348,22 @@ async fn run_sessions(
                 },
             ),
             |generation, mut sender| {
-                let readiness_commit = commit_acknowledged_readiness(
+                let readiness_commit = receipt_store.record_readiness(generation).map_err(|_| {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::CreateSandbox,
+                        None,
+                        "receipt readiness commit unavailable",
+                    )
+                }).and_then(|()| commit_acknowledged_readiness(
                     &mut coordinator,
                     &mut fence_started,
                     &mut initial_startup_deadline,
                     || epoch_evidence::clear_fence_started_at(&session_inputs.rebuild_marker),
                     |started| epoch_evidence::record_fence_started_at(&session_inputs.rebuild_marker, started),
-                );
+                ));
+                let receipt_store = &mut receipt_store;
+                let retained_cursor = &mut retained_cursor;
                 let coordinator = &mut coordinator;
                 let pending_result = &mut pending_result;
                 let authority = session_inputs.rendezvous_url.as_str();
@@ -1278,12 +1374,17 @@ async fn run_sessions(
                     let mut cursor =
                         nanocore_session::effect_cursor_start(pending_result.is_some());
                     let mut empty_effect_polls = 0;
+                    let mut poll_receipts = true;
+                    let mut drain_receipts = true;
                     loop {
                         if let Some((command, result)) = pending_result.as_ref() {
                             let operation = OuterSessionOperation::from(command.kind);
                             let submission = tokio::select! {
                                 submitted = async {
                                     match result {
+                                        ExecutedEffectResult::Create(_) => {
+                                            unreachable!("Create outcomes are delivered from the receipt store")
+                                        }
                                         ExecutedEffectResult::Json(result) => {
                                             nanocore_session::submit_effect_result(
                                                 authority,
@@ -1329,6 +1430,28 @@ async fn run_sessions(
                             *pending_result = None;
                             continue;
                         }
+                        if poll_receipts {
+                            let exchanged = tokio::select! {
+                                result = Box::pin(nanocore_session::exchange_create_receipts(
+                                    authority, &mut sender, receipt_store, retained_cursor,
+                                )) => result?,
+                                fault = coordinator.wait() => {
+                                    return Err(attach_member_failure(
+                                        OuterSessionFailure::terminal(
+                                            OuterSessionStage::Poll,
+                                            OuterSessionOperation::CreateSandbox,
+                                            None,
+                                            "nanohost epoch member failed",
+                                        ),
+                                        fault,
+                                    ));
+                                }
+                            };
+                            if drain_receipts && exchanged {
+                                continue;
+                            }
+                            drain_receipts = false;
+                            }
                         let poll_kind = nanocore_session::effect_kind_for_cursor(cursor);
                         let poll_operation = OuterSessionOperation::from(poll_kind);
                         let file_staging_root = coordinator.file_staging_root().to_path_buf();
@@ -1352,6 +1475,7 @@ async fn run_sessions(
                                 ));
                             }
                         };
+                        poll_receipts = cursor == nanocore_session::EFFECT_OPERATION_COUNT;
                         let command = match polled_command {
                             Ok(command) => command,
                             Err(failure)
@@ -1398,7 +1522,26 @@ async fn run_sessions(
                             );
                             // The coordinator retains the static Harness monitor and
                             // bridge plus terminal proof across successor reconnects.
-                            let executed = execute_effect_command(coordinator, &mut command);
+                            let create_admission = if command.kind == RuntimeEffectKind::CreateSandbox {
+                                Some(receipt_store.admit(
+                                    &command.request_id,
+                                    command.origin_physical_epoch.as_deref().unwrap_or_default(),
+                                    &command.input,
+                                ).map_err(|_| OuterSessionFailure::terminal(
+                                    OuterSessionStage::Execute,
+                                    OuterSessionOperation::CreateSandbox,
+                                    Some(409),
+                                    "sandbox Create admission refused",
+                                ))?)
+                            } else {
+                                None
+                            };
+                            let executed = match create_admission {
+                                Some(CreateAdmission::Replay(ref outcome)) => {
+                                    Ok(ExecutedEffectResult::Create(outcome.clone()))
+                                }
+                                _ => execute_effect_command(coordinator, &mut command),
+                            };
                             // A synchronous effect must not publish success while Harness
                             // completion is still crossing the export-before-fence barrier.
                             if let Err(fault) = coordinator.check_member_liveness() {
@@ -1413,6 +1556,35 @@ async fn run_sessions(
                                 ));
                             }
                             let result = match executed {
+                                Ok(ExecutedEffectResult::Create(outcome)) => {
+                                    if matches!(create_admission, Some(CreateAdmission::First)) {
+                                        receipt_store.settle(&command.request_id, outcome.clone())
+                                            .map_err(|_| OuterSessionFailure::terminal(
+                                                OuterSessionStage::Execute,
+                                                OuterSessionOperation::CreateSandbox,
+                                                None,
+                                                "sandbox Create receipt settlement unavailable",
+                                            ))?;
+                                    }
+                                    command.input = serde_json::Value::Null;
+                                    tokio::select! {
+                                        result = Box::pin(nanocore_session::submit_effect_result(
+                                            authority, &mut sender, &command, outcome.live_result(),
+                                        )) => result?,
+                                        fault = coordinator.wait() => {
+                                            return Err(attach_member_failure(
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Result,
+                                                    OuterSessionOperation::CreateSandbox,
+                                                    None,
+                                                    "nanohost epoch member failed",
+                                                ),
+                                                fault,
+                                            ));
+                                        }
+                                    }
+                                    continue;
+                                }
                                 Ok(result) => result,
                                 Err("static Harness bridge command invalid") => {
                                     if coordinator.discard_unknown_bridge_command().is_err() {
@@ -1432,8 +1604,6 @@ async fn run_sessions(
                                 }
                                 Err(_error)
                                     if is_definite_import_failure(&command, _error)
-                                        || is_definite_seed_failure(&command, _error)
-                                        || is_definite_create_failure(&command, _error)
                                         || matches!(
                                         command.kind,
                                         RuntimeEffectKind::AcquireImage
@@ -1560,7 +1730,7 @@ async fn run_sessions(
                     }
                 }
             },
-        ),
+        )),
         )
         .await;
         match session_result {
@@ -1680,8 +1850,30 @@ fn note_readiness_commit_boundary() {
     tests::run_readiness_commit_hook();
 }
 
+/// Starts the real session loop with isolated receipt files for the local transport fixtures.
+#[cfg(test)]
+async fn run_sessions_fixture(
+    inputs: NanoHostSessionInputs,
+    coordinator: EpochCoordinator,
+    fence_started: Option<SystemTime>,
+    deadline: tokio::time::Instant,
+) -> Result<(), NanoHostRunFailure> {
+    let root = inputs.rebuild_marker.parent().expect("fixture marker root");
+    let receipts = ReceiptStore::open(
+        &root.join("nanohost-receipts"),
+        &root.join("unused-receipt-volume-root"),
+        &root.join("unused-receipt-rebuild-marker"),
+        &inputs.selection_context,
+        coordinator.physical_epoch(),
+    )
+    .expect("fixture receipt store");
+    run_sessions(inputs, coordinator, receipts, fence_started, deadline).await
+}
+
 #[cfg(test)]
 mod app_replacement_tests;
+#[cfg(test)]
+mod create_receipt_witness_tests;
 #[cfg(test)]
 mod credential_carrier_acceptance_tests;
 #[cfg(test)]
@@ -1749,6 +1941,7 @@ mod tests {
         let mut command = super::PolledEffectCommand {
             kind: RuntimeEffectKind::ImportReference,
             request_id: "ab".repeat(32),
+            origin_physical_epoch: None,
             input: serde_json::json!({}),
             file_data: None,
             admission_failure: None,
@@ -1880,6 +2073,14 @@ mod tests {
     }
 
     /// Proved native create cleanup settles once and retains the same healthy transport session.
+    /// Recreates the first-party request id after replacing fixture storage facts.
+    fn stamp_fixture_create(command: &mut serde_json::Value) -> String {
+        command.as_object_mut().unwrap().remove("requestId");
+        let request_id = crate::receipt_store::create_request_id(command).unwrap();
+        command["requestId"] = serde_json::json!(request_id);
+        request_id
+    }
+
     #[test]
     fn create_failure_keeps_session_only_after_proved_cleanup() {
         crate::openshell_client::tests::on_create_fixture_stack(|| {
@@ -1942,10 +2143,13 @@ mod tests {
                         let members = coordinator.fixture_invalidation_requester();
                         std::fs::write(worktree.join("retained"), b"retained Worker bytes").unwrap();
                         let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
+                        let observed_key = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                        let peer_key = observed_key.clone();
                         let mut peer = tokio::spawn(async move {
                             let (socket, _) = listener.accept().await.unwrap();
                             let mut connection = h2::server::handshake(socket).await.unwrap();
                             let mut command_issued = false;
+                            let mut create_key = String::new();
                             let mut result_seen = false;
                             let mut followup_create_poll = false;
                             let mut continued = Some(continued_tx);
@@ -2009,10 +2213,10 @@ mod tests {
                                         "identityId": "integration_nanohost_main", "mayCarryWork": true, "role": "authoritative"}),
                                     )
                                 } else if is_create_result {
-                                    assert_eq!(
-                                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                                        serde_json::json!({"requestId": "a".repeat(64), "failureCode": "effect_failed"})
-                                    );
+                                    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(result["requestId"], create_key);
+                        assert_eq!(result["failureCode"], "effect_failed");
+                        assert!(result["outcomeDigest"].as_str().unwrap().starts_with("sha256:"));
                                     result_seen = true;
                                     None
                                 } else if path.ends_with("/sandbox.create") && !command_issued {
@@ -2032,6 +2236,8 @@ mod tests {
                                         "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
                                         "layoutDigest": layout.layout_digest(),
                                         "targets": [{"target": "/workspace", "volumeRef": "storage-one-volume"}]});
+                                    create_key = stamp_fixture_create(&mut command);
+                                    *peer_key.lock().unwrap() = create_key.clone();
                                     Some(command)
                                 } else {
                                     if result_seen && path.ends_with("/sandbox.create") {
@@ -2046,6 +2252,7 @@ mod tests {
                                 };
                                 let response = http::Response::builder()
                                     .status(if payload.is_some() { 200 } else { 204 })
+                                    .header("x-openkit-origin-physical-epoch", "a".repeat(64))
                                     .header(
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
@@ -2063,7 +2270,7 @@ mod tests {
                                 }
                             }
                         });
-                        let host = super::run_sessions(
+                        let host = super::run_sessions_fixture(
                             inputs,
                             coordinator,
                             None,
@@ -2139,7 +2346,7 @@ mod tests {
                             assert_eq!(reports.len(), 1);
                             assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
                             assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
-                            assert_eq!(reports[0]["fields"]["attempt"], "a".repeat(64));
+                            assert_eq!(reports[0]["fields"]["attempt"], *observed_key.lock().unwrap());
                             assert_eq!(
                                 reports[0]["fields"]["certainty_loss"],
                                 if case == "error-phase" {
@@ -2216,6 +2423,7 @@ mod tests {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut connection = h2::server::handshake(socket).await.unwrap();
                 let mut command_issued = false;
+                let mut create_key = String::new();
                 let mut result_seen = false;
                 let mut followup_create_poll = false;
                 let mut continued = Some(continued_tx);
@@ -2237,9 +2445,14 @@ mod tests {
                     } else if path.ends_with("/sandbox.create/result") {
                         assert!(clean, "uncertain cleanup cannot publish a definite result");
                         assert!(!result_seen, "exactly one failed-create result");
-                        assert_eq!(
-                            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-                            serde_json::json!({"requestId": "a".repeat(64), "failureCode": "effect_failed"})
+                        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(result["requestId"], create_key);
+                        assert_eq!(result["failureCode"], "effect_failed");
+                        assert!(
+                            result["outcomeDigest"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("sha256:")
                         );
                         result_seen = true;
                         None
@@ -2248,15 +2461,15 @@ mod tests {
                         let fixture: serde_json::Value =
                             serde_json::from_str(include_str!("core-effect-command-fixture.json"))
                                 .unwrap();
-                        Some(
-                            fixture
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .find(|entry| entry["kind"] == "sandbox.create")
-                                .unwrap()["command"]
-                                .clone(),
-                        )
+                        let mut command = fixture
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|entry| entry["kind"] == "sandbox.create")
+                            .unwrap()["command"]
+                            .clone();
+                        create_key = stamp_fixture_create(&mut command);
+                        Some(command)
                     } else {
                         if result_seen && path.ends_with("/sandbox.create") {
                             // Empty polling is allowed; it never reissues the accepted command.
@@ -2272,6 +2485,7 @@ mod tests {
                     };
                     let response = http::Response::builder()
                         .status(if payload.is_some() { 200 } else { 204 })
+                        .header("x-openkit-origin-physical-epoch", "a".repeat(64))
                         .header(
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
@@ -2289,7 +2503,7 @@ mod tests {
                     }
                 }
             });
-            let host = super::run_sessions(
+            let host = super::run_sessions_fixture(
                 inputs,
                 coordinator,
                 None,
@@ -2417,7 +2631,7 @@ mod tests {
         let reports = coordinator.fixture_invalidation_reports(&root.0);
         tokio::time::pause();
         let started = tokio::time::Instant::now();
-        let failure = super::run_sessions(
+        let failure = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -2575,9 +2789,12 @@ mod tests {
                     if path == "/api/nanohost/transport/session/readiness" {
                         assert!(epoch.is_none(), "exactly one readiness per generation");
                         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(body.as_object().unwrap().len(), 1);
+                        assert_eq!(body.as_object().unwrap().len(), 2);
+                        assert!(crate::receipt_store::hex_id(
+                            body["receiptStoreId"].as_str().unwrap()
+                        ));
                         epoch = Some(body["physicalEpoch"].as_str().unwrap().to_string());
-                    } else {
+                    } else if !path.ends_with("/receipts/poll") {
                         // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
                         assert!(
                             path.starts_with("/api/nanohost/transport/effects/")
@@ -2601,7 +2818,7 @@ mod tests {
             }
         }
 
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -2780,7 +2997,14 @@ mod tests {
                     assert!(ready, "poll follows readiness");
                     respond
                         .send_response(
-                            http::Response::builder().status(400).body(()).unwrap(),
+                            http::Response::builder()
+                                .status(if path.ends_with("/receipts/poll") {
+                                    204
+                                } else {
+                                    400
+                                })
+                                .body(())
+                                .unwrap(),
                             true,
                         )
                         .unwrap();
@@ -2788,7 +3012,7 @@ mod tests {
             }
         }
 
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -3054,7 +3278,7 @@ mod tests {
             _ => CoreAction::Status(204),
         });
         let accept = b3_accept_loop(listener, log.clone(), script);
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -3240,7 +3464,7 @@ mod tests {
                 _ => CoreAction::Status(204),
             });
         let accept = b3_accept_loop(listener, log.clone(), script);
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -3321,7 +3545,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -3444,7 +3668,7 @@ mod tests {
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
         coordinator.fixture_invalidation_reports(&root.0);
         let members = coordinator.fixture_invalidation_requester();
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,
@@ -3513,7 +3737,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
         let reports = coordinator.fixture_invalidation_reports(&root.0);
-        let host = super::run_sessions(
+        let host = super::run_sessions_fixture(
             inputs,
             coordinator,
             None,

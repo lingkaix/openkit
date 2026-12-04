@@ -34,6 +34,7 @@ import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
+import { createStockNanoHostPeer, stockCreateReceipt } from './stock-nanohost-peer.js';
 
 /**
  * Models the peer; native owners fence delivery and release; interrupted finals follow real commands.
@@ -53,9 +54,15 @@ export async function createNativeTaskAdmissionFixture(
     | 'vaultBackend'
     | 'policyInterception'
     | 'goalTaskPolicy'
-    | 'nanoHostSessionDispatch'
     | 'workerControlGateway'
   > & {
+    /** Routes Create through the supplied native dispatcher and the stock Host's real H2 posts. */
+    stockCreateTransport?: {
+      readonly dispatch: NanoHostSessionDispatch;
+      readonly post: Parameters<typeof createStockNanoHostPeer>[0]['post'];
+      /** The same physical peer survives replacement of the Core dispatcher. */
+      readonly peer?: ReturnType<typeof createStockNanoHostPeer>;
+    };
     /** Outside checkout HEAD/tree; Core verifies its commit against the admitted source pin. */
     workspaceGitBaseline?: { commit: string; tree: string };
     /** Models a stale Harness interrupt after observing the exact cancellation before polling. */
@@ -65,6 +72,7 @@ export async function createNativeTaskAdmissionFixture(
      * exact same envelope. The default fixture Worker posts its final once.
      */
     retryAmbiguousFinal?: boolean;
+    /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
@@ -88,7 +96,17 @@ export async function createNativeTaskAdmissionFixture(
     };
   } = {},
   outside = {
-    bindings: new Map<string, Map<string, { state: string; turnId: string | null }>>(),
+    bindings: new Map<
+      string,
+      Map<
+        string,
+        {
+          state: string;
+          turnId: string | null;
+          nativeHandleReady: boolean;
+        }
+      >
+    >(),
     integrationBindingRef: undefined as string | undefined,
     transcripts: new Map<
       string,
@@ -108,7 +126,20 @@ export async function createNativeTaskAdmissionFixture(
     },
   }
 ) {
-  await recordTestNativeRuntimeTarget(coreDb);
+  const runtimeTarget = await recordTestNativeRuntimeTarget(coreDb);
+  const wireCreate = options.stockCreateTransport;
+  if (wireCreate && !runtimeTarget.physicalEpoch)
+    throw new Error('Stock Create peer requires an admitted physical Epoch.');
+  const stockCreatePeer =
+    wireCreate && runtimeTarget.physicalEpoch
+      ? (wireCreate.peer ??
+        createStockNanoHostPeer({
+          ...runtimeTarget,
+          physicalEpoch: runtimeTarget.physicalEpoch,
+          generation: () => runtimeTarget.connectionGeneration,
+          post: wireCreate.post,
+        }))
+      : undefined;
   const fileAdmission =
     getControlStoreWorkerClient().getFileStorageAdmission(coreDb.dataRoot) ??
     configuredFileStorageAdmission(coreDb.dataRoot);
@@ -236,15 +267,28 @@ export async function createNativeTaskAdmissionFixture(
           },
         };
       if (request.kind === 'sandbox.create') {
-        const storage = request.input.storage as { targets: object[] };
-        return {
-          sandboxId: request.input.sandboxId,
-          state: 'created',
-          storage: {
-            ...storage,
-            targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-          },
-        };
+        if (wireCreate && stockCreatePeer) {
+          const controller = new AbortController();
+          const signal = request.signal
+            ? AbortSignal.any([request.signal, controller.signal])
+            : controller.signal;
+          const calls = stockCreatePeer.providerCreateCalls();
+          const draining = wireCreate.dispatch.effect({ ...request, signal });
+          void draining.catch(() => undefined);
+          try {
+            const reply = await stockCreatePeer.create();
+            if (reply.status !== 204 || stockCreatePeer.providerCreateCalls() !== calls + 1)
+              throw new Error(
+                `Stock Create did not deliver and settle the fixture command (${reply.status}).`
+              );
+            return await draining;
+          } finally {
+            controller.abort();
+            await draining.catch(() => undefined);
+          }
+        }
+        if (!runtimeTarget.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
+        return stockCreateReceipt(request.input, runtimeTarget.physicalEpoch).consumer;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
@@ -322,7 +366,7 @@ export async function createNativeTaskAdmissionFixture(
         outside.integrationBindingRef = undefined;
         return request.kind === 'sandbox.delete'
           ? { state: 'deleted', sandboxId: request.input.sandboxId }
-          : { state: 'deleted' };
+          : { state: 'closed' };
       }
       throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);
     },
@@ -333,8 +377,9 @@ export async function createNativeTaskAdmissionFixture(
     workspaceCollectResult: unsupported,
     imageBuildInput: unsupported,
   };
-  const sessionDispatch = options.nanoHostSessionDispatch ?? peerDispatch;
-  if (options.nanoHostSessionDispatch) sessionDispatch.effect = peerDispatch.effect;
+  const sessionDispatch = wireCreate
+    ? { ...wireCreate.dispatch, effect: peerDispatch.effect }
+    : peerDispatch;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY,
     coreDb,
@@ -556,12 +601,22 @@ export async function createNativeTaskAdmissionFixture(
             }
             let binding = harness.get(agentSessionId);
             if (!binding && command.operation === 'session.open') {
-              binding = { state: 'new', turnId: null };
+              binding = { state: 'new', turnId: null, nativeHandleReady: false };
               harness.set(agentSessionId, binding);
             }
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
             const ready = { nativeHandleState: 'ready', nativeHandleDigest: 'a'.repeat(64) };
+            const pendingHandle = { nativeHandleState: 'pending', nativeHandleDigest: null };
+            const resume = wire.body.resume;
+            if (
+              command.operation === 'session.open' &&
+              resume != null &&
+              (typeof resume !== 'object' ||
+                !('digest' in resume) ||
+                resume.digest !== ready.nativeHandleDigest)
+            )
+              throw new Error('Native peer does not have the requested conversation.');
             const operations: Record<string, [string[], string, Record<string, unknown>]> = {
               'session.open': [
                 ['new'],
@@ -569,13 +624,17 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...ready,
+                  ...(resume == null ? pendingHandle : ready),
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),
                 },
               ],
-              'turn.start': [['open', 'completed'], 'running', { state: 'started', ...ready }],
+              'turn.start': [
+                ['open', 'completed'],
+                'running',
+                { state: 'started', ...(binding.nativeHandleReady ? ready : pendingHandle) },
+              ],
               'turn.steer': [
                 ['running'],
                 'running',
@@ -728,6 +787,8 @@ export async function createNativeTaskAdmissionFixture(
                 ? { disposition: 'settled', completedAt }
                 : { disposition: 'replayed' }
             );
+            if (command.operation === 'session.open' || command.operation === 'session.inspect')
+              binding.nativeHandleReady = body.nativeHandleState === 'ready';
             if (command.operation === 'turn.start') {
               turn!.acceptedStart = true;
               // Export history retains peer data, without the stopped controller's gates or callbacks.
@@ -782,6 +843,7 @@ export async function createNativeTaskAdmissionFixture(
     }
   });
   return {
+    stockCreatePeer,
     outside,
     steerCalls,
     executor,

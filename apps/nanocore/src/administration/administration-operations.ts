@@ -50,6 +50,7 @@ import { type FamilyImplementations, publicOperationActor } from '../operation-c
 import { OperationError } from '../operation-error.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import type { ProviderCredentialConfigured } from '../providers/registry.js';
+import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';
 import {
   IdempotencyKeyConflictError,
   type InflightIdempotentCommand,
@@ -78,7 +79,6 @@ import { createAdministrationNanoHostRuntimeTargetTool } from './nanohost-runtim
 import { renderOperatorReportDraft } from './operator-report-draft.js';
 import { preparePrivateReportDraft } from './private-report-draft.js';
 
-const ADMINISTRATION_AGENT_ID = 'assistant';
 const ADMINISTRATION_TARGET_REF = 'internal-role:administration';
 const DEFAULT_LIMITS = {
   maxModelTurns: 16,

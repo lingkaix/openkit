@@ -114,6 +114,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultReference, revokeVaultReference } from '../vault/vault-references.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -1826,6 +1827,7 @@ describe('persisted execution journal contracts', () => {
     await native.transition({ kind: 'allocate', ...target, observedAt: createdAt });
     await native.transition({
       kind: 'ready',
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       ...target,
       connectionGeneration: placement.connectionGeneration,
       physicalEpoch: placement.physicalEpoch,
@@ -2060,6 +2062,7 @@ describe('persisted execution journal contracts', () => {
           transitionAdmittedNanoHostRuntimeTarget(native, {
             ...selectedTarget,
             kind: 'ready',
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             observedAt,
             ready: true,
             freshEmpty: true,
@@ -3093,6 +3096,7 @@ describe('persisted execution journal contracts', () => {
     await native.transition({
       ...target,
       kind: 'ready',
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: startedAt,
       predecessorFenced: true,
       ready: true,

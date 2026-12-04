@@ -122,6 +122,10 @@ import {
 } from '../test-support/scheduler-admissions.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
+import {
   createTestStore,
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
@@ -3079,6 +3083,7 @@ async function fenceTestRecoveryEpoch(
     freshEmpty: true,
     predecessorFenced: true,
     physicalEpoch: 'b'.repeat(64),
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
   });
 }
 
@@ -3944,6 +3949,7 @@ async function createHeldHandoffFixture(
         ready: true,
         observedAt: '2026-07-05T00:01:01.000Z',
         physicalEpoch: 'b'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       });
     if (fenced === true) await finishEpochFence();
   }
@@ -4492,6 +4498,7 @@ describe('scheduler restart recovery', () => {
         identityId: 'identity-test',
         observedAt: sameCoordinatorReadyAt,
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
         targetId: runtimeTargetId,
@@ -4573,6 +4580,7 @@ describe('scheduler restart recovery', () => {
           identityId: 'identity-test',
           observedAt: successorObservedAt(offsetMs),
           physicalEpoch: 'b'.repeat(64),
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
           predecessorFenced: true,
           ready: true,
           targetId: runtimeTargetId,
@@ -4885,6 +4893,7 @@ describe('scheduler restart recovery', () => {
             freshEmpty: true,
             observedAt: '2026-10-08T04:30:38.000Z',
             physicalEpoch: 'b'.repeat(64),
+            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             predecessorFenced: true,
             ready: true,
           });
@@ -5029,6 +5038,7 @@ describe('scheduler restart recovery', () => {
           freshEmpty: true,
           observedAt: '2026-10-08T04:30:02.000Z',
           physicalEpoch: 'b'.repeat(64),
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
           predecessorFenced: true,
           ready: true,
         });
@@ -7996,21 +8006,7 @@ describe('minimal scheduler reconnect contract', () => {
           };
         }
         if (request.kind === 'sandbox.create') {
-          const storage = request.input.storage as {
-            readonly attachmentGeneration: number;
-            readonly layoutDigest: string;
-            readonly scopeDigest: string;
-            readonly storageRef: string;
-            readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
-          };
-          return {
-            sandboxId: request.input.sandboxId,
-            state: 'created',
-            storage: {
-              ...storage,
-              targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-            },
-          };
+          return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
         }
         throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
       },
@@ -8321,6 +8317,7 @@ describe('minimal scheduler reconnect contract', () => {
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:03.000Z'),
         physicalEpoch: 'b'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });
@@ -8354,6 +8351,7 @@ describe('minimal scheduler reconnect contract', () => {
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:06.000Z'),
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });

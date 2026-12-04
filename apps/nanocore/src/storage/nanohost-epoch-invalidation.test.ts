@@ -352,6 +352,7 @@ describe('native no-Turn epoch fence', () => {
           const makeReady = generation => ({
             ...allocation, kind: 'ready', connectionGeneration: generation, predecessorFenced: true,
             ready: true, freshEmpty: true, physicalEpoch: 'e'.repeat(64),
+            receiptStoreId: 'b'.repeat(64),
           });
           const reopen = () => {
             db.close();

@@ -277,6 +277,7 @@ import {
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
+import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { interruptProductTurn } from '../turn-routes.js';
@@ -18508,17 +18509,8 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
                 workingDirectory: '/tmp/openkit-bootstrap',
               },
             };
-          case 'sandbox.create': {
-            const storage = request.input.storage as { targets: readonly object[] };
-            return {
-              sandboxId: request.input.sandboxId,
-              state: 'created',
-              storage: {
-                ...storage,
-                targets: storage.targets.map((target) => ({ ...target, initialized: true })),
-              },
-            };
-          }
+          case 'sandbox.create':
+            return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
           case 'bridge.open':
             return { accepted: true, integrationReady: true, state: 'open' };
           case 'reference.import':

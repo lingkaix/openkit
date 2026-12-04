@@ -406,6 +406,7 @@ import {
   readNanoHostOrphanCleanup,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
+  readRestartUnusedNanoHostPreparation,
   readUnenqueuedNanoHostCleanup,
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
@@ -2468,6 +2469,11 @@ function applyNanoHostOwnerMutation(
       return withNanoHostCore(owner, input.coreIdentity, (core) => {
         if (core.dataRoot !== input.dataRoot) throw new ControlProductPreconditionError();
         const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+        if (
+          (input.classification.kind === 'retire-unused') !==
+          (attempt.terminalCause === 'restart-before-effects')
+        )
+          throw new ControlProductPreconditionError();
         const coordinates = readNanoHostCleanupOnly(sqlite, attempt);
         if (!coordinates || commandInputHash({ attempt, ...coordinates }) !== input.observationHash)
           throw new ControlProductPreconditionError();
@@ -2515,6 +2521,19 @@ function applyNanoHostOwnerMutation(
                   !isDeepStrictEqual(pkg.snapshot.scope.triggerActor, admission.triggerActor)
                 )
                   throw new ControlProductPreconditionError();
+                if (
+                  input.classification.kind === 'retire-unused' &&
+                  (input.readyBinding ||
+                    input.unenqueued ||
+                    !readRestartUnusedNanoHostPreparation(
+                      core,
+                      sqlite,
+                      workspace,
+                      pkg.snapshot,
+                      attempt
+                    ))
+                )
+                  throw new ControlProductPreconditionError();
                 const readyBindingProof = input.unenqueued
                   ? readUnenqueuedNanoHostCleanup(
                       sqlite,
@@ -2536,17 +2555,23 @@ function applyNanoHostOwnerMutation(
                     : undefined;
                 if ((input.readyBinding || input.unenqueued) && !readyBindingProof)
                   throw new ControlProductPreconditionError();
-                const revokedBeforeSubmit =
+                const completeHandoffBeforeSubmit =
                   input.classification.kind === 'claim' &&
                   !readyBindingProof &&
                   session.workspaceHandoffState === 'complete' &&
                   attempt.phase === 'closing' &&
-                  attempt.terminalCause === 'authority-revoked' &&
-                  attempt.disposition === 'accepted' &&
                   attempt.operationId !== null &&
                   attempt.deadline === null &&
                   !grant;
-                if (revokedBeforeSubmit) {
+                const handoffCleanup = completeHandoffBeforeSubmit
+                  ? attempt.terminalCause === 'authority-revoked' &&
+                    attempt.disposition === 'accepted'
+                    ? 'revoked-before-submit'
+                    : attempt.terminalCause === 'restart-native-recovery'
+                      ? 'restart-before-submit'
+                      : undefined
+                  : undefined;
+                if (handoffCleanup) {
                   try {
                     requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg.snapshot, {
                       backendKind: session.backendKind,
@@ -2570,7 +2595,7 @@ function applyNanoHostOwnerMutation(
                     session,
                     input.target,
                     coordinates,
-                    revokedBeforeSubmit ? 'revoked-before-submit' : 'current'
+                    handoffCleanup ?? 'current'
                   );
                   if (
                     !occurrence ||
@@ -2586,7 +2611,11 @@ function applyNanoHostOwnerMutation(
                           ) !== input.classification.decision
                         : input.classification.kind !== 'finish' ||
                           !coordinates.proof?.imageDecision
-                      : input.classification.kind === 'image')
+                      : occurrence === 'create-failed'
+                        ? input.classification.kind !== 'create-failed' &&
+                          input.classification.kind !== 'finish'
+                        : input.classification.kind === 'image' ||
+                          input.classification.kind === 'create-failed')
                   )
                     throw new ControlProductPreconditionError();
                 }
@@ -2612,7 +2641,7 @@ function applyNanoHostOwnerMutation(
                     input.target,
                     input.observedAt,
                     readyBindingProof,
-                    revokedBeforeSubmit
+                    handoffCleanup !== undefined
                   ),
                 };
               })

@@ -2978,7 +2978,8 @@ function readCoreNanoHostUnsubmittedRelease(
   const cleanup = retained?.proof?.occurrence;
   const decision = retained?.proof?.readyBindingProof
     ? 'binding-cleaned'
-    : (retained?.proof?.imageDecision ?? (cleanup ? 'sandbox-cleaned' : undefined));
+    : (retained?.proof?.imageDecision ??
+      (cleanup ? 'sandbox-cleaned' : receipt ? 'create-failed' : undefined));
   if (
     !session ||
     !receipt ||
@@ -3039,6 +3040,29 @@ function readCoreNanoHostUnsubmittedRelease(
         attempt,
         retained,
         target
+      )
+    )
+      return null;
+  } else if (decision === 'create-failed') {
+    if (
+      readNanoHostPreparationOccurrence(
+        workspace,
+        native,
+        pkg.snapshot,
+        attempt,
+        session,
+        target,
+        retained,
+        committedRelease ? 'committed-release' : 'current'
+      ) !== 'create-failed' ||
+      !listWorkspaceRuntimeEvidence(workspace, attempt.workspaceId).some(
+        (evidence) =>
+          evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
+          evidence.phase === 'teardown' &&
+          evidence.turnId === attempt.turnId &&
+          evidence.agentSessionId === attempt.agentSessionId &&
+          evidence.outcome === 'succeeded' &&
+          evidence.completedAt === receipt.observedAt
       )
     )
       return null;

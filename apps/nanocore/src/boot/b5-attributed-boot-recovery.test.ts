@@ -241,6 +241,84 @@ describe('B5 attributed Boot recovery', () => {
   );
 
   it(
+    'HP19 interrupts an orphaned private Administration Turn in the personal Workspace while holding an unreadable sibling Workspace',
+    async () => {
+      const root = await seedRoot(['Healthy before', 'Unreadable sibling', 'Healthy after']);
+      const [before, held, after] = root.workspaceIds as [string, string, string];
+      const seeded = await withSeedStore(root, async (store, coreDb) => {
+        const projectOrphans = await Promise.all(
+          root.workspaceIds.map((id) => seedOrphanAssistantTurn(store, root, id))
+        );
+        const personal = await store.ensureQuickChatWorkspace(root.ownerUserId);
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId: root.ownerUserId,
+          workspaceId: personal.id,
+        });
+        const adminThread = await store.createThread(
+          personal.id,
+          'Administration',
+          undefined,
+          'administration',
+          { visibility: 'private', privateOwnerUserId: root.ownerUserId }
+        );
+        const adminTurn = await store.createTurn(
+          personal.id,
+          adminThread.id,
+          'Inspect configuration before restart.',
+          root.actor,
+          null,
+          { agentId: 'assistant', status: 'running' }
+        );
+        return {
+          projectOrphans,
+          personalWorkspaceId: personal.id,
+          adminThreadId: adminThread.id,
+          adminTurnId: adminTurn.id,
+        };
+      });
+      const fault: BootWalkFault = {
+        workspaceId: held,
+        fail: ACTIVE_TURN_SQL,
+        label: 'hp19-unreadable-sibling',
+      };
+      const heldOriginal = workspaceEvidence(root.dataRoot, held);
+
+      const server = await startServer(root, fault);
+      expect(server.output()).toContain(`[boot-walk-fault] hit ${fault.label}`);
+      expectListening(server);
+      await expectHeld(server, held, 'check=records; stage=assistant-turn-recovery');
+      await expectNotHeld(server, seeded.personalWorkspaceId);
+      await expectServed(server, [before, after], held);
+      await stopServer(server);
+
+      expectEvidenceUnchanged(root.dataRoot, held, heldOriginal);
+      await withSeedStore(root, (store) => {
+        expect(store.getTurnById(seeded.projectOrphans[1]!.turnId).status).toBe('running');
+        for (const index of [0, 2]) {
+          expect(store.getTurnById(seeded.projectOrphans[index]!.turnId)).toMatchObject({
+            status: 'interrupted',
+            error: { code: 'recovery_required' },
+          });
+        }
+        expect(
+          store.getTurn(seeded.personalWorkspaceId, seeded.adminThreadId, seeded.adminTurnId)
+        ).toMatchObject({
+          id: seeded.adminTurnId,
+          status: 'interrupted',
+          error: { code: 'recovery_required' },
+        });
+        expect(
+          store
+            .getTurnEvents(seeded.adminTurnId)
+            .filter((event) => event.event === 'turn.completed')
+        ).toHaveLength(1);
+      });
+    },
+    CASE_TIMEOUT_MS
+  );
+
+  it(
     'holds only the Workspace whose Pending record names a wrong-Thread publication and settles its healthy siblings',
     async () => {
       const root = await seedRoot(['Healthy before', 'Wrong publication', 'Healthy after']);

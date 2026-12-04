@@ -43,6 +43,7 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
+import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
@@ -152,7 +153,9 @@ it.each([
       });
       await dispatch.readiness!(
         connection,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
@@ -261,7 +264,9 @@ it.each([
         authority.fencePredecessor(target.identityId, 1);
         await dispatch.readiness!(
           successor,
-          Buffer.from(JSON.stringify({ physicalEpoch: ready.physicalEpoch })),
+          Buffer.from(
+            JSON.stringify({ physicalEpoch: ready.physicalEpoch, receiptStoreId: 'b'.repeat(64) })
+          ),
           target
         );
         await expect(dispatch.poll(successor, command.kind)).rejects.toThrow(
@@ -315,7 +320,7 @@ describe('authoritative NanoHost session dispatch', () => {
     const result = await app.request('/api/nanohost/transport/session/readiness', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ physicalEpoch: 'a'.repeat(64) }),
+      body: JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) }),
     });
     expect(result.status).toBe(503);
     expect(readiness).not.toHaveBeenCalled();
@@ -461,6 +466,7 @@ describe('authoritative NanoHost session dispatch', () => {
           (
             await post('/api/nanohost/transport/session/readiness', {
               physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: 'b'.repeat(64),
             })
           ).headers[':status']
         ).toBe(204);
@@ -639,7 +645,10 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'a'.repeat(64),
+          receiptStoreId: 'b'.repeat(64),
+        })
       ).toEqual({ status: 204, body: '' });
       let serial = 0;
       const queue = async (kind: 'sandbox.delete' | 'bridge.close' = 'sandbox.delete') => {
@@ -844,7 +853,10 @@ describe('authoritative NanoHost session dispatch', () => {
         for await (const chunk of stream) chunks.push(Buffer.from(chunk));
         return { headers, body: Buffer.concat(chunks) };
       };
-      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) });
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: 'b'.repeat(64),
+      });
       const path = '/api/nanohost/transport/effects/reference.import';
       const common = {
         sandboxId: 'sandbox-skill-import',
@@ -1094,7 +1106,13 @@ describe('authoritative NanoHost session dispatch', () => {
         });
         await current.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64), note: 'ignored' })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: 'b'.repeat(64),
+              note: 'ignored',
+            })
+          ),
           { ...target, coreDb, nativeStorage: nanoHost.storage }
         );
         if (kind !== 'workspace.collect') {
@@ -1167,12 +1185,19 @@ describe('authoritative NanoHost session dispatch', () => {
             });
           }
         }
-        const outcome = current.effect(request);
+        const outcome = current.effect({ ...request, consumeResult: async () => {} });
         void outcome.catch(() => undefined);
         expect(await current.poll(physical, kind), `${fixture.producer} ${kind}`).toEqual(
           fixture.command
         );
-        if (kind !== 'workspace.collect' && kind !== 'file.export') {
+        if (kind === 'sandbox.create') {
+          const receipt = stockCreateReceipt(fixture.command, 'a'.repeat(64));
+          await current.result(physical, kind, { ...receipt.live, requestId: request.requestId });
+          await expect(outcome).resolves.toEqual(receipt.consumer);
+          await expect(
+            current.result(physical, kind, { ...receipt.live, requestId: request.requestId })
+          ).rejects.toThrow('NanoHost Create has no exact live result owner.');
+        } else if (kind !== 'workspace.collect' && kind !== 'file.export') {
           const storage = fixture.command.storage as Record<string, unknown> | undefined;
           const resultCore: Record<string, unknown> =
             kind === 'bridge.open'
@@ -1204,7 +1229,7 @@ describe('authoritative NanoHost session dispatch', () => {
                         }
                       : {
                           sandboxId: fixture.command.sandboxId,
-                          state: kind === 'sandbox.create' ? 'created' : 'deleted',
+                          state: 'deleted',
                           ...(storage
                             ? {
                                 storage: {
@@ -1262,7 +1287,9 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       await live.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         {
           ...target,
           coreDb,
@@ -1441,7 +1468,9 @@ describe('authoritative NanoHost session dispatch', () => {
       };
       const readinessPath = '/api/nanohost/transport/session/readiness';
       const epoch = 'a'.repeat(64);
-      expect((await post(readinessPath, { physicalEpoch: epoch })).status).toBe(204);
+      expect(
+        (await post(readinessPath, { physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })).status
+      ).toBe(204);
       expect(
         await post('/api/nanohost/transport/effects/sandbox.create', { note: 'ignored' })
       ).toEqual({
@@ -1462,7 +1491,9 @@ describe('authoritative NanoHost session dispatch', () => {
         }
       );
       // Repeated readiness on the same connection must not invent another first poll.
-      expect((await post(readinessPath, { physicalEpoch: epoch })).status).toBe(204);
+      expect(
+        (await post(readinessPath, { physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })).status
+      ).toBe(204);
       expect(await post('/api/nanohost/transport/effects/sandbox.create', {})).toEqual({
         status: 204,
         body: '',
@@ -1539,11 +1570,15 @@ describe('authoritative NanoHost session dispatch', () => {
           physicalConnection: physical,
         });
         const epoch = 'a'.repeat(64);
-        await dispatch.readiness!(physical, Buffer.from(JSON.stringify({ physicalEpoch: epoch })), {
-          ...target,
-          coreDb,
-          nativeStorage: nanoHost.storage,
-        });
+        await dispatch.readiness!(
+          physical,
+          Buffer.from(JSON.stringify({ physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })),
+          {
+            ...target,
+            coreDb,
+            nativeStorage: nanoHost.storage,
+          }
+        );
         const requestId = 'b'.repeat(64);
         const sandboxId = 'retained-cleanup';
         const body = { sandboxId, state: kind === 'bridge.close' ? 'closed' : 'deleted' };
@@ -1724,8 +1759,12 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        (await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'e'.repeat(64) }))
-          .status
+        (
+          await post('/api/nanohost/transport/session/readiness', {
+            physicalEpoch: 'e'.repeat(64),
+            receiptStoreId: 'b'.repeat(64),
+          })
+        ).status
       ).toBe(204);
       for (const operation of NANO_HOST_EFFECT_OPERATIONS) {
         const path = `/api/nanohost/transport/effects/${operation}`;
@@ -2142,13 +2181,17 @@ describe('authoritative NanoHost session dispatch', () => {
       );
       await dispatch.readiness!(
         physical,
-        Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        Buffer.from(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       await expect(
         dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          ),
           target
         )
       ).rejects.toThrow(/physical Epoch changed/i);
@@ -2240,7 +2283,9 @@ describe('authoritative NanoHost session dispatch', () => {
     await expect(
       readiness.readiness(
         retiredHandle,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) }))
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        )
       )
     ).rejects.toThrow(/native|connection|authoritative|fenc/i);
 
@@ -2330,7 +2375,7 @@ describe('authoritative NanoHost session dispatch', () => {
         if (generation > 1) authority.fencePredecessor(target.identityId, generation - 1);
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: epoch })),
+          Buffer.from(JSON.stringify({ physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })),
           target
         );
         return physical;
@@ -2573,7 +2618,9 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
 
@@ -2624,7 +2671,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 1);
       await dispatch.readiness?.(
         successorPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       await expect(
@@ -2796,7 +2845,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 2);
       await dispatch.readiness?.(
         thirdPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
 
@@ -2951,7 +3002,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 3);
       await dispatch.readiness?.(
         fourthPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
 
@@ -3025,7 +3078,9 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
 
@@ -3094,7 +3149,9 @@ describe('authoritative NanoHost session dispatch', () => {
       authority.fencePredecessor(target.identityId, 1);
       await dispatch.readiness?.(
         successorPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
 
@@ -3102,10 +3159,7 @@ describe('authoritative NanoHost session dispatch', () => {
         /unknown|fenc/i
       );
       await Promise.resolve();
-      expect(createSettled).toBe(true);
-      const createError = await createOutcome;
-      expect(createError).toBeInstanceOf(Error);
-      expect((createError as Error).message).toMatch(/unknown|connection replacement/i);
+      expect(createSettled).toBe(false);
       const cleanupError = await cleanupOutcome;
       expect(cleanupError).toBeInstanceOf(Error);
       expect((cleanupError as Error).message).toMatch(/unknown/i);
@@ -3130,9 +3184,23 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe('authoritative');
       await dispatch.readiness?.(
         freshPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
+
+      await expect(
+        dispatch.pollCreateReceipts!(freshPhysical, { schemaVersion: 1, retained: [] })
+      ).resolves.toMatchObject({ queries: [createRequestId] });
+      await dispatch.reportCreateReceipts!(freshPhysical, {
+        schemaVersion: 1,
+        storeInstanceId: 'b'.repeat(64),
+        currentPhysicalEpoch: 'a'.repeat(64),
+        lastReadinessGeneration: 3,
+        reports: [{ requestId: createRequestId, status: 'absent', record: null }],
+      });
+      await expect(createOutcome).resolves.toMatchObject({ message: /outcome is unknown/ });
 
       await expect(dispatch.poll(freshPhysical, 'image.acquire')).resolves.toMatchObject({
         requestId: queuedRequestId,
@@ -3211,7 +3279,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const firstPhysical = await connect(1);
       await dispatch.readiness?.(
         firstPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       const staleRequestId = '1'.repeat(64);
@@ -3232,7 +3302,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const secondPhysical = await connect(2);
       await dispatch.readiness?.(
         secondPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       await expect(dispatch.poll(secondPhysical, 'image.inspect')).resolves.toBeNull();
@@ -3251,7 +3323,9 @@ describe('authoritative NanoHost session dispatch', () => {
       const thirdPhysical = await connect(3);
       await dispatch.readiness?.(
         thirdPhysical,
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: 'b'.repeat(64) })),
+        new TextEncoder().encode(
+          JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        ),
         target
       );
       await expect(dispatch.poll(thirdPhysical, 'image.inspect')).resolves.toMatchObject({
@@ -3424,7 +3498,12 @@ describe('authoritative NanoHost session dispatch', () => {
         corePrepare.mock.calls.filter(([sql]) => /worker_image_settlements/i.test(sql));
       expect(imageCoreReads()).toHaveLength(0);
       expect(
-        (await post('/api/nanohost/transport/session/readiness', { physicalEpoch })).status
+        (
+          await post('/api/nanohost/transport/session/readiness', {
+            physicalEpoch,
+            receiptStoreId: 'b'.repeat(64),
+          })
+        ).status
       ).toBe(204);
       const requestId = 'e'.repeat(64);
       const imageSettlement = {
@@ -3879,7 +3958,7 @@ async function privateLoginDispatchFixture(
     };
     const readiness = await post(
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({ physicalEpoch: epoch })
+      JSON.stringify({ physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })
     );
     if (readiness[':status'] !== 204) throw new Error('Actual fixture readiness was refused.');
     return {
@@ -3908,77 +3987,67 @@ async function privateLoginDispatchFixture(
   }
 }
 
-it.each(['sandbox.create', 'sandbox.delete'] as const)(
-  'recovers the exact accepted %s result after dispatcher recreation without redispatching',
-  async (kind) => {
-    const f = await privateLoginDispatchFixture();
-    const producer = new AbortController();
-    const reference = {
-      sandboxId: 'release-refusal-sandbox',
-      requestId: '6'.repeat(64),
-    };
-    const result = {
-      sandboxId: reference.sandboxId,
-      state: kind === 'sandbox.create' ? 'created' : 'deleted',
-    };
-    try {
-      const original = f.dispatch
-        .effect({
-          kind,
-          requestId: reference.requestId,
-          signal: producer.signal,
-          input:
-            kind === 'sandbox.delete'
-              ? { sandboxId: reference.sandboxId }
-              : {
-                  backendSessionId: 'backend-recycle-successor',
-                  imageDigest: `sha256:${'a'.repeat(64)}`,
-                  leaseId: 'lease-recycle-successor',
-                  packageSnapshotId: 'aep-recycle-successor',
-                  sandboxId: reference.sandboxId,
-                  policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
-                },
-        })
-        .catch((error: unknown) => error);
-      await expect(f.dispatch.poll(f.physical(), kind)).resolves.toMatchObject(reference);
-      producer.abort(new Error('Original Core producer ended before reading the result.'));
-      await expect(original).resolves.toBeInstanceOf(Error);
-
-      const restarted = createFixtureDispatch({ coreDb: f.coreDb, sessionAuthority: f.authority });
-      await restarted.readiness?.(
-        f.physical(),
-        new TextEncoder().encode(JSON.stringify({ physicalEpoch: f.epoch })),
-        { ...f.target, coreDb: f.coreDb, nativeStorage: f.nativeStorage }
-      );
-      const consume = vi.fn(async () => {});
-      const newExpectation = {
+it('recovers the exact accepted sandbox.delete result after dispatcher recreation without redispatching', async () => {
+  const kind = 'sandbox.delete';
+  const f = await privateLoginDispatchFixture();
+  const producer = new AbortController();
+  const reference = {
+    sandboxId: 'release-refusal-sandbox',
+    requestId: '6'.repeat(64),
+  };
+  const result = {
+    sandboxId: reference.sandboxId,
+    state: 'deleted',
+  };
+  try {
+    const original = f.dispatch
+      .effect({
         kind,
         requestId: reference.requestId,
-        originPhysicalEpoch: f.epoch,
-        consumeResult: consume,
-      };
-      const stale = restarted.expectResultOnly!([
-        { ...newExpectation, originPhysicalEpoch: 'b'.repeat(64) },
-      ]);
-      await expect(
-        restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
-      ).rejects.toThrow(/different physical Epoch/);
-      expect(consume).not.toHaveBeenCalled();
-      await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
-      await expect(stale).rejects.toThrow(/origin physical Epoch/);
+        signal: producer.signal,
+        input: { sandboxId: reference.sandboxId },
+      })
+      .catch((error: unknown) => error);
+    await expect(f.dispatch.poll(f.physical(), kind)).resolves.toMatchObject(reference);
+    producer.abort(new Error('Original Core producer ended before reading the result.'));
+    await expect(original).resolves.toBeInstanceOf(Error);
 
-      const retained = restarted.expectResultOnly!([newExpectation]);
-      await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
-      await restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId });
-      await expect(retained).resolves.toEqual({ kind, result });
-      expect(consume).toHaveBeenCalledExactlyOnceWith(result);
-      await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
-    } finally {
-      producer.abort();
-      await f.close();
-    }
+    const restarted = createFixtureDispatch({ coreDb: f.coreDb, sessionAuthority: f.authority });
+    await restarted.readiness?.(
+      f.physical(),
+      new TextEncoder().encode(
+        JSON.stringify({ physicalEpoch: f.epoch, receiptStoreId: 'b'.repeat(64) })
+      ),
+      { ...f.target, coreDb: f.coreDb, nativeStorage: f.nativeStorage }
+    );
+    const consume = vi.fn(async () => {});
+    const newExpectation = {
+      kind,
+      requestId: reference.requestId,
+      originPhysicalEpoch: f.epoch,
+      consumeResult: consume,
+    };
+    const stale = restarted.expectResultOnly!([
+      { ...newExpectation, originPhysicalEpoch: 'b'.repeat(64) },
+    ]);
+    await expect(
+      restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
+    ).rejects.toThrow(/different physical Epoch/);
+    expect(consume).not.toHaveBeenCalled();
+    await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
+    await expect(stale).rejects.toThrow(/origin physical Epoch/);
+
+    const retained = restarted.expectResultOnly!([newExpectation]);
+    await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
+    await restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId });
+    await expect(retained).resolves.toEqual({ kind, result });
+    expect(consume).toHaveBeenCalledExactlyOnceWith(result);
+    await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
+  } finally {
+    producer.abort();
+    await f.close();
   }
-);
+});
 
 describe('private native Login dispatch plumbing, not Core permission', () => {
   const path = '/worker-control/harness/login';
@@ -4258,7 +4327,10 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       expect(
-        await post('/api/nanohost/transport/session/readiness', { physicalEpoch: 'a'.repeat(64) })
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'a'.repeat(64),
+          receiptStoreId: 'b'.repeat(64),
+        })
       ).toEqual({ status: 204, body: '' });
       const requestId = '1'.padStart(64, '0');
       const sandboxId = 'sandbox-wait-case';

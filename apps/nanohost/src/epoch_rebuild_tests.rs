@@ -85,7 +85,7 @@ async fn ready_peer(
             if path == "/api/nanohost/transport/session/readiness" {
                 assert!(readiness.is_none());
                 readiness = Some(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
-            } else {
+            } else if !path.ends_with("/receipts/poll") {
                 assert!(path.starts_with("/api/nanohost/transport/effects/"));
                 assert!(!path.ends_with("/result"));
                 if let Some(ready) = ready.take() {
@@ -202,7 +202,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
     coordinator.fixture_invalidation_reports(&root.0);
     let physical_epoch = coordinator.physical_epoch().to_owned();
-    let host = crate::run_sessions(inputs, coordinator, fence_started, deadline);
+    let host = crate::run_sessions_fixture(inputs, coordinator, fence_started, deadline);
     tokio::pin!(host);
     let (socket, _) = tokio::select! {
         result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
@@ -214,7 +214,10 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
     };
-    assert_eq!(ready, serde_json::json!({"physicalEpoch": physical_epoch}));
+    assert_eq!(ready["physicalEpoch"], physical_epoch);
+    assert!(crate::receipt_store::hex_id(
+        ready["receiptStoreId"].as_str().unwrap()
+    ));
     assert!(
         !marker.exists(),
         "only acknowledged readiness consumes the replacement marker"
@@ -280,7 +283,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             EpochCoordinator::collection_fixture(&root.0.join(format!("process-{attempt}")));
         coordinator.fixture_invalidation_reports(&root.0);
         let physical_epoch = coordinator.physical_epoch().to_owned();
-        let host = crate::run_sessions(inputs, coordinator, fence, deadline);
+        let host = crate::run_sessions_fixture(inputs, coordinator, fence, deadline);
         tokio::pin!(host);
         if attempt < 2 {
             let started = tokio::time::Instant::now();
@@ -319,7 +322,10 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             result = &mut host => panic!("Host ended before fresh readiness: {}", result.unwrap_err()),
             ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
         };
-        assert_eq!(ready, serde_json::json!({"physicalEpoch": physical_epoch}));
+        assert_eq!(ready["physicalEpoch"], physical_epoch);
+        assert!(crate::receipt_store::hex_id(
+            ready["receiptStoreId"].as_str().unwrap()
+        ));
         assert!(tokio::time::Instant::now() <= deadline);
         assert!(!marker.exists());
         peer.abort();

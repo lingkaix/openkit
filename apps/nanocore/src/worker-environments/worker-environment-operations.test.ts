@@ -1,12 +1,22 @@
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import {
+  type PurgeWorkerEnvironmentResponse,
+  workerEnvironmentPurgeConfirmation,
+} from '@openkit/app-api-schemas';
+import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
+import type { AuthVariables } from '../auth/middleware.js';
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { FsStore } from '../lib/store.js';
+import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
@@ -19,7 +29,10 @@ import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
-import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
+import {
+  isWorkspaceWorkerStorageProvedAbsent,
+  prepareWorkerStorageContributor,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
@@ -49,6 +62,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { operationRequest } from '../test-support/operation-request.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -78,6 +92,7 @@ interface Fixture {
 }
 
 const openDbs: CoreDb[] = [];
+const cleanupRoots: string[] = [];
 const attachmentOwners = new Map<string, AdmittedWorkerStorageAttachment>();
 
 /**
@@ -131,7 +146,8 @@ async function attachmentOwner(
 afterEach(async () => {
   attachmentOwners.clear();
   await shutdownControlStoreWorkerClient();
-  for (const coreDb of openDbs.splice(0)) coreDb.sqlite.close();
+  for (const coreDb of openDbs.splice(0)) if (coreDb.sqlite.open) coreDb.sqlite.close();
+  for (const root of cleanupRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 /** Creates one idle environment whose bytes were contributed by the local user. */
@@ -1455,5 +1471,1090 @@ describe('Worker environment operations', () => {
       code: 'not_found',
     });
     expect(purgeCalls).toBe(1);
+  });
+});
+
+const hp28PurgeProducer = String.raw`
+import { readFileSync } from 'node:fs';
+import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
+import { Hono } from 'hono';
+import { FsStore } from './src/lib/store.ts';
+import { registerOperationJsonRoutes } from './src/operation-json-routes.ts';
+import { openCoreDb } from './src/storage/db.ts';
+import { openAdmittedTestNanoHost } from './src/test-support/admitted-nanohost.ts';
+import { operationRequest } from './src/test-support/operation-request.ts';
+import {
+  admittedWorkerStoragePurgeDecisions,
+  createWorkerEnvironmentOperations,
+} from './src/worker-environments/worker-environment-operations.ts';
+
+const { cut, dataRoot, actor, workspaceId, storageRef, expectedRevision, requestId } =
+  JSON.parse(readFileSync(0, 'utf8'));
+const coreDb = openCoreDb(dataRoot);
+const store = new FsStore({ dataRoot });
+const nanoHost = await openAdmittedTestNanoHost(coreDb);
+const nativeOwner = nanoHost.value.owner;
+const baseDecisions = admittedWorkerStoragePurgeDecisions(coreDb, nativeOwner);
+const dispatched = [];
+
+const stop = async (boundary, extra = {}) => {
+  await new Promise((resolve) =>
+    process.stdout.write(JSON.stringify({ boundary, dispatched, ...extra }) + '\n', resolve)
+  );
+  process.exit(23);
+};
+
+const operations = createWorkerEnvironmentOperations({
+  coreDb,
+  store,
+  purgeDecisions: {
+    markPending: async (input) => {
+      if (cut === 'before-reservation') await stop(cut);
+      const pending = await baseDecisions.markPending(input);
+      if (cut === 'after-reservation-before-send') {
+        await stop(cut, { pendingRevision: pending.revision, pendingState: pending.state });
+      }
+      return pending;
+    },
+    settle: async (input) => {
+      if (cut === 'after-purge-reply-before-settle') {
+        await stop(cut, { pendingRevision: input.expectedRevision, outcome: input.outcome });
+      }
+      return baseDecisions.settle(input);
+    },
+  },
+  runtimeEffects: {
+    inspectImage: async () => {
+      throw new Error('Unexpected inspectImage');
+    },
+    prepareImage: async () => {
+      throw new Error('Unexpected prepareImage');
+    },
+    inspectStorage: async () => {
+      dispatched.push('storage.inspect');
+      throw new Error('Unexpected inspectStorage during initial idle purge');
+    },
+    purgeStorage: async ({ authorize, binding }) => {
+      if (!authorize()) throw new Error('Unauthorized purgeStorage');
+      dispatched.push('storage.purge');
+      return { state: 'purged', storageRef: binding.storageRef };
+    },
+  },
+});
+
+const app = new Hono();
+app.use('*', async (context, next) => {
+  context.set('actor', actor);
+  await next();
+});
+registerOperationJsonRoutes({
+  app,
+  coreDb,
+  store,
+  requestStore: () => store,
+  workerEnvironmentServices: { operations },
+});
+
+const [path, init] = operationRequest(
+  'worker-environment.purge',
+  { workspaceId },
+  {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      storageRef,
+      expectedRevision,
+      requestId,
+      confirmation: workerEnvironmentPurgeConfirmation({ storageRef, expectedRevision }),
+    }),
+  }
+);
+await app.request(new Request(new URL(path, 'http://localhost'), init));
+throw new Error('Producer finished without hitting cut ' + cut);
+`;
+
+type Hp28ProducerCut =
+  | 'before-reservation'
+  | 'after-reservation-before-send'
+  | 'after-purge-reply-before-settle';
+
+/** Reopens a stopped HP28 root and mounts the public worker-environment JSON routes over real Native writers. */
+async function reopenPublicWorkerEnvironmentApp(
+  dataRoot: string,
+  actor: Actor,
+  options: {
+    onEffect?: (request: {
+      kind: 'storage.inspect' | 'storage.purge';
+      input: { attachmentGeneration: number; storageRef: string };
+      requestId?: string;
+    }) => Promise<unknown> | unknown;
+    purgeDecisions?: NonNullable<
+      Parameters<typeof createWorkerEnvironmentOperations>[0]['purgeDecisions']
+    >;
+    readNanoHost?: Parameters<typeof createWorkerEnvironmentOperations>[0]['readNanoHost'];
+  } = {}
+) {
+  const coreDb = openCoreDb(dataRoot);
+  openDbs.push(coreDb);
+  const store = new FsStore({ dataRoot });
+  const nanoHost = await openAdmittedTestNanoHost(coreDb);
+  const nativeOwner = nanoHost.value.owner;
+  const dispatch = createProductionNanoHostSessionDispatch({
+    sessionAuthority: createNanoHostTransportSessionAuthority(),
+  });
+  const effectCalls: Array<{
+    kind: string;
+    attachmentGeneration: number;
+    storageRef: string;
+    requestId: string;
+  }> = [];
+  vi.spyOn(dispatch, 'effect').mockImplementation(async (raw) => {
+    const request = raw as {
+      beforeDelivery?: () => () => void;
+      input: { attachmentGeneration: number; storageRef: string };
+      kind: 'storage.inspect' | 'storage.purge';
+      requestId: string;
+    };
+    request.beforeDelivery?.()();
+    effectCalls.push({
+      kind: request.kind,
+      attachmentGeneration: request.input.attachmentGeneration,
+      storageRef: request.input.storageRef,
+      requestId: request.requestId,
+    });
+    if (!options.onEffect) {
+      throw new Error(`Unexpected Host effect ${request.kind} without test handler.`);
+    }
+    return options.onEffect(request);
+  });
+  const runtimeEffects = createWorkerEnvironmentRuntimeEffects(dispatch);
+  const inflightCommands = new WeakMap();
+  const operations = createWorkerEnvironmentOperations({
+    coreDb,
+    inflightCommands,
+    store,
+    runtimeEffects,
+    purgeDecisions:
+      options.purgeDecisions ?? admittedWorkerStoragePurgeDecisions(coreDb, nativeOwner),
+    ...(options.readNanoHost ? { readNanoHost: options.readNanoHost } : {}),
+  });
+  const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', async (context, next) => {
+    context.set('actor', actor);
+    await next();
+  });
+  registerOperationJsonRoutes({
+    app,
+    coreDb,
+    store,
+    inflightCommands,
+    requestStore: () => store,
+    workerEnvironmentServices: { operations },
+  });
+  const publicPurge = (
+    workspaceId: string,
+    body: {
+      storageRef: string;
+      expectedRevision: number;
+      requestId: string;
+      confirmation?: string;
+    },
+    overrideActor?: Actor
+  ) => {
+    const targetApp = overrideActor
+      ? (() => {
+          const alt = new Hono<{ Variables: AuthVariables }>();
+          alt.use('*', async (c, next) => {
+            c.set('actor', overrideActor);
+            await next();
+          });
+          registerOperationJsonRoutes({
+            app: alt,
+            coreDb,
+            store,
+            inflightCommands,
+            requestStore: () => store,
+            workerEnvironmentServices: { operations },
+          });
+          return alt;
+        })()
+      : app;
+    const [path, init] = operationRequest(
+      'worker-environment.purge',
+      { workspaceId },
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...body,
+          confirmation:
+            body.confirmation ??
+            workerEnvironmentPurgeConfirmation({
+              storageRef: body.storageRef,
+              expectedRevision: body.expectedRevision,
+            }),
+        }),
+      }
+    );
+    return targetApp.request(new Request(new URL(path, 'http://localhost'), init));
+  };
+  return {
+    coreDb,
+    store,
+    nativeOwner,
+    operations,
+    app,
+    publicPurge,
+    effectCalls,
+    readBinding(storageRef: string) {
+      return readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef })
+      );
+    },
+  };
+}
+
+/** Runs the public purge producer in a child process and stops at the named crash boundary. */
+async function runStoppedPurgeProducer(cut: Hp28ProducerCut) {
+  const seed = await createFixture();
+  const { dataRoot } = seed.coreDb;
+  cleanupRoots.push(dataRoot);
+  const retainedFile = join(dataRoot, 'retained-volume-bytes.txt');
+  writeFileSync(retainedFile, 'intact-retained-volume-bytes');
+  const actor: Actor = {
+    kind: 'token',
+    tokenId: 'token_admin_local',
+    tokenScope: 'server-admin',
+    userId: seed.actor.userId,
+    tokenWorkspaceIds: [],
+  };
+  const initialBinding = seed.binding;
+  const oldRequestId = randomUUID();
+  attachmentOwners.clear();
+  await shutdownControlStoreWorkerClient();
+  seed.coreDb.sqlite.close();
+
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '-e', hp28PurgeProducer], {
+    cwd: fileURLToPath(new URL('../../', import.meta.url)),
+    encoding: 'utf8',
+    timeout: 60_000,
+    input: JSON.stringify({
+      cut,
+      dataRoot,
+      actor,
+      workspaceId: seed.workspaceId,
+      storageRef: initialBinding.storageRef,
+      expectedRevision: initialBinding.revision,
+      requestId: oldRequestId,
+    }),
+  });
+  expect(child.status, child.stderr).toBe(23);
+  const line = child.stdout
+    .trim()
+    .split('\n')
+    .find((entry) => entry.startsWith(`{"boundary":"${cut}",`));
+  expect(line, child.stdout).toBeDefined();
+  return {
+    dataRoot,
+    actor,
+    workspaceId: seed.workspaceId,
+    threadId: seed.threadId,
+    initialBinding,
+    oldRequestId,
+    retainedFile,
+    stopped: JSON.parse(line!) as {
+      boundary: Hp28ProducerCut;
+      dispatched: string[];
+      pendingRevision?: number;
+      pendingState?: string;
+    },
+  };
+}
+
+describe('HP28 pending Worker environment purge recovery', () => {
+  it('leaves the association idle at its original revision when stopped before reservation', async () => {
+    const crashed = await runStoppedPurgeProducer('before-reservation');
+    expect(crashed.stopped.dispatched).toEqual([]);
+    const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor);
+    expect(reopened.effectCalls).toEqual([]);
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'idle',
+      revision: crashed.initialBinding.revision,
+      purgedAt: null,
+    });
+  });
+
+  it('recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement', async () => {
+    const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
+    const pendingRevision = crashed.initialBinding.revision + 1;
+    expect(crashed.stopped).toMatchObject({
+      dispatched: [],
+      pendingRevision,
+      pendingState: 'purge-pending',
+    });
+
+    // Boot / reopen itself performs zero purge or inspect sends.
+    const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      onEffect: (request) => {
+        expect(request.kind).toBe('storage.inspect');
+        const current = reopened.readBinding(crashed.initialBinding.storageRef)!;
+        return {
+          storageRef: current.storageRef,
+          state: 'available',
+          scopeDigest: current.scopeDigest,
+          layoutDigest: current.layoutDigest,
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          targets: current.targets.map((target) => ({
+            target: target.target,
+            volumeRef: target.volumeRef,
+            initialized: target.initialized,
+          })),
+        };
+      },
+    });
+    expect(reopened.effectCalls).toEqual([]);
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'purge-pending',
+      revision: pendingRevision,
+      purgedAt: null,
+    });
+
+    // Old idle-revision payload conflicts without any Host send.
+    const staleOldResponse = await reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: crashed.initialBinding.revision,
+      requestId: crashed.oldRequestId,
+    });
+    expect(staleOldResponse.status).toBe(409);
+    expect(await staleOldResponse.json()).toMatchObject({ code: 'revision_conflict' });
+    expect(reopened.effectCalls).toEqual([]);
+
+    // Fresh confirmation at the pending revision issues one inspect and settles retained -> idle.
+    const recoveryRequestId = randomUUID();
+    const response = await reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: recoveryRequestId,
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as PurgeWorkerEnvironmentResponse;
+    expect(body).toMatchObject({
+      outcome: 'retained',
+      requestId: recoveryRequestId,
+      storageRef: crashed.initialBinding.storageRef,
+      environment: {
+        storageRef: crashed.initialBinding.storageRef,
+        state: 'idle',
+        revision: pendingRevision + 1,
+      },
+    });
+    expect(reopened.effectCalls).toEqual([
+      expect.objectContaining({
+        kind: 'storage.inspect',
+        storageRef: crashed.initialBinding.storageRef,
+        attachmentGeneration: crashed.initialBinding.attachmentGeneration,
+      }),
+    ]);
+    expect(readFileSync(crashed.retainedFile, 'utf8')).toBe('intact-retained-volume-bytes');
+
+    const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
+    expect(settled).toMatchObject({
+      state: 'idle',
+      revision: pendingRevision + 1,
+      purgedAt: null,
+    });
+    expect(
+      reopened.store
+        .listCommandRequests()
+        .filter((receipt) => receipt.requestId === recoveryRequestId)
+    ).toHaveLength(1);
+
+    // Retained idle association remains selectable and still blocks Workspace deletion.
+    expect(
+      reopened.operations.select(
+        { actor: crashed.actor, workspaceId: crashed.workspaceId },
+        {
+          storageRef: settled.storageRef,
+          expectedRevision: settled.revision,
+          layoutDigest: settled.layoutDigest,
+          purpose: 'work',
+          threadId: crashed.threadId,
+          goalId: null,
+          taskId: null,
+        }
+      )
+    ).toMatchObject({ selected: { storageRef: settled.storageRef, revision: settled.revision } });
+    expect(
+      readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
+      )
+    ).toBe(false);
+  }, 90_000);
+
+  for (const { label, cut, hostInspectState } of [
+    {
+      label: 'surviving purging tomb marker after rename before removal',
+      cut: 'after-reservation-before-send' as const,
+      hostInspectState: 'unknown' as const,
+    },
+    {
+      label: 'removed volume with lost original purge reply',
+      cut: 'after-reservation-before-send' as const,
+      hostInspectState: 'missing' as const,
+    },
+    {
+      label: 'Core received purge reply and died before Native settlement',
+      cut: 'after-purge-reply-before-settle' as const,
+      hostInspectState: 'missing' as const,
+    },
+  ]) {
+    it(`recovers a pending purge with ${label} to unknown with null purgedAt and fences selection, retry, and deletion`, async () => {
+      const crashed = await runStoppedPurgeProducer(cut);
+      const pendingRevision = crashed.initialBinding.revision + 1;
+
+      const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+        onEffect: (request) => {
+          expect(request.kind).toBe('storage.inspect');
+          return {
+            storageRef: crashed.initialBinding.storageRef,
+            state: hostInspectState,
+            scopeDigest: `sha256:${'0'.repeat(64)}`,
+            layoutDigest: `sha256:${'0'.repeat(64)}`,
+            attachment: null,
+            capacity: { availableBytes: 512, totalBytes: 1024 },
+            targets: [],
+          };
+        },
+      });
+
+      const recoveryRequestId = randomUUID();
+      const response = await reopened.publicPurge(crashed.workspaceId, {
+        storageRef: crashed.initialBinding.storageRef,
+        expectedRevision: pendingRevision,
+        requestId: recoveryRequestId,
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as PurgeWorkerEnvironmentResponse;
+      expect(body).toMatchObject({
+        outcome: 'unknown',
+        requestId: recoveryRequestId,
+        storageRef: crashed.initialBinding.storageRef,
+        environment: {
+          storageRef: crashed.initialBinding.storageRef,
+          state: 'unknown',
+          revision: pendingRevision + 1,
+        },
+      });
+      expect(reopened.effectCalls).toEqual([
+        expect.objectContaining({
+          kind: 'storage.inspect',
+          storageRef: crashed.initialBinding.storageRef,
+          attachmentGeneration: crashed.initialBinding.attachmentGeneration,
+        }),
+      ]);
+
+      const settled = reopened.readBinding(crashed.initialBinding.storageRef)!;
+      expect(settled).toMatchObject({
+        state: 'unknown',
+        revision: pendingRevision + 1,
+        purgedAt: null,
+      });
+
+      // Unknown storage refuses selection, destructive retry at the settled revision, and Workspace deletion.
+      expect(() =>
+        reopened.operations.select(
+          { actor: crashed.actor, workspaceId: crashed.workspaceId },
+          {
+            storageRef: settled.storageRef,
+            expectedRevision: settled.revision,
+            layoutDigest: settled.layoutDigest,
+            purpose: 'work',
+            threadId: crashed.threadId,
+            goalId: null,
+            taskId: null,
+          }
+        )
+      ).toThrow();
+      const destructiveRetry = await reopened.publicPurge(crashed.workspaceId, {
+        storageRef: settled.storageRef,
+        expectedRevision: settled.revision,
+        requestId: randomUUID(),
+      });
+      expect(destructiveRetry.status).toBe(409);
+      expect(await destructiveRetry.json()).toMatchObject({ code: 'purge_blocked' });
+      expect(reopened.effectCalls).toHaveLength(1);
+      expect(
+        readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+          isWorkspaceWorkerStorageProvedAbsent({ sqlite }, crashed.workspaceId)
+        )
+      ).toBe(false);
+    }, 90_000);
+  }
+
+  it('claims the storageRef synchronously across live purge and concurrent pending inspectors while allowing a different ref', async () => {
+    const releaseFirstPurge = Promise.withResolvers<void>();
+    const enteredFirstPurge = Promise.withResolvers<void>();
+    let inspectCalls = 0;
+    let purgeCalls = 0;
+    const fixture = await createFixture({
+      inspectStorage: async ({ binding }) => {
+        inspectCalls += 1;
+        return {
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          layoutDigest: binding.layoutDigest,
+          scopeDigest: binding.scopeDigest,
+          state: 'available',
+          storageRef: binding.storageRef,
+          targets: binding.targets,
+        };
+      },
+      purgeStorage: async ({ authorize, binding }) => {
+        purgeCalls += 1;
+        if (!authorize()) throw new Error('Unauthorized live purge.');
+        if (binding.storageRef === fixture.binding.storageRef) {
+          enteredFirstPurge.resolve();
+          await releaseFirstPurge.promise;
+        }
+        return { state: 'purged', storageRef: binding.storageRef };
+      },
+    });
+    cleanupRoots.push(fixture.coreDb.dataRoot);
+
+    // Create a second independent idle binding in the same Workspace.
+    const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
+    const secondReserved = await createAndReserveWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        agentSessionId: testEntityId('as', 'session_hp28_second'),
+        authorizeContributor: () => true,
+        deploymentId: 'deployment_1',
+        layout: LAYOUT,
+        now: NOW,
+        purpose: 'work',
+        responsibleUserId: fixture.actor.userId,
+        runtimeTargetId: 'target_1',
+        threadId: fixture.threadId,
+        workspaceId: fixture.workspaceId,
+      },
+      owner
+    );
+    const secondAttached = await activateWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        attachmentGeneration: secondReserved.attachmentGeneration,
+        expectedRevision: secondReserved.revision,
+        sandboxBindingRef: 'sandbox_hp28_second',
+        storageRef: secondReserved.storageRef,
+        targets: secondReserved.targets.map((target) => ({ ...target, initialized: true })),
+      },
+      owner
+    );
+    const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const secondIdle = await releaseWorkerStorageAttachment(
+      fixture.coreDb,
+      {
+        attachmentGeneration: secondAttached.attachmentGeneration,
+        cleanupProved: true,
+        expectedRevision: secondAttached.revision,
+        sandboxBindingRef: 'sandbox_hp28_second',
+        storageRef: secondReserved.storageRef,
+      },
+      nativeOwner.releaseIdleSandboxStorage
+    );
+
+    const context = { actor: fixture.actor, workspaceId: fixture.workspaceId };
+    const livePurge = fixture.operations.purge(context, {
+      storageRef: fixture.binding.storageRef,
+      expectedRevision: fixture.binding.revision,
+      requestId: randomUUID(),
+      confirmation: workerEnvironmentPurgeConfirmation(fixture.binding),
+    });
+    await enteredFirstPurge.promise;
+
+    const visiblePending = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, { storageRef: fixture.binding.storageRef })
+    )!;
+    expect(visiblePending.state).toBe('purge-pending');
+
+    // A second key at the visible pending revision while the first producer is live gets candidate_conflict with zero I/O.
+    await expect(
+      fixture.operations.purge(context, {
+        storageRef: fixture.binding.storageRef,
+        expectedRevision: visiblePending.revision,
+        requestId: randomUUID(),
+        confirmation: workerEnvironmentPurgeConfirmation({
+          storageRef: fixture.binding.storageRef,
+          expectedRevision: visiblePending.revision,
+        }),
+      })
+    ).rejects.toMatchObject({ code: 'candidate_conflict' });
+    expect(inspectCalls).toBe(0);
+    expect(purgeCalls).toBe(1);
+
+    // A different storageRef is independent and succeeds while the first ref is held.
+    await expect(
+      fixture.operations.purge(context, {
+        storageRef: secondIdle.storageRef,
+        expectedRevision: secondIdle.revision,
+        requestId: randomUUID(),
+        confirmation: workerEnvironmentPurgeConfirmation(secondIdle),
+      })
+    ).resolves.toMatchObject({ outcome: 'purged', storageRef: secondIdle.storageRef });
+    expect(purgeCalls).toBe(2);
+
+    releaseFirstPurge.resolve();
+    await expect(livePurge).resolves.toMatchObject({
+      outcome: 'purged',
+      storageRef: fixture.binding.storageRef,
+    });
+  });
+
+  it('serializes two concurrent pending recovery inspectors, collapses same-key replay, and preserves pending on authority loss, surviving work, or ledger read failure', async () => {
+    const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
+    const pendingRevision = crashed.initialBinding.revision + 1;
+    let enteredInspect = Promise.withResolvers<void>();
+    let releaseInspect = Promise.withResolvers<void>();
+
+    const reopened = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      onEffect: async (request) => {
+        expect(request.kind).toBe('storage.inspect');
+        enteredInspect.resolve();
+        await releaseInspect.promise;
+        const current = reopened.readBinding(crashed.initialBinding.storageRef)!;
+        return {
+          storageRef: current.storageRef,
+          state: 'available',
+          scopeDigest: current.scopeDigest,
+          layoutDigest: current.layoutDigest,
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          targets: current.targets.map((target) => ({
+            target: target.target,
+            volumeRef: target.volumeRef,
+            initialized: target.initialized,
+          })),
+        };
+      },
+    });
+
+    const waitForInspectStart = async (flight: Promise<Response>) => {
+      const marker = await Promise.race([
+        enteredInspect.promise.then(() => 'entered' as const),
+        flight.then(async (res) => `refused:${res.status}:${await res.clone().text()}` as const),
+      ]);
+      expect(marker).toBe('entered');
+    };
+
+    // 1. Authority revoked during pending inspection delivery must NOT be caught as Host unknown; pending stays intact.
+    const authLossKey = randomUUID();
+    const authLossFlight = reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: authLossKey,
+    });
+    await waitForInspectStart(authLossFlight);
+    reopened.coreDb.sqlite
+      .prepare(
+        "UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?"
+      )
+      .run(NOW, 'token_admin_local');
+    releaseInspect.resolve();
+    const authLossResponse = await authLossFlight;
+    expect([403, 404]).toContain(authLossResponse.status);
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'purge-pending',
+      revision: pendingRevision,
+      purgedAt: null,
+    });
+    reopened.coreDb.sqlite
+      .prepare(
+        "UPDATE openkit_access_tokens SET status = 'active', revoked_at = NULL WHERE token_id = ?"
+      )
+      .run('token_admin_local');
+
+    // 2. Surviving scheduler work appearing during pending inspection refuses with purge_blocked and preserves pending.
+    enteredInspect = Promise.withResolvers<void>();
+    releaseInspect = Promise.withResolvers<void>();
+    const workAppearsFlight = reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: randomUUID(),
+    });
+    await waitForInspectStart(workAppearsFlight);
+    createSchedulerAdmissionEntry(reopened.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'hp28-appearing-work',
+      requestedAgentId: 'agent-codex',
+      threadId: crashed.threadId,
+      triggerActor: { kind: 'user', id: crashed.actor.userId },
+      turnId: testEntityId('tu', 'turn-hp28-appearing-work'),
+      inputRef: schedulerFixtureInput(
+        crashed.workspaceId,
+        testEntityId('tu', 'turn-hp28-appearing-work'),
+        'Work appearing during pending inspect.'
+      ),
+      workerStorageChoice: {
+        expectedRevision: crashed.initialBinding.revision,
+        goalId: null,
+        kind: 'selected',
+        purpose: 'work',
+        storageRef: crashed.initialBinding.storageRef,
+        taskId: null,
+      },
+      workspaceId: crashed.workspaceId,
+    });
+    releaseInspect.resolve();
+    const workBlockedResponse = await workAppearsFlight;
+    expect(workBlockedResponse.status).toBe(409);
+    expect(await workBlockedResponse.json()).toMatchObject({ code: 'purge_blocked' });
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'purge-pending',
+      revision: pendingRevision,
+    });
+    reopened.coreDb.sqlite
+      .prepare(
+        "DELETE FROM scheduler_admission_entries WHERE queue_entry_id = 'hp28-appearing-work'"
+      )
+      .run();
+
+    // 3. Decisive-ledger read failure returns 503 unavailable and preserves purge-pending rather than settling unknown.
+    const brokenApp = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      readNanoHost: () => ({
+        state: 'unavailable',
+        owner: 'nanohost',
+        reason: 'recovery-required',
+      }),
+    });
+    const brokenResponse = await brokenApp.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: randomUUID(),
+    });
+    expect(brokenResponse.status).toBe(503);
+    expect(await brokenResponse.json()).toMatchObject({ code: 'unavailable' });
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'purge-pending',
+      revision: pendingRevision,
+    });
+
+    // 4. Two concurrent pending inspectors: same-key collapses; different-key refuses with candidate_conflict and zero extra I/O.
+    enteredInspect = Promise.withResolvers<void>();
+    releaseInspect = Promise.withResolvers<void>();
+    const inspectCountBefore = reopened.effectCalls.length;
+    const winnerKey = randomUUID();
+    const first = reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: winnerKey,
+    });
+    await waitForInspectStart(first);
+    const sameKey = reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: winnerKey,
+    });
+    const competingKey = await reopened.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: randomUUID(),
+    });
+    expect(competingKey.status).toBe(409);
+    expect(await competingKey.json()).toMatchObject({ code: 'candidate_conflict' });
+    expect(reopened.effectCalls.length).toBe(inspectCountBefore + 1);
+
+    releaseInspect.resolve();
+    const [firstDone, sameKeyDone] = await Promise.all([first, sameKey]);
+    expect(firstDone.status).toBe(200);
+    expect(sameKeyDone.status).toBe(200);
+    expect(await sameKeyDone.json()).toEqual(await firstDone.json());
+    expect(reopened.effectCalls.length).toBe(inspectCountBefore + 1);
+    expect(reopened.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'idle',
+      revision: pendingRevision + 1,
+    });
+  }, 90_000);
+
+  for (const defect of [
+    'wrong-generation',
+    'wrong-scope',
+    'wrong-layout',
+    'still-attached',
+    'omitted-inactive-target',
+    'duplicate-target-pairs',
+  ] as const) {
+    it(`rejects false retention on pending purge recovery for ${defect} and settles unknown`, async () => {
+      const fixture = await createFixture();
+      cleanupRoots.push(fixture.coreDb.dataRoot);
+      const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
+      const nativeOwner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+
+      // Narrow the layout in generation 2 so `/sandbox` is an authentic inactive retained target (`active: false, initialized: true`).
+      const narrowedLayout: WorkerStorageLayout = {
+        ...LAYOUT,
+        targets: [{ target: '/workspace' }],
+      };
+      const reserved2 = await reserveWorkerStorageAttachment(
+        fixture.coreDb,
+        {
+          agentSessionId: testEntityId('as', `session_hp28_${defect}`),
+          authorizeContributor: () => true,
+          expectedRevision: fixture.binding.revision,
+          layout: narrowedLayout,
+          now: NOW,
+          purpose: 'work',
+          responsibleUserId: fixture.actor.userId,
+          runtimeTargetId: 'target_1',
+          storageRef: fixture.binding.storageRef,
+          threadId: fixture.threadId,
+          workspaceId: fixture.workspaceId,
+        },
+        owner
+      );
+      const attached2 = await activateWorkerStorageAttachment(
+        fixture.coreDb,
+        {
+          attachmentGeneration: reserved2.attachmentGeneration,
+          expectedRevision: reserved2.revision,
+          sandboxBindingRef: `sandbox_hp28_${defect}`,
+          storageRef: reserved2.storageRef,
+          targets: reserved2.targets
+            .filter((target) => target.active)
+            .map((target) => ({ ...target, initialized: true })),
+        },
+        owner
+      );
+      const idleWithInactive = await releaseWorkerStorageAttachment(
+        fixture.coreDb,
+        {
+          attachmentGeneration: attached2.attachmentGeneration,
+          cleanupProved: true,
+          expectedRevision: attached2.revision,
+          sandboxBindingRef: `sandbox_hp28_${defect}`,
+          storageRef: reserved2.storageRef,
+        },
+        nativeOwner.releaseIdleSandboxStorage
+      );
+      expect(idleWithInactive.targets).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ target: '/workspace', active: true, initialized: true }),
+          expect.objectContaining({ target: '/sandbox', active: false, initialized: true }),
+        ])
+      );
+
+      const decisions = admittedWorkerStoragePurgeDecisions(fixture.coreDb, nativeOwner);
+      const pending = await decisions.markPending({
+        authorizePurge: () => true,
+        expectedRevision: idleWithInactive.revision,
+        hasSurvivingReferences: () => false,
+        storageRef: idleWithInactive.storageRef,
+      });
+
+      attachmentOwners.clear();
+      await shutdownControlStoreWorkerClient();
+      fixture.coreDb.sqlite.close();
+
+      const actor: Actor = {
+        kind: 'token',
+        tokenId: 'token_admin_local',
+        tokenScope: 'server-admin',
+        userId: fixture.actor.userId,
+        tokenWorkspaceIds: [],
+      };
+      const reopened = await reopenPublicWorkerEnvironmentApp(fixture.coreDb.dataRoot, actor, {
+        onEffect: (request) => {
+          expect(request.kind).toBe('storage.inspect');
+          const baseTargets = pending.targets.map((target) => ({
+            target: target.target,
+            volumeRef: target.volumeRef,
+            initialized: target.initialized,
+          }));
+          if (defect === 'wrong-generation') {
+            return {
+              storageRef: pending.storageRef,
+              state: 'conflicted',
+              scopeDigest: pending.scopeDigest,
+              layoutDigest: pending.layoutDigest,
+              attachment: { generation: pending.attachmentGeneration + 1 },
+              capacity: { availableBytes: 512, totalBytes: 1024 },
+              targets: baseTargets,
+            };
+          }
+          return {
+            storageRef: pending.storageRef,
+            state: defect === 'still-attached' ? 'attached' : 'available',
+            scopeDigest:
+              defect === 'wrong-scope' ? `sha256:${'f'.repeat(64)}` : pending.scopeDigest,
+            layoutDigest:
+              defect === 'wrong-layout' ? `sha256:${'e'.repeat(64)}` : pending.layoutDigest,
+            attachment:
+              defect === 'still-attached' ? { generation: pending.attachmentGeneration } : null,
+            capacity: { availableBytes: 512, totalBytes: 1024 },
+            targets:
+              defect === 'omitted-inactive-target'
+                ? baseTargets.filter((target) => target.target === '/workspace')
+                : defect === 'duplicate-target-pairs'
+                  ? [...baseTargets, baseTargets[0]!]
+                  : baseTargets,
+          };
+        },
+      });
+
+      const response = await reopened.publicPurge(fixture.workspaceId, {
+        storageRef: pending.storageRef,
+        expectedRevision: pending.revision,
+        requestId: randomUUID(),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        outcome: 'unknown',
+        storageRef: pending.storageRef,
+        environment: { state: 'unknown', revision: pending.revision + 1 },
+      });
+      expect(reopened.readBinding(pending.storageRef)).toMatchObject({
+        state: 'unknown',
+        revision: pending.revision + 1,
+        purgedAt: null,
+      });
+    });
+  }
+
+  it('handles partial-commit recovery cuts: inspect-before-CAS, CAS-before-receipt, and receipt-before-reply across reopen', async () => {
+    const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
+    const pendingRevision = crashed.initialBinding.revision + 1;
+
+    // Cut A: inspection returned before CAS committed -> pending remains inspectable at pendingRevision.
+    const firstBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      onEffect: () => {
+        const current = firstBoot.readBinding(crashed.initialBinding.storageRef)!;
+        return {
+          storageRef: current.storageRef,
+          state: 'available',
+          scopeDigest: current.scopeDigest,
+          layoutDigest: current.layoutDigest,
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          targets: current.targets.map((target) => ({
+            target: target.target,
+            volumeRef: target.volumeRef,
+            initialized: target.initialized,
+          })),
+        };
+      },
+      purgeDecisions: {
+        markPending: () => {
+          throw new Error('Pending recovery must not call markPending.');
+        },
+        settle: async () => {
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        },
+      },
+    });
+    const abortedBeforeCas = await firstBoot.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: randomUUID(),
+    });
+    expect(abortedBeforeCas.status).toBeGreaterThanOrEqual(500);
+    expect(firstBoot.effectCalls).toHaveLength(1);
+    expect(firstBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'purge-pending',
+      revision: pendingRevision,
+    });
+
+    await shutdownControlStoreWorkerClient();
+    firstBoot.coreDb.sqlite.close();
+
+    // Cut B: CAS committed before receipt -> new state is visible, missing-receipt stale input conflicts without repeating settlement.
+    const secondBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor, {
+      onEffect: () => {
+        const current = secondBoot.readBinding(crashed.initialBinding.storageRef)!;
+        return {
+          storageRef: current.storageRef,
+          state: 'available',
+          scopeDigest: current.scopeDigest,
+          layoutDigest: current.layoutDigest,
+          attachment: null,
+          capacity: { availableBytes: 512, totalBytes: 1024 },
+          targets: current.targets.map((target) => ({
+            target: target.target,
+            volumeRef: target.volumeRef,
+            initialized: target.initialized,
+          })),
+        };
+      },
+    });
+    const publishReceipt = secondBoot.store.publishCommandReceipt.bind(secondBoot.store);
+    const lostReceiptRequestId = randomUUID();
+    const refuseReceipt = vi
+      .spyOn(secondBoot.store, 'publishCommandReceipt')
+      .mockImplementationOnce(async () => {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      });
+    const casWithoutReceipt = await secondBoot.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: lostReceiptRequestId,
+    });
+    expect(casWithoutReceipt.status).toBeGreaterThanOrEqual(500);
+    refuseReceipt.mockRestore();
+    void publishReceipt;
+    expect(secondBoot.readBinding(crashed.initialBinding.storageRef)).toMatchObject({
+      state: 'idle',
+      revision: pendingRevision + 1,
+      purgedAt: null,
+    });
+
+    const staleReplayWithoutReceipt = await secondBoot.publicPurge(crashed.workspaceId, {
+      storageRef: crashed.initialBinding.storageRef,
+      expectedRevision: pendingRevision,
+      requestId: lostReceiptRequestId,
+    });
+    expect(staleReplayWithoutReceipt.status).toBe(409);
+    expect(await staleReplayWithoutReceipt.json()).toMatchObject({ code: 'revision_conflict' });
+    expect(secondBoot.effectCalls).toHaveLength(1);
+
+    // Cut C: reserve a fresh pending revision, settle with receipt committed before reply, then replay across Boot with zero effects.
+    const baseDecisions = admittedWorkerStoragePurgeDecisions(
+      secondBoot.coreDb,
+      secondBoot.nativeOwner
+    );
+    const secondPending = await baseDecisions.markPending({
+      authorizePurge: () => true,
+      expectedRevision: pendingRevision + 1,
+      hasSurvivingReferences: () => false,
+      storageRef: crashed.initialBinding.storageRef,
+    });
+    const completeReceiptKey = randomUUID();
+    const settledResponse = await secondBoot.publicPurge(crashed.workspaceId, {
+      storageRef: secondPending.storageRef,
+      expectedRevision: secondPending.revision,
+      requestId: completeReceiptKey,
+    });
+    expect(settledResponse.status).toBe(200);
+    const settledBody = (await settledResponse.json()) as PurgeWorkerEnvironmentResponse;
+    expect(settledBody).toMatchObject({
+      outcome: 'retained',
+      environment: { state: 'idle', revision: secondPending.revision + 1 },
+    });
+
+    await shutdownControlStoreWorkerClient();
+    secondBoot.coreDb.sqlite.close();
+
+    const thirdBoot = await reopenPublicWorkerEnvironmentApp(crashed.dataRoot, crashed.actor);
+    const replayedAfterBoot = await thirdBoot.publicPurge(crashed.workspaceId, {
+      storageRef: secondPending.storageRef,
+      expectedRevision: secondPending.revision,
+      requestId: completeReceiptKey,
+    });
+    expect(replayedAfterBoot.status).toBe(200);
+    expect(await replayedAfterBoot.json()).toEqual(settledBody);
+    expect(thirdBoot.effectCalls).toEqual([]);
+    expect(thirdBoot.readBinding(secondPending.storageRef)).toMatchObject({
+      state: 'idle',
+      revision: secondPending.revision + 1,
+      purgedAt: null,
+    });
   });
 });

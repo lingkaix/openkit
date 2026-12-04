@@ -215,13 +215,13 @@ export async function createAndReserveWorkerStorageAttachment(
   input: Omit<
     Parameters<typeof reserveWorkerStorageAttachment>[1],
     'storageRef' | 'expectedRevision'
-  > & { readonly deploymentId: string },
+  > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const storageRef = allocateEntityId('wst');
+  const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = admittedSelection(
     { storageRef, workspaceId: snapshot.workspaceId, contributors: [], attachmentGeneration: 0 },
@@ -285,6 +285,7 @@ export async function activateWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef: string;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
     readonly targets: readonly WorkerStorageTarget[];
   },
   owner?: AdmittedWorkerStorageAttachment
@@ -316,7 +317,8 @@ export type WriteNanoHostStorageTransition = (
   input: Extract<
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
     { kind: 'release' | 'mark-unknown' | 'purge-settle' }
-  >
+  >,
+  verifyBeforePost?: (sqlite: Database.Database) => boolean
 ) => Promise<WorkerStorageBinding>;
 
 /**
@@ -341,10 +343,16 @@ export async function releaseWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;
+    readonly createOriginPhysicalEpoch?: string;
+    readonly initializedTargets?: readonly WorkerStorageTarget[];
   },
   admitted?: WriteNanoHostStorageRelease
 ): Promise<WorkerStorageBinding> {
-  const snapshot = structuredClone(input);
+  const { initializedTargets, ...facts } = input;
+  const snapshot = {
+    ...structuredClone(facts),
+    ...(initializedTargets ? { initializedTargets: structuredClone([...initializedTargets]) } : {}),
+  };
   if (admitted) {
     // Missing cleanup proof already refuses carriage, before the Native writer can report it.
     if (!snapshot.cleanupProved)
@@ -427,11 +435,19 @@ export async function settleWorkerStoragePurge(
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
     readonly storageRef: string;
+    /** Rechecks the deciding facts against the admitted Native connection before posting. */
+    readonly verifyBeforePost?: (sqlite: Database.Database) => boolean;
   },
   admitted?: WriteNanoHostStorageTransition
 ): Promise<WorkerStorageBinding> {
-  const snapshot = structuredClone(input);
-  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' });
+  const { verifyBeforePost, ...facts } = input;
+  const snapshot = structuredClone(facts);
+  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' }, verifyBeforePost);
+  if (verifyBeforePost)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Guarded purge settlement requires the admitted Native writer.'
+    );
   const { client, database } = await bindingWriter(coreDb);
   return client.workerStorageBinding(database, { ...snapshot, kind: 'purge-settle' });
 }

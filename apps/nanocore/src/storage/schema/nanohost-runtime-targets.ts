@@ -18,6 +18,8 @@ export const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
   freshEmpty: integer('fresh_empty', { mode: 'boolean' }).notNull(),
   /** Current authenticated physical-incarnation witness; null while non-ready. */
   physicalEpoch: text('physical_epoch'),
+  /** First authenticated Host receipt store identity, retained across reconnects. */
+  receiptStoreId: text('receipt_store_id'),
   /** Timestamp of the current readiness observation. */
   observedAt: text('observed_at').notNull(),
   /** Fixed V1 worker-slot declaration; scheduler rows own capacity. */

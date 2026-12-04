@@ -59,6 +59,7 @@ import {
   isNanoHostAttemptReconnectEligible,
   type NanoHostExecutionAttemptRecord,
 } from './nanohost-attempt-records.js';
+import { readCreateOccurrence } from './nanohost-create-journal.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -66,6 +67,7 @@ import {
 } from './nanohost-runtime-target-records.js';
 import { readPendingRequest } from './pending-requests.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
+import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import type { RunSchedulerRestartRecoveryInput } from './scheduler-restart-recovery.js';
 import { projectWorkerBackendCleanup } from './worker-backend-cleanup-projection.js';
 import {
@@ -325,7 +327,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
   const recovery = input.admittedNanoHostRecovery;
   const now = input.now ?? (() => new Date().toISOString());
   const timestamp = now();
-  for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
+  for (let attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
     if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
     if (!attempt.operationId || attempt.backendId !== input.executionBackend.id) continue;
     if (attempt.terminalCause === 'sandbox-release-refusal') continue;
@@ -342,6 +344,18 @@ export async function classifyNanoHostAttemptsAfterRestart(
       ) {
         await recoverUndeliveredRefusalSuccessor(input, admitted, attempt, true);
         continue;
+      }
+      if (attempt.deadline === null && attempt.phase === 'open') {
+        const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
+        try {
+          if (readCreateOccurrence(workspace, attempt))
+            attempt = await markSchedulerExecutionAttemptClosing(coreDb, {
+              attemptId: attempt.attemptId,
+              cause: 'restart-native-recovery',
+            });
+        } finally {
+          workspace.sqlite.close();
+        }
       }
       if (
         admitted.restorePreparationResult &&
@@ -840,6 +854,29 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       const owner = requireSchedulerExecutionAttempt(coreDb, session.attemptId);
       if (owner.backendId !== input.executionBackend.id || owner.phase !== 'closed') continue;
       if (session.state === 'cleaned') continue;
+      if (
+        owner.operationId === null &&
+        owner.deadline === null &&
+        owner.terminalCause !== 'turn-start-failed'
+      ) {
+        if (owner.terminalCause === 'restart-before-effects' && input.cleanupPreparation) {
+          const authorize = () =>
+            !input.isTurnExecutionActive?.(owner.turnId) &&
+            !getSchedulerPreparationClaims(coreDb).has(owner.queueEntryId);
+          if (authorize()) {
+            try {
+              await input.cleanupPreparation(owner, authorize, now);
+            } catch (error) {
+              if (
+                !(error instanceof NanoHostRecoveryRefusal) ||
+                error.reason !== 'unused-preparation-unproved'
+              )
+                throw error;
+            }
+          }
+        }
+        continue;
+      }
       if (!owner.operationId && owner.terminalCause === 'turn-start-failed') {
         if (
           (await cleanupOriginalPreparation(coreDb, input, recovery, owner, now)) ===

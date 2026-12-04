@@ -53,6 +53,8 @@ export interface NanoHostRuntimeTargetRecord {
   readonly freshEmpty: boolean;
   /** Current authenticated physical-incarnation witness; null while non-ready. */
   readonly physicalEpoch: string | null;
+  /** Durable pin of the first authenticated Host receipt store. */
+  readonly receiptStoreId: string | null;
   /** Timestamp of the current readiness observation. */
   readonly observedAt: string;
   /** Fixed V1 slot count. */
@@ -91,6 +93,8 @@ export interface UpsertNanoHostRuntimeTargetInput {
   readonly freshEmpty: boolean;
   /** Authenticated physical-incarnation witness established by the coordinator. */
   readonly physicalEpoch: string;
+  /** Authenticated receipt store on this connection. */
+  readonly receiptStoreId: string;
   /** Observation timestamp. */
   readonly observedAt: string;
 }
@@ -131,6 +135,7 @@ interface NanoHostRuntimeTargetRow {
   readonly ready: 0 | 1;
   readonly fresh_empty: 0 | 1;
   readonly physical_epoch: string | null;
+  readonly receipt_store_id: string | null;
   readonly observed_at: string;
   readonly slot_count: number;
 }
@@ -345,6 +350,12 @@ export function upsertNanoHostRuntimeTarget(
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness proof is incomplete.');
   }
   requireNanoHostPhysicalEpoch(input.physicalEpoch);
+  if (
+    !/^[0-9a-f]{64}$/.test(input.receiptStoreId) ||
+    (existing.receipt_store_id !== null && existing.receipt_store_id !== input.receiptStoreId)
+  ) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget receipt store does not match.');
+  }
   if (existing.ready === 1 && existing.physical_epoch !== input.physicalEpoch) {
     throw new RuntimeTargetRefusal(
       'NanoHost RuntimeTarget physical Epoch changed within one ready generation.'
@@ -355,7 +366,7 @@ export function upsertNanoHostRuntimeTarget(
     .prepare(
       `UPDATE nanohost_runtime_targets
          SET predecessor_fenced = ?, ready = ?, fresh_empty = ?, physical_epoch = ?, observed_at = ?,
-             last_fresh_ready_at = ?
+             last_fresh_ready_at = ?, receipt_store_id = ?
          WHERE target_id = ? AND identity_id = ? AND deployment_id = ?
            AND connection_generation = ?`
     )
@@ -366,6 +377,7 @@ export function upsertNanoHostRuntimeTarget(
       input.physicalEpoch,
       input.observedAt,
       input.observedAt,
+      input.receiptStoreId,
       input.targetId,
       input.identityId,
       input.deploymentId,
@@ -478,7 +490,7 @@ function selectNanoHostRuntimeTarget(
     .prepare(
       `SELECT target_id, identity_id, deployment_id, connection_generation,
               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
-              slot_count
+              slot_count, receipt_store_id
        FROM nanohost_runtime_targets
        WHERE target_id = ?`
     )
@@ -506,7 +518,8 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
   }
   if (
     (row.ready === 1 && (!row.physical_epoch || !/^[0-9a-f]{64}$/.test(row.physical_epoch))) ||
-    (row.ready === 0 && row.physical_epoch !== null)
+    (row.ready === 0 && row.physical_epoch !== null) ||
+    (row.receipt_store_id !== null && !/^[0-9a-f]{64}$/.test(row.receipt_store_id))
   ) {
     throw new RuntimeTargetRefusal(
       'NanoHost RuntimeTarget readiness and physical Epoch are inconsistent.'
@@ -521,6 +534,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     ready: row.ready === 1,
     freshEmpty: row.fresh_empty === 1,
     physicalEpoch: row.physical_epoch,
+    receiptStoreId: row.receipt_store_id,
     observedAt: row.observed_at,
     slotCount: 1,
   };

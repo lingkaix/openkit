@@ -15,6 +15,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       ready: z.boolean(),
       freshEmpty: z.boolean(),
       physicalEpoch: z.string(),
+      receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
     })
     .strict(),
   z
@@ -41,6 +42,10 @@ export const ControlRuntimeTargetResultSchema = z
     ready: z.boolean(),
     freshEmpty: z.boolean(),
     physicalEpoch: z.string().nullable(),
+    receiptStoreId: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .nullable(),
     observedAt: z.string(),
     slotCount: z.literal(1),
   })

@@ -656,7 +656,8 @@
             "path": "apps/nanocore/src/runtime/execution-attempt-records.ts",
             "lineStart": 767,
             "lineEnd": 803
-          }
+          },
+          "note": "S3 held, exit scheduled in S5. W1/W2 and W9/W10 retain the original attempt exclusion across Boot, including after the exact applied original-Epoch fence and its durable attempt fence. S5 resumes the original attempt through M5 and obtains the M6 covering release for the exact affected Volume generation before closure."
         },
         {
           "id": "contradictory-final-proof",
@@ -962,7 +963,8 @@
             "path": "apps/nanocore/src/storage/control-store-products.ts",
             "lineStart": 161,
             "lineEnd": 176
-          }
+          },
+          "note": "HP19 exits through the M3 Workspace Turn writer before Boot opens admission. The original ordinary Administration Assistant Turn stays interrupted, and its Thread can accept a fresh request. The original request issues no further effects."
         },
         {
           "id": "awaiting-input-gate",
@@ -1571,7 +1573,8 @@
             "path": "apps/nanocore/src/runtime/worker-backend-session-records.ts",
             "lineStart": 259,
             "lineEnd": 269
-          }
+          },
+          "note": "HP16 retires an exact unused original preparation in the M4 Native transition after Scheduler Boot closes the attempt. M5 proves the unchanged obligations and no incoming effect. The retirement provides no physical cleanup or handoff receipt. S3 held, exit scheduled in S5. W1/W2 and W9/W10 preserve the M4 backend-session exclusion across successor-Epoch Boot. Retirement requires the exact applied original-Epoch fence, the durable O17 attempt fence, and the S5 M5 closeout with M6 covering release for the affected generation."
         },
         {
           "id": "cleanup-awaiting-physical-proof",
@@ -1819,6 +1822,28 @@
               "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
               "lineStart": 76,
               "lineEnd": 89
+            }
+          ]
+        },
+        {
+          "id": "create-receipt-store-pin",
+          "fields": ["receiptStoreId"],
+          "writers": [
+            {
+              "module": "M7",
+              "operation": "pin authenticated receipt store on readiness",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+                "lineStart": 369,
+                "lineEnd": 369
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+              "lineStart": 369,
+              "lineEnd": 369
             }
           ]
         }
@@ -3484,18 +3509,26 @@
             "lineStart": 710,
             "lineEnd": 718
           },
-          "note": "selection refuses unknown storage; when no exact matching attachment and intact inspection exist, this v1 found no ordinary exit"
+          "note": "S3 held, exit scheduled in S5. W1/W2 and W9/W10 preserve any affected original Volume generation across Boot. After the exact applied original-Epoch fence and the durable O17 attempt fence, S5 obtains the exact M6 covering release. P4 owns availability for unproved bytes."
         },
         {
           "id": "purge-pending-awaiting-outcome",
           "state": "purge-pending",
-          "exit": null,
+          "exit": {
+            "kind": "confirmed pending inspection and exact settlement",
+            "summary": "A fresh confirmed purge at the pending revision can settle retained or unknown after one correlated inspection. The M6 writer rechecks current authority and surviving work for that exact association before posting the settlement.",
+            "evidence": {
+              "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
+              "lineStart": 488,
+              "lineEnd": 572
+            }
+          },
           "evidence": {
             "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
-            "lineStart": 473,
-            "lineEnd": 505
+            "lineStart": 445,
+            "lineEnd": 589
           },
-          "note": "worker-environment.purge can settle an outcome inside the same invocation, but a Core crash between mark and settle leaves the row fenced; storage.purge is explicitly connection-ephemeral without successor replay"
+          "note": "A refused deciding check keeps purge-pending. An unusable Host result settles unknown and keeps a separate storage fence. The live original purge alone can settle purged."
         }
       ],
       "links": [
@@ -3861,6 +3894,232 @@
             "path": "apps/nanocore/src/storage/schema/vault-grants.ts",
             "lineStart": 48,
             "lineEnd": 49
+          }
+        }
+      ]
+    },
+    {
+      "name": "control_executions & control_execution_steps",
+      "concept": "Sandbox Create outbox and linked consumption",
+      "store": {
+        "kind": "Workspace SQLite tables",
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/execution-journal.ts",
+          "lineStart": 1377,
+          "lineEnd": 1377
+        }
+      },
+      "identity": {
+        "key": "Workspace journal root and Create request ID under the original attempt",
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+          "lineStart": 5863,
+          "lineEnd": 5893
+        },
+        "mintedBy": [
+          {
+            "module": "M5",
+            "operation": "commit original Create before reservation",
+            "citation": {
+              "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+              "lineStart": 5863,
+              "lineEnd": 5893
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "create-outbox-outcome",
+          "fields": ["requestId", "state", "outcomeDigest"],
+          "writers": [
+            {
+              "module": "M5",
+              "operation": "settle the original journal and linked receipt",
+              "citation": {
+                "path": "apps/nanocore/src/runtime/execution-journal.ts",
+                "lineStart": 1377,
+                "lineEnd": 1377
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 166,
+              "lineEnd": 226
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["intent", "completed", "failed", "unknown"],
+        "evidence": {
+          "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+          "lineStart": 166,
+          "lineEnd": 226
+        },
+        "transitions": [
+          {
+            "from": "intent",
+            "to": "completed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 177,
+              "lineEnd": 226
+            }
+          },
+          {
+            "from": "intent",
+            "to": "failed",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 177,
+              "lineEnd": 226
+            }
+          },
+          {
+            "from": "intent",
+            "to": "unknown",
+            "evidence": {
+              "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+              "lineStart": 435,
+              "lineEnd": 473
+            }
+          }
+        ]
+      },
+      "holds": [],
+      "links": [
+        {
+          "to": "scheduler_execution_attempts",
+          "fields": ["attemptId"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+            "lineStart": 5875,
+            "lineEnd": 5887
+          }
+        },
+        {
+          "to": "worker_storage_bindings",
+          "fields": ["storageRef", "attachmentGeneration"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/turn-executor-factory.ts",
+            "lineStart": 5882,
+            "lineEnd": 5893
+          }
+        }
+      ]
+    },
+    {
+      "name": "NanoHost Sandbox Create receipts",
+      "concept": "Host-local keyed Create admission and outcome",
+      "store": {
+        "kind": "Host receipt files",
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 116,
+          "lineEnd": 116
+        }
+      },
+      "identity": {
+        "key": "requestId under pinned enrolled Host store instance",
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 247,
+          "lineEnd": 247
+        },
+        "mintedBy": [
+          {
+            "module": "M8",
+            "operation": "admit exact canonical Create",
+            "citation": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 247,
+              "lineEnd": 247
+            }
+          }
+        ]
+      },
+      "facts": [
+        {
+          "id": "create-physical-outcome",
+          "fields": ["outcome", "outcomeDigest", "storageEvidence"],
+          "writers": [
+            {
+              "module": "M8",
+              "operation": "settle before reply",
+              "citation": {
+                "path": "apps/nanohost/src/receipt_store.rs",
+                "lineStart": 297,
+                "lineEnd": 297
+              }
+            }
+          ],
+          "citations": [
+            {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 116,
+              "lineEnd": 116
+            }
+          ]
+        }
+      ],
+      "stateMachine": {
+        "states": ["admitted", "settled", "retired"],
+        "evidence": {
+          "path": "apps/nanohost/src/receipt_store.rs",
+          "lineStart": 116,
+          "lineEnd": 116
+        },
+        "transitions": [
+          {
+            "from": null,
+            "to": "admitted",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 247,
+              "lineEnd": 247
+            }
+          },
+          {
+            "from": "admitted",
+            "to": "settled",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 297,
+              "lineEnd": 297
+            }
+          },
+          {
+            "from": "settled",
+            "to": "retired",
+            "evidence": {
+              "path": "apps/nanohost/src/receipt_store.rs",
+              "lineStart": 374,
+              "lineEnd": 374
+            }
+          }
+        ]
+      },
+      "holds": [],
+      "links": [
+        {
+          "to": "nanohost_runtime_targets",
+          "fields": ["receiptStoreId"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+            "lineStart": 369,
+            "lineEnd": 369
+          }
+        },
+        {
+          "to": "control_executions & control_execution_steps",
+          "fields": ["requestId", "outcomeDigest"],
+          "evidence": {
+            "path": "apps/nanocore/src/runtime/nanohost-create-settlement.ts",
+            "lineStart": 166,
+            "lineEnd": 226
           }
         }
       ]

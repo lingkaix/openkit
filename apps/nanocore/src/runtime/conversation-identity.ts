@@ -1,5 +1,8 @@
 import { type ActorRef, deriveEntityId } from '@openkit/protocol';
 
+/** Identifies the ordinary Administration Assistant in retained conversation Turns. */
+export const ADMINISTRATION_AGENT_ID = 'assistant';
+
 /** Derives the provider Chat Turn identity from its exact command scope, excluding private input. */
 export function providerChatTurnId(
   actor: ActorRef,
