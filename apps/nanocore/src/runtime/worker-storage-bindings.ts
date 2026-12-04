@@ -316,7 +316,8 @@ export type WriteNanoHostStorageTransition = (
   input: Extract<
     Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],
     { kind: 'release' | 'mark-unknown' | 'purge-settle' }
-  >
+  >,
+  verifyBeforePost?: (sqlite: Database.Database) => boolean
 ) => Promise<WorkerStorageBinding>;
 
 /**
@@ -427,11 +428,19 @@ export async function settleWorkerStoragePurge(
     readonly now?: string;
     readonly outcome: 'purged' | 'retained' | 'unknown';
     readonly storageRef: string;
+    /** Rechecks the deciding facts against the admitted Native connection before posting. */
+    readonly verifyBeforePost?: (sqlite: Database.Database) => boolean;
   },
   admitted?: WriteNanoHostStorageTransition
 ): Promise<WorkerStorageBinding> {
-  const snapshot = structuredClone(input);
-  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' });
+  const { verifyBeforePost, ...facts } = input;
+  const snapshot = structuredClone(facts);
+  if (admitted) return admitted({ ...snapshot, kind: 'purge-settle' }, verifyBeforePost);
+  if (verifyBeforePost)
+    throw new WorkerStorageBindingError(
+      'authorization_denied',
+      'Guarded purge settlement requires the admitted Native writer.'
+    );
   const { client, database } = await bindingWriter(coreDb);
   return client.workerStorageBinding(database, { ...snapshot, kind: 'purge-settle' });
 }

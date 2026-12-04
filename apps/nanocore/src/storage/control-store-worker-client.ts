@@ -828,7 +828,11 @@ export interface NanoHostOwnerBinding
     cleanup?: Parameters<AdmittedNanoHostAttemptRecovery['commit']>[1]
   ): ReturnType<AdmittedNanoHostAttemptRecovery['commit']>;
 
-  workerStorageBinding(input: NanoHostLocalWorkerStorageInput): Promise<WorkerStorageBinding>;
+  /** Applies the Native transition. A guarded purge settlement pins Core through its final post. */
+  workerStorageBinding(
+    input: NanoHostLocalWorkerStorageInput,
+    verifyBeforePost?: (sqlite: Database.Database) => boolean
+  ): Promise<WorkerStorageBinding>;
   /** Reserves one purge after the Core Scheduler census holds in the same Native commit. */
   readonly reserveStoragePurge: WriteNanoHostStoragePurge;
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
@@ -5113,8 +5117,28 @@ class ControlStoreWorkerClient {
               release();
             }
           },
-          workerStorageBinding: async (input) =>
-            (await write({ kind: 'worker-storage-binding', input })).value,
+          workerStorageBinding: (input, verifyBeforePost) => {
+            const authorizePost = verifyBeforePost
+              ? () => {
+                  try {
+                    return readCurrent(verifyBeforePost, true);
+                  } catch (error) {
+                    if (error instanceof ControlStoreWorkerError) throw error;
+                    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+                  }
+                }
+              : undefined;
+            const commit = async () =>
+              (
+                await write(
+                  { kind: 'worker-storage-binding', input },
+                  undefined,
+                  undefined,
+                  authorizePost
+                )
+              ).value;
+            return authorizePost ? withCoreHold(commit) : commit();
+          },
           reserveStoragePurge: (input, authorizePurge) => {
             const original = structuredClone(input);
             return withCoreHold(async (coreIdentity) => {

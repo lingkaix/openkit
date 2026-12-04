@@ -552,6 +552,18 @@
           "kind": "function",
           "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
           "line": 638
+        },
+        {
+          "name": "createWorkerEnvironmentOperations",
+          "kind": "function",
+          "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
+          "line": 309
+        },
+        {
+          "name": "admittedWorkerStoragePurgeDecisions",
+          "kind": "function",
+          "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
+          "line": 295
         }
       ]
     },

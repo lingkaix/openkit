@@ -655,8 +655,8 @@
       "spec": {
         "heading": "Durable Image Settlement",
         "path": "docs/specs/20260910-persistent_worker_volumes.md",
-        "lineStart": 218,
-        "lineEnd": 218
+        "lineStart": 221,
+        "lineEnd": 221
       },
       "schemaTypes": [
         {
@@ -831,6 +831,12 @@
           "lineStart": 463,
           "lineEnd": 463,
           "name": "creates and reserves one association atomically through the native owner"
+        },
+        {
+          "path": "apps/nanocore/src/worker-environments/worker-environment-operations.test.ts",
+          "lineStart": 1787,
+          "lineEnd": 1787,
+          "name": "recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement"
         }
       ]
     },

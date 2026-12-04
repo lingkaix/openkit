@@ -3491,13 +3491,21 @@
         {
           "id": "purge-pending-awaiting-outcome",
           "state": "purge-pending",
-          "exit": null,
+          "exit": {
+            "kind": "confirmed pending inspection and exact settlement",
+            "summary": "A fresh confirmed purge at the pending revision can settle retained or unknown after one correlated inspection. The M6 writer rechecks current authority and surviving work for that exact association before posting the settlement.",
+            "evidence": {
+              "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
+              "lineStart": 488,
+              "lineEnd": 572
+            }
+          },
           "evidence": {
             "path": "apps/nanocore/src/worker-environments/worker-environment-operations.ts",
-            "lineStart": 473,
-            "lineEnd": 505
+            "lineStart": 445,
+            "lineEnd": 589
           },
-          "note": "worker-environment.purge can settle an outcome inside the same invocation, but a Core crash between mark and settle leaves the row fenced; storage.purge is explicitly connection-ephemeral without successor replay"
+          "note": "A refused deciding check keeps purge-pending. An unusable Host result settles unknown and keeps a separate storage fence. The live original purge alone can settle purged."
         }
       ],
       "links": [

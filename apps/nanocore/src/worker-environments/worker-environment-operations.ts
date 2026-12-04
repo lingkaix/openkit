@@ -35,7 +35,10 @@ import {
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import type {
+  WorkerEnvironmentRuntimeEffects,
+  WorkerEnvironmentStorageInspection,
+} from '../runtime/worker-environment-runtime-effects.js';
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,
@@ -49,6 +52,7 @@ import {
   type WriteNanoHostStorageTransition,
 } from '../runtime/worker-storage-bindings.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 
@@ -119,7 +123,7 @@ export interface WorkerEnvironmentOperations {
     context: WorkerEnvironmentOperationContext,
     input: { readonly storageRef: string }
   ): Promise<GetWorkerEnvironmentStatusResponse>;
-  /** Purges one exact idle association under payload-bound human confirmation. */
+  /** Purges an idle association or inspects an exact pending purge after confirmation. */
   purge(
     context: WorkerEnvironmentOperationContext,
     input: PurgeWorkerEnvironmentRequest
@@ -307,6 +311,7 @@ export function createWorkerEnvironmentOperations(
 ): WorkerEnvironmentOperations {
   const inflightCommands =
     dependencies.inflightCommands ?? new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
+  const activePurges = new Set<string>();
   const observe = <Value>(query: (sqlite: CoreDb['sqlite']) => Value) =>
     observeWorkerEnvironment(dependencies.coreDb, query, dependencies.readNanoHost);
   const readBinding = (
@@ -442,82 +447,146 @@ export function createWorkerEnvironmentOperations(
       const response = await runIdempotentCommand({
         command: 'worker_environment.purge',
         execute: async (receipt) => {
-          const binding = readBinding(
-            context.workspaceId,
-            input.storageRef,
-            contributorAuthorizer(dependencies.store, context)
-          );
-          // A newer requested revision cannot borrow an older preview's admission.
-          if (binding.revision !== input.expectedRevision) {
+          const { storageRef } = input;
+          if (activePurges.has(storageRef))
             throw new WorkerEnvironmentOperationError(
-              'revision_conflict',
-              'Worker environment revision changed.'
+              'candidate_conflict',
+              'Another purge decision is active for this Worker environment.'
             );
-          }
-          // A retained or unknown outcome must be representable before reserving or attempting purge.
+          activePurges.add(storageRef);
           try {
-            projectBinding(binding);
-          } catch (error) {
-            if (!(error instanceof ZodError)) throw error;
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'The complete Worker environment summary cannot be represented safely.'
-            );
-          }
-          if (!dependencies.purgeDecisions)
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'Worker environment purge deciding storage is unavailable.'
-            );
-          const { markPending, settle } = dependencies.purgeDecisions;
-          const pending = await markPending({
-            authorizePurge: () => hasOperationAuthority(dependencies.coreDb, context, true),
-            expectedRevision: binding.revision,
-            hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
-            storageRef: binding.storageRef,
-          });
-          let outcome: 'purged' | 'retained' | 'unknown';
-          try {
-            const result = await dependencies.runtimeEffects.purgeStorage({
-              authorize: () => {
-                if (!hasOperationAuthority(dependencies.coreDb, context, true)) return false;
-                const current = observe((sqlite) =>
-                  getWorkerStorageBinding({ sqlite }, { storageRef: pending.storageRef })
-                );
-                return (
-                  current?.state === 'purge-pending' &&
-                  current.revision === pending.revision &&
-                  current.attachmentGeneration === pending.attachmentGeneration &&
-                  !hasSurvivingWork(dependencies, current)
-                );
-              },
-              binding: pending,
-              commandRequestId: input.requestId,
+            const readCurrent = (sqlite?: CoreDb['sqlite']) => {
+              requireOperationAuthority(dependencies.coreDb, context, true);
+              const authorizeContributor = contributorAuthorizer(dependencies.store, context);
+              try {
+                return sqlite
+                  ? requireAuthorizedBinding(
+                      { sqlite },
+                      context.workspaceId,
+                      storageRef,
+                      authorizeContributor
+                    )
+                  : readBinding(context.workspaceId, storageRef, authorizeContributor);
+              } catch (error) {
+                throw purgeDecisionError(error);
+              }
+            };
+            const binding = readCurrent();
+            if (binding.revision !== input.expectedRevision) throw purgeRevisionConflict();
+            // A retained or unknown outcome must be representable before any purge I/O.
+            try {
+              projectBinding(binding);
+            } catch (error) {
+              if (!(error instanceof ZodError)) throw error;
+              throw new WorkerEnvironmentOperationError(
+                'unavailable',
+                'The complete Worker environment summary cannot be represented safely.'
+              );
+            }
+            if (!dependencies.purgeDecisions) throw purgeDecisionError();
+            const { markPending, settle } = dependencies.purgeDecisions;
+            const inspectOnly = binding.state === 'purge-pending';
+            let refusal: WorkerEnvironmentOperationError | WorkerStorageBindingError | undefined;
+            const pending = inspectOnly
+              ? binding
+              : await markPending({
+                  authorizePurge: () => {
+                    if (refusal) return false;
+                    try {
+                      readCurrent();
+                      return true;
+                    } catch (error) {
+                      if (
+                        !(error instanceof WorkerEnvironmentOperationError) ||
+                        error.code !== 'workspace_access_denied'
+                      )
+                        refusal = purgeDecisionError(error);
+                      return false;
+                    }
+                  },
+                  expectedRevision: binding.revision,
+                  hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
+                  storageRef,
+                }).catch((error: unknown) => {
+                  throw refusal ?? purgeWriteError(error);
+                });
+            const authorize = (sqlite?: CoreDb['sqlite']): boolean => {
+              // A refusal at delivery stays decisive even if authority returns before the reply.
+              if (refusal) return false;
+              try {
+                const current = readCurrent(sqlite);
+                if (
+                  current.state !== 'purge-pending' ||
+                  current.revision !== pending.revision ||
+                  current.attachmentGeneration !== pending.attachmentGeneration ||
+                  current.runtimeTargetId !== pending.runtimeTargetId ||
+                  current.deploymentId !== pending.deploymentId ||
+                  current.scopeDigest !== pending.scopeDigest ||
+                  current.layoutDigest !== pending.layoutDigest
+                )
+                  throw purgeRevisionConflict();
+                if (
+                  current.currentSandboxBindingRef !== null ||
+                  current.currentAgentSessionId !== null ||
+                  current.currentThreadId !== null ||
+                  current.currentWorkSlotRef !== null ||
+                  hasSurvivingWork(dependencies, current)
+                )
+                  throw new WorkerStorageBindingError(
+                    'purge_blocked',
+                    'Worker storage still has an attachment or surviving reference.'
+                  );
+                return true;
+              } catch (error) {
+                refusal = purgeDecisionError(error);
+                return false;
+              }
+            };
+            if (!authorize()) throw refusal;
+            let outcome: 'purged' | 'retained' | 'unknown';
+            try {
+              const effect = {
+                authorize: () => authorize(),
+                binding: pending,
+                commandRequestId: input.requestId,
+              };
+              if (inspectOnly) {
+                const observed = await dependencies.runtimeEffects.inspectStorage(effect);
+                outcome = provesRetainedWorkerStorage(pending, observed) ? 'retained' : 'unknown';
+              } else {
+                const result = await dependencies.runtimeEffects.purgeStorage(effect);
+                outcome = result.storageRef === storageRef ? result.state : 'unknown';
+              }
+            } catch {
+              outcome = 'unknown';
+            }
+            if (!authorize()) throw refusal;
+            const settled = await settle({
+              expectedRevision: pending.revision,
+              outcome,
+              storageRef,
+              verifyBeforePost: authorize,
+            }).catch((error: unknown) => {
+              throw refusal ?? purgeWriteError(error);
             });
-            outcome = result.state;
-          } catch {
-            outcome = 'unknown';
+            const response = purgeResponse(input.requestId, settled, outcome);
+            if (dependencies.store.getDataRoot() !== null) {
+              const { responseKind, ...originalReceipt } = receipt;
+              await dependencies.store.publishCommandReceipt({
+                ...originalReceipt,
+                command: 'worker_environment.purge',
+                scope: {
+                  actorId: context.actor.userId,
+                  storageRef,
+                  workspaceId: context.workspaceId,
+                },
+                response: { kind: 'worker_environment', id: response.storageRef },
+              });
+            }
+            return response;
+          } finally {
+            activePurges.delete(storageRef);
           }
-          const settled = await settle({
-            expectedRevision: pending.revision,
-            outcome,
-            storageRef: pending.storageRef,
-          });
-          const response = purgeResponse(input.requestId, settled, outcome);
-          if (dependencies.store.getDataRoot() !== null) {
-            const { responseKind, ...originalReceipt } = receipt;
-            await dependencies.store.publishCommandReceipt({
-              ...originalReceipt,
-              command: 'worker_environment.purge',
-              scope: {
-                actorId: context.actor.userId,
-                storageRef: input.storageRef,
-                workspaceId: context.workspaceId,
-              },
-              response: { kind: 'worker_environment', id: response.storageRef },
-            });
-          }
-          return response;
         },
         inflightCommands,
         input,
@@ -575,32 +644,86 @@ export function createWorkerEnvironmentOperations(
   };
 }
 
-/** Rechecks durable future-work references before the native purge reservation. */
+/** Preserves deciding-owner refusals and bounds unreadable decision storage. */
+function purgeDecisionError(
+  error?: unknown
+): WorkerEnvironmentOperationError | WorkerStorageBindingError {
+  if (
+    error instanceof WorkerEnvironmentOperationError ||
+    error instanceof WorkerStorageBindingError
+  )
+    return error;
+  return new WorkerEnvironmentOperationError(
+    'unavailable',
+    'Worker environment purge deciding storage is unavailable.'
+  );
+}
+
+/** Keeps an uncertain writer acknowledgement distinct from a refused storage admission. */
+function purgeWriteError(error: unknown): unknown {
+  if (
+    error instanceof ControlStoreWorkerError &&
+    (error.commit === 'unknown' ||
+      !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code))
+  )
+    return error;
+  return purgeDecisionError(error);
+}
+
+/** Reports when a purge can no longer use its exact observed association revision. */
+function purgeRevisionConflict(): WorkerEnvironmentOperationError {
+  return new WorkerEnvironmentOperationError(
+    'revision_conflict',
+    'Worker environment revision changed.'
+  );
+}
+
+/** Requires a detached, intact observation of every initialized retained target, including inactive targets. */
+function provesRetainedWorkerStorage(
+  binding: WorkerStorageBinding,
+  observed: WorkerEnvironmentStorageInspection
+): boolean {
+  if (
+    observed.state !== 'available' ||
+    observed.attachment !== null ||
+    observed.storageRef !== binding.storageRef ||
+    observed.scopeDigest !== binding.scopeDigest ||
+    observed.layoutDigest !== binding.layoutDigest ||
+    observed.targets.length !== binding.targets.length
+  )
+    return false;
+  const targets = new Map(observed.targets.map((target) => [target.target, target]));
+  const expectedTargets = new Set(binding.targets.map((target) => target.target));
+  return (
+    targets.size === observed.targets.length &&
+    expectedTargets.size === binding.targets.length &&
+    binding.targets.every(({ initialized, target, volumeRef }) => {
+      const actual = targets.get(target);
+      return initialized && actual?.initialized === true && actual.volumeRef === volumeRef;
+    })
+  );
+}
+
+/** Rechecks durable future-work references for the exact purge decision. */
 function hasSurvivingWork(
   dependencies: CreateWorkerEnvironmentOperationsInput,
   binding: WorkerStorageBinding
 ): boolean {
-  const entries = listSchedulerAdmissionEntriesForWorkspace(dependencies.coreDb, {
-    statuses: ['queued', 'denied', 'admitted'],
-    workspaceId: binding.workspaceId,
-  });
-  if (
-    entries.some((entry) => {
-      if (
-        entry.workerStorageChoice?.kind !== 'selected' ||
-        entry.workerStorageChoice.storageRef !== binding.storageRef
-      )
-        return false;
-      if (entry.status !== 'admitted') return true;
-      try {
-        return !isSealedTurnTerminal(dependencies.store.getTurnById(entry.turnId).status);
-      } catch {
-        return true;
-      }
-    })
-  )
-    return true;
-  return false;
+  try {
+    const entries = listSchedulerAdmissionEntriesForWorkspace(dependencies.coreDb, {
+      statuses: ['queued', 'denied', 'admitted'],
+      workspaceId: binding.workspaceId,
+    });
+    return entries.some(
+      (entry) =>
+        entry.workerStorageChoice?.kind === 'selected' &&
+        entry.workerStorageChoice.storageRef === binding.storageRef &&
+        (entry.status !== 'admitted' ||
+          !isSealedTurnTerminal(dependencies.store.getTurnById(entry.turnId).status))
+    );
+  } catch (error) {
+    throw purgeDecisionError(error);
+  }
 }
 
 /** Projects one durable purge settlement into its bounded command response. */
@@ -712,20 +835,6 @@ function requireOperationAuthority(
       'workspace_access_denied',
       'Workspace access denied.'
     );
-  }
-}
-
-/** Returns current authority without letting runtime adapters cache an earlier decision. */
-function hasOperationAuthority(
-  coreDb: CoreDb,
-  context: WorkerEnvironmentOperationContext,
-  mutating: boolean
-): boolean {
-  try {
-    requireOperationAuthority(coreDb, context, mutating);
-    return true;
-  } catch {
-    return false;
   }
 }
 

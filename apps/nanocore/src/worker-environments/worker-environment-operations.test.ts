@@ -1784,7 +1784,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
   });
 
-  it.fails('recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement', async () => {
+  it('recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement', async () => {
     const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
     const pendingRevision = crashed.initialBinding.revision + 1;
     expect(crashed.stopped).toMatchObject({
@@ -1909,7 +1909,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       hostInspectState: 'missing' as const,
     },
   ]) {
-    it.fails(`recovers a pending purge with ${label} to unknown with null purgedAt and fences selection, retry, and deletion`, async () => {
+    it(`recovers a pending purge with ${label} to unknown with null purgedAt and fences selection, retry, and deletion`, async () => {
       const crashed = await runStoppedPurgeProducer(cut);
       const pendingRevision = crashed.initialBinding.revision + 1;
 
@@ -1992,7 +1992,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     }, 90_000);
   }
 
-  it.fails('claims the storageRef synchronously across live purge and concurrent pending inspectors while allowing a different ref', async () => {
+  it('claims the storageRef synchronously across live purge and concurrent pending inspectors while allowing a different ref', async () => {
     const releaseFirstPurge = Promise.withResolvers<void>();
     const enteredFirstPurge = Promise.withResolvers<void>();
     let inspectCalls = 0;
@@ -2111,7 +2111,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
   });
 
-  it.fails('serializes two concurrent pending recovery inspectors, collapses same-key replay, and preserves pending on authority loss, surviving work, or ledger read failure', async () => {
+  it('serializes two concurrent pending recovery inspectors, collapses same-key replay, and preserves pending on authority loss, surviving work, or ledger read failure', async () => {
     const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
     const pendingRevision = crashed.initialBinding.revision + 1;
     let enteredInspect = Promise.withResolvers<void>();
@@ -2156,7 +2156,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
     await waitForInspectStart(authLossFlight);
     reopened.coreDb.sqlite
-      .prepare('UPDATE openkit_access_tokens SET revoked_at = ? WHERE token_id = ?')
+      .prepare(
+        "UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?"
+      )
       .run(NOW, 'token_admin_local');
     releaseInspect.resolve();
     const authLossResponse = await authLossFlight;
@@ -2167,7 +2169,9 @@ describe('HP28 pending Worker environment purge recovery', () => {
       purgedAt: null,
     });
     reopened.coreDb.sqlite
-      .prepare('UPDATE openkit_access_tokens SET revoked_at = NULL WHERE token_id = ?')
+      .prepare(
+        "UPDATE openkit_access_tokens SET status = 'active', revoked_at = NULL WHERE token_id = ?"
+      )
       .run('token_admin_local');
 
     // 2. Surviving scheduler work appearing during pending inspection refuses with purge_blocked and preserves pending.
@@ -2270,7 +2274,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       state: 'idle',
       revision: pendingRevision + 1,
     });
-  });
+  }, 90_000);
 
   for (const defect of [
     'wrong-generation',
@@ -2280,7 +2284,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     'omitted-inactive-target',
     'duplicate-target-pairs',
   ] as const) {
-    it.fails(`rejects false retention on pending purge recovery for ${defect} and settles unknown`, async () => {
+    it(`rejects false retention on pending purge recovery for ${defect} and settles unknown`, async () => {
       const fixture = await createFixture();
       cleanupRoots.push(fixture.coreDb.dataRoot);
       const owner = await attachmentOwner(fixture.coreDb, fixture.workspaceId, fixture.threadId);
@@ -2416,7 +2420,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     });
   }
 
-  it.fails('handles partial-commit recovery cuts: inspect-before-CAS, CAS-before-receipt, and receipt-before-reply across reopen', async () => {
+  it('handles partial-commit recovery cuts: inspect-before-CAS, CAS-before-receipt, and receipt-before-reply across reopen', async () => {
     const crashed = await runStoppedPurgeProducer('after-reservation-before-send');
     const pendingRevision = crashed.initialBinding.revision + 1;
 
