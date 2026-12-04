@@ -23,6 +23,7 @@ import {
 } from './config/runtime-config.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import type { FsStore } from './lib/store.js';
+import { OperationError, TurnStartValidationError } from './operation-error.js';
 import { ProviderRegistry } from './providers/registry.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -53,6 +54,7 @@ import * as workerLoopOwners from './runtime/worker-turn-loop.js';
 import * as schedulerOwners from './scheduler-records.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import type { CoreDb } from './storage/db.js';
 import { openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
@@ -1127,7 +1129,14 @@ describe('generic turn routes', () => {
     }
   });
 
-  it.each(['manifest', 'shim', 'environment', 'configuration', 'transient'] as const)(
+  it.each([
+    'manifest',
+    'shim',
+    'environment',
+    'configuration',
+    'transient',
+    'continuity-diagnostic',
+  ] as const)(
     'preserves pre-acceptance validation and fails an accepted Turn in place after preparation refusal: %s',
     async (failure) => {
       const executor = new RecordingTurnExecutor();
@@ -1151,6 +1160,29 @@ describe('generic turn routes', () => {
         prepare.mockRejectedValue(
           new Error('Agent manifest does not declare required control binary: /usr/local/bin/node')
         );
+      }
+      const continuityDiagnostic = failure === 'continuity-diagnostic';
+      const log = continuityDiagnostic
+        ? vi.spyOn(console, 'error').mockImplementation(() => {})
+        : undefined;
+      if (log) {
+        onTestFinished(() => log.mockRestore());
+        const wrapper = new TurnStartValidationError(
+          'recovery_required',
+          'Private recovery context.',
+          409
+        );
+        Object.assign(wrapper, {
+          cause: new AggregateError(
+            [
+              new OperationError('operation_storage_unavailable', 'Private Native details.', 503),
+              new ControlStoreWorkerError('busy', 'not-committed'),
+              Object.assign(new Error('Private command input.'), { code: 'private-test-value' }),
+            ],
+            'Private aggregate details.'
+          ),
+        });
+        vi.spyOn(executor, 'commitPreparedAgentSessionForTurn').mockRejectedValue(wrapper);
       }
       const fixture = await createSchedulerFixture(
         executor,
@@ -1205,6 +1237,20 @@ describe('generic turn routes', () => {
             status: 'failed',
             error: { code: 'worker_preparation_failed', message: expect.any(String) },
           });
+          if (log) {
+            await vi.waitFor(() =>
+              expect(log).toHaveBeenCalledWith(
+                'scheduler_dispatch_failed_after_admission',
+                JSON.stringify({
+                  leafErrors: [
+                    { errorClass: 'OperationError', errorCode: 'operation_storage_unavailable' },
+                    { errorClass: 'ControlStoreWorkerError', errorCode: 'busy' },
+                    { errorClass: 'Error', errorCode: null },
+                  ],
+                })
+              )
+            );
+          }
           expect(
             fixture.coreDb.sqlite
               .prepare(

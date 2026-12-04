@@ -39,6 +39,7 @@ import {
 } from '../storage/control-store-admission-codecs.js';
 import { frameControlScalarText } from '../storage/control-store-input.js';
 import type { ControlStorePublicationGuard } from '../storage/control-store-worker-client.js';
+import { CONTROL_WORKER_FAILURE_CODES } from '../storage/control-store-worker-protocol.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { ExternalTriggerAdmission } from '../storage/external-trigger-admissions.js';
 import {
@@ -569,12 +570,82 @@ export async function startProductTurn(input: StartProductTurnInput) {
     workspaceDataSourceCatalogs: input.snapshot.workspaceDataSourceCatalogs,
     workspaceMcpServerCatalogs: input.snapshot.workspaceMcpServerCatalogs,
   }).catch((error: unknown) =>
-    console.error(
-      'scheduler_dispatch_failed_after_admission',
-      error instanceof Error ? error.message : 'unknown'
-    )
+    console.error('scheduler_dispatch_failed_after_admission', dispatchFailureDiagnostic(error))
   );
   return completion;
+}
+
+const dispatchFailureClasses = new Set([
+  'ControlStoreWorkerError',
+  'CoreJournalRefusal',
+  'DeterministicAgentPreparationError',
+  'ExecutionAttemptRefusal',
+  'NanoHostAcceptedDeleteOutcomeUnknown',
+  'NanoHostCleanupFencePendingError',
+  'NanoHostEffectNotEnqueuedError',
+  'NanoHostEffectTransportError',
+  'NanoHostPhysicalAuthorityUnavailableError',
+  'NanoHostTransportStorageUnavailable',
+  'OperationError',
+  'PreservedWorkspaceCaptureRefusal',
+  'RangeError',
+  'RuntimeTargetRefusal',
+  'SqliteError',
+  'StoreRecordNotFoundError',
+  'SyntaxError',
+  'TurnStartValidationError',
+  'TypeError',
+  'WorkerStorageBindingError',
+  'WorkspaceCaptureRecoveryRequired',
+]);
+const dispatchFailureCodes = new Set<string>([
+  ...CONTROL_WORKER_FAILURE_CODES,
+  'authorization_denied',
+  'cross_workspace_forbidden',
+  'idle_cleanup_result_only',
+  'layout_conflict',
+  'occupied',
+  'operation_storage_unavailable',
+  'recovery_required',
+  'revision_conflict',
+  'storage_fenced',
+  'worker_preparation_failed',
+  'SQLITE_BUSY',
+  'SQLITE_CONSTRAINT',
+  'SQLITE_CORRUPT',
+  'SQLITE_IOERR',
+]);
+
+/** Reports bounded leaf classifications without exception messages, stacks or arbitrary codes. */
+function dispatchFailureDiagnostic(error: unknown): string {
+  const pending = [error];
+  const leafErrors: { errorClass: string; errorCode: string | null }[] = [];
+  const seen = new Set<Error>();
+  for (let remaining = 16; remaining > 0 && pending.length; remaining--) {
+    const leaf = pending.pop();
+    if (!(leaf instanceof Error)) {
+      leafErrors.push({ errorClass: 'NonError', errorCode: null });
+      continue;
+    }
+    if (seen.has(leaf)) continue;
+    seen.add(leaf);
+    const cause: unknown = Object.getOwnPropertyDescriptor(leaf, 'cause')?.value;
+    if (leaf instanceof AggregateError && leaf.errors.length) {
+      pending.push(...leaf.errors.slice(0, remaining - 1).reverse());
+    } else if (cause !== undefined) {
+      pending.push(cause);
+    } else {
+      const name: unknown = Object.getPrototypeOf(leaf)?.constructor?.name;
+      const code: unknown =
+        Object.getOwnPropertyDescriptor(leaf, 'code')?.value ??
+        Object.getOwnPropertyDescriptor(leaf, 'reasonCode')?.value;
+      leafErrors.push({
+        errorClass: typeof name === 'string' && dispatchFailureClasses.has(name) ? name : 'Error',
+        errorCode: typeof code === 'string' && dispatchFailureCodes.has(code) ? code : null,
+      });
+    }
+  }
+  return JSON.stringify({ leafErrors });
 }
 
 /**
