@@ -193,8 +193,8 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
   expect(creates).toBe(1);
   expect(updates).toBe(2);
 
-  await sections.getByRole('button', { name: 'Work', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'New Task', exact: true })).toBeVisible();
+  await sections.getByRole('button', { name: 'Needs you', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
   await sections.getByRole('button', { name: 'Knowledge', exact: true }).click();
   await expect(
     page.getByRole('list', { name: 'Pages' }).getByRole('button', { name: TITLE, exact: true })

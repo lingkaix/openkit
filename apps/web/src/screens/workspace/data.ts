@@ -78,6 +78,7 @@ export function shouldShowKnowledgeCitationEvidence(
 
 export const workspaceKeys = {
   attention: (workspaceId: string) => ['attention', workspaceId] as const,
+  dashboard: (workspaceId: string) => ['workspace-dashboard', workspaceId] as const,
   agents: (workspaceId: string) => ['agents', workspaceId] as const,
   workers: (workspaceId: string) => ['workspace-workers', workspaceId] as const,
   knowledge: (workspaceId: string) => ['knowledge', workspaceId] as const,
@@ -186,6 +187,23 @@ export function useHumanAttention(workspaceId: string | null) {
       ),
     enabled: Boolean(workspaceId),
     refetchInterval: 5_000,
+    refetchIntervalInBackground: false,
+  });
+}
+
+/** Bounded Workspace work-state projection returned by `operations['workspace.dashboard']`. */
+export type WorkspaceDashboard = Awaited<
+  ReturnType<CoreClient['operations']['workspace.dashboard']>
+>;
+
+/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
+export function useWorkspaceDashboard(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery({
+    queryKey: workspaceKeys.dashboard(workspaceId ?? ''),
+    queryFn: () => client.operations['workspace.dashboard']({ workspaceId: workspaceId as string }),
+    enabled: Boolean(workspaceId),
+    refetchInterval: 15_000,
     refetchIntervalInBackground: false,
   });
 }
@@ -1015,6 +1033,18 @@ export function useImportPlugin() {
       });
     },
   });
+}
+
+/** Human-readable completion label from an ISO timestamp. */
+export function completionLabel(completedAt: string, now = Date.now()): string {
+  const ms = Math.max(0, now - new Date(completedAt).getTime());
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return 'Finished just now';
+  if (minutes < 60) return `Finished ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `Finished ${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `Finished ${days}d`;
 }
 
 /** Human-readable waiting label from an ISO timestamp. */

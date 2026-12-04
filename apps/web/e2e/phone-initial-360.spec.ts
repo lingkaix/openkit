@@ -39,15 +39,18 @@ async function selectWorkspace(page: Page, workspaceName: string) {
 }
 
 async function openNewTask(page: Page) {
+  // B2: on a phone, New Task lives in the More drawer's Workspace group ⋯ menu.
   await page
     .getByRole('navigation', { name: 'Sections' })
-    .getByRole('button', { name: 'Work', exact: true })
+    .getByRole('button', { name: 'More', exact: true })
     .click();
-  await page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Personal Assistant', exact: true })).toHaveCount(
-    0
-  );
-  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  const drawer = page.getByRole('dialog', { name: 'More' });
+  await expect(drawer).toBeVisible();
+  await drawer
+    .getByRole('button', { name: / options$/ })
+    .first()
+    .click();
+  await page.getByRole('menuitem', { name: 'New Task', exact: true }).click();
   return page.getByRole('dialog', { name: 'New Task' });
 }
 
@@ -81,11 +84,18 @@ test('opens navigation, Knowledge, Gateway, and the private Assistant at 360', a
     ).toHaveCount(0);
     await sections.getByRole('button', { name: 'Knowledge', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Knowledge', exact: true })).toBeVisible();
-    await sections.getByRole('button', { name: 'Work', exact: true }).click();
-    await page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'New Task', exact: true })).toBeVisible();
-    await page.getByRole('tab', { name: 'Goals', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'New Goal', exact: true })).toBeVisible();
+    // B2: on a phone, new work starts from the More drawer's Workspace group ⋯ menu.
+    await sections.getByRole('button', { name: 'More', exact: true }).click();
+    const workDrawer = page.getByRole('dialog', { name: 'More' });
+    await workDrawer
+      .getByRole('button', { name: / options$/ })
+      .first()
+      .click();
+    await expect(page.getByRole('menuitem', { name: 'New Task', exact: true })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'New Goal', exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await workDrawer.getByRole('button', { name: 'Close navigation', exact: true }).click();
+    await expect(workDrawer).toBeHidden();
     await selectWorkspace(page, personal!.name);
     // B2: the phone Assistant section opens the Personal Assistant (/assistant).
     const opening = page.waitForResponse(
@@ -565,8 +575,8 @@ function register_phone_shell_spec_ts_0() {
 
     const sections = page.getByRole('navigation', { name: 'Sections' });
     await expect(sections.getByRole('button')).toHaveCount(5);
-    await sections.getByRole('button', { name: 'Work', exact: true }).click();
-    await expect(page.getByRole('tab', { name: 'Tasks', exact: true })).toBeVisible();
+    await sections.getByRole('button', { name: 'Needs you', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
     await sections.getByRole('button', { name: 'More', exact: true }).click();
     await page
       .getByRole('dialog')

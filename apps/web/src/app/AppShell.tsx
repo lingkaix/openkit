@@ -12,22 +12,21 @@ import { useThreadActivityAt } from './thread-activity';
 
 export { usePersistentNavigation } from './persistent-nav';
 
-/** Phone sections. Needs you is a count on Work's Tasks segment and a More row. */
+/** Phone sections. Needs you is a direct destination; More keeps the full navigation. */
 function PhoneNav({ drawerOpen, onMore }: { drawerOpen: boolean; onMore: () => void }) {
   const { pathname, state } = useLocation();
   const navigate = useNavigate();
   const thread = useThreadActivityAt(pathname, state);
   const items: { label: string; path: string; active: boolean }[] = [
     {
-      label: 'Assistant',
-      path: '/assistant',
-      active:
-        pathname === '/' || pathname === '/assistant' || pathname === '/new' || thread === 'chat',
+      label: 'Needs you',
+      path: '/needs-you',
+      active: pathname === '/' || pathname === '/needs-you',
     },
     {
-      label: 'Work',
-      path: '/work',
-      active: pathname === '/work' || thread === 'task' || thread === 'goal',
+      label: 'Assistant',
+      path: '/assistant',
+      active: pathname === '/assistant' || pathname === '/new' || thread === 'chat',
     },
     {
       label: 'Knowledge',
@@ -76,7 +75,7 @@ function PhoneNav({ drawerOpen, onMore }: { drawerOpen: boolean; onMore: () => v
  * at once (§4.6). The shell has no minimum viewport: a phone uses the full
  * width, and wide content scrolls inside its own region. Safe-area insets pad
  * the shell. Below 800px the sidebar is gone. Five buttons sit on the bottom:
- * Assistant, Work, Knowledge, Artifacts, and More. Each label stays on one line
+ * Needs you, Assistant, Knowledge, Artifacts, and More. Each label stays on one line
  * so a 390px bar cannot break a word. More opens the drawer, which holds the same
  * content as the desktop sidebar (ia.md §1). The bar
  * hides while a composer field is focused.

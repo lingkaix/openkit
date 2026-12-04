@@ -259,7 +259,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'worker.list', disposition: { kind: 'live', surface: 'agents' } },
   { key: 'workspace.archive-download', disposition: { kind: 'workflow', surface: 'portability' } },
   { key: 'workspace.create', disposition: { kind: 'live', surface: 'new-workspace' } },
-  { key: 'workspace.dashboard', disposition: { kind: 'roadmap', issue: 954 } },
+  { key: 'workspace.dashboard', disposition: { kind: 'live', surface: 'needs-you' } },
   { key: 'workspace.delete', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.deleted-recover', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.export', disposition: { kind: 'live', surface: 'portability' } },
