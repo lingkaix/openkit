@@ -115,7 +115,7 @@ CREATE TABLE `capability_calls` (
 CREATE TABLE `control_agent_sessions` (
   `id` text PRIMARY KEY NOT NULL,
   `workspace_id` text NOT NULL REFERENCES `control_workspaces` (`id`),
-  `thread_id` text REFERENCES `control_threads` (`id`),
+  `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('created', 'initializing', 'ready', 'busy', 'idle', 'degraded', 'interrupted', 'failed', 'closed')),
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
