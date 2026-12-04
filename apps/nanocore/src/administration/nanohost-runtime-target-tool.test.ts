@@ -11,6 +11,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { disposeTestStore } from '../test-support/store.js';
 import { createAdministrationNanoHostRuntimeTargetTool } from './nanohost-runtime-target-tool.js';
 
@@ -125,6 +126,7 @@ describe('administration nanohost.runtime-target Tool', () => {
         identityId,
         observedAt: '2026-08-15T01:02:03.000Z',
         physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
         targetId: identityId,

@@ -18,6 +18,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from './test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 
 // openkit-test-platform: posix
 
@@ -1402,7 +1403,12 @@ describe('worker MCP routes', () => {
         });
         await dispatch.readiness!(
           physical,
-          Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+          Buffer.from(
+            JSON.stringify({
+              physicalEpoch: 'a'.repeat(64),
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            })
+          ),
           { ...target, coreDb, nativeStorage: nativeStorage.value }
         );
         await client.connect(

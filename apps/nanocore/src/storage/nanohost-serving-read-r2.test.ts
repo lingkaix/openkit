@@ -17,6 +17,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -94,6 +95,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
       kind: 'ready',
       connectionGeneration: 1,
       physicalEpoch: 'a'.repeat(64),
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,

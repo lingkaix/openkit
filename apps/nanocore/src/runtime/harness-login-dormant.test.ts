@@ -20,6 +20,7 @@ import {
 } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import * as sessionDispatch from './nanohost-session-dispatch.js';
 
@@ -121,7 +122,12 @@ it('keeps the default App Login lifecycle uninstalled, unsupported and unavailab
     if (!physicalConnection || !dispatch.readiness) throw new Error('Missing real readiness seam.');
     await dispatch.readiness(
       physicalConnection,
-      Buffer.from(JSON.stringify({ physicalEpoch: 'a'.repeat(64) })),
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: 'a'.repeat(64),
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ),
       { coreDb, ...target, nativeStorage: (await openAdmittedTestNanoHost(coreDb)).value }
     );
     expect(authority.mayCarryWork(physicalConnection)).toBe(true);

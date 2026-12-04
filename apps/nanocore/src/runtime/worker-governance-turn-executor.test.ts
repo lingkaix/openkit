@@ -276,8 +276,11 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
+import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
-import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { interruptProductTurn } from '../turn-routes.js';
@@ -14424,7 +14427,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           await heldProducer.readiness!(
             producerConnection,
-            Buffer.from(JSON.stringify({ physicalEpoch: target.physicalEpoch })),
+            Buffer.from(
+              JSON.stringify({
+                physicalEpoch: target.physicalEpoch,
+                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+              })
+            ),
             { coreDb, nativeStorage: native.value, ...target }
           );
         }

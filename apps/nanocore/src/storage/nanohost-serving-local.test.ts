@@ -23,6 +23,7 @@ import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { readWorkerImageSettlement } from '../runtime/worker-image-settlements-records.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -120,6 +121,7 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
         ...target,
         freshEmpty: true,
         physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });
@@ -335,6 +337,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
         ready: true,
         freshEmpty: true,
         physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       })
     ).resolves.toMatchObject({ state: 'ready', value: { physicalEpoch, ready: true } });
 
