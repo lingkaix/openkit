@@ -5,11 +5,27 @@ import {
   type WorkspaceRecord,
 } from '@openkit/core-client';
 import { parseReferenceScope } from '@openkit/protocol';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { InfiniteQueryObserver, QueryObserver } from '@tanstack/query-core';
+import {
+  type QueryClient,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
 import { workspaceReadSignal } from '../account/leave-scope';
-import { chatKeys, threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
+import {
+  chatKeys,
+  conversationNavigationQuery,
+  threadPath,
+  useCurrentWorkspaceId,
+  useMemberWorkspaces,
+  useWorkspaces,
+} from '../chat/data';
+import { isDeniedRead } from '../chat/timeline/degraded';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
 /**
@@ -89,7 +105,7 @@ export const workspaceKeys = {
 };
 
 /** Re-export workspace selection and Worker conversation paths for Overview / Agents / Knowledge / First-run. */
-export { threadPath, useCurrentWorkspaceId, useWorkspaces };
+export { threadPath, useCurrentWorkspaceId, useMemberWorkspaces, useWorkspaces };
 
 /** Human attention row from `operations['attention.list']`. */
 export type AttentionRow = Awaited<
@@ -177,12 +193,11 @@ export function sortByWaitingTime(rows: AttentionRow[]): AttentionRow[] {
   return rows.toSorted((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 }
 
-/** List unified Needs you attention rows for the active workspace. */
-export function useHumanAttention(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
+/** The one Needs-you attention read of a Workspace, shared by every observer of that Workspace. */
+export function humanAttentionQuery(client: CoreClient, workspaceId: string | null) {
+  return {
     queryKey: workspaceKeys.attention(workspaceId ?? ''),
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const readSignal = workspaceReadSignal(workspaceId as string, signal);
       const result = await client.operations['attention.list'](
         { workspaceId: workspaceId as string },
@@ -194,6 +209,39 @@ export function useHumanAttention(workspaceId: string | null) {
     enabled: Boolean(workspaceId),
     refetchInterval: 5_000,
     refetchIntervalInBackground: false,
+  };
+}
+
+/** Removes retained data after authority denial while preserving the read's error and retry state. */
+export function withoutDeniedReadData<
+  T extends { data?: unknown; isError: boolean; error: unknown },
+>(query: T): T {
+  return query.isError && isDeniedRead(query.error) ? { ...query, data: undefined } : query;
+}
+
+/** List unified Needs you attention rows for one Workspace. */
+export function useHumanAttention(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery(humanAttentionQuery(client, workspaceId));
+}
+
+/**
+ * Counts the Needs-you attention rows of several Workspaces. `attention.list` reads one
+ * Workspace, so this observes that same per-Workspace read once for each Workspace.
+ *
+ * @param workspaceIds Workspaces whose loaded attention rows are counted.
+ * @returns The number of loaded rows; a Workspace whose read has no data yet counts zero.
+ */
+export function useHumanAttentionCount(workspaceIds: readonly string[]): number {
+  const client = useCoreClient();
+  return useQueries({
+    queries: workspaceIds.map((workspaceId) => humanAttentionQuery(client, workspaceId)),
+    combine: (results) =>
+      results.reduce(
+        (count, result) =>
+          count + (result.isError && isDeniedRead(result.error) ? 0 : (result.data?.length ?? 0)),
+        0
+      ),
   });
 }
 
@@ -202,16 +250,164 @@ export type WorkspaceDashboard = Awaited<
   ReturnType<CoreClient['operations']['workspace.dashboard']>
 >;
 
-/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
-export function useWorkspaceDashboard(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
+/** Options for one Workspace dashboard read. Shared by the hook and Needs you. */
+export function workspaceDashboardQuery(client: CoreClient, workspaceId: string | null) {
+  return {
     queryKey: workspaceKeys.dashboard(workspaceId ?? ''),
     queryFn: () => client.operations['workspace.dashboard']({ workspaceId: workspaceId as string }),
     enabled: Boolean(workspaceId),
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
-  });
+  };
+}
+
+/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
+export function useWorkspaceDashboard(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery(workspaceDashboardQuery(client, workspaceId));
+}
+
+/** One attention, navigation, and dashboard observer, built from the shared option factories. */
+function createOverviewObservers(queryClient: QueryClient, core: CoreClient, workspaceId: string) {
+  return {
+    attention: new QueryObserver(queryClient, humanAttentionQuery(core, workspaceId)),
+    navigation: new InfiniteQueryObserver(
+      queryClient,
+      conversationNavigationQuery(core, workspaceId)
+    ),
+    dashboard: new QueryObserver(queryClient, workspaceDashboardQuery(core, workspaceId)),
+  };
+}
+
+type OverviewObservers = ReturnType<typeof createOverviewObservers>;
+
+/** Current results of the three Needs you observers for one Workspace. Not a copy of their fields. */
+export type WorkspaceOverviewObservation = {
+  workspaceId: string;
+  attention: ReturnType<OverviewObservers['attention']['getCurrentResult']>;
+  navigation: ReturnType<OverviewObservers['navigation']['getCurrentResult']>;
+  dashboard: ReturnType<OverviewObservers['dashboard']['getCurrentResult']>;
+};
+
+/**
+ * Subscribes Needs you to one attention, navigation, and dashboard observer per Workspace.
+ * The map holds observers. The snapshot holds their current result objects.
+ */
+function createOverviewReadStore() {
+  const observers = new Map<string, OverviewObservers>();
+  let snapshot: readonly WorkspaceOverviewObservation[] = [];
+  let order: string[] = [];
+  let syncing = false;
+  const listeners = new Set<() => void>();
+
+  const publish = () => {
+    const next: WorkspaceOverviewObservation[] = [];
+    let unchanged = snapshot.length === order.length;
+    for (let index = 0; index < order.length; index += 1) {
+      const workspaceId = order[index]!;
+      const held = observers.get(workspaceId);
+      if (!held) {
+        unchanged = false;
+        continue;
+      }
+      const attention = held.attention.getCurrentResult();
+      const navigation = held.navigation.getCurrentResult();
+      const dashboard = held.dashboard.getCurrentResult();
+      const previous = snapshot[index];
+      if (
+        previous &&
+        previous.workspaceId === workspaceId &&
+        previous.attention === attention &&
+        previous.navigation === navigation &&
+        previous.dashboard === dashboard
+      ) {
+        next.push(previous);
+      } else {
+        unchanged = false;
+        next.push({ workspaceId, attention, navigation, dashboard });
+      }
+    }
+    if (unchanged) return;
+    snapshot = next;
+    for (const listener of listeners) listener();
+  };
+
+  const onResult = () => {
+    if (!syncing) publish();
+  };
+
+  return {
+    sync(workspaces: readonly WorkspaceRecord[], queryClient: QueryClient, core: CoreClient) {
+      const live = new Set(workspaces.map((workspace) => workspace.id));
+      for (const [id, held] of observers) {
+        if (live.has(id)) continue;
+        held.attention.destroy();
+        held.navigation.destroy();
+        held.dashboard.destroy();
+        observers.delete(id);
+      }
+      order = workspaces.map((workspace) => workspace.id);
+      syncing = true;
+      try {
+        for (const workspace of workspaces) {
+          const existing = observers.get(workspace.id);
+          if (!existing) {
+            const held = createOverviewObservers(queryClient, core, workspace.id);
+            observers.set(workspace.id, held);
+            held.attention.subscribe(onResult);
+            held.navigation.subscribe(onResult);
+            held.dashboard.subscribe(onResult);
+          } else {
+            existing.attention.setOptions(humanAttentionQuery(core, workspace.id));
+            existing.navigation.setOptions(conversationNavigationQuery(core, workspace.id));
+            existing.dashboard.setOptions(workspaceDashboardQuery(core, workspace.id));
+          }
+        }
+      } finally {
+        syncing = false;
+      }
+      publish();
+    },
+    destroyAll() {
+      for (const held of observers.values()) {
+        held.attention.destroy();
+        held.navigation.destroy();
+        held.dashboard.destroy();
+      }
+      observers.clear();
+      order = [];
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return snapshot;
+    },
+  };
+}
+
+type OverviewReadStore = ReturnType<typeof createOverviewReadStore>;
+
+/** Observes the existing per-Workspace reads for every member Workspace. */
+export function useWorkspaceOverviewReads(workspaces: readonly WorkspaceRecord[]) {
+  const queryClient = useQueryClient();
+  const core = useCoreClient();
+  const storeRef = useRef<OverviewReadStore | null>(null);
+  if (storeRef.current === null) storeRef.current = createOverviewReadStore();
+  const store = storeRef.current;
+
+  useEffect(() => {
+    store.sync(workspaces, queryClient, core);
+  }, [core, queryClient, store, workspaces]);
+
+  useEffect(() => {
+    return () => store.destroyAll();
+  }, [store]);
+
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
 }
 
 /** List product-visible agents for one selected Workspace. */

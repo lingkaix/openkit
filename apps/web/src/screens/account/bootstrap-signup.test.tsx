@@ -71,7 +71,7 @@ async function revealBootstrapField(signUp: ReturnType<typeof vi.fn>) {
 async function submitBootstrap(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
   await user.type(screen.getByLabelText('Password'), PASSWORD);
-  await user.click(screen.getByRole('button', { name: 'Sign up' }));
+  await user.click(screen.getByRole('button', { name: 'Create owner' }));
 }
 
 /** In-memory Cache Storage so the close assertion can read every stored body. */
@@ -125,6 +125,29 @@ describe('server bootstrap sign-up', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
+  });
+
+  it('opens first-server bootstrap directly without a failed sign-up', async () => {
+    const consume = vi.fn().mockResolvedValue({ record: {}, token: ADMIN_TOKEN });
+    const signUp = vi.fn();
+    const { client } = makeClient({ consume, signUp });
+    renderGate(client);
+
+    const user = userEvent.setup();
+    await screen.findByRole('form', { name: /account access/i });
+    expect(screen.queryByLabelText('Bootstrap token')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+    await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);
+    await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
+    await user.type(screen.getByLabelText('Password'), PASSWORD);
+    await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
+    await user.click(screen.getByRole('button', { name: 'Create owner' }));
+
+    expect(
+      await screen.findByRole('region', { name: 'One-time administrator token' })
+    ).toBeInTheDocument();
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(signUp).not.toHaveBeenCalled();
   });
 
   it('reveals the bootstrap token field only after the incomplete sign-up refusal', async () => {
@@ -275,7 +298,7 @@ describe('server bootstrap sign-up', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/will not be sent again/i);
     expect(screen.getByRole('alert')).toHaveTextContent(/stopped server/i);
     expect(consume).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: 'Sign up' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create owner' })).toBeDisabled();
     fireEvent.submit(screen.getByRole('form', { name: /account access/i }));
     expect(consume).toHaveBeenCalledTimes(1);
   });
@@ -295,5 +318,19 @@ describe('server bootstrap sign-up', () => {
     expect(consume).toHaveBeenCalledTimes(1);
     fireEvent.submit(screen.getByRole('form', { name: /account access/i }));
     expect(consume).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires fresh bootstrap token input after leaving bootstrap entry', async () => {
+    const { client } = makeClient({});
+    renderGate(client);
+    const user = userEvent.setup();
+
+    await screen.findByRole('form', { name: /account access/i });
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+    await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+
+    expect(screen.getByLabelText('Bootstrap token')).toHaveValue('');
   });
 });

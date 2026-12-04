@@ -4,7 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
+import { StrictMode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -1091,16 +1091,18 @@ function overviewConversation(input: {
   };
 }
 
-function renderApp(path: string, client: CoreClient) {
+function renderApp(path: string, client: CoreClient, options?: { strict?: boolean }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const wrapper = (children: ReactNode) => (
+  const tree = (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>{children}</MemoryRouter>
+        <MemoryRouter initialEntries={[path]}>
+          <AppRoutes />
+        </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(<AppRoutes />));
+  render(options?.strict ? <StrictMode>{tree}</StrictMode> : tree);
   return queryClient;
 }
 
@@ -1401,7 +1403,7 @@ describe('Needs you (board 07)', () => {
       expect(await screen.findByText(row.title)).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Open workspace changes' })).toHaveAttribute(
         'href',
-        '/workspace-changes'
+        '/workspace-changes?workspace=ws_00000000-0000-73c3-900f-8d310e4ba201'
       );
       expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
     }
@@ -2192,7 +2194,7 @@ describe('Needs you (board 07)', () => {
     expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled();
   });
 
-  it('invalidates the original Workspace after a decision even if selection changes', async () => {
+  it('rereads the original Workspace after a decision even if selection changes', async () => {
     const user = userEvent.setup();
     let finish!: (value: unknown) => void;
     const respondApproval = vi.fn(
@@ -2207,7 +2209,7 @@ describe('Needs you (board 07)', () => {
         items: workspaceId === WORKSPACE_A.id ? [APPROVAL_ROW] : [],
       }));
     const listConversationNavigation = vi.fn().mockResolvedValue({ items: [] });
-    const queryClient = renderApp(
+    renderApp(
       '/needs-you',
       makeClient({
         core: {},
@@ -2238,18 +2240,23 @@ describe('Needs you (board 07)', () => {
     await user.click(await screen.findByRole('button', { name: 'Allow' }));
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
+    const attentionReadsBefore = callsOn(listHumanAttention, WORKSPACE_A.id).length;
+    const navigationReadsBefore = callsOn(listConversationNavigation, WORKSPACE_A.id).length;
     await act(async () => {
       finish({});
     });
+    // The global view keeps Workspace A mounted, so settlement is proved by its exact reread.
     await waitFor(() => {
-      expect(queryClient.getQueryState(['attention', WORKSPACE_A.id])?.isInvalidated).toBe(true);
-      expect(
-        queryClient.getQueryState(['threads', WORKSPACE_A.id, 'navigation', 'pages'])?.isInvalidated
-      ).toBe(true);
+      expect(callsOn(listHumanAttention, WORKSPACE_A.id).length).toBeGreaterThan(
+        attentionReadsBefore
+      );
+      expect(callsOn(listConversationNavigation, WORKSPACE_A.id).length).toBeGreaterThan(
+        navigationReadsBefore
+      );
     });
   });
 
-  it('keeps a denied row from blocking another approval and hides its retry in another Workspace', async () => {
+  it('keeps a denied row from blocking another approval when another Workspace is selected', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
@@ -2300,8 +2307,15 @@ describe('Needs you (board 07)', () => {
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: 'Allow' })[1]).toBeEnabled();
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
-    await screen.findByText("You're all caught up");
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    // Workspace selection does not hide part of the global queue or its decision failure.
+    expect(
+      screen.getByRole('heading', { name: 'Scout asks to sign in to the vendor portal' })
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Another approval' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Access denied.');
+    expect(
+      within(screen.getByRole('alert')).queryByRole('button', { name: 'Try again' })
+    ).not.toBeInTheDocument();
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
 
@@ -2413,6 +2427,8 @@ describe('Needs you (board 07)', () => {
           'workspace.list': vi.fn().mockResolvedValue({
             items: [
               {
+                membershipStatus: 'active' as const,
+                accessCause: 'membership' as const,
                 workspace: { ...WORKSPACE_A, id: workspaceId },
                 isOwner: true,
                 membershipRevision: 1,
@@ -2447,6 +2463,641 @@ describe('Needs you (board 07)', () => {
       expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
     }
   );
+
+  describe('across every Workspace the user belongs to (pilot scenario 1)', () => {
+    const B_QUESTION_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b1';
+    const B_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b2';
+    const B_DONE_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b3';
+    const A_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4a2';
+    const A_DONE_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4a3';
+    const B_QUESTION_ROW = {
+      ...OPEN_ONLY_ROW,
+      id: 'question:qb',
+      workspaceId: WORKSPACE_B.id,
+      threadId: B_QUESTION_THREAD,
+      title: 'Choose the audit scope',
+      summary: 'Which vendors are in scope?',
+      createdAt: TIMESTAMP_OLD,
+      source: { ...OPEN_ONLY_ROW.source, workspaceId: WORKSPACE_B.id, threadId: B_QUESTION_THREAD },
+      actions: [
+        {
+          kind: 'open_thread',
+          label: 'Open',
+          method: 'GET',
+          href: `/api/workspaces/${WORKSPACE_B.id}/threads/${B_QUESTION_THREAD}`,
+        },
+      ],
+    };
+
+    /** One working Task row of conversation navigation, owned by the given Workspace. */
+    function workingTask(workspaceId: string, id: string, name: string) {
+      const item = overviewConversation({
+        id,
+        name,
+        preview: name,
+        activity: 'task',
+        state: 'working',
+      });
+      return { ...item, thread: { ...item.thread, owner: { kind: 'workspace', workspaceId } } };
+    }
+
+    /** A Workspace dashboard whose bounded recent completions hold one finished Turn. */
+    function finished(workspaceId: string, threadId: string, title: string, completedAt: string) {
+      return {
+        workspace: { id: workspaceId, name: title },
+        counts: { ...WORKSPACE_COUNTS, providerCount: 1 },
+        defaultContext: { agentId: null },
+        agentHealth: [],
+        recentThreads: [],
+        activeWork: [],
+        recentCompletions: [
+          {
+            threadId,
+            title,
+            turnId: `tu_${threadId.slice(3)}`,
+            completedAt,
+            artifactCount: 1,
+            summary: null,
+          },
+        ],
+        attentionNeeded: [],
+      };
+    }
+
+    /** Core fake for a user who belongs to Market research (selected) and Second workspace. */
+    function twoWorkspaceClient() {
+      const byWorkspace = <T,>(a: T, b: T) =>
+        vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+            workspaceId === WORKSPACE_B.id ? b : a
+          );
+      return makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue({
+            items: [WORKSPACE_A, WORKSPACE_B].map((workspace) => ({
+              membershipStatus: 'active' as const,
+              accessCause: 'membership' as const,
+              workspace,
+              isOwner: true,
+              membershipRevision: 1,
+              ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+              registryRevision: 1,
+            })),
+          }),
+          'attention.list': byWorkspace({ items: [OPEN_ONLY_ROW] }, { items: [B_QUESTION_ROW] }),
+          'conversation.navigation': byWorkspace(
+            { items: [workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis')] },
+            { items: [workingTask(WORKSPACE_B.id, B_TASK_THREAD, 'Vendor audit')] }
+          ),
+          'workspace.dashboard': byWorkspace(
+            finished(WORKSPACE_A.id, A_DONE_THREAD, 'Market summary', TIMESTAMP_OLD),
+            finished(WORKSPACE_B.id, B_DONE_THREAD, 'Audit notes', TIMESTAMP_NEW)
+          ),
+          'thread.dashboard': vi.fn().mockResolvedValue({
+            now: {
+              turnId: 'tu_running',
+              status: 'running',
+              step: null,
+              lastEventAt: TIMESTAMP_NEW,
+              queuePosition: null,
+              stepsReportedLive: null,
+            },
+            turns: [{ id: 'tu_running', status: 'running', error: null, items: [] }],
+            pendingRequests: [],
+          }),
+        },
+      });
+    }
+
+    /** The list row that holds one row heading. */
+    function rowOf(name: string) {
+      return screen.getByRole('heading', { name }).closest('[class*="border-b"]') as HTMLElement;
+    }
+
+    /** Proves one merged Needs-you screen: decisions, ongoing work, and finished work from both Workspaces. */
+    async function expectBothWorkspaces(client: CoreClient) {
+      const main = await screen.findByRole('main', { name: 'Workspace' });
+      const older = await within(main).findByRole('heading', { name: 'Choose the audit scope' });
+      const newer = within(main).getByRole('heading', { name: 'Answer required' });
+      // Longest waiting first, across Workspaces.
+      expect(older.compareDocumentPosition(newer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(rowOf('Choose the audit scope')).toHaveTextContent(WORKSPACE_B.name);
+      expect(rowOf('Answer required')).toHaveTextContent(WORKSPACE_A.name);
+      expect(within(main).getByText('2 need you')).toBeInTheDocument();
+
+      await within(main).findByRole('heading', { name: 'Vendor audit' });
+      const audit = rowOf('Vendor audit');
+      expect(audit).toHaveTextContent(WORKSPACE_B.name);
+      expect(within(audit).getByRole('link', { name: 'Open task' })).toHaveAttribute(
+        'href',
+        `/w/${WORKSPACE_B.id}/t/${B_TASK_THREAD}`
+      );
+      expect(within(main).getByRole('heading', { name: 'Pricing analysis' })).toBeInTheDocument();
+
+      await within(main).findByRole('heading', { name: 'Audit notes' });
+      const notes = rowOf('Audit notes');
+      expect(notes).toHaveTextContent(WORKSPACE_B.name);
+      expect(within(notes).getByRole('link', { name: /^Open/ })).toHaveAttribute(
+        'href',
+        `/w/${WORKSPACE_B.id}/t/${B_DONE_THREAD}`
+      );
+      const summary = within(main).getByRole('heading', { name: 'Market summary' });
+      // Newest finished first, across Workspaces.
+      expect(
+        within(main)
+          .getByRole('heading', { name: 'Audit notes' })
+          .compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
+      for (const operation of [
+        'attention.list',
+        'conversation.navigation',
+        'workspace.dashboard',
+      ]) {
+        expect(
+          vi
+            .mocked(client.operations[operation as 'attention.list'])
+            .mock.calls.some(([input]) => input?.workspaceId === WORKSPACE_B.id)
+        ).toBe(true);
+      }
+    }
+
+    it('shows both Workspaces on a laptop and counts both in the sidebar', async () => {
+      const client = twoWorkspaceClient();
+      renderApp('/needs-you', client);
+      await expectBothWorkspaces(client);
+      const sidebar = screen.getByRole('navigation', { name: 'Primary workspace navigation' });
+      await waitFor(() => expect(within(sidebar).getByText('2 need you')).toBeInTheDocument());
+    });
+
+    it('shows both Workspaces on a phone without opening More', async () => {
+      const originalMatchMedia = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: query !== '(min-width: 800px)',
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => true,
+      })) as unknown as typeof window.matchMedia;
+      try {
+        const client = twoWorkspaceClient();
+        renderApp('/', client);
+        const sections = await screen.findByRole('navigation', { name: 'Sections' });
+        expect(within(sections).getByRole('button', { name: 'Needs you' })).toHaveAttribute(
+          'aria-current',
+          'page'
+        );
+        expect(
+          screen.queryByRole('navigation', { name: 'Primary workspace navigation' })
+        ).not.toBeInTheDocument();
+        await expectBothWorkspaces(client);
+      } finally {
+        window.matchMedia = originalMatchMedia;
+      }
+    });
+
+    function admissions(
+      workspaces: ReadonlyArray<{
+        id: string;
+        name: string;
+        kind: string;
+        status: string;
+        counts: typeof WORKSPACE_COUNTS;
+        createdAt: string;
+        updatedAt: string;
+      }>
+    ) {
+      return {
+        items: workspaces.map((workspace) => ({
+          membershipStatus: 'active' as const,
+          accessCause: 'membership' as const,
+          workspace,
+          isOwner: true,
+          membershipRevision: 1,
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          registryRevision: 1,
+        })),
+      };
+    }
+
+    function emptySyncOperations() {
+      return {
+        'sync.review-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.input-snapshot-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.materialization-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.backend-handle-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.output-manifest-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.change-set-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.staged-review-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.apply-plan-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.apply-result-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.reconciliation-list': vi.fn().mockResolvedValue({ items: [] }),
+        'sync.quarantine-list': vi.fn().mockResolvedValue({ items: [] }),
+      };
+    }
+
+    it('opens a Workspace review destination in the Workspace that raised it', async () => {
+      const user = userEvent.setup();
+      const reviewRow = {
+        id: 'workspace-review:wr_b',
+        kind: 'workspace_review',
+        workspaceId: WORKSPACE_B.id,
+        title: 'Review workspace B changes',
+        summary: 'Staged worker changes are waiting.',
+        severity: 'needs_input',
+        createdAt: TIMESTAMP_OLD,
+        recommendedAction: 'Review the staged workspace changes.',
+        source: {
+          type: 'workspace_review',
+          reviewId: 'wr_b',
+          changeSetId: 'cs_b',
+          workspaceId: WORKSPACE_B.id,
+          status: 'pending',
+        },
+        actions: [{ kind: 'open_artifact', label: 'Open review', method: 'GET' }],
+      };
+      const sync = emptySyncOperations();
+      const listReview = sync['sync.review-list'];
+      const byWorkspace = <T,>(a: T, b: T) =>
+        vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+            workspaceId === WORKSPACE_B.id ? b : a
+          );
+      const client = makeClient({
+        operations: {
+          ...sync,
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': byWorkspace({ items: [] }, { items: [reviewRow] }),
+          'conversation.navigation': byWorkspace({ items: [] }, { items: [] }),
+          'workspace.dashboard': byWorkspace(
+            {
+              ...finished(WORKSPACE_A.id, A_DONE_THREAD, 'Market summary', TIMESTAMP_OLD),
+              recentCompletions: [],
+            },
+            {
+              ...finished(WORKSPACE_B.id, B_DONE_THREAD, 'Audit notes', TIMESTAMP_NEW),
+              recentCompletions: [],
+            }
+          ),
+        },
+      });
+      useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_A.id });
+      renderApp('/needs-you', client);
+
+      await user.click(await screen.findByRole('link', { name: 'Open workspace changes' }));
+      await waitFor(() => expect(listReview).toHaveBeenCalled());
+      expect(listReview).toHaveBeenCalledWith({ workspaceId: WORKSPACE_B.id });
+    });
+
+    it('drops a Workspace attention row and its actions after that Workspace refresh is denied', async () => {
+      const denied = new ApiCallError(403, 'Workspace access denied.', {
+        code: 'workspace_access_denied',
+      });
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+          if (workspaceId !== WORKSPACE_B.id) return { items: [] };
+          return { items: [B_QUESTION_ROW] };
+        });
+      const client = makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText('Choose the audit scope')).toBeInTheDocument();
+
+      listAttention.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId !== WORKSPACE_B.id) return { items: [] };
+        throw denied;
+      });
+      await act(() =>
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(WORKSPACE_B.id) })
+      );
+
+      expect(await screen.findByText(/Couldn't load what needs you/i)).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByText('Choose the audit scope')).not.toBeInTheDocument()
+      );
+      expect(screen.queryByRole('link', { name: 'Open thread' })).not.toBeInTheDocument();
+    });
+
+    it.each(['desktop', 'phone'] as const)(
+      'shows first-use guidance from the signed-in personal-only %s landing',
+      async (layout) => {
+        const originalMatchMedia = window.matchMedia;
+        if (layout === 'phone') {
+          window.matchMedia = ((query: string) => ({
+            matches: query !== '(min-width: 800px)',
+            media: query,
+            onchange: null,
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+            addListener: () => undefined,
+            removeListener: () => undefined,
+            dispatchEvent: () => true,
+          })) as unknown as typeof window.matchMedia;
+        }
+        try {
+          const personal = { ...WORKSPACE_A, kind: 'personal' as const, name: 'Quick Chat' };
+          const user = userEvent.setup();
+          renderApp(
+            '/',
+            makeClient({
+              operations: {
+                'workspace.list': vi.fn().mockResolvedValue(admissions([personal])),
+              },
+            })
+          );
+          const welcome = await screen.findByRole('link', { name: 'Welcome' });
+          await user.click(welcome);
+          expect(await screen.findByText('Create a Worker agent')).toBeInTheDocument();
+          expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
+        } finally {
+          window.matchMedia = originalMatchMedia;
+        }
+      }
+    );
+
+    it('shows Workspace discovery failure with retry instead of indefinite loading', async () => {
+      const user = userEvent.setup();
+      const listWorkspaces = vi
+        .fn()
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]))
+        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockResolvedValue(admissions([WORKSPACE_A]));
+      const client = makeClient({
+        operations: { 'workspace.list': listWorkspaces },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
+
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      expect(await screen.findByText("Couldn't load workspaces.")).toBeInTheDocument();
+      expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
+      expect(listWorkspaces).toHaveBeenCalledTimes(3);
+    });
+
+    function bothWorkspaceAttention(listAttention: ReturnType<typeof vi.fn>) {
+      return makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+          'attention.list': listAttention,
+        },
+      });
+    }
+
+    /** B's next attention read is empty; A's row stays. */
+    function emptyBAttention(listAttention: ReturnType<typeof vi.fn>) {
+      listAttention.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+        return { items: [] };
+      });
+    }
+
+    it('drops a Workspace attention row when its refetch stays on the same millisecond', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-07-21T12:00:00.000Z'));
+      try {
+        const listAttention = vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+            if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+            return { items: [B_QUESTION_ROW] };
+          });
+        const queryClient = renderApp('/needs-you', bothWorkspaceAttention(listAttention));
+        expect(
+          await screen.findByRole('heading', { name: 'Choose the audit scope' })
+        ).toBeInTheDocument();
+        const key = workspaceKeys.attention(WORKSPACE_B.id);
+        const updatedAt = queryClient.getQueryState(key)?.dataUpdatedAt;
+        expect(updatedAt).toBe(Date.now());
+
+        emptyBAttention(listAttention);
+        await act(async () => {
+          await queryClient.refetchQueries({ queryKey: key });
+        });
+
+        expect(queryClient.getQueryData(key)).toEqual([]);
+        expect(queryClient.getQueryState(key)?.dataUpdatedAt).toBe(updatedAt);
+        await waitFor(() =>
+          expect(
+            screen.queryByRole('heading', { name: 'Choose the audit scope' })
+          ).not.toBeInTheDocument()
+        );
+        expect(screen.getByRole('heading', { name: 'Answer required' })).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('drops a Workspace attention row when the query cache replaces it at the same updatedAt', async () => {
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) => {
+          if (workspaceId !== WORKSPACE_B.id) return { items: [OPEN_ONLY_ROW] };
+          return { items: [B_QUESTION_ROW] };
+        });
+      const queryClient = renderApp('/needs-you', bothWorkspaceAttention(listAttention));
+      expect(
+        await screen.findByRole('heading', { name: 'Choose the audit scope' })
+      ).toBeInTheDocument();
+      const key = workspaceKeys.attention(WORKSPACE_B.id);
+      const updatedAt = queryClient.getQueryState(key)?.dataUpdatedAt;
+      expect(typeof updatedAt).toBe('number');
+
+      act(() => {
+        queryClient.setQueryData(key, [], { updatedAt });
+      });
+
+      expect(queryClient.getQueryData(key)).toEqual([]);
+      expect(queryClient.getQueryState(key)?.dataUpdatedAt).toBe(updatedAt);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('heading', { name: 'Choose the audit scope' })
+        ).not.toBeInTheDocument()
+      );
+      expect(screen.getByRole('heading', { name: 'Answer required' })).toBeInTheDocument();
+    });
+
+    it('keeps row focus when Workspace discovery adds another Workspace', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const task = workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis');
+      const navigation = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [task] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'conversation.navigation': navigation,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      const open = await screen.findByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(navigation).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps an Open thread focused when Workspace discovery adds another Workspace', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [OPEN_ONLY_ROW] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      const open = await screen.findByRole('link', { name: 'Open thread' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(
+          listAttention.mock.calls.some(([input]) => input?.workspaceId === WORKSPACE_B.id)
+        ).toBe(true)
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps row focus when Workspace discovery adds another Workspace under StrictMode', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const task = workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis');
+      const navigation = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [task] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'conversation.navigation': navigation,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client, { strict: true });
+      const open = await screen.findByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(navigation).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        )
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it('keeps an Open thread focused when Workspace discovery adds another Workspace under StrictMode', async () => {
+      const first = admissions([WORKSPACE_A]);
+      const both = admissions([WORKSPACE_A, WORKSPACE_B]);
+      const listWorkspaces = vi.fn().mockResolvedValue(first);
+      const listAttention = vi
+        .fn()
+        .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE_A.id ? { items: [OPEN_ONLY_ROW] } : { items: [] }
+        );
+      const client = makeClient({
+        operations: {
+          'workspace.list': listWorkspaces,
+          'attention.list': listAttention,
+        },
+      });
+      const queryClient = renderApp('/needs-you', client, { strict: true });
+      const open = await screen.findByRole('link', { name: 'Open thread' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      listWorkspaces.mockResolvedValue(both);
+      await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+      await waitFor(() =>
+        expect(
+          listAttention.mock.calls.some(([input]) => input?.workspaceId === WORKSPACE_B.id)
+        ).toBe(true)
+      );
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+
+    it("shows Workspace B's next navigation page without dropping focus", async () => {
+      const nextThread = 'th_00000000-0000-7c00-b9fc-382312fdf4b4';
+      const navigation = vi
+        .fn()
+        .mockImplementation(
+          async ({ workspaceId, cursor }: { workspaceId: string; cursor?: string }) => {
+            if (workspaceId !== WORKSPACE_B.id) {
+              return {
+                items: [workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis')],
+                nextCursor: null,
+              };
+            }
+            if (cursor === 'page-2') {
+              return {
+                items: [workingTask(WORKSPACE_B.id, nextThread, 'Vendor follow-up')],
+                nextCursor: null,
+              };
+            }
+            return {
+              items: [workingTask(WORKSPACE_B.id, B_TASK_THREAD, 'Vendor audit')],
+              nextCursor: 'page-2',
+            };
+          }
+        );
+      renderApp(
+        '/needs-you',
+        makeClient({
+          operations: {
+            'workspace.list': vi.fn().mockResolvedValue(admissions([WORKSPACE_A, WORKSPACE_B])),
+            'conversation.navigation': navigation,
+          },
+        })
+      );
+      await screen.findByRole('heading', { name: 'Pricing analysis' });
+      const open = within(rowOf('Pricing analysis')).getByRole('link', { name: 'Open task' });
+      open.focus();
+      expect(document.activeElement).toBe(open);
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more in Second workspace' }));
+      expect(await screen.findByRole('heading', { name: 'Vendor follow-up' })).toBeInTheDocument();
+      expect(open.isConnected).toBe(true);
+      expect(document.activeElement).toBe(open);
+    });
+  });
 });
 
 describe('Agents (board 08)', () => {
@@ -6478,15 +7129,11 @@ describe('Knowledge (board 14)', () => {
     const pendingDecision = createDeferred<unknown>();
     const authoritativeA = createDeferred<{ items: unknown[] }>();
     let aReads = 0;
-    let bReads = 0;
     const listHumanAttention = vi
       .fn()
       .mockImplementation(({ workspaceId }: { workspaceId: string }) => {
         if (workspaceId === WORKSPACE_B.id) {
-          bReads += 1;
-          return Promise.resolve({
-            items: bReads > 1 ? [] : [KNOWLEDGE_PROPOSAL_ROW_B],
-          });
+          return Promise.resolve({ items: [KNOWLEDGE_PROPOSAL_ROW_B] });
         }
         aReads += 1;
         if (aReads > 1) return authoritativeA.promise;
@@ -6827,6 +7474,12 @@ describe('First run (board 18)', () => {
     expect(screen.getByRole('link', { name: /Create workspace/i })).toHaveAttribute(
       'href',
       '/settings/workspaces/new'
+    );
+    expect(screen.getByText('Create a Worker agent')).toBeInTheDocument();
+    expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /Open Administration/i })[0]).toHaveAttribute(
+      'href',
+      '/settings/administration'
     );
   });
 

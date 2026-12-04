@@ -60,8 +60,9 @@ const RECOVERY_ACTIONS: ReadonlyArray<{
 export function WorkspaceChangesScreen() {
   const [searchParams] = useSearchParams();
   const recoveryId = searchParams.get('recovery');
+  const preferredWorkspaceId = searchParams.get('workspace');
   const workspaces = useWorkspaces();
-  const currentWorkspaceId = useCurrentWorkspaceId();
+  const currentWorkspaceId = useCurrentWorkspaceId(preferredWorkspaceId);
   const workspace =
     workspaces.data?.find((candidate) => candidate.id === currentWorkspaceId) ?? null;
   const syncEligible = Boolean(workspace) && isWorkspaceSyncEligible(workspace);
