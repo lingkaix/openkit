@@ -66,21 +66,28 @@ export function GenerativePresentationView({
   const historical = !refreshed;
 
   const refresh = useMutation({
-    mutationFn: async (event: { name: string; surfaceId: string; sourceComponentId: string }) =>
+    mutationFn: async ({
+      event,
+    }: {
+      event: { name: string; surfaceId: string; sourceComponentId: string };
+      presentationSnapshot: NonNullable<typeof presentation>;
+    }) =>
       client.operations['generative-ui.refresh']({
         workspaceId: workspaceIdForOwner(item.owner),
         presentationId: item.presentationId,
         version: 'v0.9',
         action: { ...event, timestamp: new Date().toISOString() },
       }),
-    onSuccess: (result) => {
-      draft.current = readDraft(surface, messages);
+    onSuccess: (result, submitted) => {
+      const snapshot = submitted.presentationSnapshot;
+      draft.current = readDraft(surface, snapshot.messages);
       setRefreshError(null);
       setRefreshed(true);
-      if (presentation) {
+      // A command-denial clear or a newer verification ends this older writer's authority.
+      if (queryClient.getQueryData(presentationKey) === snapshot) {
         queryClient.setQueryData(presentationKey, {
-          ...presentation,
-          messages: [...messages.slice(0, 2), ...result.messages],
+          ...snapshot,
+          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
           observedAt: result.observedAt,
         });
       }
@@ -92,11 +99,16 @@ export function GenerativePresentationView({
     },
   });
   const submit = useMutation({
-    mutationFn: async (event: {
-      name: string;
-      surfaceId: string;
-      sourceComponentId: string;
-      context: Record<string, unknown>;
+    mutationFn: async ({
+      event,
+    }: {
+      event: {
+        name: string;
+        surfaceId: string;
+        sourceComponentId: string;
+        context: Record<string, unknown>;
+      };
+      presentationSnapshot: NonNullable<typeof presentation>;
     }) => {
       submitRequestId.current ??= createRequestId();
       return client.operations['generative-ui.action']({
@@ -114,14 +126,16 @@ export function GenerativePresentationView({
       });
     },
     onSuccess: (result, submitted) => {
-      draft.current = readDraft(surface, messages, submitted.context.values);
+      const snapshot = submitted.presentationSnapshot;
+      draft.current = readDraft(surface, snapshot.messages, submitted.event.context.values);
       setConflict(null);
       submitRequestId.current = null;
       setRefreshed(true);
-      if (presentation) {
+      // A command-denial clear or a newer verification ends this older writer's authority.
+      if (queryClient.getQueryData(presentationKey) === snapshot) {
         queryClient.setQueryData(presentationKey, {
-          ...presentation,
-          messages: [...messages.slice(0, 2), ...result.messages],
+          ...snapshot,
+          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
           observedAt: result.observedAt,
         });
       }
@@ -148,22 +162,29 @@ export function GenerativePresentationView({
     if (!surfaceId) {
       return;
     }
-    const admitted = presentation?.actions.find((candidate) => candidate.name === action.name);
+    if (!presentation) return;
+    const admitted = presentation.actions.find((candidate) => candidate.name === action.name);
     if (!admitted) {
       return;
     }
     if (admitted.kind === 'refresh') {
-      refresh.mutate({ name: action.name, surfaceId, sourceComponentId });
+      refresh.mutate({
+        event: { name: action.name, surfaceId, sourceComponentId },
+        presentationSnapshot: presentation,
+      });
       return;
     }
     if (submit.isPending) {
       return;
     }
     submit.mutate({
-      name: action.name,
-      surfaceId,
-      sourceComponentId,
-      context: structuredClone(action.context ?? {}),
+      event: {
+        name: action.name,
+        surfaceId,
+        sourceComponentId,
+        context: structuredClone(action.context ?? {}),
+      },
+      presentationSnapshot: presentation,
     });
   };
 

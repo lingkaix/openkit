@@ -1,4 +1,5 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient, createCoreClient } from '@openkit/core-client';
+import { PROTOCOL_VERSION } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider, type QueryKey } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -530,6 +531,155 @@ describe('client-level command denial invalidation', () => {
     )[operation]!(input, options);
     expect(method).toHaveBeenCalledExactlyOnceWith(input, options);
   });
+
+  it.each([
+    [401, false, true],
+    [403, false, true],
+    [401, true, true],
+    [403, true, true],
+    [503, false, false],
+  ] as const)(
+    'checks canonical conversation.submit denial HTTP %i, binary=%s',
+    async (status, binary, shouldClear) => {
+      const fetcher = vi.fn().mockImplementation(async (url: string) =>
+        url.endsWith('/api/meta')
+          ? Response.json({
+              protocolVersion: PROTOCOL_VERSION,
+              capabilities: [],
+              eventFamilies: [],
+            })
+          : new Response('{}', { status })
+      );
+      const client = createCoreClient({ baseUrl: 'http://127.0.0.1', fetch: fetcher });
+      let wrapped: CoreClient | null = null;
+      const queryClient = new QueryClient();
+      const key = ['review-owner-a'];
+      const otherKey = ['review-owner-b'];
+      const refetch = deferred<unknown>();
+      const queryA = vi
+        .fn()
+        .mockResolvedValueOnce({ owner: 'A' })
+        .mockImplementation(() => refetch.promise);
+      const queryB = vi
+        .fn()
+        .mockResolvedValueOnce({ owner: 'B' })
+        .mockImplementation(() => refetch.promise);
+      render(
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <CaptureCoreClient capture={(current) => (wrapped = current)} />
+            <ObservedProbe
+              queryKey={key}
+              queryFn={queryA}
+              scope={{ kind: 'workspace', workspaceId: WORKSPACE_A }}
+            />
+            <ObservedProbe
+              queryKey={otherKey}
+              queryFn={queryB}
+              scope={{ kind: 'workspace', workspaceId: WORKSPACE_B }}
+            />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+      await waitFor(() => {
+        expect(queryClient.getQueryData(key)).toEqual({ owner: 'A' });
+        expect(queryClient.getQueryData(otherKey)).toEqual({ owner: 'B' });
+      });
+      const input = {
+        workspaceId: WORKSPACE_A,
+        threadId: 'th_00000000-0000-7000-8000-000000000001',
+        input: 'test submission',
+        requestId: 'review-denial-submit',
+        targetRef: 'internal-role:assistant',
+        artifactRefs: [],
+      };
+      const file = new Blob(['test']);
+      const fileInputs = [
+        {
+          name: 'input.txt',
+          mediaType: 'text/plain',
+          sizeBytes: file.size,
+          contentDigest: `sha256:${'a'.repeat(64)}`,
+        },
+      ];
+      await act(async () => {
+        const send = binary
+          ? wrapped!.conversationFiles.submit({ ...input, fileInputs }, [file])
+          : wrapped!.operations['conversation.submit'](input);
+        await expect(send).rejects.toMatchObject({ status });
+      });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(String(fetcher.mock.calls[1]?.[0])).toContain(
+        '/api/app/operations/conversation.submit'
+      );
+      expect(new Headers(fetcher.mock.calls[1]?.[1].headers).get('content-type')).toBe(
+        binary ? 'application/vnd.openkit.conversation-files' : 'application/json'
+      );
+      expect({
+        a: queryClient.getQueryData(key),
+        b: queryClient.getQueryData(otherKey),
+        reads: [queryA.mock.calls.length, queryB.mock.calls.length],
+      }).toEqual({
+        a: shouldClear ? undefined : { owner: 'A' },
+        b: status === 401 ? undefined : { owner: 'B' },
+        reads: [shouldClear ? 2 : 1, status === 401 ? 2 : 1],
+      });
+    }
+  );
+
+  it.each(['import', 'commitVersion'] as const)(
+    'routes binary artifact.%s denial through the same command scope',
+    async (method) => {
+      const command = vi.fn().mockRejectedValue(new ApiCallError(403, 'private command denial'));
+      const artifactFiles = {
+        import: vi.fn(),
+        commitVersion: vi.fn(),
+        browserDownloadUrl: vi.fn(),
+        download: vi.fn(),
+        [method]: command,
+      };
+      const client = { artifactFiles } as unknown as CoreClient;
+      let wrapped: CoreClient | null = null;
+      const queryClient = new QueryClient();
+      const key = ['binary-artifact-owner'];
+      const refetch = deferred<unknown>();
+      const queryFn = vi
+        .fn()
+        .mockResolvedValueOnce({ owner: 'artifact' })
+        .mockImplementation(() => refetch.promise);
+      render(
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <CaptureCoreClient capture={(current) => (wrapped = current)} />
+            <ObservedProbe
+              queryKey={key}
+              queryFn={queryFn}
+              scope={{ kind: 'workspace', workspaceId: WORKSPACE_A }}
+            />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+      await waitFor(() => expect(queryClient.getQueryData(key)).toEqual({ owner: 'artifact' }));
+
+      await act(async () => {
+        const write = wrapped!.artifactFiles[method] as (
+          input: unknown,
+          body: Blob
+        ) => Promise<unknown>;
+        await expect(write({ workspaceId: WORKSPACE_A }, new Blob(['test']))).rejects.toMatchObject(
+          {
+            status: 403,
+          }
+        );
+      });
+
+      expect(command).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+      expect(queryFn).toHaveBeenCalledTimes(2);
+      await act(async () => refetch.resolve({ owner: 'verified' }));
+      await waitFor(() => expect(queryClient.getQueryData(key)).toEqual({ owner: 'verified' }));
+    }
+  );
 
   it('cancels an in-flight read so its stale value cannot win verification', async () => {
     const user = userEvent.setup();

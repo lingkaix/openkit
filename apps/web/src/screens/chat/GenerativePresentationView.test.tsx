@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { GenerativeUiReferenceItemSchema, ToolCallItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { type ReactNode, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -466,6 +466,138 @@ describe('GenerativePresentationView', () => {
     expect(screen.queryByText(/Observed at/)).not.toBeInTheDocument();
     expect(screen.queryByText(/private refresh/)).not.toBeInTheDocument();
   });
+
+  it.each([false, true])(
+    'does not republish a pre-denial presentation when an older refresh resolves in the same turn=%s',
+    async (sameTurn) => {
+      const modelMessage = {
+        version: 'v0.9',
+        updateDataModel: {
+          surfaceId: 'surface',
+          path: '/',
+          value: { records: [] as Array<{ revision: number; data: { note: string } }> },
+        },
+      };
+      modelMessage.updateDataModel.value.records.push({ revision: 1, data: { note: 'Saved' } });
+      const result = { messages: [modelMessage], observedAt: '2026-10-03T00:00:00.000Z' };
+      let resolveOldRefresh!: (value: typeof result) => void;
+      const oldRefresh = {
+        promise: new Promise<typeof result>((resolve) => {
+          resolveOldRefresh = resolve;
+        }),
+        resolve: (value: typeof result) => resolveOldRefresh(value),
+      };
+      const refresh = vi.fn().mockImplementation(() => oldRefresh.promise);
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce({
+          messages: [
+            {
+              version: 'v0.9',
+              createSurface: {
+                surfaceId: 'surface',
+                catalogId: 'urn:openkit:a2ui:catalog:native:v1',
+                sendDataModel: false,
+              },
+            },
+            {
+              version: 'v0.9',
+              updateComponents: {
+                surfaceId: 'surface',
+                components: [
+                  { id: 'root', component: 'Column', children: ['text', 'refresh', 'save'] },
+                  { id: 'text', component: 'Text', text: 'Observed generated value' },
+                  {
+                    id: 'refresh',
+                    component: 'Button',
+                    child: 'refresh-label',
+                    action: { event: { name: 'refresh' } },
+                  },
+                  { id: 'refresh-label', component: 'Text', text: 'Refresh generated view' },
+                  {
+                    id: 'save',
+                    component: 'Button',
+                    child: 'save-label',
+                    action: {
+                      event: {
+                        name: 'save',
+                        context: {
+                          expectedRecordRevision: { path: '/records/0/revision' },
+                          values: { path: '/records/0/data' },
+                        },
+                      },
+                    },
+                  },
+                  { id: 'save-label', component: 'Text', text: 'Save generated view' },
+                ],
+              },
+            },
+            modelMessage,
+          ],
+          actions: [
+            { name: 'refresh', componentId: 'refresh', kind: 'refresh' },
+            { name: 'save', componentId: 'save', kind: 'kernel-record-update' },
+          ],
+        })
+        .mockImplementationOnce(async () => {
+          if (sameTurn) oldRefresh.resolve(result);
+          throw new ApiCallError(503, 'verification unavailable');
+        });
+      const action = vi.fn().mockRejectedValue(new ApiCallError(403, 'denied'));
+      const client = {
+        operations: {
+          'generative-ui.get': read,
+          'generative-ui.refresh': refresh,
+          'generative-ui.action': action,
+        },
+      } as unknown as CoreClient;
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <GenerativePresentationView item={ITEM} />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+      await screen.findByText('Observed generated value');
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh generated view' }));
+      await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+      const key = [
+        'generative-presentation',
+        ITEM.owner.kind === 'workspace' && ITEM.owner.workspaceId,
+        ITEM.presentationId,
+      ];
+      const evidence: { data: unknown; error: unknown }[] = [];
+      const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+        if (event.type === 'updated' && event.query.queryKey[0] === 'generative-presentation')
+          evidence.push({ data: event.query.state.data, error: event.query.state.error });
+      });
+      try {
+        fireEvent.click(screen.getByRole('button', { name: 'Save generated view' }));
+        await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+        if (!sameTurn) await screen.findByText(ITEM.fallbackText);
+        await act(async () => {
+          oldRefresh.resolve(result);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(
+          evidence.some(({ error }) => error instanceof ApiCallError && error.status === 503)
+        ).toBe(true);
+        expect(evidence.some(({ data }) => data === undefined)).toBe(true);
+        expect({
+          transitions: evidence.map(({ data, error }) => [
+            data !== undefined,
+            error instanceof ApiCallError ? error.status : null,
+          ]),
+          cached: queryClient.getQueryData(key) !== undefined,
+          rendered: screen.queryByText('Observed generated value') !== null,
+        }).toMatchObject({ cached: false, rendered: false });
+      } finally {
+        unsubscribe();
+      }
+    }
+  );
 
   it('falls back to plain content when the presentation cannot load', async () => {
     const client = {

@@ -101,6 +101,27 @@ function commandScopes(
   return [{ kind: 'all' }];
 }
 
+/** Routes one canonical command's transport denial through the observed-state owner. */
+function wrapCommandMethod<Input, Options extends unknown[], Result>(
+  operation: string,
+  method: (input: Input, ...options: Options) => Promise<Result>,
+  queryClient: QueryClient
+): (input: Input, ...options: Options) => Promise<Result> {
+  return async (input, ...options) => {
+    try {
+      return await method(input, ...options);
+    } catch (error) {
+      if (isObservedAccessDenied(error)) {
+        markObservedOwnersUnverified(
+          queryClient,
+          commandScopes(operation, input, (error as { status: number }).status)
+        );
+      }
+      throw error;
+    }
+  };
+}
+
 /** Lazily wraps command methods so transport denial reaches the observed-state owner. */
 function wrapCommandOperations(
   operations: CoreClient['operations'],
@@ -114,42 +135,91 @@ function wrapCommandOperations(
         typeof property === 'string' ? operationDenialMetadata[property] : undefined;
       if (typeof method !== 'function' || definition?.mutating !== true) return method;
       if (!wrapped.has(property)) {
-        wrapped.set(property, async (input: unknown, ...options: unknown[]) => {
-          try {
-            return await (method as (value: unknown, ...rest: unknown[]) => Promise<unknown>)(
-              input,
-              ...options
-            );
-          } catch (error) {
-            if (isObservedAccessDenied(error)) {
-              const status = (error as { status: number }).status;
-              markObservedOwnersUnverified(
-                queryClient,
-                commandScopes(String(property), input, status)
-              );
-            }
-            throw error;
-          }
-        });
+        wrapped.set(
+          property,
+          wrapCommandMethod(
+            String(property),
+            method as (input: unknown, ...options: unknown[]) => Promise<unknown>,
+            queryClient
+          )
+        );
       }
       return wrapped.get(property);
     },
   }) as CoreClient['operations'];
 }
 
-/** Lazily scopes only the operations member; unrelated client members remain untouched. */
-function withObservedCommandDenials(client: CoreClient, queryClient: QueryClient): CoreClient {
-  let operations: CoreClient['operations'] | null = null;
-  return new Proxy(client, {
+/** Lazily wraps binary write methods that use the same canonical operations. */
+function wrapFileCommandClient<Client extends object>(
+  fileClient: Client,
+  commandOperations: Readonly<Record<string, string>>,
+  queryClient: QueryClient
+): Client {
+  const wrapped = new Map<unknown, unknown>();
+  return new Proxy(fileClient, {
     get(target, property, receiver) {
-      if (property !== 'operations') return Reflect.get(target, property, receiver);
-      if (!operations) {
-        operations = wrapCommandOperations(
-          Reflect.get(target, property, receiver) as CoreClient['operations'],
-          queryClient
+      const operation = typeof property === 'string' ? commandOperations[property] : undefined;
+      const method = Reflect.get(target, property, receiver) as unknown;
+      if (!operation || typeof method !== 'function') return method;
+      if (!wrapped.has(property)) {
+        wrapped.set(
+          property,
+          wrapCommandMethod(
+            operation,
+            method as (input: unknown, ...options: unknown[]) => Promise<unknown>,
+            queryClient
+          )
         );
       }
-      return operations;
+      return wrapped.get(property);
+    },
+  });
+}
+
+const artifactFileCommands = {
+  commitVersion: 'artifact.version-file-commit',
+  import: 'artifact.import',
+} as const;
+
+const conversationFileCommands = { submit: 'conversation.submit' } as const;
+
+/** Lazily scopes only command surfaces; unrelated client members remain untouched. */
+function withObservedCommandDenials(client: CoreClient, queryClient: QueryClient): CoreClient {
+  let operations: CoreClient['operations'] | null = null;
+  let artifactFiles: CoreClient['artifactFiles'] | null = null;
+  let conversationFiles: CoreClient['conversationFiles'] | null = null;
+  return new Proxy(client, {
+    get(target, property, receiver) {
+      if (property === 'operations') {
+        if (!operations) {
+          operations = wrapCommandOperations(
+            Reflect.get(target, property, receiver) as CoreClient['operations'],
+            queryClient
+          );
+        }
+        return operations;
+      }
+      if (property === 'artifactFiles') {
+        if (!artifactFiles) {
+          artifactFiles = wrapFileCommandClient(
+            Reflect.get(target, property, receiver) as CoreClient['artifactFiles'],
+            artifactFileCommands,
+            queryClient
+          );
+        }
+        return artifactFiles;
+      }
+      if (property === 'conversationFiles') {
+        if (!conversationFiles) {
+          conversationFiles = wrapFileCommandClient(
+            Reflect.get(target, property, receiver) as CoreClient['conversationFiles'],
+            conversationFileCommands,
+            queryClient
+          );
+        }
+        return conversationFiles;
+      }
+      return Reflect.get(target, property, receiver);
     },
   });
 }
