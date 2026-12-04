@@ -1641,12 +1641,12 @@ export function ThreadStream({
   }
 
   function jumpToCatchUpDivider() {
-    if (!catchUpDividerAvailable()) return false;
     const existing = timelineRoot.current?.querySelector<HTMLElement>('[data-catch-up-divider]');
     if (existing) {
       pendingTimelineFocus.current = null;
       return focusTimelineElement(existing, 'start');
     }
+    if (!catchUpDividerAvailable()) return false;
     pendingTimelineFocus.current = {
       kind: 'divider',
       origin: document.activeElement instanceof HTMLElement ? document.activeElement : null,
