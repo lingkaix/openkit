@@ -1217,6 +1217,14 @@ export function resolveWorkspaceMembershipRelation(
   return row.owner_user_id === userId ? 'owner' : 'member';
 }
 
+/** Lists registered Workspace IDs across all lifecycle states for physical writer admission. */
+export function listRegisteredWorkspaceIds(coreDb: CoreDb): string[] {
+  const rows = coreDb.sqlite
+    .prepare('SELECT workspace_id FROM workspace_registry ORDER BY workspace_id')
+    .all() as Array<{ workspace_id: string }>;
+  return rows.map((row) => row.workspace_id);
+}
+
 /**
  * Lists every active Workspace registry id in stable identifier order.
  *

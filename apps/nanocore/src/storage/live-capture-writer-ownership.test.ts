@@ -949,6 +949,53 @@ it.each(['posting hold', 'native delivery'] as const)(
   }
 );
 
+it('S4P FIX-4 refuses unscoped creation at a different spelling of a missing registered leaf', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  rmSync(f.canonical);
+  const requested = join(dirname(f.canonical), 'Workspace.sqlite');
+  const boundary = record('unscoped-different-spelling');
+
+  await expect
+    .soft(client.open({ database: 'generic', path: requested, create: true }))
+    .rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
+  expect.soft(probe.events.filter((event) => isGenericOpenAfter(event, boundary))).toEqual([]);
+  expect(existsSync(f.canonical)).toBe(false);
+  expect(existsSync(requested)).toBe(false);
+});
+
+it('S4P FIX-4 refuses an unscoped open of another regular file in a registered database directory', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  await client.close(f.database);
+  const requested = join(dirname(f.canonical), 'extension.sqlite');
+  const original = readFileSync(f.canonical);
+  writeFileSync(requested, original);
+  const boundary = record('unscoped-other-leaf');
+
+  await expect
+    .soft(client.open({ database: 'generic', path: requested, create: false }))
+    .rejects.toMatchObject({ code: 'owner-recovery-required', commit: 'not-committed' });
+  expect.soft(probe.events.filter((event) => isGenericOpenAfter(event, boundary))).toEqual([]);
+  expect(readFileSync(f.canonical)).toEqual(original);
+  expect(readFileSync(requested)).toEqual(original);
+});
+
+it('S4P FIX-4 admits private unregistered creation outside the registered database directory', async () => {
+  const f = await fixture(false);
+  const client = getControlStoreWorkerClient();
+  const parent = join(dirname(dirname(f.canonical)), 'private');
+  mkdirSync(parent);
+  const path = join(parent, 'private.sqlite');
+  const boundary = record('unscoped-private-create');
+
+  await client.open({ database: 'generic', path, create: true });
+  expect(probe.events.filter((event) => isGenericOpenAfter(event, boundary))).toHaveLength(1);
+  expect(statSync(path).isFile()).toBe(true);
+  await client.close('generic');
+});
+
 /** Selects actual unscoped OPEN posts after the cold fixture is ready. */
 function isGenericOpenAfter(event: Record<string, unknown>, boundary: number): boolean {
   return (

@@ -104,7 +104,7 @@ export { ControlStoreWorkerError } from './control-store-worker-error.js';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
+import { type BigIntStats, lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -232,7 +232,11 @@ import {
   type ControlMaterialCommandResult,
   prepareControlMaterialTransfer,
 } from '../workspace-materials.js';
-import { getWorkspaceInvitation, getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
+import {
+  getWorkspaceInvitation,
+  getWorkspaceRegistryLifecycleFact,
+  listRegisteredWorkspaceIds,
+} from '../workspace-sharing.js';
 import type {
   ControlAccessTokenVerification,
   ControlAccessTokenVerificationResult,
@@ -6296,11 +6300,11 @@ class ControlStoreWorkerClient {
   /** Selects a private physical destination or refuses an unscoped registered or ambiguous file. */
   private admitUnscopedWriter(path: string): UnscopedOpenFile {
     let binding: UnscopedOpenFile;
-    const name = basename(path);
+    let parent: BigIntStats;
     try {
       const directory = realpathSync(dirname(path));
-      const parent = lstatSync(directory);
-      const canonical = join(directory, name);
+      parent = lstatSync(directory, { bigint: true });
+      const canonical = join(directory, basename(path));
       const leaf = lstatSync(canonical, { throwIfNoEntry: false });
       if (!parent.isDirectory() || (leaf && (!leaf.isFile() || leaf.nlink !== 1)))
         throw new Error('Physical database identity is ambiguous.');
@@ -6312,22 +6316,46 @@ class ControlStoreWorkerClient {
     } catch {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const dbDirectory = dirname(binding.path);
-    const workspace = dirname(dbDirectory);
-    const workspaces = dirname(workspace);
-    if (
-      name !== 'workspace.sqlite' ||
-      basename(dbDirectory) !== 'db' ||
-      basename(workspaces) !== 'workspaces'
-    )
-      return binding;
     try {
-      if (!this.readWorkspaceWriterRegistry(dirname(workspaces), basename(workspace)))
+      if (!this.isRegisteredWorkspaceDatabaseDirectory(dirname(binding.path), parent))
         return binding;
     } catch {
       // An unreadable registry cannot authorize this unscoped open.
     }
     throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+  }
+
+  /** Checks the selected directory against every retained Workspace registration in its Data Root. */
+  private isRegisteredWorkspaceDatabaseDirectory(directory: string, parent: BigIntStats): boolean {
+    // The canonical layout fixes the depth of a Workspace database directory. Verify the
+    // Workspace collection by identity before consulting the registry for that root.
+    const workspaces = dirname(dirname(directory));
+    const dataRoot = dirname(workspaces);
+    const collection = statSync(resolveDataRootPath(dataRoot, 'workspaces'), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (!collection?.isDirectory()) return false;
+    const ancestor = statSync(workspaces, { bigint: true });
+    if (ancestor.dev !== collection.dev || ancestor.ino !== collection.ino) return false;
+    if (!lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false })) return false;
+
+    const reader = openCoreReadDb(dataRoot);
+    try {
+      return listRegisteredWorkspaceIds(reader).some((workspaceId) => {
+        const registered = statSync(dirname(workspaceDbPath(dataRoot, workspaceId)), {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        return (
+          registered?.isDirectory() === true &&
+          registered.dev === parent.dev &&
+          registered.ino === parent.ino
+        );
+      });
+    } finally {
+      reader.sqlite.close();
+    }
   }
 
   /** Reads the lifecycle row from the exact root while the caller holds its admission. */

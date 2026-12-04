@@ -5958,7 +5958,7 @@ function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boo
   try {
     const directory = realpathSync(dirname(path));
     if (join(directory, basename(path)) !== binding.path) return false;
-    const parent = lstatSync(directory);
+    const parent = lstatSync(directory, { bigint: true });
     const leaf = lstatSync(binding.path, { throwIfNoEntry: false });
     return (
       parent.isDirectory() &&
