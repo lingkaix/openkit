@@ -604,4 +604,204 @@ describe('native no-Turn epoch fence', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w7-epoch-'));
+    const databasePath = join(root, 'state.sqlite');
+    const sqlite = new Database(databasePath);
+    try {
+      const deploymentId = 'dep-s4p-w7';
+      const oldEpoch = 'a'.repeat(64);
+      const nextEpoch = 'b'.repeat(64);
+      try {
+        migrate(drizzle(sqlite), {
+          migrationsFolder: fileURLToPath(
+            new URL('../../drizzle/extensions/nanohost/', import.meta.url)
+          ),
+        });
+        sqlite
+          .prepare(`INSERT INTO nanohost_runtime_targets
+            (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+              ready, fresh_empty, physical_epoch, observed_at, slot_count)
+            VALUES (?, 'id-w7', ?, 1, 1, 1, 1, ?, '2026-10-20T00:00:00.000Z', 1)`)
+          .run('target-s4p-w7', deploymentId, oldEpoch);
+      } finally {
+        sqlite.close();
+      }
+      const require = createRequire(import.meta.url);
+      const placementGen1 = {
+        deploymentId,
+        runtimeTargetId: 'target-s4p-w7',
+        physicalEpoch: oldEpoch,
+        generation: '1',
+      };
+      const occurrence1 = vaultEpochFenceOccurrence(placementGen1);
+      const target1 = {
+        runtimeTargetId: placementGen1.runtimeTargetId,
+        physicalEpoch: placementGen1.physicalEpoch,
+        holderReceiptIds: ['holder-w7'],
+      };
+      const intent1 = {
+        ...occurrence1,
+        target: target1,
+        requestId: storageRequestId(occurrence1),
+        expectedGeneration: placementGen1.generation,
+        inputDigest: sha256CanonicalJson(target1),
+      };
+      const receipt1 = {
+        intent: intent1,
+        receiptDigest: sha256CanonicalJson({
+          intent: intent1,
+          result: { fencedHolderReceiptIds: ['holder-w7'] },
+        }),
+        disposition: 'applied' as const,
+        result: { fencedHolderReceiptIds: ['holder-w7'] },
+      };
+      const worker = new Worker(
+        `
+        const assert = require('node:assert/strict');
+        const { workerData } = require('node:worker_threads');
+        const Database = require(workerData.sqlite);
+        (async () => {
+          const {
+            applyNanoHostRuntimeTargetMutation,
+            beginNanoHostEpochRetirement,
+            inspectNanoHostRuntimeTargetTransition,
+            prepareNanoHostRuntimeTargetTransition,
+            readNanoHostEpochInvalidation,
+            readPendingNanoHostEpochRetirement,
+            settleNanoHostEpochInvalidation,
+            stageNanoHostEpochInvalidation,
+          } = await import(workerData.fenceModule);
+          const { placementGen1, intent1, receipt1, oldEpoch, nextEpoch } = workerData;
+          let db = new Database(workerData.databasePath, { fileMustExist: true });
+          const reopen = () => {
+            db.close();
+            db = new Database(workerData.databasePath, { fileMustExist: true });
+          };
+          const write = (fn) => db.transaction(() => fn())();
+          let occSeq = 0;
+          const capture = (raw) =>
+            prepareNanoHostRuntimeTargetTransition(db, raw, 'w7-occ-' + String(++occSeq));
+          const mutate = (prepared) => write(() => applyNanoHostRuntimeTargetMutation(db, prepared));
+          const makeReady = (generation, physicalEpoch, observedAt) => ({
+            kind: 'ready',
+            targetId: placementGen1.runtimeTargetId,
+            identityId: 'id-w7',
+            deploymentId: placementGen1.deploymentId,
+            connectionGeneration: generation,
+            predecessorFenced: true,
+            ready: true,
+            freshEmpty: true,
+            physicalEpoch,
+            observedAt,
+          });
+          const readTargetRow = () =>
+            db
+              .prepare(
+                'SELECT connection_generation AS generation, ready, physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = ?'
+              )
+              .get(placementGen1.runtimeTargetId);
+          try {
+            // 1. Stale/same-Epoch close with authoritativeGeneration=1 yields NO retirement and NO physical absence proof.
+            const sameEpochClose = capture({
+              kind: 'close',
+              targetId: placementGen1.runtimeTargetId,
+              closedGeneration: 0,
+              authoritativeGeneration: 1,
+              observedAt: '2026-10-20T00:01:00.000Z',
+            });
+            assert.equal(sameEpochClose.retirement, null);
+            assert.equal(mutate(sameEpochClose).state, 'ready');
+            assert.deepEqual(readTargetRow(), { generation: 1, ready: 1, physicalEpoch: oldEpoch });
+
+            // 2. Allocating successor generation 2 requires retiring placementGen1; without applied receipt it stays held across reopen.
+            const alloc2Raw = {
+              kind: 'allocate',
+              targetId: placementGen1.runtimeTargetId,
+              identityId: 'id-w7',
+              deploymentId: placementGen1.deploymentId,
+              observedAt: '2026-10-20T00:02:00.000Z',
+            };
+            const alloc2Prepared = capture(alloc2Raw);
+            assert.deepEqual(alloc2Prepared.retirement, placementGen1);
+            assert.equal(mutate(alloc2Prepared).state, 'unavailable');
+
+            // 3. Cut after Native beginRetirement -> reopen -> pending retirement survives and target is not ready.
+            write(() => beginNanoHostEpochRetirement(db, placementGen1));
+            reopen();
+            assert.deepEqual(readPendingNanoHostEpochRetirement(db), placementGen1);
+            assert.equal(readNanoHostEpochInvalidation(db, intent1.requestId), null);
+            assert.equal(readTargetRow().ready, 0);
+            assert.throws(() => mutate(alloc2Prepared), /no applied Vault receipt/);
+
+            // 4. Cut after staging Core fence intent (simulating lost Core ACK) -> reopen -> staged intent survives, allocation stays held.
+            write(() => stageNanoHostEpochInvalidation(db, intent1));
+            reopen();
+            assert.deepEqual(readPendingNanoHostEpochRetirement(db), placementGen1);
+            assert.deepEqual(readNanoHostEpochInvalidation(db, intent1.requestId), intent1);
+            assert.throws(() => mutate(alloc2Prepared), /no applied Vault receipt/);
+
+            // 5. Exact applied receipt settles Native invalidation -> reopen -> gen 2 allocation and readiness on distinct nextEpoch succeed.
+            write(() => settleNanoHostEpochInvalidation(db, receipt1));
+            assert.equal(readPendingNanoHostEpochRetirement(db), null);
+            reopen();
+            assert.equal(mutate(alloc2Prepared).state, 'ready');
+            assert.equal(readTargetRow().generation, 2);
+            const gen2ReadyRaw = makeReady(2, nextEpoch, '2026-10-20T00:02:01.000Z');
+            assert.equal(mutate(capture(gen2ReadyRaw)).state, 'ready');
+            assert.deepEqual(readTargetRow(), { generation: 2, ready: 1, physicalEpoch: nextEpoch });
+
+            // 6. Further same-Epoch reconnect (stale close on gen 2) keeps the exact applied receipt findable across reopen.
+            const furtherSameEpoch = capture({
+              kind: 'close',
+              targetId: placementGen1.runtimeTargetId,
+              closedGeneration: 1,
+              authoritativeGeneration: 2,
+              observedAt: '2026-10-20T00:03:00.000Z',
+            });
+            assert.equal(furtherSameEpoch.retirement, null);
+            assert.equal(mutate(furtherSameEpoch).state, 'ready');
+            reopen();
+            assert.deepEqual(readNanoHostEpochInvalidation(db, intent1.requestId), intent1);
+          } finally {
+            db.close();
+          }
+        })().catch((error) => {
+          process.nextTick(() => {
+            throw error;
+          });
+        });
+        `,
+        {
+          eval: true,
+          workerData: {
+            databasePath,
+            placementGen1,
+            intent1,
+            receipt1,
+            oldEpoch,
+            nextEpoch,
+            sqlite: require.resolve('better-sqlite3'),
+            fenceModule: new URL(
+              '../../dist/storage/nanohost-epoch-invalidation-native.js',
+              import.meta.url
+            ).href,
+          },
+        }
+      );
+      try {
+        await new Promise<void>((resolve, reject) => {
+          worker.once('error', reject);
+          worker.once('exit', (code) =>
+            code === 0 ? resolve() : reject(new Error(`W7 epoch worker exited ${code}.`))
+          );
+        });
+      } finally {
+        await worker.terminate();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

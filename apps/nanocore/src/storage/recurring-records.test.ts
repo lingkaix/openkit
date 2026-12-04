@@ -408,4 +408,128 @@ describe('scheduler admission wire decoding', () => {
     ])
       expect(CoreSchedulerWireSchema.safeParse(value).success).toBe(false);
   });
+
+  it('S4P W8 — exercises recurring schedules, occurrences and expired ranges through original owners while leaving an adjacent Workspace untouched', async () => {
+    const { admitCoreScheduler } = await import('./control-store-admission.js');
+    const { shutdownControlStoreWorkerClient } = await import('./control-store-worker-client.js');
+    const { recordWorkspaceOwnerMembership } = await import('../workspace-membership.js');
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s4p-w8-recurring-'));
+    const coreDb = createTestCoreDb(dataRoot);
+    try {
+      const wsA = testEntityId('ws', 's4p-w8-rec-a');
+      const wsB = testEntityId('ws', 's4p-w8-rec-b');
+      const userId = actor.responsibleUserId;
+      const nowMs = Date.now();
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)
+           VALUES (?, 'Recurring Owner', 'rec@example.com', false, NULL, ?, ?, 'human', NULL)`
+        )
+        .run(userId, nowMs, nowMs);
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsA, ownerUserId: userId });
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsB, ownerUserId: userId });
+
+      const autoA = testEntityId('auto', 's4p-w8-a');
+      const autoB = testEntityId('auto', 's4p-w8-b');
+      const threadA = testEntityId('th', 's4p-w8-rec-th-a');
+      const threadB = testEntityId('th', 's4p-w8-rec-th-b');
+      const createdAt = '2026-10-20T00:00:00.000Z';
+
+      await admitCoreScheduler(
+        coreDb,
+        {
+          mode: 'definition',
+          workspaceId: wsA,
+          userId,
+          mutation: {
+            action: 'create',
+            id: autoA,
+            input: {
+              workspaceId: wsA,
+              name: 'Recurring A',
+              prompt: 'Check A',
+              threadId: threadA,
+              monthlyUtc,
+            },
+          },
+        },
+        async (request) => ({ ...request, timestamp: createdAt })
+      );
+      await admitCoreScheduler(
+        coreDb,
+        {
+          mode: 'definition',
+          workspaceId: wsB,
+          userId,
+          mutation: {
+            action: 'create',
+            id: autoB,
+            input: {
+              workspaceId: wsB,
+              name: 'Recurring B',
+              prompt: 'Check B',
+              threadId: threadB,
+              monthlyUtc,
+            },
+          },
+        },
+        async (request) => ({ ...request, timestamp: createdAt })
+      );
+
+      const readSchedule = (id: string) =>
+        readRecurringSchedule(
+          coreDb.sqlite
+            .prepare('SELECT record_json FROM recurring_schedules WHERE id = ?')
+            .pluck()
+            .get(id) as string
+        );
+
+      const scheduleBBefore = readSchedule(autoB);
+      expect(readSchedule(autoA)).toMatchObject({ id: autoA, workspaceId: wsA });
+
+      // Update A's definition with expectedRevision 1 -> 2; stale expectedRevision 1 must refuse without touching A or B.
+      await admitCoreScheduler(
+        coreDb,
+        {
+          mode: 'definition',
+          workspaceId: wsA,
+          userId,
+          mutation: {
+            action: 'update',
+            id: autoA,
+            input: { expectedRevision: 1, status: 'paused' },
+          },
+        },
+        async (request) => ({ ...request, timestamp: '2026-10-20T00:01:00.000Z' })
+      );
+      expect(readSchedule(autoA)).toMatchObject({
+        id: autoA,
+        revision: 2,
+        status: 'paused',
+      });
+      await expect(
+        admitCoreScheduler(
+          coreDb,
+          {
+            mode: 'definition',
+            workspaceId: wsA,
+            userId,
+            mutation: {
+              action: 'update',
+              id: autoA,
+              input: { expectedRevision: 1, status: 'active' },
+            },
+          },
+          async (request) => ({ ...request, timestamp: '2026-10-20T00:02:00.000Z' })
+        )
+      ).rejects.toThrow();
+
+      // Adjacent Workspace B schedule remains bit-for-bit untouched.
+      expect(readSchedule(autoB)).toEqual(scheduleBBefore);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(coreDb);
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 });

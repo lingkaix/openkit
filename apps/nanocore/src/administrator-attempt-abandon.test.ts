@@ -836,6 +836,45 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         preparationInput: {},
       });
     },
+    enqueueOtherThreadInSameWorkspace(label: string) {
+      const otherThreadId = testEntityId('th', `kl-ws-other-thread-${label}`);
+      const otherTurnId = testEntityId('tu', `kl-ws-other-turn-${label}`);
+      const entry = createSchedulerAdmissionEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue-other-thread-${label}-${randomUUID()}`,
+        workspaceId,
+        threadId: otherThreadId,
+        turnId: otherTurnId,
+        inputRef: schedulerFixtureInput(workspaceId, otherTurnId, 'Different Thread in A.'),
+        triggerActor: actor,
+        requestedAgentId: pkg.agent.agentId,
+      });
+      return () => createSchedulerExecutionAttempt(coreDb, { entry, preparationInput: {} });
+    },
+    async enqueueAndClaimDisjointWorkspace() {
+      const disjoint = await store.createWorkspace('Disjoint Workspace B');
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId: disjoint.id,
+        ownerUserId: adminUserId,
+      });
+      const disjointThreadId = testEntityId('th', `kl-ws-disjoint-thread-${disjoint.id}`);
+      const disjointTurnId = testEntityId('tu', `kl-ws-disjoint-turn-${disjoint.id}`);
+      const entry = createSchedulerAdmissionEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue-disjoint-${randomUUID()}`,
+        workspaceId: disjoint.id,
+        threadId: disjointThreadId,
+        turnId: disjointTurnId,
+        inputRef: schedulerFixtureInput(disjoint.id, disjointTurnId, 'Disjoint Workspace B Turn.'),
+        triggerActor: actor,
+        requestedAgentId: pkg.agent.agentId,
+      });
+      return {
+        disjointWorkspaceId: disjoint.id,
+        claim: () => createSchedulerExecutionAttempt(coreDb, { entry, preparationInput: {} }),
+      };
+    },
     async post(
       input: unknown,
       init: {
@@ -1502,4 +1541,113 @@ describe('administration.attempt-abandon public route', () => {
     );
     expect(f.placeSuccessor().turnId).toBe(f.successorTurnId);
   });
+
+  it('S4P W3 — enforces KL-WS across repeated Boot, admits disjoint Workspace B when physical capacity is free, and governs waiver, replay and conflict for another Thread in A', async () => {
+    // Abandonment alone never proves physical capacity: without physical fence proof, abandonment refuses.
+    const unproved = await attemptAbandonmentFixture({ fence: false });
+    await expectRefusal(await unproved.postAdmin(), 409, 'recovery_required');
+    expect(unproved.auditEvents()).toHaveLength(0);
+
+    const f = await attemptAbandonmentFixture();
+    const placeOtherThreadA = f.enqueueOtherThreadInSameWorkspace('before-waiver');
+
+    // Inspect surviving scopes across interruption and repeated Boot; a different Thread in A is refused with placement-held.
+    for (let boot = 0; boot < 2; boot++) {
+      await f.reopen();
+      expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
+      expect(placeOtherThreadA).toThrow(
+        expect.objectContaining({
+          message: 'Execution placement has an unresolved writer.',
+          reason: 'placement-held',
+        })
+      );
+    }
+
+    // With physical capacity independently proved free, a fully disjoint Workspace B can claim on the same Host.
+    const disjointB = await f.enqueueAndClaimDisjointWorkspace();
+    const claimedB = disjointB.claim();
+    expect(claimedB).toMatchObject({ workspaceId: disjointB.disjointWorkspaceId, phase: 'open' });
+
+    // Foreign handoff ref refuses with no mutation.
+    const foreignHandoff = {
+      ...f.prestate.request,
+      scopes: f.prestate.request.scopes.map((scope) => ({
+        ...scope,
+        missingHandoffRefs: [
+          `workspace-step/v1:${disjointB.disjointWorkspaceId}:${f.prestate.serverExecutionId}:${f.prestate.evidenceStepId}`,
+        ],
+      })),
+    };
+    await expectRefusal(
+      await f.postAdmin(foreignHandoff, `${REQUEST_PREFIX}c1`),
+      409,
+      'recovery_required'
+    );
+
+    // Stale revision refuses with revision_conflict.
+    await expectRefusal(
+      await f.postAdmin(
+        { ...f.prestate.request, expectedRevision: f.prestate.expectedRevision + 1 },
+        `${REQUEST_PREFIX}c2`
+      ),
+      409,
+      'revision_conflict'
+    );
+
+    // Lost administrator authority refuses with 403 before mutation.
+    f.revokeAdministrator();
+    await expectRefusal(
+      await f.postAdmin(f.prestate.request, `${REQUEST_PREFIX}c3`),
+      403,
+      'workspace_access_denied'
+    );
+    const restoredAdmin = f.issueAdministrator(f.administrator.userId);
+    expect(restoredAdmin.tokenId).toBeDefined();
+    expect(f.auditEvents()).toHaveLength(0);
+    expect(placeOtherThreadA).toThrow('Execution placement has an unresolved writer.');
+
+    // Valid complete selection commits one Audit, immutable decision, and remaining refs while keeping surviving physical exclusions.
+    const first = await f.postAdmin(f.prestate.request, `${REQUEST_PREFIX}c4`);
+    expect(first.status, await first.clone().text()).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.remainingScopeRefs).toEqual(f.prestate.remainingScopeRefs);
+    expect(f.exclusions()).toEqual(f.prestate.remainingScopeRefs);
+    expect(f.auditEvents()).toHaveLength(1);
+    const decisionBefore = f.coreInvocation({
+      execution: firstBody.receipt.execution,
+      stepId: firstBody.receipt.stepId,
+    });
+
+    // Exact replay returns identical remainder and leaves Audit count and decision unchanged.
+    const exactReplay = await f.postAdmin(f.prestate.request, `${REQUEST_PREFIX}c4`);
+    expect(exactReplay.status).toBe(200);
+    expect(await exactReplay.json()).toEqual(firstBody);
+    expect(f.auditEvents()).toHaveLength(1);
+
+    // Changed-key-meaning replay on the same requestId conflicts without changing decision or remaining refs.
+    await expectRefusal(
+      await f.postAdmin(
+        { ...f.prestate.request, scopes: f.prestate.request.scopes.slice(1) },
+        `${REQUEST_PREFIX}c4`
+      ),
+      409,
+      'idempotency_key_conflict'
+    );
+    expect(
+      f.coreInvocation({
+        execution: firstBody.receipt.execution,
+        stepId: firstBody.receipt.stepId,
+      })
+    ).toEqual(decisionBefore);
+    expect(f.auditEvents()).toHaveLength(1);
+
+    // Surviving Volume/session exclusions still refuse conflicting claims, while the different Thread in A now claims cleanly.
+    expect(() => f.placeConflictSuccessor()).toThrow(
+      'Execution placement has an unresolved writer.'
+    );
+    expect(placeOtherThreadA()).toMatchObject({
+      workspaceId: f.prestate.workspaceId,
+      phase: 'open',
+    });
+  }, 90_000);
 });

@@ -1901,4 +1901,142 @@ describe('admitted NanoHost scheduler replacements', () => {
       reason: 'attempt-not-live',
     });
   });
+
+  it('S4P W5 — arbitrates cancel vs claim and requeue vs later pass with a single transition, typed loser and no partial journal', () => {
+    const coreDb = createMigratedCoreDb();
+    try {
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const triggerActor = {
+        kind: 'user' as const,
+        id: 'usr_00000000-0000-7000-8000-000000000001',
+      };
+      const attemptCount = (queueEntryId: string) =>
+        coreDb.sqlite
+          .prepare('SELECT COUNT(*) FROM scheduler_execution_attempts WHERE queue_entry_id = ?')
+          .pluck()
+          .get(queueEntryId) as number;
+      const journalCount = (turnId: string) =>
+        coreDb.sqlite
+          .prepare('SELECT COUNT(*) FROM control_executions WHERE work_id = ?')
+          .pluck()
+          .get(turnId) as number;
+
+      // 1. Cancel wins against claim: claim gets typed refusal, zero attempts and zero journal rows.
+      const turnCancelWins = testEntityId('tu', 's4p-w5-cancel-wins');
+      const cancelWins = createSchedulerAdmissionEntry(coreDb, {
+        backendId: 'nanohost',
+        triggerActor,
+        queueEntryId: 'queue_s4p_w5_cancel_wins',
+        workspaceId,
+        threadId: testEntityId('th', 's4p-w5-thread-1'),
+        turnId: turnCancelWins,
+        inputRef: fixtureSchedulerInput(workspaceId, turnCancelWins, 'Cancel before claim'),
+        requestedAgentId: 'agent_worker',
+        profileRef: null,
+        now: () => '2026-07-05T00:00:00.000Z',
+      });
+      expect(
+        cancelSchedulerAdmissionEntry(coreDb, {
+          queueEntryId: cancelWins.queueEntryId,
+          workspaceId,
+        })
+      ).toMatchObject({ queueEntryId: cancelWins.queueEntryId, status: 'cancelled' });
+      expect(() =>
+        attemptActionOwners.createSchedulerExecutionAttempt(coreDb, {
+          entry: cancelWins,
+          preparationInput: { admission: cancelWins },
+          now: () => '2026-07-05T00:00:01.000Z',
+        })
+      ).toThrow();
+      expect(requireSchedulerAdmissionEntry(coreDb, cancelWins.queueEntryId).status).toBe(
+        'cancelled'
+      );
+      expect(attemptCount(cancelWins.queueEntryId)).toBe(0);
+      expect(journalCount(turnCancelWins)).toBe(0);
+
+      // 2. Claim wins against cancel: cancel returns null/loser while the single claimed attempt stays open.
+      const turnClaimWins = testEntityId('tu', 's4p-w5-claim-wins');
+      const claimWins = createSchedulerAdmissionEntry(coreDb, {
+        backendId: 'nanohost',
+        triggerActor,
+        queueEntryId: 'queue_s4p_w5_claim_wins',
+        workspaceId,
+        threadId: testEntityId('th', 's4p-w5-thread-2'),
+        turnId: turnClaimWins,
+        inputRef: fixtureSchedulerInput(workspaceId, turnClaimWins, 'Claim before cancel'),
+        requestedAgentId: 'agent_worker',
+        profileRef: null,
+        now: () => '2026-07-05T00:00:02.000Z',
+      });
+      const firstAttempt = attemptActionOwners.createSchedulerExecutionAttempt(coreDb, {
+        entry: claimWins,
+        preparationInput: { admission: claimWins },
+        now: () => '2026-07-05T00:00:03.000Z',
+      });
+      expect(() =>
+        cancelSchedulerAdmissionEntry(coreDb, {
+          queueEntryId: claimWins.queueEntryId,
+          workspaceId,
+        })
+      ).toThrow('cannot be cancelled');
+      expect(() =>
+        attemptActionOwners.createSchedulerExecutionAttempt(coreDb, {
+          entry: claimWins,
+          preparationInput: { admission: claimWins },
+          now: () => '2026-07-05T00:00:04.000Z',
+        })
+      ).toThrow();
+      expect(requireSchedulerAdmissionEntry(coreDb, claimWins.queueEntryId).status).toBe(
+        'admitted'
+      );
+      expect(attemptCount(claimWins.queueEntryId)).toBe(1);
+      expect(journalCount(turnClaimWins)).toBe(1);
+
+      // 3. Requeue vs later pass: one no-effect requeue returns the entry to queued; a stale second
+      // requeue is a no-op/loser after the later pass claims a fresh attempt, leaving no partial journal.
+      const closed = attemptActionOwners.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+        attemptId: firstAttempt.attemptId,
+        noOutstandingEffects: true,
+        cause: 'worker-busy',
+        requeue: true,
+        now: () => '2026-07-05T00:00:05.000Z',
+      });
+      expect(closed.phase).toBe('closed');
+      expect(requireSchedulerAdmissionEntry(coreDb, claimWins.queueEntryId).status).toBe('queued');
+
+      const freshEntry = requireSchedulerAdmissionEntry(coreDb, claimWins.queueEntryId);
+      const secondAttempt = attemptActionOwners.createSchedulerExecutionAttempt(coreDb, {
+        entry: freshEntry,
+        preparationInput: { admission: freshEntry },
+        now: () => '2026-07-05T00:00:06.000Z',
+      });
+      expect(secondAttempt.attemptId).not.toBe(firstAttempt.attemptId);
+      expect(requireSchedulerAdmissionEntry(coreDb, claimWins.queueEntryId).status).toBe(
+        'admitted'
+      );
+
+      // Stale requeue replay on the already-closed first attempt must not bounce the new claim back to queued.
+      const staleRequeue = attemptActionOwners.closeSchedulerExecutionAttemptWithoutEffects(
+        coreDb,
+        {
+          attemptId: firstAttempt.attemptId,
+          noOutstandingEffects: true,
+          cause: 'stale-worker-busy',
+          requeue: true,
+          now: () => '2026-07-05T00:00:07.000Z',
+        }
+      );
+      expect(staleRequeue.phase).toBe('closed');
+      expect(requireSchedulerAdmissionEntry(coreDb, claimWins.queueEntryId).status).toBe(
+        'admitted'
+      );
+      expect(
+        attemptActionOwners.requireSchedulerExecutionAttempt(coreDb, secondAttempt.attemptId).phase
+      ).toBe('open');
+      expect(attemptCount(claimWins.queueEntryId)).toBe(2);
+      expect(journalCount(turnClaimWins)).toBe(2);
+    } finally {
+      coreDb.sqlite.close();
+    }
+  });
 });

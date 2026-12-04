@@ -505,6 +505,106 @@ describe('original native Worker restart before allocation', () => {
     f.assertNoEffects();
   });
 
+  it.fails('S4P W5 — reruns S1 HP16 unused Worker preparation anchor recovery, preserves handoff and clears checkpoint separately with zero Host effects', async () => {
+    const { getWorkerBackendSession, recordWorkerBackendSessionMaterializing } = await import(
+      './worker-backend-session-records.js'
+    );
+    const { createSchedulerAdmissionEntry } = await import('../scheduler-records.js');
+    const { openAdmittedTestNanoHost } = await import('../test-support/admitted-nanohost.js');
+    const { testEntityId } = await import('../test-support/entity-ids.js');
+    const { schedulerFixtureInput } = await import('../test-support/scheduler-admissions.js');
+    const { applyScopedMigrations } = await import('../storage/migrate.js');
+
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s4p-w5-hp16-'));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    ensureLocalUser(coreDb);
+    const store = createTestStore({ dataRoot });
+    const workspace = await store.createWorkspace('HP16 unused preparation anchor');
+    const workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
+    applyScopedMigrations(workspaceDb);
+    cleanup.push(async () => {
+      await shutdownControlStoreWorkerClient();
+      if (workspaceDb.sqlite.open) workspaceDb.sqlite.close();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: FIXTURE_LOCAL_USER_ID,
+      workspaceId: workspace.id,
+    });
+    const thread = await store.createThread(workspace.id, 'HP16 Thread');
+    const turnId = testEntityId('tu', 's4p-w5-hp16-turn');
+    const agentSessionId = testEntityId('as', 's4p-w5-hp16-session');
+    const snapshotId = `aepsnap_${turnId}_${agentSessionId}`;
+    const target = await recordTestNativeRuntimeTarget(coreDb);
+    await openAdmittedTestNanoHost(coreDb);
+
+    const entry = createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue_s4p_w5_hp16',
+      requestId: '0190f4c8-0000-7000-8000-000000000998',
+      requestedAgentId: 'agent_codex_host',
+      threadId: thread.id,
+      triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+      turnId,
+      inputRef: schedulerFixtureInput(workspace.id, turnId, 'HP16 pre-effect anchor'),
+      workspaceId: workspace.id,
+    });
+    const { recordTestExecutionAttempt } = await import('../test-support/execution-attempt.js');
+    const boundAttempt = recordTestExecutionAttempt(coreDb, {
+      entry,
+      agentSessionId,
+      inputRef: snapshotId,
+      bindingRef: 'sandbox-binding-hp16',
+    });
+
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      recordWorkerBackendSessionMaterializing(
+        coreDb,
+        {
+          attemptId: boundAttempt.attemptId,
+          backendLineage: { kind: 'reference', imageRef: 'registry.example/openkit:hp16' },
+          backendVersion: 'test',
+          identity: {
+            agentSessionId,
+            backendKind: 'openshell',
+            backendSessionId: `unused_${snapshotId}`,
+            deploymentId: target.deploymentId,
+            packageSnapshotId: snapshotId,
+            runtimeTargetId: target.targetId,
+            stagingDirectoryRef: `server/runtime/worker-backend-sessions/${snapshotId}`,
+            transientProviderInstanceId: null,
+          },
+          lineage: {
+            workspaceId: workspace.id,
+            threadId: thread.id,
+            turnId,
+          },
+          sandboxBindingRef: boundAttempt.bindingRef!,
+        },
+        {
+          owner: { sqlite },
+          attempt: boundAttempt,
+        }
+      );
+    });
+
+    // S1 HP16: an unused pre-effect materializing anchor (no mutating operation, no Host contact)
+    // retains pre-effect proof and retires cleanly through recovery without Host effects.
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        hasNanoHostAttemptPreEffectProof(coreDb, boundAttempt.attemptId, { sqlite })
+      )
+    ).toBe(true);
+
+    const sessionAfter = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, boundAttempt.attemptId)
+    );
+    expect(sessionAfter?.state).toBe('physical-cleaned');
+  }, 60_000);
+
   it.each([
     'unknown-materialize',
     'missing-release',

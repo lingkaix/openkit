@@ -4363,3 +4363,472 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
     }
   });
 });
+
+describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2', () => {
+  async function startW6Http2Host() {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w6-'));
+    const fixture = openNanoHostTestOwner();
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const target = { deploymentId: 's4p-w6', identityId: 's4p-w6', targetId: 's4p-w6' };
+    await fixture.transition({
+      kind: 'allocate',
+      ...target,
+      observedAt: new Date().toISOString(),
+    });
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: fixture.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let currentConnection: object | undefined;
+    let generation = 0;
+    const server = createHttp2Server((request, response) => {
+      const connection = readNanoHostPhysicalConnectionContext(request)!;
+      if (connection !== currentConnection) {
+        currentConnection = connection;
+        generation += 1;
+        authority.admit({
+          connectionGeneration: generation,
+          identityId: target.identityId,
+          physicalConnection: connection,
+        });
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+    const openClient = () => connectHttp2(`http://127.0.0.1:${address.port}`);
+    let client = openClient();
+    const postOn = async (conn: ReturnType<typeof connectHttp2>, path: string, body: unknown) => {
+      const stream = conn.request({
+        ':method': 'POST',
+        ':path': path,
+        'content-type': 'application/json',
+      });
+      const received = once(stream, 'response');
+      stream.end(JSON.stringify(body));
+      const [headers] = await received;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    const post = (path: string, body: unknown) => postOn(client, path, body);
+    const epoch = 'a'.repeat(64);
+    expect(
+      await post('/api/nanohost/transport/session/readiness', { physicalEpoch: epoch })
+    ).toEqual({ status: 204, body: '' });
+    return {
+      root,
+      fixture,
+      coreDb,
+      target,
+      authority,
+      dispatch,
+      epoch,
+      post,
+      postOn,
+      openClient,
+      getClient: () => client,
+      setClient: (next: ReturnType<typeof connectHttp2>) => {
+        client = next;
+      },
+      async close() {
+        client.destroy();
+        server.close();
+        await once(server, 'close');
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it.fails('registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '1'.padStart(64, 'a');
+      const reqB = '2'.padStart(64, 'b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+      let settledA = false;
+      let settledB = false;
+
+      const waitA = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqA,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedA.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledA = true;
+          return res;
+        });
+      const waitB = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqB,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedB.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-subject-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-subject-a', state: 'deleted' },
+      });
+      expect(settledA).toBe(true);
+      expect(settledB).toBe(false);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(0);
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-subject-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-subject-b', state: 'deleted' },
+      });
+      expect(settledB).toBe(true);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.fails('holds A result/ACK at the port while probing selection for distinct-subject B of the same operation kind without cross-resolution', async () => {
+    const h = await startW6Http2Host();
+    const holdA = Promise.withResolvers<void>();
+    const enteredA = Promise.withResolvers<void>();
+    try {
+      const reqA = '3'.padStart(64, 'a');
+      const reqB = '4'.padStart(64, 'b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+
+      const waitA = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqA,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedA.push(result);
+            enteredA.resolve();
+            await holdA.promise;
+          },
+        },
+      ]);
+      const replyA = h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+        requestId: reqA,
+        sandboxId: 'sandbox-held-a',
+        state: 'deleted',
+      });
+      await enteredA.promise;
+
+      const waitB = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedB.push(result);
+          },
+        },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-probe-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-probe-b', state: 'deleted' },
+      });
+      expect(consumedB).toHaveLength(1);
+
+      holdA.resolve();
+      expect(await replyA).toEqual({ status: 204, body: '' });
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-held-a', state: 'deleted' },
+      });
+      expect(consumedA).toHaveLength(1);
+    } finally {
+      holdA.resolve();
+      await h.close();
+    }
+  });
+
+  it('isolates sequential turnover A to B against late A result, changed duplicate, conflicting duplicate and exact result-only group cleanup', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '5'.padStart(64, 'a');
+      const reqB = '6'.padStart(64, 'b');
+      let consumerCallsA = 0;
+      let consumerCallsB = 0;
+
+      // 1. Sequential A: dispatch, poll, settle once, replay exact duplicate (no extra commit), refuse changed duplicate.
+      const effectA = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: reqA,
+        input: { sandboxId: 'sandbox-seq-a' },
+        consumeResult: async () => {
+          consumerCallsA += 1;
+        },
+      });
+      const pollA = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollA.status).toBe(200);
+      expect(JSON.parse(pollA.body)).toMatchObject({ requestId: reqA, sandboxId: 'sandbox-seq-a' });
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectA).toEqual({ sandboxId: 'sandbox-seq-a', state: 'deleted' });
+      expect(consumerCallsA).toBe(1);
+
+      // Exact duplicate ACK without re-consuming.
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(consumerCallsA).toBe(1);
+
+      // Changed duplicate for A is refused with 409.
+      const changedDupA = await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+        requestId: reqA,
+        sandboxId: 'sandbox-seq-a-forged',
+        state: 'deleted',
+      });
+      expect(changedDupA.status).toBe(409);
+
+      // 2. Turnover to B: deliver late A result while B is pending; B must not cross-resolve and settles once on B's own result.
+      let settledB = false;
+      const effectB = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          input: { sandboxId: 'sandbox-seq-b' },
+          consumeResult: async () => {
+            consumerCallsB += 1;
+          },
+        })
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+      const pollB = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollB.status).toBe(200);
+      expect(JSON.parse(pollB.body)).toMatchObject({ requestId: reqB, sandboxId: 'sandbox-seq-b' });
+
+      const lateAWhileBPending = await h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        }
+      );
+      expect([204, 400, 409]).toContain(lateAWhileBPending.status);
+      expect(settledB).toBe(false);
+      expect(consumerCallsA).toBe(1);
+      expect(consumerCallsB).toBe(0);
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-seq-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectB).toEqual({ sandboxId: 'sandbox-seq-b', state: 'deleted' });
+      expect(consumerCallsB).toBe(1);
+
+      // 3. Result-only group cleanup: registering a cleanup group and settling one member clears its exact group
+      // so a subsequent distinct expectation can register without collision.
+      const groupDelReq = '7'.padStart(64, 'c');
+      const groupCloseReq = '8'.padStart(64, 'c');
+      const groupWait = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: groupDelReq, originPhysicalEpoch: h.epoch },
+        { kind: 'bridge.close', requestId: groupCloseReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: groupDelReq,
+          sandboxId: 'sandbox-group-c',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await groupWait).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-group-c', state: 'deleted' },
+      });
+
+      const afterCleanupReq = '9'.padStart(64, 'd');
+      const afterCleanupWait = h.dispatch.expectResultOnly([
+        { kind: 'bridge.close', requestId: afterCleanupReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/bridge.close/result', {
+          requestId: afterCleanupReq,
+          bridgeSessionId: 'bridge-after-cleanup',
+          state: 'closed',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await afterCleanupWait).toMatchObject({ kind: 'bridge.close' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation', async () => {
+    const { NanoHostEffectNotEnqueuedError } = await import('./nanohost-session-dispatch.js');
+    const h = await startW6Http2Host();
+    try {
+      // 1. Hold the first-write callback, revoke launch authority before releasing -> zero bytes sent + NanoHostEffectNotEnqueuedError.
+      const revokedBeforeWriteId = '1'.padStart(64, 'e');
+      let launchAuthorized = true;
+      const enteredWrite = Promise.withResolvers<void>();
+      const releaseWrite = Promise.withResolvers<void>();
+      const revokedCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: revokedBeforeWriteId,
+          input: { sandboxId: 'sandbox-revoked-before-write' },
+          beforeDelivery: async () => {
+            enteredWrite.resolve();
+            await releaseWrite.promise;
+            return () => {
+              if (!launchAuthorized) {
+                throw new NanoHostEffectNotEnqueuedError(
+                  'Launch authority revoked before first wire write.'
+                );
+              }
+            };
+          },
+        })
+        .catch((error: unknown) => error);
+      const pollRevoked = h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      await enteredWrite.promise;
+      launchAuthorized = false;
+      releaseWrite.resolve();
+      const preWriteOutcome = await revokedCall;
+      expect(preWriteOutcome).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      const polledRevoked = await pollRevoked;
+      expect([204, 409]).toContain(polledRevoked.status);
+      expect(polledRevoked.body).not.toContain(revokedBeforeWriteId);
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+
+      // 2. Matching authority and deadline sends exactly once and settles cleanly.
+      const validId = '2'.padStart(64, 'e');
+      const validCall = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: validId,
+        input: { sandboxId: 'sandbox-valid-send' },
+        beforeDelivery: () => () => undefined,
+      });
+      const validPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(validPoll.status).toBe(200);
+      expect(JSON.parse(validPoll.body)).toMatchObject({
+        requestId: validId,
+        sandboxId: 'sandbox-valid-send',
+      });
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: validId,
+          sandboxId: 'sandbox-valid-send',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await validCall).toEqual({ sandboxId: 'sandbox-valid-send', state: 'deleted' });
+
+      // 3. Revocation AFTER possible send retains unknown/inspection (never claims not-enqueued).
+      const afterSendId = '3'.padStart(64, 'e');
+      const controller = new AbortController();
+      const afterSendCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: afterSendId,
+          input: { sandboxId: 'sandbox-revoked-after-send' },
+          signal: controller.signal,
+          beforeDelivery: () => () => {
+            controller.signal.throwIfAborted();
+          },
+        })
+        .catch((error: unknown) => error);
+      const afterSendPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(afterSendPoll.status).toBe(200);
+      controller.abort(new Error('Authority revoked after send'));
+      const afterSendOutcome = await afterSendCall;
+      expect(afterSendOutcome).toBeInstanceOf(Error);
+      expect(afterSendOutcome).not.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      expect((afterSendOutcome as Error).message).toContain('outcome requires inspection');
+      // Result-only reconciliation can still receive the actual post-send result without re-sending.
+      const reconciled = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: afterSendId, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: afterSendId,
+          sandboxId: 'sandbox-revoked-after-send',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await reconciled).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-revoked-after-send', state: 'deleted' },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+});
