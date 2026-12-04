@@ -10,6 +10,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { bindWorkspaceFetch } from '../screens/account/leave-scope';
 import {
   type ConnectionPosture,
   isBusyStatus,
@@ -58,6 +59,7 @@ export function getDefaultCoreClient(): CoreClient {
   if (!defaultClient) {
     defaultClient = createCoreClient({
       baseUrl: import.meta.env.VITE_CORE_BASE_URL ?? '',
+      fetch: bindWorkspaceFetch(globalThis.fetch.bind(globalThis)),
     });
   }
   return defaultClient;

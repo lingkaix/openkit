@@ -4,6 +4,12 @@ import { useCoreClient } from '../../app/core-client';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
+import {
+  haltWorkspaceReads,
+  resumeWorkspaceReads,
+  watchWorkspaceLeave,
+  workspaceQueryFilter,
+} from './leave-scope';
 import { accountAdmissionKey, myInvitationDecisionMutationKey, myInvitationsKey } from './session';
 
 /** One authorized Workspace summary returned by the protected account read. */
@@ -531,8 +537,13 @@ export function useSelfLeave() {
   >({
     retry: false,
     mutationFn: async (variables) => {
-      // Stop protected lists before membership changes. An in-flight workspace.list
-      // rechecks admission after leave and otherwise finishes as a 403.
+      // Every read scoped to this Workspace stops before membership changes.
+      // Discovery lists are included because they recheck admission and otherwise finish as a 403.
+      watchWorkspaceLeave(queryClient);
+      const scoped = workspaceQueryFilter(variables.workspaceId);
+      const cancelled = queryClient.cancelQueries(scoped);
+      haltWorkspaceReads(variables.workspaceId);
+      await cancelled;
       await queryClient.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
       await queryClient.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
       try {
@@ -541,10 +552,24 @@ export function useSelfLeave() {
           expectedRevision: variables.expectedRevision,
         });
       } catch (error) {
-        throw safeSharingFailure(error);
+        const failure = safeSharingFailure(error);
+        const departed =
+          failure.resource === 'membership' &&
+          (failure.current as AccountWorkspaceMember | undefined)?.status === 'removed';
+        if (departed) queryClient.removeQueries(scoped);
+        else {
+          resumeWorkspaceReads(variables.workspaceId);
+          void queryClient.invalidateQueries(scoped);
+          void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+          void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
+        }
+        throw failure;
       }
     },
-    onSuccess: ({ member }) => settleMembership(member),
+    onSuccess: ({ member }) => {
+      queryClient.removeQueries(workspaceQueryFilter(member.workspaceId));
+      settleMembership(member);
+    },
     onError: (error) => {
       if (error.resource === 'membership' && error.current) {
         settleMembership(error.current as AccountWorkspaceMember);

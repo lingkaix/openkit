@@ -39,11 +39,13 @@ import {
  */
 export function TimelineToasts() {
   const workspaceId = useCurrentWorkspaceId();
-  const attention = useHumanAttention(workspaceId);
+  const location = useLocation();
+  const inSettings =
+    location.pathname === '/workspace' || location.pathname.startsWith('/settings');
+  const attention = useHumanAttention(inSettings ? null : workspaceId);
   // A thread name is only needed once a row exists.
   const audience = useThreadAudience((attention.data?.length ?? 0) > 0 ? [workspaceId] : []);
   const phone = !usePersistentNavigation();
-  const location = useLocation();
   const navigate = useNavigate();
   const audienceRef = useRef(audience);
   audienceRef.current = audience;
