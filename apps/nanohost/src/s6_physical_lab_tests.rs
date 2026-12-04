@@ -28,11 +28,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use openshell_sdk::raw::proto::{FilesystemPolicy, LandlockPolicy, ProcessPolicy, SandboxPolicy};
 use openshell_sdk::{EdgeAuthInterceptor, OpenShellClient, SandboxSpec};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
-use super::{SECOND_SBXI, VECTOR_NH_NAME, v1_address_for};
-use crate::epoch_coordinator::{EpochCoordinator, WriterAbsenceProof};
+use super::{
+    GatewayFaultConfig, S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for,
+    delete_command_for, run_scripted_host_session_with_timeout, start_stock_gateway_peer,
+    v1_address_for,
+};
+use crate::epoch_coordinator::EpochCoordinator;
 use crate::epoch_evidence::EpochEvidenceWriter;
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
@@ -795,6 +800,20 @@ enabled = false
     fn register_mount(&mut self, path: PathBuf) {
         self.extra_mounts.push(path);
     }
+
+    fn make_docker_wrapper(&self, filename: &str) -> PathBuf {
+        let wrapper = self.trial.join(filename);
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
+                self.private_sock.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
+    }
 }
 
 impl Drop for S0LabEnv {
@@ -1062,7 +1081,7 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                 lab.start_gateway("gateway-w2", &sock, &db, 17671);
                 let sdk = lab.connect_sdk(17671).await;
 
-                let name_a = "sandbox-one";
+                let name_a = VECTOR_NH_NAME;
                 let name_b = v1_address_for(SECOND_SBXI);
                 let ws_a = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-a/volumes/workspace");
                 let ws_b = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-b/volumes/workspace");
@@ -1094,18 +1113,7 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                 let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
                 coordinator.fixture_invalidation_reports(&coord_root);
                 coordinator.fixture_gateway(sdk.clone());
-                // Point shipping DockerImageBackend probe to the real private lab dockerd.
-                let docker_wrapper = lab.trial.join("docker-w2.sh");
-                fs::write(
-                    &docker_wrapper,
-                    format!(
-                        "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
-                        lab.private_sock.display()
-                    ),
-                )
-                .unwrap();
-                fs::set_permissions(&docker_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-                coordinator.fixture_image_probe(docker_wrapper);
+                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w2.sh"));
 
                 let create_req = LifecycleEffectRequest::new(
                     "w2-create-a",
@@ -1127,8 +1135,36 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                     )
                     .expect("subject A must start in isolated S0 lab");
 
-                // Stop A via shipping EpochCoordinator while sibling B is live and performing I/O.
-                let stop_res = coordinator.delete_sandbox(name_a, Duration::from_secs(60));
+                // Stop A through the shipping NanoHost `sandbox.delete` outer-session route while
+                // sibling B is live and performing real container I/O.
+                let delete_cmd = delete_command_for(&create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    name_a,
+                    1,
+                    "storage-one",
+                    2,
+                ));
+                let session_root = S6Root::new("w2-lab-delete");
+                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
+                    &session_root,
+                    coordinator,
+                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                    1,
+                    Duration::from_secs(60),
+                )
+                .await;
+                let live_a_after = lab.docker_cids_for(name_a);
+                let stop_exact = outcome.is_ok()
+                    && results.len() == 1
+                    && results[0].1.get("state").and_then(Value::as_str) == Some("deleted")
+                    && results[0]
+                        .1
+                        .get("proofKind")
+                        .or_else(|| results[0].1.pointer("/proof/kind"))
+                        .and_then(Value::as_str)
+                        == Some("exact")
+                    && live_a_after.is_empty();
                 // Verify sibling B can still execute real I/O inside its container.
                 let mut out = Vec::new();
                 let exec_b = client_b
@@ -1145,14 +1181,20 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                         1024,
                     )
                     .await;
+                if !live_a_after.is_empty() {
+                    let _ = sdk
+                        .delete_sandbox(name_a, openshell_sdk::DeleteOptions::default())
+                        .await;
+                }
                 assert!(
                     exec_b.is_ok() && String::from_utf8_lossy(&out).contains("sibling-alive"),
                     "sibling B real I/O must continue"
                 );
-                // S6 W2 deciding check: stopping A must succeed WITHOUT failing/fencing due to sibling B!
+                // S6 W2 deciding check: stopping A via shipping Host must succeed with exact proof
+                // WITHOUT failing/fencing due to sibling B!
                 assert!(
-                    stop_res.is_ok(),
-                    "S6 W2: shipping Host stop of A must succeed with live sibling B instead of failing daemon-wide prove_empty_containers, got {stop_res:?}"
+                    stop_exact,
+                    "S6 W2: shipping Host stop of A must succeed with live sibling B instead of failing daemon-wide prove_empty_containers, got outcome={outcome:?} results={results:?} live_a_after={live_a_after:?}"
                 );
             });
         },
@@ -1189,12 +1231,10 @@ fn w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival() {
                 let ws_a = lab.trial.join("ws-w4");
                 fs::create_dir_all(&ws_a).unwrap();
                 fs::set_permissions(&ws_a, fs::Permissions::from_mode(0o777)).unwrap();
-                let mut client = NanoHostOpenShellClient::new("w4".into(), PathBuf::new());
-                client.fixture_client(sdk.clone());
 
                 // Submit stock CreateSandbox directly via SDK (returns Creating while provisioning is async)
                 // so the container create is held in flight at the Docker boundary.
-                let created = sdk
+                let _created = sdk
                     .create_sandbox(s6_lab_spec(VECTOR_NH_NAME))
                     .await
                     .expect("stock Gateway CreateSandbox returns Creating while Docker create is held");
@@ -1204,30 +1244,59 @@ fn w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival() {
                     "delayed provisioning must have zero containers before release"
                 );
 
-                // Issue shipping Host delete_sandbox while container create is held in flight!
-                let stop_res = client
-                    .delete_sandbox(VECTOR_NH_NAME, Some(&created.id), Duration::from_secs(15))
-                    .await;
+                // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route
+                // while Docker container creation is held in flight.
+                let coord_root = lab.trial.join("coord-w4");
+                fs::create_dir_all(&coord_root).unwrap();
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
+                coordinator.fixture_invalidation_reports(&coord_root);
+                coordinator.fixture_gateway(sdk.clone());
+                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w4.sh"));
+                let delete_cmd = delete_command_for(&create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                ));
+                let session_root = S6Root::new("w4-lab-delete");
+                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
+                    &session_root,
+                    coordinator,
+                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                    1,
+                    Duration::from_secs(30),
+                )
+                .await;
+                let reported_deleted = outcome.is_ok()
+                    && results
+                        .first()
+                        .is_some_and(|(_, body)| {
+                            body.get("state").and_then(Value::as_str) == Some("deleted")
+                        });
                 // Now release the delayed Docker container create and check whether late containers materialized!
                 proxy.release_hold();
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 // Restart Gateway under what must be closed ingress and verify zero revival.
                 lab.stop_named_child("gateway-w4");
                 lab.start_gateway("gateway-w4-restarted", &proxy_sock, &db, 17672);
-                let _sdk2 = lab.connect_sdk(17672).await;
+                let sdk2 = lab.connect_sdk(17672).await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
+                // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
+                if !leaked_cids.is_empty() {
+                    let _ = sdk2
+                        .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
+                        .await;
+                }
 
                 // S6 W4 deciding check: shipping Host must wait for in-flight join, block late
-                // container creation under closed ingress, and never return Ok while late containers
-                // appear or revive after Gateway restart!
+                // container creation under closed ingress, and never return Stopped while provisioning
+                // is held in flight or late containers appear/revive after Gateway restart!
                 assert!(
-                    !(stop_res.is_ok() && !leaked_cids.is_empty()),
-                    "S6 W4: shipping Host returned Ok(deleted) during delayed provisioning without closing ingress/joining in-flight Docker create; leaked/revived containers={leaked_cids:?}"
-                );
-                assert!(
-                    stop_res.is_err(),
-                    "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped"
+                    outcome.is_ok() && !reported_deleted && leaked_cids.is_empty(),
+                    "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped (outcome={outcome:?}, results={results:?}, leaked_cids={leaked_cids:?})"
                 );
             });
         },
@@ -1268,7 +1337,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                 let withdrawn = ungated.join("withdrawn-src");
                 fs::rename(&src, &withdrawn).unwrap();
                 assert!(!src.exists());
-                // Now exercise actual shipping Host PersistentVolumeStore + NanoHostOpenShellClient
+                // Now exercise actual shipping Host EpochCoordinator + PersistentVolumeStore
                 // under the lab's private `/var/lib/openkit/nanohost-work` root.
                 let vol_root = PathBuf::from("/var/lib/openkit/nanohost-work");
                 let store = test_store(&vol_root);
@@ -1277,20 +1346,30 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                 fs::set_permissions(&vol_dir, fs::Permissions::from_mode(0o777)).unwrap();
                 fs::write(vol_dir.join("sentinel.txt"), b"s6-w5-sentinel-bytes").unwrap();
 
-                let mut client = NanoHostOpenShellClient::new("w5".into(), PathBuf::new());
-                client.fixture_client(sdk.clone());
-                let sb = client
-                    .create_sandbox(
-                        s6_lab_spec(VECTOR_NH_NAME),
-                        s6_lab_policy(),
-                        "w5-create",
-                        &[StorageMount {
+                let coord_root = lab.trial.join("coord-w5");
+                fs::create_dir_all(&coord_root).unwrap();
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
+                coordinator.fixture_invalidation_reports(&coord_root);
+                coordinator.fixture_gateway(sdk.clone());
+                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w5.sh"));
+                let create_req = LifecycleEffectRequest::new(
+                    "w5-create",
+                    "w5-lease",
+                    VECTOR_NH_NAME,
+                    LifecycleEffectKind::CreateSandbox,
+                );
+                let _sb = coordinator
+                    .execute_lifecycle_effect(
+                        &create_req,
+                        Some(s6_lab_spec(VECTOR_NH_NAME)),
+                        Some(s6_lab_policy()),
+                        vec![StorageMount {
                             source: vol_dir.clone(),
                             target: "/workspace".into(),
                             credential: None,
                         }],
+                        None,
                     )
-                    .await
                     .expect("W5 sandbox create");
                 let cids = lab.docker_cids_for(VECTOR_NH_NAME);
                 assert!(!cids.is_empty(), "W5 must materialize real containers in lab cgroup");
@@ -1305,9 +1384,29 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                             .get(5)
                             .is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
                 });
-                let _ = client
-                    .delete_sandbox(VECTOR_NH_NAME, Some(&sb.id), Duration::from_secs(30))
-                    .await;
+                // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route.
+                let delete_cmd = delete_command_for(&create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                ));
+                let session_root = S6Root::new("w5-lab-delete");
+                let _ = run_scripted_host_session_with_timeout(
+                    &session_root,
+                    coordinator,
+                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                    1,
+                    Duration::from_secs(60),
+                )
+                .await;
+                if !lab.docker_cids_for(VECTOR_NH_NAME).is_empty() {
+                    let _ = sdk
+                        .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
+                        .await;
+                }
                 assert!(
                     has_ro_projection_parent,
                     "S6 W5: shipping Host must project Volume and carrier sources under an MS_RDONLY projection parent before kill (S0 Q4)"
@@ -1329,67 +1428,111 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
         "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
         false,
         |lab| {
-            let vol_root = lab.trial.join("volumes-w6");
-            let mut store = test_store(&vol_root);
-            let (_assoc, vol_dir) = stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
-            fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
-
-            // Create a real bind mount of the subject Volume projection and keep an open directory fd
-            // on it so `umount` fails with EBUSY in the daemon mount namespace.
-            let proj = PathBuf::from("/run/s6-w6-proj");
-            fs::create_dir_all(&proj).unwrap();
-            run_checked(
-                Command::new("mount").args([
-                    "--bind",
-                    vol_dir.to_str().unwrap(),
-                    proj.to_str().unwrap(),
-                ]),
-                "bind w6 projection",
-            );
-            lab.register_mount(proj.clone());
-            let busy_holder = File::open(&proj).expect("hold busy fd on mount");
-            let busy_umount = Command::new("umount").arg(&proj).status().unwrap();
-            assert!(
-                !busy_umount.success(),
-                "control: mount must be EBUSY while fd is held"
-            );
-
-            // Shipping store release_writer ignores busy projection mounts and detaches immediately!
-            let release_during_busy =
-                store.release_writer(&WriterAbsenceProof::fixture(Some(VECTOR_NH_NAME)));
-            drop(busy_holder);
-            run_checked(Command::new("umount").arg(&proj), "unmount w6 projection");
-
-            // S6 W6 deciding check: while a projection mount for G=1 is EBUSY, stop must stay
-            // pending and MUST NOT detach the physical writer!
-            assert!(
-                release_during_busy.is_err(),
-                "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending"
-            );
-
-            // Once unmounted, verify G+1 successor reuse preserves sentinel bytes.
-            let addr_b = v1_address_for(SECOND_SBXI);
-            let layout = stored_layout();
-            store
-                .attach(
-                    &addr_b,
-                    &StorageAttachmentRequest {
-                        storage_ref: "storage-w6".into(),
-                        scope_digest: format!("sha256:{}", "b".repeat(64)),
-                        attachment_generation: 2,
-                        layout_digest: layout.layout_digest(),
-                        targets: vec![StorageTargetBinding {
-                            target: "/workspace".into(),
-                            volume_ref: "storage-w6-volume".into(),
-                        }],
-                    },
-                    &layout,
-                )
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
                 .unwrap();
-            assert_eq!(
-                fs::read(vol_dir.join("sentinel.txt")).unwrap(),
-                b"w6-physical-sentinel"
-            );
+            rt.block_on(async {
+                let coord_root = lab.trial.join("coord-w6");
+                fs::create_dir_all(&coord_root).unwrap();
+                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
+                coordinator.fixture_invalidation_reports(&coord_root);
+                coordinator.fixture_image_probe("/usr/bin/true".into());
+                coordinator.fixture_storage_layout = Some(stored_layout());
+                let (sdk, _gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
+                coordinator.fixture_gateway(sdk);
+
+                let vol_root = coord_root.join("volumes");
+                let mut store = test_store(&vol_root);
+                let (_assoc, vol_dir) =
+                    stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
+                fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
+
+                // Create a real bind mount of the subject Volume projection under the Epoch's
+                // projection path and keep an open directory fd on it so `umount` fails with EBUSY.
+                let proj = coord_root
+                    .join("epoch/sources")
+                    .join(VECTOR_NH_NAME)
+                    .join("0");
+                fs::create_dir_all(&proj).unwrap();
+                run_checked(
+                    Command::new("mount").args([
+                        "--bind",
+                        vol_dir.to_str().unwrap(),
+                        proj.to_str().unwrap(),
+                    ]),
+                    "bind w6 projection",
+                );
+                lab.register_mount(proj.clone());
+                let busy_holder = File::open(&proj).expect("hold busy fd on mount");
+                let busy_umount = Command::new("umount").arg(&proj).status().unwrap();
+                assert!(
+                    !busy_umount.success(),
+                    "control: mount must be EBUSY while fd is held"
+                );
+
+                // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route
+                // (never fabricating a synthetic WriterAbsenceProof directly to PersistentVolumeStore).
+                let create_cmd = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-w6",
+                    1,
+                );
+                let delete_cmd = delete_command_for(&create_cmd);
+                let session_root = S6Root::new("w6-lab-delete");
+                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
+                    &session_root,
+                    coordinator,
+                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                    1,
+                    Duration::from_secs(30),
+                )
+                .await;
+                let inspected_during_busy = test_store(&vol_root).inspect("storage-w6", 1);
+
+                drop(busy_holder);
+                run_checked(Command::new("umount").arg(&proj), "unmount w6 projection");
+
+                // S6 W6 deciding check: while a projection mount for G=1 is EBUSY, shipping Host
+                // stop must return StopPending and MUST NOT detach the physical writer!
+                let held_stop_pending = outcome.is_ok()
+                    && results.first().is_some_and(|(_, body)| {
+                        body.get("state").and_then(Value::as_str) == Some("stop-pending")
+                    })
+                    && inspected_during_busy["state"] == "attached";
+                assert!(
+                    held_stop_pending,
+                    "S6 W6: shipping Host detached physical writer while projection mount was EBUSY instead of holding StopPending (outcome={outcome:?}, results={results:?}, inspected={inspected_during_busy})"
+                );
+
+                // Once unmounted, verify G+1 successor reuse preserves sentinel bytes.
+                let addr_b = v1_address_for(SECOND_SBXI);
+                let layout = stored_layout();
+                store
+                    .attach(
+                        &addr_b,
+                        &StorageAttachmentRequest {
+                            storage_ref: "storage-w6".into(),
+                            scope_digest: format!("sha256:{}", "b".repeat(64)),
+                            attachment_generation: 2,
+                            layout_digest: layout.layout_digest(),
+                            targets: vec![StorageTargetBinding {
+                                target: "/workspace".into(),
+                                volume_ref: "storage-w6-volume".into(),
+                            }],
+                        },
+                        &layout,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fs::read(vol_dir.join("sentinel.txt")).unwrap(),
+                    b"w6-physical-sentinel"
+                );
+            });
         },
     );
 }
@@ -1426,20 +1569,20 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 let create_req = LifecycleEffectRequest::new(
                     "w7-create",
                     "w7-lease",
-                    "sandbox-one",
+                    VECTOR_NH_NAME,
                     LifecycleEffectKind::CreateSandbox,
                 );
                 let _created = worker1
                     .execute_lifecycle_effect(
                         &create_req,
-                        Some(s6_lab_spec("sandbox-one")),
+                        Some(s6_lab_spec(VECTOR_NH_NAME)),
                         Some(s6_lab_policy()),
                         vec![],
                         None,
                     )
                     .expect("W7 create");
                 assert!(
-                    !lab.docker_cids_for("sandbox-one").is_empty(),
+                    !lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
                     "W7 target must be live before stop-worker crash"
                 );
                 // Simulate stop-worker crash: drop worker1 without stopping the Sandbox or restarting
@@ -1452,30 +1595,53 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 let (mut worker2, _) = EpochCoordinator::collection_fixture(&coord_root2);
                 worker2.fixture_invalidation_reports(&coord_root2);
                 worker2.fixture_gateway(sdk.clone());
-                let docker_wrapper = lab.trial.join("docker-w7.sh");
-                fs::write(
-                    &docker_wrapper,
-                    format!(
-                        "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
-                        lab.private_sock.display()
-                    ),
-                )
-                .unwrap();
-                fs::set_permissions(&docker_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-                worker2.fixture_image_probe(docker_wrapper);
+                worker2.fixture_image_probe(lab.make_docker_wrapper("docker-w7.sh"));
 
-                // Replay stop twice from worker2 with empty process-local `current_sandbox`.
-                let replay1 = worker2.delete_sandbox("sandbox-one", Duration::from_secs(30));
-                let replay2 = worker2.delete_sandbox("sandbox-one", Duration::from_secs(30));
-                // Clean up container via SDK if shipping Host failed so lab teardown stays spotless.
-                if !lab.docker_cids_for("sandbox-one").is_empty() {
+                // Replay stop twice from worker2 (empty process-local `current_sandbox`) through
+                // the shipping NanoHost `sandbox.delete` outer-session route.
+                let delete_cmd = delete_command_for(&create_command_for(
+                    &worker2,
+                    VECTOR_SBXI,
+                    VECTOR_NH_NAME,
+                    1,
+                    "storage-one",
+                    2,
+                ));
+                let session_root = S6Root::new("w7-lab-replay");
+                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
+                    &session_root,
+                    worker2,
+                    vec![
+                        (
+                            "/api/nanohost/transport/effects/sandbox.delete",
+                            delete_cmd.clone(),
+                        ),
+                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd),
+                    ],
+                    2,
+                    Duration::from_secs(60),
+                )
+                .await;
+                let live_after = lab.docker_cids_for(VECTOR_NH_NAME);
+                let both_exact = outcome.is_ok()
+                    && results.len() == 2
+                    && results.iter().all(|(_, body)| {
+                        body.get("state").and_then(Value::as_str) == Some("deleted")
+                            && body
+                                .get("proofKind")
+                                .or_else(|| body.pointer("/proof/kind"))
+                                .and_then(Value::as_str)
+                                == Some("exact")
+                    });
+                // Clean up container via SDK if shipping Host left it live so lab teardown stays spotless.
+                if !live_after.is_empty() {
                     let _ = sdk
-                        .delete_sandbox("sandbox-one", openshell_sdk::DeleteOptions::default())
+                        .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
                         .await;
                 }
                 assert!(
-                    replay1.is_ok() && replay2.is_ok(),
-                    "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts and return Stopped(exact) across double replay, got replay1={replay1:?} replay2={replay2:?}"
+                    both_exact && live_after.is_empty(),
+                    "S6 W7: fresh same-Epoch stop worker with zero prior memory must reconstruct outside facts and return Stopped(exact) across double replay with zero live containers, got outcome={outcome:?} results={results:?} live_after={live_after:?}"
                 );
             });
         },
@@ -1555,9 +1721,10 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
             );
             lab.register_mount(residual_carrier.clone());
 
-            // Shipping `start_barrier` passes because it never checks daemon mountinfo for residual
-            // carrier mounts! And `prepare_epoch_rebuild` tries to remove prior roots without first
-            // proving carrier mounts unmounted.
+            // Run BOTH halves of the shipping startup barrier: cgroup predecessor check and
+            // root rebuild preparation. While a residual carrier tmpfs mount remains live, the
+            // startup barrier must refuse readiness BEFORE writing the rebuild marker or removing
+            // prior Epoch roots.
             let barrier_with_residual_carrier =
                 crate::start_barrier::require_previous_failure_group_gone(
                     &fake_cgroup_root,
@@ -1573,6 +1740,9 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
                 &mut evidence,
                 SystemTime::now(),
             );
+            let marker_created_before_refusal = marker.exists();
+            let prior_state_removed_before_refusal = !state_root.join("epoch-e1").is_dir();
+
             // Clean up our scratch cgroup dirs and residual carrier tmpfs before asserting.
             run_checked(
                 Command::new("umount").arg(&residual_carrier),
@@ -1582,11 +1752,16 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
             let _ = fs::remove_dir(&service);
             let _ = fs::remove_dir(&slice);
 
-            // S6 W8 deciding check: shipping startup barrier MUST refuse readiness while a residual
-            // carrier tmpfs mount remains live in the daemon mount namespace!
+            // S6 W8 deciding check: the full shipping startup barrier (cgroup check +
+            // prepare_epoch_rebuild) MUST refuse readiness while a residual carrier tmpfs mount
+            // remains live in the daemon mount namespace, BEFORE mutating marker or prior roots!
+            let barrier_refused_before_mutation = barrier_with_residual_carrier.is_err()
+                || (rebuild_with_residual_carrier.is_err()
+                    && !marker_created_before_refusal
+                    && !prior_state_removed_before_refusal);
             assert!(
-                barrier_with_residual_carrier.is_err(),
-                "S6 W8: startup barrier must refuse readiness when a residual carrier tmpfs mount remains live in the daemon mount namespace (barrier={barrier_with_residual_carrier:?}, rebuild={rebuild_with_residual_carrier:?})"
+                barrier_refused_before_mutation,
+                "S6 W8: startup barrier must refuse readiness when a residual carrier tmpfs mount remains live in the daemon mount namespace (barrier={barrier_with_residual_carrier:?}, rebuild={rebuild_with_residual_carrier:?}, marker_created={marker_created_before_refusal}, prior_state_removed={prior_state_removed_before_refusal})"
             );
         },
     );

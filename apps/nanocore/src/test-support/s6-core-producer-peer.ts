@@ -230,11 +230,24 @@ const dispatch: typeof rawDispatch = {
     }
     if (req.kind === 'sandbox.create' && !capturedCreatePayload && req.input) {
       capturedCreatePayload = { ...req.input, requestId: req.requestId };
-      setTimeout(() => {
-        if (!reported && capturedCreatePayload) {
-          void emitObservation(null);
-        }
-      }, 200);
+      process.stdout.write(
+        `${JSON.stringify({
+          event: 'create-enqueued',
+          sandboxId: req.input.sandboxId,
+          storage: req.input.storage,
+        })}\n`
+      );
+      return new Promise<string>((resolve) => {
+        let buf = '';
+        const onData = (chunk: Buffer | string) => {
+          buf += chunk.toString();
+          if (buf.includes('\n')) {
+            process.stdin.off('data', onData);
+            resolve(buf);
+          }
+        };
+        process.stdin.on('data', onData);
+      }).then(() => rawDispatch.effect(requestOrConnection as never, carried as never));
     }
     return rawDispatch.effect(requestOrConnection as never, carried as never);
   },
