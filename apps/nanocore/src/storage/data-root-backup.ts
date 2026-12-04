@@ -37,6 +37,7 @@ import {
   acquireDataRootLock,
   type DataRootLock,
   dataRootLockPath,
+  rebindDataRootLock,
   releaseReplacedDataRootLock,
   retainDataRootLock,
 } from '../bootstrap/lock.js';
@@ -576,6 +577,7 @@ export async function restoreDataRootBackup(
         predecessor = 'moved';
       }
       renameSync(stagingRoot, input.dataRoot);
+      if (publicationLock) rebindDataRootLock(publicationLock, input.dataRoot);
     } catch (error) {
       // A failed rename sync leaves both trees for stopped recovery.
       if (predecessor === 'unacknowledged') throw error;

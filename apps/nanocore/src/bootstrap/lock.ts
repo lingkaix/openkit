@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { readCanonicalTextFile } from '@openkit/storage';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 
@@ -40,10 +40,18 @@ export interface DataRootLock {
 }
 
 const liveDataRootLocks = new WeakMap<DataRootLock, (path: string) => (() => void) | null>();
+const dataRootLockRebinds = new WeakMap<DataRootLock, (dataRoot: string) => void>();
 
 /** Keeps this exact acquired root locked until a trusted storage operation has settled. */
 export function retainDataRootLock(lock: DataRootLock, dataRoot: string): (() => void) | null {
   return liveDataRootLocks.get(lock)?.(dataRootLockPath(dataRoot)) ?? null;
+}
+
+/** Rebinds holder-metadata paths after a trusted operation renames the locked data root. */
+export function rebindDataRootLock(lock: DataRootLock, dataRoot: string): void {
+  const rebind = dataRootLockRebinds.get(lock);
+  if (!rebind) throw new Error('Data Root lock is not active.');
+  rebind(dataRoot);
 }
 
 /** Durable-safe summary of one data-root lock acquisition. */
@@ -101,7 +109,7 @@ export function dataRootLockPath(dataRoot: string): string {
  * @returns Lock handle retained until orderly shutdown.
  */
 export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput): DataRootLock {
-  const lockPath = dataRootLockPath(dataRoot);
+  let lockPath = dataRootLockPath(dataRoot);
   const fd = openSync(dirname(lockPath), 'r');
   try {
     // Lock the existing runtime directory; metadata can keep its stopped-server lifecycle.
@@ -133,12 +141,16 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
       createdAt: now(),
       updatedAt: now(),
     };
-    const recordPath = join(descriptorDirectoryPath(fd), LOCK_FILE_NAME);
-    writeLockRecord(recordPath, record);
+    if (!sameDirectoryInode(fd, dirname(lockPath))) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
+    writeLockRecord(lockPath, record);
 
     const heartbeat = setInterval(() => {
       try {
-        writeLockRecord(recordPath, { ...record, updatedAt: now() });
+        if (sameDirectoryInode(fd, dirname(lockPath))) {
+          writeLockRecord(lockPath, { ...record, updatedAt: now() });
+        }
       } catch (error) {
         // Kernel ownership stays held; the last record simply ages for the next acquirer.
         clearInterval(heartbeat);
@@ -151,11 +163,12 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     const close = () => {
       clearInterval(heartbeat);
       try {
-        const lockPath = recordPath;
-        const entry = lstatSync(lockPath, { throwIfNoEntry: false });
-        const current = entry ? readLockRecord(lockPath) : null;
-        if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
-          unlinkSync(lockPath);
+        if (sameDirectoryInode(fd, dirname(lockPath))) {
+          const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+          const current = entry ? readLockRecord(lockPath) : null;
+          if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
+            unlinkSync(lockPath);
+          }
         }
       } finally {
         closeSync(fd);
@@ -167,11 +180,14 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
         lockPath,
         staleHolder,
       },
-      path: lockPath,
+      get path() {
+        return lockPath;
+      },
       release() {
         if (releasing) return;
         releasing = true;
         liveDataRootLocks.delete(lock);
+        dataRootLockRebinds.delete(lock);
         if (retained === 0) close();
       },
     };
@@ -184,6 +200,13 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
         released = true;
         if (--retained === 0 && releasing) close();
       };
+    });
+    dataRootLockRebinds.set(lock, (nextDataRoot) => {
+      const nextLockPath = dataRootLockPath(nextDataRoot);
+      if (!sameDirectoryInode(fd, dirname(nextLockPath))) {
+        throw new Error('Data Root lock does not own the rebound runtime directory.');
+      }
+      lockPath = nextLockPath;
     });
     return lock;
   } catch (error) {
@@ -222,23 +245,6 @@ function sameDirectoryInode(fd: number, path: string): boolean {
   const locked = fstatSync(fd, { bigint: true });
   const live = statDirectoryIfPresent(path);
   return live?.isDirectory() === true && live.dev === locked.dev && live.ino === locked.ino;
-}
-
-/** Returns a kernel descriptor path for the open directory, independent of later renames. */
-function descriptorDirectoryPath(fd: number): string {
-  const expected = fstatSync(fd, { bigint: true });
-  for (const root of ['/proc/self/fd', '/dev/fd']) {
-    const path = join(root, String(fd));
-    try {
-      const actual = statSync(path, { bigint: true });
-      if (actual.isDirectory() && actual.dev === expected.dev && actual.ino === expected.ino) {
-        return path;
-      }
-    } catch {
-      /* Another supported descriptor namespace can still provide the primitive. */
-    }
-  }
-  throw new Error('NanoCore data-root lock descriptor path is unavailable.');
 }
 
 /** Returns true when metadata carries the stable identity written by this acquisition. */

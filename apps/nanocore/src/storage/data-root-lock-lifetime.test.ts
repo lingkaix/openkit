@@ -28,6 +28,7 @@ import { applyMigrations } from './migrate.js';
 
 const hooks = vi.hoisted(() => ({
   beforeFlock: undefined as ((fd: number) => void) | undefined,
+  holderWritePaths: [] as string[],
 }));
 
 vi.mock('node:child_process', async (load) => {
@@ -45,6 +46,20 @@ vi.mock('node:child_process', async (load) => {
         hook?.(options.stdio[3]);
       }
       return actual.spawnSync(command, args, options);
+    },
+  };
+});
+
+vi.mock('node:fs', async (load) => {
+  const actual = await load<typeof import('node:fs')>();
+  return {
+    ...actual,
+    writeFileSync(...args: Parameters<typeof actual.writeFileSync>) {
+      const [path] = args;
+      if (typeof path === 'string' && path.endsWith('/nanocore.lock')) {
+        hooks.holderWritePaths.push(path);
+      }
+      return actual.writeFileSync(...args);
     },
   };
 });
@@ -120,6 +135,26 @@ it('lock release treats heartbeat time as mutable holder metadata', () => {
   } finally {
     release(lock);
     vi.useRealTimers();
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+it('writes holder metadata through the runtime directory path', () => {
+  hooks.holderWritePaths.length = 0;
+  const parent = mkdtempSync(join(tmpdir(), 'openkit-lock-runtime-path-'));
+  const dataRoot = join(parent, 'target');
+  const lockPath = dataRootLockPath(dataRoot);
+  mkdirSync(dirname(lockPath), { recursive: true });
+  let lock: DataRootLock | undefined;
+  try {
+    lock = acquireDataRootLock(dataRoot, { bootId: 'runtime-path-holder' });
+    expect(hooks.holderWritePaths).toContain(lockPath);
+    for (const path of hooks.holderWritePaths) {
+      expect(path.startsWith(`${dirname(lockPath)}/`)).toBe(true);
+    }
+  } finally {
+    release(lock);
+    hooks.holderWritePaths.length = 0;
     rmSync(parent, { recursive: true, force: true });
   }
 });
