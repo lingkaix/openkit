@@ -544,8 +544,7 @@ export async function retirePreGrantCreate(
   const { ref } = create.original;
   if (
     ref.execution.owner.kind !== 'workspace' ||
-    !['intent', 'failed'].includes(create.original.state) ||
-    create.original.control.outputRefs.length !== 0
+    !['intent', 'failed'].includes(create.original.state)
   )
     throw new Error('NanoHost Create pre-grant journal evidence conflicts.');
   const binding = readNative((sqlite) =>
@@ -559,8 +558,22 @@ export async function retirePreGrantCreate(
         binding.deploymentId !== anchor.deploymentId))
   )
     throw new Error('NanoHost Create pre-grant Volume lineage conflicts.');
+  // A Native restore can erase the reservation history. Seal the observed C1a cut
+  // in the same Workspace commit that ends Q so an older read cannot imply release.
+  const noReservationRef = `worker-storage:not-reserved:${create.requestId}`;
+  const { outputRefs } = create.original.control;
+  const atUnreservedCut = binding
+    ? binding.state === 'idle' &&
+      binding.attachmentGeneration === create.generation - 1 &&
+      binding.contributors.every(
+        ({ attachmentGeneration }) => attachmentGeneration < create.generation
+      )
+    : create.generation === 1;
   if (create.original.state === 'failed') {
+    const provesNoReservation = outputRefs.length === 1 && outputRefs[0] === noReservationRef;
+    if (provesNoReservation && atUnreservedCut) return;
     if (
+      (outputRefs.length !== 0 && !provesNoReservation) ||
       !binding ||
       binding.attachmentGeneration < create.generation ||
       (binding.attachmentGeneration === create.generation && binding.state !== 'idle')
@@ -568,6 +581,11 @@ export async function retirePreGrantCreate(
       throw new Error('NanoHost Create pre-grant release is unproved.');
     return;
   }
+  if (
+    outputRefs.length !== 0 ||
+    (binding && binding.attachmentGeneration < create.generation && !atUnreservedCut)
+  )
+    throw new Error('NanoHost Create pre-grant reservation history conflicts.');
   if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
     if (
       binding.state !== 'reserved' ||
@@ -599,7 +617,8 @@ export async function retirePreGrantCreate(
     new FsStore({ dataRoot: coreDb.dataRoot }),
     { dataRoot: coreDb.dataRoot, workspaceId: attempt.workspaceId },
     intent,
-    'failed'
+    'failed',
+    atUnreservedCut ? [noReservationRef] : []
   );
 }
 
