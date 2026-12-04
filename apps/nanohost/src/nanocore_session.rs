@@ -2392,18 +2392,21 @@ async fn poll_effect_command_once(
         }
     }
     let mut input = input;
+    if matches!(
+        kind,
+        RuntimeEffectKind::CreateSandbox | RuntimeEffectKind::DeleteSandbox
+    ) && origin_physical_epoch
+        .as_deref()
+        .is_none_or(|epoch| !is_physical_epoch(epoch))
+    {
+        return Err(OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            operation,
+            Some(StatusCode::CONFLICT.as_u16()),
+            "Sandbox effect origin Epoch invalid",
+        ));
+    }
     if kind == RuntimeEffectKind::CreateSandbox {
-        if origin_physical_epoch
-            .as_deref()
-            .is_none_or(|epoch| !is_physical_epoch(epoch))
-        {
-            return Err(OuterSessionFailure::terminal(
-                OuterSessionStage::Poll,
-                operation,
-                Some(StatusCode::CONFLICT.as_u16()),
-                "sandbox Create origin Epoch invalid",
-            ));
-        }
         input
             .as_object_mut()
             .expect("verified Create body")

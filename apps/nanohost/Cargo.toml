@@ -7,6 +7,8 @@ edition = "2024"
 bytes = "1"
 h2 = "0.4"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 oci-client = { version = "=0.17.0", default-features = false, features = ["rustls-tls"] }

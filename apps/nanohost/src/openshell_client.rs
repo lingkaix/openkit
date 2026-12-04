@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,14 +101,23 @@ fn classify_ready_observation(
 }
 
 /// Builds the sole NanoHost-generated Docker bind envelope for retained volumes.
+#[cfg(test)]
 pub(crate) fn storage_driver_config(mounts: &[StorageMount]) -> Result<Option<Struct>, EpochFault> {
+    storage_driver_config_for_projection(mounts, None)
+}
+
+fn storage_driver_config_for_projection(
+    mounts: &[StorageMount],
+    projection: Option<&Path>,
+) -> Result<Option<Struct>, EpochFault> {
     if mounts.is_empty() {
         return Ok(None);
     }
     let mut targets = std::collections::BTreeSet::new();
     let values = mounts
         .iter()
-        .map(|mount| {
+        .enumerate()
+        .map(|(index, mount)| {
             let source = mount
                 .source
                 .to_str()
@@ -123,6 +132,11 @@ pub(crate) fn storage_driver_config(mounts: &[StorageMount]) -> Result<Option<St
                         }
                 })
                 .ok_or(EpochFault::IdentityMismatch)?;
+            let projected = projection.map(|root| root.join(index.to_string()));
+            let source = match projected.as_deref() {
+                Some(path) => path.to_str().ok_or(EpochFault::IdentityMismatch)?,
+                None => source,
+            };
             if !mount.target.starts_with('/')
                 || mount.target.chars().any(char::is_control)
                 || !targets.insert(mount.target.as_str())
@@ -911,7 +925,7 @@ impl NanoHostOpenShellClient {
         let request = Self::sandbox_create_request(
             spec,
             policy,
-            storage_mounts,
+            (storage_mounts, None),
             expected_name.clone(),
             "default",
         )?;
@@ -1013,11 +1027,11 @@ impl NanoHostOpenShellClient {
     fn sandbox_create_request(
         spec: SandboxSpec,
         policy: SandboxPolicy,
-        storage_mounts: &[StorageMount],
+        storage: (&[StorageMount], Option<&Path>),
         name: String,
         workspace: &str,
     ) -> Result<CreateSandboxRequest, EpochFault> {
-        let driver_config = storage_driver_config(storage_mounts)?;
+        let driver_config = storage_driver_config_for_projection(storage.0, storage.1)?;
         Ok(CreateSandboxRequest {
             spec: Some(RawSandboxSpec {
                 environment: spec.environment,
@@ -1906,9 +1920,30 @@ impl NanoHostOpenShellClient {
         &self,
         bound: &BoundAddress<'_, '_>,
         original_intent: &str,
-        mut spec: SandboxSpec,
+        spec: SandboxSpec,
         policy: SandboxPolicy,
         mounts: &[StorageMount],
+        deadline: tokio::time::Instant,
+    ) -> Result<SandboxRef, AddressError> {
+        self.create_projected_incarnation(
+            bound,
+            original_intent,
+            spec,
+            policy,
+            (mounts, None),
+            deadline,
+        )
+        .await
+    }
+
+    /// Sends the original Create with only the Epoch-owned daemon projections.
+    pub(crate) async fn create_projected_incarnation(
+        &self,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        mut spec: SandboxSpec,
+        policy: SandboxPolicy,
+        storage: (&[StorageMount], Option<&Path>),
         deadline: tokio::time::Instant,
     ) -> Result<SandboxRef, AddressError> {
         bound.create_labels(original_intent, &mut spec.labels)?;
@@ -1919,7 +1954,7 @@ impl NanoHostOpenShellClient {
         let request = Self::sandbox_create_request(
             spec,
             policy,
-            mounts,
+            storage,
             bound.name().to_owned(),
             bound.scope().workspace,
         )

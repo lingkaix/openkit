@@ -390,7 +390,8 @@ impl EpochPlan {
             .iter()
             .map(|address| format!("nameserver {address}\n"))
             .collect();
-        let gateway_config_contents = gateway_config(&docker_socket, &gateway_auth_path)?;
+        let gateway_config_contents =
+            gateway_config(&run_root.join("gateway-docker.sock"), &gateway_auth_path)?;
         let containerd_namespace = format!("openkit-{epoch_name}");
         let containerd_plugins_namespace = format!("openkit-plugins-{epoch_name}");
         let members = vec![
@@ -1390,6 +1391,9 @@ pub struct EpochCoordinator {
     route_projection: OuterRouteProjection,
     current_sandbox: Option<SandboxRef>,
     admitted_incarnation: Option<SandboxIncarnation>,
+    stopped_incarnations: BTreeMap<String, SandboxIncarnation>,
+    docker_ingress: Option<crate::docker_ingress::DockerIngress>,
+    source_projection: Option<crate::sandbox_stop::SourceProjection>,
     worker_bootstrap_monitor: Option<WorkerBootstrapMonitor>,
     #[cfg(test)]
     collection_scan_root: PathBuf,
@@ -1407,12 +1411,14 @@ pub struct EpochCoordinator {
 }
 
 /// One Epoch-local original reservation, held even when the provider reply is lost.
+#[derive(Clone)]
 struct SandboxIncarnation {
     id: String,
     original_request: String,
     attempt: String,
     storage: StorageAttachmentRequest,
     native_id: Option<String>,
+    stop_deadline: Option<Instant>,
 }
 
 /// Wakes the outer session when the member monitor has decided to fence.
@@ -2293,6 +2299,26 @@ impl EpochCoordinator {
                 return Err(EpochFault::PartialStart);
             }
             readiness.store(ReadinessProof::DockerSocket as u8, Ordering::Release);
+            let source_projection = match crate::sandbox_stop::SourceProjection::start(
+                Arc::clone(&private_namespaces.mount),
+                plan.run_root().join("sources"),
+            ) {
+                Ok(projection) => projection,
+                Err(_) => {
+                    fence_failed_startup(EpochFault::PartialStart, &mut children);
+                    return Err(EpochFault::PartialStart);
+                }
+            };
+            let docker_ingress = match crate::docker_ingress::DockerIngress::start(
+                &plan.run_root().join("gateway-docker.sock"),
+                plan.docker_socket(),
+            ) {
+                Ok(ingress) => ingress,
+                Err(_) => {
+                    fence_failed_startup(EpochFault::PartialStart, &mut children);
+                    return Err(EpochFault::PartialStart);
+                }
+            };
 
             if spawn_member(
                 &mut children,
@@ -2351,10 +2377,15 @@ impl EpochCoordinator {
                 return Err(fault);
             }
             readiness.store(ReadinessProof::GatewayHealth as u8, Ordering::Release);
-            (runtime, private_namespaces)
+            (
+                runtime,
+                private_namespaces,
+                docker_ingress,
+                source_projection,
+            )
         };
 
-        let (runtime, private_namespaces) = runtime;
+        let (runtime, private_namespaces, docker_ingress, source_projection) = runtime;
         let renewed_writer_proof =
             match observe_fresh_writer_renewal(&runtime, &client, &image_backend, startup_deadline)
             {
@@ -2408,6 +2439,9 @@ impl EpochCoordinator {
             route_projection: OuterRouteProjection::new(),
             current_sandbox: None,
             admitted_incarnation: None,
+            stopped_incarnations: BTreeMap::new(),
+            docker_ingress: Some(docker_ingress),
+            source_projection: Some(source_projection),
             worker_bootstrap_monitor: None,
             #[cfg(test)]
             collection_scan_root: PathBuf::from(crate::workspace_collect::WORKSPACE_SCAN_ROOT),
@@ -2470,7 +2504,10 @@ impl EpochCoordinator {
     ) -> Result<(), crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
-        if self.admitted_incarnation.is_some() || self.current_sandbox.is_some() {
+        if self.admitted_incarnation.is_some()
+            || self.current_sandbox.is_some()
+            || self.stopped_incarnations.contains_key(id)
+        {
             return Err(AddressError::Conflict);
         }
         let scope = self.incarnation_scope();
@@ -2493,6 +2530,7 @@ impl EpochCoordinator {
             attempt: request.attempt_lineage().to_owned(),
             storage: storage.clone(),
             native_id: None,
+            stop_deadline: None,
         });
         Ok(())
     }
@@ -2533,7 +2571,7 @@ impl EpochCoordinator {
             create_intent: &incarnation.original_request,
             native_id: incarnation.native_id.as_deref(),
             attachment_generation: incarnation.storage.attachment_generation,
-            stopped: false,
+            stopped: incarnation.stop_deadline.is_some(),
         }
     }
 
@@ -2557,20 +2595,35 @@ impl EpochCoordinator {
         {
             return Err("sandbox Create original reservation conflicts");
         }
+        let projection = self
+            .source_projection
+            .as_ref()
+            .map(|projection| projection.prepare(request.sandbox_id(), mounts))
+            .transpose()?;
+        if let Some(ingress) = &self.docker_ingress {
+            ingress.admit(request.sandbox_id())?;
+        }
+        if let Some(path) = &projection
+            && let Some(carrier) = &mut self.credential_carrier
+            && let Some(first) = mounts.iter().position(|mount| mount.credential.is_some())
+        {
+            carrier.record_projection(path.clone(), first);
+        }
         let result = {
             let scope = self.incarnation_scope();
             let mut rows = [self.incarnation_row(incarnation)];
             let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
                 .map_err(|_| "sandbox Create original address conflicts")?;
             tokio::task::block_in_place(|| {
-                self.runtime.block_on(self.client.create_incarnation(
-                    &address,
-                    request.request_id(),
-                    spec,
-                    policy,
-                    mounts,
-                    tokio::time::Instant::now() + Duration::from_secs(120),
-                ))
+                self.runtime
+                    .block_on(self.client.create_projected_incarnation(
+                        &address,
+                        request.request_id(),
+                        spec,
+                        policy,
+                        (mounts, projection.as_deref()),
+                        tokio::time::Instant::now() + Duration::from_secs(120),
+                    ))
             })
         };
         let sandbox = result.map_err(|_| "sandbox Create provider result unproved")?;
@@ -2615,6 +2668,7 @@ impl EpochCoordinator {
             .as_ref()
             .ok_or(AddressError::Conflict)?;
         if incarnation.id != id
+            || incarnation.stop_deadline.is_some()
             || generation.is_some_and(|value| value != incarnation.storage.attachment_generation)
             || incarnation.native_id.as_deref() != Some(&sandbox.id)
         {
@@ -2638,6 +2692,164 @@ impl EpochCoordinator {
             return Err(AddressError::Conflict);
         }
         Ok(sandbox)
+    }
+
+    /// Selects the original once and closes admission before observing physical absence.
+    pub(crate) fn stop_incarnation(
+        &mut self,
+        id: &str,
+        origin: &str,
+        name: &str,
+    ) -> Result<bool, crate::openshell_address::AddressError> {
+        use crate::openshell_address::{AddressError, sandbox_name};
+
+        if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
+            return Err(AddressError::Conflict);
+        }
+        if let Some(stopped) = self.stopped_incarnations.get(id) {
+            // A historical retry is inspection only, even if a successor now occupies the slot.
+            let original = stopped.clone();
+            return Ok(self.prove_stopped_incarnation(&original, name).is_ok());
+        }
+        let original = self
+            .admitted_incarnation
+            .as_mut()
+            .filter(|entry| entry.id == id)
+            .ok_or(AddressError::Conflict)?;
+        original
+            .stop_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(90));
+        let original = original.clone();
+        let stopped = self.stop_original(&original, name);
+        if let Err(stage) = stopped {
+            eprintln!("nanohost Sandbox stop pending: {stage}");
+            if self
+                .docker_ingress
+                .as_ref()
+                .is_none_or(|ingress| !ingress.is_live())
+                || self
+                    .source_projection
+                    .as_ref()
+                    .is_none_or(|sources| sources.require_closed_gate().is_err())
+            {
+                let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
+            }
+            return Ok(false);
+        }
+        self.current_sandbox = None;
+        self.admitted_incarnation = None;
+        self.stopped_incarnations.insert(id.to_owned(), original);
+        Ok(true)
+    }
+
+    fn stop_original(
+        &mut self,
+        original: &SandboxIncarnation,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        let deadline = original
+            .stop_deadline
+            .ok_or("original Sandbox stop allowance unavailable")?;
+        if Instant::now() >= deadline {
+            return Err("original Sandbox stop allowance ended");
+        }
+        let ingress = self
+            .docker_ingress
+            .as_ref()
+            .ok_or("Docker admission unavailable")?;
+        let sources = self
+            .source_projection
+            .as_ref()
+            .ok_or("Sandbox source projections unavailable")?;
+        // Closing is the first native cut and is monotonic across retries.
+        let admitted = tokio::task::block_in_place(|| {
+            let mut joined = ingress.close(name)?;
+            while joined.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                joined = ingress.close(name)?;
+            }
+            joined.ok_or("original Docker mutations remain unproved")
+        })?;
+        let native = original
+            .native_id
+            .as_deref()
+            .ok_or("original native Sandbox identity unavailable")?;
+        if self.bridge.is_some() {
+            self.monitor
+                .begin_bridge_close()
+                .map_err(|_| "Sandbox bridge close unproved")?;
+            // The route owns the token. Its local shutdown is independent of Gateway hygiene.
+            self.bridge = None;
+        }
+        let containers = tokio::task::block_in_place(|| {
+            self.runtime
+                .block_on(crate::sandbox_stop::StopContainers::observe(
+                    self.image_backend.docker_socket(),
+                    name,
+                    native,
+                    admitted,
+                ))
+        })?;
+        containers.freeze(deadline)?;
+        sources.withdraw(name)?;
+        if let Some(carrier) = &self.credential_carrier {
+            carrier.withdraw_sources()?;
+        }
+        containers.kill_join(deadline)?;
+        if let Some(monitor) = self.worker_bootstrap_monitor.take() {
+            monitor.discard_after_sandbox_deletion();
+        }
+        if let Some(carrier) = &mut self.credential_carrier {
+            carrier.remove_after_absence()?;
+            self.credential_carrier = None;
+        }
+        sources.require_absent(name)?;
+        sources.require_carrier_absent(&self.run_root, name)?;
+        tokio::task::block_in_place(|| self.runtime.block_on(containers.remove_and_prove()))?;
+        self.persistent_volumes
+            .detach_stopped_writer(name, &original.storage)?;
+        // Private Provider cleanup remains separate hygiene. It must finish before reuse.
+        self.remove_credentials_after_absence()
+            .map_err(|_| "Sandbox Provider cleanup unproved")?;
+        Ok(())
+    }
+
+    fn prove_stopped_incarnation(
+        &self,
+        original: &SandboxIncarnation,
+        name: &str,
+    ) -> Result<(), &'static str> {
+        let admitted = self
+            .docker_ingress
+            .as_ref()
+            .ok_or("Docker admission unavailable")?
+            .close(name)?
+            .ok_or("original Docker mutations remain unproved")?;
+        let sources = self
+            .source_projection
+            .as_ref()
+            .ok_or("Sandbox source projections unavailable")?;
+        sources.require_absent(name)?;
+        sources.require_carrier_absent(&self.run_root, name)?;
+        let native = original
+            .native_id
+            .as_deref()
+            .ok_or("original native Sandbox identity unavailable")?;
+        tokio::task::block_in_place(|| {
+            self.runtime.block_on(async {
+                crate::sandbox_stop::StopContainers::observe(
+                    self.image_backend.docker_socket(),
+                    name,
+                    native,
+                    admitted,
+                )
+                .await?
+                .prove_absent()
+                .await
+            })
+        })?;
+        self.persistent_volumes
+            .require_stopped_writer_detached(name, &original.storage)
     }
 
     /// Returns the exact current ready Sandbox name for static bridge composition.
@@ -2713,6 +2925,9 @@ impl EpochCoordinator {
                 route_projection: OuterRouteProjection::new(),
                 current_sandbox: None,
                 admitted_incarnation: None,
+                stopped_incarnations: BTreeMap::new(),
+                docker_ingress: None,
+                source_projection: None,
                 worker_bootstrap_monitor: None,
                 collection_scan_root: root.join("scans"),
                 collection_test_sandbox: Some("sandbox-one".into()),
@@ -3846,7 +4061,18 @@ impl EpochCoordinator {
 
     /// Waits for the monitor's terminal member event without owning child handles.
     pub async fn wait(&self) -> EpochFault {
-        self.member_failure().await
+        if let Some(deadline) = self
+            .admitted_incarnation
+            .as_ref()
+            .and_then(|original| original.stop_deadline)
+        {
+            tokio::select! {
+                fault = self.member_failure() => fault,
+                () = tokio::time::sleep_until(deadline.into()) => EpochFault::DeleteOutcomeUncertain,
+            }
+        } else {
+            self.member_failure().await
+        }
     }
 
     /// Shares the monitor's fence decision so connect and admission can observe it

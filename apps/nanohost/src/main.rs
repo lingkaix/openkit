@@ -6,6 +6,7 @@
 
 mod credential_carrier;
 mod credential_slots;
+mod docker_ingress;
 mod environment_provider;
 mod epoch_coordinator;
 #[cfg(not(test))]
@@ -21,6 +22,7 @@ mod nanocore_session;
 mod openshell_address;
 mod openshell_client;
 mod openshell_policy;
+mod sandbox_stop;
 // Static #604 Slice 4 is activated; delegated refresh remains dormant.
 #[allow(dead_code)]
 mod openshell_provider;
@@ -644,8 +646,33 @@ fn execute_effect_command(
             Ok(ExecutedEffectResult::Create(outcome))
         }
         RuntimeEffectKind::DeleteSandbox => {
-            // Gateway deletion cannot qualify same-Epoch physical stop. Keep the original reserved.
-            Err("sandbox stop remains pending")
+            let incarnation = string("incarnationId")?;
+            let name = string("sandboxId")?;
+            let origin = command
+                .origin_physical_epoch
+                .as_deref()
+                .ok_or("Sandbox stop origin unavailable")?;
+            let backend = openshell_address::incarnation_from_backend_binding(
+                string("backendSessionId")?,
+                string("packageSnapshotId")?,
+            );
+            let result = if backend != Some(incarnation) {
+                serde_json::json!({"failureCode": "effect_failed"})
+            } else {
+                match coordinator.stop_incarnation(incarnation, origin, name) {
+                    Ok(true) => serde_json::json!({
+                        "state": "deleted",
+                        "proofKind": "exact",
+                        "sandboxId": name,
+                        "incarnationId": incarnation,
+                        "originPhysicalEpoch": origin,
+                        "observingPhysicalEpoch": coordinator.physical_epoch(),
+                    }),
+                    Ok(false) => serde_json::json!({"state": "stop-pending"}),
+                    Err(_) => serde_json::json!({"failureCode": "effect_failed"}),
+                }
+            };
+            Ok(ExecutedEffectResult::Json(result))
         }
         RuntimeEffectKind::CloseBridge => {
             let incarnation_id = string("incarnationId")?;

@@ -216,6 +216,7 @@ pub struct CredentialCarrier {
     sandbox_id: String,
     bindings: Vec<(CredentialBinding, CredentialMount, File, Option<String>)>,
     mount_points: Vec<File>,
+    projection: Option<(PathBuf, usize)>,
 }
 
 impl CredentialCarrier {
@@ -279,6 +280,7 @@ impl CredentialCarrier {
             sandbox_id: sandbox_id.to_string(),
             bindings: Vec::new(),
             mount_points,
+            projection: None,
         };
         let prepared = (|| {
             let directory = File::open(&carrier.root).map_err(|_| INVALID)?;
@@ -462,8 +464,17 @@ impl CredentialCarrier {
     /// Native mount observations must identify every admitted source and read-only flag.
     pub fn verify_mounts(&self, observations: &Value) -> Result<(), &'static str> {
         let rows = observations.as_array().ok_or(INVALID)?;
-        for (_, mount, _, _) in &self.bindings {
-            let source = mount.source()?.to_str().ok_or(INVALID)?;
+        for (index, (_, mount, _, _)) in self.bindings.iter().enumerate() {
+            let original = mount.source()?;
+            let projection = self
+                .projection
+                .as_ref()
+                .map(|(root, offset)| root.join((offset + index).to_string()));
+            let source = projection
+                .as_deref()
+                .unwrap_or(original)
+                .to_str()
+                .ok_or(INVALID)?;
             let matches = rows
                 .iter()
                 .filter(|row| {
@@ -484,6 +495,25 @@ impl CredentialCarrier {
         Ok(())
     }
 
+    /// Remembers the ordinal driver paths for verification against daemon mount metadata.
+    pub(crate) fn record_projection(&mut self, path: PathBuf, first: usize) {
+        self.projection = Some((path, first));
+    }
+
+    /// Withdraws the original carrier files before kill without releasing backing Volumes.
+    pub(crate) fn withdraw_sources(&self) -> Result<(), &'static str> {
+        in_mount_namespace(self.namespace.as_ref(), || {
+            for (_, mount, _, _) in &self.bindings {
+                match fs::remove_file(&mount.source) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(INVALID),
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Unmount only after proved Sandbox absence; uncertainty is fenced by caller.
     pub fn remove_after_absence(&mut self) -> Result<(), &'static str> {
         let namespace = self.namespace.clone();
@@ -491,14 +521,12 @@ impl CredentialCarrier {
     }
 
     fn remove_in_namespace(&mut self) -> Result<(), &'static str> {
-        let root = CString::new(self.root.as_os_str().as_bytes()).map_err(|_| INVALID)?;
-        // Release our own writable descriptors before strict unmount. Native
-        // consumer absence is proved by the caller; a busy mount still fences.
+        // Release our own writable descriptors before the strict kernel observation.
         self.bindings.clear();
-        // No lazy unmount: a surviving mount or open process is not removal proof.
-        if unsafe { libc::umount2(root.as_ptr(), 0) } != 0 {
-            return Err(INVALID);
+        if crate::sandbox_stop::mount_present(&self.root)? {
+            crate::sandbox_stop::unmount(&self.root)?;
         }
+        crate::sandbox_stop::require_no_mounts(&self.root)?;
         if self.mount_points.iter().any(|file| {
             file.metadata()
                 .map_or(true, |metadata| !metadata.is_file() || metadata.len() != 0)
@@ -506,13 +534,17 @@ impl CredentialCarrier {
             return Err(INVALID);
         }
         self.mount_points.clear();
-        fs::remove_dir(&self.root).map_err(|_| INVALID)
+        match fs::remove_dir(&self.root) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(INVALID),
+        }
     }
 }
 
 /// A bounded dedicated thread changes only its own mount view, then exits.
 /// The namespace is an existing pinned backend descriptor, never a caller path.
-fn in_mount_namespace<T: Send>(
+pub(crate) fn in_mount_namespace<T: Send>(
     namespace: Option<&Arc<OwnedFd>>,
     run: impl FnOnce() -> Result<T, &'static str> + Send,
 ) -> Result<T, &'static str> {
