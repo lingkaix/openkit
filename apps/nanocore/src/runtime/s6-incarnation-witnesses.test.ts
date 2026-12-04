@@ -24,8 +24,10 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { vaultEpochFenceOccurrence } from '../storage/nanohost-epoch-invalidation.js';
 import { readNanoHostEpochInvalidation } from '../storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { storageRequestId } from '../storage/storage-owner.js';
 import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -56,6 +58,7 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -293,22 +296,19 @@ async function createTransportWitnessFixture() {
   const readiness = await boot();
   expect(readiness).toEqual({ status: 204, body: '' });
 
+  const incarnationId = VECTOR_SBXI;
   const sandboxId = VECTOR_NH_NAME;
-  const backendSessionId = `${sandboxId}-2222222222222222`;
   const leaseId = testEntityId('attempt', 's6_w9_lease');
   const packageSnapshotId = 'aepsnap_s6_w9';
-  const deleteInput = { backendSessionId, leaseId, packageSnapshotId, sandboxId };
-  const requestId = createHash('sha256')
-    .update(
-      JSON.stringify({
-        backendSessionId,
-        input: deleteInput,
-        leaseId,
-        operation: 'sandbox.delete',
-        packageSnapshotId,
-      })
-    )
-    .digest('hex');
+  const backendSessionId = `${incarnationId}-${createHash('sha256').update(packageSnapshotId).digest('hex').slice(0, 16)}`;
+  const deleteRequest = createNanoHostEffectRequest(
+    { backendSessionId, packageSnapshotId },
+    leaseId,
+    'sandbox.delete',
+    { incarnationId, sandboxId }
+  );
+  const deleteInput = deleteRequest.input;
+  const requestId = deleteRequest.requestId!;
 
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
@@ -393,9 +393,8 @@ async function createTransportWitnessFixture() {
     queueDelete(originalRequestId = requestId) {
       const owner = physical!;
       return dispatch.effect({
+        ...deleteRequest,
         beforeDelivery: () => () => expect(authority.mayCarryWork(owner)).toBe(true),
-        kind: 'sandbox.delete',
-        input: deleteInput,
         requestId: originalRequestId,
       });
     },
@@ -453,8 +452,11 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
 
       const beforeReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
         sessions: listWorkerBackendSessions({ sqlite }),
-        storage: listWorkerStorageBindings({ sqlite }),
-        target: getNanoHostRuntimeTarget({ sqlite }, 'nanohost-main'),
+        storage: listWorkerStorageBindings(
+          { sqlite },
+          { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
+        ),
+        target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
       }));
       expect(beforeReopen.target?.physicalEpoch).toMatch(HEPOCH_PATTERN);
 
@@ -462,8 +464,11 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
       await fixture.coldReopen();
       const afterReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
         sessions: listWorkerBackendSessions({ sqlite }),
-        storage: listWorkerStorageBindings({ sqlite }),
-        target: getNanoHostRuntimeTarget({ sqlite }, 'nanohost-main'),
+        storage: listWorkerStorageBindings(
+          { sqlite },
+          { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
+        ),
+        target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
       }));
       expect(afterReopen.sessions).toEqual(beforeReopen.sessions);
       expect(afterReopen.storage).toEqual(beforeReopen.storage);
@@ -552,8 +557,8 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
         `S6 W9: bare {state: "deleted"} without proof kind/scope must be refused, got HTTP ${bareResult.status}`
       ).toBeGreaterThanOrEqual(400);
 
-      // Cleanup pending promise if it resolved unexpectedly on base.
-      await pending.catch(() => undefined);
+      // A refused bare result leaves the queued Delete unsettled; attach a handler so teardown stays clean.
+      void pending.catch(() => undefined);
     }
   );
 
@@ -561,6 +566,7 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     'W9: successor Epoch fence carries canonical hepoch_ readiness and Stopped(epoch-fenced) proof to S5 without executing S5 covering release, close, or GC',
     async () => {
       const fixture = await createTransportWitnessFixture();
+      const firstGeneration = fixture.generation;
       // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
       const e2Readiness = await fixture.successor(HEPOCH_TWO);
       expect(
@@ -577,8 +583,16 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
         getWorkerBackendSession({ sqlite }, fixture.leaseId)
       );
       expect(sessionAfter?.state).toBe('cleanup-pending');
+      const fenceRequestId = storageRequestId(
+        vaultEpochFenceOccurrence({
+          deploymentId: fixture.target.deploymentId,
+          runtimeTargetId: fixture.target.targetId,
+          physicalEpoch: HEPOCH_ONE,
+          generation: String(firstGeneration),
+        })
+      );
       const fence = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        readNanoHostEpochInvalidation(sqlite, fixture.target.targetId)
+        readNanoHostEpochInvalidation(sqlite, fenceRequestId)
       );
       expect(fence).not.toBeNull();
     }
