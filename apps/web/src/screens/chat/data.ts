@@ -453,6 +453,22 @@ export function workspaceBelongsToCaller(item: WorkspaceAdmission): boolean {
   );
 }
 
+/**
+ * Lists the Workspaces the signed-in user belongs to (the sidebar's Workspace groups) by name.
+ * Workspaces visible only through administrator eligibility stay out, as in the switcher.
+ *
+ * @returns The member Workspace records, or null until Workspace discovery resolves.
+ */
+export function useMemberWorkspaces() {
+  const workspaces = useWorkspaces();
+  const summaries = useWorkspaceSummaries();
+  if (!workspaces.isSuccess || !summaries.isSuccess) return null;
+  return summaries.data
+    .filter(workspaceBelongsToCaller)
+    .map((item) => item.workspace)
+    .toSorted((a, b) => a.name.localeCompare(b.name));
+}
+
 /** Resolves the caller's personal Workspace from actual ownership and active membership. */
 export function callerQuickChatWorkspace(summaries: readonly WorkspaceAdmission[] | undefined) {
   return (

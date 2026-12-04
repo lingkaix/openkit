@@ -2192,7 +2192,7 @@ describe('Needs you (board 07)', () => {
     expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled();
   });
 
-  it('invalidates the original Workspace after a decision even if selection changes', async () => {
+  it('rereads the original Workspace after a decision even if selection changes', async () => {
     const user = userEvent.setup();
     let finish!: (value: unknown) => void;
     const respondApproval = vi.fn(
@@ -2207,7 +2207,7 @@ describe('Needs you (board 07)', () => {
         items: workspaceId === WORKSPACE_A.id ? [APPROVAL_ROW] : [],
       }));
     const listConversationNavigation = vi.fn().mockResolvedValue({ items: [] });
-    const queryClient = renderApp(
+    renderApp(
       '/needs-you',
       makeClient({
         core: {},
@@ -2238,18 +2238,23 @@ describe('Needs you (board 07)', () => {
     await user.click(await screen.findByRole('button', { name: 'Allow' }));
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(1));
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
+    const attentionReadsBefore = callsOn(listHumanAttention, WORKSPACE_A.id).length;
+    const navigationReadsBefore = callsOn(listConversationNavigation, WORKSPACE_A.id).length;
     await act(async () => {
       finish({});
     });
+    // The global view keeps Workspace A mounted, so settlement is proved by its exact reread.
     await waitFor(() => {
-      expect(queryClient.getQueryState(['attention', WORKSPACE_A.id])?.isInvalidated).toBe(true);
-      expect(
-        queryClient.getQueryState(['threads', WORKSPACE_A.id, 'navigation', 'pages'])?.isInvalidated
-      ).toBe(true);
+      expect(callsOn(listHumanAttention, WORKSPACE_A.id).length).toBeGreaterThan(
+        attentionReadsBefore
+      );
+      expect(callsOn(listConversationNavigation, WORKSPACE_A.id).length).toBeGreaterThan(
+        navigationReadsBefore
+      );
     });
   });
 
-  it('keeps a denied row from blocking another approval and hides its retry in another Workspace', async () => {
+  it('keeps a denied row from blocking another approval when another Workspace is selected', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
@@ -2300,8 +2305,15 @@ describe('Needs you (board 07)', () => {
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: 'Allow' })[1]).toBeEnabled();
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
-    await screen.findByText("You're all caught up");
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    // Workspace selection does not hide part of the global queue or its decision failure.
+    expect(
+      screen.getByRole('heading', { name: 'Scout asks to sign in to the vendor portal' })
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Another approval' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Access denied.');
+    expect(
+      within(screen.getByRole('alert')).queryByRole('button', { name: 'Try again' })
+    ).not.toBeInTheDocument();
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
 
@@ -2413,6 +2425,8 @@ describe('Needs you (board 07)', () => {
           'workspace.list': vi.fn().mockResolvedValue({
             items: [
               {
+                membershipStatus: 'active' as const,
+                accessCause: 'membership' as const,
                 workspace: { ...WORKSPACE_A, id: workspaceId },
                 isOwner: true,
                 membershipRevision: 1,
@@ -2447,6 +2461,200 @@ describe('Needs you (board 07)', () => {
       expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
     }
   );
+
+  describe('across every Workspace the user belongs to (pilot scenario 1)', () => {
+    const B_QUESTION_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b1';
+    const B_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b2';
+    const B_DONE_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b3';
+    const A_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4a2';
+    const A_DONE_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4a3';
+    const B_QUESTION_ROW = {
+      ...OPEN_ONLY_ROW,
+      id: 'question:qb',
+      workspaceId: WORKSPACE_B.id,
+      threadId: B_QUESTION_THREAD,
+      title: 'Choose the audit scope',
+      summary: 'Which vendors are in scope?',
+      createdAt: TIMESTAMP_OLD,
+      source: { ...OPEN_ONLY_ROW.source, workspaceId: WORKSPACE_B.id, threadId: B_QUESTION_THREAD },
+      actions: [
+        {
+          kind: 'open_thread',
+          label: 'Open',
+          method: 'GET',
+          href: `/api/workspaces/${WORKSPACE_B.id}/threads/${B_QUESTION_THREAD}`,
+        },
+      ],
+    };
+
+    /** One working Task row of conversation navigation, owned by the given Workspace. */
+    function workingTask(workspaceId: string, id: string, name: string) {
+      const item = overviewConversation({
+        id,
+        name,
+        preview: name,
+        activity: 'task',
+        state: 'working',
+      });
+      return { ...item, thread: { ...item.thread, owner: { kind: 'workspace', workspaceId } } };
+    }
+
+    /** A Workspace dashboard whose bounded recent completions hold one finished Turn. */
+    function finished(workspaceId: string, threadId: string, title: string, completedAt: string) {
+      return {
+        workspace: { id: workspaceId, name: title },
+        counts: { ...WORKSPACE_COUNTS, providerCount: 1 },
+        defaultContext: { agentId: null },
+        agentHealth: [],
+        recentThreads: [],
+        activeWork: [],
+        recentCompletions: [
+          {
+            threadId,
+            title,
+            turnId: `tu_${threadId.slice(3)}`,
+            completedAt,
+            artifactCount: 1,
+            summary: null,
+          },
+        ],
+        attentionNeeded: [],
+      };
+    }
+
+    /** Core fake for a user who belongs to Market research (selected) and Second workspace. */
+    function twoWorkspaceClient() {
+      const byWorkspace = <T,>(a: T, b: T) =>
+        vi
+          .fn()
+          .mockImplementation(async ({ workspaceId }: { workspaceId: string }) =>
+            workspaceId === WORKSPACE_B.id ? b : a
+          );
+      return makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue({
+            items: [WORKSPACE_A, WORKSPACE_B].map((workspace) => ({
+              membershipStatus: 'active' as const,
+              accessCause: 'membership' as const,
+              workspace,
+              isOwner: true,
+              membershipRevision: 1,
+              ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+              registryRevision: 1,
+            })),
+          }),
+          'attention.list': byWorkspace({ items: [OPEN_ONLY_ROW] }, { items: [B_QUESTION_ROW] }),
+          'conversation.navigation': byWorkspace(
+            { items: [workingTask(WORKSPACE_A.id, A_TASK_THREAD, 'Pricing analysis')] },
+            { items: [workingTask(WORKSPACE_B.id, B_TASK_THREAD, 'Vendor audit')] }
+          ),
+          'workspace.dashboard': byWorkspace(
+            finished(WORKSPACE_A.id, A_DONE_THREAD, 'Market summary', TIMESTAMP_OLD),
+            finished(WORKSPACE_B.id, B_DONE_THREAD, 'Audit notes', TIMESTAMP_NEW)
+          ),
+          'thread.dashboard': vi.fn().mockResolvedValue({
+            now: {
+              turnId: 'tu_running',
+              status: 'running',
+              step: null,
+              lastEventAt: TIMESTAMP_NEW,
+              queuePosition: null,
+              stepsReportedLive: null,
+            },
+            turns: [{ id: 'tu_running', status: 'running', error: null, items: [] }],
+            pendingRequests: [],
+          }),
+        },
+      });
+    }
+
+    /** The list row that holds one row heading. */
+    function rowOf(name: string) {
+      return screen.getByRole('heading', { name }).closest('[class*="border-b"]') as HTMLElement;
+    }
+
+    /** Proves one merged Needs-you screen: decisions, ongoing work, and finished work from both Workspaces. */
+    async function expectBothWorkspaces(client: CoreClient) {
+      const main = await screen.findByRole('main', { name: 'Workspace' });
+      const older = await within(main).findByRole('heading', { name: 'Choose the audit scope' });
+      const newer = within(main).getByRole('heading', { name: 'Answer required' });
+      // Longest waiting first, across Workspaces.
+      expect(older.compareDocumentPosition(newer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(rowOf('Choose the audit scope')).toHaveTextContent(WORKSPACE_B.name);
+      expect(rowOf('Answer required')).toHaveTextContent(WORKSPACE_A.name);
+      expect(within(main).getByText('2 need you')).toBeInTheDocument();
+
+      await within(main).findByRole('heading', { name: 'Vendor audit' });
+      const audit = rowOf('Vendor audit');
+      expect(audit).toHaveTextContent(WORKSPACE_B.name);
+      expect(within(audit).getByRole('link', { name: 'Open task' })).toHaveAttribute(
+        'href',
+        `/w/${WORKSPACE_B.id}/t/${B_TASK_THREAD}`
+      );
+      expect(within(main).getByRole('heading', { name: 'Pricing analysis' })).toBeInTheDocument();
+
+      await within(main).findByRole('heading', { name: 'Audit notes' });
+      const notes = rowOf('Audit notes');
+      expect(notes).toHaveTextContent(WORKSPACE_B.name);
+      expect(within(notes).getByRole('link', { name: /^Open/ })).toHaveAttribute(
+        'href',
+        `/w/${WORKSPACE_B.id}/t/${B_DONE_THREAD}`
+      );
+      const summary = within(main).getByRole('heading', { name: 'Market summary' });
+      // Newest finished first, across Workspaces.
+      expect(
+        within(main)
+          .getByRole('heading', { name: 'Audit notes' })
+          .compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
+      for (const operation of [
+        'attention.list',
+        'conversation.navigation',
+        'workspace.dashboard',
+      ]) {
+        expect(client.operations[operation as 'attention.list']).toHaveBeenCalledWith(
+          expect.objectContaining({ workspaceId: WORKSPACE_B.id })
+        );
+      }
+    }
+
+    it('shows both Workspaces on a laptop and counts both in the sidebar', async () => {
+      const client = twoWorkspaceClient();
+      renderApp('/needs-you', client);
+      await expectBothWorkspaces(client);
+      const sidebar = screen.getByRole('navigation', { name: 'Primary workspace navigation' });
+      await waitFor(() => expect(within(sidebar).getByText('2 need you')).toBeInTheDocument());
+    });
+
+    it('shows both Workspaces on a phone without opening More', async () => {
+      const originalMatchMedia = window.matchMedia;
+      window.matchMedia = ((query: string) => ({
+        matches: query !== '(min-width: 800px)',
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => true,
+      })) as unknown as typeof window.matchMedia;
+      try {
+        const client = twoWorkspaceClient();
+        renderApp('/', client);
+        const sections = await screen.findByRole('navigation', { name: 'Sections' });
+        expect(within(sections).getByRole('button', { name: 'Needs you' })).toHaveAttribute(
+          'aria-current',
+          'page'
+        );
+        expect(
+          screen.queryByRole('navigation', { name: 'Primary workspace navigation' })
+        ).not.toBeInTheDocument();
+        await expectBothWorkspaces(client);
+      } finally {
+        window.matchMedia = originalMatchMedia;
+      }
+    });
+  });
 });
 
 describe('Agents (board 08)', () => {
@@ -6478,15 +6686,11 @@ describe('Knowledge (board 14)', () => {
     const pendingDecision = createDeferred<unknown>();
     const authoritativeA = createDeferred<{ items: unknown[] }>();
     let aReads = 0;
-    let bReads = 0;
     const listHumanAttention = vi
       .fn()
       .mockImplementation(({ workspaceId }: { workspaceId: string }) => {
         if (workspaceId === WORKSPACE_B.id) {
-          bReads += 1;
-          return Promise.resolve({
-            items: bReads > 1 ? [] : [KNOWLEDGE_PROPOSAL_ROW_B],
-          });
+          return Promise.resolve({ items: [KNOWLEDGE_PROPOSAL_ROW_B] });
         }
         aReads += 1;
         if (aReads > 1) return authoritativeA.promise;

@@ -5,10 +5,16 @@ import {
   type WorkspaceRecord,
 } from '@openkit/core-client';
 import { parseReferenceScope } from '@openkit/protocol';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
-import { chatKeys, threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
+import {
+  chatKeys,
+  threadPath,
+  useCurrentWorkspaceId,
+  useMemberWorkspaces,
+  useWorkspaces,
+} from '../chat/data';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
 
 /**
@@ -88,7 +94,7 @@ export const workspaceKeys = {
 };
 
 /** Re-export workspace selection and Worker conversation paths for Overview / Agents / Knowledge / First-run. */
-export { threadPath, useCurrentWorkspaceId, useWorkspaces };
+export { threadPath, useCurrentWorkspaceId, useMemberWorkspaces, useWorkspaces };
 
 /** Human attention row from `operations['attention.list']`. */
 export type AttentionRow = Awaited<
@@ -176,10 +182,9 @@ export function sortByWaitingTime(rows: AttentionRow[]): AttentionRow[] {
   return rows.toSorted((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 }
 
-/** List unified Needs you attention rows for the active workspace. */
-export function useHumanAttention(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
+/** The one Needs-you attention read of a Workspace, shared by every observer of that Workspace. */
+function humanAttentionQuery(client: CoreClient, workspaceId: string | null) {
+  return {
     queryKey: workspaceKeys.attention(workspaceId ?? ''),
     queryFn: async () =>
       sortByWaitingTime(
@@ -188,6 +193,27 @@ export function useHumanAttention(workspaceId: string | null) {
     enabled: Boolean(workspaceId),
     refetchInterval: 5_000,
     refetchIntervalInBackground: false,
+  };
+}
+
+/** List unified Needs you attention rows for one Workspace. */
+export function useHumanAttention(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery(humanAttentionQuery(client, workspaceId));
+}
+
+/**
+ * Counts the Needs-you attention rows of several Workspaces. `attention.list` reads one
+ * Workspace, so this observes that same per-Workspace read once for each Workspace.
+ *
+ * @param workspaceIds Workspaces whose loaded attention rows are counted.
+ * @returns The number of loaded rows; a Workspace whose read has no data yet counts zero.
+ */
+export function useHumanAttentionCount(workspaceIds: readonly string[]): number {
+  const client = useCoreClient();
+  return useQueries({
+    queries: workspaceIds.map((workspaceId) => humanAttentionQuery(client, workspaceId)),
+    combine: (results) => results.reduce((count, result) => count + (result.data?.length ?? 0), 0),
   });
 }
 

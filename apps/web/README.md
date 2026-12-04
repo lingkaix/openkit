@@ -349,7 +349,7 @@ The Thread Side panel indexes each referenced Artifact version once, even when m
 
 ### Primitives and lenses
 
-Primitive status pairs are owned by `src/primitives/status.ts`; CountBadge and PhaseStepper reuse those pairs while retaining their distinct accent and foreground-only states. `src/primitives/ObservedState.tsx` is the shared freshness presentation for externally observed state: it shows the observation instant and Fresh, Stale, or Retained status, with server observation time preferred and the client last-successful-fetch time used only where the API has no observation field. Workspace Overview uses its live attention and conversation queries, and Portability hooks infer result shapes from the Core Client.
+Primitive status pairs are owned by `src/primitives/status.ts`; CountBadge and PhaseStepper reuse those pairs while retaining their distinct accent and foreground-only states. `src/primitives/ObservedState.tsx` is the shared freshness presentation for externally observed state: it shows the observation instant and Fresh, Stale, or Retained status, with server observation time preferred and the client last-successful-fetch time used only where the API has no observation field. Workspace Overview composes the live per-Workspace attention, conversation-navigation, and Workspace-dashboard reads across every member Workspace, merges their rows without a second cache, keeps each Workspace failure and retry independent, and Portability hooks infer result shapes from the Core Client.
 
 ### Thread runtime activity
 
