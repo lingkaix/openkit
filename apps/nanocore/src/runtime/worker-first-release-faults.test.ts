@@ -8117,7 +8117,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
                       ? JSON.stringify({
                           ...proofControl,
                           kind: 'inspect-cleanup',
-                          operationId: fence,
+                          operationId: proofInvocation.carriage.requestId,
                           inputRefs: [],
                           outputRefs: [proof],
                         })
@@ -8137,6 +8137,34 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
               expect((await s3DrainReceipts(cold.post, retained)).ackRequestIds).toContain(
                 q.requestId
               );
+
+              const core = requireSchedulerExecutionAttempt(cold.db, q.leaseId);
+              expect(core.fenceRef).toBe(fence);
+              const other = fence!.slice(0, -1) + (fence!.endsWith('a') ? 'b' : 'a');
+              const releaseRow = ws.sqlite
+                .prepare(`
+                SELECT * FROM control_execution_steps WHERE execution_id=?
+                  AND json_extract(control_json,'$.kind')='release' AND state='completed'
+              `)
+                .get(row.execution_id);
+              const releaseControl = JSON.parse(releaseRow.control_json);
+              releaseControl.outputRefs = [other];
+              releaseRow.control_json = JSON.stringify(releaseControl);
+              ws.sqlite.transaction(() => {
+                const remove = ws.sqlite.prepare(
+                  'DELETE FROM control_execution_steps WHERE step_id=?'
+                );
+                remove.run(releaseRow.step_id);
+                restoreStep.run(...cols.map((column) => releaseRow[column]));
+                remove.run(consumed.step_id);
+                proofInvocation.carriage.requestId = other;
+                restoreInspection(other);
+              })();
+              expect(requireSchedulerExecutionAttempt(cold.db, q.leaseId).fenceRef).toBe(fence);
+              expect(
+                (await s3DrainReceipts(cold.post, retained)).ackRequestIds,
+                'Workspace inspection and release agree but contradict the Core fence'
+              ).not.toContain(q.requestId);
             }
           } finally {
             ws.sqlite.close();

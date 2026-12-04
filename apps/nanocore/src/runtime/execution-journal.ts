@@ -1139,18 +1139,16 @@ function hasLinkedWorkerCleanupInspection(
 }
 
 /** Verifies the retained release and linked cleanup for one unknown Worker Turn occurrence. */
-export function hasGovernedWorkerTurnCleanup(db: WorkspaceDb, ref: ExecutionStepRef): boolean {
+export function hasGovernedWorkerTurnCleanup(
+  db: WorkspaceDb,
+  ref: ExecutionStepRef,
+  coreFenceRef: string
+): boolean {
   const original = storedStep(db, ref);
   if (
     original.row.state !== 'unknown' ||
     original.root.phase !== 'closed' ||
     original.root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION
-  )
-    return false;
-  if (
-    original.row.state !== 'unknown' ||
-    original.root.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
-    original.root.phase !== 'closed'
   )
     return false;
   const rows = db.sqlite
@@ -1163,7 +1161,7 @@ export function hasGovernedWorkerTurnCleanup(db: WorkspaceDb, ref: ExecutionStep
   const release = storedStep(db, { execution: ref.execution, stepId: rows[0]!.stepId });
   return (
     release.control.kind === 'release' &&
-    release.control.outputRefs.length === 1 &&
+    isDeepStrictEqual(release.control.outputRefs, [coreFenceRef]) &&
     release.invocation.carriage.bindingRef === original.invocation.carriage.bindingRef &&
     hasLinkedWorkerCleanupInspection(
       db,

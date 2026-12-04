@@ -440,14 +440,16 @@ export async function retainCreateEpochHold(
 /** Resolves a retired key only from the exact consumed receipt or governed cleanup. */
 function hasRetainedCreateDisposition(
   workspace: WorkspaceDb,
-  occurrence: CreateOccurrence['original']
+  occurrence: CreateOccurrence['original'],
+  coreFenceRef: string | null
 ): boolean {
   return (
     readCreateSettlementDecision(workspace, occurrence) !== null ||
-    (occurrence.state === 'unknown' &&
+    (coreFenceRef !== null &&
+      occurrence.state === 'unknown' &&
       occurrence.control.outputRefs.length === 0 &&
       !readConsumption(workspace, readRetainedExecutionJournalIntent(workspace, occurrence.ref)) &&
-      hasGovernedWorkerTurnCleanup(workspace, occurrence.ref))
+      hasGovernedWorkerTurnCleanup(workspace, occurrence.ref, coreFenceRef))
   );
 }
 
@@ -466,7 +468,8 @@ async function holdUnprovedCreate(
   let undecided: ExecutionJournalIntent | undefined;
   try {
     const original = readExecutionJournalInvocation(workspace, ref);
-    if (status === 'retired' && hasRetainedCreateDisposition(workspace, original)) return;
+    if (status === 'retired' && hasRetainedCreateDisposition(workspace, original, current.fenceRef))
+      return;
     if (
       original.state === 'intent' &&
       readExecutionJournalRoot(workspace, ref.execution).phase !== 'closed'
@@ -508,7 +511,7 @@ export function mayRetireCreateReceipt(
       getWorkerCheckpoint(workspace, attempt.workspaceId, attempt.threadId, attempt.turnId)
     )
       return false;
-    if (!hasRetainedCreateDisposition(workspace, occurrence)) return false;
+    if (!hasRetainedCreateDisposition(workspace, occurrence, attempt.fenceRef)) return false;
     const binding = readNative((sqlite) =>
       getWorkerStorageBinding({ sqlite }, { storageRef: subject.create.storageRef })
     );
