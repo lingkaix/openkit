@@ -90,6 +90,7 @@ import {
   commandRequestExpiresAt,
   commandRequestKey,
   type FsStore,
+  quickChatWorkspaceIdForUser,
   type TerminalTurnPublication,
 } from './lib/store.js';
 import { LogicalModelRoutesExhaustedError } from './llm/gateway-routes.js';
@@ -115,6 +116,7 @@ import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 import { RetrievalServiceError } from './retrieval-service.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './runtime/aep-snapshot-ledger.js';
 import {
+  ADMINISTRATION_AGENT_ID,
   conversationTaskThreadId,
   conversationTaskTurnId,
   providerChatTurnId,
@@ -2687,7 +2689,7 @@ export async function recoverWorkspaceAssistantTurns(store: FsStore): Promise<vo
     await withinBootWorkspaceBoundary(
       { dataRoot, workspaceId, stage: 'assistant-turn-recovery' },
       async () => {
-        store.getWorkspace(workspaceId);
+        const workspace = store.getWorkspace(workspaceId);
         // Every read precedes the first interruption, so a refused read leaves this Workspace unchanged.
         const orphans: {
           readonly threadId: string;
@@ -2698,16 +2700,35 @@ export async function recoverWorkspaceAssistantTurns(store: FsStore): Promise<vo
           };
         }[] = [];
         for (const thread of store.listThreads(workspaceId)) {
-          if (thread.entryPath !== 'conversation') continue;
+          if (thread.entryPath !== 'conversation' && thread.entryPath !== 'administration')
+            continue;
+          if (
+            thread.entryPath === 'administration' &&
+            (workspace.kind !== 'personal' ||
+              thread.visibility !== 'private' ||
+              !thread.privateOwnerUserId)
+          )
+            continue;
           const { activeTurn } = store.readThreadNavigationFacts(workspaceId, thread.id);
           // Scheduled, Pending-outcome and governed Worker Turns have separate recovery owners.
           if (
-            activeTurn?.agentId !== QUICK_CHAT_AGENT_ID ||
+            !activeTurn ||
             activeTurn.agentSessionId ||
             activeTurn.configVersion !== null ||
             activeTurn.triggerSource
           )
             continue;
+          if (thread.entryPath === 'conversation') {
+            if (activeTurn.agentId !== QUICK_CHAT_AGENT_ID) continue;
+          } else if (
+            activeTurn.status !== 'running' ||
+            activeTurn.agentId !== ADMINISTRATION_AGENT_ID ||
+            activeTurn.triggerActor.kind !== 'user' ||
+            thread.privateOwnerUserId !== activeTurn.triggerActor.id ||
+            quickChatWorkspaceIdForUser(activeTurn.triggerActor.id, dataRoot) !== workspaceId
+          ) {
+            continue;
+          }
           const cutoff =
             dataRoot &&
             readWorkspaceObservationCutoff(dataRoot, {

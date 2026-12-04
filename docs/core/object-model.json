@@ -962,7 +962,8 @@
             "path": "apps/nanocore/src/storage/control-store-products.ts",
             "lineStart": 161,
             "lineEnd": 176
-          }
+          },
+          "note": "HP19 exits through the M3 Workspace Turn writer before Boot opens admission. The original ordinary Administration Assistant Turn stays interrupted, and its Thread can accept a fresh request. The original request issues no further effects."
         },
         {
           "id": "awaiting-input-gate",

@@ -229,6 +229,12 @@
           "line": 287
         },
         {
+          "name": "recoverWorkspaceAssistantTurns",
+          "kind": "function",
+          "path": "apps/nanocore/src/mode-entry-routes.ts",
+          "line": 2683
+        },
+        {
           "name": "raisePendingRequest",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/pending-requests.ts",

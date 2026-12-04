@@ -240,7 +240,7 @@ describe('B5 attributed Boot recovery', () => {
     CASE_TIMEOUT_MS
   );
 
-  it.fails(
+  it(
     'HP19 interrupts an orphaned private Administration Turn in the personal Workspace while holding an unreadable sibling Workspace',
     async () => {
       const root = await seedRoot(['Healthy before', 'Unreadable sibling', 'Healthy after']);

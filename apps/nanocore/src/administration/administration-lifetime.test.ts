@@ -1428,7 +1428,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
       expectedArtifacts: 0,
     },
   ] as const) {
-    it.fails(`interrupts an orphaned Administration Turn stopped at ${cut} without repeating effects and unblocks the Thread`, async () => {
+    it(`interrupts an orphaned Administration Turn stopped at ${cut} without repeating effects and unblocks the Thread`, async () => {
       const crashed = await runStoppedAdministrationCut(cut);
       expect(crashed.stopped.providerCalls).toBe(expectedProviderCalls);
       expect(crashed.stopped.toolCalls).toBe(expectedToolCalls);
@@ -1562,7 +1562,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
     expect(reopened.createResponses).toHaveBeenCalledTimes(1);
   }, 90_000);
 
-  it.fails('resumes the Boot sweep after stopping between two Administration Turn commits without rewriting the sealed Turn', async () => {
+  it('resumes the Boot sweep after stopping between two Administration Turn commits without rewriting the sealed Turn', async () => {
     const f = await fixture();
     const secondThread = await f.store.createThread(
       f.workspaceId,
@@ -1655,7 +1655,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
     }
   });
 
-  it.fails('publishes interrupted with observation_limit_reached when the orphaned Administration Turn has a retained observation cutoff', async () => {
+  it('publishes interrupted with observation_limit_reached when the orphaned Administration Turn has a retained observation cutoff', async () => {
     const crashed = await runStoppedAdministrationCut('during-loop-after-counted-tool');
     const turnId = crashed.stopped.turnId!;
     const workspaceDb = openWorkspaceDb(crashed.dataRoot, crashed.workspaceId);
@@ -1729,7 +1729,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
     expect(reopened.createResponses).toHaveBeenCalledTimes(1);
   }, 90_000);
 
-  it.fails('interrupts both Quick Chat conversation and private Administration Assistant orphans while leaving other Turn owners untouched', async () => {
+  it('interrupts both Quick Chat conversation and private Administration Assistant orphans while leaving other Turn owners untouched', async () => {
     const f = await fixture();
     const conversationThread = await f.store.createThread(f.workspaceId, 'Quick Chat conversation');
     const quickChatOrphan = await f.store.createTurn(
