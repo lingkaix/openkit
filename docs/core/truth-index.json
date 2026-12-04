@@ -1485,10 +1485,10 @@
         },
         {
           "kind": "wire-schema",
-          "symbol": "physicalEpoch: z.string().regex",
+          "symbol": "NanoHostPhysicalEpochSchema",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 815,
-          "lineEnd": 815
+          "lineStart": 816,
+          "lineEnd": 816
         }
       ],
       "tests": [
@@ -1697,8 +1697,8 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 836,
-          "lineEnd": 836
+          "lineStart": 837,
+          "lineEnd": 837
         }
       ],
       "tests": [
@@ -1768,24 +1768,24 @@
       "spec": {
         "heading": "Keyed Sandbox Create Receipts",
         "path": "docs/specs/20261116-nanohost_transport.md",
-        "lineStart": 208,
-        "lineEnd": 208
+        "lineStart": 209,
+        "lineEnd": 209
       },
       "schemaTypes": [
         {
           "kind": "wire-schema",
           "symbol": "CreateReceiptReportSchema",
           "path": "apps/nanocore/src/runtime/nanohost-create-receipt.ts",
-          "lineStart": 67,
-          "lineEnd": 67
+          "lineStart": 68,
+          "lineEnd": 68
         }
       ],
       "tests": [
         {
           "name": "compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 806,
-          "lineEnd": 806
+          "lineStart": 808,
+          "lineEnd": 808
         },
         {
           "name": "consumes a dropped Create result by its original Q on a successor connection",
