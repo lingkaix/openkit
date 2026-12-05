@@ -9,7 +9,6 @@ import {
   readRetainedV1,
   type StopReason,
   StopReasonSchema,
-  type TurnStatus,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -68,6 +67,7 @@ export {
   getWorkerControlAcceptedFinalStatus,
   hasPendingWorkerCancellationFinal,
 } from './worker-control-final-receipt.js';
+export { turnStatusForCanonicalWorkerStopReason } from './worker-stage.js';
 
 type WorkerControlReceiptDb = { readonly sqlite: Database.Database };
 
@@ -124,25 +124,6 @@ export function canonicalStopReasonForAcceptedWorkerFinalStatus(
       : terminalCause === 'raw-output-unavailable'
         ? 'error'
         : stopReason;
-}
-
-/**
- * Maps one canonical worker stop reason to its product Turn status.
- *
- * @param stopReason Canonical Core stop reason.
- * @returns Product Turn status required by that reason.
- */
-export function turnStatusForCanonicalWorkerStopReason(stopReason: 'aborted'): 'interrupted';
-export function turnStatusForCanonicalWorkerStopReason(
-  stopReason: StopReason
-): Extract<TurnStatus, 'interrupted' | 'completed' | 'failed'>;
-export function turnStatusForCanonicalWorkerStopReason(
-  stopReason: StopReason
-): Extract<TurnStatus, 'interrupted' | 'completed' | 'failed'> {
-  if (stopReason === 'completed' || stopReason === 'length' || stopReason === 'budget_exhausted') {
-    return 'completed';
-  }
-  return stopReason === 'aborted' ? 'interrupted' : 'failed';
 }
 
 /**

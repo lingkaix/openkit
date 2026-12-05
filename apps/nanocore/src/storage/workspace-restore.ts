@@ -1573,6 +1573,7 @@ async function restoreArchivedWorkspace(
         const safety = await client.recoverySafety(database, {
           workspaceId,
           sourceDataRoot: dataRoot,
+          reuseWorkspaceFiles: true,
         });
         if (safety !== 'preserved') refuseRecovery('safety-unproved');
         await client.recoveryCleanup(database, {
@@ -1609,7 +1610,7 @@ async function restoreArchivedWorkspace(
       }
       const finalReader = openWorkspaceReadDb(stage, workspaceId);
       try {
-        if (readWorkspaceDrainCensus(finalReader.sqlite).length) refuseRecovery('safety-unproved');
+        if (readWorkspaceDrainCensus(finalReader).length) refuseRecovery('safety-unproved');
       } finally {
         finalReader.sqlite.close();
       }

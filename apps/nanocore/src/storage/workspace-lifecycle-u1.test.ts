@@ -14,11 +14,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { zstdDecompressSync } from 'node:zlib';
-import { WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+import {
+  type WorkspaceQuarantineRecord,
+  WorkspaceSnapshotReportSchema,
+} from '@openkit/app-api-schemas';
+import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -33,6 +36,11 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
+import { commandInputHash } from '../runtime/idempotent-command.js';
+import {
+  listWorkspaceQuarantineRecords,
+  recordWorkspaceQuarantineRecord,
+} from '../runtime/workspace-quarantine-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -55,11 +63,13 @@ import {
   recordWorkspaceOwnerMembership,
 } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openWorkspaceDb } from './db.js';
+import { openWorkspaceDb, openWorkspaceReadDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
+import { readWorkspaceDrainCensus } from './workspace-lifecycle.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const u1TargetWitness = it;
@@ -457,6 +467,149 @@ async function closeIncarnationLease(
 }
 
 describe('U1 Workspace lifecycle contract witnesses', () => {
+  it('[C-W4] refuses an archive with a live Sandbox after its Turn ended', async () => {
+    const f = await fixture();
+    const { attempt, turn } = await retainIncarnationLease(f, {
+      suffix: 'r2_terminal_turn',
+      bindingRef: 'sandbox_u1_r2_terminal_turn',
+    });
+    expect(f.store.getTurnById(turn.id).status).toBe('failed');
+    const response = await archiveWorkspace(f);
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      details: { children: expect.arrayContaining([`sandbox:${attempt.attemptId}`]) },
+    });
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+  }, 120_000);
+
+  it('[C-W1] reports a blocked Task with a completed length-limited Turn', async () => {
+    const f = await fixture();
+    const thread = await f.store.createThread(workspaceId, 'U1 blocked Task census');
+    const command = 'task.start';
+    const requestId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const scope = { workspaceId, threadId: thread.id, actorId: f.ownerId };
+    const prompt = 'U1 Task exceeds the length limit';
+    const turnId = deriveEntityId('tu', { command, requestId, ...scope });
+    const turn = await f.store.createTurn(
+      workspaceId,
+      thread.id,
+      prompt,
+      { kind: 'user', id: f.ownerId },
+      null,
+      {
+        turnId,
+        agentId: 'agent_codex_host',
+        executorKind: 'worker',
+        commandReceipt: {
+          key: commandRequestKey(command, requestId, scope),
+          command,
+          requestId,
+          scope,
+          inputHash: commandInputHash({ input: prompt }),
+          responseKind: 'turn',
+          createdAt,
+          expiresAt: commandRequestExpiresAt(createdAt),
+        },
+      }
+    );
+    await f.store.createItem({
+      id: deriveEntityId('it', ['task-user', turn.id]),
+      type: 'user-message',
+      owner: turn.owner,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      actor: turn.triggerActor,
+      createdAt,
+      completedAt: createdAt,
+      status: 'completed',
+      text: prompt,
+    });
+    await f.store.completeTurn(
+      turn.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'length' }
+    );
+    expect(f.store.getTurnById(turn.id).status).toBe('completed');
+    expect(f.store.getTurnEvents(turn.id)).toContainEqual(
+      expect.objectContaining({
+        event: 'turn.completed',
+        data: expect.objectContaining({ stopReason: 'length' }),
+      })
+    );
+    const replay = await request(f.app, command, {
+      workspaceId,
+      threadId: thread.id,
+      input: prompt,
+      requestId,
+    });
+    expect(replay.status, await replay.clone().text()).toBe(202);
+    expect(await replay.json()).toMatchObject({
+      state: 'blocked',
+      turn: { id: turn.id, status: 'completed' },
+    });
+    const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
+    try {
+      expect(readWorkspaceDrainCensus(db)).toEqual([`task:${turn.id}`]);
+    } finally {
+      db.sqlite.close();
+    }
+  }, 120_000);
+
+  it('[C-W1,W8] carries a quarantine legal hold added after capture into the restored generation', async () => {
+    const f = await fixture();
+    const captured = await captureBackup(f);
+    const timestamp = new Date().toISOString();
+    const storageRef = 'evidence/quarantine/u1-retained.bin';
+    const retainedPath = join(f.dataRoot, 'workspaces', workspaceId, storageRef);
+    mkdirSync(dirname(retainedPath), { recursive: true });
+    const bytes = Buffer.from([0, 42, 255]);
+    writeFileSync(retainedPath, bytes);
+    await shutdownControlStoreWorkerClient();
+    const db = openWorkspaceDb(f.dataRoot, workspaceId);
+    const hold: WorkspaceQuarantineRecord = {
+      id: 'u1_quarantine_hold',
+      workspaceId,
+      lifecycleRecordIds: [],
+      failureKind: 'schema_failure',
+      storageRef,
+      retentionClass: 'legal-hold',
+      requiredHumanDecision: 'Release legal hold.',
+      resolution: 'pending',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      resolvedAt: null,
+    };
+    try {
+      recordWorkspaceQuarantineRecord(db, hold);
+    } finally {
+      db.sqlite.close();
+    }
+    await reopenAdmittedTestNanoHost(f.coreDb);
+    await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+    const prior = generationFact(f.coreDb, workspaceId).generation;
+    const restored = await request(f.app, 'workspace.backup-restore', {
+      workspaceId,
+      backupId: captured.backupId,
+      requestId: randomUUID(),
+      acknowledgeLostSafety: false,
+    });
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    expect(generationFact(f.coreDb, workspaceId).generation).toBe((prior as number) + 1);
+    const successor = openWorkspaceReadDb(f.dataRoot, workspaceId);
+    try {
+      expect(listWorkspaceQuarantineRecords(successor, workspaceId)).toEqual([hold]);
+    } finally {
+      successor.sqlite.close();
+    }
+    expect(readFileSync(retainedPath)).toEqual(bytes);
+    const denied = await archiveWorkspace(f, workspaceId, true);
+    expect(denied.status, await denied.clone().text()).toBe(409);
+    expect((await denied.json()).code).toBe('workspace_deletion_blocked');
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+  }, 120_000);
+
   it('[C-L0] live backup of an Active Workspace is a snapshot read and stays available', async () => {
     const f = await fixture();
     const captured = await captureBackup(f);
