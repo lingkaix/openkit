@@ -53,9 +53,9 @@ import {
   requireCurrentDeploymentAdmin,
   resolveSessionDeploymentAdminTokenId,
 } from './access-token-store.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import type { PublicOperationAccess } from './operation-access.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 /** Current eligibility cause; ownership remains a separate registry identity. */
 export type WorkspaceAuthority = 'member' | 'administrator';
@@ -1343,4 +1343,4 @@ export function authorizedWorkspaceSet(
 }
 
 /** The canonical User lifecycle predicate remains owned by User lifecycle. */
-export { isCanonicalUserActive } from './user-lifecycle.js';
+export { isCanonicalUserActive } from './canonical-user-records.js';

@@ -20,6 +20,7 @@ import {
 import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
 import { listServerAuditEvents } from './audit-events.js';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import type { Actor } from './auth/identity.js';
 import {
   evaluateProductAuthorization,
@@ -27,7 +28,6 @@ import {
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';

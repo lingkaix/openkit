@@ -86,13 +86,13 @@ import {
 import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
 import { createBetterAuth } from './auth/better-auth.js';
 import { consumeServerBootstrapToken, ensureServerBootstrapToken } from './auth/bootstrap-token.js';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import { ensureLocalUser as ensureCanonicalLocalUser } from './auth/identity.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from './auth/nanohost-transport-session.js';
 import { evaluateProductAuthorization } from './auth/operation-authorizer.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import { scopeAdmissionFailures } from './bootstrap/readiness.js';
 import * as capabilityLedger from './capability/usage-ledger.js';
 import {

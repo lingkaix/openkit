@@ -8,13 +8,13 @@ import {
   type Turn,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
   currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import {
   bootWorkspaceWrite,
   holdBootWorkspaceFailure,

@@ -11,7 +11,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';

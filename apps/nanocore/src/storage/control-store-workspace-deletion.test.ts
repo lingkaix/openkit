@@ -533,7 +533,7 @@ describe('native Core Workspace deletion current administrator credential', () =
       const { isCurrentDeploymentAdministrator, isWorkspaceOperationAuthorized } = await import(
         '../auth/operation-authorizer.js'
       );
-      const { isCanonicalUserActive } = await import('../auth/user-lifecycle.js');
+      const { isCanonicalUserActive } = await import('../auth/canonical-user-records.js');
       const owner = openCoreDb(f.root);
       try {
         const auth = createBetterAuth(owner, { env: {} });

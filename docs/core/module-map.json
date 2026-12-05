@@ -244,7 +244,7 @@
           "name": "writeControlThreadLoginProjection",
           "kind": "function",
           "path": "apps/nanocore/src/storage/control-store-products.ts",
-          "line": 147
+          "line": 119
         },
         {
           "name": "startTurn",
@@ -292,13 +292,13 @@
           "name": "prepareControlEntries",
           "kind": "function",
           "path": "apps/nanocore/src/storage/control-store-products.ts",
-          "line": 726
+          "line": 810
         },
         {
           "name": "prepareControlPublication",
           "kind": "function",
           "path": "apps/nanocore/src/storage/control-store-products.ts",
-          "line": 1826
+          "line": 1910
         },
         {
           "name": "NanoHostWorkerRecoveryState",
@@ -707,6 +707,7 @@
         "apps/nanocore/src/storage/runtime-target-*.ts",
         "apps/nanocore/src/storage/worker-image-*.ts",
         "apps/nanocore/src/storage/vault-*.ts",
+        "apps/nanocore/src/storage/access-token-revocation-records.ts",
         "apps/nanocore/src/storage/access-token-verification-codecs.ts",
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/control-store-worker-client.ts",
@@ -733,14 +734,14 @@
         {
           "name": "revokeRunBoundAccessTokensInDb",
           "kind": "function",
-          "path": "apps/nanocore/src/auth/access-token-store.ts",
-          "line": 855
+          "path": "apps/nanocore/src/storage/access-token-revocation-records.ts",
+          "line": 4
         },
         {
           "name": "revokeUserAccessTokensInDb",
           "kind": "function",
           "path": "apps/nanocore/src/auth/access-token-store.ts",
-          "line": 864
+          "line": 856
         },
         {
           "name": "createProductionNanoHostSessionDispatch",

@@ -6,7 +6,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { allocateEntityId } from '@openkit/protocol';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import type { CoreDb } from './storage/db.js';
 
 const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;

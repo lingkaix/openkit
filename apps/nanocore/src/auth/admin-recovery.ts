@@ -31,7 +31,7 @@ import {
 
 export { AdminRecoveryError } from '../storage/admin-recovery-codecs.js';
 
-import { isCanonicalUserActive } from './user-lifecycle.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 
 const MAX_RECOVERY_LIFETIME_MS = 24 * 60 * 60 * 1_000;
 const MAX_RECOVERY_ENVELOPE_BYTES = 4_096;

@@ -34,8 +34,8 @@ import {
   type ControlProductOwner,
   ControlProductPreconditionError,
   getWorkspaceProductReadHandle,
+  writeControlTurnObservationPatch,
 } from './control-store-product-records.js';
-import { writeControlTurnObservationPatch } from './control-store-products.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
