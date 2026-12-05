@@ -97,11 +97,12 @@ function assertNanoHostBoundary(registerRows) {
       row.predecessorOwner,
       /NanoHost|legacy:docs\/specs\/20260802-nanohost_runtime_and_transport|L;|V/u
     );
+    const combinedRow = Object.values(row).join(' | ');
     for (const forbidden of ['Core physical owner', 'remain in Core', 'Core-owned']) {
       assert.equal(
-        row.predecessorOwner.includes(forbidden),
+        combinedRow.includes(forbidden),
         false,
-        `${row.family} owner field names forbidden Core ownership: ${forbidden}`
+        `${row.family} names forbidden Core ownership: ${forbidden}`
       );
     }
     assert.notEqual(row.readerBoundary.trim(), '');
@@ -123,13 +124,15 @@ test('the retained-format register places every NanoHost baseline table in the N
   assert.doesNotThrow(() => assertNanoHostBoundary(rows));
 });
 
-test('a NanoHost row must not name a Core physical owner', () => {
-  const mutated = rows.map((row) => ({ ...row }));
-  const nanoHostRow = mutated.find((row) => nanoHostTables(row).length > 0);
-  assert.ok(nanoHostRow, 'fixture has a NanoHost row to mutate');
-  nanoHostRow.predecessorOwner = 'Core physical owner; L; V';
-  assert.throws(() => assertNanoHostBoundary(mutated), /Core physical owner/u);
-});
+for (const field of ['predecessorOwner', 'readerBoundary', 'fixtureSources']) {
+  test(`a NanoHost row rejects a Core ownership claim in ${field}`, () => {
+    const mutated = rows.map((row) => ({ ...row }));
+    const nanoHostRow = mutated.find((row) => nanoHostTables(row).length > 0);
+    assert.ok(nanoHostRow, 'fixture has a NanoHost row to mutate');
+    nanoHostRow[field] = `${nanoHostRow[field]}; Core physical owner`;
+    assert.throws(() => assertNanoHostBoundary(mutated), /Core physical owner/u);
+  });
+}
 
 test('a second database claiming a NanoHost table is rejected', () => {
   const mutated = rows.map((row) => ({ ...row }));
