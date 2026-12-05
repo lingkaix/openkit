@@ -31,10 +31,12 @@ import {
 import {
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
+  readNanoHostSealedInspectionSlot,
 } from '../runtime/nanohost-harness-records.js';
 import {
   type NanoHostRetirementProof,
   readOriginalNanoHostRetirementProof,
+  recordOriginalNanoHostInspectionNoSend,
   retainOriginalNanoHostRetirementProof,
 } from '../runtime/nanohost-retirement-proof.js';
 import {
@@ -757,7 +759,7 @@ export function bindBootNanoHostAttemptRecovery(
         observed: NanoHostClaimedCleanupResult,
         requestId: string,
         pinnedFence: string | null,
-        retainedCreateRequestId?: string
+        releaseProof?: Pick<NanoHostRetirementProof, 'createRequestId' | 'claim'>
       ) => {
         const current = readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
         if (
@@ -772,7 +774,7 @@ export function bindBootNanoHostAttemptRecovery(
           observed.proof.requestId !== requestId ||
           observed.proof.proofKind !== 'epoch-fenced' ||
           observed.proof.originPhysicalEpoch !== session.originPhysicalEpoch ||
-          (retainedCreateRequestId === undefined &&
+          (!releaseProof &&
             (observed.proof.observingPhysicalEpoch !== target.physicalEpoch ||
               observed.observer.connectionGeneration !== target.connectionGeneration)) ||
           observed.observer.identityId !== target.identityId ||
@@ -790,8 +792,7 @@ export function bindBootNanoHostAttemptRecovery(
           const writer = observed.proof.writerObservation;
           if (
             !census ||
-            (retainedCreateRequestId !== undefined &&
-              census.create.requestId !== retainedCreateRequestId) ||
+            (releaseProof && census.create.requestId !== releaseProof.createRequestId) ||
             census.create.storageRef !== writer.storageRef ||
             census.create.generation !== writer.attachmentGeneration
           )
@@ -799,15 +800,42 @@ export function bindBootNanoHostAttemptRecovery(
         } finally {
           workspace.sqlite.close();
         }
-        await owner.harnessLifecycle({
-          kind: 'sandbox.seal-stopped-ingress',
+        const seal = {
+          kind: 'sandbox.seal-stopped-ingress' as const,
           attemptId: current.attempt.attemptId,
           fenceRef: current.attempt.fenceRef,
           observingGeneration: observed.observer.connectionGeneration,
-          ...(retainedCreateRequestId === undefined ? {} : { retainedReleaseProof: true }),
+          ...(releaseProof ? { retainedReleaseProof: true as const } : {}),
           stop: observed.proof,
           timestamp: now(),
-        });
+        };
+        await owner.harnessLifecycle(seal);
+        if (releaseProof) {
+          const readSlot = () =>
+            owner.readWorkerCompletion((sqlite) =>
+              readNanoHostSealedInspectionSlot({ sqlite }, releaseProof.claim)
+            );
+          const slot = readSlot();
+          if (slot.state !== 'ready') return hold;
+          if (slot.value) {
+            const expected = slot.value;
+            const accounted = await recordOriginalNanoHostInspectionNoSend(
+              coreDb.dataRoot,
+              current.attempt,
+              expected,
+              () => {
+                const read = readSlot();
+                if (
+                  read.state !== 'ready' ||
+                  !isDeepStrictEqual(read.value, expected) ||
+                  cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+                )
+                  throw new ControlProductPreconditionError();
+              }
+            );
+            if (accounted) await owner.harnessLifecycle({ ...seal, noSendInspection: expected });
+          }
+        }
         // A sealed Harness is not proof of completed Workspace closure or covering release.
         return hold;
       };
@@ -1022,7 +1050,7 @@ export function bindBootNanoHostAttemptRecovery(
           exact.fenceRef
         );
         // The Native writer rereads O35 before sealing even when the original observer is gone.
-        return inspectFencedResult(observed, requestId, exact.fenceRef, pin.createRequestId);
+        return inspectFencedResult(observed, requestId, exact.fenceRef, exact);
       }
       if (!occurrence && (!close || committedFence)) return hold;
 

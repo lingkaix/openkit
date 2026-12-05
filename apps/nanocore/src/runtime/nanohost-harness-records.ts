@@ -1605,7 +1605,7 @@ export function isRc2SandboxIngressSealed(
     .get(incarnationId);
 }
 
-/** Marks the exact sole claim closing; an expired queued inspection was never delivered. */
+/** Seals the exact sole claim. The queued slot stays correlated until its Workspace acknowledgement. */
 export function sealRc2SandboxHarnessIngress(
   owner: NanoHostHarnessDb,
   input: {
@@ -1621,21 +1621,19 @@ export function sealRc2SandboxHarnessIngress(
     generation: number;
     workSlotRef: string;
     expectedClaim?: { participantId: string; originalLaunchRef: string };
-    timestamp: string;
   }
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost ingress requires its Native write transaction.');
   const claims = owner.sqlite
     .prepare(`SELECT participant_id AS participantId, state, original_launch_ref AS originalLaunchRef,
-    schema_version AS schemaVersion, harness_instance_id AS harnessInstanceId
+    schema_version AS schemaVersion
     FROM sandbox_participants WHERE sandbox_incarnation=? AND state IN ('claimed','closing') LIMIT 2`)
     .all(input.incarnationId) as {
     participantId: string;
     originalLaunchRef: string;
     state: 'claimed' | 'closing';
     schemaVersion: unknown;
-    harnessInstanceId: string;
   }[];
   const claim = claims[0];
   if (
@@ -1673,32 +1671,82 @@ export function sealRc2SandboxHarnessIngress(
   )
     throw new Error('NanoHost ingress sole participant has foreign lineage.');
   if (claim.state === 'closing') return;
-  const queued = owner.sqlite
-    .prepare(`SELECT harness_instance_id AS harnessInstanceId
-    FROM harness_instance_records WHERE sandbox_runtime_id=? AND operation_state='queued'`)
-    .all(input.incarnationId) as { harnessInstanceId: string }[];
-  for (const { harnessInstanceId } of queued) {
-    const harness = requireHarness(owner, harnessInstanceId);
-    if (
-      harnessInstanceId === claim.harnessInstanceId &&
-      harness.operation === 'session.inspect' &&
-      harness.operation_id &&
-      harness.operation_sequence !== null
-    ) {
-      withdrawUndispatchedInspection(
-        owner,
-        harness,
-        harness.operation_id,
-        harness.operation_sequence,
-        input.timestamp
-      );
-    }
-  }
   const changed = owner.sqlite
     .prepare(`UPDATE sandbox_participants SET state='closing'
     WHERE participant_id=? AND state='claimed'`)
     .run(claim.participantId);
   if (changed.changes !== 1) throw new Error('NanoHost original ingress changed before sealing.');
+}
+
+export interface NanoHostSealedInspectionSlot {
+  readonly harnessInstanceId: string;
+  readonly bindingRef: string;
+  readonly operationId: string;
+  readonly sequence: number;
+  readonly commandFingerprint: string;
+}
+
+/** The sealed claim fixes the original slot and prevents further queueing or first dispatch. */
+export function readNanoHostSealedInspectionSlot(
+  owner: NanoHostHarnessDb,
+  claim: {
+    participantId: string;
+    originalLaunchRef: string;
+    sandboxIncarnation: string;
+    dbGeneration: number;
+  }
+): NanoHostSealedInspectionSlot | null {
+  const row = owner.sqlite
+    .prepare(`SELECT h.harness_instance_id AS harnessInstanceId
+    FROM sandbox_participants p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
+      AND h.sandbox_runtime_id=p.sandbox_incarnation WHERE p.participant_id=? AND p.original_launch_ref=?
+      AND p.sandbox_incarnation=? AND p.db_generation=? AND p.state='closing' AND p.schema_version=1`)
+    .get(
+      claim.participantId,
+      claim.originalLaunchRef,
+      claim.sandboxIncarnation,
+      claim.dbGeneration
+    ) as { harnessInstanceId: string } | undefined;
+  if (!row) return null;
+  const harness = requireHarness(owner, row.harnessInstanceId);
+  if (
+    harness.operation_state !== 'queued' ||
+    harness.operation !== 'session.inspect' ||
+    !harness.operation_id ||
+    harness.operation_sequence !== harness.next_sequence ||
+    !harness.command_fingerprint ||
+    !harness.command_body_json ||
+    sha256Hex(harness.command_body_json) !== harness.command_fingerprint
+  )
+    return null;
+  return {
+    harnessInstanceId: harness.harness_instance_id,
+    bindingRef: harness.harness_binding_ref,
+    operationId: harness.operation_id,
+    sequence: harness.next_sequence,
+    commandFingerprint: harness.command_fingerprint,
+  };
+}
+
+/** The Native writer rechecks the slot after the Workspace owner records exact no-send. */
+export function expireNanoHostSealedInspectionSlot(
+  owner: NanoHostHarnessDb,
+  claim: Parameters<typeof readNanoHostSealedInspectionSlot>[1],
+  expected: NanoHostSealedInspectionSlot,
+  timestamp: string
+): void {
+  if (
+    !owner.sqlite.inTransaction ||
+    !isDeepStrictEqual(readNanoHostSealedInspectionSlot(owner, claim), expected)
+  )
+    throw new Error('NanoHost sealed inspection no longer matches its original no-send proof.');
+  withdrawUndispatchedInspection(
+    owner,
+    requireHarness(owner, expected.harnessInstanceId),
+    expected.operationId,
+    expected.sequence,
+    timestamp
+  );
 }
 
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */
@@ -1961,6 +2009,10 @@ export function expireNanoHostHarnessQueuedOperation(
     if (harness.operation_state !== 'queued') {
       throw new Error('NanoHost Harness enqueue expiry does not match a queued operation.');
     }
+    if (isRc2SandboxIngressSealed(owner, harness.sandbox_runtime_id))
+      throw new Error(
+        'Sealed NanoHost Harness expiry requires the original Workspace no-send acknowledgement.'
+      );
     const expected = input.expectedInspection;
     if (expected) {
       withdrawUndispatchedInspection(

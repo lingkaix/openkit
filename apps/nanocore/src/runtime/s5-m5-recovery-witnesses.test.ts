@@ -8,6 +8,8 @@
  * Governing card: s5-invariants.md (Cards 1 & 3, Candidate rows, Interleavings, Build order step 3).
  * Consumed cards: s6-invariants.md, s4p-invariants.md, s1-invariants.md, s3-ledger.md.
  */
+import { canonicalJsonText } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it, vi } from 'vitest';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
@@ -27,12 +29,15 @@ import {
   s5RedWitness,
 } from '../test-support/s5-closeout-fixture.js';
 import * as attemptOwner from './execution-attempts.js';
+import { readExecutionJournalInvocation } from './execution-journal.js';
 import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
+import { prepareNanoHostHarnessOperation } from './nanohost-harness-records.js';
 import { readOriginalNanoHostRetirementProof } from './nanohost-retirement-proof.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import { beginWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
@@ -151,6 +156,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     'same Epoch',
     'no immutable pin',
     'lost Core before M4',
+    'cold queued inspection',
   ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s)',
     async (cut) => {
@@ -178,6 +184,73 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           attachmentGeneration: binding!.attachmentGeneration,
         };
         expect(binding?.state).toBe('attached');
+        const queuedInspection =
+          cut === 'cold queued inspection'
+            ? await (async () => {
+                const selected = readAdmittedTestNanoHost(live.coreDb, (sqlite) => {
+                  const row = sqlite
+                    .prepare(`SELECT p.harness_instance_id AS harnessInstanceId,
+              h.harness_binding_ref AS bindingRef, p.agent_session_id AS agentSessionId,
+              p.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId
+              FROM sandbox_participants p JOIN harness_instance_records h
+                ON h.harness_instance_id=p.harness_instance_id WHERE p.attempt_id=?`)
+                    .get(attempt.attemptId) as {
+                    harnessInstanceId: string;
+                    bindingRef: string;
+                    agentSessionId: string;
+                    agentSessionRuntimeBindingId: string;
+                  };
+                  const prepared = prepareNanoHostHarnessOperation(
+                    live.coreDb,
+                    {
+                      operation: 'session.inspect',
+                      harnessInstanceId: row.harnessInstanceId,
+                      body: {
+                        agentSessionId: row.agentSessionId,
+                        agentSessionRuntimeBindingId: row.agentSessionRuntimeBindingId,
+                      },
+                      timestamp: new Date().toISOString(),
+                    },
+                    { sqlite }
+                  );
+                  return { command: prepared.command, bindingRef: row.bindingRef };
+                });
+                const { command, bindingRef } = selected;
+                const scope = { dataRoot: live.coreDb.dataRoot, workspaceId: attempt.workspaceId };
+                const wait = await beginWorkerTurnJournalStep(
+                  live.store,
+                  scope,
+                  turnId,
+                  'inspect-session',
+                  {
+                    operation: 'worker.session.inspect.wait',
+                    sequence: null,
+                    requestId: turnId,
+                    bindingRef,
+                  },
+                  { attemptId: attempt.attemptId, operationId: null, deadline: null }
+                );
+                const child = await beginWorkerTurnJournalStep(
+                  live.store,
+                  scope,
+                  turnId,
+                  'inspect-session',
+                  {
+                    operation: 'session.inspect',
+                    sequence: command.sequence,
+                    requestId: command.operationId,
+                    bindingRef,
+                  },
+                  {
+                    attemptId: attempt.attemptId,
+                    operationId: command.operationId,
+                    deadline: null,
+                    parent: wait,
+                  }
+                );
+                return { command, wait, child };
+              })()
+            : undefined;
         if (cut === 'no immutable pin') {
           // Remove only the U2 pin; leave the original Workspace Q and attachment intact.
           mutateAdmittedTestNanoHost(live.coreDb, (sqlite) => {
@@ -192,6 +265,33 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
         await live.crashCore();
         const cold = await live.openColdCore(register);
         await cold.boot();
+        if (queuedInspection) {
+          // The shim is absent. Retain the exact prepared slot without simulating a poll or result.
+          const { command } = queuedInspection;
+          mutateAdmittedTestNanoHost(cold.coreDb, (sqlite) => {
+            const body = canonicalJsonText(command.body);
+            expect(
+              sqlite
+                .prepare(`UPDATE harness_instance_records SET operation_state='queued',
+              operation='session.inspect', operation_id=?, operation_sequence=?, command_body_json=?, command_fingerprint=?
+              WHERE harness_instance_id=? AND next_sequence=? AND operation_state IN ('idle','settled')`)
+                .run(
+                  command.operationId,
+                  command.sequence,
+                  body,
+                  sha256Hex(body),
+                  command.harnessInstanceId,
+                  command.sequence
+                ).changes
+            ).toBe(1);
+          });
+          const native = cold.recovery.admittedNanoHostRecovery.value.owner;
+          const seal = native.harnessLifecycle;
+          cutFence = vi.spyOn(native, 'harnessLifecycle').mockImplementationOnce(async (input) => {
+            await seal(input);
+            throw new Error('Lost Core after Native seal and before Workspace no-send.');
+          });
+        }
         const dispatch = vi.spyOn(cold.dispatch, 'effect');
         const resultWait = vi.spyOn(cold.dispatch, 'expectResultOnly');
         const proof = () => {
@@ -344,6 +444,79 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
                 .get(attempt.attemptId)
             )
           ).toEqual({ state: 'closing' });
+          expect(replayDispatch).not.toHaveBeenCalled();
+          expect(replayWait).not.toHaveBeenCalled();
+          expect(reopened.readStorageBindings()[0]).toEqual(binding);
+          return;
+        }
+        if (queuedInspection) {
+          await expect(raw).rejects.toSatisfy(
+            (error: unknown) =>
+              error instanceof AggregateError &&
+              error.errors.some(
+                (cause) =>
+                  cause instanceof Error &&
+                  cause.message === 'Lost Core after Native seal and before Workspace no-send.'
+              )
+          );
+          cutFence?.mockRestore();
+          cutFence = undefined;
+          const slots = (core: typeof cold.coreDb) =>
+            readAdmittedTestNanoHost(core, (sqlite) =>
+              sqlite
+                .prepare(`SELECT operation_state AS state,
+            operation_id AS operationId, next_sequence AS sequence FROM harness_instance_records WHERE harness_instance_id=?`)
+                .get(queuedInspection.command.harnessInstanceId)
+            );
+          const readSteps = (current: typeof cold) => {
+            const workspace = openAdmittedWorkspaceReadDb(
+              current.coreDb.dataRoot,
+              attempt.workspaceId
+            );
+            try {
+              return [queuedInspection.child, queuedInspection.wait].map((step) =>
+                readExecutionJournalInvocation(workspace, {
+                  execution: step.execution.ref,
+                  stepId: step.stepId,
+                })
+              );
+            } finally {
+              workspace.sqlite.close();
+            }
+          };
+          const { operationId, sequence } = queuedInspection.command;
+          expect(slots(cold.coreDb)).toEqual({ state: 'queued', operationId, sequence });
+          expect(readSteps(cold).map((step) => step.state)).toEqual(['intent', 'intent']);
+          await cold.crashCore();
+          const reopened = await live.openColdCore(register);
+          const replayDispatch = vi.spyOn(reopened.dispatch, 'effect');
+          const replayWait = vi.spyOn(reopened.dispatch, 'expectResultOnly');
+          await reopened.boot();
+          expect((await reopened.connectAndReady(S5_HEPOCH_E3)).status).toBe(204);
+          const replay = () =>
+            runNanoHostAttemptRecoveryMaintenance(reopened.coreDb, {
+              ...reopened.recovery,
+              now: () => afterDeadline,
+            });
+          await replay();
+          expect(slots(reopened.coreDb)).toEqual({ state: 'idle', operationId: null, sequence });
+          const steps = readSteps(reopened);
+          expect(steps.map((step) => step.state)).toEqual(['cancelled', 'cancelled']);
+          expect(steps[0]!.control.outputRefs).toHaveLength(1);
+          expect(steps[0]!.control.outputRefs).toEqual(steps[1]!.control.outputRefs);
+          const noSend = steps[0]!.control.outputRefs[0]!;
+          expect(noSend.startsWith('worker.no-send/v1:')).toBe(true);
+          expect(JSON.parse(noSend.slice('worker.no-send/v1:'.length))).toMatchObject({
+            slot: {
+              operationId,
+              sequence,
+              harnessInstanceId: queuedInspection.command.harnessInstanceId,
+            },
+            child: steps[0]!.ref,
+            wait: steps[1]!.ref,
+          });
+          await replay();
+          expect(readSteps(reopened)).toEqual(steps);
           expect(replayDispatch).not.toHaveBeenCalled();
           expect(replayWait).not.toHaveBeenCalled();
           expect(reopened.readStorageBindings()[0]).toEqual(binding);

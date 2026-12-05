@@ -5,14 +5,17 @@ import { openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js'
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import { readExecutionJournalInvocation, readExecutionJournalRoot } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
 import {
   type NanoHostRetirementProof,
   NanoHostRetirementProofSchema,
   nanoHostRetirementProofOperation as operation,
   readOriginalNanoHostReleaseSubject as originalRelease,
   nanoHostRetirementProofRef as proofRef,
+  readOriginalNanoHostInspectionNoSend,
   readOriginalNanoHostRetirementProof,
 } from './nanohost-retirement-proof-records.js';
+import { endWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 
 export {
   type NanoHostRetirementProof,
@@ -135,4 +138,36 @@ export async function retainOriginalNanoHostRetirementProof(
   if (result?.state !== 'completed' || !isDeepStrictEqual(result.proof, proof))
     throw new Error('NanoHost original release lacks its committed Stop proof.');
   return result;
+}
+
+/** Accounts for both original intents before the Native writer may expire the retained slot. */
+export async function recordOriginalNanoHostInspectionNoSend(
+  dataRoot: string,
+  attempt: SchedulerExecutionAttemptRecord,
+  slot: NanoHostSealedInspectionSlot,
+  assertStillQueued: () => void
+): Promise<boolean> {
+  const store = new FsStore({ dataRoot });
+  const scope = { dataRoot, workspaceId: attempt.workspaceId };
+  const read = () => {
+    const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
+    try {
+      return workspace.sqlite
+        .transaction(() => readOriginalNanoHostInspectionNoSend(workspace, attempt, slot))
+        .deferred();
+    } finally {
+      workspace.sqlite.close();
+    }
+  };
+  for (const role of ['child', 'wait'] as const) {
+    const plan = read();
+    if (!plan) return false;
+    if (plan[role].state === 'cancelled') continue;
+    assertStillQueued();
+    await endWorkerTurnJournalStep(store, scope, plan[`${role}Intent`], 'cancelled', [
+      plan.noSendRef,
+    ]);
+  }
+  const result = read();
+  return result?.child.state === 'cancelled' && result.wait.state === 'cancelled';
 }
