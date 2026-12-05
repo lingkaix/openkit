@@ -24,6 +24,7 @@
     "apps/nanocore/src/bootstrap/lock.ts\tchild_process:spawnSync\te3ceef42fd1d6a7d789938c8d95c4cdd6c84b825d28cb5dec28d4b31276ebeab": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:closeSync\t61c0f756b55c1203f4d5b85c8c56439f5b0315d314124f77a8118d5ccbeaa1d9": 2,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:existsSync\tccbeb4a9237933f0614fda7aaf673b14b929a96a6ec5a13c66fd37613b382d47": 1,
+    "apps/nanocore/src/bootstrap/lock.ts\tfs:fstatSync\td0b95107b3a428122f01a3de32dc852efe7f434095cc9425d76f0e4069496c09": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:openSync\t6f94af37d25d777f6cca307f1a0aa3d6a4eca1dfd8d2e0e4e2aa058c666c579c": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:unlinkSync\te1b0b731614d02c34f67fbd0ca5e07bf1b5d794fd9012f98c60cb9e01c1c6561": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:writeFileSync\tc54fd32f24d2187855922eb07b30b9cbe47c9d939fdec7770c630073788ca45e": 1,
