@@ -1,0 +1,1648 @@
+{
+  "kind": "openkit-target-lifecycle-contract",
+  "schemaVersion": 1,
+  "version": "v3",
+  "counts": {
+    "objects": 19,
+    "lifecycle_objects": 11,
+    "non_lifecycle_objects": 8,
+    "states": 50,
+    "non_terminal_states": 31,
+    "terminal_states": 19,
+    "transitions": 71,
+    "protocols": 5,
+    "premises": 9
+  },
+  "premises": [
+    {
+      "id": "PM1",
+      "statement": "The single Core serializes current authority, admission and revocation under the Workspace guard and uses the Deployment DB compute owner to serialize membership, capacity and drain for an incarnation. SQL commits are never held over a Host call. Boot reconciles cuts before dispatch."
+    },
+    {
+      "id": "PM2",
+      "statement": "Persistence is split across one Deployment SQLite file and one isolated SQLite file per Workspace (versioned by db_generation), with ACID atomicity inside a single SQLite file only."
+    },
+    {
+      "id": "PM3",
+      "statement": "Large immutable byte payloads live in one deployment-local POSIX content-addressed Blob Store with separate Server, User and Workspace namespaces written and fsynced under a GC pin before referencing SQLite commits."
+    },
+    {
+      "id": "PM4",
+      "statement": "The Host daemon and its processes, descendants, shared secret mounts, Volume and pending mutations can survive the Host worker or link. Physical evidence for an individual session requires a trusted Host-attributed process group, complete descendant/writer census and a durable ingress fence. Without that evidence only a qualified whole-incarnation stop can discharge its claim."
+    },
+    {
+      "id": "PM5",
+      "statement": "Each non-Stopped Sandbox charges exactly one physical Host slot, even when empty, Stopping or Lost. Configured participant limit N >= 1, per-run worker/budget limits and physical capacity are distinct. Claimed and Closing members consume a participant place. Lowering N blocks new admissions until within limit; it never evicts or rewrites existing records."
+    },
+    {
+      "id": "PM6",
+      "statement": "A Volume generation is pinned to one Host and attached to at most one non-Stopped Sandbox incarnation. Its mount modes, targets and existing contents are shared ambient exposure. Multiple authorized participants in that incarnation may access the same bytes; individual disposal cannot detach, advance the generation, purge or prove integrity."
+    },
+    {
+      "id": "PM7",
+      "statement": "An Agent still admits at most one non-terminal Turn across its Threads. A physical AgentSession is a harness or worker process occurrence, distinct from Agent, Thread, Turn and a provider resume handle. Zero to N participant claims may belong to one Sandbox incarnation. One Turn run may sponsor several sessions, and distinct Agents and Tasks may share only under the same explicit mutual sharing and admission rule. The persistence format has no single-session constraint."
+    },
+    {
+      "id": "PM8",
+      "statement": "External model providers and external MCP/HTTP tools lack a Core-controlled execution ledger; calls can fail, time out, or succeed with lost replies, and transports may deliver duplicate packets."
+    },
+    {
+      "id": "PM9",
+      "statement": "Wall-clock time can drift or step backward across machines and reboots, while process-local monotonic timers reset whenever a process restarts."
+    }
+  ],
+  "protocols": [
+    {
+      "id": "P1",
+      "rule": "Host Observation & Inventory Reconciliation (Host <-> Core): Authenticate (host_id, host_store_id, boot_id, seq); reject stale or out-of-order snapshots; observations never reverse terminal states. Any Core reboot, missed monotonic lease_ttl, boot_id change, or missing/corrupt host_store_id expires placement authority and quarantines affected resources until full inventory reconciliation covering all daemon containers (running, created, paused, exited/removing), secret/Volume mounts, and Host ledger entries. Query exact outstanding subjects even on an unchanged Online connection and bound capacity waits by Turn.queue_deadline_at (M03, M14, M15). Include the incarnation, membership revision, exact participant IDs, durable Host admissions and closures, cgroups/descendants, outstanding calls and unassigned physical activity. Compare with all Core claims, including unsent reservations, closed originals and retired evidence. A current process list, missing row or count equality cannot establish disposal. Missing, extra or mismatched members quarantine the whole incarnation until reconciled. P1 observations never authorize a launch or release."
+    },
+    {
+      "id": "P2",
+      "rule": "Sandbox & Volume Lifecycle (Core -> Host -> Daemon): Commit Deployment DB reservation before any Host mutation. Serialize live point-of-use authority (principal, Membership, Policy, active parent scope, VaultSecret version) with exact (sandbox_id, sandbox_incarnation); retry idempotently with identical immutable spec and reject conflicting reuse or revoked grants. Only brand-new unpinned Volumes may initialize an on-disk volume_id marker; existing Volumes must verify marker, placement, full target set, and zero writers. Before StoppedAck (S12/S13), Host durably closes ingress for sandbox_incarnation across worker replacement/reboot, joins or physically fences all accepted daemon mutations, and verifies zero processes, unmounted/wiped secret tmpfs, and unmounted Volume while retaining P3 command tombstones until Workspace settlement. Separate verified wipe (V7), unavailability, and unknown cleanup (V8 -> Lost). Lost replies safely repeat the same proof (M02-M05, M15). Membership, per-subject fencing and whole-retirement follow the participant_contract. Commit a claim before any session launch, serialize grant handoff with revocation, durably admit launch at most once, and reject closed IDs across reconnect and worker replacement. Fence and prove only the named process tree for member close. Before whole drain freeze new joins, capture original members and close each ingress; qualification must include accepted or delayed starts, execs, captures, mounts and all contributors. Report member proof independently of whole stop. Replay original committed coverage before consulting current generation."
+    },
+    {
+      "id": "P3",
+      "rule": "Sandbox Command Admission, Streaming & Settlement (Core <-> Host <-> Daemon): Require Complete ToolCall and live authority check, then commit Workspace ToolResult(Open, call_id) intent once before dispatch. Host fsyncs ledger admission (and any new parent dir) at most once for exact (workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id, run_occurrence_id, call_id) before invoking daemon; AbortCommand fences exactly the addressed call, participant close fences its future launches/execs, and whole retirement fences all members. Bind trusted Host ingress to participant identity; never accept a guest-supplied participant_id as authority. After close allow only query, capture and readback of original accepted work. A late callback must match its own participant, ToolCall, Item and offset. Preserve proved finals and durable output before disposing the source. Stream output by byte offset (deduplicated by offset+hash), upload large outputs to Blob Store before Completed ledger fsync, and seal Workspace ToolResult + next Turn step cursor in one transaction. On disconnect/crash after admission without proved completion, query exact call_id on reconnect or seal Incomplete(outcome=unknown) and never re-execute. Retain Host terminal/admission tombstones across Sandbox stop until durable Workspace settlement and late-delivery exclusion (M03, M06, M10, M15)."
+    },
+    {
+      "id": "P4",
+      "rule": "External Model & Service Calls (Core -> External APIs/MCP): Pure side-effect-free model inference streams provisional Deltas into Open Item; on drop/timeout, seal Open -> Incomplete (excluded from LLM context) and retry a fresh Item within budget. Effectful external tool/MCP calls (and provider calls with side effects or material per-call actions) serialize live authority, commit ToolResult(Open, call_id) before send, and require receiver-side duplicate suppression keyed by call_id or fail closed before dispatch on a duplicating transport. On drop/timeout after send, query exact occurrence if supported or seal Incomplete(outcome=unknown) and fail Turn closed without automatic retry, recording outcome_unknown in Turn/Task/Goal context (M05, M06, M12)."
+    },
+    {
+      "id": "L0",
+      "rule": "Local Persistence, Blob Pinning & Cross-DB Ordering (Core Blob Store <-> Workspace DB <-> Deployment DB): Hold a shared Blob Store publish/GC exclusion pin from fsyncing the scope-qualified Blob (and its parent directory) through referencing SQLite COMMIT (WAL + synchronous=FULL), and ACK callers only after durable commit (live backup ACKs only after fsynced manifest publication over a read-only snapshot). Gate Workspace DB writer opens behind Core Instance Manager's exclusive admission guard; publish restores via new db_generation file selected in one Deployment DB commit. Reserve initial participant claim(s) and capacity in Deployment DB before conditional T1. Additional members of a Running run require that exact still-live run. Before first Host handoff read back the claims, T1, fresh authority and open ingress. Boot rereads the same original pair, completes valid placement or closes that member with evidence. Commit Workspace exit/withdrawal intent before retiring a member in normal operation. Lost, physical fence or immediate authority cutoff closes admission first, then Runtime settles each exact affected run from retained evidence. Never overwrite an accepted final. Commit each disposition/coverage with its release in Deployment DB, and resume pending cross-DB publication by original key. Bundles and Blob references retain their data scope."
+    }
+  ],
+  "objects": [
+    {
+      "name": "Workspace",
+      "store": "Deployment DB",
+      "owner": "Core Instance Manager",
+      "states": ["Restoring", "Active", "Archiving", "Archived", "Deleted"],
+      "terminal": ["Deleted"],
+      "transitions": ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8", "W9"]
+    },
+    {
+      "name": "Host",
+      "store": "Deployment DB",
+      "owner": "Core Compute Manager",
+      "states": ["Online", "Unreachable", "Fenced"],
+      "terminal": ["Fenced"],
+      "transitions": ["H1", "H2", "H3", "H4"]
+    },
+    {
+      "name": "Sandbox",
+      "store": "Deployment DB",
+      "owner": "Core Compute Manager",
+      "states": ["Allocating", "Ready", "InUse", "Stopping", "Lost", "Stopped"],
+      "terminal": ["Stopped"],
+      "transitions": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S10",
+        "S11",
+        "S12",
+        "S13"
+      ]
+    },
+    {
+      "name": "SandboxParticipant",
+      "store": "Deployment DB",
+      "owner": "Core Compute Manager",
+      "states": ["Claimed", "Closing", "Disposed"],
+      "terminal": ["Disposed"],
+      "transitions": ["J1", "J2"],
+      "state_guarantees": {
+        "Claimed": ["G2", "G4"],
+        "Closing": ["G2", "G3", "G5"],
+        "Disposed": ["G1", "G2", "G3"]
+      }
+    },
+    {
+      "name": "Volume",
+      "store": "Deployment DB",
+      "owner": "Core Compute Manager",
+      "states": ["Ready", "Attached", "Deleting", "Deleted", "Lost"],
+      "terminal": ["Deleted", "Lost"],
+      "transitions": ["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8"]
+    },
+    {
+      "name": "Agent",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": ["Active", "Stopping", "Stopped"],
+      "terminal": [],
+      "transitions": ["A1", "A2", "A3", "A4"]
+    },
+    {
+      "name": "Turn",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": ["Queued", "Running", "Waiting", "Cancelling", "Completed", "Failed", "Cancelled"],
+      "terminal": ["Completed", "Failed", "Cancelled"],
+      "transitions": [
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "T6",
+        "T7",
+        "T8",
+        "T9",
+        "T10",
+        "T11",
+        "T12",
+        "T13"
+      ]
+    },
+    {
+      "name": "Item",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": ["Open", "Complete", "Incomplete"],
+      "terminal": ["Complete", "Incomplete"],
+      "transitions": ["I1", "I2"]
+    },
+    {
+      "name": "Gate",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Authority",
+      "states": ["Pending", "Approved", "Denied"],
+      "terminal": ["Approved", "Denied"],
+      "transitions": ["G_1", "G_2"]
+    },
+    {
+      "name": "Task",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": ["Blocked", "Active", "Stopping", "Completed", "Failed", "Cancelled"],
+      "terminal": ["Completed", "Failed", "Cancelled"],
+      "transitions": ["K1", "K2", "K3", "K4", "K5", "K6", "K7"]
+    },
+    {
+      "name": "Goal",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": ["Blocked", "Active", "Stopping", "Completed", "Failed", "Cancelled"],
+      "terminal": ["Completed", "Failed", "Cancelled"],
+      "transitions": ["G1_", "G2_", "G3_", "G4_", "G5_", "G6_", "G7_"]
+    },
+    {
+      "name": "Thread",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "Delta",
+      "store": "Core Stream Buffer + Workspace DB Checkpoint",
+      "owner": "Core Workspace Runtime",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "Blob",
+      "store": "Local Disk Blob Store",
+      "owner": "Core Blob Store",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "Artifact",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "KnowledgePage",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Runtime",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "Membership",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Authority",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "Policy",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Authority",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    },
+    {
+      "name": "VaultSecret",
+      "store": "Workspace DB",
+      "owner": "Core Workspace Authority",
+      "states": [],
+      "terminal": [],
+      "transitions": []
+    }
+  ],
+  "transitions": [
+    {
+      "id": "W1",
+      "object": "Workspace",
+      "from": "Restoring",
+      "to": "Active",
+      "trigger": "Staged Workspace DB generation sanitized, verified, and fsynced with all referenced Blobs.",
+      "guard": "Workspace == Restoring under exclusive Workspace guard; staged ws_<id>.gen_<n+1>.sqlite has clean WAL/SHM sidecars, all referenced Blobs fsynced under Blob GC pin, Open Items sealed via I2 (outcome=unknown on ToolResult), Cancelling Turns finalized via T13, Queued/Waiting/Running Turns finalized via T2/T6/T10 (restored_from_snapshot), Pending Gates denied via G_2, non-terminal Tasks/Goals finalized preserving outcome_unknown, Agents set to Stopped preserving Thread inboxes, Membership rebound to verified deployment principals, Policy re-evaluated, and VaultSecret.current_version_id cleared on cross-deployment import.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Single Deployment DB commit selects active_db_generation = n+1 and sets Workspace = Active (namespacing packets/handles by db_generation and scheduling reap of superseded gen_<n>); secrets, Agents, and schedules require explicit current authorization before running. Do not import or resume physical participant claims from a snapshot. Stale-generation joins, closes and result deliveries are rejected.",
+      "premises": ["PM1", "PM2", "PM3", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "restore_deadline_at (monotonic elapsed timer)",
+        "disposition": "W1 -> Active on verified publication; W2 -> Archived (overwrite rollback) or W3 -> Deleted (new-target abort) on error or timeout."
+      }
+    },
+    {
+      "id": "W2",
+      "object": "Workspace",
+      "from": "Restoring",
+      "to": "Archived",
+      "trigger": "Overwrite-restore staging, verification, or sanitization failed or restore_deadline_at expired before W1 commit.",
+      "guard": "Workspace == Restoring and prior Archived predecessor gen_<n> remains intact on disk (active_db_generation == n).",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Workspace = Archived retaining active_db_generation = n; discards unpublished gen_<n+1> staging files and releases staging Blob GC pin.",
+      "premises": ["PM1", "PM2", "PM3", "PM9"],
+      "exit": {
+        "deadline": "restore_deadline_at (monotonic elapsed timer)",
+        "disposition": "W2 -> Archived preserving original Archived generation intact."
+      }
+    },
+    {
+      "id": "W3",
+      "object": "Workspace",
+      "from": "Restoring",
+      "to": "Deleted",
+      "trigger": "Create, restore, or import into an absent Workspace target failed or restore_deadline_at expired before W1 commit.",
+      "guard": "Workspace == Restoring and active_db_generation IS NULL (no prior Archived predecessor).",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits terminal Workspace = Deleted; idempotently unlinks unpublished staging files and releases staging Blob GC pin.",
+      "premises": ["PM1", "PM2", "PM3", "PM9"],
+      "exit": {
+        "deadline": "restore_deadline_at (monotonic elapsed timer)",
+        "disposition": "W3 -> Deleted removing unpublished staging artifacts."
+      }
+    },
+    {
+      "id": "W4",
+      "object": "Workspace",
+      "from": "Active",
+      "to": "Archiving",
+      "trigger": "Authorized admin/owner invokes archive (delete_after=false) or archive_then_delete (delete_after=true).",
+      "guard": "Workspace == Active; Core Instance Manager holds exclusive Workspace admission guard after waiting out in-flight ordinary writers and dispatches.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Archiving(delete_after) and blocks ordinary writer opens; scoped drain denies all Pending Gates (G_2), stops non-terminal Goals/Tasks (G3_/G4_, K3/K4) and Agents (A1/A2, preserving durable Thread inboxes), requests Stopping on all Workspace Sandboxes, and if delete_after=true initiates V5/V6 Volume deletion. Freeze all joins for this Workspace generation. Whole drain preserves every participant and capture obligation.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "none (Active is steady operational state)",
+        "disposition": "User/admin command triggers W4 -> Archiving."
+      }
+    },
+    {
+      "id": "W5",
+      "object": "Workspace",
+      "from": "Archiving",
+      "to": "Archived",
+      "trigger": "Drain reconciler verifies complete Workspace DB and Deployment DB quiescence.",
+      "guard": "Workspace == Archiving under exclusive Workspace guard; Workspace DB has 0 non-terminal Goals/Tasks/Turns, 0 Open Items, 0 Pending Gates, and 0 non-Stopped Agents; Deployment DB has 0 non-Stopped Sandboxes (Lost blocks W5) and 0 Deleting Volumes for workspace_id; wal_checkpoint(TRUNCATE) succeeded; all writable DB handles closed and new writer opens fenced. Require no outstanding participant claims and exact whole stop coverage for all retired incarnations in this generation.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Workspace = Archived; if delete_after == true, chains W8 -> Deleted.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "Bounded by child Turn/Task/Goal G5 deadlines plus Host P2 stop proof (or human decision)",
+        "disposition": "W5 -> Archived once all physical stops are proven (including via H4 FenceHost if hardware is off), or authorized human W9 -> Active to cancel blocked drain."
+      }
+    },
+    {
+      "id": "W6",
+      "object": "Workspace",
+      "from": "Archived",
+      "to": "Active",
+      "trigger": "Authorized admin/owner invokes unarchive.",
+      "guard": "Workspace == Archived, delete_after == false, and read-only preflight of active_db_generation succeeded.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Workspace = Active and opens Workspace writer admission guard; eligible retained chat Agents may start via A4 to process preserved Thread inbox messages.",
+      "premises": ["PM1", "PM2"],
+      "exit": {
+        "deadline": "none (Archived is quiescent resting state)",
+        "disposition": "User/admin command triggers W6 -> Active, W7 -> Restoring, or W8 -> Deleted."
+      }
+    },
+    {
+      "id": "W7",
+      "object": "Workspace",
+      "from": "Archived",
+      "to": "Restoring",
+      "trigger": "Authorized admin invokes overwrite-restore onto an Archived Workspace.",
+      "guard": "Workspace == Archived (R1) and read-only preflight of bundle plus predecessor gen_<n> succeeded.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Restoring(restore_deadline_at) staging into fresh gen_<n+1> under Blob GC pin while leaving predecessor gen_<n> untouched.",
+      "premises": ["PM1", "PM2", "PM3"],
+      "exit": {
+        "deadline": "none (Archived is quiescent resting state)",
+        "disposition": "W7 -> Restoring on authorized overwrite-restore."
+      }
+    },
+    {
+      "id": "W8",
+      "object": "Workspace",
+      "from": "Archived",
+      "to": "Deleted",
+      "trigger": "Authorized delete on Archived Workspace or chained from W5(delete_after=true).",
+      "guard": "Workspace == Archived (R1) with all writable handles closed and fenced.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits terminal Deleted first; background reaper idempotently unlinks only files of retired (workspace_id, db_generation) and releases Workspace Blob pins for GC.",
+      "premises": ["PM1", "PM2", "PM3", "PM6"],
+      "exit": {
+        "deadline": "none (Archived is quiescent resting state)",
+        "disposition": "W8 -> Deleted on authorized delete or chained archive_then_delete."
+      }
+    },
+    {
+      "id": "W9",
+      "object": "Workspace",
+      "from": "Archiving",
+      "to": "Active",
+      "trigger": "Authorized admin/owner cancels an Archiving drain blocked on unprovable physical cleanup (e.g., partitioned Host still powered on).",
+      "guard": "Workspace == Archiving and active_db_generation is readable.",
+      "writer": "Core Instance Manager",
+      "protocol": "L0",
+      "effects": "Deployment DB commits Workspace = Active and sets delete_after = false while preserving all prior capability revocations, child cancellations, and Lost Sandbox/Volume exclusions.",
+      "premises": ["PM1", "PM2", "PM4"],
+      "exit": {
+        "deadline": "Human decision at any time while Archiving is blocked on outstanding physical proof",
+        "disposition": "W9 -> Active (clears chained delete intent while keeping unsafe resources quarantined)."
+      }
+    },
+    {
+      "id": "H1",
+      "object": "Host",
+      "from": "Online",
+      "to": "Unreachable",
+      "trigger": "Monotonic lease_ttl elapsed without Heartbeat, Core rebooted (expiring pre-boot heartbeat authority), Host boot_id changed, or host_store_id/ledger corruption reported.",
+      "guard": "Host == Online.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Atomically mark Host Unreachable and all affected non-Stopped Sandboxes Lost by S3/S8/S9/S10. Freeze joins, J1 every outstanding member and reconcile all original runs under L0.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "none (Online is steady operational state; liveness checked every lease_ttl)",
+        "disposition": "H1 -> Unreachable on missed heartbeat/reboot/store fault, or H3 -> Fenced on verified decommission."
+      }
+    },
+    {
+      "id": "H2",
+      "object": "Host",
+      "from": "Unreachable",
+      "to": "Online",
+      "trigger": "Authenticated Heartbeat received after Host completed full local container, mount, and ledger census.",
+      "guard": "Host == Unreachable, host_store_id matches registered Host store (or faults quarantined), seq is strictly newer for (host_store_id, boot_id), and unknown physical containers are fenced/scheduled for teardown before advertising free slots. Apply the per-member inventory and discrepancy quarantine in P1. A quarantined unknown footprint must remain charged (or exclude the Host from new placements) until qualified physical proof.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Deployment DB commits Host = Online with fresh monotonic lease_ttl and triggers Lost Sandbox reconciliation (S11/S13) and Volume integrity reconciliation (V4/V8).",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Bounded for waiting callers by Turn.queue_deadline_at; Host exits on reconnect or operator fence",
+        "disposition": "H2 -> Online on verified P1 reconnect, or operator H4 -> Fenced once machine is permanently powered off/isolated."
+      }
+    },
+    {
+      "id": "H3",
+      "object": "Host",
+      "from": "Online",
+      "to": "Fenced",
+      "trigger": "Operator executes FenceHost with verified permanent hardware power-off/destruction/isolation and static credential rotation.",
+      "guard": "Host == Online and physical destruction/isolation plus credential-rotation attestation recorded (logical removal alone is rejected).",
+      "writer": "Core Compute Manager",
+      "protocol": "none",
+      "effects": "Commit Host = Fenced on verified physical proof only. Route non-Stopped incarnations through Lost. Apply S13, J2 and attached V3 only to complete original member covers, in one commit per qualified release; incomplete identity/coverage remains held in Lost for reconciliation. Independently fence inactive pinned Volumes via V4/V8.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "none (Online is steady operational state)",
+        "disposition": "H3 -> Fenced on verified physical decommission."
+      }
+    },
+    {
+      "id": "H4",
+      "object": "Host",
+      "from": "Unreachable",
+      "to": "Fenced",
+      "trigger": "Operator executes FenceHost attesting dead/destroyed/isolated hardware and static credential rotation.",
+      "guard": "Host == Unreachable and verified permanent physical power-off/destruction/isolation plus credential-rotation attestation recorded (forbidden while machine may still run).",
+      "writer": "Core Compute Manager",
+      "protocol": "none",
+      "effects": "Commit Host = Fenced on verified physical proof only. Route non-Stopped incarnations through Lost. Apply S13, J2 and attached V3 only to complete original member covers, in one commit per qualified release; incomplete identity/coverage remains held in Lost for reconciliation. Independently fence inactive pinned Volumes via V4/V8.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "Human operator attestation once hardware is permanently off/isolated",
+        "disposition": "H4 -> Fenced (if machine stays powered on during partition, Host remains Unreachable while Tasks/Turns exit fail-closed via T2/T10/T13/K6/G6_ and Archiving can exit via W9)."
+      }
+    },
+    {
+      "id": "S1",
+      "object": "Sandbox",
+      "from": "Allocating",
+      "to": "Ready",
+      "trigger": "Authenticated ReadyAck(sandbox_id, sandbox_incarnation) received from Online Host.",
+      "guard": "Sandbox == Allocating matching exact (host_id, boot_id, sandbox_incarnation), Host == Online, Workspace == Active (same db_generation), Task == Active, and serialized point-of-use Policy/Membership/VaultSecret grant remains unrevoked (else divert to S2). Verify fresh incarnation census, no orphan user code, immutable exposure manifest and exact mount set.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits Sandbox = Ready with monotonic idle_expires_at. Begin with zero participants and the fixed authorized exposure manifest. The provisioning Task does not by itself authorize other residents.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
+      "exit": {
+        "deadline": "alloc_deadline_at (monotonic elapsed timer)",
+        "disposition": "S1 -> Ready on verified ack, S2 -> Stopping on error/timeout/revocation/cancel, or S3 -> Lost on Host loss."
+      }
+    },
+    {
+      "id": "S2",
+      "object": "Sandbox",
+      "from": "Allocating",
+      "to": "Stopping",
+      "trigger": "EnsureSandbox error, alloc_deadline_at expired, authority/secret revoked before Ready, or parent cancelled/draining while Host == Online.",
+      "guard": "Sandbox == Allocating and Host == Online.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits Stopping(stop_deadline_at) retaining slot and Volume lock; sends DestroySandbox to close Host admission for sandbox_incarnation and join/kill any in-flight daemon Create. Close join ingress and record the empty or verified original census.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "alloc_deadline_at (monotonic elapsed timer)",
+        "disposition": "S2 -> Stopping (never skips Stopping so half-created containers cannot leak)."
+      }
+    },
+    {
+      "id": "S3",
+      "object": "Sandbox",
+      "from": "Allocating",
+      "to": "Lost",
+      "trigger": "Host enters Unreachable (H1), changes boot_id, suffers store loss, or begins H3 FenceHost.",
+      "guard": "Sandbox == Allocating.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Deployment DB commits Sandbox = Lost (tainted forever; retains Host slot and Volume lock until S13).",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "alloc_deadline_at / Host lease_ttl (monotonic)",
+        "disposition": "S3 -> Lost quarantining slot and Volume."
+      }
+    },
+    {
+      "id": "S4",
+      "object": "Sandbox",
+      "from": "Ready",
+      "to": "InUse",
+      "trigger": "First authorized JOIN reserves one or more physical AgentSessions in a Ready Sandbox.",
+      "guard": "Sandbox == Ready, no non-disposed members, verified clean warm state and all participant_contract.admission predicates pass.",
+      "writer": "Core Compute Manager",
+      "protocol": "L0",
+      "effects": "In one Deployment DB commit insert Claimed rows for the initial set, advance membership revision and set Sandbox = InUse. Every further JOIN uses the same predicate and fixes the original identity while leaving InUse unchanged.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "idle_expires_at (monotonic elapsed timer) or Scheduler contention eviction",
+        "disposition": "S4 -> InUse on Turn placement, S6 -> Stopping on idle expiry/eviction/revocation/drain, or S8 -> Lost on Host loss."
+      }
+    },
+    {
+      "id": "S5",
+      "object": "Sandbox",
+      "from": "InUse",
+      "to": "Ready",
+      "trigger": "J2 disposes the last member of an InUse Sandbox.",
+      "guard": "Final J2 covered in same commit, zero other outstanding members or admitted work, whole guest verified quiescent, Host Online, and continued warm exposure including residual data has explicit current authority.",
+      "writer": "Core Compute Manager",
+      "protocol": "L0",
+      "effects": "Commit last J2 and Sandbox = Ready with idle_expires_at together. Preserve membership history, physical slot and Volume attachment. A non-last J2 leaves InUse. For a dirty or unauthorized last close enter S7 or S9 instead.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Each member has its own bounded run and close deadlines; idle TTL starts after the last clean close.",
+        "disposition": "J1/J2 discharge individual members. Last clean J2 gives S5; dirty or compromised shared boundary gives S7, unreachable Host gives S9."
+      }
+    },
+    {
+      "id": "S6",
+      "object": "Sandbox",
+      "from": "Ready",
+      "to": "Stopping",
+      "trigger": "Warm TTL, capacity eviction, loss of warm exposure authority, or authorized whole drain.",
+      "guard": "Ready, no outstanding participants, Host Online. Recheck under the same join/drain guard.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits Stopping(stop_deadline_at) and sends DestroySandbox closing Host ingress for sandbox_incarnation. Freeze the census including earlier member dispositions.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "idle_expires_at (monotonic elapsed timer)",
+        "disposition": "S6 -> Stopping releasing warm cache toward Stopped."
+      }
+    },
+    {
+      "id": "S7",
+      "object": "Sandbox",
+      "from": "InUse",
+      "to": "Stopping",
+      "trigger": "Whole drain requested, exposure revoked, attribution unsafe, unauthorized warm retention, or inability to complete an individual close before its deadline.",
+      "guard": "Sandbox == InUse and Host == Online. Member-local close uses J1/J2 while attribution and authority of siblings remain valid.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Serialize against JOIN, freeze exact membership and accepted sends, commit Stopping(stop_deadline_at) and J1 on remaining Claimed members, revoke new dispatch and send whole Destroy. Preserve all reservations and shared Volume through physical proof.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Whole revocation/drain or escalation from a bounded member-close deadline.",
+        "disposition": "S7 freezes every outstanding member and starts the bounded whole stop."
+      }
+    },
+    {
+      "id": "S8",
+      "object": "Sandbox",
+      "from": "Ready",
+      "to": "Lost",
+      "trigger": "Host enters Unreachable (H1), changes boot_id, loses host_store_id, or begins H3 FenceHost.",
+      "guard": "Sandbox == Ready.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Deployment DB commits Sandbox = Lost retaining Host slot and Volume lock.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "idle_expires_at / Host lease_ttl (monotonic)",
+        "disposition": "S8 -> Lost quarantining slot and Volume."
+      }
+    },
+    {
+      "id": "S9",
+      "object": "Sandbox",
+      "from": "InUse",
+      "to": "Lost",
+      "trigger": "Host enters Unreachable (H1), changes boot_id, loses host_store_id, or begins H3 FenceHost.",
+      "guard": "Sandbox == InUse.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Commit Lost and freeze membership/ingress first; J1 every outstanding Claimed member, retain all member places, Host slot and Volume. Reconcile each original occurrence across DBs (including queued-before-T1); Runtime preserves a proved final, settles each pending call once or records unknown, and fails/cancels the affected run via its eligible edge. Never fail another run by matching only sandbox_id.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Host lease_ttl / Turn turn_deadline_at",
+        "disposition": "S9 quarantines the entire incarnation and reports blockers for all affected runs. P1/P2 re-prove or fence the original members."
+      }
+    },
+    {
+      "id": "S10",
+      "object": "Sandbox",
+      "from": "Stopping",
+      "to": "Lost",
+      "trigger": "stop_deadline_at expired without complete M03 stop proof, Host returned partial/ambiguous census, Host -> Unreachable, or H3 fencing sequence.",
+      "guard": "Sandbox == Stopping.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Commit Lost, retain frozen membership, all unresolved claims, physical slot and Volume. Report unresolved originals to every affected Task and to W5. An original deadline or quarantine escalation never renews a parent wait.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "stop_deadline_at (monotonic elapsed timer)",
+        "disposition": "S12 -> Stopped on verified stop proof, or S10 -> Lost fail-closed quarantine on timeout/fault."
+      }
+    },
+    {
+      "id": "S11",
+      "object": "Sandbox",
+      "from": "Lost",
+      "to": "Stopping",
+      "trigger": "Valid P1 reconciliation on an Online Host (after H2 reconnect or continuously Online after S10) observes container, mount, or unjoined mutation still present.",
+      "guard": "Sandbox == Lost and Host == Online.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits Stopping(stop_deadline_at) and sends DestroySandbox (tainted Lost sandbox never re-enters Ready/InUse). Replay original whole drain with frozen membership and outstanding participant proofs.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Reconciled on every P1 cycle while Host == Online, or exited by human FenceHost (H3/H4)",
+        "disposition": "S11 -> Stopping -> S12 Stopped, or direct S13 -> Stopped once proof or FenceHost completes; parent Task/Goal already exits bounded via K6/G6_."
+      }
+    },
+    {
+      "id": "S12",
+      "object": "Sandbox",
+      "from": "Stopping",
+      "to": "Stopped",
+      "trigger": "Authenticated StoppedAck received from Online Host.",
+      "guard": "Sandbox == Stopping, Host == Online (matching host_store_id and boot_id), Host durably closed admission for sandbox_incarnation, joined/fenced all accepted daemon mutations, verified zero processes, wiped/unmounted secret tmpfs, unmounted Volume, and retained P3 terminal command tombstones. Require participant_contract.disposal.whole: full original census and its current revision, all historical dispositions matched, and every outstanding member disposed by J2 before or within this commit. Qualified whole proof may supply the remaining per-member physical proofs.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Single Deployment DB transaction sets terminal Sandbox = Stopped, releases Host slot, and couples attached Volume release via V2 (verified clean) or V3 (integrity/identity error). Commit original immutable whole cover and remaining J2 dispositions in this same transaction. A duplicate ACK reads the original cover, never the successor occupant.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "stop_deadline_at (monotonic elapsed timer)",
+        "disposition": "S12 -> Stopped releasing slot and updating Volume."
+      }
+    },
+    {
+      "id": "S13",
+      "object": "Sandbox",
+      "from": "Lost",
+      "to": "Stopped",
+      "trigger": "Online Host P1/P2 reconciliation proves closed ingress + joined prior mutations + zero containers/processes/mounts for sandbox_incarnation, OR Host commits Fenced (H3/H4).",
+      "guard": "Sandbox == Lost and (Online Host M03 closed-ingress + zero-footprint proof verified OR Host == Fenced). Require participant_contract.disposal.whole: full original census and its current revision, all historical dispositions matched, and every outstanding member disposed by J2 before or within this commit. Qualified whole proof may supply the remaining per-member physical proofs. A verified permanent physical fence can prove zero surviving code/exposure despite a dead Host. Reconstruct exact membership from durable Core admissions and retained evidence; unidentified contributors or required outstanding capture bar successful cover.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Single Deployment DB transaction sets terminal Sandbox = Stopped, releases Host slot, and couples attached Volume transition via V2 (verified clean on Online Host) or V3 (Host == Fenced or Volume unverified). Commit original immutable whole cover and remaining J2 dispositions in this same transaction. A duplicate ACK reads the original cover, never the successor occupant.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
+      "exit": {
+        "deadline": "Next valid P1 reconciliation on Online Host or human FenceHost (H3/H4)",
+        "disposition": "S13 -> Stopped."
+      }
+    },
+    {
+      "id": "V1",
+      "object": "Volume",
+      "from": "Ready",
+      "to": "Attached",
+      "trigger": "Sandbox(Allocating) locks Volume in Deployment DB.",
+      "guard": "Volume == Ready, 0 non-Stopped Sandboxes reference volume_id, Host == Online; if Volume.host_id IS NULL (uninitialized), pins host_id for one-time volume_id marker creation; if Volume.host_id IS NOT NULL, requires Sandbox.host_id == Volume.host_id and Host verifies existing on-disk volume_id marker, full target set, and zero writers.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Atomic Deployment DB commit with Sandbox(Allocating) sets Volume = Attached (and records host_id on first initialization). The attachment belongs to the Sandbox incarnation. JOIN never remounts or increments the attachment generation.",
+      "premises": ["PM1", "PM2", "PM4", "PM6", "PM7"],
+      "exit": {
+        "deadline": "none (Ready is quiescent unmounted state)",
+        "disposition": "V1 -> Attached on mount, V4 -> Lost on Host fence/corruption, or V5/V6 on delete."
+      }
+    },
+    {
+      "id": "V2",
+      "object": "Volume",
+      "from": "Attached",
+      "to": "Ready",
+      "trigger": "Attached Sandbox transitions to Stopped (S12/S13) on Online Host with verified clean Volume state.",
+      "guard": "Volume == Attached, Host == Online, attached Sandbox commits Stopped in the same Deployment DB transaction, and Host verified clean unmount, original volume_id marker, full target set, and zero writers. Require frozen original membership and complete participant cover. No J2 by itself detaches the shared Volume.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Atomic Deployment DB commit sets Volume = Ready.",
+      "premises": ["PM1", "PM2", "PM4", "PM6", "PM7"],
+      "exit": {
+        "deadline": "Bounded by attached Sandbox stop_deadline_at / FenceHost",
+        "disposition": "V2 -> Ready on verified clean release, or V3 -> Lost on fence or integrity mismatch."
+      }
+    },
+    {
+      "id": "V3",
+      "object": "Volume",
+      "from": "Attached",
+      "to": "Lost",
+      "trigger": "Attached Sandbox reaches Stopped via Host -> Fenced (H3/H4/S13), OR Online Host reports missing path, mismatched volume_id marker, partial target set, or I/O error upon release.",
+      "guard": "Volume == Attached and attached Sandbox commits Stopped in the same Deployment DB transaction. Require frozen original membership and complete participant cover. No J2 by itself detaches the shared Volume.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Atomic Deployment DB commit sets terminal Volume = Lost (preventing silent empty-directory remount and retiring volume_id/path).",
+      "premises": ["PM1", "PM2", "PM4", "PM6", "PM7"],
+      "exit": {
+        "deadline": "Bounded by attached Sandbox stop_deadline_at / FenceHost",
+        "disposition": "V3 -> Lost fail-closed terminal state."
+      }
+    },
+    {
+      "id": "V4",
+      "object": "Volume",
+      "from": "Ready",
+      "to": "Lost",
+      "trigger": "Pinned Host (host_id != NULL) commits Fenced (H3/H4), OR P1/P2 detects missing directory, mismatched volume_id marker, host_store_id loss, or disk error.",
+      "guard": "Volume == Ready and host_id IS NOT NULL.",
+      "writer": "Core Compute Manager",
+      "protocol": "P1",
+      "effects": "Deployment DB commits terminal Volume = Lost so dependent Tasks/Turns fail closed instead of seeing an empty Volume.",
+      "premises": ["PM1", "PM2", "PM4", "PM6"],
+      "exit": {
+        "deadline": "none (Ready is quiescent unmounted state)",
+        "disposition": "V4 -> Lost on Host fence or storage loss."
+      }
+    },
+    {
+      "id": "V5",
+      "object": "Volume",
+      "from": "Ready",
+      "to": "Deleting",
+      "trigger": "Authorized delete or Workspace delete_after cleanup requested for materialized Volume.",
+      "guard": "Volume == Ready and host_id IS NOT NULL.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits Deleting(delete_deadline_at) and dispatches DeleteVolume(volume_id) when Host == Online.",
+      "premises": ["PM1", "PM2", "PM4", "PM6", "PM9"],
+      "exit": {
+        "deadline": "none (Ready is quiescent unmounted state)",
+        "disposition": "V5 -> Deleting."
+      }
+    },
+    {
+      "id": "V6",
+      "object": "Volume",
+      "from": "Ready",
+      "to": "Deleted",
+      "trigger": "Authorized delete requested for a Volume never materialized on any Host.",
+      "guard": "Volume == Ready and host_id IS NULL (initialized == false).",
+      "writer": "Core Compute Manager",
+      "protocol": "none",
+      "effects": "Single Deployment DB commit sets terminal Volume = Deleted.",
+      "premises": ["PM1", "PM2", "PM6"],
+      "exit": {
+        "deadline": "none (Ready is quiescent unmounted state)",
+        "disposition": "V6 -> Deleted immediately."
+      }
+    },
+    {
+      "id": "V7",
+      "object": "Volume",
+      "from": "Deleting",
+      "to": "Deleted",
+      "trigger": "Authenticated VolumeDeletedAck received from pinned Online Host.",
+      "guard": "Volume == Deleting, Host == Online (matching host_store_id), and Host verified physical erasure of exact volume_id directory (or verified erasure tombstone).",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Single Deployment DB commit sets terminal Volume = Deleted and permanently retires volume_id/path.",
+      "premises": ["PM1", "PM2", "PM4", "PM6"],
+      "exit": {
+        "deadline": "delete_deadline_at (monotonic elapsed timer)",
+        "disposition": "V7 -> Deleted on verified erasure, or V8 -> Lost(unresolved_cleanup) on timeout, wipe error, or Host fence."
+      }
+    },
+    {
+      "id": "V8",
+      "object": "Volume",
+      "from": "Deleting",
+      "to": "Lost",
+      "trigger": "delete_deadline_at expired, permanent Host wipe I/O error, volume_id/store mismatch, or Host -> Fenced (H3/H4) before verified wipe.",
+      "guard": "Volume == Deleting.",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "effects": "Deployment DB commits terminal Volume = Lost(unresolved_cleanup), truthfully recording unverified erasure and permanently retiring volume_id/path.",
+      "premises": ["PM1", "PM2", "PM4", "PM6", "PM9"],
+      "exit": {
+        "deadline": "delete_deadline_at (monotonic elapsed timer)",
+        "disposition": "V8 -> Lost(unresolved_cleanup) fail-closed terminal state."
+      }
+    },
+    {
+      "id": "A1",
+      "object": "Agent",
+      "from": "Active",
+      "to": "Stopped",
+      "trigger": "Stop requested by user, Task.Stopping, Goal.Stopping, Workspace.Archiving (W4), or W1 restore sanitization when Agent has no active Turn.",
+      "guard": "Agent == Active and 0 non-terminal Turns exist for Agent (active_turn_id IS NULL).",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB commit sets Agent = Stopped, preserving Thread history and durable acknowledged inbox messages.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "none (Active is steady operational state)",
+        "disposition": "A1 -> Stopped (idle) or A2 -> Stopping (draining active Turn)."
+      }
+    },
+    {
+      "id": "A2",
+      "object": "Agent",
+      "from": "Active",
+      "to": "Stopping",
+      "trigger": "Stop requested while Agent owns a non-terminal Turn.",
+      "guard": "Agent == Active and active_turn_id IS NOT NULL.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Agent = Stopping (blocking new Turn creation) and cancels the active Turn (T3/T7/T11/T12).",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "none (Active is steady operational state)",
+        "disposition": "A2 -> Stopping."
+      }
+    },
+    {
+      "id": "A3",
+      "object": "Agent",
+      "from": "Stopping",
+      "to": "Stopped",
+      "trigger": "Active Turn commits terminal state (Completed | Failed | Cancelled).",
+      "guard": "Agent == Stopping and 0 non-terminal Turns exist for Agent.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Committed in the same Workspace DB transaction that finalizes the Turn (or boot reconciliation): clears active_turn_id and sets Agent = Stopped.",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Bounded by active Turn turn_deadline_at / abort_deadline_at",
+        "disposition": "A3 -> Stopped."
+      }
+    },
+    {
+      "id": "A4",
+      "object": "Agent",
+      "from": "Stopped",
+      "to": "Active",
+      "trigger": "Authorized user StartAgent or Workspace unarchive (W6) for a retained chat Agent.",
+      "guard": "Agent == Stopped, Agent.scope_kind == 'chat' (retired Task/Goal Agents cannot reactivate), Workspace == Active under admission guard, current Policy/Membership permits activation, and 0 non-terminal Turns or conflicting claims exist.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction sets Agent = Active and, if eligible Thread inboxes contain acknowledged messages, pops the next FIFO entry to create Turn(Queued) and claim active_turn_id.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "none (Stopped is quiescent zero-compute state)",
+        "disposition": "A4 -> Active on authorized start/unarchive for retained chat Agents (permanently quiescent for retired Task/Goal Agents)."
+      }
+    },
+    {
+      "id": "T1",
+      "object": "Turn",
+      "from": "Queued",
+      "to": "Running",
+      "trigger": "Scheduler proposes current run and obtains worker token plus all required participant JOIN reservations for sandboxed execution.",
+      "guard": "Turn == Queued, Workspace == Active (matching db_generation under admission guard), Agent == Active AND Agent.active_turn_id == Turn.id, parent Task/Goal == Active (if scoped), aggregate budget slice reserved, live Policy/Membership/VaultSecret valid at handoff, and now < queue_deadline_at and clamped now < turn_deadline_at. Each required sandboxed session has a matching current Claimed row for this occurrence and compatible exposure. No conflicting predecessor claim, unresolved side effect or shared exposure quarantine may survive at handoff.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Commit Running(run_occurrence_id) in Workspace DB; before any Host launch or P3 dispatch read back each original Claimed participant, T1 and current authority. A stale activation after member close fails closed.",
+      "premises": ["PM1", "PM2", "PM5", "PM6", "PM7", "PM9"],
+      "exit": {
+        "deadline": "queue_deadline_at (monotonic elapsed timer)",
+        "disposition": "T1 -> Running on placement, T2 -> Failed(compute_unavailable | policy_denied | volume_lost) on expiry/fault, or T3 -> Cancelled."
+      }
+    },
+    {
+      "id": "T2",
+      "object": "Turn",
+      "from": "Queued",
+      "to": "Failed",
+      "trigger": "queue_deadline_at or clamped turn_deadline_at expired, Volume == Lost, live Policy/VaultSecret/Membership invalid, budget exhausted, or W1 restore sanitization.",
+      "guard": "Turn == Queued.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Failed(failure_kind) with 0 external calls sent, releases unused budget reservation, and clears Agent.active_turn_id (chaining A3 if Agent == Stopping). Reconcile each pre-T1 reservation via J1/J2, using exact unsent proof when applicable.",
+      "premises": ["PM1", "PM2", "PM5", "PM6", "PM7", "PM9"],
+      "exit": {
+        "deadline": "queue_deadline_at (monotonic elapsed timer)",
+        "disposition": "T2 -> Failed."
+      }
+    },
+    {
+      "id": "T3",
+      "object": "Turn",
+      "from": "Queued",
+      "to": "Cancelled",
+      "trigger": "Cancel requested by user, Agent.Stopping, Task.Stopping, Goal.Stopping, or Workspace.Archiving.",
+      "guard": "Turn == Queued.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Turn = Cancelled, releases unused budget slice, and clears Agent.active_turn_id (chaining A3 if Agent == Stopping). Reconcile each pre-T1 reservation via J1/J2, using exact unsent proof when applicable.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "queue_deadline_at (monotonic elapsed timer)",
+        "disposition": "T3 -> Cancelled."
+      }
+    },
+    {
+      "id": "T4",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Waiting",
+      "trigger": "Step requests human Gate (tool_permission | human_input | artifact_review).",
+      "guard": "Turn == Running, 0 Open Items exist in Turn, and clamped now < turn_deadline_at.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Single Workspace DB transaction commits Gate(Pending, purpose, subject, expires_at <= turn_deadline_at) + Item(GateRef, Complete) + Turn = Waiting. Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Step timeout, budget limit, and clamped turn_deadline_at",
+        "disposition": "T4 -> Waiting, T8 -> Queued (boot recovery), T9 -> Completed, T10 -> Failed, T11 -> Cancelled, or T12 -> Cancelling."
+      }
+    },
+    {
+      "id": "T5",
+      "object": "Turn",
+      "from": "Waiting",
+      "to": "Queued",
+      "trigger": "Blocking Gate resolved via G_1 (Approved) or continuable G_2 (Denied with rejected or changes_requested).",
+      "guard": "Turn == Waiting, Workspace == Active, Agent == Active, parent Task/Goal == Active (if scoped), and clamped now < turn_deadline_at.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Committed in same Workspace DB transaction as Gate decision: appends human decision/input Item(Complete), marks denied ToolCall non-executable if gate_purpose == 'tool_permission' and Denied(rejected), and sets Turn = Queued(queue_deadline_at).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped min(Gate.expires_at, turn_deadline_at) at zero compute",
+        "disposition": "T5 -> Queued on continuable decision, T6 -> Failed(timeout) on expiry, or T7 -> Cancelled."
+      }
+    },
+    {
+      "id": "T6",
+      "object": "Turn",
+      "from": "Waiting",
+      "to": "Failed",
+      "trigger": "Blocking Gate expired (G_2 Denied(expired)), clamped turn_deadline_at expired, or W1 restore sanitization.",
+      "guard": "Turn == Waiting.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction denies any still-Pending Gate via G_2(expired), commits Turn = Failed(timeout | restored_from_snapshot), reconciles budget, and clears Agent.active_turn_id (chaining A3 if Stopping).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped min(Gate.expires_at, turn_deadline_at)",
+        "disposition": "T6 -> Failed."
+      }
+    },
+    {
+      "id": "T7",
+      "object": "Turn",
+      "from": "Waiting",
+      "to": "Cancelled",
+      "trigger": "Cancel requested by user, Agent.Stopping, Task/Goal.Stopping, or Workspace.Archiving.",
+      "guard": "Turn == Waiting.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction denies Pending Gate via G_2(cancelled), commits Turn = Cancelled, releases unused budget, and clears Agent.active_turn_id (chaining A3 if Stopping).",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "Clamped min(Gate.expires_at, turn_deadline_at)",
+        "disposition": "T7 -> Cancelled."
+      }
+    },
+    {
+      "id": "T8",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Queued",
+      "trigger": "Core startup recovery finds Turn == Running with zero effectful ToolResult(Open) items.",
+      "guard": "Turn == Running, 0 effectful ToolResult(Open) items exist, Workspace == Active, Agent == Active, parent Task/Goal == Active (if scoped), and clamped now < turn_deadline_at. Require no unresolved effect/launch that could conflict with repeating this work. Otherwise settle fail-closed or retain the exclusion until it is proved safe.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Workspace DB seals any Open pure-inference Item -> Incomplete (I2) and commits Turn = Queued from last Complete step cursor. Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM5", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "Immediate on Core startup recovery pass before scheduling",
+        "disposition": "T8 -> Queued."
+      }
+    },
+    {
+      "id": "T9",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Completed",
+      "trigger": "Agent emits final Complete response Item ending Turn step loop.",
+      "guard": "Turn == Running and 0 Open Items exist in Turn.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Single Workspace DB transaction commits Turn = Completed, settles actual budget usage, and clears Agent.active_turn_id (chaining A3 if Stopping, or popping next eligible Thread message into Turn(Queued) if Active). Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM5", "PM7"],
+      "exit": {
+        "deadline": "Clamped turn_deadline_at",
+        "disposition": "T9 -> Completed."
+      }
+    },
+    {
+      "id": "T10",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Failed",
+      "trigger": "Unreconciled effectful ToolResult(Open) after crash/timeout/Sandbox.Lost/external cut, Policy or VaultSecret denial, budget or clamped turn_deadline_at expiry, fatal tool error, or W1 restore sanitization.",
+      "guard": "Turn == Running; any Open Item is sealed via I2 in the same Workspace DB transaction (setting outcome=unknown on unconfirmed effectful calls).",
+      "writer": "Core Workspace Runtime",
+      "protocol": "P4",
+      "effects": "Workspace DB commits Turn = Failed(failure_kind) (retaining conservative budget charge and recording outcome_unknown in Turn/Task/Goal context to block automatic retry), clears Agent.active_turn_id (chaining A3 if Stopping). Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "Step timeout / clamped turn_deadline_at",
+        "disposition": "T10 -> Failed (fail-closed, never guessing or re-running unknown side effects)."
+      }
+    },
+    {
+      "id": "T11",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Cancelled",
+      "trigger": "Cancel requested while Turn == Running with zero effectful ToolResult(Open) items in flight.",
+      "guard": "Turn == Running and 0 effectful ToolResult(Open) items exist; any Open pure-inference Item seals via I2 in same transaction.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Aborts active HTTP inference stream, commits Turn = Cancelled, settles budget, and clears Agent.active_turn_id (chaining A3 if Stopping) in Workspace DB. Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM5", "PM7", "PM8"],
+      "exit": {
+        "deadline": "Immediate on cancel when no effectful call is in flight",
+        "disposition": "T11 -> Cancelled."
+      }
+    },
+    {
+      "id": "T12",
+      "object": "Turn",
+      "from": "Running",
+      "to": "Cancelling",
+      "trigger": "Cancel requested while an effectful ToolResult(Open) is in flight.",
+      "guard": "Turn == Running and 1 effectful ToolResult(Open) exists.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "P3",
+      "effects": "Commit Cancelling(abort_deadline_at) and retain active_turn_id. Address AbortCommand to exact participant/run/call. J1 closes further member admission for this run; other participants of a different run keep their valid grants.",
+      "premises": ["PM1", "PM2", "PM4", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "Immediate transition into bounded Cancelling hold",
+        "disposition": "T12 -> Cancelling -> T13 Cancelled."
+      }
+    },
+    {
+      "id": "T13",
+      "object": "Turn",
+      "from": "Cancelling",
+      "to": "Cancelled",
+      "trigger": "Host AbortedAck/ledger settles command, monotonic abort_deadline_at expires, or W1 restore sanitization.",
+      "guard": "Turn == Cancelling; Open ToolResult seals in same Workspace DB transaction (I1 Complete only if Host ledger proves completion before signal, else I2 Incomplete(outcome=unknown)).",
+      "writer": "Core Workspace Runtime",
+      "protocol": "P3",
+      "effects": "Workspace DB commits Turn = Cancelled (recording outcome_unknown and any unresolved sandbox_id in history, retaining conservative budget charge) and clears Agent.active_turn_id (chaining A3 if Stopping). Return the Core worker token; retain any charge for an uncertain external effect; J1/J2 each member for this run. Leave independent siblings in place on exact member close. S7/S9 applies on a shared exposure or attribution failure. Retain physical exclusions on unknown.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "abort_deadline_at (monotonic elapsed timer)",
+        "disposition": "Return Cancelled at abort_deadline_at with unresolved calls explicitly unknown. If member isolation is unproved, retain claims and escalate whole drain/quarantine."
+      }
+    },
+    {
+      "id": "I1",
+      "object": "Item",
+      "from": "Open",
+      "to": "Complete",
+      "trigger": "Producer emitted explicit end-of-item marker with complete valid payload (and confirmed outcome in {ok, error} for ToolResult).",
+      "guard": "Item == Open, parent Turn in {Running, Cancelling}, any referenced Blob is written and fsynced under Blob GC pin, and streamed Deltas are contiguous/deduplicated.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Single Workspace DB transaction seals final payload/blob_sha256 as Item = Complete, advances Turn step cursor atomically, compacts transient Deltas, and ACKs caller/Host ledger for safe tombstone reclamation.",
+      "premises": ["PM1", "PM2", "PM3", "PM7", "PM8"],
+      "exit": {
+        "deadline": "Step timeout, abort_deadline_at, or clamped turn_deadline_at",
+        "disposition": "I1 -> Complete on verified completion, or I2 -> Incomplete on stream loss, timeout, cancel, or crash."
+      }
+    },
+    {
+      "id": "I2",
+      "object": "Item",
+      "from": "Open",
+      "to": "Incomplete",
+      "trigger": "P4 model/external stream drop or timeout, unrecovered P3 Host/Sandbox loss, Turn cancel (T11/T13), Core crash recovery (T8/T10), or W1 restore sanitization.",
+      "guard": "Item == Open.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "P4",
+      "effects": "Single Workspace DB transaction freezes last durably checkpointed Delta prefix (reconnecting clients replace any higher provisional tail), sets Item = Incomplete (excluded from LLM context if pure inference; outcome=unknown if effectful ToolResult), and discards transient Deltas.",
+      "premises": ["PM1", "PM2", "PM3", "PM4", "PM7", "PM8", "PM9"],
+      "exit": {
+        "deadline": "Step timeout, abort_deadline_at, or clamped turn_deadline_at",
+        "disposition": "I2 -> Incomplete (with explicit outcome=unknown for unconfirmed effects)."
+      }
+    },
+    {
+      "id": "G_1",
+      "object": "Gate",
+      "from": "Pending",
+      "to": "Approved",
+      "trigger": "Authorized human reviewer approves exact (gate_purpose, subject_id, subject_version_id) with optional input payload.",
+      "guard": "Gate == Pending, Workspace == Active (matching db_generation under admission guard), clamped now < expires_at, bound parent/target remains valid, and acting reviewer's live Membership + current_policy_version_id permits approval.",
+      "writer": "Core Workspace Authority",
+      "protocol": "L0",
+      "effects": "Single Workspace DB transaction commits Gate = Approved(actor_id, policy_version_id, input_payload) and invokes Core Workspace Runtime in the same transaction to advance Artifact.accepted_version_id / KnowledgePage.published_revision_id or trigger bound parent continuation (T5, K1/K4, G1_/G4_), ACKing only after commit.",
+      "premises": ["PM1", "PM2", "PM3", "PM9"],
+      "exit": {
+        "deadline": "Mandatory clamped expires_at + human decision",
+        "disposition": "G_1 -> Approved on authorized approval, or G_2 -> Denied(rejected | changes_requested | expired | cancelled)."
+      }
+    },
+    {
+      "id": "G_2",
+      "object": "Gate",
+      "from": "Pending",
+      "to": "Denied",
+      "trigger": "Authorized human rejects or requests changes, timer sweep observes clamped now >= expires_at, parent cancels/expires (T6/T7/K3/K4/G3_/G4_), W4 archives Workspace, or W1 sanitizes restore.",
+      "guard": "Gate == Pending (human decision additionally requires Workspace == Active and valid Membership).",
+      "writer": "Core Workspace Authority",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Gate = Denied(reason, feedback_payload) without advancing accepted/published pointers or granting capabilities, and applies bound parent continuation in the same transaction (T5/T6/T7, K1/K4, G1_/G4_).",
+      "premises": ["PM1", "PM2", "PM9"],
+      "exit": {
+        "deadline": "Mandatory clamped expires_at timer sweep guarantees exit without human action",
+        "disposition": "G_2 -> Denied fail-closed."
+      }
+    },
+    {
+      "id": "K1",
+      "object": "Task",
+      "from": "Blocked",
+      "to": "Active",
+      "trigger": "All depends_on sibling Tasks reached Completed, OR Gate resolved with Denied(changes_requested) or Approved escalation guidance.",
+      "guard": "Task == Blocked, Workspace == Active, parent Goal == Active (if child Task), clamped now < Task.deadline_at, 0 Pending Task Gates, live Policy/VaultSecret scope valid, and aggregate budget available.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction sets Task = Active and enqueues unique continuation wakeup into Task Agent Thread inbox -> Turn(Queued).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Task.deadline_at (and Gate.expires_at when gated) at zero compute",
+        "disposition": "K1 -> Active when dependencies/feedback ready, or K4 -> Stopping(Completed | Failed | Cancelled) on final review, denial, or expiry."
+      }
+    },
+    {
+      "id": "K2",
+      "object": "Task",
+      "from": "Active",
+      "to": "Blocked",
+      "trigger": "Task opens final deliverable review Gate(task_deliverable) OR escalates Turn.Failed(outcome_unknown | policy_denied) to human Gate(escalation).",
+      "guard": "Task == Active, 0 non-terminal Turns on Task Agent, and clamped now < Task.deadline_at.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction creates Gate(Pending, expires_at <= Task.deadline_at) and sets Task = Blocked (suspending privileged Task dispatch until K1).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Task.deadline_at and aggregate Task budget",
+        "disposition": "K2 -> Blocked on human gate, or K3 -> Stopping on completion, error/timeout, or cancel."
+      }
+    },
+    {
+      "id": "K3",
+      "object": "Task",
+      "from": "Active",
+      "to": "Stopping",
+      "trigger": "Autonomous objective met with 0 unresolved outcome_unknown (target=Completed), fatal error/budget/deadline_at expired (target=Failed), or cancelled by user/Goal/Workspace (target=Cancelled).",
+      "guard": "Task == Active.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Workspace DB commits Stopping(target_terminal), revokes Task capability scope for new dispatches, denies Pending Task Gates (G_2), stops Task Agent (A1/A2). Close JOIN for this Task and J1 its participants. Retire private or withdrawn shared exposure via S2/S6/S7. Authorized independent siblings keep running only under participant_contract.task_barrier.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Task.deadline_at and aggregate budget",
+        "disposition": "K3 -> Stopping."
+      }
+    },
+    {
+      "id": "K4",
+      "object": "Task",
+      "from": "Blocked",
+      "to": "Stopping",
+      "trigger": "Gate(task_deliverable) -> Approved (target=Completed); Gate -> Denied(rejected | expired), Task.deadline_at expired, or prerequisite depends_on Task failed/cancelled (target=Failed); or cancelled by user/Goal/Workspace/W1 (target=Cancelled).",
+      "guard": "Task == Blocked.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Workspace DB commits Stopping(target_terminal), denies any Pending Task Gate (G_2), stops Task Agent (A1/A2). Close JOIN for this Task and J1 its participants. Retire private or withdrawn shared exposure via S2/S6/S7. Authorized independent siblings keep running only under participant_contract.task_barrier.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Task.deadline_at and Gate.expires_at",
+        "disposition": "K4 -> Stopping."
+      }
+    },
+    {
+      "id": "K5",
+      "object": "Task",
+      "from": "Stopping",
+      "to": "Completed",
+      "trigger": "Recheck Task Agent and original participant/physical handoff barrier.",
+      "guard": "Task == Stopping, target_terminal == Completed, Agent == Stopped, and participant_contract.task_barrier is satisfied: all Task members Disposed with exact cover and required output disposition; withdrawn/private physical resources stopped. No cleanup_unresolved. Completion additionally requires zero unresolved external outcomes.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Workspace DB commits Task = Completed, returns unspent reserved budget to Goal (if child Task), unlocks ready depends_on sibling Tasks, and enqueues unique completion event in Goal coordinator Thread inbox.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7"],
+      "exit": {
+        "deadline": "Bounded by Agent.Stopping (Turn G5) + Sandbox.stop_deadline_at",
+        "disposition": "Commit Completed on exact member/Task exposure proof, or K6 Failed(cleanup_unresolved) at the physical quarantine bound."
+      }
+    },
+    {
+      "id": "K6",
+      "object": "Task",
+      "from": "Stopping",
+      "to": "Failed",
+      "trigger": "Task failed or a required member/resource remains quarantined past its bounded cleanup deadline.",
+      "guard": "Task == Stopping, Agent == Stopped; all original Task obligations are proved or individually identified under closed Core ingress and Lost quarantine at deadline. Failure is the requested outcome or at least one quarantined obligation is unresolved.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Commit Failed, retain conservative budget charge and exact unresolved participant, incarnation and Host IDs; quarantine persists independently. Notify the parent once.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Bounded by Agent.Stopping + Sandbox.stop_deadline_at",
+        "disposition": "K6 -> Failed (guaranteed bounded exit even when partitioned hardware stays powered on)."
+      }
+    },
+    {
+      "id": "K7",
+      "object": "Task",
+      "from": "Stopping",
+      "to": "Cancelled",
+      "trigger": "Recheck Task Agent and original participant/physical handoff barrier.",
+      "guard": "Task == Stopping, target_terminal == Cancelled, Agent == Stopped, and participant_contract.task_barrier is satisfied: all Task members Disposed with exact cover and required output disposition; withdrawn/private physical resources stopped. No cleanup_unresolved. Completion additionally requires zero unresolved external outcomes.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "L0",
+      "effects": "Workspace DB commits Task = Cancelled, returns unspent reserved budget, and enqueues unique cancellation event in Goal coordinator Thread inbox.",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7"],
+      "exit": {
+        "deadline": "Bounded by Agent.Stopping + Sandbox.stop_deadline_at",
+        "disposition": "Commit Cancelled on exact member/Task exposure proof, or K6 Failed(cleanup_unresolved) at the physical quarantine bound."
+      }
+    },
+    {
+      "id": "G1_",
+      "object": "Goal",
+      "from": "Blocked",
+      "to": "Active",
+      "trigger": "Interim Gate(goal_milestone | escalation) resolved via G_1 (Approved) or actionable G_2 (Denied(changes_requested)).",
+      "guard": "Goal == Blocked, Workspace == Active, clamped now < Goal.deadline_at, 0 Pending Goal Gates, and Policy/ceiling valid.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction sets Goal = Active and enqueues unique wakeup in coordinator Agent Thread inbox -> Turn(Queued).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Goal.deadline_at (and Gate.expires_at) at zero compute",
+        "disposition": "G1_ -> Active on interim approval/feedback, or G4_ -> Stopping on final sign-off, rejection, expiry, or cancel."
+      }
+    },
+    {
+      "id": "G2_",
+      "object": "Goal",
+      "from": "Active",
+      "to": "Blocked",
+      "trigger": "Coordinator opens Goal-level Gate (goal_milestone | final_signoff | escalation).",
+      "guard": "Goal == Active, 0 non-terminal coordinator Turns, and clamped now < Goal.deadline_at.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction creates Gate(Pending, expires_at <= Goal.deadline_at) and sets Goal = Blocked.",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Goal.deadline_at, conditional next_wakeup_at timer, and aggregate ceiling budget",
+        "disposition": "G2_ -> Blocked on human gate, or G3_ -> Stopping on completion, failure/expiry, or cancel."
+      }
+    },
+    {
+      "id": "G3_",
+      "object": "Goal",
+      "from": "Active",
+      "to": "Stopping",
+      "trigger": "Coordinator marks objective met with all required child Tasks terminal and 0 cleanup_unresolved (target=Completed), deadline_at/budget failed (target=Failed), or cancelled by user/Workspace (target=Cancelled).",
+      "guard": "Goal == Active.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Goal = Stopping(target_terminal), denies Pending Goal Gates (G_2), stops coordinator Agent (A1/A2), and transitions all non-terminal child Tasks to Stopping(Cancelled) (K3/K4).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Goal.deadline_at and aggregate ceiling budget",
+        "disposition": "G3_ -> Stopping."
+      }
+    },
+    {
+      "id": "G4_",
+      "object": "Goal",
+      "from": "Blocked",
+      "to": "Stopping",
+      "trigger": "Gate(final_signoff) -> Approved (target=Completed); Gate -> Denied(rejected | expired) or Goal.deadline_at expired (target=Failed); or cancelled by user/Workspace/W1 (target=Cancelled).",
+      "guard": "Goal == Blocked.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB transaction commits Goal = Stopping(target_terminal), denies Pending Goal Gates (G_2), stops coordinator Agent (A1/A2), and transitions all non-terminal child Tasks to Stopping(Cancelled) (K3/K4).",
+      "premises": ["PM1", "PM2", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Clamped Goal.deadline_at and Gate.expires_at",
+        "disposition": "G4_ -> Stopping."
+      }
+    },
+    {
+      "id": "G5_",
+      "object": "Goal",
+      "from": "Stopping",
+      "to": "Completed",
+      "trigger": "Reconciler observes coordinator Agent Stopped and all child Tasks cleanly terminal.",
+      "guard": "Goal == Stopping, target_terminal == 'Completed', coordinator Agent == Stopped, every child Task in {Completed, Failed, Cancelled}, and 0 child Tasks have cleanup_unresolved == true.",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB commit sets Goal = Completed.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "Bounded by coordinator Agent.Stopping + child Task.Stopping G5 bounds",
+        "disposition": "G5_ -> Completed, G7_ -> Cancelled (when 0 cleanup_unresolved), or G6_ -> Failed(cleanup_unresolved)."
+      }
+    },
+    {
+      "id": "G6_",
+      "object": "Goal",
+      "from": "Stopping",
+      "to": "Failed",
+      "trigger": "Reconciler observes coordinator Agent == Stopped and all child Tasks terminal, with target_terminal == 'Failed' OR any child Task carrying cleanup_unresolved == true.",
+      "guard": "Goal == Stopping, coordinator Agent == Stopped, every child Task in {Completed, Failed, Cancelled}, and (target_terminal == 'Failed' OR any child Task has cleanup_unresolved == true).",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB commit sets Goal = Failed(failure_kind), propagating any child cleanup_unresolved resource identifiers.",
+      "premises": ["PM1", "PM2", "PM4", "PM7", "PM9"],
+      "exit": {
+        "deadline": "Bounded by coordinator Agent.Stopping + child Task.Stopping G5 bounds",
+        "disposition": "G6_ -> Failed."
+      }
+    },
+    {
+      "id": "G7_",
+      "object": "Goal",
+      "from": "Stopping",
+      "to": "Cancelled",
+      "trigger": "Reconciler observes coordinator Agent == Stopped and all child Tasks cleanly terminal for cancelled Goal.",
+      "guard": "Goal == Stopping, target_terminal == 'Cancelled', coordinator Agent == Stopped, every child Task in {Completed, Failed, Cancelled}, and 0 child Tasks have cleanup_unresolved == true (else takes G6_ Failed).",
+      "writer": "Core Workspace Runtime",
+      "protocol": "none",
+      "effects": "Single Workspace DB commit sets Goal = Cancelled.",
+      "premises": ["PM1", "PM2", "PM7"],
+      "exit": {
+        "deadline": "Bounded by coordinator Agent.Stopping + child Task.Stopping G5 bounds",
+        "disposition": "G7_ -> Cancelled (or G6_ -> Failed if child cleanup unresolved)."
+      }
+    },
+    {
+      "id": "J1",
+      "object": "SandboxParticipant",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
+      "from": "Claimed",
+      "to": "Closing",
+      "trigger": "Session exit, run/parent closes, unused placement, revocation, deadline, whole drain or loss.",
+      "guard": "Exact original Claimed row, same immutable subject and incarnation. Apply under the same owner as JOIN. A whole drain pins the complete authorized set.",
+      "effects": "Durably record member-close intent/ref and close deadline, fence new Core handoffs immediately, retain its place, send idempotent member close or whole close. Host durably rejects delayed launch/exec before killing/joining accepted work. Retry original close after any crash.",
+      "guarantees": ["G2", "G3", "G4", "G5"],
+      "exit": {
+        "deadline": "Minimum applicable placement, run, authority or parent deadline. P1 loss/withdrawal can trigger earlier.",
+        "disposition": "J1 stops further dispatch and starts bounded member close. No implicit revocation of sibling resources."
+      }
+    },
+    {
+      "id": "J2",
+      "object": "SandboxParticipant",
+      "writer": "Core Compute Manager",
+      "protocol": "P2",
+      "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
+      "from": "Closing",
+      "to": "Disposed",
+      "trigger": "Verified exact closure or a qualified whole-incarnation stop covers this participant.",
+      "guard": "Original member-close identity matches; require participant_contract.disposal.member and durable collection/disposition. A live sibling requires attributable closure; otherwise escalate whole drain. A replay reads immutable original cover without mutating live resources.",
+      "effects": "Insert immutable exact member cover and commit Disposed atomically. Free only its participant place. Preserve terminal call evidence and all sibling charges/data. If last while InUse, couple S5 or S7/S9 as appropriate. A whole S12/S13 commit may cover multiple J2s. Reconcile pending Workspace notifications by original key.",
+      "guarantees": ["G1", "G2", "G3", "G5"],
+      "exit": {
+        "deadline": "Absolute member close_deadline_at; retry whole stop within its existing bound, never extend the parent wait.",
+        "disposition": "J2 with proof. Otherwise return cleanup_unresolved at deadline, quarantine entire incarnation via S7/S10 or S9, hold original member in Closing, resume on P1/P2 proof or verified physical fence. Time alone never releases a claim."
+      }
+    }
+  ],
+  "participant_contract": {
+    "identity": {
+      "record": "SandboxParticipant",
+      "meaning": "One non-reusable physical AgentSession occurrence (worker or harness) in exactly one Sandbox incarnation. Core Compute Manager alone owns the Deployment record. The Host owns physical evidence. Workspace Runtime owns Turns, Items and their outcomes.",
+      "key": [
+        "workspace_id",
+        "db_generation",
+        "sandbox_id",
+        "sandbox_incarnation",
+        "participant_id"
+      ],
+      "immutable_subject": [
+        "agent_session_id",
+        "agent_id",
+        "thread_id",
+        "turn_id",
+        "run_occurrence_id",
+        "task_id",
+        "goal_id_if_any",
+        "principal_id",
+        "role",
+        "sharing_group",
+        "exposure_digest",
+        "physical_group_id",
+        "volume_id_and_generation_if_any"
+      ],
+      "unique": "Original launch/request identity maps to exactly one participant and immutable spec. Fresh launch uses a fresh member. A provider resume handle never identifies a physical session. No unique index on sandbox_id, task_id, turn_id or run_occurrence_id alone.",
+      "retained": "Keep exact close/retirement reference, cause, authority and manifest versions, deadlines, original coverage and handoff evidence. Retain terminal originals across G+1 and physical live-row deletion. Reclaim only after all consumers settle and stale delivery is permanently excluded."
+    },
+    "admission": {
+      "operation": "JOIN",
+      "owner": "Core Compute Manager",
+      "initial_state": "Claimed",
+      "allowed_sandbox_states": ["Ready", "InUse"],
+      "predicate": "Under serialized current Workspace/parent and incarnation admission, select same active Workspace generation, enrolled Online Host, open/un-tainted incarnation, current Task/Goal bounds and grant, worker/token budget, and count(Claimed or Closing) < configured N. Require mutual sharing permission and exposure rule for candidate plus each resident, including Closing, and authorized access to all retained data. The existing manifest is fixed at allocation. Reject on missing evidence.",
+      "commit": "Insert original keyed participant(s), charge one place each, advance membership revision and commit first JOIN with S4 when starting from Ready. Later JOINs leave InUse unchanged. Batch initial required participants atomically before T1; never partially launch a required set. Additional JOIN for an already Running run rechecks that exact run. Same key and spec returns original status with no writes even at full capacity. Foreign/conflicting key refuses. No participant Host start before committed claim and Running readback.",
+      "exposure": "All code can see ambient secrets/versions, full mounted contents and modes, reachable network, local sockets, shared memory/files, and credentials or data introduced by any member, including prior members. Admit only mutually trusting principals explicitly authorized for co-residence, all resident information flows and the entire accessible union within their current Membership/Policy/Task/Goal/Vault bounds. Compare authenticated subjects, audience and exact manifest, not only a digest or common Workspace. No ambient peer impersonation or bearer credential that confers additional authority; broker per-call rights with trusted identity outside guest control. Refuse sharing where containment or disclosure cannot be established. No live widening. Recheck before launch/handoff/use. Exposure changes/withdrawal block all new shared ingress and retire the incarnation. A member-local loss of dispatch rights permits member-only close only if continued peer exposure is still authorized.",
+      "guarantees": ["G2", "G3", "G4", "G5"],
+      "handoff": "Use a live serialized first-launch authorization bound to immutable subject and spec, accepted at most once by trusted Host ingress. No offline launch from a stale grant. Already accepted daemon work is a physical obligation. Reject conflicting pending retirements before dispatch, including a requeued run that would touch an unresolved predecessor. Bound inability to place by queue_deadline_at. Require a stable digest over the full exposure manifest and its versions; never persist plaintext secrets in the membership row. P2 resource provision is keyed by Sandbox incarnation; session launch/close additionally names the original participant, run and request. Reuse of a key with a changed spec or principal is a conflict. A closed original ID never reopens.",
+      "limits": "N is a configuration ceiling per incarnation; ordered insertion of the full required set must fit atomically (outstanding plus new <= N). At N=1 the second distinct member waits elsewhere or reaches its queue deadline; no second charge/claim for the same original. An additional member in an existing run cannot extend the Turn deadline or spend a second copy of its budget. At most one Open Item per Turn remains; effectful ToolCalls of one Turn follow its cursor."
+    },
+    "disposal": {
+      "member": "Fence the original participant and its pending starts/execs; preserve previously accepted final, acknowledged bytes and required capture or authorized disposition of unacknowledged work. Proof is definitive never-sent with all old deliveries excluded, qualified exact member exit (including descendants, writers and all pending mutations), or qualified whole stop/fence covering the named member. Result-unknown is independent of physical proof. Definitive pre-T1 non-submission requires an intact owner history showing no launch was authorized and issuer exclusion of all future delivery of that ID. Lack of a Host record is insufficient. Use P3 results to settle each call separately from J2.",
+      "whole": "Serialize whole drain against JOIN, durably freeze original participant identities and revision (including previously disposed contributors), close Host incarnation ingress and join/fence all accepted operations. Match Core set and authenticated Host evidence per identity. Empty manifests need positive continuity too. Reuse exact existing J2 dispositions and settle remaining members via J1/J2. Verify global process/mount/secret/Volume footprint and capture obligations. The terminal commit contains coverage by retirement_ref for the original set, all member dispositions, S12/S13 and V2/V3 as applicable. Never wait for J2 before asking the Host to kill processes.",
+      "unresolved": "At close deadline stop new use, drain whole if exact partial cleanup cannot be established, and on timeout/partition retain Lost with owner, original member claims and retry condition. Return cleanup_unresolved to callers. A deadline, sibling exit or logical Task failure discharges no physical claim. Only qualified proof/verified physical fence permits J2 and final physical release. An unjoinable contributor prevents reporting successful whole cover.",
+      "capture": "Before removing the only readable source, durably hand off known final, acknowledged data and required collection (or authorized disposition for unacknowledged data). On emergency loss preserve surviving originals and report any unresolved handoff. Never manufacture success or reclaim an acknowledged source before durable handoff."
+    },
+    "occupancy": {
+      "sandbox": "Ready has zero non-disposed members and valid warm exposure. InUse has at least one Claimed/Closing member (including pre-T1 reservations). Stopping/Lost can retain any number. Stopped has zero non-disposed members and exact whole proof. Count is derived from rows. Joining a nonempty sandbox and disposing a non-last member are membership operations with no Sandbox lifecycle edge.",
+      "volume": "One attachment per incarnation and Volume generation. All authorized members share its ordinary concurrent filesystem semantics; preserve a separate attributable contribution for each. Explicit application locking/version checks are required for conflicting writes/publication. No implied per-session isolation. Re-read original coverage before considering G+1.",
+      "ready": "Unassigned daemon processes or an unclaimed writer bar Ready and joins; freeze, re-prove or retire. Independent shared authority may keep a zero-participant warm Sandbox and its Volume charged until idle TTL or contention forces whole eviction."
+    },
+    "task_barrier": "Scope normal Task completion/cancellation to all original participant occurrences for that Task, unpublished handoffs and Task-owned exposures. Independent siblings with authorized shared resources may remain. A Task-owned secret/mount/grant that must be withdrawn, an exclusive Task resource or a now-unauthorized residual exposure requires whole stop. Warm capacity may remain only under independently current authority. Fail with cleanup_unresolved at the bound while resource quarantine continues. W5 still requires all Workspace sandboxes physically stopped."
+  },
+  "owners": [
+    "Core Instance Manager",
+    "Core Compute Manager",
+    "Core Workspace Runtime",
+    "Core Workspace Authority",
+    "Core Blob Store"
+  ],
+  "retained_guarantees": [
+    {
+      "id": "D1",
+      "subject": "Authority above the Workspace",
+      "rule": "Keep deployment and service issuers authoritative for current principals, Host enrollment, channel bindings, provider accounts and credential generations. Recheck eligibility before first handoff. Restoring Workspace records cannot reinstate withdrawn deployment authority. Bind provider login and usable material to the same original occurrence. A missing or mismatched version requires reconciliation or new authorization."
+    },
+    {
+      "id": "D2",
+      "subject": "Retirement after reuse",
+      "rule": "Commit exact coverage and member or whole release together. Replay the original retirement reference and its complete set before consulting the current occupant. Physical stop, Volume byte disposition and Vault removal have distinct proofs. Preserve all original dispositions after live-row removal or a later attachment generation."
+    },
+    {
+      "id": "D3",
+      "subject": "Collection and scoped publication",
+      "rule": "Pin the source and commit accepted finals, required manifests and acknowledged bytes before destructive cleanup. Only unacknowledged material is eligible for governed loss. Preserve scope-local immutable namespaces, verified readback, snapshot pins and the control-space reserve. Filesystem apply has its own effect disposition."
+    },
+    {
+      "id": "D4",
+      "subject": "Work continuity",
+      "rule": "Retain stable identities, user-authored archive and schedule choices, reviews, provider session continuity and channel bindings under their current owners. A gate grant can expire while a later authorized Turn can still accept the human reply. Reusing a provider session requires original-scope evidence."
+    },
+    {
+      "id": "D5",
+      "subject": "External delivery",
+      "rule": "Retain destination, authority, original request identity, first handoff, and settled or unknown disposition. Effectful delivery on a duplicating link requires verified receiver deduplication or a contract establishing at-most-one acceptance. Otherwise refuse before sending. An ambiguous reply cannot authorize automatic repetition."
+    }
+  ],
+  "proofs": {
+    "workspace_publication": {
+      "protocol": "L0",
+      "fields": [
+        "workspace_id",
+        "predecessor_generation",
+        "candidate_generation",
+        "manifest_digest",
+        "referenced_scoped_blobs",
+        "quiescence_evidence"
+      ],
+      "rule": "The registry owner selects the complete durable candidate and retires only the exact predecessor. A new target has positive preflight evidence of absence. Existing targets require Archived; backup takes a pinned read-only snapshot. Whole-root restore remains with its deployment owner."
+    },
+    "host_observation": {
+      "protocol": "P1",
+      "fields": [
+        "host_id",
+        "host_store_id",
+        "boot_id",
+        "seq",
+        "sandbox_incarnation",
+        "membership_revision",
+        "participant_ids",
+        "physical_process_groups",
+        "pending_mutations",
+        "mounts",
+        "unattributed_activity"
+      ],
+      "rule": "Authenticate the reporting incarnation and inventory. Each Core claim, including an unsent reservation, needs reconciliation. A count or heartbeat cannot release resources."
+    },
+    "member_disposition": {
+      "protocol": "P2",
+      "fields": [
+        "retirement_ref",
+        "original_launch_ref",
+        "workspace_id",
+        "db_generation",
+        "sandbox_id",
+        "sandbox_incarnation",
+        "participant_id",
+        "agent_session_id",
+        "run_occurrence_id",
+        "physical_group_id",
+        "proof_ref",
+        "capture_disposition",
+        "volume_generation_if_attached",
+        "host_store_id",
+        "original_epoch",
+        "principal_id",
+        "task_id",
+        "original_attempt_ref",
+        "work_slot_ref",
+        "runtime_binding_ref_if_launched",
+        "harness_occurrence_and_sequence_if_applicable"
+      ],
+      "rule": "The Compute Manager commits exact member coverage with J2. The proof attests original never-sent with exclusion, exact physical member closure, or a qualified whole stop covering the member. A sibling and the Host slot retain their charges."
+    },
+    "whole_retirement": {
+      "protocol": "P2",
+      "fields": [
+        "retirement_ref",
+        "workspace_id",
+        "db_generation",
+        "host_id",
+        "original_placement_ref",
+        "sandbox_incarnation",
+        "membership_revision",
+        "original_member_set",
+        "member_dispositions",
+        "closed_ingress_proof",
+        "joined_or_fenced_mutations",
+        "process_and_mount_proof",
+        "capture_dispositions",
+        "attachment_identity_and_generation_if_any",
+        "volume_byte_disposition",
+        "host_store_id",
+        "original_epoch",
+        "original_create_or_reservation_ref",
+        "physical_fence_or_stop_proof_ref"
+      ],
+      "rule": "P2 closes ingress, matches all contributors, and proves physical cleanup or qualified permanent fencing. Retain the original set and its committed result through G+1. A compute-only claim has no Volume attachment; its disposition records that fact. Retain one immutable original disposition plus one disposition per covered participant. Preserve definite pre-reservation non-submission and identified reservations without a launched process. Refuse a mismatched original, scope, member set or generation without changing later occupants."
+    },
+    "command_result": {
+      "protocol": "P3",
+      "fields": [
+        "workspace_id",
+        "db_generation",
+        "sandbox_id",
+        "sandbox_incarnation",
+        "participant_id",
+        "run_occurrence_id",
+        "call_id",
+        "receiver",
+        "payload_digest",
+        "admission_evidence",
+        "result_disposition",
+        "durable_output_offset"
+      ],
+      "rule": "Trusted Host admission binds one original command to its caller. A terminal response or unknown applies only to that occurrence. Commit the Item and next cursor together and retain rejection evidence through late delivery."
+    },
+    "external_handoff": {
+      "protocol": "P4",
+      "fields": [
+        "call_id",
+        "receiver",
+        "payload_digest",
+        "current_authority",
+        "exclusion",
+        "receiver_acceptance_contract",
+        "outcome"
+      ],
+      "rule": "Commit the original intent before handoff and record the exact result or unknown. On a duplicating link an unsupported receiver cannot accept an effectful send."
+    }
+  },
+  "boundaries": {
+    "U1": {
+      "owner": "Core Instance Manager",
+      "proofs": ["workspace_publication", "whole_retirement"],
+      "decision": "Serialize admission with generation selection, preserve live snapshot reads, and allow delete or overwrite only from Archived. W5 consumes qualified whole stop coverage. Service and deployment issuers survive Workspace restore."
+    },
+    "U2": {
+      "owner": "Core Compute Manager",
+      "proofs": ["host_observation", "member_disposition", "whole_retirement", "command_result"],
+      "decision": "The Host supplies authenticated physical observations and retains ingress and effect evidence. Only Core Compute Manager writes Deployment lifecycle state. Distinguish member close from whole stop and verify approved shared exposure at handoff. Configuration can limit admissions to one; formats admit N."
+    },
+    "U3": {
+      "owner": "Core Compute Manager",
+      "proofs": ["member_disposition", "whole_retirement", "command_result", "external_handoff"],
+      "decision": "Core Compute Manager commits member and physical claims and their original coverage. Workspace Runtime alone commits Turns, Items and cursor. The scheduler proposes placement. Use ordered owner commits and original-key readback across DBs; timeout gives a bounded user disposition while physical exclusions persist."
+    }
+  },
+  "guarantees": [
+    {
+      "id": "G1",
+      "rule": "Keep acknowledged user data recoverable."
+    },
+    {
+      "id": "G2",
+      "rule": "Prevent silent duplication of external effects and report unknown outcomes."
+    },
+    {
+      "id": "G3",
+      "rule": "Publish Stopped only after qualified proof of process, secret and Volume cleanup."
+    },
+    {
+      "id": "G4",
+      "rule": "Apply current authority at the deciding operation and first capability handoff."
+    },
+    {
+      "id": "G5",
+      "rule": "Give each non-final hold a deadline, an authorized human decision or a bounded fail-closed disposition."
+    },
+    {
+      "id": "G6",
+      "rule": "Use a simple, explicit operational limit when a rare case requires a fail-closed result."
+    }
+  ]
+}

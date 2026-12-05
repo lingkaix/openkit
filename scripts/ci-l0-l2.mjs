@@ -26,7 +26,14 @@ export function shardPlan(root = process.cwd()) {
       id: 'static',
       kind: 'static',
       owners: [],
-      tasks: ['check:repo', 'check:convergence', 'lint', 'typecheck', 'build'],
+      tasks: [
+        'check:repo',
+        'check:convergence',
+        'check:lifecycle-contract',
+        'lint',
+        'typecheck',
+        'build',
+      ],
     },
     { id: 'root', kind: 'root', owners: [] },
     {

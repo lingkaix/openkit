@@ -1,0 +1,33 @@
+{
+  "kind": "openkit-lifecycle-census",
+  "schemaVersion": 1,
+  "inventory": {
+    "revision": "bf98ca1c7d887a7ebe23979745c24560b26c9705",
+    "source": "v021/tla/state-inventory.json",
+    "sha256": "ec3d1fa0dbe38470e5217f3a3de479826bb392be48a2c034997110609aeba3c1",
+    "entities": 101,
+    "sqliteEntities": 70,
+    "fileEntities": 31,
+    "excludedImmutableSqliteTables": 30,
+    "transitions": 361,
+    "entitiesWithFindingClass": {
+      "a": 64,
+      "b": 45,
+      "c": 46,
+      "d": 45,
+      "e": 84
+    },
+    "entityLocalStateLabels": 494,
+    "basis": "Rows are durable entities, including protocol and file evidence. Labels include composites and absent states. Inventory transitions include creation and self-updates. Finding counts count affected entities."
+  },
+  "currentProjection": {
+    "revision": "41f19f1819e85fa267aa9035ffb0a1a86ade40d6",
+    "source": "docs/core/object-model.json",
+    "command": "node scripts/check-object-model.mjs",
+    "objects": 14,
+    "factsWithMultipleWriters": 29,
+    "holdsWithoutExit": 4,
+    "basis": "Counts are fact groups with multiple writer entries and holds with a null exit. A group can have multiple entries from the same owner."
+  },
+  "use": "Compare future measurements on the same perimeter. Record the producing revision, retained protocol evidence and net production lines, including replacement code. The target lifecycle graph counts directed post-creation edges. This census is a historical measurement."
+}
