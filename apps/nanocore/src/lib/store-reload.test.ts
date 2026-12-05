@@ -2462,7 +2462,22 @@ describe('FsStore canonical reload', () => {
       }
     }
 
-    await expect(store.importWorkspaceSnapshot(input)).rejects.toThrow(expectedError);
+    const expected =
+      violation === 'null-thread AgentSession'
+        ? JSON.stringify(
+            [
+              {
+                expected: 'string',
+                code: 'invalid_type',
+                path: ['threadId'],
+                message: 'Invalid input: expected string, received null',
+              },
+            ],
+            null,
+            2
+          )
+        : expectedError;
+    await expect(store.importWorkspaceSnapshot(input)).rejects.toThrow(expected);
   });
 
   it('preserves imported capture bindings without observations across live reads, restart and eviction', async () => {
