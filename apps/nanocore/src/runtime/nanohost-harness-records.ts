@@ -1620,17 +1620,19 @@ export function sealRc2SandboxHarnessIngress(
     storageRef: string;
     generation: number;
     workSlotRef: string;
+    expectedClaim?: { participantId: string; originalLaunchRef: string };
     timestamp: string;
   }
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost ingress requires its Native write transaction.');
   const claims = owner.sqlite
-    .prepare(`SELECT participant_id AS participantId, state,
+    .prepare(`SELECT participant_id AS participantId, state, original_launch_ref AS originalLaunchRef,
     schema_version AS schemaVersion, harness_instance_id AS harnessInstanceId
     FROM sandbox_participants WHERE sandbox_incarnation=? AND state IN ('claimed','closing') LIMIT 2`)
     .all(input.incarnationId) as {
     participantId: string;
+    originalLaunchRef: string;
     state: 'claimed' | 'closing';
     schemaVersion: unknown;
     harnessInstanceId: string;
@@ -1663,7 +1665,13 @@ export function sealRc2SandboxHarnessIngress(
       input.generation,
       input.workSlotRef
     );
-  if (!match) throw new Error('NanoHost ingress sole participant has foreign lineage.');
+  if (
+    !match ||
+    (input.expectedClaim &&
+      (input.expectedClaim.participantId !== claim.participantId ||
+        input.expectedClaim.originalLaunchRef !== claim.originalLaunchRef))
+  )
+    throw new Error('NanoHost ingress sole participant has foreign lineage.');
   if (claim.state === 'closing') return;
   const queued = owner.sqlite
     .prepare(`SELECT harness_instance_id AS harnessInstanceId

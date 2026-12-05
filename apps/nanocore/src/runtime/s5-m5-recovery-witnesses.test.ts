@@ -336,6 +336,14 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             fenceRef: saved!.proof.fenceRef,
           });
           expect(retained(reopened)).toEqual(saved);
+          expect(
+            readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+              sqlite
+                .prepare(`SELECT state
+            FROM sandbox_participants WHERE attempt_id=?`)
+                .get(attempt.attemptId)
+            )
+          ).toEqual({ state: 'closing' });
           expect(replayDispatch).not.toHaveBeenCalled();
           expect(replayWait).not.toHaveBeenCalled();
           expect(reopened.readStorageBindings()[0]).toEqual(binding);
