@@ -231,8 +231,11 @@ if (import.meta.main) {
     const contract = JSON.parse(readFileSync(path, 'utf8'));
     console.log(JSON.stringify(validateLifecycleContract(contract)));
     if (!process.argv[2]) {
-      for (const { id, site } of checkWorkspaceLifecycleWriters(contract))
-        console.log(`${id} ${site}`);
+      const { sites, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
+      for (const { id, site } of sites) console.log(`${id} ${site}`);
+      console.log(
+        `Reviewed SQL baseline: ${reviewedSql.opaque} opaque sites, ${reviewedSql.raw} raw batch uses`
+      );
     }
   } catch (error) {
     console.error(`Lifecycle contract: ${error.message}`);

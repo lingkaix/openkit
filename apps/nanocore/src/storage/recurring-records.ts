@@ -175,6 +175,7 @@ export function readRecurringSchedule(json: string): AutomationRecord {
 export function deleteWorkspaceRecurringChildren(db: CoreDb, workspaceId: string): void {
   if (!db.sqlite.inTransaction)
     throw new Error('Recurring cleanup requires the owning Core transaction.');
-  for (const table of ['recurring_occurrences', 'recurring_expired_ranges', 'recurring_schedules'])
-    db.sqlite.prepare(`DELETE FROM ${table} WHERE workspace_id = ?`).run(workspaceId);
+  db.sqlite.prepare('DELETE FROM recurring_occurrences WHERE workspace_id = ?').run(workspaceId);
+  db.sqlite.prepare('DELETE FROM recurring_expired_ranges WHERE workspace_id = ?').run(workspaceId);
+  db.sqlite.prepare('DELETE FROM recurring_schedules WHERE workspace_id = ?').run(workspaceId);
 }

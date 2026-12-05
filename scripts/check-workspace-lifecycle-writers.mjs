@@ -2,10 +2,25 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { WorkspaceLifecycleSqlBaseline } from './workspace-lifecycle-sql-baseline.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
+const appWriterPath = 'apps/nanocore/src/generative-kernel/native-command-worker.ts';
+const appNamingPath = 'apps/nanocore/src/generative-kernel/native.ts';
+// These are App Kernel collection writes in the admitted AppDb. The collection UUID
+// selects a quoted c_ table in that App's own database.
+const appCollectionWrites = new Map([
+  [
+    'insertRecordRow',
+    `\`INSERT INTO \${quoteIdent(collectionTableName(collection.id))} (\${quoted}) VALUES (\${placeholders})\``,
+  ],
+  [
+    'applyRecordUpdate',
+    `\`UPDATE \${quoteIdent(collectionTableName(collection.id))} SET \${assignments.join(', ')} WHERE id = ?\``,
+  ],
+]);
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
 const protectedName = /\bworkspace_registry\b/i;
 const unknown = Symbol('nonconstant SQL');
@@ -211,6 +226,52 @@ function sqlScope(argument, checker) {
   if (!anchored) return 'opaque';
 }
 
+/** Maps only the App Kernel's two UUID-derived collection writes to their AppDb owner. */
+function isMappedAppCollectionWrite(call, argument, checker, name) {
+  if (name !== appWriterPath || !argument || !ts.isTemplateExpression(argument)) return false;
+  const owner = ts.findAncestor(call.parent, ts.isFunctionLike);
+  if (
+    !owner ||
+    !ts.isFunctionDeclaration(owner) ||
+    !owner.name ||
+    appCollectionWrites.get(owner.name.text) !== argument.getText()
+  )
+    return false;
+  const method = call.expression;
+  if (!ts.isPropertyAccessExpression(method) || method.name.text !== 'prepare') return false;
+  const sqlite = method.expression;
+  if (!ts.isPropertyAccessExpression(sqlite) || sqlite.name.text !== 'sqlite') return false;
+  const db = checker.getSymbolAtLocation(sqlite.expression)?.valueDeclaration;
+  if (
+    !db ||
+    db !== owner.parameters[0] ||
+    !checker
+      .getTypeAtLocation(sqlite.expression)
+      .getSymbol()
+      ?.declarations?.some(
+        (declaration) =>
+          ts.isInterfaceDeclaration(declaration) &&
+          declaration.name.text === 'AppDb' &&
+          relative(root, declaration.getSourceFile().fileName) ===
+            'apps/nanocore/src/storage/app-db.ts'
+      )
+  )
+    return false;
+  const quote = argument.templateSpans[0].expression;
+  if (!ts.isCallExpression(quote) || quote.arguments.length !== 1) return false;
+  const table = quote.arguments[0];
+  if (!ts.isCallExpression(table)) return false;
+  return [quote, table].every((expression, index) => {
+    const declaration = checker.getResolvedSignature(expression)?.declaration;
+    return (
+      declaration &&
+      ts.isFunctionDeclaration(declaration) &&
+      declaration.name?.text === (index === 0 ? 'quoteIdent' : 'collectionTableName') &&
+      relative(root, declaration.getSourceFile().fileName) === appNamingPath
+    );
+  });
+}
+
 /** Admits only direct SQL forwarding by a named local const whose references are all calls. */
 function passThroughCallers(argument, mentions, checker, name) {
   argument = unwrap(argument);
@@ -261,7 +322,69 @@ function callMember(expression) {
   if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
   if (ts.isElementAccessExpression(expression) && ts.isStringLiteral(expression.argumentExpression))
     return expression.argumentExpression.text;
-  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isIdentifier(expression) || ts.isStringLiteral(expression)) return expression.text;
+}
+
+const workerClientPath = 'apps/nanocore/src/storage/control-store-worker-client.ts';
+const workerPath = 'apps/nanocore/src/storage/control-store-worker.ts';
+
+function isRawBatchMethod(declaration) {
+  return (
+    declaration &&
+    ts.isMethodDeclaration(declaration) &&
+    ts.isClassDeclaration(declaration.parent) &&
+    declaration.parent.name?.text === 'ControlStoreWorkerClient' &&
+    ['write', 'writeFrozen'].includes(declaration.name.getText()) &&
+    relative(root, declaration.getSourceFile().fileName) === workerClientPath
+  );
+}
+
+/** Tracks raw SQL API references, wire envelopes, and the worker's final batch dispatch. */
+function isRawBatchUse(node, checker) {
+  const refersToRawMethod = (receiver, name) => {
+    if (name !== 'write' && name !== 'writeFrozen') return false;
+    return Boolean(
+      checker
+        .getPropertyOfType(checker.getTypeAtLocation(unwrap(receiver)), name)
+        ?.declarations?.some(isRawBatchMethod)
+    );
+  };
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    return refersToRawMethod(node.expression, callMember(node));
+  }
+  if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+    const declaration = node.parent.parent;
+    return (
+      ts.isVariableDeclaration(declaration) &&
+      declaration.initializer &&
+      refersToRawMethod(declaration.initializer, callMember(node.propertyName ?? node.name))
+    );
+  }
+  if (ts.isCallExpression(node)) {
+    const method = callMember(unwrap(node.expression));
+    if (method === 'postMessage')
+      return relative(root, node.getSourceFile().fileName) === workerClientPath;
+    if (method === 'apply') {
+      const declaration = checker.getResolvedSignature(node)?.declaration;
+      return (
+        declaration &&
+        ts.isFunctionDeclaration(declaration) &&
+        declaration.name?.text === 'apply' &&
+        relative(root, declaration.getSourceFile().fileName) === workerPath
+      );
+    }
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    const operation = node.properties.find(
+      (field) => ts.isPropertyAssignment(field) && callMember(field.name) === 'operation'
+    );
+    return (
+      operation &&
+      constantValue(operation.initializer, checker) === 'write' &&
+      Boolean(checker.getPropertyOfType(checker.getTypeAtLocation(node), 'statements'))
+    );
+  }
+  return false;
 }
 
 /** Uses the database API declaration to distinguish SQL input from ordinary method arguments. */
@@ -285,14 +408,7 @@ function sqlInput(call, checker) {
     ['run', 'get', 'all', 'values', 'execute'].includes(name)
   )
     return { argument: call.arguments[0] };
-  if (
-    file.endsWith('/storage/control-store-worker-client.ts') &&
-    ts.isMethodDeclaration(declaration) &&
-    ts.isClassDeclaration(declaration.parent) &&
-    declaration.parent.name?.text === 'ControlStoreWorkerClient' &&
-    ['write', 'writeFrozen'].includes(name)
-  )
-    return { argument: call.arguments[1], batch: true };
+  if (isRawBatchMethod(declaration)) return { argument: call.arguments[1], batch: true };
   if (!declaration && ['prepare', 'exec'].includes(method)) {
     const receiver = expression.expression?.getText();
     const consumer =
@@ -374,6 +490,8 @@ export function checkWorkspaceLifecycleWriters(
   let initialized = false;
   const sites = [];
   const unknownSites = new Map();
+  const rawSites = [];
+  const baseline = new WorkspaceLifecycleSqlBaseline(root);
   const calls = [];
   let mapped;
   const { program, files } = sourceProgram(readSource);
@@ -433,6 +551,11 @@ export function checkWorkspaceLifecycleWriters(
       return true;
     }
     function inspect(node) {
+      baseline.definition(node);
+      if (isRawBatchUse(node, checker)) {
+        const failure = baseline.visit(node, 'raw');
+        if (failure) rawSites.push(`${here(node)} (${failure})`);
+      }
       if (ts.isIdentifier(node) && passthroughNames.has(node.text)) mentions.push(node);
       if (
         (ts.isStringLiteralLike(node) ||
@@ -499,7 +622,7 @@ export function checkWorkspaceLifecycleWriters(
     if (!sql) continue;
     const args = sql.batch ? [] : [sql.argument];
     const complete = !sql.batch || batchSqlArguments(sql.argument, checker, args);
-    if (!complete) unknownSites.set(here(node), 'opaque SQL batch member');
+    if (!complete) unknownSites.set(node, { here, scope: 'opaque SQL batch member' });
     for (const argument of args) {
       const value = constantValue(argument, checker);
       if (typeof value === 'string') {
@@ -508,6 +631,11 @@ export function checkWorkspaceLifecycleWriters(
       }
       const scope = sqlScope(argument, checker);
       if (!scope) continue;
+      if (
+        scope === 'protected or unresolved write target' &&
+        isMappedAppCollectionWrite(node, argument, checker, name)
+      )
+        continue;
       if (scope === 'opaque') {
         const forwarded = passThroughCallers(argument, mentions, checker, name);
         if (forwarded?.length) {
@@ -516,26 +644,33 @@ export function checkWorkspaceLifecycleWriters(
             if (typeof value === 'string') inspectSql(input, value);
             else {
               const callerScope = sqlScope(input, checker);
-              if (callerScope) unknownSites.set(input ? here(input) : here(node), callerScope);
+              if (callerScope) unknownSites.set(input ?? node, { here, scope: callerScope });
             }
           }
           continue;
         }
         if (forwarded) {
-          unknownSites.set(here(node), 'unreachable pass-through callers');
+          unknownSites.set(node, { here, scope: 'unreachable pass-through callers' });
           continue;
         }
       }
-      unknownSites.set(here(node), scope);
+      unknownSites.set(node, { here, scope });
     }
   }
-  if (unknownSites.size) {
-    throw Error(
-      `Unmapped nonconstant SQL at ${unknownSites.size} database sites:\n${[...unknownSites]
-        .map(([site, reason]) => `${site} (${reason})`)
-        .join('\n')}`
-    );
+  const unresolved = [];
+  for (const [node, { here, scope }] of unknownSites) {
+    const canPin = scope === 'opaque' || scope === 'opaque SQL batch member';
+    const failure = canPin ? baseline.visit(node, 'opaque') : scope;
+    if (failure) unresolved.push(`${here(node)} (${scope})${canPin ? ` [${failure}]` : ''}`);
   }
+  const errors = baseline.failures();
+  if (unresolved.length)
+    errors.unshift(
+      `Unmapped nonconstant SQL at ${unresolved.length} database sites:\n${unresolved.join('\n')}`
+    );
+  if (rawSites.length)
+    errors.unshift(`Unmapped raw statement-batch caller:\n${rawSites.join('\n')}`);
+  if (errors.length) throw Error(errors.join('\n'));
   if (!initialized || central.length !== 1 || mapped?.size !== expected.size)
     throw Error(
       'Expected one Core Instance Manager state writer and the complete Workspace edge table'
@@ -544,5 +679,5 @@ export function checkWorkspaceLifecycleWriters(
     if (!sites.some((site) => site.id === id))
       throw Error(`No production Workspace lifecycle call uses ${id}`);
   }
-  return sites;
+  return { sites, reviewedSql: baseline.counts() };
 }
