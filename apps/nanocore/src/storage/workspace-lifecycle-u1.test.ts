@@ -6,6 +6,7 @@ import {
   copyFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -19,9 +20,13 @@ import { zstdDecompressSync } from 'node:zlib';
 import { WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Actor } from '../auth/identity.js';
+import type { AuthVariables } from '../auth/middleware.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
-import { FsStore } from '../lib/store.js';
+import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
+import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
   closeSchedulerExecutionAttemptWithFence,
   markSchedulerExecutionAttemptClosing,
@@ -45,12 +50,20 @@ import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import {
+  ensureUserQuickChatWorkspace,
+  recordWorkspaceOwnerMembership,
+} from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import { openWorkspaceDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
+import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const u1TargetWitness = it;
+const u1FixWitness = it.fails;
 const fixtures: Array<{ coreDb: ReturnType<typeof createTestCoreDb>; dataRoot: string }> = [];
 
 async function request(
@@ -258,6 +271,101 @@ async function createSibling(f: Awaited<ReturnType<typeof fixture>>, name: strin
     workspaceId: workspace.id,
   });
   return workspace;
+}
+
+function operationActorApp(f: Awaited<ReturnType<typeof fixture>>, actor: Actor) {
+  const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', async (context, next) => {
+    context.set('actor', actor);
+    await next();
+  });
+  registerOperationJsonRoutes({
+    app,
+    coreDb: f.coreDb,
+    store: f.store,
+    requestStore: () => f.store,
+    inflightCommands: new WeakMap(),
+  });
+  return app;
+}
+
+function insertActiveMember(f: Awaited<ReturnType<typeof fixture>>, id: string, memberId: string) {
+  const timestamp = new Date().toISOString();
+  f.coreDb.sqlite
+    .prepare(
+      "INSERT OR IGNORE INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, ?, ?, 0, ?, ?, 'human', 'active')"
+    )
+    .run(memberId, 'U1 ordinary member', 'u1-member@example.com', timestamp, timestamp);
+  f.coreDb.sqlite
+    .prepare(
+      "INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at) VALUES (?, ?, 'active', ?, 1, ?, ?)"
+    )
+    .run(id, memberId, timestamp, timestamp, timestamp);
+}
+
+function insertLegalHold(f: Awaited<ReturnType<typeof fixture>>, id: string, holdId: string) {
+  const db = openWorkspaceDb(f.dataRoot, id);
+  try {
+    applyScopedMigrations(db);
+    db.sqlite
+      .prepare(
+        `INSERT INTO evidence_bundles (
+          evidence_bundle_id, workspace_id, thread_id, goal_id, turn_id,
+          agent_session_id, backend_type, source_kind, summary,
+          raw_evidence_refs_json, redacted_evidence_refs_json, content_digests_json,
+          retention_class, sensitivity_class, import_status, required_features_json, created_at
+        ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, 'test', 'Legal hold', '[]', '[]', '[]', 'legal-hold', 'product-safe', 'verified', '[]', ?)`
+      )
+      .run(holdId, id, new Date().toISOString());
+  } finally {
+    db.sqlite.close();
+  }
+}
+
+function captureRecordIds(path: string) {
+  const db = new Database(path, { readonly: true, fileMustExist: true });
+  try {
+    return db
+      .prepare('SELECT capture_id, state FROM workspace_capture_records ORDER BY capture_id')
+      .all();
+  } finally {
+    db.close();
+  }
+}
+
+async function createGoal(
+  f: Awaited<ReturnType<typeof fixture>>,
+  id = workspaceId,
+  intent = 'U1 live Goal'
+) {
+  const created = await request(f.app, 'goal.create', {
+    workspaceId: id,
+    intent,
+    requestId: randomUUID(),
+  });
+  expect(created.status, await created.clone().text()).toBe(200);
+  const view = (await created.json()) as {
+    goal: { goalId: string; threadId: string; changeRevision: number; disposition: unknown };
+  };
+  expect(view.goal.disposition).toBeNull();
+  return view.goal;
+}
+
+async function readGoal(
+  f: Awaited<ReturnType<typeof fixture>>,
+  goal: { workspaceId?: string; threadId: string; goalId: string },
+  id = workspaceId
+) {
+  const response = await request(f.app, 'goal.read', {
+    workspaceId: goal.workspaceId ?? id,
+    threadId: goal.threadId,
+    goalId: goal.goalId,
+  });
+  expect(response.status, await response.clone().text()).toBe(200);
+  return (await response.json()) as {
+    goal: { disposition: unknown } | null;
+    tasks: Array<{ turns: Array<{ status: string }> }>;
+  };
 }
 
 async function retainIncarnationLease(
@@ -713,6 +821,277 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
         expect(lifecycleAuthority(f, sibling.id)).toEqual(siblingBefore);
       } finally {
         posts.mockRestore();
+      }
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[C-W8] legal-hold and Personal Workspace delete refused (explicit and chained) (F1)',
+    async () => {
+      const f = await fixture();
+      const legalExplicit = await createSibling(f, 'U1 legal hold explicit');
+      const legalChained = await createSibling(f, 'U1 legal hold chained');
+      await shutdownControlStoreWorkerClient();
+      insertLegalHold(f, legalExplicit.id, 'ev_u1_explicit_hold');
+      insertLegalHold(f, legalChained.id, 'ev_u1_chained_hold');
+      await reopenAdmittedTestNanoHost(f.coreDb);
+
+      const archived = await archiveWorkspace(f, legalExplicit.id);
+      await expectLifecycleResponse(archived, 'archived');
+      const explicitRevision = registryFact(f.coreDb, legalExplicit.id)!.revision;
+      const explicitDelete = await request(f.app, 'workspace.delete', {
+        workspaceId: legalExplicit.id,
+        confirmation: `permanently-delete-workspace:${legalExplicit.id}:${explicitRevision}`,
+        expectedRegistryRevision: explicitRevision,
+        requestId: randomUUID(),
+      });
+      expect(explicitDelete.status, await explicitDelete.clone().text()).toBe(409);
+      expect((await explicitDelete.json()).code).toBe('workspace_deletion_blocked');
+      expectRegistryStatus(f.coreDb, legalExplicit.id, 'archived');
+      expect(existsSync(join(f.dataRoot, 'workspaces', legalExplicit.id))).toBe(true);
+
+      const chainedLegal = await archiveWorkspace(f, legalChained.id, true);
+      expect(chainedLegal.status, await chainedLegal.clone().text()).toBe(409);
+      expect(existsSync(join(f.dataRoot, 'workspaces', legalChained.id))).toBe(true);
+      expect(lifecycleStateFact(f.coreDb, legalChained.id).state).not.toBe('deleted');
+
+      await ensureUserQuickChatWorkspace({ coreDb: f.coreDb, store: f.store, userId: f.ownerId });
+      const personalId = quickChatWorkspaceIdForUser(f.ownerId, f.dataRoot);
+      const personalArchive = await archiveWorkspace(f, personalId);
+      await expectLifecycleResponse(personalArchive, 'archived');
+      const personalRevision = registryFact(f.coreDb, personalId)!.revision;
+      const personalDelete = await request(f.app, 'workspace.delete', {
+        workspaceId: personalId,
+        confirmation: `permanently-delete-workspace:${personalId}:${personalRevision}`,
+        expectedRegistryRevision: personalRevision,
+        requestId: randomUUID(),
+      });
+      expect(personalDelete.status, await personalDelete.clone().text()).toBe(409);
+      expect(existsSync(join(f.dataRoot, 'workspaces', personalId))).toBe(true);
+      const personalReopen = await unarchiveWorkspace(f, personalId);
+      await expectLifecycleResponse(personalReopen, 'active');
+      const chainedPersonal = await archiveWorkspace(f, personalId, true);
+      expect(chainedPersonal.status, await chainedPersonal.clone().text()).toBe(409);
+      expect(existsSync(join(f.dataRoot, 'workspaces', personalId))).toBe(true);
+      expect(lifecycleStateFact(f.coreDb, personalId).state).not.toBe('deleted');
+
+      const ordinary = await createSibling(f, 'U1 ordinary destructive control');
+      const ordinaryDelete = await archiveWorkspace(f, ordinary.id, true);
+      await expectLifecycleResponse(ordinaryDelete, 'deleted');
+      expect(existsSync(join(f.dataRoot, 'workspaces', ordinary.id))).toBe(false);
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[C-W4/W6/W9] ordinary member cannot archive, unarchive or chain delete, owner can (F3)',
+    async () => {
+      const f = await fixture();
+      const memberId = testEntityId('usr', 'u1_lifecycle_member');
+      const target = await createSibling(f, 'U1 lifecycle authority target');
+      const chain = await createSibling(f, 'U1 lifecycle chain authority target');
+      insertActiveMember(f, target.id, memberId);
+      insertActiveMember(f, chain.id, memberId);
+      const memberApp = operationActorApp(f, { kind: 'session', userId: memberId });
+      const asMember = (operation: string, input: Record<string, unknown>) =>
+        request(memberApp, operation, input);
+
+      const memberArchive = await asMember('workspace.archive', {
+        workspaceId: target.id,
+        requestId: randomUUID(),
+      });
+      expect(memberArchive.status, await memberArchive.clone().text()).toBe(403);
+      expectRegistryStatus(f.coreDb, target.id, 'active');
+      const memberChain = await asMember('workspace.archive', {
+        workspaceId: chain.id,
+        deleteAfter: true,
+        requestId: randomUUID(),
+      });
+      expect(memberChain.status, await memberChain.clone().text()).toBe(403);
+      expectRegistryStatus(f.coreDb, chain.id, 'active');
+
+      const ownerArchive = await archiveWorkspace(f, target.id);
+      await expectLifecycleResponse(ownerArchive, 'archived');
+      const memberUnarchive = await asMember('workspace.unarchive', {
+        workspaceId: target.id,
+        requestId: randomUUID(),
+      });
+      expect(memberUnarchive.status, await memberUnarchive.clone().text()).toBe(403);
+      expectRegistryStatus(f.coreDb, target.id, 'archived');
+      const ownerUnarchive = await unarchiveWorkspace(f, target.id);
+      await expectLifecycleResponse(ownerUnarchive, 'active');
+
+      const cancelling = await createSibling(f, 'U1 archive cancellation authority target');
+      insertActiveMember(f, cancelling.id, memberId);
+      const cancellingDb = workspaceDbPath(f, cancelling.id);
+      const blockingReader = new Database(cancellingDb, { readonly: true, fileMustExist: true });
+      try {
+        blockingReader.exec('BEGIN');
+        blockingReader.prepare('SELECT count(*) FROM control_threads').get();
+        const blockedArchive = await archiveWorkspace(f, cancelling.id);
+        await expectLifecycleResponse(blockedArchive, 'archiving');
+        const memberCancel = await asMember('workspace.unarchive', {
+          workspaceId: cancelling.id,
+          requestId: randomUUID(),
+        });
+        expect(memberCancel.status, await memberCancel.clone().text()).toBe(403);
+        expectRegistryStatus(f.coreDb, cancelling.id, 'archiving');
+      } finally {
+        if (blockingReader.inTransaction) blockingReader.exec('COMMIT');
+        blockingReader.close();
+      }
+      const ownerCancel = await unarchiveWorkspace(f, cancelling.id);
+      await expectLifecycleResponse(ownerCancel, 'active');
+
+      const ownerChain = await archiveWorkspace(f, chain.id, true);
+      await expectLifecycleResponse(ownerChain, 'deleted');
+      expect(existsSync(join(f.dataRoot, 'workspaces', chain.id))).toBe(false);
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[C-W4] archive with a live Goal ends with the Goal stopped and the Workspace reaching Archived, or archive is refused with 409 and a census; both outcomes pass, a Workspace stuck in Archiving fails (F4)',
+    async () => {
+      const f = await fixture();
+      const goal = await createGoal(f, workspaceId, 'U1 archive drain live Goal');
+      const first = await archiveWorkspace(f);
+      const firstBody = await first
+        .clone()
+        .json()
+        .catch(() => undefined);
+      if (first.status === 409) {
+        const text = await first.text();
+        expect(text).toMatch(/goal|census|blocker/i);
+        expectRegistryStatus(f.coreDb, workspaceId, 'active');
+        expect((await readGoal(f, goal)).goal?.disposition).toBeNull();
+        return;
+      }
+      expect(first.status, JSON.stringify(firstBody)).toBe(200);
+      let state = (firstBody as { state?: string }).state;
+      if (state === 'archiving') {
+        const second = await archiveWorkspace(f);
+        expect(second.status, await second.clone().text()).toBe(200);
+        state = ((await second.json()) as { state: string }).state;
+      }
+      expect(state).not.toBe('archiving');
+      expect(state).toBe('archived');
+      expectRegistryStatus(f.coreDb, workspaceId, 'archived');
+      const after = await readGoal(f, goal);
+      expect(after.goal?.disposition).not.toBeNull();
+      for (const status of after.tasks.flatMap((task) => task.turns).map((turn) => turn.status))
+        expect(['pending', 'running']).not.toContain(status);
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[C-W1] restore of a capture that held a now-cancelled Goal never publishes live work (F6)',
+    async () => {
+      const f = await fixture();
+      const goal = await createGoal(f, workspaceId, 'U1 captured then cancelled Goal');
+      const captured = await captureBackup(f);
+      const cancel = await request(f.app, 'goal.cancel', {
+        workspaceId,
+        threadId: goal.threadId,
+        goalId: goal.goalId,
+        expectedRevision: goal.changeRevision,
+        reason: 'U1 cancellation after capture',
+        requestId: randomUUID(),
+      });
+      expect(cancel.status, await cancel.clone().text()).toBe(200);
+      const archived = await archiveWorkspace(f);
+      await expectLifecycleResponse(archived, 'archived');
+      const restore = await request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId: captured.backupId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: false,
+      });
+      expect(restore.status, await restore.clone().text()).toBe(200);
+      const restored = await readGoal(f, goal);
+      if (restored.goal) expect(restored.goal.disposition).not.toBeNull();
+      for (const status of restored.tasks.flatMap((task) => task.turns).map((turn) => turn.status))
+        expect(['pending', 'running']).not.toContain(status);
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[C-W1] replaying a completed restore with the same requestId returns the original result and does not overwrite later work (F7)',
+    async () => {
+      const f = await fixture();
+      const captured = await captureBackup(f);
+      const firstArchive = await archiveWorkspace(f);
+      await expectLifecycleResponse(firstArchive, 'archived');
+      const restoreRequestId = randomUUID();
+      const restore = await request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId: captured.backupId,
+        requestId: restoreRequestId,
+        acknowledgeLostSafety: false,
+      });
+      expect(restore.status, await restore.clone().text()).toBe(200);
+      const original = await restore.json();
+      expectRegistryStatus(f.coreDb, workspaceId, 'active');
+      const laterWrite = await request(f.app, 'thread.create', {
+        workspaceId,
+        name: 'U1 later work protected from restore replay',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
+      expect(laterWrite.status, await laterWrite.clone().text()).toBe(200);
+      const later = (await laterWrite.json()) as { id: string };
+      const secondArchive = await archiveWorkspace(f);
+      await expectLifecycleResponse(secondArchive, 'archived');
+      const generationBefore = generationFact(f.coreDb, workspaceId);
+      const dbBefore = workspaceDbPath(f, workspaceId);
+      expect(fileThreadRecords(dbBefore).map((row) => row.id)).toContain(later.id);
+
+      const replay = await request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId: captured.backupId,
+        requestId: restoreRequestId,
+        acknowledgeLostSafety: false,
+      });
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toEqual(original);
+      expectRegistryStatus(f.coreDb, workspaceId, 'archived');
+      expect(generationFact(f.coreDb, workspaceId)).toEqual(generationBefore);
+      expect(fileThreadRecords(dbBefore).map((row) => row.id)).toContain(later.id);
+    },
+    120_000
+  );
+
+  u1FixWitness(
+    '[L0] stopped capture of an Archived Workspace writes no row into its DB (F8)',
+    async () => {
+      const f = await fixture();
+      const archived = await archiveWorkspace(f);
+      await expectLifecycleResponse(archived, 'archived');
+      await shutdownControlStoreWorkerClient();
+      const dbPath = workspaceDbPath(f, workspaceId);
+      const before = captureRecordIds(dbPath);
+      const outputRoot = mkdtempSync(join(tmpdir(), 'openkit-u1-stopped-capture-'));
+      mkdirSync(join(outputRoot, 'staging'));
+      try {
+        const captured = await createWorkspaceBackup({
+          source: { kind: 'stopped-data-root', dataRoot: f.dataRoot },
+          workspaceId,
+          expectedSourceDeploymentId: readDataRootLayoutMarker(f.dataRoot).deploymentId,
+          backupId: allocateEntityId('wsbak'),
+          purpose: 'backup',
+          bundleRoot: join(outputRoot, 'bundle'),
+          stagingParent: join(outputRoot, 'staging'),
+          admission: new FileStorageAdmission(outputRoot, () => 0n),
+          expectedRelease: { version: 'u1-fixture', buildId: 'u1-fixture' },
+          supportedDatabaseFormats: WORKSPACE_BACKUP_DATABASE_FORMATS,
+        });
+        expect(captured.disposition).toBe('sealed');
+        expect(captureRecordIds(dbPath)).toEqual(before);
+      } finally {
+        rmSync(outputRoot, { recursive: true, force: true });
       }
     },
     120_000
