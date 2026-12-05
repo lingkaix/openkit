@@ -36,7 +36,7 @@ The custom OpenAI-compatible template is operator-defined and intentionally has 
 
 ## Current OpenAI Flagships
 
-`openai-flagship.provider.jsonc` and `openai-codex-subscription.provider.jsonc` are installed with a non-loadable `.example` suffix. They provide optional `modelMetadata` overlays using the existing [Gateway metadata contract](../../../../../docs/specs/20260526-llm_gateway_responses_api.md#provider-model-metadata). They do not replace an operator profile, select an account slot, or change the default Gateway routes automatically.
+`openai-flagship.provider.jsonc` and `openai-codex-subscription.provider.jsonc` are installed with a non-loadable `.example` suffix. They provide optional `modelMetadata` overlays using the existing [Gateway metadata contract](legacy:docs/specs/20260526-llm_gateway_responses_api.md#provider-model-metadata). They do not replace an operator profile, select an account slot, or change the default Gateway routes automatically.
 
 All four direct API models use the official 1,050,000-token context window. The opt-in subscription template declares conservative 256,000-token context defaults. Deployment operators can centralize different operating limits in `model-catalog.jsonc` and remove the superseded profile leaves; there is no subscription-family clamp after metadata composition. Both templates retain the official 128,000-token maximum output, text/image input, text output, reasoning, and function calling. The direct API template uses the API IDs below; the subscription template prefixes each with `openai-codex/`. Metadata keys exactly match the corresponding `models` entries.
 

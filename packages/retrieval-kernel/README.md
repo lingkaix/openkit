@@ -1,6 +1,6 @@
 # Retrieval Kernel
 
-This app implements the kernel portion of the accepted [Retrieval Kernel specification](../../docs/specs/20261014-retrieval_kernel.md). One Rust executable owns scope-local BM25, canonical literal and line-regex scans, segmentation, immutable identity sidecars, publication, and recovery. NanoCore supervises this kernel and enforces whole-RPC and store reservations. Image notice qualification for both candidate platforms remains [#249](https://github.com/lingkaix/openkit/issues/249). The Rust library is the executable's implementation and test boundary; NanoCore consumes the service face.
+This app implements the kernel portion of the accepted [Retrieval Kernel specification](legacy:docs/specs/20261014-retrieval_kernel.md). One Rust executable owns scope-local BM25, canonical literal and line-regex scans, segmentation, immutable identity sidecars, publication, and recovery. NanoCore supervises this kernel and enforces whole-RPC and store reservations. Image notice qualification for both candidate platforms remains [#249](https://github.com/lingkaix/openkit/issues/249). The Rust library is the executable's implementation and test boundary; NanoCore consumes the service face.
 
 ## Build and checks
 

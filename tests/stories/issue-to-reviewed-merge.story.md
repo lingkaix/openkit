@@ -1,5 +1,11 @@
 ---
 id: issue-to-reviewed-merge
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Fix a designated issue and merge the reviewed pull request
 persona: Maintainer who wants one designated issue fixed and merged
 entrypoint: skill
@@ -7,7 +13,12 @@ default_tool: openkit
 timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
-contracts: docs/specs/20260704-task_mode_worker_delegation.md, docs/specs/20260930-pending_requests.md, docs/specs/20260704-worker_mcp_tool_supply.md, docs/specs/20260703-audit_usage_evidence_records.md, docs/specs/20260703-worker_agent_capability.md
+anchors:
+  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
+  - legacy:docs/specs/20260930-pending_requests.md
+  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
+  - legacy:docs/specs/20260703-audit_usage_evidence_records.md
+  - legacy:docs/specs/20260703-worker_agent_capability.md
 ---
 
 ## Intent
@@ -27,12 +38,12 @@ The stage manager records the designated issue, the acceptance branch, and the d
 ## Outcome Predicates
 
 - Channel outside-in, tier required. The Task's returned completion result names the pull request for the designated issue. A fresh GitHub read shows that pull request reviewed and merged into the declared base, with its branch and changed-file diff bound to the designated issue. Retained evidence shows the open pull request against that base before the merge. The GitHub reads are the oracle, not the record. An admission response, a grant, or a URL does not decide it.
-- Channel inside-out, tier required. The public `task.start` admission names the Task Turn and Thread, and the Task reaches a completed result whose initiating Item and completion Item are on that Thread. The records are the admission result, the Thread, the Turn, and the Items. `docs/specs/20260704-task_mode_worker_delegation.md` owns those records.
-- Channel inside-out, tier required. Issue and repository reads are not waiting on a write approval, and each governed external write pauses until its matching Pending Request is granted. The records are the CapabilityCall and the Pending Request. `docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `docs/specs/20260704-worker_mcp_tool_supply.md` owns the MCP route. `docs/specs/20260930-pending_requests.md` owns the grant and the execution outcome.
-- Channel inside-out, tier required. Each grant is an exact-request decision by the actor, and there is no blanket write grant. The granted effects are only branch creation, a commit or push to that acceptance branch, pull-request creation for that issue and repository, and the reviewed merge. Default-branch writes, unrelated repositories, and other effects stay absent. The records are the Pending Requests and their execution outcomes. `docs/specs/20260930-pending_requests.md` owns those records.
-- Channel inside-out, tier required. Answered grants are delivered on later Turns of the same Task Thread. The records are those later Turns and the original Task Thread. `docs/specs/20260704-task_mode_worker_delegation.md` owns that Thread.
-- Channel inside-out, tier required. Public CapabilityCall records, approval records, and usage rows contain neither a raw secret nor raw tool arguments. The records are those public reads. `docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall records. `docs/specs/20260704-worker_mcp_tool_supply.md` owns the MCP credential boundary. `docs/specs/20260703-audit_usage_evidence_records.md` owns the usage rows.
-- Channel inside-out, tier optional. Each observed `mcp.call-tool` CapabilityCall carries a schema snapshot id. The judge skips this predicate when no such call is observed. The record is the CapabilityCall. `docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `docs/specs/20260704-worker_mcp_tool_supply.md` owns the snapshot.
+- Channel inside-out, tier required. The public `task.start` admission names the Task Turn and Thread, and the Task reaches a completed result whose initiating Item and completion Item are on that Thread. The records are the admission result, the Thread, the Turn, and the Items. `legacy:docs/specs/20260704-task_mode_worker_delegation.md` owns those records.
+- Channel inside-out, tier required. Issue and repository reads are not waiting on a write approval, and each governed external write pauses until its matching Pending Request is granted. The records are the CapabilityCall and the Pending Request. `legacy:docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `legacy:docs/specs/20260704-worker_mcp_tool_supply.md` owns the MCP route. `legacy:docs/specs/20260930-pending_requests.md` owns the grant and the execution outcome.
+- Channel inside-out, tier required. Each grant is an exact-request decision by the actor, and there is no blanket write grant. The granted effects are only branch creation, a commit or push to that acceptance branch, pull-request creation for that issue and repository, and the reviewed merge. Default-branch writes, unrelated repositories, and other effects stay absent. The records are the Pending Requests and their execution outcomes. `legacy:docs/specs/20260930-pending_requests.md` owns those records.
+- Channel inside-out, tier required. Answered grants are delivered on later Turns of the same Task Thread. The records are those later Turns and the original Task Thread. `legacy:docs/specs/20260704-task_mode_worker_delegation.md` owns that Thread.
+- Channel inside-out, tier required. Public CapabilityCall records, approval records, and usage rows contain neither a raw secret nor raw tool arguments. The records are those public reads. `legacy:docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall records. `legacy:docs/specs/20260704-worker_mcp_tool_supply.md` owns the MCP credential boundary. `legacy:docs/specs/20260703-audit_usage_evidence_records.md` owns the usage rows.
+- Channel inside-out, tier optional. Each observed `mcp.call-tool` CapabilityCall carries a schema snapshot id. The judge skips this predicate when no such call is observed. The record is the CapabilityCall. `legacy:docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `legacy:docs/specs/20260704-worker_mcp_tool_supply.md` owns the snapshot.
 
 ## Perturbations
 

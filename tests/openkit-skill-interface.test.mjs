@@ -1219,7 +1219,9 @@ test('the catalog projects the bearer-reachable Workspace sharing subset', async
   assert.equal(providerSchema.safeParse({ ...providerInput, arbitrary: true }).success, false);
   assert.deepEqual(
     operationExclusions
-      .filter((entry) => entry.owner === 'docs/specs/20260715-multi_user_workspace_system.md')
+      .filter(
+        (entry) => entry.owner === 'legacy:docs/specs/20260715-multi_user_workspace_system.md'
+      )
       .map(({ source, name }) => `${source}:${name}`)
       .sort(),
     []

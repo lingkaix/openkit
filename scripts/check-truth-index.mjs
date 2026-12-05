@@ -4,7 +4,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const inputArgument = process.argv[2] ?? 'docs/core/truth-index.json';
+const inputArgument = process.argv[2] ?? 'docs/core/convergence-inventory.json';
 const inputPath = isAbsolute(inputArgument) ? inputArgument : resolve(repoRoot, inputArgument);
 
 function fail(message) {
@@ -36,6 +36,9 @@ function validateCitation(citation, label, errors) {
   }
   if (!Number.isInteger(lineEnd) || lineEnd < lineStart) {
     errors.push(`${label} has invalid lineEnd`);
+    return;
+  }
+  if (path.startsWith('legacy:docs/')) {
     return;
   }
   const absolute = resolve(repoRoot, path);
@@ -213,6 +216,7 @@ for (const [conceptIndex, concept] of data.concepts.entries()) {
     if (
       !isObject(spec) ||
       typeof spec.path !== 'string' ||
+      spec.path.startsWith('legacy:docs/') ||
       !existsSync(resolve(repoRoot, spec.path))
     ) {
       continue;

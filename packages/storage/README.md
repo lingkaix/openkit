@@ -1,6 +1,6 @@
 # Storage (`@openkit/storage`)
 
-Storage locates bytes and enforces the caller's current admitted access. It does not own Sources, Artifact versions, Knowledge, Policy, publication, retrieval or media processing. The accepted owner is [File Storage And Knowledge Packages](../../docs/specs/20261018-file_storage_and_knowledge_packages.md).
+Storage locates bytes and enforces the caller's current admitted access. It does not own Sources, Artifact versions, Knowledge, Policy, publication, retrieval or media processing. The accepted owner is [File Storage And Knowledge Packages](legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md).
 
 ## Contract
 

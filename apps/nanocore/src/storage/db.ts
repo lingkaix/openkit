@@ -458,12 +458,14 @@ export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: s
 
 /** Selects the Workspace row through the same existing Core reader when present. */
 export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
-  if (!sqlitePathExists(coreDbPath(dataRoot))) return undefined;
-  const core = openCoreReadDb(dataRoot);
+  const path = coreDbPath(dataRoot);
+  if (!sqlitePathExists(path)) return undefined;
+  // Generation selection uses raw SQL. Workspace reader opens do not need a Core ORM view.
+  const core = openControlStoreProductReadHandle(path, { kind: 'server' });
   try {
     return readWorkspaceLifecycle(core.sqlite, workspaceId);
   } finally {
-    core.sqlite.close();
+    core.close();
   }
 }
 

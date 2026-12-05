@@ -11,6 +11,10 @@ import { TurnStartValidationError } from '../operation-error.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, openWorkspaceReadDb } from '../storage/db.js';
 
+/** Operator exit when an attachment blocks future Worker starts. */
+export const WORKSPACE_REPOSITORY_RECOVERY =
+  'An operator can remove the attached repository entry in Settings → Configuration and reload configuration. Then start a new Task.';
+
 /** Current configuration required to prove the bounded credential-free Git authority. */
 export type WorkspaceSourceAuthorityConfiguration = Pick<
   RuntimeConfigSnapshot,
@@ -42,12 +46,13 @@ export function assertSupportedWorkspaceSourceInputs(manifest: AgentManifest): v
 export function assertWorkspaceSourcePolicy(
   current: WorkspaceSourceAuthorityConfiguration | undefined,
   workspaceId: string,
-  threadId: string,
-  coreDb?: CoreDb
+  threadId?: string,
+  coreDb?: CoreDb,
+  recovery?: string
 ): asserts current is WorkspaceSourceAuthorityConfiguration {
   if (!current) {
     throw blockedWorkspaceSource(
-      'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
+      `Current workspace source authority is unavailable. ${recovery ?? 'Reload source configuration and submit a new request, or remove this source input.'}`
     );
   }
   const workspace = current.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
@@ -66,7 +71,7 @@ export function assertWorkspaceSourcePolicy(
     )
   ) {
     throw blockedWorkspaceSource(
-      'Current workspace source Policy intersection cannot be proved. Remove this source input and retry the remaining work, or ask an administrator for a supported source configuration.'
+      `Current workspace source Policy intersection cannot be proved. ${recovery ?? 'Remove this source input and retry the remaining work, or ask an administrator for a supported source configuration.'}`
     );
   }
 }
@@ -75,7 +80,7 @@ export function assertWorkspaceSourcePolicy(
 function hasUnprovedSourcePolicy(
   policy: PolicyDocumentV1 | undefined,
   workspaceId: string,
-  threadId: string,
+  threadId: string | undefined,
   coreDb: CoreDb | undefined
 ): boolean {
   let scopes: string[] | undefined;
@@ -88,7 +93,8 @@ function hasUnprovedSourcePolicy(
         const { owner, kind, id } = resource.container;
         if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
         if (owner.kind === 'workspace' && kind === 'thread') {
-          if (id === threadId) return true;
+          // A Workspace attachment has no target Thread. Its future Thread cannot be proved unrelated.
+          if (threadId === undefined || id === threadId) return true;
           if (!coreDb) return true;
           scopes ??= currentSourceThreadScopes(coreDb, workspaceId, threadId);
           return scopes.includes(id);

@@ -41,7 +41,7 @@ App API may expose sign-in, invitation, and profile endpoints, but those endpoin
 
 User is also the subject of personal persistent preferences. A personal Agent, profile, logical-model, or applicable internal-role preference is scoped to that User and the addressed Workspace, wins over the Workspace and Server defaults for that User, and never rewrites either shared scope. Core Concepts owns the cross-scope precedence and composition relationship; Identity owns the User subject and attribution of the preference.
 
-`WorkspaceMember` is a user's membership in one workspace. An agent principal is not a membership row. The accepted direction is that an agent woken into or joining a Workspace, including a worker and the product Coordinator, also becomes a member with its own permission scope under the Policy Kernel, so membership design must not preclude agent members ([decision](../decisions/20260924-agents_are_workspace_members.md)).
+`WorkspaceMember` is a user's membership in one workspace. An agent principal is not a membership row. The accepted direction is that an agent woken into or joining a Workspace, including a worker and the product Coordinator, also becomes a member with its own permission scope under the Policy Kernel, so membership design must not preclude agent members ([decision](legacy:docs/decisions/20260924-agents_are_workspace_members.md)).
 
 `Role` is a named membership or policy grouping. Role semantics belong to permission policy.
 
@@ -55,7 +55,7 @@ An `AuthSession` may carry a non-secret derived-authority Token reference when a
 
 `AutomationIdentity` is a non-human actor that can trigger work under a declared owner or policy context. The concept alone does not define a token-issuance or Workspace-membership contract; any such contract requires a separate owning specification. A recurring instruction may realize that identity by binding to one responsible user and checking current Policy; derived trigger permissions and activity history do not create independent credentials or membership.
 
-`IntegrationIdentity` is an external system identity such as a webhook source, repository app, provider integration or MCP client. It MAY be User-owned and span Workspaces. Current Token restrictions and Policy determine its authority ([Security Program Rulings](../decisions/20261109-security_program_rulings.md)).
+`IntegrationIdentity` is an external system identity such as a webhook source, repository app, provider integration or MCP client. It MAY be User-owned and span Workspaces. Current Token restrictions and Policy determine its authority ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
 `ActorRef` is the stable, non-secret identity summary attached to shared history and governed actions. It is a closed tagged union: a human actor carries `kind=user` and its stable `id`, and that same ID is the responsible user by definition; an `agent`, `automation`, `integration`, or `system` actor additionally carries nullable `responsibleUserId`. This avoids duplicating a human identifier in two fields and keeps the complete invariant representable in the canonical protocol schema and its generated representations. Credential kind, credential ID, channel, display name, and email are request or audit projections rather than part of the stable actor reference.
 
@@ -73,7 +73,7 @@ The [Control Kernel](storage.md#server-storage-owners) owns account-backed sign-
 
 ### Implicit Local Human
 
-The implicit local human is one ordinary canonical User in the existing Core users authority. A fresh local deployment allocates its `usr` UUIDv7 once under the existing single-writer initialization and User transaction boundary. Local actor, ownership, personal-Workspace and recovery consumers resolve that recorded User. A fixed textual singleton or separate lookup registry supplies no identity authority ([Identifier Owner Declarations](../decisions/20261015-identifier_owner_declarations.md)).
+The implicit local human is one ordinary canonical User in the existing Core users authority. A fresh local deployment allocates its `usr` UUIDv7 once under the existing single-writer initialization and User transaction boundary. Local actor, ownership, personal-Workspace and recovery consumers resolve that recorded User. A fixed textual singleton or separate lookup registry supplies no identity authority ([Identifier Owner Declarations](legacy:docs/decisions/20261015-identifier_owner_declarations.md)).
 
 Restart requires exactly one consistent recorded local User and reuses its ID. Updates, disabled state and retained history preserve that identity under the existing User lifecycle. Missing or ambiguous local authority on an initialized deployment fails the critical local-identity phase before recovery. Startup must not mint a replacement or select an unrelated User.
 

@@ -1,0 +1,485 @@
+{
+  "schemaVersion": 1,
+  "kind": "openkit-retained-format-register/v1",
+  "owner": "docs/core/storage.md",
+  "source": "legacy:docs/specs/20261017-retained_format_register.md#sqlite-authority-families",
+  "readingNotes": [
+    "SQL columns and embedded JSON have separate reader boundaries. Marked JSON rows use schema_version 1 or an in-payload schemaVersion 1, checked before decoding. Scalar-only rows use their native database journal. Vault Login observation JSON has its own in-payload marker, recorded below. The split file envelope does not select SQL payload meaning. PermissionDecision and Audit owners apply their markers with their own native format changes.",
+    "The rows include control product records, execution/step journals, recovery admissions and Workspace Knowledge publication authority. The current baseline omits retired Goal and host-repository setup families; it runs no historical post-journal cutover. AEP snapshots and immutable App definitions remain files. SQLite content references retain exact immutable bytes without moving mutable authority back into files. Default Core access is now read-only and query-only under [#616](https://github.com/lingkaix/openkit/issues/616). [Durable Execution And Control Store](legacy:docs/specs/20261019-durable_execution_and_control_store.md) records the landed cold-read, pin, close and exclusion cuts; its exhaustive physical-writer and read-lifetime census remains open under [#715](https://github.com/lingkaix/openkit/issues/715). Its acceptance scope does not close this register's marker, App package/source-reference seam, or historical-reader gaps, qualify busy capture, or supply a release-pair fixture."
+  ],
+  "ownerCodes": {
+    "L": "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
+    "E": "legacy:docs/specs/20260703-schema_evolution_record_envelope.md",
+    "G": "legacy:docs/specs/20260703-knowledge_store_implementation.md",
+    "B": "legacy:docs/specs/20260704-workspace_backup_export_import.md",
+    "D": "legacy:docs/specs/20260921-work_data_retention_format.md",
+    "I": "legacy:docs/specs/20260628-nanocore_config_identity_contract.md",
+    "V": "legacy:docs/specs/20260910-persistent_worker_volumes.md",
+    "F": "legacy:docs/specs/20261017-evaluation_foundation.md",
+    "X": "legacy:docs/specs/20261019-durable_execution_and_control_store.md"
+  },
+  "sqliteAuthorityFamilies": [
+    {
+      "family": "Workspace metadata",
+      "predecessorLocation": "`W/db/workspace.sqlite: control_workspaces`",
+      "predecessorOwner": "L; X",
+      "class": "canonical product record",
+      "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(workspace)",
+      "readerBoundary": "C/storage/control-store-product-records.ts checks markers and exact Workspace identity before payload decoding; descriptive additions remain readable",
+      "fixtureSources": "C/storage/workspace-file-record-schema.test.ts; C/storage/control-store-products.test.ts",
+      "gapOrLimit": "W/workspace-record.json is not current authority; no release-pair fixture is qualified."
+    },
+    {
+      "family": "Thread and Turn records",
+      "predecessorLocation": "Core/Workspace SQLite: `control_threads`, `control_turns`",
+      "predecessorOwner": "L/D; X; legacy:docs/specs/20260909-thread_visibility_and_sharing.md; legacy:docs/specs/20260813-internal_agent_runtime.md",
+      "class": "canonical scope-owned product records",
+      "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(scope)",
+      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check the marker, exact owner and lineage. Turn internalExecution retains role/model/context/threshold, selected nullable profileId and effective initial limits. P/src/models/thread.ts and C/storage/retained-work-events-v1.ts retain the optional `segment` and `segmentation` reader reservations",
+      "fixtureSources": "C/storage/workspace-file-records-thread-envelope.test.ts; C/storage/workspace-file-record-boundaries.test.ts; C/internal-agents/{knowledge-manager-agent,rolling-context}.test.ts; C/storage/work-format-reservations.test.ts",
+      "gapOrLimit": "Stale thread.json/turn.json files grant no authority; absent historical internal metadata is not synthesized. New continuous Assistant conversations produce `segment` and `segmentation`; native admission checks successor lineage and boundary-only rollover. Historical absence is not a default and is not a clear. Settled product Thread outputs still omit the reservations (`packages/app-api-schemas/src/thread-projection.ts`). Boundary-only rollover has native component coverage; no release-pair qualification is claimed."
+    },
+    {
+      "family": "Item revisions and stream events",
+      "predecessorLocation": "Core/Workspace SQLite: `control_product_entries`; inline bodies or immutable references",
+      "predecessorOwner": "L/E; X; docs/core/protocol.md",
+      "class": "canonical ordered product history",
+      "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
+      "readerBoundary": "C/storage/control-store-product-records.ts validates descriptor marker, owner, digest and bytes before C/storage/retained-work-{items,events}-v1.ts decodes the body",
+      "fixtureSources": "C/storage/workspace-file-append.test.ts; C/lib/store-thread-owner-boundaries.test.ts; P/conformance/{item,event-envelope}.json",
+      "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
+    },
+    {
+      "family": "Work observations",
+      "predecessorLocation": "Core/Workspace SQLite: `control_work_observations`",
+      "predecessorOwner": "D; X",
+      "class": "retained evidence",
+      "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
+      "readerBoundary": "C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
+      "fixtureSources": "C/storage/work-observations.test.ts; C/storage/work-observation-recovery.test.ts; C/storage/work-observation-observer-names.test.ts; C/storage/work-format-reservations.test.ts",
+      "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture.  No release-pair qualification is claimed."
+    },
+    {
+      "family": "AgentSession product records",
+      "predecessorLocation": "`W/db/workspace.sqlite: control_agent_sessions`",
+      "predecessorOwner": "legacy:docs/specs/20260704-agent_session_continuity.md; L; X",
+      "class": "canonical runtime continuity metadata",
+      "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; native handle digest; J(workspace)",
+      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check marked records and retain root, Sandbox and storage annotations",
+      "fixtureSources": "C/storage/workspace-file-records-extensions.test.ts; C/storage/workspace-file-record-{boundaries,schema}.test.ts",
+      "gapOrLimit": "A/session.json is not current authority. Readable metadata does not prove native resume compatibility."
+    },
+    {
+      "family": "Execution roots and ordered step journals",
+      "predecessorLocation": "Core/Workspace SQLite: `control_executions`, `control_execution_steps`",
+      "predecessorOwner": "X",
+      "class": "durable intent, progress, outcome and control truth",
+      "versionMarkerOrIdentity": "schema_version 1; definition_version separately closed; J(scope)",
+      "readerBoundary": "C/runtime/execution-journal.ts checks markers, definitions, closed state/outcome and exact timing/control fields; receiver receipts remain effect truth",
+      "fixtureSources": "C/runtime/workspace-execution-journal.test.ts",
+      "gapOrLimit": "Retained journal timing/control is not disposable telemetry; no release-pair fixture is qualified."
+    },
+    {
+      "family": "Workspace recovery decisions and proofs",
+      "predecessorLocation": "Core `control_executions`, `control_execution_steps`; immutable Core content",
+      "predecessorOwner": "B; X",
+      "class": "canonical restore/MOVE ownership, decisions and restart evidence",
+      "versionMarkerOrIdentity": "schema_version 1; core-workspace-recovery/v1; J(core)",
+      "readerBoundary": "C/storage/workspace-recovery-journal.ts binds the exact admission/revision, candidate and original proof to the journal scope and stage; the existing byte owner verifies Core content identity and digest. Journal order is not admission revision, and logical completion is not physical close",
+      "fixtureSources": "C/storage/workspace-recovery-admissions.test.ts; C/storage/workspace-backup-restore-move.test.ts",
+      "gapOrLimit": "No predecessor table, fallback or temporary proof-file codec; bundle presence alone grants no authority. Current restart tests do not qualify a release pair."
+    },
+    {
+      "family": "Workspace Knowledge published heads, Proposals and ordered Reviews",
+      "predecessorLocation": "`W/db/workspace.sqlite: knowledge_notebook_heads`, `knowledge_notebook_proposals`; referenced Git/schema bytes",
+      "predecessorOwner": "G; X; legacy:docs/specs/20260909-knowledge_notebook_editing.md",
+      "class": "canonical publication selection and exact candidate/review history",
+      "versionMarkerOrIdentity": "record_json schemaVersion 1; Review entry schemaVersion 1; J(workspace) current baseline",
+      "readerBoundary": "C/storage/control-store-knowledge-heads.ts checks markers and exact publication/candidate identity; ordered Reviews preserve their original bytes. C/storage/control-store-knowledge.ts prepares fresh initial authority before the native baseline transaction",
+      "fixtureSources": "C/knowledge-notebook-review.test.ts; C/storage/fresh-baseline.test.ts",
+      "gapOrLimit": "Proposal remains distinct from a published Page; its `kp_` id hashes the canonical `{ownerScope,requestId}` tuple with the complete scope object. Candidate Git refs and exact schema bytes remain evidence. Files and Git refs alone never select publication or provide fallback authority."
+    },
+    {
+      "family": "Workspace capture protection",
+      "predecessorLocation": "`W/db/workspace.sqlite: workspace_capture_records`",
+      "predecessorOwner": "legacy:docs/specs/20260703-workspace_synchronization.md",
+      "class": "canonical capture state and origin",
+      "versionMarkerOrIdentity": "J(workspace) current baseline; no independent payload marker",
+      "readerBoundary": "C/storage/schema/workspace-capture-protection.ts and C/runtime/workspace-snapshot-chain.ts retain closed capture disposition; unaccepted source bytes have a separate file row",
+      "fixtureSources": "C/runtime/turn-executor-factory.test.ts",
+      "gapOrLimit": "Scalar schema has no row-major selector; stored source bytes do not admit acceptance."
+    },
+    {
+      "family": "Core identity, authentication and membership",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "I; legacy:docs/specs/20260715-multi_user_workspace_system.md; legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
+      "class": "canonical authority, including externally encoded authentication values",
+      "versionMarkerOrIdentity": "J(core) for scalar/library encodings; OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; SQL identity/scope/lifecycle validators remain closed",
+      "fixtureSources": "C/auth/{identity,access-token-store}.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
+    },
+    {
+      "family": "Core bootstrap and default-access settings",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md; I",
+      "class": "canonical operational state",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); key-specific values without a common version",
+      "readerBoundary": "Shared marker check before JSON decode; C/auth/{bootstrap-token,access-token-store}.ts use key-specific readers; no complete shared JSON core schema",
+      "fixtureSources": "C/auth/{bootstrap-token,access-token-store}.test.ts",
+      "gapOrLimit": "Provider and Gateway authored inputs are file-owned, not server_settings families."
+    },
+    {
+      "family": "Core permission decisions",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "docs/core/policy.md; legacy:docs/specs/20260703-audit_usage_evidence_records.md",
+      "class": "canonical decision evidence",
+      "versionMarkerOrIdentity": "J(core) current baseline; required schema_version 1",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Native containment decisions in C/storage/core-journal-native.ts record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template",
+      "fixtureSources": "C/policy/{permission-decisions,retained-records-v1}.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "Policy revision and row format remain separate; no predecessor conversion or release-pair qualification."
+    },
+    {
+      "family": "Core Audit, boot Audit and Vault Audit",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260703-audit_usage_evidence_records.md",
+      "class": "retained evidence",
+      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in the current baseline; boot and Vault Audit retain their separate marker boundaries",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook and mediated semantics stay closed. Native containment Audit records in C/storage/core-journal-native.ts use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
+      "fixtureSources": "C/audit-events.test.ts; C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts",
+      "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
+    },
+    {
+      "family": "Vault reference metadata, injection plans/receipts, use and administrative Audit",
+      "predecessorLocation": "Core; use records also in Workspace SQLite",
+      "predecessorOwner": "docs/core/vault.md; legacy:docs/specs/20260703-vault_secret_injection.md",
+      "class": "canonical authority and retained use/Audit evidence",
+      "versionMarkerOrIdentity": "J(scope) for scalar rows; grant/material content versions and injection identities are separate",
+      "readerBoundary": "C/storage/vault-native-codecs.ts validates closed reference, issuance, visibility, revocation and outcome fields; C/storage/schema/vault-*.ts defines native columns",
+      "fixtureSources": "C/vault/{vault-grants,vault-use-records}.test.ts",
+      "gapOrLimit": "No independent row-major selector on these scalar families. Login JSON and marked grants have separate rows below."
+    },
+    {
+      "family": "Vault grants",
+      "predecessorLocation": "`server/db/core.sqlite: vault_grants`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical issuance authority",
+      "versionMarkerOrIdentity": "schema_version 1; J(core)",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the row marker before grant decoding; scope and lifecycle remain closed",
+      "fixtureSources": "C/vault/vault-grants.test.ts",
+      "gapOrLimit": "Pre-stable cutover is not predecessor conversion or release-pair proof."
+    },
+    {
+      "family": "Vault Login quota observations",
+      "predecessorLocation": "`server/db/core.sqlite: vault_references.login_observations_json`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "retained Login observation payload",
+      "versionMarkerOrIdentity": "Payload schemaVersion 1; J(core) current baseline",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict observation decoding; C/storage/vault-native.ts stamps native writes",
+      "fixtureSources": "C/storage/vault-native.test.ts; C/storage/migrate.test.ts; C/storage/layout-report.test.ts",
+      "gapOrLimit": "Missing or unsupported versions produce a typed format refusal. NULL remains absent evidence; public observations omit the payload marker. No legacy reader."
+    },
+    {
+      "family": "Vault refresh-family writer",
+      "predecessorLocation": "`server/db/core.sqlite: vault_references.credential_writer_json`",
+      "predecessorOwner": "docs/core/vault.md; legacy:docs/specs/20260703-openshell_mechanism_internalization.md",
+      "class": "retained exclusive writer of one refresh family",
+      "versionMarkerOrIdentity": "Payload schemaVersion 1; J(core) current baseline",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict decoding of the closed `core` (holder null, active) and `gateway` (Core-allocated binding receipt holder; active, pending or fenced) forms; generation is at least 1 when retained; C/storage/vault-native.ts stamps native writes",
+      "fixtureSources": "C/storage/vault-native.test.ts; C/storage/vault-native-writer.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "#604. NULL means Core is the writer at generation 0. The native Vault owner produces versioned writer transitions without DDL. Missing or unsupported versions produce a typed format refusal; `expiresAt` and a harness mode are not members. Workspace export omits it and import yields NULL. No legacy reader."
+    },
+    {
+      "family": "Scheduler queue, attempts, recurring history and external event joins",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260703-durable_scheduler_design.md; legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md",
+      "class": "canonical authority and history",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core) current baseline",
+      "readerBoundary": "Shared marker check before JSON decode; C/scheduler-records.ts and C/storage/{recurring-records,external-trigger-admissions}.ts validate typed core and lineage",
+      "fixtureSources": "C/scheduler-records.test.ts; C/storage/{recurring-records,external-trigger-admissions,recurring-portable-history,migrate}.test.ts",
+      "gapOrLimit": "Workspace-owned recurrence and permanent schedule/event joins are physically in Core. Event joins use non-expiring `scheduler.external-trigger.admit` command-log rows, with recomputable full stored scope and exact queue lineage, not a separate table. Portable history grants no live scheduler authority."
+    },
+    {
+      "family": "Worker runtime bindings, backend sessions, storage contributors, image settlements and control records",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `agent_session_runtime_bindings`, `agent_session_runtime_binding_image_digests`, `harness_instance_records`, `sandbox_runtime_records`, `worker_backend_sessions`, `worker_storage_bindings`, `worker_storage_contributors`, `worker_image_settlements`, `worker_control_records`, `worker_control_rejected_evidence`, `worker_control_sequence_fingerprints`; predecessor `server/db/core.sqlite`",
+      "predecessorOwner": "L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md; V",
+      "class": "canonical authority and lineage",
+      "versionMarkerOrIdentity": "schema_version 1 on owned Harness, binding, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations",
+      "readerBoundary": "C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; effect admission stays exact",
+      "fixtureSources": "C/runtime/{worker-storage-bindings,worker-backend-sessions,worker-control-records}.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
+    },
+    {
+      "family": "NanoHost runtime targets",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_runtime_targets`; predecessor `server/db/core.sqlite`",
+      "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
+      "class": "canonical readiness, connection generation and physical Epoch binding",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); scalar columns, no independent payload marker",
+      "readerBoundary": "C/storage/schema/nanohost-runtime-targets.ts defines the configured target, identity, deployment and readiness fields; C/runtime/nanohost-runtime-target-records.ts owns current validation",
+      "fixtureSources": "C/runtime/nanohost-runtime-target.test.ts",
+      "gapOrLimit": "NanoHost-specific target fields remain NanoHost-owned storage; metadata readability does not prove native runtime compatibility."
+    },
+    {
+      "family": "NanoHost integration identities and transport metadata",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_integration_identities`, `nanohost_transport_tokens`; predecessor `server/db/core.sqlite`",
+      "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; I; L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
+      "class": "canonical identity lifecycle and hash-only transport authority",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); scalar columns; closed nanohost-transport type/scope, no independent payload marker",
+      "readerBoundary": "C/storage/schema/nanohost-transport-tokens.ts defines identity lifecycle, hash, owner and rotation lineage; current admission stays with C/auth/nanohost-transport-token-store.ts",
+      "fixtureSources": "C/auth/nanohost-transport-token-store.test.ts",
+      "gapOrLimit": "Dedicated integration fields remain in the NanoHost extension database. No raw transport material or independent row-major selector is stored here."
+    },
+    {
+      "family": "Notification attention and delivery attempts",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "docs/core/communication.md; legacy:docs/specs/20260930-pending_requests.md",
+      "class": "retained delivery observations; no request-decision authority",
+      "versionMarkerOrIdentity": "J(core) current baseline; source/recipient and attempt identities",
+      "readerBoundary": "C/notifications/attention.ts selects known columns, validates closed states and preserves unknown send results independently of Core outcomes",
+      "fixtureSources": "C/notifications/attention.test.ts; C/channel-pending-seam.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "No independent row format marker; current restart tests do not qualify release continuity or a real send."
+    },
+    {
+      "family": "Discord bindings, pairing, disclosures and inbound receipts",
+      "predecessorLocation": "`server/db/core.sqlite`: `discord_pairing_challenges`, `discord_account_bindings`, `discord_disclosures`; inbound events as `channel.discord.inbound` rows in `idempotency_requests`",
+      "predecessorOwner": "Core physical owner; Discord connector semantic owner; docs/core/communication.md; legacy:docs/specs/20260930-pending_requests.md",
+      "class": "deployment-local binding and response observations",
+      "versionMarkerOrIdentity": "J(core) current baseline; challenge/disclosure digests, binding revision and inbound identity",
+      "readerBoundary": "C/channels/discord.ts reads known columns and checks current actor, binding, exact disclosure and input identity before dispatch; C/storage/discord-inbound-commands.ts owns inbound event state and origin",
+      "fixtureSources": "C/channels/discord.test.ts; C/storage/discord-native.test.ts; C/channel-pending-seam.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "No independent row format marker; pairing retains no credential privilege and an unknown response is not a Core decision."
+    },
+    {
+      "family": "Discord Reports guild mention receipts",
+      "predecessorLocation": "`server/db/core.sqlite`: `idempotency_requests`",
+      "predecessorOwner": "[Communication](../core/communication.md); `storage/discord-guild-receipts.ts`",
+      "class": "Permanent, connection-independent replay and immutable first principal/revisions",
+      "versionMarkerOrIdentity": "Existing `channel.discord.inbound` command; disjoint `guild-mention` tuple key and guild/channel scope; SHA-256 of versioned exact routing and question bytes; NULL expiry",
+      "readerBoundary": "No raw author ID or question in receipt; optional `questionDigest` and lossless `postedAt` bind new reservations to exact Turn preparation. Missing proof is not inferred from old rows. Unknown or interrupted work cannot dispatch again. Direct interactions keep their original numeric keys, scopes and responder origins.",
+      "fixtureSources": "`storage/discord-guild-receipts.test.ts`",
+      "gapOrLimit": "Local SQLite reopen; no live Discord contact."
+    },
+    {
+      "family": "Core command receipts",
+      "predecessorLocation": "`server/db/core.sqlite`",
+      "predecessorOwner": "docs/core/protocol.md",
+      "class": "canonical replay authority",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); command/input hash",
+      "readerBoundary": "Shared marker check before JSON decode; C/storage/command-request-records.ts selects known columns and normalizes descriptive metadata; response kinds stay closed. Core external-event and Discord inbound event rows require NULL expiry and a recomputable key; native ordinary pruning excludes those permanent rows",
+      "fixtureSources": "C/storage/command-request-records.test.ts",
+      "gapOrLimit": "Historical command/result interpretation has no complete qualified corpus."
+    },
+    {
+      "family": "User command and Thread read receipts",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite`",
+      "predecessorOwner": "docs/core/protocol.md; legacy:docs/specs/20260909-thread_visibility_and_sharing.md",
+      "class": "canonical personal state",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(user); read receipts journal 0001",
+      "readerBoundary": "Shared marker check before JSON decode; C/storage/{command-request-records,thread-read-receipts}.ts validate exact identities and known metadata",
+      "fixtureSources": "C/storage/{command-request-records,thread-read-receipts}.test.ts",
+      "gapOrLimit": "Reopen is current-format evidence; these User records are not portable Workspace data."
+    },
+    {
+      "family": "User Audit and notebook admission",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260703-audit_usage_evidence_records.md; L",
+      "class": "retained attributable evidence",
+      "versionMarkerOrIdentity": "J(user), through 0003_policy_audit_v1; required schema_version 1",
+      "readerBoundary": "C/audit-events.ts and C/policy/retained-records-v1.ts check the frozen Audit marker before decoding, then User scope and notebook semantics",
+      "fixtureSources": "C/knowledge/{notebook-audit,scoped-notebook-owner}.test.ts",
+      "gapOrLimit": "Actual User-store reopen checks do not qualify a release pair."
+    },
+    {
+      "family": "User permission decisions",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite: permission_decisions`",
+      "predecessorOwner": "docs/core/policy.md; legacy:docs/specs/20260703-audit_usage_evidence_records.md",
+      "class": "retained personal-scope decision evidence",
+      "versionMarkerOrIdentity": "schema_version 1; J(user), through 0006_permission_decisions",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before decoding the frozen native decision core",
+      "fixtureSources": "C/policy/permission-decisions.test.ts; C/storage/migrate.test.ts",
+      "gapOrLimit": "User scope does not create Workspace authority; no release-pair fixture is qualified."
+    },
+    {
+      "family": "Workspace permission, Audit and Vault use",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "docs/core/policy.md; legacy:docs/specs/20260703-audit_usage_evidence_records.md; docs/core/vault.md",
+      "class": "canonical decisions and evidence",
+      "versionMarkerOrIdentity": "J(workspace) current baseline; Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/vault/vault-use-records.ts retains its own validator",
+      "fixtureSources": "C/audit-events.test.ts; C/policy/permission-decisions.test.ts; C/vault/vault-use-records.test.ts; C/knowledge/notebook-audit.test.ts",
+      "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair."
+    },
+    {
+      "family": "Capability calls and Usage",
+      "predecessorLocation": "Core/Workspace SQLite",
+      "predecessorOwner": "legacy:docs/specs/20260703-audit_usage_evidence_records.md; docs/core/evidence.md",
+      "class": "retained effect/metering evidence",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; call/provider/model/request identities",
+      "readerBoundary": "Shared marker check before JSON decode; C/capability/usage-ledger.ts derives explicit call owner from the selected database scope, validates owner before import writes and preserves descriptive namespace additions; attribution and accountability remain closed",
+      "fixtureSources": "C/capability/usage-ledger.test.ts",
+      "gapOrLimit": "Measurements remain producer-dependent; identities do not version payloads."
+    },
+    {
+      "family": "Pending Requests, Workspace receipts and Worker checkpoints",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "docs/core/protocol.md; legacy:docs/specs/20260531-worker_turn_reliability_envelope.md",
+      "class": "canonical approval/replay/recovery authority",
+      "versionMarkerOrIdentity": "schema_version 1 on Pending Requests and command receipts; checkpoints use J(workspace) and scalar columns",
+      "readerBoundary": "C/runtime/pending-requests.ts checks the marker before decoding; malformed requests remain inspect-only. C/storage/command-request-records.ts validates replay intent; checkpoints retain their native closed columns",
+      "fixtureSources": "C/runtime/pending-requests.test.ts; C/storage/{command-request-records,migrate,goal-cutover-migration}.test.ts",
+      "gapOrLimit": "Checkpoints have no independent row-major marker. Descriptor migration and retirement checks are not release qualification."
+    },
+    {
+      "family": "Discord group publication intent",
+      "predecessorLocation": "Existing Workspace Pending Request owner",
+      "predecessorOwner": "[Pending Requests](legacy:docs/specs/20260930-pending_requests.md): optional `governedIntent` variant `channel.publish`",
+      "class": "Exact fallback proposal; not a grant, delivery claim or sent proof",
+      "versionMarkerOrIdentity": "Existing Pending schema_version 1; digest binds origin, authority, audience and rendered dispatch",
+      "readerBoundary": "C/channels/discord-publication-intent.ts prepares the closed producer shape; C/channels/discord-publication-pending.ts delegates the write to the existing Pending owner",
+      "fixtureSources": "C/channels/discord-publication-intent.test.ts",
+      "gapOrLimit": "No production caller or native release reader in this landing. Existing Pending intents and DM semantics are unchanged."
+    },
+    {
+      "family": "Material content, revisions and Thread bindings",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260713-work_resource_interaction_model.md; L",
+      "class": "canonical content graph",
+      "versionMarkerOrIdentity": "J(workspace); revision identity and content digest",
+      "readerBoundary": "C/workspace-materials.ts validates SQL-owned immutable text, graph and lineage; no common envelope",
+      "fixtureSources": "C/workspace-materials.test.ts",
+      "gapOrLimit": "Revision identity is not a family format version."
+    },
+    {
+      "family": "Artifact Review decisions, range feedback, choices as judgements and apply lineage",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260713-work_resource_interaction_model.md",
+      "class": "retained decisions and first-decision authority",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace) current baseline; Artifact version/content digest",
+      "readerBoundary": "Shared marker check before JSON decode; C/artifact-reviews.ts checks creation/result coherence, exact Material revision/digest/UTF-16 range basis and choice attribution; authority values stay closed",
+      "fixtureSources": "C/artifact-reviews.test.ts; C/storage/migrate.test.ts; C/storage/workspace-export-lineage.test.ts",
+      "gapOrLimit": "No qualified release-pair fixture; Review decisions retain the first-decision lifecycle in legacy:docs/specs/20260713-work_resource_interaction_model.md."
+    },
+    {
+      "family": "Human judgement records",
+      "predecessorLocation": "Review and Material-revision judgement arrays and candidate-set history in `W/db/workspace.sqlite`",
+      "predecessorOwner": "F; target owner in legacy:docs/specs/20260713-work_resource_interaction_model.md",
+      "class": "canonical attributable judgement on an exact target",
+      "versionMarkerOrIdentity": "schemaVersion 1 per judgement",
+      "readerBoundary": "API/evaluation-readers.ts validates closed kinds, exact targets and typed choices; owner-local readers ignore descriptive additions and writers retain existing raw history",
+      "fixtureSources": "API/evaluation.test.ts; C/artifact-judgements.test.ts; C/material-range-corrections.test.ts; C/evaluation-candidates.test.ts",
+      "gapOrLimit": "No independent generic judgement store or qualified release-pair fixture."
+    },
+    {
+      "family": "Candidate sets and selections",
+      "predecessorLocation": "`W/db/workspace.sqlite: evaluation_candidate_sets.payload_json`",
+      "predecessorOwner": "F",
+      "class": "canonical immutable membership and attributable selection history",
+      "versionMarkerOrIdentity": "schemaVersion 1; J(workspace) adds the owning table",
+      "readerBoundary": "API/evaluation-readers.ts and C/evaluation-candidates.ts validate every exact member, closed selection choice and current access; raw descriptive additions survive append and portability",
+      "fixtureSources": "API/evaluation.test.ts; C/evaluation-candidates.test.ts; C/storage/artifact-version-portability.test.ts",
+      "gapOrLimit": "Deployment-local command receipts and unsent next-step drafts are not portable authority; no qualified release-pair fixture."
+    },
+    {
+      "family": "Goals, cards, immutable Plans and Task facts",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20261002-goal.md",
+      "class": "canonical graph and exact Plan bytes",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); entity revisions and current JSON schemas",
+      "readerBoundary": "Shared marker check before JSON decode; C/runtime/goal-owner.ts parses stored payloads with current domain validators; no per-payload format envelope",
+      "fixtureSources": "C/runtime/goal-owner.test.ts; C/storage/goal-cutover-migration.test.ts",
+      "gapOrLimit": "Retired Goal tables are absent from the current baseline; old development formats are not upgrade targets."
+    },
+    {
+      "family": "EvidenceBundle and normalized runtime evidence metadata",
+      "predecessorLocation": "Core/Workspace SQLite",
+      "predecessorOwner": "legacy:docs/specs/20260703-audit_usage_evidence_records.md; D",
+      "class": "retained evidence",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; bundle/capture/digest identities",
+      "readerBoundary": "Shared marker check before JSON decode; C/evidence-bundles.ts and C/runtime/runtime-evidence.ts normalize descriptive additions; unknown evidence kinds quarantine",
+      "fixtureSources": "C/evidence-bundles.test.ts; C/runtime/runtime-evidence.test.ts",
+      "gapOrLimit": "Current import, replay and retention checks do not qualify historical readers."
+    },
+    {
+      "family": "Resolved Agent setup and MCP Tool-schema snapshots",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260703-agent_manifest_aep_resolution.md; docs/core/mediation.md",
+      "class": "retained redacted configuration",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); setup/Tool-schema digest",
+      "readerBoundary": "Shared marker check before JSON decode; C/agents/setup-ledger.ts and C/runtime/worker-mcp-gateway.ts reproject typed facts; effect admission remains exact",
+      "fixtureSources": "C/agents/setup-ledger.test.ts; C/runtime/worker-mcp-gateway.test.ts",
+      "gapOrLimit": "Digests identify captured configuration, not its future parser."
+    },
+    {
+      "family": "Workspace synchronization and snapshot chain",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260703-workspace_synchronization.md",
+      "class": "canonical operational/evidence graph",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); revision/tree/manifest digests",
+      "readerBoundary": "Shared marker check before JSON decode; C/runtime/{workspace-sync-records,workspace-apply-results}.ts have descriptive retained readers and closed lineage/effect semantics",
+      "fixtureSources": "C/runtime/{workspace-sync-records,workspace-apply-results}.test.ts",
+      "gapOrLimit": "Attachment/cursor evidence is not an imported live grant; no release pair is qualified."
+    },
+    {
+      "family": "Generative UI presentations",
+      "predecessorLocation": "`W/db/workspace.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260908-generative_ui_interaction.md",
+      "class": "canonical declarations",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); A2UI protocolVersion and request/definition digest",
+      "readerBoundary": "Shared marker check before JSON decode; C/generative-ui/commands.ts validates supported core declarations; content/context have explicit open members",
+      "fixtureSources": "C/generative-ui/commands.test.ts; C/storage/generative-portability.test.ts",
+      "gapOrLimit": "Protocol version does not separately version the stored SQL row."
+    },
+    {
+      "family": "Light App metadata, business data, Audit and receipts",
+      "predecessorLocation": "`W/light-apps/<appId>/data.sqlite`",
+      "predecessorOwner": "legacy:docs/specs/20260908-generative_kernel_data_operations.md",
+      "class": "canonical schema/data and Audit",
+      "versionMarkerOrIdentity": "J(app), through 0004_audit_authentication; ordinary Audit requires schema_version 1; kernel_format_version 2; schema_digest is definitionVersion; app/schema/record revisions and write_schema_revision",
+      "readerBoundary": "API/light-apps.ts and C/generative-kernel/{native,commands}.ts require the admitted definition and exact native columns. definition_source_json records optional selected-template provenance",
+      "fixtureSources": "C/generative-kernel/{commands,snapshots}.test.ts; C/storage/{app-db,generative-portability}.test.ts",
+      "gapOrLimit": "Direct schema edits clear template provenance. The implementation has no schema_revisions table or down migration. Pre-stable Kernel receipt lookup is actor-free. Earlier actor-scoped rows remain stored and do not serve replay or reuse detection; there is no migration or dual lookup. The candidate release notes disclose that discontinuity and add no upgrade step. Expired App request identities remain until App retention ends and return recovery_required on reuse; ordinary native pruning never removes them."
+    },
+    {
+      "family": "Light App immutable definitions",
+      "predecessorLocation": "`W/light-apps/<appId>/definitions/<sha256>.json`",
+      "predecessorOwner": "legacy:docs/specs/20260908-generative_kernel_data_operations.md",
+      "class": "authored admitted configuration",
+      "versionMarkerOrIdentity": "format openkit.light-app; schemaVersion 1; schemaRevision and digest",
+      "readerBoundary": "API/light-apps.ts and C/storage/app-db.ts verify exact admitted bytes and the current database digest",
+      "fixtureSources": "C/storage/generative-portability.test.ts; C/generative-kernel/snapshots.test.ts",
+      "gapOrLimit": "Instance files contain admitted definitions, without template parent, actor or time. Resource Catalog inline versions own those template facts. Generative Kernel owns each instance\u2019s admitted definition history. Verify original definition bytes by digest and establish activation and attribution from that App\u2019s committed evidence. Report missing lineage explicitly. Resource Catalog owns the complete reusable template history, including its parent links."
+    },
+    {
+      "family": "Light App local recovery snapshots",
+      "predecessorLocation": "`W/light-apps/<appId>/snapshots/<snapshotId>.{sqlite,json}`",
+      "predecessorOwner": "legacy:docs/specs/20260908-generative_kernel_data_operations.md; B",
+      "class": "retained local recovery copies",
+      "versionMarkerOrIdentity": "Independent metadata schemaVersion 1; snapshot ID, SQLite digest, kernel format, definitionVersion and app/schema revisions",
+      "readerBoundary": "C/generative-kernel/snapshots.ts checks the shared marker before its fixed native v1 decoder, ignores descriptive additions, seals SQLite bytes before metadata publication and validates exact snapshot identity on restore",
+      "fixtureSources": "C/generative-kernel/snapshots.test.ts; C/storage/data-root-backup.test.ts",
+      "gapOrLimit": "Full Data Root backup preserves these copies. Logical Workspace export excludes them. Restored older kernel formats require explicit upgrade."
+    },
+    {
+      "family": "Native migration journals",
+      "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
+      "predecessorOwner": "L",
+      "class": "canonical setup metadata",
+      "versionMarkerOrIdentity": "J(core): one `0000_baseline`; J(workspace): one `0000_baseline`; J(user): one `0000_baseline`; J(app): one `0000_baseline`",
+      "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
+      "fixtureSources": "C/storage/fresh-baseline.test.ts; C/storage/migrate.test.ts; C/storage/db.test.ts",
+      "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
+    }
+  ],
+  "workspaceRepositorySupply": [
+    {
+      "family": "Workspace repository supply",
+      "predecessorLocation": "App API `workspace.repository-supply` and optional `workspace.read.repositorySupply`; `W/config/data-sources.jsonc`; existing remote Git Workspace root ID",
+      "predecessorOwner": "docs/core/agent-supply.md#workspace-repository-supply",
+      "class": "release-coupled wire; canonical source catalog and pinned root lineage",
+      "versionMarkerOrIdentity": "existing schemaVersion 1, `extensions[\"openkit.workspace-repository\"] = 1`, bound root ID `workspace-repository-<catalog entry digest hex>`",
+      "readerBoundary": "The Workspace configuration owner saves the existing catalog. Dispatch joins the exact captured root and commit to its current marked entry before Worker materialization. No new record, migration, or secondary authority.",
+      "fixtureSources": "C/workspace/repository-supply.test.ts; C/runtime/turn-workspace-context.test.ts",
+      "gapOrLimit": "Existing authored manifest references retain precedence."
+    }
+  ]
+}

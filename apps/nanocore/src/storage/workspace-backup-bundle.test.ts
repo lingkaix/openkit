@@ -31,7 +31,7 @@ import {
 } from './workspace-backup-bundle.js';
 
 /**
- * Independent L1 oracles for 20260704-workspace_backup_export_import.md.
+ * Independent L1 oracles for legacy:docs/specs/20260704-workspace_backup_export_import.md.
  * Bundle means "Workspace Bundle And Authority"; Restore-1 means "Same-Deployment Restore", step 1.
  * The coordinator's 2026-10-20 13:40Z ruling makes inventory entries exact and hashes their original JSON array bytes.
  * These tests were authored against the published interface without inspecting the implementation.

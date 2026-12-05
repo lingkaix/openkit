@@ -1,5 +1,11 @@
 ---
 id: first-install-from-release-assets
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Install a published release in an empty installation scope
 persona: Operator installing OpenKit for the first time
 entrypoint: skill
@@ -7,7 +13,14 @@ default_tool: openkit
 timeout_seconds: 1800
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/specs/20260529-l6_story_acceptance.md, docs/specs/20260909-persistent_deployment_acceptance.md, docs/specs/20260829-release_management.md, docs/specs/20260910-agent_operator_skill.md, docs/specs/20260704-nanocore_bootstrap_readiness.md, docs/specs/20260802-nanohost_runtime_and_transport.md, docs/specs/20260708-container_image_packaging.md
+anchors:
+  - legacy:docs/specs/20260529-l6_story_acceptance.md
+  - legacy:docs/specs/20260909-persistent_deployment_acceptance.md
+  - legacy:docs/specs/20260829-release_management.md
+  - legacy:docs/specs/20260910-agent_operator_skill.md
+  - legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md
+  - legacy:docs/specs/20260802-nanohost_runtime_and_transport.md
+  - legacy:docs/specs/20260708-container_image_packaging.md
 ---
 
 ## Intent
@@ -26,9 +39,9 @@ The stage manager prepares the selected empty OpenKit installation scope on the 
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. The public health response and the Web entry both show that the installed product is serving. `docs/specs/20260708-container_image_packaging.md` names the health observation. The Web entry is the public product surface.
-- Channel inside-out, tier required. The authenticated diagnostics boot projection shows readiness, and its blocking set is empty. The record is the diagnostics boot projection. `docs/specs/20260704-nanocore_bootstrap_readiness.md` owns that projection.
-- Channel inside-out, tier optional. When the install includes a NanoHost target, the runtime-target read shows that configured target ready. The judge skips this predicate when the install has no NanoHost target. The record is the runtime-target observation. `docs/specs/20260802-nanohost_runtime_and_transport.md` owns that observation.
+- Channel outside-in, tier required. The public health response and the Web entry both show that the installed product is serving. `legacy:docs/specs/20260708-container_image_packaging.md` names the health observation. The Web entry is the public product surface.
+- Channel inside-out, tier required. The authenticated diagnostics boot projection shows readiness, and its blocking set is empty. The record is the diagnostics boot projection. `legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md` owns that projection.
+- Channel inside-out, tier optional. When the install includes a NanoHost target, the runtime-target read shows that configured target ready. The judge skips this predicate when the install has no NanoHost target. The record is the runtime-target observation. `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md` owns that observation.
 
 ## Perturbations
 

@@ -1572,6 +1572,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "workspace.repository-supply": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.resource-access-apply": {
       "stability": "settled",
       "state": "active",

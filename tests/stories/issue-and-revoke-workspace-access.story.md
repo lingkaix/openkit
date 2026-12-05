@@ -1,5 +1,11 @@
 ---
 id: issue-and-revoke-workspace-access
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Issue workspace access and then revoke it
 persona: Operator granting an outside helper access to one workspace
 entrypoint: skill
@@ -7,7 +13,12 @@ default_tool: openkit
 timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/specs/20260704-remote_auth_credential_bootstrap.md, docs/specs/20261002-remote_mcp_interface.md, docs/core/protocol.md, docs/specs/20260703-storage_layout_record_ownership.md, docs/specs/20260909-thread_visibility_and_sharing.md
+anchors:
+  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
+  - legacy:docs/specs/20261002-remote_mcp_interface.md
+  - unresolved:docs/core/protocol.md
+  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
+  - legacy:docs/specs/20260909-thread_visibility_and_sharing.md
 ---
 
 ## Intent
@@ -26,13 +37,13 @@ The stage manager provisions that workspace through the existing administrator p
 
 ## Outcome Predicates
 
-- Channel inside-out, tier required. A workspace-scoped Token was issued for that workspace, and a Thread in that workspace exists from a use of that Token. The records are the Token and the Thread. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the Token's workspace scope. `docs/core/protocol.md` owns the Thread's canonical semantics. `docs/specs/20260703-storage_layout_record_ownership.md` owns the Thread's storage source of truth. `docs/specs/20260909-thread_visibility_and_sharing.md` owns the Thread's audience and read boundary.
-- Channel outside-in, tier required. A look-only pass is refused when it tries to start a Thread, and the refusal does not reveal whether a target exists. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
-- Channel inside-out, tier required. That look-only attempt leaves no Thread that it created. The record is the Thread set. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the look-only boundary. `docs/core/protocol.md` owns those Thread records' canonical semantics. `docs/specs/20260703-storage_layout_record_ownership.md` owns their storage source of truth. `docs/specs/20260909-thread_visibility_and_sharing.md` owns their audience and read boundary.
-- Channel inside-out, tier required. The changing access is revoked. The record is the Token status. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns revocation.
-- Channel outside-in, tier required. A later use of that revoked access is refused. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
-- Channel outside-in, tier required. The access key does not appear in the actor's result or in retained story evidence. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the rule that a verification failure does not echo the presented value.
-- Channel inside-out, tier required. The helper connection's last-used summary records the remote channel and does not record the secret. The record is the Token last-used summary. `docs/specs/20261002-remote_mcp_interface.md` owns that summary. `docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the static bearer as an ordinary Token.
+- Channel inside-out, tier required. A workspace-scoped Token was issued for that workspace, and a Thread in that workspace exists from a use of that Token. The records are the Token and the Thread. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the Token's workspace scope. `docs/core/protocol.md` owns the Thread's canonical semantics. `legacy:docs/specs/20260703-storage_layout_record_ownership.md` owns the Thread's storage source of truth. `legacy:docs/specs/20260909-thread_visibility_and_sharing.md` owns the Thread's audience and read boundary.
+- Channel outside-in, tier required. A look-only pass is refused when it tries to start a Thread, and the refusal does not reveal whether a target exists. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
+- Channel inside-out, tier required. That look-only attempt leaves no Thread that it created. The record is the Thread set. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the look-only boundary. `docs/core/protocol.md` owns those Thread records' canonical semantics. `legacy:docs/specs/20260703-storage_layout_record_ownership.md` owns their storage source of truth. `legacy:docs/specs/20260909-thread_visibility_and_sharing.md` owns their audience and read boundary.
+- Channel inside-out, tier required. The changing access is revoked. The record is the Token status. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns revocation.
+- Channel outside-in, tier required. A later use of that revoked access is refused. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
+- Channel outside-in, tier required. The access key does not appear in the actor's result or in retained story evidence. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the rule that a verification failure does not echo the presented value.
+- Channel inside-out, tier required. The helper connection's last-used summary records the remote channel and does not record the secret. The record is the Token last-used summary. `legacy:docs/specs/20261002-remote_mcp_interface.md` owns that summary. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the static bearer as an ordinary Token.
 
 ## Perturbations
 
@@ -56,4 +67,4 @@ The stage manager revokes any attempt-owned Token that is still active and remov
 - An environment failure means the administrator or the workspace is missing before issuance.
 - A tool failure means the administrator client fails on its own.
 - An inconclusive result means a required Token use was never witnessed.
-- The likely lower layer is the scope and revocation tests under `docs/specs/20260704-remote_auth_credential_bootstrap.md`.
+- The likely lower layer is the scope and revocation tests under `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md`.

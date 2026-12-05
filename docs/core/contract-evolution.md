@@ -22,13 +22,13 @@ This model separates how long a contract must remain meaningful from the mechani
 - Experimental and private shapes must not become authority-bearing or persistent dependencies by accident.
 - Product projections must preserve promoted Core meaning without becoming the owner of that meaning.
 - Unknown semantics that affect authority, safety, retention, billing, or security must fail closed, as must an extension that changes how a core field is read. Closed Core, Open Extension below states that rule.
-- Settled mechanisms stay stable, and extension stays open under Closed Core, Open Extension below. Deleting obsolete implementation does not license rewriting a settled mechanism, and it does not conflict with a reader ignoring an unknown additive extension. The reason settled mechanisms stay stable is recorded in [Settled Mechanisms Stay Stable And Extension Stays Open](../decisions/20260924-stable_mechanisms_open_extension.md). The data-continuity rule it qualifies is recorded in [Pre-Stable Data Continuity](../decisions/20261014-pre_stable_data_continuity.md). The closed-core ruling is recorded in [Closed Core, Open Extension](../decisions/20260930-closed_core_open_extension.md).
+- Settled mechanisms stay stable, and extension stays open under Closed Core, Open Extension below. Deleting obsolete implementation does not license rewriting a settled mechanism, and it does not conflict with a reader ignoring an unknown additive extension. The reason settled mechanisms stay stable is recorded in [Settled Mechanisms Stay Stable And Extension Stays Open](legacy:docs/decisions/20260924-stable_mechanisms_open_extension.md). The data-continuity rule it qualifies is recorded in [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md). The closed-core ruling is recorded in [Closed Core, Open Extension](legacy:docs/decisions/20260930-closed_core_open_extension.md).
 
 ## Closed Core, Open Extension
 
-Every owned data shape separates a closed core from an open extension. The shapes are storage records and file formats, directory layouts, configuration, and interface and protocol messages. The ruling is recorded in [Closed Core, Open Extension](../decisions/20260930-closed_core_open_extension.md).
+Every owned data shape separates a closed core from an open extension. The shapes are storage records and file formats, directory layouts, configuration, and interface and protocol messages. The ruling is recorded in [Closed Core, Open Extension](legacy:docs/decisions/20260930-closed_core_open_extension.md).
 
-A shape that instructs its receiver to perform an effect or carries authority is authority-bearing and MUST refuse unknown fields; a descriptive shape MUST ignore unknown keys outside its closed core ([Open Extension Partition](../decisions/20261005-open_extension_partition.md)).
+A shape that instructs its receiver to perform an effect or carries authority is authority-bearing and MUST refuse unknown fields; a descriptive shape MUST ignore unknown keys outside its closed core ([Open Extension Partition](legacy:docs/decisions/20261005-open_extension_partition.md)).
 
 Each core field's values are a closed set with one owner. An unknown core value fails closed at admission and is never coerced, defaulted, or passed on.
 
@@ -92,11 +92,11 @@ A schema is not automatically durable, and a durable semantic contract does not 
 
 ## Retained Data Continuity
 
-OpenKit's data-continuity obligation starts with the first stable release, `v0.1.0`. Before that release, a change MAY reset deployment data instead of migrating it. A prerelease does not start the obligation. Teams MUST already design owned shapes for stable storage and file formats and safe retention and reading after release. Closed Core, Open Extension applies now. [Pre-Stable Data Continuity](../decisions/20261014-pre_stable_data_continuity.md) records the engineer's interpretation of root AGENTS.md clauses NONNEG-001 and COMPAT-001 for versions before `v0.1.0`. This rule applies that interpretation. NONNEG-001 remains unchanged. COMPAT-001 removes duplicated text and cites the decision for timing; its conditional carry-forward instruction retains the accepted migration rule.
+OpenKit's data-continuity obligation starts with the first stable release, `v0.1.0`. Before that release, a change MAY reset deployment data instead of migrating it. A prerelease does not start the obligation. Teams MUST already design owned shapes for stable storage and file formats and safe retention and reading after release. Closed Core, Open Extension applies now. [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md) records the engineer's interpretation of root AGENTS.md clauses NONNEG-001 and COMPAT-001 for versions before `v0.1.0`. This rule applies that interpretation. NONNEG-001 remains unchanged. COMPAT-001 removes duplicated text and cites the decision for timing; its conditional carry-forward instruction retains the accepted migration rule.
 
-The [Control Kernel and Service Storage decision](../decisions/20261120-control_kernel_and_service_storage.md#baseline-and-cutover) authorizes one exception to continuity. The storage cutover verifies a cold archive and reinstalls on a fresh root. At v0.2.0 release each journal contains one frozen baseline and OpenKit-owned retained version tags start at 1. Subsequent owner migrations follow their normal update rules. External protocol version owners retain their existing authority. The v0.2.0 binary MUST refuse roots without its baseline identity, and the in-platform updater MUST refuse the 0.1.x to 0.2.0 transition. Rollback MUST restore the predecessor image and verified whole-root archive as a pair with its protected bindings. Ordinary carried-forward continuity applies after this cutover.
+The [Control Kernel and Service Storage decision](legacy:docs/decisions/20261120-control_kernel_and_service_storage.md#baseline-and-cutover) authorizes one exception to continuity. The storage cutover verifies a cold archive and reinstalls on a fresh root. At v0.2.0 release each journal contains one frozen baseline and OpenKit-owned retained version tags start at 1. Subsequent owner migrations follow their normal update rules. External protocol version owners retain their existing authority. The v0.2.0 binary MUST refuse roots without its baseline identity, and the in-platform updater MUST refuse the 0.1.x to 0.2.0 transition. Rollback MUST restore the predecessor image and verified whole-root archive as a pair with its protected bindings. Ordinary carried-forward continuity applies after this cutover.
 
-The [v0.2.0 In-Place Breaking Changes decision](../decisions/20261129-v020_in_place_breaking_changes.md) authorizes v0.2.0 as an explicit reset for dev, a1 and a2 only. For those deployments, v0.2.0 MUST be installed fresh without retained 0.1 data. v0.2.0 MUST NOT include a reader for 0.1 retained data, a migration path from 0.1, or a general user reset procedure. The v0.2.0 in-place window ends at the v0.2.0 tag. Inside that window, a settled App API operation MAY change in place. The breaking list is the `### Breaking operation changes` section under `## Changes since the previous candidate` in `release-notes/v0.2.0.md`, not a separate file. Each such landing MUST replace the recorded digest and add one line for that change to the breaking list. The line MUST use the form ``- `operation id` `old digest` → `new digest` — non-empty reason``.
+The [v0.2.0 In-Place Breaking Changes decision](legacy:docs/decisions/20261129-v020_in_place_breaking_changes.md) authorizes v0.2.0 as an explicit reset for dev, a1 and a2 only. For those deployments, v0.2.0 MUST be installed fresh without retained 0.1 data. v0.2.0 MUST NOT include a reader for 0.1 retained data, a migration path from 0.1, or a general user reset procedure. The v0.2.0 in-place window ends at the v0.2.0 tag. Inside that window, a settled App API operation MAY change in place. The breaking list is the `### Breaking operation changes` section under `## Changes since the previous candidate` in `release-notes/v0.2.0.md`, not a separate file. Each such landing MUST replace the recorded digest and add one line for that change to the breaking list. The line MUST use the form ``- `operation id` `old digest` → `new digest` — non-empty reason``.
 
 If a release cannot read the previous release's retained data, its release record and operator procedure MUST state that limit. An explicit operator reset MUST preserve the protected deployment accounts under their deployment-operation owner. Startup MUST NOT reset data automatically. The reset permission does not waive authorization, effect-domain fencing, credential handling, or other Safety Kernel rules.
 
@@ -110,7 +110,7 @@ From `v0.1.0`, retained canonical data and authored configuration are `Durable` 
 
 ### Retained Records And Views
 
-From the v0.2.0 baseline, one test decides whether a stored record of the execution environment is retained. [Fault Tolerance](fault-tolerance.md#planes) owns the two planes that the test uses. [Long-Running Sandbox And Worker Layer](../decisions/20261126-long_running_sandbox_and_worker_layer.md) records the decision.
+From the v0.2.0 baseline, one test decides whether a stored record of the execution environment is retained. [Fault Tolerance](fault-tolerance.md#planes) owns the two planes that the test uses. [Long-Running Sandbox And Worker Layer](legacy:docs/decisions/20261126-long_running_sandbox_and_worker_layer.md) records the decision.
 
 1. The meaning of an identifier, a hash input, a key input, a proof value and a receipt value is final at the v0.2.0 baseline.
 2. Every record of the Decision Plane is retained: a decision with its desired state, its draining state and its latches; an exclusion claim; an effect; a receipt. Each reference that recovery follows after a lifetime ended is retained too: a join to a previous execution-substrate epoch, an open operation key, a fingerprint, an attachment generation. A retained record changes only by an additive forward migration.
@@ -121,7 +121,7 @@ From the v0.2.0 baseline, one test decides whether a stored record of the execut
 
 ## Operation Semantic Promise
 
-Before the launch boundary, an operation's semantic contract is `Release-coupled` and may change with the coordinated release under the release-coupled rules in this document. The launch boundary is publication of the first stable `v0.1.0` release. Publication starts the promise below. [Operation Definition Rulings](../decisions/20261002-operation_definition_rulings.md) records the original promise.
+Before the launch boundary, an operation's semantic contract is `Release-coupled` and may change with the coordinated release under the release-coupled rules in this document. The launch boundary is publication of the first stable `v0.1.0` release. Publication starts the promise below. [Operation Definition Rulings](legacy:docs/decisions/20261002-operation_definition_rulings.md) records the original promise.
 
 Every shipped operation definition MUST carry a `stability` marker: `settled`, `release-coupled`, or `experimental`. Discovery MUST expose that marker. Classify operations by these rules:
 
@@ -144,7 +144,7 @@ The release-coupled break rule in Principles still applies to operation semantic
 | Core semantics and lifecycle invariants | One canonical Core owner, normative invariants, explicit promotion, and conformance coverage at every claimed projection. |
 | Durable protocol or schema family | Explicit version identity, strict schemas as the source of truth for the known core, generated schema drift checks where applicable, valid and invalid fixtures, and capability or required-feature discovery for an extension that changes how a core field is read or carries authority or security meaning. Readers do not reject unknown additive content. |
 | Persisted data and storage ownership | Schema or layout version, source-of-truth declaration, and recovery behavior. Retained Data Continuity determines when breaking changes require a one-way migration, migration report, and continuity verification, or permit an explicit pre-stable reset. |
-| Export and portable manifests | Format version, exact inventory and integrity validation, required-feature handling, and import fixtures and explicit identity or authority rebinding rules for any import an owner accepts. Lossless re-import into OpenKit is not an export requirement ([decision](../decisions/20260928-goal_freeze_and_export_backup_boundary.md)). |
+| Export and portable manifests | Format version, exact inventory and integrity validation, required-feature handling, and import fixtures and explicit identity or authority rebinding rules for any import an owner accepts. Lossless re-import into OpenKit is not an export requirement ([decision](legacy:docs/decisions/20260928-goal_freeze_and_export_backup_boundary.md)). |
 | Backup and restore | A mechanism separate from export: consistency and integrity validation, restore round-trip tests, identity handling, and recovery behavior for retained data. |
 | Identity, permission, vault, audit, retention, or other authority-bearing semantics | Strict validation, deny-by-default behavior, required-feature or minimum-contract gating for new authority, redaction, durable attribution, and fail-closed handling for unsupported semantics. |
 | Release-coupled operation and presentation surfaces | One source of truth, exact contract identity or digest, same-release contract coverage, typed incompatibility, and removal of superseded aliases or parallel shapes. |
@@ -256,6 +256,53 @@ Every fixture file that targets a versioned family MUST identify the version or 
 | Change private implementation detail | Remains inside its owner and must continue to satisfy boundary tests. |
 
 Breaking changes to surfaces that ship with each release do not require deprecation windows or compatibility adapters unless a separately accepted contract explicitly creates that obligation. Retained data follows Retained Data Continuity. A change to a settled operation's semantic contract after the launch boundary follows Operation Semantic Promise instead of an in-place reshape. Before that boundary, the release-coupled operation-shape row applies.
+
+## Required Feature Registry
+
+- `requiredFeatures` values MUST be lowercase dot-separated identifiers of the form `<domain>.<area>.<feature>`.
+- All feature identifiers MUST be defined in `REQUIRED_FEATURE_REGISTRY` in `@openkit/config-schema` (`packages/config-schema/src/schema-evolution.ts`). Writers MUST NOT invent unregistered identifiers.
+- Readers advertise the feature set they support from the same registry; rejection diagnostics MUST name the unsupported identifier.
+- Feature identifiers are never removed after an externally supported release; a withdrawn feature stays listed with `withdrawn` status so older records produce a meaningful diagnostic.
+
+The table mirrors `REQUIRED_FEATURE_REGISTRY` and the package test keeps them aligned.
+
+| Feature | Status | Description |
+| --- | --- | --- |
+| `runtime.evidence.v1` | active | Runtime evidence retains execution outcomes, backend summaries, and evidence bundle linkage. |
+| `worker.runtime-provenance.v1` | active | Worker runtime provenance links admitted Agent Environment Packages to retained transcript evidence. |
+| `worker.harness-login.v1` | active | Workspace-bound Codex Login requirements and harness Login execution require explicit reader support. |
+| `evidence.bundle.v1` | active | Evidence bundles retain exact lineage, content digests, retention, sensitivity, and import disposition. |
+| `openkit.workspace-resource-policy.v1` | active | Workspace configuration carries managed resource boundaries and exact associations and prohibitions across verified export. Ordinary portable Workspace import is absent and does not carry them. |
+| `openkit.memory-suppression.v1` | active | User Memory suppression reserves forgotten page identities and requires current and historical disclosure suppression. |
+| `agent.resource-catalog.v1` | active | Workspace export includes the Skill, MCP, and Agent Plugin portable catalog projection. |
+| `audit.retention.legal-hold` | active | Audit retention is controlled by a legal-hold policy. |
+| `openkit.work-observations.v1` | active | Turn-scoped work observations, restricted content publication and exact portable reference closure. |
+| `openkit.work-observations.truncation.v1` | active | A Turn reap reports the retained observation prefix and its bounded omission summary. |
+| `openkit.server-threads.v1` | active | Thread, Turn and Item history has an immutable Server owner without a Workspace anchor. |
+| `openkit.thread-entry.v1` | active | Thread records preserve the immutable server-authored conversation or administration entry path. |
+| `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content, exact-base publication and retained history. |
+| `openkit.knowledge-owner-scope.v1` | active | Knowledge records retain exact User, Workspace or Server ownership and source restrictions. |
+| `openkit.thread-visibility.v1` | active | Thread records require explicit private or Workspace audience and exact private ownership. |
+| `session.concurrent-turns` | active | A Harness may process active Turns concurrently only across distinct single-flight AgentSessions and Threads. |
+| `vault.injection.query-param` | active | Vault injection may place secret references into query parameters. |
+| `workspace.generative-kernel.v1` | active | Workspace export includes Light App identity, admitted definitions, native records, and app-local audit. |
+| `workspace.generative-ui.native-v1` | active | Workspace export includes immutable native Generative UI presentations and their Item references. |
+| `workspace.recurring-triggers.v1` | active | Workspace export includes inert recurring definitions and exact occurrence and expired-range history. |
+| `workspace.recurring-history.v1` | active | Workspace deletion closures retain the inert recurring definitions and exact occurrence and expired-range history. |
+| `workspace.mount.fuse` | active | Workspace input requires a FUSE-style mount implementation. |
+| `workspace.writeback.external` | active | Workspace writes are committed through an external writeback mechanism. |
+
+`requiredFeatures` is the preferred gate. `minCoreVersion` is a discouraged escape hatch: writers SHOULD express requirements as features and MAY use `minCoreVersion` only when a requirement genuinely cannot be named as a feature. Readers MUST enforce `minCoreVersion` when present; no current common-envelope writer admits a version-coupled requirement, and `RecordEnvelopeSchema` (`packages/config-schema/src/schema-evolution.ts`) fails closed by refusing any present `minCoreVersion` value rather than ignoring it as an optional descriptive key.
+
+The `worker.harness-login.v1` marker gates the closed Workspace-bound `runtime-token`/`codex-login` requirement and the corresponding current-version harness Login semantics. Retained setup evidence preserves only its visibility discriminator, requirement identity, grant identity, and fixed consumer; it carries no credential material or live declaration identifier. Unknown captured feature names remain evidence, not current launch support. Registering this marker neither enables a Worker capability nor certifies native activation.
+
+The `session.concurrent-turns` identifier describes a Harness capability and never authorizes more than one active Turn in one AgentSession or Thread. The current scheduler does not grant this capability.
+
+Writers emit `workspace.generative-kernel.v1` and `workspace.generative-ui.native-v1` only when the corresponding portable families are present. The native UI marker does not admit HTML delegates, saved-view lifecycles, or executable Plugin resources.
+
+Writers emit `workspace.recurring-triggers.v1` and `workspace.recurring-history.v1` for inert recurring definitions and exact occurrence and expired-range history. Unknown required recurring semantics MUST fail closed rather than importing active execution or silently omitting history.
+
+Writers emit `openkit.thread-visibility.v1`, `openkit.knowledge-owner-scope.v1`, and `openkit.knowledge-git-notebook.v1` on the covered record families and dependent export manifests so unsupported readers reject before disclosing private content or weakening mutation guards. Registration does not establish complete User or Server Memory lifecycle implementation.
 
 ## Extension Namespaces
 

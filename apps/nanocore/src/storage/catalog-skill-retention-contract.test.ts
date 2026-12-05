@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 // L3: public catalog.skill-purge operation -> real Core, Store, catalog, AEP and evidence owners.
-// Owners: docs/specs/20260711-skill_catalog_versioning_pinning.md (Removal and retention),
+// Owners: legacy:docs/specs/20260711-skill_catalog_versioning_pinning.md (Removal and retention),
 // docs/core/storage.md (retention classes and legal hold), and
-// docs/specs/20260703-audit_usage_evidence_records.md (evidence lifecycle).
+// legacy:docs/specs/20260703-audit_usage_evidence_records.md (evidence lifecycle).
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';

@@ -294,6 +294,7 @@ describe('r2 envelope identity controls', () => {
             'utf8'
           );
           runInNewContext(source, {
+            module: { exports: {} },
             require: (name: string) =>
               name === 'node:worker_threads'
                 ? { isMainThread: false, threadId: 1, BroadcastChannel: Channel, parentPort: port }
@@ -413,6 +414,7 @@ it('actual observer tags Workspace above db directory, with no database or offer
   };
   const parentPort = { on() {}, postMessage() {} };
   const context = {
+    module: { exports: {} },
     __dirname: '/private/src/test-support',
     process: {
       env: {

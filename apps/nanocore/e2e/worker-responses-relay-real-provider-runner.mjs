@@ -13,7 +13,7 @@ import {
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
 
-// L3 ownership: docs/specs/20260529-test_strategy.md.
+// L3 ownership: legacy:docs/specs/20260529-test_strategy.md.
 const nanoCoreE2eRoot = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(nanoCoreE2eRoot, '../../..');
 const coreClientDist = join(repoRoot, 'packages/core-client/dist/index.js');

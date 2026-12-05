@@ -1,5 +1,11 @@
 ---
 id: capture-knowledge-and-cite-it
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Save a source and cite it in an answer
 persona: User who wants an answer grounded in something they saved
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
-contracts: docs/specs/20260702-knowledge_store_governance_rules.md, docs/specs/20260704-knowledge_manager_internal_agent_runtime.md, docs/specs/20260703-knowledge_store_implementation.md, docs/specs/20260704-chat_mode_assistant.md, docs/specs/20260909-knowledge_notebook_editing.md
+anchors:
+  - legacy:docs/specs/20260702-knowledge_store_governance_rules.md
+  - legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md
+  - legacy:docs/specs/20260703-knowledge_store_implementation.md
+  - legacy:docs/specs/20260704-chat_mode_assistant.md
+  - legacy:docs/specs/20260909-knowledge_notebook_editing.md
 ---
 
 ## Intent
@@ -26,9 +37,9 @@ The stage manager supplies that synthetic source through the private parameter f
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. The answer cites that same entry. The answer is an assistant message. `docs/specs/20260704-chat_mode_assistant.md` owns that message.
-- Channel inside-out, tier required. The cited entry is in the published revision and retains a source reference to the saved source. An authorized actor published that revision. The model that produced the candidate did not publish it. The records are the published Knowledge revision and the Knowledge Source. `docs/specs/20260909-knowledge_notebook_editing.md` owns publication. `docs/specs/20260702-knowledge_store_governance_rules.md` owns the source reference.
-- Channel inside-out, tier required. The completed answer's assistant-message Item is on the addressed Thread and cites that published entry. The record is that Item. `docs/specs/20260704-chat_mode_assistant.md` owns that Item. `docs/specs/20260704-knowledge_manager_internal_agent_runtime.md` owns the citation.
+- Channel outside-in, tier required. The answer cites that same entry. The answer is an assistant message. `legacy:docs/specs/20260704-chat_mode_assistant.md` owns that message.
+- Channel inside-out, tier required. The cited entry is in the published revision and retains a source reference to the saved source. An authorized actor published that revision. The model that produced the candidate did not publish it. The records are the published Knowledge revision and the Knowledge Source. `legacy:docs/specs/20260909-knowledge_notebook_editing.md` owns publication. `legacy:docs/specs/20260702-knowledge_store_governance_rules.md` owns the source reference.
+- Channel inside-out, tier required. The completed answer's assistant-message Item is on the addressed Thread and cites that published entry. The record is that Item. `legacy:docs/specs/20260704-chat_mode_assistant.md` owns that Item. `legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md` owns the citation.
 
 ## Perturbations
 

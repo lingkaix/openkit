@@ -1,5 +1,11 @@
 ---
 id: accounted-outcome-during-restart-or-update
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Finish work that is interrupted by a restart or an update
 persona: Maintainer posting one note on a designated issue
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
-contracts: docs/specs/20260531-worker_turn_reliability_envelope.md, docs/specs/20260910-app_update_delivery.md, docs/specs/20260930-pending_requests.md, docs/specs/20260704-worker_mcp_tool_supply.md, docs/specs/20260703-worker_agent_capability.md
+anchors:
+  - legacy:docs/specs/20260531-worker_turn_reliability_envelope.md
+  - legacy:docs/specs/20260910-app_update_delivery.md
+  - legacy:docs/specs/20260930-pending_requests.md
+  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
+  - legacy:docs/specs/20260703-worker_agent_capability.md
 ---
 
 ## Intent
@@ -27,7 +38,7 @@ The stage manager supplies the provider, the GitHub authority, the designated is
 ## Outcome Predicates
 
 - Channel outside-in, tier required. The actor receives a terminal result for the Task that this ask produces. That result says whether the note was posted, and a fresh GitHub read agrees with that statement. The GitHub read is the oracle, not the record.
-- Channel inside-out, tier required. The Pending Request for the write that this ask's Task produces retains the actor's grant for exactly that comment, and it has one recorded execution outcome. The product records hold at most one executed write for that request. The records are the Pending Request and the CapabilityCall for that write. `docs/specs/20260930-pending_requests.md` owns the grant and the execution outcome. `docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `docs/specs/20260704-worker_mcp_tool_supply.md` owns the governed GitHub route.
+- Channel inside-out, tier required. The Pending Request for the write that this ask's Task produces retains the actor's grant for exactly that comment, and it has one recorded execution outcome. The product records hold at most one executed write for that request. The records are the Pending Request and the CapabilityCall for that write. `legacy:docs/specs/20260930-pending_requests.md` owns the grant and the execution outcome. `legacy:docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `legacy:docs/specs/20260704-worker_mcp_tool_supply.md` owns the governed GitHub route.
 - Channel outside-in, tier required. A fresh GitHub read shows at most one comment that carries the attempt's note. The GitHub read is the oracle, not the record.
 
 ## Perturbations
@@ -52,4 +63,4 @@ The stage manager does not delete the comment before the judge finishes. The sta
 - An environment failure means GitHub authority, the provider, or the designated issue is missing, or the perturbation never becomes observable.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the Task has no terminal result, or the write outcome cannot be proved.
-- The likely lower layer is the restart scenario in `docs/specs/20260531-worker_turn_reliability_envelope.md`.
+- The likely lower layer is the restart scenario in `legacy:docs/specs/20260531-worker_turn_reliability_envelope.md`.

@@ -24,7 +24,7 @@ import { revokeNanoHostTransportTokenRecord } from './nanohost-transport-token-s
 /**
  * WP-2b R2 red: production NanoHost transport admission consumes token verify
  * and session authority (`admit` / `fencePredecessor` / `mayCarryWork`) on a
- * real admission path (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * real admission path (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  *
  * Prefer fail-on-absence: production admission helpers and routes must exist
  * and gate successor work until the predecessor is fenced.

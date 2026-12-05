@@ -105,7 +105,7 @@ Minimum stable areas include:
 
 For a command-initiated Assistant inference call, an available command request ID is retained in the AuditEvent request ID even when the CapabilityCall per-invocation request ID is null; a Turn link does not replace that available audit value.
 
-These are model areas, not a complete field list. The reason is recorded in [Assistant Inference Request Lineage](../decisions/20261015-assistant_inference_request_lineage.md).
+These are model areas, not a complete field list. The reason is recorded in [Assistant Inference Request Lineage](legacy:docs/decisions/20261015-assistant_inference_request_lineage.md).
 
 ### Audit Data Safety
 
@@ -133,7 +133,7 @@ Where possible, audit events should retain links back to item IDs, capability ca
 
 Every admitted interception participant invocation MUST leave durable evidence through existing Audit, Policy and linked effect owners, including observation, advice, failure and timeout. Evidence identifies the binding/provider versions, actor/delegation, safe input/output references and actual outcome; a transformation retains safe references to both versions without storing secrets. No second transcript or interception ledger is required.
 
-Decision Trace is a derived read-only view over retained identifier edges, with current permission checks per node and explicit missing links. It MUST NOT invent provenance from text, time or model rationale, or become another record authority. The [BWM support decision](../decisions/20261018-bwm_support_and_information_consolidation.md) records this later view and the pre-stable provenance direction.
+Decision Trace is a derived read-only view over retained identifier edges, with current permission checks per node and explicit missing links. It MUST NOT invent provenance from text, time or model rationale, or become another record authority. The [BWM support decision](legacy:docs/decisions/20261018-bwm_support_and_information_consolidation.md) records this later view and the pre-stable provenance direction.
 
 ### Audit Invariants
 
@@ -261,13 +261,13 @@ Budget enforcement should consume accepted measurements through a policy boundar
 
 ## Capture Coverage
 
-The resolved effective capture setting is fixed at Turn admission, before any work governed by that setting starts. A later change of the setting takes effect at the next Turn. An already-started Turn is never interrupted for an ordinary capture-setting change, and no mid-Turn interrupt path for that change exists or may be introduced. Capture Coverage defaults to on under [Storage](storage.md#agent-data-retention-and-deletion) and the [retention decision](../decisions/20261019-work_data_retention_completeness.md). The admission-time pair MUST be stored on the control-store Turn record owned by [Storage](storage.md#source-of-truth).
+The resolved effective capture setting is fixed at Turn admission, before any work governed by that setting starts. A later change of the setting takes effect at the next Turn. An already-started Turn is never interrupted for an ordinary capture-setting change, and no mid-Turn interrupt path for that change exists or may be introduced. Capture Coverage defaults to on under [Storage](storage.md#agent-data-retention-and-deletion) and the [retention decision](legacy:docs/decisions/20261019-work_data_retention_completeness.md). The admission-time pair MUST be stored on the control-store Turn record owned by [Storage](storage.md#source-of-truth).
 
-The resolved setting is a system-level effective setting resolved across `server -> workspace -> task` to `off` or `on`, with an explicit lower setting remaining possible ([retention decision](../decisions/20261019-work_data_retention_completeness.md)). Default-on intent never proves complete delivery, and neither a new default nor a new collector backfills or reconstructs an absent historical fact. Even under an explicit `off` override, required configuration identity and metadata remain mandatory, while missing or unsupported collectors and failed captures are recorded as explicit gaps rather than silently omitted or treated as non-occurrence.
+The resolved setting is a system-level effective setting resolved across `server -> workspace -> task` to `off` or `on`, with an explicit lower setting remaining possible ([retention decision](legacy:docs/decisions/20261019-work_data_retention_completeness.md)). Default-on intent never proves complete delivery, and neither a new default nor a new collector backfills or reconstructs an absent historical fact. Even under an explicit `off` override, required configuration identity and metadata remain mandatory, while missing or unsupported collectors and failed captures are recorded as explicit gaps rather than silently omitted or treated as non-occurrence.
 
 ## Telemetry
 
-`Telemetry` is diagnostic, non-authoritative, and lossy operational information—traces, metrics, and correlated logs—built on OpenTelemetry under the [telemetry as internal logs decision](../decisions/20261019-telemetry_as_internal_logs.md) and the [durable execution decision](../decisions/20261019-durable_execution_and_control_store.md).
+`Telemetry` is diagnostic, non-authoritative, and lossy operational information—traces, metrics, and correlated logs—built on OpenTelemetry under the [telemetry as internal logs decision](legacy:docs/decisions/20261019-telemetry_as_internal_logs.md) and the [durable execution decision](legacy:docs/decisions/20261019-durable_execution_and_control_store.md).
 
 Operational telemetry is optional, potentially incomplete diagnostic information; it never becomes product state, permission, audit or acceptance authority ([Architecture](architecture.md#observation-and-agent-assisted-improvement)). Telemetry is never an authority for work state. Execution history retains lifecycle timing, outcomes and failed checks through the existing work-data owners; operational spans are projections of those facts, journal correlation identifiers grant no execution, access or cleanup authority, and telemetry loss cannot erase work history or determine retry ([Fault Tolerance](fault-tolerance.md#durable-execution)).
 
@@ -304,9 +304,9 @@ Runtime-private task graphs, retries, and telemetry remain private unless an own
 - `docs/core/mediation.md`
 - `docs/core/sandbox.md`
 - `docs/core/knowledge.md`
-- `docs/decisions/20260921-full_model_io_switch_default_off.md`
-- `docs/decisions/20261015-assistant_inference_request_lineage.md`
-- `docs/decisions/20261018-bwm_support_and_information_consolidation.md`
-- `docs/decisions/20261019-work_data_retention_completeness.md`
-- `docs/decisions/20261019-durable_execution_and_control_store.md`
-- `docs/decisions/20261019-telemetry_as_internal_logs.md`
+- `legacy:docs/decisions/20260921-full_model_io_switch_default_off.md`
+- `legacy:docs/decisions/20261015-assistant_inference_request_lineage.md`
+- `legacy:docs/decisions/20261018-bwm_support_and_information_consolidation.md`
+- `legacy:docs/decisions/20261019-work_data_retention_completeness.md`
+- `legacy:docs/decisions/20261019-durable_execution_and_control_store.md`
+- `legacy:docs/decisions/20261019-telemetry_as_internal_logs.md`

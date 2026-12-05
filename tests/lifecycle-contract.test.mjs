@@ -108,6 +108,23 @@ test('the Workspace write map refuses a runtime SQL argument at a database write
   );
 });
 
+for (const [spelling, call] of [
+  ['optional chain', 'sqlite?.prepare(input);'],
+  ['explicit null check', 'if (sqlite !== undefined) sqlite.prepare(input);'],
+]) {
+  test(`the Workspace SQL census refuses a nullable prepare with an ${spelling}`, () => {
+    const body = [
+      'function injected(sqlite: import("better-sqlite3").Database | undefined, input: string) {',
+      `  ${call}`,
+      '}',
+    ].join('\n');
+    assert.throws(
+      () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+      /fs-layout\.ts:2 \(opaque\).*#injected sha256:/
+    );
+  });
+}
+
 for (const [label, statement] of [
   [
     'a protected column in a concatenated fragment',

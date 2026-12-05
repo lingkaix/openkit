@@ -7,9 +7,9 @@ import { parseStoryDocument, validateStoryDocument } from './lib/story-metadata.
 /**
  * Validates every committed L6 story artifact against the normative schema.
  *
- * The schema is owned by `docs/specs/20260529-l6_story_acceptance.md`:
- * scalar front matter with the closed field set, one comma-separated
- * `contracts` line whose documents exist in the repository, the normative
+ * The schema is owned by `docs/core/story-acceptance.json` and this validator:
+ * YAML front matter with the closed field set, an `anchors` array whose
+ * exact owning IDs resolve and whose gap markers stay visible, the normative
  * body section list, no fenced code block, path-derived story ids, and
  * repository-unique story ids.
  * Parsing and section rules are owned by `scripts/lib/story-metadata.mjs`;
@@ -80,7 +80,7 @@ export function validateStorySchema(repoRoot) {
 /**
  * Lists committed story artifacts in deterministic order.
  *
- * `docs/specs/20260529-l6_story_acceptance.md` allows two shapes: one
+ * `docs/core/story-acceptance.json` and this validator allow two shapes: one
  * `*.story.md` directly under `tests/stories/`, or one `*.story.md` alone in an
  * asset directory there. Asset directories are not searched recursively, and a
  * directory holding anything other than exactly one story is an error reported
@@ -182,7 +182,9 @@ function toRepositoryPath(repoRoot, path) {
 
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
-  const repoRoot = resolve(dirname(scriptPath), '..');
+  const rootIndex = process.argv.indexOf('--root');
+  const repoRoot =
+    rootIndex === -1 ? resolve(dirname(scriptPath), '..') : resolve(process.argv[rootIndex + 1]);
   const errors = validateStorySchema(repoRoot);
 
   if (errors.length > 0) {

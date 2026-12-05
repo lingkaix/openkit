@@ -108,11 +108,11 @@ function fixture() {
   }
 
   return {
-    database,
     get db() {
       return db;
     },
     workspaceId,
+    database,
     itemId,
     writer,
     open,

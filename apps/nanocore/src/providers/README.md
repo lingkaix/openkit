@@ -26,8 +26,8 @@ Run provider registry, profile, data-root, LLM config, dispatcher, diagnostics, 
 
 ## Related Design
 
-- [Audit, Usage, And Evidence Records](../../../../docs/specs/20260703-audit_usage_evidence_records.md#capability-usage)
-- [Vault Secret Injection](../../../../docs/specs/20260703-vault_secret_injection.md)
+- [Audit, Usage, And Evidence Records](legacy:docs/specs/20260703-audit_usage_evidence_records.md#capability-usage)
+- [Vault Secret Injection](legacy:docs/specs/20260703-vault_secret_injection.md)
 
 `data-root.ts` captures the model extension catalog together with loaded Provider profiles. The registry contains projected extension-plus-profile metadata for listed models only; the loader never persists that projection into authored profiles.
 

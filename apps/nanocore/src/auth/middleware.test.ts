@@ -527,7 +527,7 @@ describe('createAuthMiddleware', () => {
   /**
    * S-2b-1 Unit 2: presented `nanohost-transport` material MUST NOT become a
    * product or `server-admin` actor on App API product paths
-   * (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+   * (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
    */
   it('rejects presented nanohost-transport material on product App API paths', async () => {
     const nanohostSecret = 'okt_FAKE_2';

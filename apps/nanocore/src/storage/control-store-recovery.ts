@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
 import {
   allocateEntityId,
@@ -15,12 +16,19 @@ import {
   publishDurableFile,
 } from '@openkit/storage';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import type { DataRootLock } from '../bootstrap/lock.js';
 import { recoverRunningCapabilityCalls } from '../capability/usage-ledger.js';
 import {
   publishWorkspaceResourceCatalog,
   readWorkspaceResourceCatalog,
+  resourceCatalogDocumentPath,
 } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import {
+  prepareNativeExecutionEvidence,
+  provesCancelledTaskBeforeAdmission,
+  type ReadCheckpointNativeEvidence,
+} from '../runtime/execution-attempts.js';
 import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,
@@ -35,9 +43,16 @@ import {
   readPendingRequest,
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
-import { hasTerminalTaskWorkerOutcome } from '../runtime/worker-checkpoints.js';
+import {
+  hasTerminalTaskWorkerOutcome,
+  listExportableWorkerCheckpoints,
+} from '../runtime/worker-checkpoints.js';
 import { listWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
-import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
+import {
+  commandRequestExpiresAt,
+  commandRequestKey,
+  readCommandRequestRecordsFromSqlite,
+} from './command-request-records.js';
 import {
   applyControlPendingTransition,
   type ControlPendingTransition,
@@ -57,7 +72,12 @@ import {
   prepareControlTerminal,
   remapControlThreadOwners,
 } from './control-store-products.js';
-import { bindWorkspaceSqlite, type WorkspaceDb } from './db.js';
+import {
+  bindWorkspaceSqlite,
+  type CoreDb,
+  type WorkspaceDb,
+  withStoppedServerOwnerReadConnection,
+} from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { prepareRetainedProductJson } from './immutable-content.js';
 import {
@@ -78,8 +98,25 @@ import {
   writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
+export type { ReadCheckpointNativeEvidence } from '../runtime/execution-attempts.js';
+
+/** Supplies the Scheduler evidence query from the locked original deployment. */
+export function withStoppedWorkspaceTaskEvidence<Value>(
+  dataRoot: string,
+  lock: DataRootLock,
+  read: (readNativeEvidence: ReadCheckpointNativeEvidence) => Value
+): Promise<Awaited<Value>> {
+  return withStoppedServerOwnerReadConnection(dataRoot, 'nanohost', lock, (sqlite) =>
+    read(prepareNativeExecutionEvidence(sqlite))
+  );
+}
+
 /** Lists Tasks whose current Thread outcome has not settled in the supplied Workspace cut. */
-export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
+export function readWorkspaceTaskCensus(
+  db: WorkspaceDb,
+  coreDb?: CoreDb,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
+): string[] {
   const { sqlite, workspaceId } = db;
   const scope = {
     ...nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId }),
@@ -89,14 +126,12 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
   const tasks = new Set(
     sqlite
       .prepare(`
-        SELECT thread_id FROM worker_turn_checkpoints WHERE workspace_id = ?
-        UNION
         SELECT thread_id FROM audit_events WHERE workspace_id = ? AND thread_id IS NOT NULL
           AND category = 'command'
           AND action = 'task.start' AND outcome = 'succeeded' AND resource = 'turn:' || turn_id
       `)
       .pluck()
-      .all(workspaceId, workspaceId) as string[]
+      .all(workspaceId) as string[]
   );
   // The original worker input survives ordinary command receipt and checkpoint collection.
   const hasTaskInput = sqlite.prepare(`
@@ -107,6 +142,24 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
     id: string;
     thread_id: string;
   }[];
+  const turnOwners = new Map(turns.map(({ id, thread_id }) => [id, thread_id]));
+  const unresolved = new Set<string>();
+  for (const checkpoint of listExportableWorkerCheckpoints(db, workspaceId)) {
+    const threadId = turnOwners.get(checkpoint.turnId);
+    if (threadId === checkpoint.threadId) tasks.add(threadId);
+    else if (
+      threadId !== undefined ||
+      coreDb === undefined ||
+      !provesCancelledTaskBeforeAdmission(
+        coreDb,
+        db,
+        checkpoint,
+        () => readCommandRequestRecordsFromSqlite(sqlite),
+        readNativeEvidence
+      )
+    )
+      unresolved.add(`task:${checkpoint.threadId}`);
+  }
   for (const { id, thread_id } of turns) {
     if (!tasks.has(thread_id) && hasTaskInput.get(deriveEntityId('it', ['task-user', id]), id))
       tasks.add(thread_id);
@@ -116,7 +169,6 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
     SELECT id, admission_order FROM control_turns WHERE thread_id = ?
     ORDER BY admission_order DESC LIMIT 2
   `);
-  const unresolved: string[] = [];
   for (const threadId of tasks) {
     const [latest, previous] = threadHead.all(threadId) as {
       id: string;
@@ -151,9 +203,9 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
       )
         continue;
     }
-    unresolved.push(`task:${id ?? threadId}`);
+    unresolved.add(`task:${id ?? threadId}`);
   }
-  return unresolved.sort();
+  return [...unresolved].sort();
 }
 
 /** One selected capture decision; closure verification and writer exclusion stay with its lifecycle. */
@@ -499,12 +551,25 @@ export async function prepareControlRecoverySafety(
   const catalogRoot = join(candidateRoot, 'catalog');
   ensureCanonicalDirectory(catalogRoot);
   const stagedCatalog = join(catalogRoot, `.recovery-${randomUUID()}.tmp`);
-  // This is a copy of current retained authority, not a revision-advancing catalog mutation.
-  await publishDurableFile({
-    destinationPath: stagedCatalog,
-    bytes: JSON.stringify(readWorkspaceResourceCatalog(input.sourceDataRoot, input.workspaceId)),
+  const sourceCatalog = resourceCatalogDocumentPath(input.sourceDataRoot, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
   });
+  const retainedCatalog = await lstat(sourceCatalog).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  // The current catalog is authored authority. Preserve its bytes and revision across W1.
+  if (retainedCatalog) {
+    await copyVerifiedFile({ sourcePath: sourceCatalog, destinationPath: stagedCatalog });
+  } else {
+    await publishDurableFile({
+      destinationPath: stagedCatalog,
+      bytes: JSON.stringify(readWorkspaceResourceCatalog(input.sourceDataRoot, input.workspaceId)),
+    });
+  }
   await publishCanonicalPathAsync(stagedCatalog, join(catalogRoot, 'catalog.json'));
+  readWorkspaceResourceCatalog(dirname(dirname(candidateRoot)), input.workspaceId);
   return safety;
 }
 

@@ -13,9 +13,9 @@ Thank you for your interest in contributing. This document is the human-facing w
 
 ## Security Reports And Embargoes
 
-Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path. [Development Security](docs/specs/20261109-development_security.md#disclosure-process) owns intake and disclosure.
+Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path. [Development Security](legacy:docs/specs/20261109-development_security.md#disclosure-process) owns intake and disclosure.
 
-A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork ([review gate](docs/specs/20261109-development_security.md#contributors-and-instance-pull-requests)).
+A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork ([review gate](legacy:docs/specs/20261109-development_security.md#contributors-and-instance-pull-requests)).
 
 ## Development Philosophy
 
@@ -99,7 +99,7 @@ pnpm lint
 
 ### 3. Execute A Material Agent Change
 
-For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow [`docs/change-execution.md`](./docs/change-execution.md). Preserve append-only user Intent, keep a rewritable checkpoint, predict the observable change before a material action, and revise the method when evidence defeats its premise.
+For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow the process rules in [root `AGENTS.md`](./AGENTS.md) (section P). Preserve append-only user Intent, keep a rewritable checkpoint, predict the observable change before a material action, and revise the method when evidence defeats its premise.
 
 Compose independent roles in proportion to consequence, uncertainty, effect cost, and producer bias rather than following a fixed sequence. Before accepting work, inspect the actual diff, bytes, or named execution output; a producer report is not enough. Parallel dispatch must name write ownership, and the same repository path may have only one writer at a time.
 
@@ -257,10 +257,10 @@ pnpm add -D <dependency>
 
 - Update README.md when adding features
 - Update local `AGENTS.md` and `README.md` for affected apps/packages
-- Follow `docs/documentation-model.md` and `docs/change-execution.md` before adding documentation
-- Add a curated change record in `docs/changes/` only for material PR, standalone, or release-level context
-- Keep every durable rule complete in its owning governance, core, spec, or local-guide document; do not require a historical change record to interpret current behavior
-- Add or update a spec in `docs/specs/` for non-trivial work
+- Follow the document rules in root `AGENTS.md` (section DM) before adding documentation
+- Keep every durable rule complete in its owning governance, Core, structured-contract, or local-guide document; do not require historical evidence to interpret current behavior
+- Put a new contract in its structured home, a contract test, or a Story under `tests/stories/`; put a proposal or plan in a pending Story or an issue; do not add specification or change-record files
+- Keep run, review, and coordination evidence outside the repository except the append-only audit-record and release-notes evidence families
 - Add examples in docs/ directory
 - Add or update a cookbook in `docs/cookbooks/` when setup or operational guidance should become reusable
 - Keep API documentation in sync with code
@@ -274,7 +274,7 @@ For local documentation roles:
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](docs/specs/20260529-test_strategy.md).
+1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](legacy:docs/specs/20260529-test_strategy.md).
 2. When the branch touches NanoCore, read [NanoCore execution rules](apps/nanocore/AGENTS.md) and the nearest app or package guide before editing.
 3. Use the pre-commit checklist, local validation workflow, pull-request checklist, and review rules in this guide as the execution projection; do not treat generated coordination state as repository authority.
 

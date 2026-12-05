@@ -28,8 +28,8 @@ import {
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
 
-// L3 layer owner: docs/specs/20260529-test_strategy.md.
-// Lifecycle behavior owner: docs/specs/20260721-provider_subscription_accounts.md.
+// L3 layer owner: legacy:docs/specs/20260529-test_strategy.md.
+// Lifecycle behavior owner: legacy:docs/specs/20260721-provider_subscription_accounts.md.
 const nanoCoreE2eRoot = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(nanoCoreE2eRoot, '../../..');
 const nanoCoreDist = join(repoRoot, 'apps/nanocore/dist/index.js');

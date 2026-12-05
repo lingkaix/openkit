@@ -3294,7 +3294,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     expect(inference.bodies).toHaveLength(beforeLaterDirect);
 
     // Codex owner, Tests qualification: close preserves context and a successor resumes the same native conversation.
-    // docs/specs/20260716-codex_worker_adapter.md#tests admits this text-only history through exact native proof, not terminal status alone.
+    // legacy:docs/specs/20260716-codex_worker_adapter.md#tests admits this text-only history through exact native proof, not terminal status alone.
     await expect(session.close()).resolves.toBeUndefined();
     expect(session.nativeEvidence?.().persistencePreservingClose).toBe(true);
     expect(session.childState()).toBe('absent');

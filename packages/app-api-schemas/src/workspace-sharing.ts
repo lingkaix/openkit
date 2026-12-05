@@ -8,6 +8,7 @@ import {
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { workspaceRepositorySupplySchema } from './workspace-repository-operations.js';
 import {
   WorkspaceBackupIdSchema,
   WorkspaceSnapshotReportSchema,
@@ -37,9 +38,10 @@ export const WorkspaceAccessRelationSchema = z
   });
 
 /** Flat Workspace read with caller-specific relationship metadata, separate from the durable record. */
-export const WorkspaceReadResponseSchema = WorkspaceAccessRelationSchema.safeExtend(
-  WorkspaceRecordSchema.shape
-);
+export const WorkspaceReadResponseSchema = WorkspaceAccessRelationSchema.safeExtend({
+  ...WorkspaceRecordSchema.shape,
+  repositorySupply: workspaceRepositorySupplySchema.optional(),
+});
 
 /** Current invitation outcome, including the computed expired projection. */
 export const WorkspaceInvitationEffectiveStatusSchema = z.enum([

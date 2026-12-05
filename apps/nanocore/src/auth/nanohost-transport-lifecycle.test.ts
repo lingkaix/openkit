@@ -48,7 +48,7 @@ import {
 
 /**
  * Focused Token-slot abort, revocation, expiry, and decommission oracles
- * (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  *
  * Successful connection allocation, replacement, and native close fencing are
  * covered only by the native HTTP/2 server lifecycle test.

@@ -120,6 +120,6 @@ The same native preload installs `load-open-observer.cjs` for the load receipt. 
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](../../../../AGENTS.md), [Test Strategy](../../../../docs/specs/20260529-test_strategy.md), [Verification Instruments](../../../../docs/verification-instruments.md), and the [test-author role](../../../../docs/roles/test-author.md).
-2. Read [NanoHost Runtime And Transport](../../../../docs/specs/20260802-nanohost_runtime_and_transport.md), [NanoHost Transport](../../../../docs/specs/20261116-nanohost_transport.md), [NanoHost OpenShell Gateway](../../../../docs/specs/20261116-nanohost_openshell_gateway.md), and [Worker Control Protocol](../../../../docs/specs/20260703-worker_control_protocol.md) for the external boundary being modeled.
+1. Start with [AGENTS.md](../../../../AGENTS.md), [Test Strategy](legacy:docs/specs/20260529-test_strategy.md), and the [test-author role](../../../../docs/roles/test-author.md).
+2. Read [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), [NanoHost Transport](legacy:docs/specs/20261116-nanohost_transport.md), [NanoHost OpenShell Gateway](legacy:docs/specs/20261116-nanohost_openshell_gateway.md), and [Worker Control Protocol](legacy:docs/specs/20260703-worker_control_protocol.md) for the external boundary being modeled.
 3. Use this guide, the [NanoHost guide](../../../nanohost/README.md), and the [test guide](../../../../tests/README.md) for fixture ownership, admission, and execution.

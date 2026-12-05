@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
 
-// Owner: docs/specs/20260704-workspace_backup_export_import.md, Target Admission And Rebinding.
+// Owner: legacy:docs/specs/20260704-workspace_backup_export_import.md, Target Admission And Rebinding.
 // Fixed canonical identities and expected reports are independent of the implementation.
 const sourceOwner = 'usr_00000000-0000-7000-8000-000000000001';
 const sourceMember = 'usr_00000000-0000-7000-8000-000000000002';

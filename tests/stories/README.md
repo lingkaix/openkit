@@ -4,7 +4,7 @@ This directory contains versioned Markdown story artifacts for OpenKit L6 story 
 
 Stories describe realistic user-intent workflows. They are not executable test code by themselves.
 
-The detailed L6 model is documented in `docs/specs/20260529-l6_story_acceptance.md`.
+The detailed L6 model is documented in `legacy:docs/specs/20260529-l6_story_acceptance.md`.
 
 ## File Shape
 
@@ -18,11 +18,17 @@ tests/stories/<name>/fake-accounts.json
 
 The Markdown document is always the story. A directory only holds the fixtures, sample inputs, or fake data that one story needs; it holds no committed executable, and nothing in it overrides the document. `scripts/validate-story-schema.mjs` enforces both shapes.
 
-Each story must start with scalar front matter that the schema validator can parse without a YAML dependency:
+Each story must start with YAML front matter in the closed schema owned by `scripts/lib/doc-fields.mjs`:
 
 ```yaml
 ---
 id: story-web-local-turn
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Inspect a local workspace from the Web UI
 persona: Product evaluator using a clean local OpenKit workspace
 entrypoint: web
@@ -30,25 +36,27 @@ default_tool: playwright
 timeout_seconds: 300
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
+anchors:
+  - legacy:docs/specs/20260628-web_product_surface_projection.md
+  - unresolved:docs/core/vault.md
 ---
 ```
 
-`contracts` is one comma-separated scalar line naming the owning Core and specification documents whose behavior the story accepts.
+`anchors` is the sole authored upward trace. Exact `A-*` and `C-*` entries name owning truth IDs. `legacy:<archived-spec>` keeps an archived citation visible as a gap; `unresolved:<core-path>` keeps a whole-Core citation visible as the same gap class. The generated truth registry derives Story `traces` only from exact IDs; authors do not write `traces` in Story front matter.
 
-When a listed contract changes, the change reviewer reviews the affected story and updates it if its accepted behavior changed. The schema validator checks contract existence; it does not mark stories for review.
+When an exact owning contract member changes, the change reviewer reviews the affected story and updates it if its accepted behavior changed. The schema validator checks exact owning IDs and gap marker shape; it does not mark stories for review.
 
 There is no `mode` or `runner` field. Every L6 story is agent-first by definition, so the mode would restate the layer and a per-story runner would prescribe its trajectory.
 
-The front matter is scalar key-value lines with a closed field set, not YAML. The L6 specification owns the one-step switch trigger to a real YAML parser; do not add partial YAML syntax to the scalar parser.
+The front matter is YAML with a closed field set. `scripts/lib/doc-fields.mjs` owns the one metadata reader and schema; do not add a second parser or a `contracts` compatibility form.
 
-The body section list is normative and owned by `docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
+The body section list is normative and owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
 
 Long stories should name intermediate capture points inside `Evidence To Collect` so the stage manager collects evidence before the final outcome.
 
 ## Admission
 
-L6 is agent-first by definition. An actor exercises the intent knowing only what a real user would know, and what that unconstrained attempt reveals is the whole reason the layer exists. One satisfiability test, owned by `docs/specs/20260529-l6_story_acceptance.md`, decides whether a story belongs here:
+L6 is agent-first by definition. An actor exercises the intent knowing only what a real user would know, and what that unconstrained attempt reveals is the whole reason the layer exists. One satisfiability test, owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`, decides whether a story belongs here:
 
 > Every outcome predicate in an L6 story must be satisfiable by a competent actor that knows only the persona and the sole user ask.
 
@@ -64,7 +72,7 @@ Stories are not part of the mechanical test suite. There is no per-story runner,
 
 Use the existing public clients and shared setup/collection support. A one-off script may remain disposable; repeated generic preparation or evidence collection may be maintained under its existing support owner without prescribing the Actor's solution or creating private state. Ordinary L6 defaults to the persistent-deployment modes; a distinct cold/destructive condition selects its own fixture. See `docs/cookbooks/persistent-live-acceptance.md`.
 
-Story documents are still validated mechanically. `pnpm -w check:repo` runs `scripts/validate-story-schema.mjs` over every story: the two on-disk shapes, the closed front matter field set, contract-reference existence, repository-unique ids, the body section list, the no-fenced-code rule, and the no-committed-executable rule for asset directories.
+Story documents are still validated mechanically. `pnpm -w check:repo` runs `scripts/validate-story-schema.mjs` over every story: the two on-disk shapes, the closed front matter field set, owning-ID and gap-marker validation, repository-unique ids, the body section list, the no-fenced-code rule, and the no-committed-executable rule for asset directories.
 
 ## Authoring Rules
 
@@ -73,7 +81,7 @@ Story documents are still validated mechanically. `pnpm -w check:repo` runs `scr
 - Put technical bootstrapping in `Setup`. The actor receives only the persona and the ask.
 - Use fake secret markers only, never real credentials or private account data.
 - Mark real-provider stories with `requires_real_provider: true`.
-- Set `requires_real_codex: true` only when the story requires a real Codex runtime. `docs/specs/20260529-l6_story_acceptance.md` states that a real Codex requirement uses explicit opt-in metadata.
+- Set `requires_real_codex: true` only when the story requires a real Codex runtime. `legacy:docs/specs/20260529-l6_story_acceptance.md` states that a real Codex requirement uses explicit opt-in metadata.
 - Apply the Admission test to the assertions you wrote, and state that argument in the admitting change record's entry gate.
 - Keep outcome predicates machine-checkable whenever practical, and make each predicate name the evidence or product record that decides it.
 - State outcomes, not trajectories. If a predicate needs the actor's steps, the proof is mechanical and belongs at a lower layer.
@@ -86,7 +94,7 @@ Story documents are still validated mechanically. `pnpm -w check:repo` runs `scr
 Admitted L6 stories:
 
 - `first-install-from-release-assets.story.md`: Install a published release in an empty installation scope on the dedicated development machine. The operator installs that release and checks that it is ready to use. The installation is retained.
-- `persistent-deployment-prerelease-update.story.md`: Update a persistent deployment to the published prerelease. The operator updates the deployment and keeps carried-forward work readable. After an authorized operator reset, the Actor verifies public disclosure, designated-account sign-in, and new work through public surfaces. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](../../docs/decisions/20261014-pre_stable_data_continuity.md).
+- `persistent-deployment-prerelease-update.story.md`: Update a persistent deployment to the published prerelease. The operator updates the deployment and keeps carried-forward work readable. After an authorized operator reset, the Actor verifies public disclosure, designated-account sign-in, and new work through public surfaces. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md).
 - `provider-credential-subscription-reply.story.md`: Configure one provider and receive one reply. The operator connects one provider, stores its credential, attaches one subscription, and gets one ordinary reply.
 - `issue-and-revoke-workspace-access.story.md`: Issue workspace access and then revoke it. The operator grants access that can start a thread, checks that look-only access cannot, and then withdraws the changing access.
 - `external-agent-grounded-record.story.md`: Explain a recorded result through the remote connection. A team member asks an outside agent to explain the designated thread's latest completed result.

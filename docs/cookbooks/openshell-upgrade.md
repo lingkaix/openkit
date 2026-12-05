@@ -1,6 +1,6 @@
 # OpenShell Upgrade
 
-Use this cookbook to evaluate and adopt one newer official OpenShell release for NanoHost. The owning contract is `docs/specs/20260802-nanohost_runtime_and_transport.md`. This workflow trusts the official release's matched SDK, Gateway, and Supervisor; it verifies the release identity and OpenKit's integration with those components.
+Use this cookbook to evaluate and adopt one newer official OpenShell release for NanoHost. The owning contract is `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`. This workflow trusts the official release's matched SDK, Gateway, and Supervisor; it verifies the release identity and OpenKit's integration with those components.
 
 This is not an automatic updater or a multi-version compatibility program. OpenKit supports one qualified OpenShell release at a time.
 
@@ -52,7 +52,7 @@ These root checks are part of the foundation: the Cargo suite alone does not run
 
 Follow [NanoHost Real-Use Host](./nanohost-real-use-host.md) for host prerequisites, credential handling, teardown, and retained evidence. Do not start NanoHost on A1 until the current exact-product noninterference blocker is closed. The existing `host:nanohost:bring-up` command observes readiness only; it does not run the required upgrade workload and cannot produce an OpenShell upgrade PASS.
 
-The current ignored live test is an **unadmitted diagnostic probe**, useful for investigating the stock forwarding path. Its normalized-fact self-checks do not exercise the complete SDK, peer, and cleanup stack, so neither their success nor a successful diagnostic run is deciding qualification evidence. Admission under `docs/verification-instruments.md` requires the concrete driver, fixture, and oracle to demonstrate the required terminal outcomes before that result may decide a gate. To investigate, prepare a dedicated initially empty Gateway at exact loopback HTTPS, an attempt-local TLS directory containing `ca.crt`, `client/tls.crt`, and `client/tls.key`, the exact Gateway binary and config, and one digest-qualified Node-bearing sandbox image. From `apps/nanohost`, run:
+The current ignored live test is an **unadmitted diagnostic probe**, useful for investigating the stock forwarding path. Its normalized-fact self-checks do not exercise the complete SDK, peer, and cleanup stack, so neither their success nor a successful diagnostic run is deciding qualification evidence. Harness Admission (`docs/roles/test-author.md`, TA-9 and TA-10) requires the concrete driver, fixture, and oracle to demonstrate the required terminal outcomes before that result may decide a gate. To investigate, prepare a dedicated initially empty Gateway at exact loopback HTTPS, an attempt-local TLS directory containing `ca.crt`, `client/tls.crt`, and `client/tls.key`, the exact Gateway binary and config, and one digest-qualified Node-bearing sandbox image. From `apps/nanohost`, run:
 
 ```bash
 OPENKIT_OPENSHELL_UPGRADE_LIVE=1 \

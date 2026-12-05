@@ -1,25 +1,30 @@
 # Agent Roles
 
-This directory holds one harness-neutral contract per registered agent role. Each contract states the question the role answers, what it reads, what it may write, its capability tier, and what it cannot accept. A role file that contains a leading-words line also states those words. The researcher states purpose, tier, and rules, and it has no leading words. The Role Contracts section of docs/documentation-model.md owns the type; docs/change-execution.md owns which roles exist, when they are composed, and the position and function model.
-
-## Roles
+One harness-neutral contract per role. Roles are capabilities, not a pipeline (AGENTS.md P-1..P-4, P-18). A role file holds only what differs from root `AGENTS.md`; each rule row has an ID, an enforced-by value, and a trace (AGENTS.md P-25).
 
 | Role | Question it answers | Minimum tier |
-| --- | --- | --- |
-| [researcher](researcher.md) | What does independent external evidence say? | standard |
+|---|---|---|
+| [researcher](researcher.md) | What does independent external evidence say? | standard, with web access |
 | [test-author](test-author.md) | What failing check derives from the accepted behavior? | standard |
-| [builder](builder.md) | What is the smallest coherent change inside the owned paths? | standard, or fast for bounded work |
+| [builder](builder.md) | What is the smallest coherent change inside the owned paths? | standard, or fast for bounded work (BU-2) |
 | [writer](writer.md) | Is this text clear, consistent with the glossary, and free of filler, with every criterion intact? | standard |
-| [reviewer](reviewer.md) | Is the actual result correct, complete, simple, and aligned with its owners? | the producer's tier or higher |
-| [consultant](consultant.md) | Is the work worth doing and the route reasonable and feasible, before a direction-bearing commitment and at fresh direction checks? | frontier |
-| [auditor](auditor.md) | Do intent, decisions, authority, implementation, and behavior still agree? | frontier |
+| [reviewer](reviewer.md) | Is the actual result correct, complete, simple, and aligned with its owners? | the producer's tier or higher; another family for kernel, format, or safety work |
+| [consultant](consultant.md) | Is the work worth doing, and is the route reasonable and feasible? | frontier |
+| [coordinator](coordinator.md) | How does intent become delegated units, integrated results, and a running maintenance loop? | frontier |
+| [auditor](auditor.md) | Which few changes most improve quality or speed across the whole system? | frontier, a family different from the coordinator's |
 
-The primary is a position, not a file here: docs/change-execution.md states what the primary of a scope does. Any function above can be performed by the primary itself.
+The primary is a position, not a role file (AGENTS.md P-1). A primary can do any function above itself, except that it never accepts its own consequential work (P-18).
 
-## Using A Role
+## Using a role
 
-A primary chooses a function from the table above when it scopes, plans, and dispatches work, and hands the role over with a dispatch prompt that names the role file; docs/agent-harnesses.md owns the prompt template, the model bound to each tier, and what each harness can enforce. The dispatched agent reads root AGENTS.md, then its role file, before task work. No harness keeps a copy or adapter of a role: every runtime reads the same file here, and a runtime without the checkout receives the file's text in its dispatch.
+| ID | Rule | Enforced-by | Traces to |
+|---|---|---|---|
+| RL-1 | Dispatch a role with a structured brief (AGENTS.md P-9) that names the role file. The agent reads AGENTS.md, then its role file, then the task (R-1). | to-build:brief-lint (field `role`) | D-P2 |
+| RL-2 | No harness keeps a copy or adapter of a role. A runtime without the checkout gets the role file text inside its dispatch; that text is transient, not a maintained copy. | judgment | D-P6 |
+| RL-3 | Model, family, and tier bindings live in the coordinator's private fleet file, not in the repository. | judgment | D-P6, PREM |
 
-## Changing A Role
+## Changing a role
 
-Edit the role file. A role file ranks below the governance documents it applies, so resolve a conflict by correcting the role file. Adding or removing a role is a change to docs/change-execution.md first, then to this index and, where a tier or dispatch need changes, docs/agent-harnesses.md in the same change. Role files use the vocabulary of docs/glossary.md.
+| ID | Rule | Enforced-by | Traces to |
+|---|---|---|---|
+| RL-4 | Edit the role file. A role file ranks below AGENTS.md; resolve a conflict by correcting the role file. Adding or removing a role changes this index and its decision record in the same change (P-12). | to-build:decision-link | D-P6, D-P9 |
