@@ -1,5 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, constants, existsSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname } from 'node:path';
 import { readCanonicalTextFile } from '@openkit/storage';
@@ -30,10 +40,18 @@ export interface DataRootLock {
 }
 
 const liveDataRootLocks = new WeakMap<DataRootLock, (path: string) => (() => void) | null>();
+const dataRootLockRebinds = new WeakMap<DataRootLock, (dataRoot: string) => void>();
 
 /** Keeps this exact acquired root locked until a trusted storage operation has settled. */
 export function retainDataRootLock(lock: DataRootLock, dataRoot: string): (() => void) | null {
   return liveDataRootLocks.get(lock)?.(dataRootLockPath(dataRoot)) ?? null;
+}
+
+/** Rebinds holder-metadata paths after a trusted operation renames the locked data root. */
+export function rebindDataRootLock(lock: DataRootLock, dataRoot: string): void {
+  const rebind = dataRootLockRebinds.get(lock);
+  if (!rebind) throw new Error('Data Root lock is not active.');
+  rebind(dataRoot);
 }
 
 /** Durable-safe summary of one data-root lock acquisition. */
@@ -91,7 +109,7 @@ export function dataRootLockPath(dataRoot: string): string {
  * @returns Lock handle retained until orderly shutdown.
  */
 export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput): DataRootLock {
-  const lockPath = dataRootLockPath(dataRoot);
+  let lockPath = dataRootLockPath(dataRoot);
   const fd = openSync(dirname(lockPath), 'r');
   try {
     // Lock the existing runtime directory; metadata can keep its stopped-server lifecycle.
@@ -109,6 +127,9 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     if (attempt.status !== 0) {
       throw new Error(`NanoCore data-root kernel locking failed (flock exit ${attempt.status}).`);
     }
+    if (!sameDirectoryInode(fd, dirname(lockPath))) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
     const stale = existsSync(lockPath);
     const staleHolder = stale ? readLockRecord(lockPath) : null;
     const now = input.now ?? (() => new Date().toISOString());
@@ -120,11 +141,16 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
       createdAt: now(),
       updatedAt: now(),
     };
+    if (!sameDirectoryInode(fd, dirname(lockPath))) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
     writeLockRecord(lockPath, record);
 
     const heartbeat = setInterval(() => {
       try {
-        writeLockRecord(lockPath, { ...record, updatedAt: now() });
+        if (sameDirectoryInode(fd, dirname(lockPath))) {
+          writeLockRecord(lockPath, { ...record, updatedAt: now() });
+        }
       } catch (error) {
         // Kernel ownership stays held; the last record simply ages for the next acquirer.
         clearInterval(heartbeat);
@@ -137,8 +163,13 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     const close = () => {
       clearInterval(heartbeat);
       try {
-        // The runtime directory inode stays fixed; only diagnostic metadata is removed.
-        unlinkSync(lockPath);
+        if (sameDirectoryInode(fd, dirname(lockPath))) {
+          const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+          const current = entry ? readLockRecord(lockPath) : null;
+          if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
+            unlinkSync(lockPath);
+          }
+        }
       } finally {
         closeSync(fd);
       }
@@ -149,11 +180,14 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
         lockPath,
         staleHolder,
       },
-      path: lockPath,
+      get path() {
+        return lockPath;
+      },
       release() {
         if (releasing) return;
         releasing = true;
         liveDataRootLocks.delete(lock);
+        dataRootLockRebinds.delete(lock);
         if (retained === 0) close();
       },
     };
@@ -166,6 +200,13 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
         released = true;
         if (--retained === 0 && releasing) close();
       };
+    });
+    dataRootLockRebinds.set(lock, (nextDataRoot) => {
+      const nextLockPath = dataRootLockPath(nextDataRoot);
+      if (!sameDirectoryInode(fd, dirname(nextLockPath))) {
+        throw new Error('Data Root lock does not own the rebound runtime directory.');
+      }
+      lockPath = nextLockPath;
     });
     return lock;
   } catch (error) {
@@ -186,6 +227,37 @@ export function releaseReplacedDataRootLock(lock: DataRootLock): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+}
+
+/** Returns metadata for an existing directory path, treating a missing or non-directory parent as absent. */
+function statDirectoryIfPresent(path: string) {
+  try {
+    return statSync(path, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
+/** Returns true when the open descriptor still names the live directory at path. */
+function sameDirectoryInode(fd: number, path: string): boolean {
+  const locked = fstatSync(fd, { bigint: true });
+  const live = statDirectoryIfPresent(path);
+  return live?.isDirectory() === true && live.dev === locked.dev && live.ino === locked.ino;
+}
+
+/** Returns true when metadata carries the stable identity written by this acquisition. */
+function isSameLockRecord(candidate: unknown, record: DataRootLockRecord): boolean {
+  if (typeof candidate !== 'object' || candidate === null) return false;
+  const current = candidate as Partial<DataRootLockRecord>;
+  return (
+    current.schemaVersion === record.schemaVersion &&
+    current.bootId === record.bootId &&
+    current.pid === record.pid &&
+    current.hostname === record.hostname &&
+    current.createdAt === record.createdAt
+  );
 }
 
 /**
