@@ -21,7 +21,12 @@ import {
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  OperationError,
+  TurnStartValidationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
+import { assertWorkspaceSourcePolicy } from '../runtime/workspace-source-admission.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
   publicWorkspaceRepositoryUrl,
@@ -163,6 +168,21 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
           );
         }
 
+        const requireAttachmentPolicy = () => {
+          if (existing) return;
+          try {
+            assertWorkspaceSourcePolicy(services.manager.current(), workspaceId);
+          } catch (error) {
+            if (!(error instanceof TurnStartValidationError)) throw error;
+            throw new OperationError(
+              'workspace_repository_policy_blocked',
+              'Workspace source Policy does not permit this attachment. Ask an operator to review the source Policy.',
+              409,
+              { cause: error }
+            );
+          }
+        };
+        requireAttachmentPolicy();
         const commit = await resolveRepositoryCommit(repository, branch);
         await context.recheckAdmission?.();
         requireCurrentAuthority();
@@ -174,11 +194,11 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
           );
 
         const locator = requireCredentialFreeHttpsGitLocator({ url: repository, commit });
-        if (existingLocator?.commit === commit && current.revision !== null)
+        if (existingLocator?.commit === commit)
           return {
             state: 'configured',
             url: repository,
-            revision: current.revision,
+            revision: current.revision!,
             active: isDeepStrictEqual(existing, activeSource(workspaceId)),
           } as const;
 
@@ -207,6 +227,7 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
                 { formattingOptions: format }
               )
         );
+        requireAttachmentPolicy();
         const write = { id, kind: 'data-source' as const, content, expectedRevision };
         const result =
           current.revision === null ? await files.createFile(write) : await files.updateFile(write);
@@ -215,6 +236,7 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
 
         const verifySaved = () => {
           requireCurrentAuthority();
+          requireAttachmentPolicy();
           if (files.readFile(id).file.revision !== revision)
             throw new Error('Source catalog changed.');
         };

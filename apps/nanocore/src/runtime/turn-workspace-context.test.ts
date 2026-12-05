@@ -295,7 +295,9 @@ describe('turn workspace context', () => {
     changed.sources[0]!.locator.url = 'https://github.com/example/other.git';
     await expect(materialize(changed)).rejects.toMatchObject({
       code: 'workspace_data_source_blocked',
-      message: expect.stringContaining('changed after this Turn was queued'),
+      message: expect.stringMatching(
+        /changed after this Turn was queued.*Settings → Configuration/
+      ),
     });
 
     const authored = {

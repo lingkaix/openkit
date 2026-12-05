@@ -110,6 +110,7 @@ import {
   assertSupportedWorkspaceSourceInputs,
   assertWorkspaceSourcePolicy,
   blockedWorkspaceSource,
+  WORKSPACE_REPOSITORY_RECOVERY,
 } from './workspace-source-admission.js';
 
 type Turn = z.infer<typeof TurnSchema>;
@@ -1212,9 +1213,14 @@ function workspaceInputSource(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>
 ): Record<string, unknown> {
   const sourceRef = input.workspaceSourceRefs?.[root.id];
+  const attached = isSuppliedWorkspaceRepositoryRoot(root);
+  const recovery = attached ? WORKSPACE_REPOSITORY_RECOVERY : undefined;
+  const remediation =
+    recovery ??
+    'Reload source configuration and submit a new request, or remove this source input.';
   if (!sourceRef || !input.workspaceDataSourceCatalog) {
     throw blockedWorkspaceSource(
-      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. Reload source configuration and submit a new request, or remove this source input.`
+      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. ${remediation}`
     );
   }
   const workspaceId = workspaceIdForOwner(input.turn.owner);
@@ -1223,10 +1229,10 @@ function workspaceInputSource(
     current = input.readRuntimeConfig?.();
   } catch {
     throw blockedWorkspaceSource(
-      'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
+      `Current workspace source authority is unavailable. ${remediation}`
     );
   }
-  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb);
+  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb, recovery);
   const currentCatalog = current.workspaceDataSourceCatalogs?.find(
     (entry) => entry.workspaceId === workspaceId
   )?.catalog;
@@ -1256,7 +1262,7 @@ function workspaceInputSource(
     locator = requireCredentialFreeHttpsGitLocator(resolved.locator);
     if (
       !authored &&
-      isSuppliedWorkspaceRepositoryRoot(root) &&
+      attached &&
       (workspaceRepositorySource(input.workspaceDataSourceCatalog)?.id !== sourceRef ||
         workspaceRepositoryRootId(resolved.catalogEntryDigest) !== root.id)
     ) {
@@ -1272,7 +1278,7 @@ function workspaceInputSource(
     }
   } catch (error) {
     throw blockedWorkspaceSource(
-      `${error instanceof Error ? error.message : String(error)} Refresh the selected source and submit a new request, or remove this source input.`
+      `${error instanceof Error ? error.message : String(error)} ${recovery ?? 'Refresh the selected source and submit a new request, or remove this source input.'}`
     );
   }
 

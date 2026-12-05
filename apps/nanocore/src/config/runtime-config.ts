@@ -844,7 +844,6 @@ export function createRuntimeConfigManager(
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
       while (installation) await installation;
-      validate();
       const dataRoot = requireDataRoot(options.dataRoot);
       await installSnapshot(
         createRuntimeConfigSnapshot({

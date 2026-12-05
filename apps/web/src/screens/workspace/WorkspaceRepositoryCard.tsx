@@ -62,13 +62,19 @@ export function WorkspaceRepositoryCard({
               value={branch}
               onChange={setBranch}
               isDisabled={disabled}
-              description="Leave blank to use the default branch."
+              description="Refresh uses the branch you enter now. Blank means the default branch."
             />
             {repository.state === 'configured' && (
               <p role="status" className="text-sm text-fg-muted">
                 {repository.active
                   ? 'Repository attached.'
                   : 'Saved. Ask an operator to inspect activation before using the new pin.'}
+              </p>
+            )}
+            {repository.state === 'configured' && (
+              <p className="text-xs text-fg-muted">
+                If Policy blocks repository access, ask an operator to remove the attachment in
+                Settings → Configuration and reload configuration.
               </p>
             )}
             {mutation.isError && <InlineAlert message={repositorySupplyError(mutation.error)} />}
@@ -112,6 +118,8 @@ function repositorySupplyError(error: unknown): string {
         return 'The repository configuration changed. Review the current settings before saving.';
       case 'config_file_saved_audit_unknown':
         return 'The repository was saved. Ask an operator to check its audit before applying it.';
+      case 'workspace_repository_policy_blocked':
+        return 'Workspace source Policy does not permit this attachment. Ask an operator to review the source Policy.';
       case 'workspace_repository_unavailable':
         return 'This workspace’s source configuration requires an operator.';
       case 'workspace_access_denied':

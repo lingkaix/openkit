@@ -27,6 +27,8 @@ Story status note: pending. The actor has Workspace configuration authority and 
 
 The named branch can advance after attachment. A later explicit refresh can select the new commit without changing the evidence from the original Turn.
 
+If later source Policy blocks new work, the refusal names the operator recovery. The operator can remove the attachment in Settings → Configuration and reload configuration. A new Task without the repository can then proceed under current Policy.
+
 ## Integrity Invariants
 
 The same Worker works from the supplied Workspace repository without a deployment configuration edit or image preparation. The Workspace attachment grants only a read-write worktree under the existing Git read Policy.

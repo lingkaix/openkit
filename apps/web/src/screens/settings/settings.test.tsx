@@ -2105,7 +2105,11 @@ describe('General settings (board 10)', () => {
     renderApp('/workspace', client);
 
     await user.type(await screen.findByLabelText('Repository URL'), url);
-    await user.type(screen.getByLabelText('Branch'), 'main');
+    const branchField = screen.getByLabelText('Branch');
+    expect(branchField).toHaveAccessibleDescription(
+      'Refresh uses the branch you enter now. Blank means the default branch.'
+    );
+    await user.type(branchField, 'main');
     await user.click(screen.getByRole('button', { name: 'Attach repository' }));
     await waitFor(() =>
       expect(supply).toHaveBeenCalledWith({

@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { createApp } from '../test-support/app.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 
@@ -109,7 +110,7 @@ it('PM1 and L0 save and activate one exact pin using the Workspace catalog and i
   expect(audit).toHaveLength(2);
   expect(JSON.stringify(audit)).toContain('locator');
   expect(JSON.stringify(audit)).not.toContain(REPOSITORY_URL);
-  expect(JSON.stringify(audit)).not.toContain(NEXT_PIN);
+  expect(JSON.stringify(audit)).toContain(`Public commit: ${NEXT_PIN}.`);
 
   const stale = await f.call('workspace.repository-supply', {
     url: REPOSITORY_URL,
@@ -200,3 +201,72 @@ it('uses the exact catalog revision when two Workspace requests resolve at the s
   expect((await Promise.all(responses)).map(({ status }) => status).sort()).toEqual([200, 409]);
   expect(JSON.parse(readFileSync(f.filePath, 'utf8')).sources).toHaveLength(1);
 });
+
+/** Installs a Policy condition whose source intersection is unproved through the real reload owner. */
+async function installSourcePolicy(f: Awaited<ReturnType<typeof fixture>>) {
+  const owner = { kind: 'workspace', workspaceId: f.workspaceId };
+  const container = { owner, kind: 'workspace', id: f.workspaceId };
+  writeFileSync(
+    join(f.dataRoot, 'config', 'server.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      policy: {
+        mediation: {
+          schemaVersion: 1,
+          statements: [
+            {
+              id: 'source-tool-condition',
+              author: { kind: 'human', id: FIXTURE_LOCAL_USER_ID },
+              authority: { kind: 'human', userId: FIXTURE_LOCAL_USER_ID },
+              authoredAt: '2026-11-17T00:00:00.000Z',
+              state: 'active',
+              lifetime: { anchor: container },
+              kind: 'permission',
+              effect: 'prohibit',
+              grant: { kind: 'ordinary' },
+              scope: {
+                subjects: [{ kind: 'human', id: FIXTURE_LOCAL_USER_ID }],
+                actions: ['tool.use'],
+                resources: [
+                  {
+                    kind: 'mcp-tool',
+                    workspaceId: f.workspaceId,
+                    serverId: 'issues',
+                    toolName: 'read',
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    })
+  );
+  expect(await f.manager.reload({ dryRun: false, mode: 'safe' })).toMatchObject({
+    status: 'applied',
+  });
+}
+
+it.each(['before lookup', 'while resolving'] as const)(
+  'PM1 blocks the first attachment when source Policy is unproved %s',
+  async (when) => {
+    const f = await fixture();
+    if (when === 'before lookup') await installSourcePolicy(f);
+    resolveRepositoryCommit.mockImplementation(async () => {
+      await installSourcePolicy(f);
+      return PIN;
+    });
+    const response = await f.call('workspace.repository-supply', {
+      url: REPOSITORY_URL,
+      expectedRevision: null,
+    });
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: 'workspace_repository_policy_blocked',
+      message: expect.stringContaining('Ask an operator'),
+    });
+    expect(resolveRepositoryCommit).toHaveBeenCalledTimes(when === 'before lookup' ? 0 : 1);
+    expect(existsSync(f.filePath)).toBe(false);
+    expect(f.manager.current().workspaceDataSourceCatalogs).toEqual([]);
+  }
+);

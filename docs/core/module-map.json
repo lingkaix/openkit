@@ -107,6 +107,12 @@
       ],
       "publicEntryPoints": [
         {
+          "name": "assertWorkspaceSourcePolicy",
+          "kind": "function",
+          "path": "apps/nanocore/src/runtime/workspace-source-admission.ts",
+          "line": 46
+        },
+        {
           "name": "createWorkspaceInvitation",
           "kind": "function",
           "path": "apps/nanocore/src/workspace-sharing.ts",
@@ -1088,7 +1094,7 @@
           "name": "RuntimeConfigFileService",
           "kind": "class",
           "path": "apps/nanocore/src/config/runtime-config-files.ts",
-          "line": 197
+          "line": 202
         },
         {
           "name": "parseJsoncObject",
