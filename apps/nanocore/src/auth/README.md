@@ -66,8 +66,8 @@ Run authentication middleware, server flow, access-token, bootstrap, administrat
 
 ## Related Design
 
-- [Remote Auth Credential Bootstrap](../../../../docs/specs/20260704-remote_auth_credential_bootstrap.md)
-- [NanoHost Runtime And Transport](../../../../docs/specs/20260802-nanohost_runtime_and_transport.md)
+- [Remote Auth Credential Bootstrap](legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md)
+- [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md)
 - [Architecture](../../../../docs/core/architecture.md)
 
 
@@ -106,7 +106,7 @@ Named shared-Thread restrictions come from the store's current effective Workspa
 
 `audit-attribution.ts` maps the current request Actor to the existing Audit authentication summary. It keeps only kind and the canonical authentication Session id or presented Token record id. An available derived administrative Token id is used only when session authentication supplies no canonical Session id. The transient Actor.sessionId carries this existing record identity; it adds no authentication authority or durable record. Missing credential identity stays null; it does not use the Token being created or revoked as the authenticating credential. Token lifecycle Audit retains the actual initiating User independently from target ownership.
 
-Native NanoHost admission checks the shared `nanohost-transport-revision.json` value through the exact `x-openkit-nanohost-transport-revision` header after current Token and physical-connection checks and before generation allocation. HTTP409 `nanohost_protocol_mismatch` refuses a missing or different revision; success echoes the same value. NanoHost embeds this source file at build time. The [transport owner](../../../../docs/specs/20260802-nanohost_runtime_and_transport.md#one-authoritative-transport-connection) defines the bump rule; there is no configuration, migration or negotiation.
+Native NanoHost admission checks the shared `nanohost-transport-revision.json` value through the exact `x-openkit-nanohost-transport-revision` header after current Token and physical-connection checks and before generation allocation. HTTP409 `nanohost_protocol_mismatch` refuses a missing or different revision; success echoes the same value. NanoHost embeds this source file at build time. The [transport owner](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md#one-authoritative-transport-connection) defines the bump rule; there is no configuration, migration or negotiation.
 
 Personal-home resolution uses the current Core User binding with the original deterministic identity only when absent. Authentication keeps quarantined-home isolation; exact terminal retirement permits the shared provisioner to reserve one fresh successor. Current User, owner and membership checks remain authoritative after awaited provisioning. Private audience checks and injected actor-home resolvers use the same actual Core root.
 

@@ -399,7 +399,7 @@ describe('server config schema', () => {
   /**
    * S-2b-1 predicate start: NanoCore deployment config must project exactly one
    * configured NanoHost identity, rendezvous endpoint, and non-secret credential
-   * reference (`docs/specs/20260628-nanocore_config_identity_contract.md`).
+   * reference (`legacy:docs/specs/20260628-nanocore_config_identity_contract.md`).
    * Fail-on-absence until `server.ts` grows the `nanohost` object.
    */
   it('accepts the secret-free NanoHost deployment projection', () => {

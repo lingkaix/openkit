@@ -79,7 +79,7 @@ For a complete NanoHost release, supply `--nanohost-amd64-binary`, `--nanohost-a
 
 ## Pre-Release Storage Baseline
 
-Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-candidate upgrade instruments and their file/SQL corpora are retired under [Release Management](../docs/specs/20260829-release_management.md#pre-stable-baseline-qualification). Run current fresh-schema, native publication and affected owner tests with their required normal build outputs. Do not add intermediate upgrade fixtures or treat this source retirement as authority to delete preserved runtime or evidence data.
+Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-candidate upgrade instruments and their file/SQL corpora are retired under [Release Management](legacy:docs/specs/20260829-release_management.md#pre-stable-baseline-qualification). Run current fresh-schema, native publication and affected owner tests with their required normal build outputs. Do not add intermediate upgrade fixtures or treat this source retirement as authority to delete preserved runtime or evidence data.
 
 ## Storage Fitness Oracles
 
@@ -97,7 +97,7 @@ After checking the outer archive checksum, extract the NanoHost archive beside i
 
 Each installer invocation bounds interpreter execution and result collection together in the existing POSIX shell and verifies bundled inputs once through that path; no shell checksum prepass runs before it. The checker emits one JSON object and a newline with a hard verdict and separate combined-deployment resource recommendation. `./install.sh --check` and live installation consume the same result while retaining their installation-disposition output. `DESTDIR=/new/canonical/path ./install.sh` verifies bundled inputs and stages only the three fixed payloads, with the existing host-check exemption.
 
-See [Deployment Host Requirements](../docs/specs/20260909-deployment_host_requirements.md), [NanoHost Runtime And Transport](../docs/specs/20260802-nanohost_runtime_and_transport.md), and the [Release Cookbook](../docs/cookbooks/release.md) for the owners and qualification boundary.
+See [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md), [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), and the [Release Cookbook](../docs/cookbooks/release.md) for the owners and qualification boundary.
 
 `release-record.mjs` generates offline manifests, reviewed drafts and private compact closeout projections. It imports the existing exported notes functions. `tests/release-manifest.test.mjs` checks the reviewed `release-notes.mjs` raw bytes against a pinned SHA-256 without requiring Git history in CI. `release-safety.mjs` owns shared credential-safe evidence, canonical identities and single-shot effect retention for the scripts and qualification kit. The kit pins that script-side dependency as part of its instrument digest.
 

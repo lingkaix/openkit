@@ -15,9 +15,9 @@ import {
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
 
-// L3 layer owner: docs/specs/20260529-test_strategy.md.
-// Task and provenance behavior owners: docs/specs/20260704-task_mode_worker_delegation.md and
-// docs/specs/20260711-worker_runtime_subagent_provenance.md.
+// L3 layer owner: legacy:docs/specs/20260529-test_strategy.md.
+// Task and provenance behavior owners: legacy:docs/specs/20260704-task_mode_worker_delegation.md and
+// legacy:docs/specs/20260711-worker_runtime_subagent_provenance.md.
 const nanoCoreE2eRoot = fileURLToPath(new URL('.', import.meta.url));
 const repoRoot = resolve(nanoCoreE2eRoot, '../../..');
 const coreClientDist = join(repoRoot, 'packages/core-client/dist/index.js');

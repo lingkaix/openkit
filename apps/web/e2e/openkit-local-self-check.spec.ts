@@ -33,7 +33,7 @@ test.afterEach(async () => {
 /**
  * Verifies private Assistant reuse, member navigation, refused undisclosed handoff, and safe Diagnostics inspection.
  *
- * Contract: docs/specs/20260529-test_strategy.md
+ * Contract: legacy:docs/specs/20260529-test_strategy.md
  */
 test('completes the local Workspace self-check', async ({ page }) => {
   const browserRuntimeErrors: string[] = [];
@@ -710,7 +710,7 @@ async function retainOutcomeDeliveryFailure(
 /**
  * Proves the fixed visible Plane 1 handoff, restart, proposal, apply, and conflict sequence.
  *
- * Contract: docs/specs/20260713-work_resource_interaction_model.md, acceptance step 2.
+ * Contract: legacy:docs/specs/20260713-work_resource_interaction_model.md, acceptance step 2.
  */
 test('completes the fixed visible Material handoff and proposal-conflict sequence', async ({
   page,

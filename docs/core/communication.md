@@ -96,7 +96,7 @@ Thread selection brings the user or channel into a durable work container. It do
 
 ## Common Channel Contract
 
-Discord is the first external team channel under the [2026-10-15 ruling](../decisions/20261015-discord_first_and_desktop_deferred.md). Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
+Discord is the first external team channel under the [2026-10-15 ruling](legacy:docs/decisions/20261015-discord_first_and_desktop_deferred.md). Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
 
 The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing transaction consumes the challenge, enforces active account and user uniqueness per channel, advances the binding revision, and appends an immutable local Audit fact. Unbind revokes the binding and outstanding challenges with its local fact. Serialize pairing with event-time role observation. Serialize unbind with the final claim that permits a channel effect.
 
@@ -110,7 +110,7 @@ The closed Pending Request requester set includes `automation`. A later Core-loc
 
 ## Notification Boundary
 
-An attention event identifies a current Core request and its responsible recipient, or a durable security notice and its recipient. A security notice remains eligible while outstanding, independently of its request state. Only that recipient's recorded answer acknowledges it; another actor's answer or withdrawal MUST NOT end it. It carries no new approval, answer, grant or execution authority. Request answer authority remains unchanged, and the request owner remains authoritative for request outcomes ([Security](security.md), [Security Program Rulings](../decisions/20261109-security_program_rulings.md)).
+An attention event identifies a current Core request and its responsible recipient, or a durable security notice and its recipient. A security notice remains eligible while outstanding, independently of its request state. Only that recipient's recorded answer acknowledges it; another actor's answer or withdrawal MUST NOT end it. It carries no new approval, answer, grant or execution authority. Request answer authority remains unchanged, and the request owner remains authoritative for request outcomes ([Security](security.md), [Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
 A delivery attempt records an external transport observation. A definite rejection before sending differs from an unknown send result. An unknown result MUST NOT imply a Core outcome or permit an automatic duplicate send. Restart preserves uncertainty when an attempt lacks a definite result. An explicit retry after a proved no-send failure requires current account binding, actor authority, source access, and destination audience checks.
 

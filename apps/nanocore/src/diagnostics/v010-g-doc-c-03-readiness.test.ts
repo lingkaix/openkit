@@ -7,7 +7,7 @@ import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDiagnosticsSnapshot } from './snapshot.js';
 
 /**
- * DOC-C-03. Readiness is launchability (docs/specs/20260703-agent_manifest_aep_resolution.md
+ * DOC-C-03. Readiness is launchability (legacy:docs/specs/20260703-agent_manifest_aep_resolution.md
  * Readiness States; docs/core/agent-supply.md). An omitted readiness field is not proof.
  * The deciding setup owner already blocks a manifest that declares unenforceable resources.
  * Catalog health stays unknown (docs/core/agent-supply.md readiness summary).

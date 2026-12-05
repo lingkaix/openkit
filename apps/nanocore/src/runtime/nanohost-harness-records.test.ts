@@ -2495,7 +2495,7 @@ describe('private NanoHost Harness records', () => {
           )
         ).toEqual({ nextSequence: 1, operationState: 'settled' });
 
-        // docs/specs/20261019-durable_execution_and_control_store.md:301-305 requires receipt retention and blocked dispatch.
+        // legacy:docs/specs/20261019-durable_execution_and_control_store.md requires receipt retention and blocked dispatch.
         // Enqueue still accepts settled state without clearing its receipt (nanohost-harness-records.ts:877-905).
         expect(
           await queueNanoHostHarnessOperation(coreDb, {

@@ -56,7 +56,7 @@ import {
  *
  * Contract: Enrollment And One-Time Delivery — prove named slot write, return
  * only redacted metadata, fail closed when the sink write is unproved
- * (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  */
 
 const OWNER_SESSION_HEADER = 'x-openkit-test-owner-session';

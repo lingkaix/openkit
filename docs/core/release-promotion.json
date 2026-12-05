@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "kind": "openkit-release-promotion/v1",
+  "owner": "legacy:docs/specs/20260829-release_management.md",
+  "stablePromotion": {
+    "workflowPath": ".github/workflows/ci.yml",
+    "requiredJobs": [
+      "Publish app image",
+      "Publish worker-common image",
+      "Publish worker-runtimes image",
+      "Publish GitHub Release",
+      "Verify published release",
+      "Smoke App native (linux/amd64)",
+      "Smoke App native (linux/arm64)"
+    ],
+    "productionAuthorizationFormat": "<stable-tag>@<source-commit-sha>",
+    "prereleaseOnlyDefault": true,
+    "assignsPublishedIndexesWithoutRebuild": true,
+    "copiesSourceAttachmentsUnchanged": true,
+    "stableImageTags": ["<stable-tag>", "<stable-tag-without-v>", "latest"]
+  }
+}

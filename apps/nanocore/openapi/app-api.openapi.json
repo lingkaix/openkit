@@ -169615,7 +169615,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260715-multi_user_workspace_system.md"
+                      "const": "legacy:docs/specs/20260715-multi_user_workspace_system.md"
                     },
                     "target": {
                       "type": "object",
@@ -169780,7 +169780,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260715-multi_user_workspace_system.md"
+                          "const": "legacy:docs/specs/20260715-multi_user_workspace_system.md"
                         },
                         "target": {
                           "type": "object",
@@ -169835,7 +169835,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260715-multi_user_workspace_system.md"
+                      "const": "legacy:docs/specs/20260715-multi_user_workspace_system.md"
                     },
                     "target": {
                       "type": "object",
@@ -170016,7 +170016,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260715-multi_user_workspace_system.md"
+                          "const": "legacy:docs/specs/20260715-multi_user_workspace_system.md"
                         },
                         "target": {
                           "type": "object",
@@ -170066,7 +170066,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260703-durable_scheduler_design.md"
+                      "const": "legacy:docs/specs/20260703-durable_scheduler_design.md"
                     },
                     "target": {
                       "type": "object",
@@ -170260,7 +170260,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260703-durable_scheduler_design.md"
+                          "const": "legacy:docs/specs/20260703-durable_scheduler_design.md"
                         },
                         "target": {
                           "type": "object",
@@ -170337,7 +170337,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                      "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                     },
                     "target": {
                       "type": "object",
@@ -170543,7 +170543,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                          "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                         },
                         "target": {
                           "type": "object",
@@ -170613,7 +170613,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                      "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                     },
                     "target": {
                       "type": "object",
@@ -170786,7 +170786,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                          "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                         },
                         "target": {
                           "type": "object",
@@ -170851,7 +170851,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                      "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                     },
                     "target": {
                       "type": "object",
@@ -171024,7 +171024,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260802-nanohost_runtime_and_transport.md"
+                          "const": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md"
                         },
                         "target": {
                           "type": "object",
@@ -171079,7 +171079,7 @@
                     },
                     "sourceOwner": {
                       "type": "string",
-                      "const": "docs/specs/20260910-persistent_worker_volumes.md"
+                      "const": "legacy:docs/specs/20260910-persistent_worker_volumes.md"
                     },
                     "target": {
                       "type": "object",
@@ -171253,7 +171253,7 @@
                         },
                         "sourceOwner": {
                           "type": "string",
-                          "const": "docs/specs/20260910-persistent_worker_volumes.md"
+                          "const": "legacy:docs/specs/20260910-persistent_worker_volumes.md"
                         },
                         "target": {
                           "type": "object",

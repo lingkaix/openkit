@@ -11,7 +11,7 @@ import { CoreClientProvider, getDefaultCoreClient } from './core-client';
  * React Router owns routing; the CoreClient is provided via context. UI-only
  * state lives in Zustand stores (see `app/theme-store.ts`) and is never
  * duplicated here. This boundary is fixed by
- * docs/specs/20260710-web_ui_rebuild_stack.md.
+ * legacy:docs/specs/20260710-web_ui_rebuild_stack.md.
  */
 function createQueryClient(): QueryClient {
   return new QueryClient({ defaultOptions: { queries: { staleTime: 5_000, retry: 1 } } });

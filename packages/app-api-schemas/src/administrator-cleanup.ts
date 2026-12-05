@@ -36,13 +36,13 @@ export type AdministratorCleanupSource = z.infer<typeof AdministratorCleanupSour
 
 /** Governing record owner for each source; these paths confer no mutation authority. */
 export const ADMINISTRATOR_CLEANUP_SOURCE_OWNERS = {
-  'workspace-deletion': 'docs/specs/20260715-multi_user_workspace_system.md',
-  'workspace-registry': 'docs/specs/20260715-multi_user_workspace_system.md',
-  'execution-attempt': 'docs/specs/20260703-durable_scheduler_design.md',
-  'backend-session': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'agent-session-binding': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'sandbox-runtime': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'worker-storage': 'docs/specs/20260910-persistent_worker_volumes.md',
+  'workspace-deletion': 'legacy:docs/specs/20260715-multi_user_workspace_system.md',
+  'workspace-registry': 'legacy:docs/specs/20260715-multi_user_workspace_system.md',
+  'execution-attempt': 'legacy:docs/specs/20260703-durable_scheduler_design.md',
+  'backend-session': 'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'agent-session-binding': 'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'sandbox-runtime': 'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'worker-storage': 'legacy:docs/specs/20260910-persistent_worker_volumes.md',
 } as const;
 
 const opaqueId = z.string().min(1);

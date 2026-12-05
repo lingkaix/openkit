@@ -74,13 +74,13 @@ The operation attached to each field follows its natural owner: a scalar prefere
 
 `Thread` is one durable narrative for related work with exactly one immutable owner: a Workspace or the CoreServer. Workspace ownership remains the default. The general Server owner kind is `server`; it is not specific to an internal role. A Server-owned Thread has no Workspace anchor. Its Turns and Items inherit the Server owner. Both owners use one record family; an explicit discriminator identifies the immutable owner.
 
-A conversational Thread is addressed to exactly one conversational counterpart. In Chat Mode that counterpart is the Core Assistant. Its private Timeline and later Workspace-shared conversations retain distinct audiences ([decision](../decisions/20261015-shared_conversation_and_single_agent_threads.md)). A worker-execution Thread has no conversational counterpart: it is classified by its execution purpose and remains reachable through lineage and reference Items rather than being presented as an addressed conversation.
+A conversational Thread is addressed to exactly one conversational counterpart. In Chat Mode that counterpart is the Core Assistant. Its private Timeline and later Workspace-shared conversations retain distinct audiences ([decision](legacy:docs/decisions/20261015-shared_conversation_and_single_agent_threads.md)). A worker-execution Thread has no conversational counterpart: it is classified by its execution purpose and remains reachable through lineage and reference Items rather than being presented as an addressed conversation.
 
 A Thread has a durable visibility classification independent of its Workspace placement; Policy resolves the actual audience from current identity and membership. Personal conversation is private to its initiating user by default; Task and Goal work is Workspace-shared. Policy owns source and recipient eligibility, including private conversation inside a shared Workspace. Sharing publishes explicitly selected material through that owner and never implicitly changes prior history or grants execution authority.
 
 Server-owned Threads are visible only under current Server administration authority. Workspace membership grants no access to them. A reference between owners supplies lineage, not authority or an implicit copy of history.
 
-A Thread groups sequential Turns, Items, Artifacts, Approvals, and Agent activity over time. It may involve different Agents and historical AgentSessions across those sequential Turns, but it has at most one current AgentSession and one Turn in flight. Parallel work uses parallel Threads rather than parallel Turns in one Thread ([decision](../decisions/20260924-one_active_turn_per_thread_reason.md)).
+A Thread groups sequential Turns, Items, Artifacts, Approvals, and Agent activity over time. It may involve different Agents and historical AgentSessions across those sequential Turns, but it has at most one current AgentSession and one Turn in flight. Parallel work uses parallel Threads rather than parallel Turns in one Thread ([decision](legacy:docs/decisions/20260924-one_active_turn_per_thread_reason.md)).
 
 A Thread carries `threadSource` and optional `parentThreadId`. `threadSource` identifies whether the Thread originated as a user conversation, worker execution, or another accepted execution class. `parentThreadId` preserves causal Thread lineage without moving or copying history. New Threads use the closed `conversation` or `worker` source classification. A retained record with no exact recorded inception classification keeps an absent source rather than a guessed role; it grants no execution authority. These fields are fixed when the Thread is created; a missing or inaccessible parent leaves lineage unresolved and MUST NOT authorize access, execution, or mutation.
 
@@ -132,7 +132,7 @@ Artifact identity and lineage are anchored by item-backed artifact references. B
 
 ### ApprovalRequest
 
-`ApprovalRequest` is a human authorization decision that a governed effect needs before it executes. It covers permission, safety, budget, credential use, an irreversible operation, or an external side effect. It holds back that effect, not the Turn that raised it ([decision](../decisions/20260930-pending_tool_calls.md)).
+`ApprovalRequest` is a human authorization decision that a governed effect needs before it executes. It covers permission, safety, budget, credential use, an irreversible operation, or an external side effect. It holds back that effect, not the Turn that raised it ([decision](legacy:docs/decisions/20260930-pending_tool_calls.md)).
 
 ApprovalRequest does not represent ordinary questions or choices. Human-attention mechanics and concrete item-backed materialization belong to the Work Model and Protocol.
 

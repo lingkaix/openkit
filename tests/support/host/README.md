@@ -8,7 +8,7 @@ From the repository root, run `pnpm host:provision a1`, `pnpm host:assert a1`, `
 
 - `provision.sh` and `assert.sh` are streamed whole; each `remote` branch precedes any sibling source and depends on no sibling file.
 - `tests/host-manifest.test.mjs` owns manifest, provisioning, assertion, and streamed-payload checks; `tests/host-manifest-runtime.test.mjs` owns bring-up and teardown lifecycle checks; `fixture-runner.mjs` owns shared fixture execution.
-- Every named host-harness predicate row requires a positive observation bound to its subject; absence of an error alone is never PASS. Generic oracle authority remains with root [`AGENTS.md`](../../../AGENTS.md) V-4, the [test-author role](../../../docs/roles/test-author.md), and the [Test Strategy](../../../docs/specs/20260529-test_strategy.md).
+- Every named host-harness predicate row requires a positive observation bound to its subject; absence of an error alone is never PASS. Generic oracle authority remains with root [`AGENTS.md`](../../../AGENTS.md) V-4, the [test-author role](../../../docs/roles/test-author.md), and the [Test Strategy](legacy:docs/specs/20260529-test_strategy.md).
 
 `apps/nanohost/deploy/host-manifest.json` is the sole schema-version-2 profile projection for Linux amd64 and arm64. It declares capability predicates rather than a promoted kernel release, exact Docker output, Git package version, or slirp digest. `provision.sh` only provisions the existing harness-owned Node symlink after its source identity matches; Node is not a packaged-NanoHost prerequisite. The `ssh-alias.sh` validator remains shared by the four host commands.
 

@@ -13,9 +13,9 @@ Thank you for your interest in contributing. This document is the human-facing w
 
 ## Security Reports And Embargoes
 
-Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path. [Development Security](docs/specs/20261109-development_security.md#disclosure-process) owns intake and disclosure.
+Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path. [Development Security](legacy:docs/specs/20261109-development_security.md#disclosure-process) owns intake and disclosure.
 
-A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork ([review gate](docs/specs/20261109-development_security.md#contributors-and-instance-pull-requests)).
+A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork ([review gate](legacy:docs/specs/20261109-development_security.md#contributors-and-instance-pull-requests)).
 
 ## Development Philosophy
 
@@ -274,7 +274,7 @@ For local documentation roles:
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](docs/specs/20260529-test_strategy.md).
+1. Start with [AGENTS.md](AGENTS.md), this contribution guide, [Toolchain](docs/toolchain.md), and [Test Strategy](legacy:docs/specs/20260529-test_strategy.md).
 2. When the branch touches NanoCore, read [NanoCore execution rules](apps/nanocore/AGENTS.md) and the nearest app or package guide before editing.
 3. Use the pre-commit checklist, local validation workflow, pull-request checklist, and review rules in this guide as the execution projection; do not treat generated coordination state as repository authority.
 

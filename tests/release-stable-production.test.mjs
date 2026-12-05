@@ -12,8 +12,7 @@ import { createReleaseManifest } from '../scripts/release-record.mjs';
 /**
  * Independent oracle for #225 production no-build stable promotion.
  *
- * Expected values come from docs/specs/20260829-release_management.md "Bounded
- * Synthetic Stable Rehearsal" and "Publication Authorization": a stable promotion
+ * Expected values come from docs/core/release-promotion.json: a stable promotion
  * assigns the already published source indexes and copies the source attachments
  * unchanged, production admission needs the exact engineer prerequisite for the
  * exact tag and source commit, and the prerelease-only default still refuses.
@@ -21,6 +20,9 @@ import { createReleaseManifest } from '../scripts/release-record.mjs';
  * observation, so a refusal is attributable to the mutation.
  */
 
+const releasePromotion = JSON.parse(
+  readFileSync(new URL('../docs/core/release-promotion.json', import.meta.url), 'utf8')
+);
 const catalog = JSON.parse(
   readFileSync(new URL('../containers/images.json', import.meta.url), 'utf8')
 );
@@ -28,15 +30,7 @@ const releaseImageIds = catalog.images.filter((image) => image.release).map((ima
 const sha = 'a'.repeat(40);
 const otherSha = 'e'.repeat(40);
 const sourceRun = 7_100_042;
-const requiredJobs = [
-  'Publish app image',
-  'Publish worker-common image',
-  'Publish worker-runtimes image',
-  'Publish GitHub Release',
-  'Verify published release',
-  'Smoke App native (linux/amd64)',
-  'Smoke App native (linux/arm64)',
-];
+const requiredJobs = releasePromotion.stablePromotion.requiredJobs;
 /** Every refusal in this module is prefixed with its owner name. */
 const refusal = /Release Management/u;
 const hex = (seed) => createHash('sha256').update(seed).digest('hex');

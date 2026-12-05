@@ -1,6 +1,6 @@
 # OpenKit Skills
 
-OpenKit distributes one independently installable [openkit-ops Skill](openkit-ops/SKILL.md) for installation, configuration, upgrade, diagnosis, recovery and the generated administrator CLI under [Agent Operator Skill](../docs/specs/20260910-agent_operator_skill.md). Ordinary product work uses [remote MCP](../docs/specs/20261002-remote_mcp_interface.md) guide, search, describe and call or Web. The former user-facing package is absent; no fallback, alias or separate CLI package is shipped.
+OpenKit distributes one independently installable [openkit-ops Skill](openkit-ops/SKILL.md) for installation, configuration, upgrade, diagnosis, recovery and the generated administrator CLI under [Agent Operator Skill](legacy:docs/specs/20260910-agent_operator_skill.md). Ordinary product work uses [remote MCP](legacy:docs/specs/20261002-remote_mcp_interface.md) guide, search, describe and call or Web. The former user-facing package is absent; no fallback, alias or separate CLI package is shipped.
 
 The three curated catalog sources are [Anthropic Skills](https://github.com/anthropics/skills), [OpenAI Skills](https://github.com/openai/skills), and [this repository's Skills folder](https://github.com/lingkaix/openkit/tree/main/skills). Users choose which Skill to load, use or update through the ordinary catalog. Recommendations and App releases do not install or refresh Skills automatically. Custom sources remain supported. OpenKit provides no generic Skill-authoring service.
 

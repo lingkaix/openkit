@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Engineering Glossary
 
-This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md. The decision and its reason are recorded in [a decision record](decisions/20260923-engineering_vocabulary_and_writer.md).
+This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md. The decision and its reason are recorded in [a decision record](legacy:docs/decisions/20260923-engineering_vocabulary_and_writer.md).
 
 ## Scope
 
@@ -60,8 +60,8 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 
 | Term | Definition | Scope | Owner |
 | --- | --- | --- | --- |
-| Intent Revision | One append-only entry in a change plan that records the requested outcome, non-negotiables, acceptance, and effect boundary with its source; a change of any of them appends a new revision. Change plans written before 2026-09-24 call it Intent Epoch. | Change plans | docs/changes/AGENTS.md (transitional) |
-| Checkpoint | The rewritable part of a change plan that holds current facts, method, and the next action. | Change plans | docs/changes/AGENTS.md (transitional) |
+| Intent Revision | One append-only entry in a change plan that records the requested outcome, non-negotiables, acceptance, and effect boundary with its source; a change of any of them appends a new revision. Change plans written before 2026-09-24 call it Intent Epoch. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
+| Checkpoint | The rewritable part of a change plan that holds current facts, method, and the next action. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
 | Material work | Work whose consequence, uncertainty, irreversibility, or coordination need makes it follow change execution governance. | All work | Root AGENTS.md |
 | Safety Kernel | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
 | Effect domain | A kind of external effect, such as Core storage or a container runtime, owned by one component. | Verification, architecture | Root AGENTS.md (Terms) |
@@ -72,11 +72,11 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 | Capability tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
 | Bounded task contract | The dispatch a primary writes for a fast-tier delegate: inputs, writable paths, completion check, prohibitions, and return shape. | Agent coordination | Root AGENTS.md (P-9) |
 | Context budget | The part of its context window a primary spends; a side task whose detail the main line does not need is delegated so that only its conclusion and evidence pointers return. | Agent coordination | Root AGENTS.md (P-4) |
-| Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, docs/specs/20260719-verification_calibration.md |
-| Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | Root AGENTS.md (DM-10); docs/specs/20260719-verification_calibration.md |
+| Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
+| Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | Root AGENTS.md (DM-10); legacy:docs/specs/20260719-verification_calibration.md |
 | Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |
-| Specification kind | One of concept, boundary, mechanism, topology, or process. | Specifications | docs/specs/AGENTS.md (transitional) |
-| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | docs/specs/20260529-l6_story_acceptance.md |
+| Specification kind | One of concept, boundary, mechanism, topology, or process. | Specifications | legacy:docs/specs/AGENTS.md (transitional) |
+| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | legacy:docs/specs/20260529-l6_story_acceptance.md |
 
 ### Overloaded Words
 

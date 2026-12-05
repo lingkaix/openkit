@@ -11,11 +11,6 @@ const SECTIONS = [
   { title: 'Role Contracts', types: ['role'] },
   { title: 'Intent', types: ['intent'] },
   { title: 'Core Model', types: ['core'] },
-  { title: 'Specifications', types: ['spec'] },
-  {
-    pointer: 'Change plans are not indexed. List `docs/changes/` to see them.',
-    title: 'Change Plans',
-  },
   {
     pointer:
       'Decision records are not indexed. Owners link them; list `docs/decisions/` to see them.',
@@ -32,10 +27,9 @@ const SECTIONS = [
  * Generates the documentation index content for the committed corpus.
  *
  * The index is a generated projection defined by root `AGENTS.md` section DM:
- * every classified document except local guides, the index itself, change
- * records, and decision records, grouped by type, one deterministic line per
- * document. Change plans and decision records are pointed at their directories
- * rather than enumerated.
+ * every classified document except local guides, the index itself, and decision
+ * records, grouped by type, one deterministic line per document. Decision records
+ * are pointed at their directory rather than enumerated.
  *
  * @param {string} repoRoot Repository root.
  * @returns {string} Complete `docs/INDEX.md` content.
@@ -67,30 +61,6 @@ export function generateDocIndex(repoRoot) {
 
     lines.push('', `## ${section.title}`, '');
 
-    if (section.types.includes('spec')) {
-      const groups = new Map();
-      for (const entry of entries) {
-        const metadata = parseFrontmatter(readFileSync(join(repoRoot, entry.path), 'utf8'));
-        if (metadata.kind === 'invalid') {
-          throw new Error(`${entry.path}: ${metadata.errors.join(' ')}`);
-        }
-        const aspect = metadata.fields.aspect;
-        if (typeof aspect !== 'string' || !aspect) {
-          throw new Error(`${entry.path}: aspect is required for index grouping.`);
-        }
-        if (!groups.has(aspect)) groups.set(aspect, []);
-        groups.get(aspect).push(entry);
-      }
-      for (const aspect of [...groups.keys()].sort()) {
-        lines.push(`### ${aspect}`, '');
-        for (const entry of groups.get(aspect)) {
-          lines.push(formatEntry(repoRoot, entry));
-        }
-        lines.push('');
-      }
-      continue;
-    }
-
     for (const entry of entries) {
       lines.push(formatEntry(repoRoot, entry));
     }
@@ -117,14 +87,6 @@ function formatEntry(repoRoot, entry) {
   }
 
   const { bodyOffset, fields } = metadata;
-
-  if (entry.type === 'spec') {
-    const status = fields.status ?? 'unknown';
-    const implementation = fields.implementation;
-    const state = implementation ? `${status}, ${implementation}` : status;
-
-    return `- \`${entry.path}\` — ${state} — ${summarize(content, bodyOffset, true)}`;
-  }
 
   if (entry.type === 'audit' || entry.type === 'cookbook') {
     return `- \`${entry.path}\` — ${title(content)}`;
@@ -158,14 +120,13 @@ function title(content) {
 /**
  * Extracts one short summary line from document content.
  *
- * Specifications prefer the first sentence of their Owns section; other
- * documents use the first content line after the metadata block. The metadata
+ * Documents use the first content line after the metadata block. The metadata
  * is skipped by the body offset `scripts/lib/doc-fields.mjs` reports, so the
  * generator holds no notion of what a metadata line looks like.
  *
  * @param {string} content Markdown content.
  * @param {number} bodyOffset Character offset of the content after the metadata.
- * @param {boolean} preferOwns Whether to prefer the Owns section.
+ * @param {boolean} preferOwns Whether to prefer the Owns section in legacy input.
  * @returns {string} Plain summary text.
  */
 function summarize(content, bodyOffset, preferOwns) {

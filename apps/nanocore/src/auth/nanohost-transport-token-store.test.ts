@@ -25,7 +25,7 @@ function insertActiveIdentity(nanoHost: ReturnType<typeof openNanoHostTestOwner>
  *
  * Contract: NanoCore stores only a hash plus non-secret Token metadata, and
  * issue/verify/rotate/revoke must not leak raw `okt_` secrets into durable rows
- * or redacted records (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * or redacted records (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  *
  * The test submits through an admitted Native owner and reads the retained rows after reopen.
  */

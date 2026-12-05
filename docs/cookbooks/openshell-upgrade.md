@@ -1,6 +1,6 @@
 # OpenShell Upgrade
 
-Use this cookbook to evaluate and adopt one newer official OpenShell release for NanoHost. The owning contract is `docs/specs/20260802-nanohost_runtime_and_transport.md`. This workflow trusts the official release's matched SDK, Gateway, and Supervisor; it verifies the release identity and OpenKit's integration with those components.
+Use this cookbook to evaluate and adopt one newer official OpenShell release for NanoHost. The owning contract is `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`. This workflow trusts the official release's matched SDK, Gateway, and Supervisor; it verifies the release identity and OpenKit's integration with those components.
 
 This is not an automatic updater or a multi-version compatibility program. OpenKit supports one qualified OpenShell release at a time.
 

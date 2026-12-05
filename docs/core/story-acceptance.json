@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "kind": "openkit-story-acceptance/v1",
+  "owner": "AGENTS.md#V",
+  "requiredSections": [
+    "Intent",
+    "Starting World",
+    "Outcome Predicates",
+    "Perturbations",
+    "Integrity Invariants",
+    "Failure Triage Notes"
+  ],
+  "optionalSections": [
+    "Setup",
+    "Required Opt-in Environment Variables",
+    "Evidence To Collect",
+    "Cleanup"
+  ]
+}

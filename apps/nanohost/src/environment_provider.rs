@@ -1,6 +1,6 @@
 //! NanoHost realization of the three Environment Provider Contract operations.
 //!
-//! See docs/specs/20261020-compute_neutrality_target.md, Environment Provider
+//! See legacy:docs/specs/20261020-compute_neutrality_target.md, Environment Provider
 //! Contract. These are process-local operations on already admitted orders. The
 //! current Host session still carries provision and carrier orders separately.
 

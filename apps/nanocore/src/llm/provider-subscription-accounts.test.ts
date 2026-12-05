@@ -5631,7 +5631,7 @@ describe('subscription refresh inference ownership', () => {
       });
       const oauth = requireProviderOAuth(handle, pair);
       if (subscriptionProviderId === 'xai' && row === '11') {
-        // Known limit: stock xAI loses code origin; see the waiver in docs/specs/20260721-provider_subscription_accounts.md.
+        // Known limit: stock xAI loses code origin; see the waiver in legacy:docs/specs/20260721-provider_subscription_accounts.md.
         const current = await handle.credentials.read(subscriptionProviderId);
         await expect(
           oauth.refresh(current as OAuthCredential, new AbortController().signal)

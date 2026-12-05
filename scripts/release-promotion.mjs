@@ -29,15 +29,18 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const requireFact = (value, message) => {
   if (!value) throw Error(`Release Management: stable promotion refused: ${message}`);
 };
-const requiredJobs = [
-  'Publish app image',
-  'Publish worker-common image',
-  'Publish worker-runtimes image',
-  'Publish GitHub Release',
-  'Verify published release',
-  'Smoke App native (linux/amd64)',
-  'Smoke App native (linux/arm64)',
-];
+const releasePromotionContract = JSON.parse(
+  readFileSync(new URL('../docs/core/release-promotion.json', import.meta.url), 'utf8')
+);
+if (
+  releasePromotionContract.schemaVersion !== 1 ||
+  releasePromotionContract.kind !== 'openkit-release-promotion/v1' ||
+  typeof releasePromotionContract.owner !== 'string' ||
+  !Array.isArray(releasePromotionContract.stablePromotion?.requiredJobs)
+) {
+  throw new Error('docs/core/release-promotion.json is not an owned release-promotion contract.');
+}
+const requiredJobs = releasePromotionContract.stablePromotion.requiredJobs;
 
 /** Names remain the source prerelease identities: renaming an inner archive would change its bytes. */
 export function promotionAssets(sourceTag) {

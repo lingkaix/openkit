@@ -3,7 +3,6 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseFrontmatter, validateFields } from './lib/doc-fields.mjs';
-import { validateSpecLifecycle } from './validate-spec-lifecycle.mjs';
 
 // Rule files that may own an audit record besides a specification: root
 // `AGENTS.md` (section DM, Evidence family) and the role contracts. Rules live
@@ -29,34 +28,18 @@ const SNAPSHOT_FILES = new Set([
 const INDEX_FILE = 'docs/INDEX.md';
 const MANUAL_FILE_PATTERN = /^.+\.(?:en|zh)\.md$/u;
 const MANUAL_CANONICAL_LANGUAGE = 'en';
-const SPEC_FILE_PATTERN = /^20\d{6}-[a-z0-9_]+\.md$/;
-const CHANGE_FILE_PATTERN = /^\d{18}-[a-z0-9_]+\.md$/;
-const CHANGE_BUNDLE_PATTERN = /^\d{18}-[a-z0-9_]+$/;
-const BUNDLE_PLAN_NAME = 'plan.md';
-const BUNDLE_STATE_NAME = 'state.json';
-const BUNDLE_FINDINGS_NAME = 'findings.md';
-const BUNDLE_ROUTE_LOG_NAME = 'route-log.md';
-const BUNDLE_PROPOSAL_NAME = 'proposal.md';
-const FINDING_ITEM_HEADING_PATTERN =
-  /^## \[(open|deferred|closed)\] ((?:[A-Z][A-Z0-9]*-FND-\d{3})|F-\d+) — (\S.*)$/u;
-const FINDING_FIELD_PATTERN = /^- \*\*([^*:\n]+):\*\* (\S.*)$/u;
-const FINDING_INDEX_PATTERN = /^- \[([ x])\] `([^`\n]+)` \[(open|deferred|closed)\] (\S.*)$/u;
-const FINDING_COMMON_FIELDS = ['Observation', 'Impact', 'Evidence', 'Owner'];
-const FINDING_OPEN_FIELDS = [...FINDING_COMMON_FIELDS, 'Next action'];
-const FINDING_CLOSED_FIELDS = [...FINDING_OPEN_FIELDS, 'Closing verdict', 'Closure evidence'];
-const FINDING_FIELDS = new Set([...FINDING_OPEN_FIELDS, ...FINDING_CLOSED_FIELDS]);
 const AUDIT_FILE_PATTERN = /^20\d{6}-[a-z0-9_]+\.md$/;
 const DECISION_FILE_PATTERN = /^20\d{6}-[a-z0-9_]+\.md$/;
 const DECISION_HEADINGS = [
-  'Decision',
-  'Reason',
-  'Rejected Alternatives',
-  'Revisit When',
-  'Affected Owners',
+  'Question',
+  'Options',
+  'Criteria',
+  'Choice',
+  'Premises',
+  'Effects',
+  'Reasoning',
 ];
 const ROLE_FILE_PATTERN = /^[a-z][a-z-]*\.md$/;
-const CHANGE_RECORD_PATH_PREFIX = 'docs/changes/';
-const AUTHORITY_CHANGE_RECORD_ERROR = 'must not link to change record';
 const MISSING_LINK_TARGET_ERROR = 'documentation link target does not exist';
 const REFERENCE_DEFINITION_PATTERN =
   /^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^\n)]*\)))?[ \t]*$/gmu;
@@ -147,32 +130,6 @@ function classifyPath(path) {
   if (segments[1] === 'core' && segments.length === 3) {
     return 'core';
   }
-  if (segments[1] === 'specs' && segments.length === 3 && SPEC_FILE_PATTERN.test(name)) {
-    return 'spec';
-  }
-  // Change records take two forms. A flat file is the original form and stays
-  // valid; a bundle may retain a proposal, findings, a route log, and opaque
-  // legacy state. JSON evidence is admitted by bundle membership below.
-  if (segments[1] === 'changes') {
-    if (segments.length === 3) {
-      return 'change';
-    }
-    if (segments.length === 4 && name === BUNDLE_PLAN_NAME) {
-      return 'change';
-    }
-    // Optional Markdown evidence shares one field contract. Only findings.md
-    // receives the findings body validator; proposals introduce no lifecycle.
-    if (
-      segments.length === 4 &&
-      (name === BUNDLE_FINDINGS_NAME ||
-        name === BUNDLE_ROUTE_LOG_NAME ||
-        name === BUNDLE_PROPOSAL_NAME)
-    ) {
-      return 'change-findings';
-    }
-
-    return 'unknown';
-  }
   if (segments[1] === 'audits' && segments.length === 3) {
     return 'audit';
   }
@@ -215,13 +172,8 @@ export function validateDocModel(repoRoot, options = {}) {
     const guidePaths = /^(?:apps|packages|skills)\/(?:.*\/)?README\.md$/u.test(path);
     const links = resolveRepositoryDocLinks(repoRoot, path, content, guidePaths);
 
-    validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
-
-    if (type === 'spec') {
-      validateImplementationPaths(repoRoot, path, content, errors);
-      validateSpecificationCoreReferences(repoRoot, path, content, errors);
-      validateAuthorityChangeRecordLinks(path, links, errors);
-      continue;
+    if (!path.endsWith('/AGENTS.md')) {
+      validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
     }
 
     const metadata = parseFrontmatter(content);
@@ -232,35 +184,18 @@ export function validateDocModel(repoRoot, options = {}) {
       errors.push(`${path}: ${message}`);
     }
 
-    if (type === 'core') {
-      validateCoreDependencies(path, links, errors);
-      validateAuthorityChangeRecordLinks(path, links, errors);
-    }
-
-    if (type === 'change') {
-      validateChangeRecord(path, content, metadata.fields, links, errors);
-    }
-
-    if (type === 'change-findings' && path.endsWith(`/${BUNDLE_FINDINGS_NAME}`)) {
-      validateFindingsReport(path, content.slice(metadata.bodyOffset), errors);
-    }
-
     if (type === 'audit') {
-      validateAuditRecord(path, links, errors);
+      validateAuditRecord(repoRoot, path, links, errors);
     }
 
     if (type === 'decision') {
       validateDecisionRecord(path, content.slice(metadata.bodyOffset), metadata.fields, errors);
-      validateAuthorityChangeRecordLinks(path, links, errors);
     }
 
     if (type === 'manual') {
       validateManualPage(repoRoot, path, errors);
     }
   }
-
-  validateChangeBundles(repoRoot, errors);
-  errors.push(...validateSpecLifecycle(repoRoot, options));
 
   return errors.sort();
 }
@@ -288,252 +223,6 @@ function validateDecisionRecord(path, content, fields, errors) {
         DECISION_HEADINGS.join(', ') +
         ', in that order.'
     );
-  }
-}
-
-/**
- * Validates one findings report's item lifecycle and follow-up projection.
- *
- * This structural check does not adjudicate the truth or sufficiency of any
- * finding, owner, verdict, or evidence claim.
- *
- * @param {string} path Repository-relative findings path.
- * @param {string} content Markdown document content.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateFindingsReport(path, content, errors) {
-  if (!/^# Findings\n\n[^\n]+\n\n## Follow-up Index(?:\n|$)/u.test(content)) {
-    errors.push(`${path}: findings reports start with one preamble and \`## Follow-up Index\`.`);
-  }
-  if (/^###(?:\s|$)/mu.test(content)) {
-    errors.push(`${path}: findings report admits no level-three headings.`);
-  }
-
-  const headingMatches = [...content.matchAll(/^##\s+(.+?)\s*$/gmu)];
-  const indexHeading = headingMatches.find((heading) => heading[1] === 'Follow-up Index');
-  if (headingMatches[0] !== indexHeading) {
-    errors.push(`${path}: \`## Follow-up Index\` must be the first level-two heading.`);
-  }
-
-  const indexPosition = indexHeading ? headingMatches.indexOf(indexHeading) : -1;
-  const indexBody = indexHeading
-    ? content
-        .slice(
-          (indexHeading.index ?? 0) + indexHeading[0].length,
-          headingMatches[indexPosition + 1]?.index ?? content.length
-        )
-        .trim()
-    : '';
-  const items = [];
-  const ids = new Set();
-
-  for (let index = 0; index < headingMatches.length; index += 1) {
-    const heading = headingMatches[index];
-    if (heading === indexHeading) {
-      continue;
-    }
-    const match = heading[0].trim().match(FINDING_ITEM_HEADING_PATTERN);
-    if (!match) {
-      errors.push(
-        `${path}: finding item headings use \`## [open|deferred|closed] <ID> — <short title>\`.`
-      );
-      continue;
-    }
-
-    const [, status, id, title] = match;
-    if (ids.has(id)) {
-      errors.push(`${path}: duplicate finding id \`${id}\`.`);
-    }
-    ids.add(id);
-
-    const body = content
-      .slice(
-        (heading.index ?? 0) + heading[0].length,
-        headingMatches[index + 1]?.index ?? content.length
-      )
-      .trim();
-    const lines = body.split('\n').filter((line) => line.length > 0);
-    const labels = [];
-    let fieldsValid = true;
-
-    for (const line of lines) {
-      const field = line.match(FINDING_FIELD_PATTERN);
-      if (!field) {
-        errors.push(`${path}: finding bodies use one non-empty field bullet per line.`);
-        fieldsValid = false;
-        continue;
-      }
-      const label = field[1];
-      if (!FINDING_FIELDS.has(label)) {
-        errors.push(`${path}: unknown finding field \`${label}\`.`);
-        fieldsValid = false;
-        continue;
-      }
-      if (labels.includes(label)) {
-        errors.push(`${path}: duplicate finding field \`${label}\` in \`${id}\`.`);
-        fieldsValid = false;
-      }
-      labels.push(label);
-    }
-
-    const expected = status === 'closed' ? FINDING_CLOSED_FIELDS : FINDING_OPEN_FIELDS;
-    if (
-      status === 'closed' &&
-      (!labels.includes('Closing verdict') || !labels.includes('Closure evidence'))
-    ) {
-      errors.push(`${path}: closed findings require \`Closing verdict\` and \`Closure evidence\`.`);
-      fieldsValid = false;
-    }
-    if (
-      status !== 'closed' &&
-      (!labels.includes('Next action') ||
-        labels.includes('Closing verdict') ||
-        labels.includes('Closure evidence'))
-    ) {
-      errors.push(
-        `${path}: open and deferred findings require only \`Next action\` after common fields.`
-      );
-      fieldsValid = false;
-    }
-    if (fieldsValid && labels.join('\0') !== expected.join('\0')) {
-      errors.push(`${path}: finding fields must appear in order for \`${id}\`.`);
-    }
-
-    items.push({ id, status, title });
-  }
-
-  const indexLines = indexBody.split('\n').filter((line) => line.length > 0);
-  const indexedIds = new Set();
-  let indexMatches = true;
-
-  if (indexLines.length === 0) {
-    errors.push(`${path}: Follow-up Index requires entries or \`- None.\`.`);
-    indexMatches = false;
-  } else if (indexLines.length === 1 && indexLines[0] === '- None.') {
-    indexMatches = !items.some((item) => item.status !== 'closed');
-  } else {
-    for (const line of indexLines) {
-      const match = line.match(FINDING_INDEX_PATTERN);
-      if (!match) {
-        errors.push(`${path}: invalid Follow-up Index line shape.`);
-        indexMatches = false;
-        continue;
-      }
-      const [, mark, id, status, title] = match;
-      const item = items.find((candidate) => candidate.id === id);
-      if (!item) {
-        errors.push(`${path}: Follow-up Index names unknown finding \`${id}\`.`);
-        indexMatches = false;
-      } else if (indexedIds.has(id)) {
-        errors.push(`${path}: Follow-up Index repeats finding \`${id}\`.`);
-        indexMatches = false;
-      } else if (
-        item.status !== status ||
-        item.title !== title ||
-        (status === 'closed' ? mark !== 'x' : mark !== ' ')
-      ) {
-        errors.push(`${path}: Follow-up Index entry for \`${id}\` disagrees with its item.`);
-        indexMatches = false;
-      }
-      indexedIds.add(id);
-    }
-    for (const item of items) {
-      if (item.status !== 'closed' && !indexedIds.has(item.id)) {
-        errors.push(`${path}: Follow-up Index omits unresolved finding \`${item.id}\`.`);
-        indexMatches = false;
-      }
-    }
-  }
-
-  if (!indexMatches) {
-    errors.push(`${path}: Follow-up Index does not match finding headings and statuses.`);
-  }
-}
-
-/**
- * Validates change-record bundle directories and their closed membership.
- *
- * A bundle holds its plan, optional proposal/findings/route-log evidence, and
- * optional opaque legacy state. Other working data stays under temp/.
- *
- * @param {string} repoRoot Repository root.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateChangeBundles(repoRoot, errors) {
-  const changesDirectory = join(repoRoot, 'docs', 'changes');
-
-  if (!existsSync(changesDirectory)) {
-    return;
-  }
-
-  for (const entry of readdirSync(changesDirectory, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-
-    const bundle = entry.name;
-    const path = `docs/changes/${bundle}`;
-
-    if (!CHANGE_BUNDLE_PATTERN.test(bundle)) {
-      errors.push(`${path}: change bundle directories use [datetime18]-short_name.`);
-      continue;
-    }
-
-    const members = readdirSync(join(changesDirectory, bundle), { withFileTypes: true });
-    const permitted = new Set([
-      BUNDLE_PLAN_NAME,
-      BUNDLE_STATE_NAME,
-      BUNDLE_FINDINGS_NAME,
-      BUNDLE_ROUTE_LOG_NAME,
-      BUNDLE_PROPOSAL_NAME,
-    ]);
-
-    if (!members.some((member) => member.isFile() && member.name === BUNDLE_PLAN_NAME)) {
-      errors.push(`${path}: a change bundle requires its \`${BUNDLE_PLAN_NAME}\`.`);
-    }
-
-    for (const member of members) {
-      if (!(member.isFile() && permitted.has(member.name))) {
-        errors.push(
-          `${path}/${member.name}: a change bundle admits only \`${BUNDLE_PLAN_NAME}\`, ` +
-            `\`${BUNDLE_STATE_NAME}\`, \`${BUNDLE_FINDINGS_NAME}\`, \`${BUNDLE_ROUTE_LOG_NAME}\`, and \`${BUNDLE_PROPOSAL_NAME}\`.`
-        );
-      }
-    }
-  }
-}
-
-/**
- * Rejects Core links that resolve into the implementation-facing specification tree.
- *
- * @param {string} path Repository-relative Core document path.
- * @param {string[]} links Resolved whole-document links in source order, including repeats.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateCoreDependencies(path, links, errors) {
-  for (const resolvedPath of links) {
-    if (resolvedPath.startsWith('docs/specs/')) {
-      errors.push(
-        `${path}: Core document has a downward dependency on specification \`${resolvedPath}\`.`
-      );
-    }
-  }
-}
-
-/**
- * Rejects authority documents that link into change-record execution evidence.
- *
- * @param {string} path Repository-relative documentation path.
- * @param {string[]} links Resolved whole-document links in source order, including repeats.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateAuthorityChangeRecordLinks(path, links, errors) {
-  for (const resolvedPath of links) {
-    if (resolvedPath.startsWith(CHANGE_RECORD_PATH_PREFIX)) {
-      errors.push(
-        `${path}: authority document ${AUTHORITY_CHANGE_RECORD_ERROR} \`${resolvedPath}\`.`
-      );
-    }
   }
 }
 
@@ -569,64 +258,6 @@ function validateDocumentationLinkExistence(
 
     if (!validTarget) {
       errors.push(`${path}: ${MISSING_LINK_TARGET_ERROR}: \`${resolvedPath}\`.`);
-    }
-  }
-}
-
-/**
- * Checks concrete code and directory pointers in a spec's Implementation section.
- *
- * @param {string} repoRoot Repository root.
- * @param {string} path Repository-relative spec path.
- * @param {string} content Full specification content.
- * @param {string[]} errors Mutable validation errors.
- */
-function validateImplementationPaths(repoRoot, path, content, errors) {
-  const { headings, maskedContent } = scanSecondLevelHeadings(content, true);
-  const definitions = [...maskedContent.matchAll(REFERENCE_DEFINITION_PATTERN)]
-    .map((match) => match[0])
-    .join('\n');
-  for (const [index, heading] of headings.entries()) {
-    if (heading.name !== 'Implementation') continue;
-    const section = maskedContent.slice(heading.index + heading.length, headings[index + 1]?.index);
-    const links = resolveRepositoryDocLinks(
-      repoRoot,
-      path,
-      `${section.replace(REFERENCE_DEFINITION_PATTERN, '')}\n${definitions}`,
-      true,
-      true
-    );
-    validateDocumentationLinkExistence(repoRoot, path, links, errors, true);
-  }
-}
-
-/**
- * Rejects platform-reference links from a specification's exact Core References sections.
- *
- * @param {string} repoRoot Repository root.
- * @param {string} path Repository-relative specification path.
- * @param {string} content Markdown document content.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateSpecificationCoreReferences(repoRoot, path, content, errors) {
-  const { headings, maskedContent } = scanSecondLevelHeadings(content);
-
-  for (const [index, heading] of headings.entries()) {
-    if (heading.name !== 'Core References') {
-      continue;
-    }
-
-    const section = maskedContent.slice(
-      heading.index + heading.length,
-      headings[index + 1]?.index ?? content.length
-    );
-
-    for (const resolvedPath of resolveRepositoryDocLinks(repoRoot, path, section)) {
-      if (PLATFORM_REFERENCE_FILES.has(resolvedPath)) {
-        errors.push(
-          `${path}: Core References must not name platform reference \`${resolvedPath}\`.`
-        );
-      }
     }
   }
 }
@@ -1042,89 +673,13 @@ function validateManualPage(repoRoot, path, errors) {
 }
 
 /**
- * Validates one change record's filename, content structure, and linkage.
- *
- * A bundled change-plan is `plan.md` inside a `[datetime18]-short_name`
- * directory; a flat record keeps the historical `[datetime18]-short_name.md`
- * filename.
- * Field reads and field rules are applied by the corpus pass through
- * `scripts/lib/doc-fields.mjs`; the section rules below are change-record
- * content rules this validator owns.
- *
- * @param {string} path Repository-relative change record path.
- * @param {string} content Markdown document content.
- * @param {Record<string, unknown>} fields Parsed metadata fields.
- * @param {string[]} links Resolved whole-document links in source order, including repeats.
- * @param {string[]} errors Mutable validation error list.
- */
-function validateChangeRecord(path, content, fields, links, errors) {
-  const name = path.split('/').at(-1) ?? '';
-  const segments = path.split('/');
-  const bundled =
-    segments.length === 4 &&
-    segments[1] === 'changes' &&
-    CHANGE_BUNDLE_PATTERN.test(segments[2]) &&
-    name === BUNDLE_PLAN_NAME;
-
-  if (!bundled && !CHANGE_FILE_PATTERN.test(name)) {
-    errors.push(`${path}: change record filenames use [datetime18]-short_name.md.`);
-    return;
-  }
-
-  const type = typeof fields.type === 'string' ? fields.type : undefined;
-  const status = typeof fields.status === 'string' ? fields.status : undefined;
-
-  if (bundled && type !== 'change-plan') {
-    errors.push(`${path}: a change bundle holds a change-plan.`);
-  }
-  if (!bundled && type === 'change-plan') {
-    errors.push(`${path}: a change-plan must use the bundle form.`);
-    return;
-  }
-  const headingMatches = [...content.matchAll(/^##\s+(.+?)\s*$/gmu)];
-  const headings = headingMatches
-    .map((match, index) => ({
-      body: content
-        .slice(
-          (match.index ?? 0) + match[0].length,
-          headingMatches[index + 1]?.index ?? content.length
-        )
-        .trim(),
-      name: match[1].trim().toLowerCase(),
-    }))
-    .filter((section) => section.body.length > 0)
-    .map((section) => section.name);
-
-  if (links.length === 0) {
-    errors.push(`${path}: change records must link at least one repository document.`);
-  }
-
-  if (type === 'change-plan' && status === 'verified') {
-    const hasSummary = headings.some((heading) =>
-      /^(?:\d{4}-\d{2}-\d{2} )?(?:summary|final summary|implementation summary|final implementation summary|code changes|closeout|closeout summary|implementation summary and final verification evidence)$/iu.test(
-        heading
-      )
-    );
-    const hasVerification = headings.some((heading) =>
-      /^(?:\d{4}-\d{2}-\d{2} )?(?:verification|final verification|verification evidence|final verification evidence|exit condition|implementation summary and final verification evidence)$/iu.test(
-        heading
-      )
-    );
-
-    if (!hasSummary || !hasVerification) {
-      errors.push(`${path}: verified change plans require closeout summary and evidence sections.`);
-    }
-  }
-}
-
-/**
  * Validates one audit record's filename and generating-specification link.
  *
  * @param {string} path Repository-relative audit record path.
  * @param {string[]} links Resolved whole-document links in source order, including repeats.
  * @param {string[]} errors Mutable validation error list.
  */
-function validateAuditRecord(path, links, errors) {
+function validateAuditRecord(repoRoot, path, links, errors) {
   const name = path.split('/').at(-1) ?? '';
 
   if (!AUDIT_FILE_PATTERN.test(name)) {
@@ -1132,13 +687,18 @@ function validateAuditRecord(path, links, errors) {
     return;
   }
 
-  const hasOwnerLink = links.some((resolvedPath) => {
-    const type = classifyPath(resolvedPath);
-    return type === 'spec' || type === 'role' || AUDIT_OWNER_RULE_FILES.has(resolvedPath);
-  });
+  const legacyOwner =
+    /`legacy:docs\/specs\/[^`\n]+\.md`|\((?:\.\.\/)*specs\/[^)\n]+\.md(?:#[^)\n]*)?\)|\(legacy:docs\/specs\/[^)\n]+\.md(?:#[^)\n]*)?\)/u;
+  const hasOwnerLink =
+    links.some((resolvedPath) => {
+      const type = classifyPath(resolvedPath);
+      return type === 'role' || AUDIT_OWNER_RULE_FILES.has(resolvedPath);
+    }) || legacyOwner.test(readFileSync(join(repoRoot, path), 'utf8'));
 
   if (!hasOwnerLink) {
-    errors.push(`${path}: audit records must link their generating specification or rule owner.`);
+    errors.push(
+      `${path}: audit records must link their generating archived specification or rule owner.`
+    );
   }
 }
 

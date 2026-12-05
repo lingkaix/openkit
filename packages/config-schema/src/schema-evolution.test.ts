@@ -160,7 +160,7 @@ describe('schema evolution record envelope', () => {
 
   it('keeps the required-feature registry aligned with the accepted spec table', () => {
     const spec = readFileSync(
-      new URL('../../../docs/specs/20260703-schema_evolution_record_envelope.md', import.meta.url),
+      new URL('legacy:docs/specs/20260703-schema_evolution_record_envelope.md', import.meta.url),
       'utf8'
     );
     const table = spec.slice(spec.indexOf('| Feature |'), spec.indexOf('## Extension Namespaces'));

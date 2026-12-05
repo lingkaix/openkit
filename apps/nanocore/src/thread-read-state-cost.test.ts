@@ -19,7 +19,7 @@ import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 // Dispatch acceptance: at most one complete history body traversal per receipt request.
 // Exact identities and refusal semantics: User-owned Read Receipts in
-// docs/specs/20260628-web_product_surface_projection.md.
+// legacy:docs/specs/20260628-web_product_surface_projection.md.
 const root = mkdtempSync(join(tmpdir(), 'receipt-cost-'));
 const coreDb = createTestCoreDb(root);
 const userId = ensureLocalUser(coreDb);

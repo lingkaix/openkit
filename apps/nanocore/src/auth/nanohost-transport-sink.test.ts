@@ -25,7 +25,7 @@ import {
  * Contract: Enrollment And One-Time Delivery writes the raw token exactly once
  * to the named slot plus non-secret companion metadata at mode `0600`, and
  * fails closed when the write is unproved
- * (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  *
  * Prefer fail-on-absence: imports `./nanohost-transport-sink.js` which must
  * exist as the NanoCore delivery surface matching the credential_slots

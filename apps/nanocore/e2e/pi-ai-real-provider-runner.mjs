@@ -7,7 +7,7 @@ import {
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
 
-// L3 ownership: docs/specs/20260529-test_strategy.md.
+// L3 ownership: legacy:docs/specs/20260529-test_strategy.md.
 const RESULT_FILE = 'pi-ai-real-provider-result.json';
 const LEAK_SCAN_FILE = 'pi-ai-real-provider-leak-scan.json';
 const BANNED_EVIDENCE_PATTERNS = [

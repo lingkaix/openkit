@@ -2,7 +2,7 @@
 
 Use this cookbook to prepare, authorize, publish, verify, and record one OpenKit product release.
 
-The owning contract is [`docs/specs/20260829-release_management.md`](../specs/20260829-release_management.md).
+The owning contract is [`legacy:docs/specs/20260829-release_management.md`](legacy:docs/specs/20260829-release_management.md).
 
 ## Current Release Posture
 
@@ -18,7 +18,7 @@ Use this procedure only for a release cycle that uses prereleases. Select the re
 
 ## Frozen Storage Release
 
-For the v0.2.0 reset, follow the [storage cutover gate](../specs/20260829-release_management.md#v020-storage-cutover). The prerelease deployment, story and promotion procedures in this cookbook describe the predecessor release process. Storage lands on main with green CI. v0.1.1 is publication-only. The hosts stay on their installed builds until the direct stable v0.2.0 reinstall. Main holds all releases until then. Any emergency fix for v0.1.1 starts on a branch from its tag.
+For the v0.2.0 reset, follow the [storage cutover gate](legacy:docs/specs/20260829-release_management.md#v020-storage-cutover). The prerelease deployment, story and promotion procedures in this cookbook describe the predecessor release process. Storage lands on main with green CI. v0.1.1 is publication-only. The hosts stay on their installed builds until the direct stable v0.2.0 reinstall. Main holds all releases until then. Any emergency fix for v0.1.1 starts on a branch from its tag.
 
 Before first reinstall, record both kernel fitness results, the NanoHost nonce file and transcript with restart read-back and release proof, the pinned external shape probes, current-authority restore/MOVE results, and a paired rollback rehearsal. Verify exact release provenance, image and archive digests. Record the fresh-root requirement and affected deployment scope. The in-platform helper refuses the 0.1.x to v0.2.0 transition.
 
@@ -41,7 +41,7 @@ Private workspace packages are not npm release assets, and their `package.json` 
 
 ## Direct Stable Path
 
-The [release specification](../specs/20260829-release_management.md#direct-stable-path) defines this path from v0.2.0.
+The [release specification](legacy:docs/specs/20260829-release_management.md#direct-stable-path) defines this path from v0.2.0.
 
 ### Prepare The Release
 
@@ -53,7 +53,7 @@ Use the complete main-push gate on C, or select `release-gate` or `full` on main
 
 Commit `release-notes/<tag>.md` and `release-notes/<tag>.manifest.json` in C. Native jobs push by digest and assemble an index under a candidate-only reference. Qualify each exact portable archive using the pin-derived Gateway and source-license inputs in the [scripts guide](../../scripts/README.md#release-inputs-and-verification). Fresh-host qualification retains the archive, profile and machine bindings, the hard host verdict and the resource recommendation. A `cannot-check` or `requirements-unmet` result refuses qualification. The contained verifier retains its host-check exemption. The host check and staging installer use Python 3.8 or later at `/usr/bin/python3`.
 
-For v0.2.0, retain the two exact-C fitness results from [Storage Cutover](../specs/20260829-release_management.md#v020-storage-cutover) and the reviewed fresh-install assessment before tagging. The assessment omits `previousAppImageId` and does not name a recovery value.
+For v0.2.0, retain the two exact-C fitness results from [Storage Cutover](legacy:docs/specs/20260829-release_management.md#v020-storage-cutover) and the reviewed fresh-install assessment before tagging. The assessment omits `previousAppImageId` and does not name a recovery value.
 
 ### Publication-Path Proof Before Tagging
 
@@ -79,7 +79,7 @@ Calculate `triage.decisionSha256` with `node scripts/release-coordinate.mjs --in
 
 Install the verified published release on a1 first. Run the golden path and exercise real use. Then deploy to dev. Deploy to a2 after a1 passes and dev is complete. The v0.2.0 storage reset alone proceeds dev → a1 → a2 so its first fresh-root boot occurs on dev. At each host’s cutover, stop writers and fence attempts before verifying the actually running predecessor and its matching cold archive. Follow the [serial reinstall procedure](persistent-live-acceptance.md#v020-storage-reinstall). A failed host check stops the dependent rollout. An S1 on a1 holds a2 and starts an immediate stable patch.
 
-Record the golden path, affected stories and Worker results against the verified published stable build. Include the stable tag, C, exact digest, host attribution, scope, verdict, classification, evidence alias and digest. Use the [catalog’s actor and judge rules](../specs/20260529-l6_story_acceptance.md) and the [Worker case procedures](#codex-pi-and-opencode-v2). Carry-forward includes the public receipt and retained-data checks. The v0.2.0 reset uses its separate authorization and host evidence.
+Record the golden path, affected stories and Worker results against the verified published stable build. Include the stable tag, C, exact digest, host attribution, scope, verdict, classification, evidence alias and digest. Use the [catalog’s actor and judge rules](legacy:docs/specs/20260529-l6_story_acceptance.md) and the [Worker case procedures](#codex-pi-and-opencode-v2). Carry-forward includes the public receipt and retained-data checks. The v0.2.0 reset uses its separate authorization and host evidence.
 
 ### Direct Stable Timing
 
@@ -113,7 +113,7 @@ WP4's rc.5 measurements project six to eight minutes with four admitted concurre
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-After the tag, follow the release cycle in [Catalog Stories](../specs/20260829-release_management.md#catalog-stories). The catalog stories are not a pre-tag gate, and a story run on an unpublished candidate is not release evidence. Run story 1 on the dedicated development machine from the public repository and published release assets. Keep any development checkout out of the Actor's installation flow. Use no disposable VM, and retain the installation as this machine's OpenKit deployment. Story 2 starts on the persistent deployment that carries an earlier published release's real data. Follow [Release Management's reset conditions](../specs/20260829-release_management.md#pre-stable-deployment-reset-and-protected-accounts) for a disclosed pre-stable reset. Use the [operator procedure](../../skills/openkit-ops/references/nanocore-operations.en.md#explicit-pre-stable-deployment-reset); the migration-free helper grant does not cover it. The [Release Exit Criterion](../specs/20260829-release_management.md#release-exit-criterion) owns pass, defect, rerun, and the release cycle. This cookbook does not copy the catalog. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](../decisions/20261014-pre_stable_data_continuity.md).
+After the tag, follow the release cycle in [Catalog Stories](legacy:docs/specs/20260829-release_management.md#catalog-stories). The catalog stories are not a pre-tag gate, and a story run on an unpublished candidate is not release evidence. Run story 1 on the dedicated development machine from the public repository and published release assets. Keep any development checkout out of the Actor's installation flow. Use no disposable VM, and retain the installation as this machine's OpenKit deployment. Story 2 starts on the persistent deployment that carries an earlier published release's real data. Follow [Release Management's reset conditions](legacy:docs/specs/20260829-release_management.md#pre-stable-deployment-reset-and-protected-accounts) for a disclosed pre-stable reset. Use the [operator procedure](../../skills/openkit-ops/references/nanocore-operations.en.md#explicit-pre-stable-deployment-reset); the migration-free helper grant does not cover it. The [Release Exit Criterion](legacy:docs/specs/20260829-release_management.md#release-exit-criterion) owns pass, defect, rerun, and the release cycle. This cookbook does not copy the catalog. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md).
 
 Declare a read-only GitHub issue with an independently checkable title and state, a separate small issue authorized for an acceptance branch and pull request, and attempt-owned Workspace, Thread, filename, and marker inputs. Vary only equivalent fixtures or attempt-owned names. Do not reuse unrelated user work or broaden credentials to repair a prerequisite. Story selection authorizes no live deployment, Provider consumption, GitHub write, or approval. Obtain the existing effect-specific authority before execution.
 
@@ -123,7 +123,7 @@ Use public reads for the deciding product results and retain the returned ids an
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Run the matrix below on the authorized staging deployment of the published build. This post-publication qualification has its own evidence. Record the published release identity and, for each case, the App, Web, NanoHost, and Worker artifact identities, retained component attribution, protected configuration identities without secret values, and the approved deployment target. The [Release Exit Criterion](../specs/20260829-release_management.md#release-exit-criterion) owns pass, defect, and rerun. Retain this evidence in the release record before the dependent rollout or, for 1.0-class cycles, before stable promotion.
+Run the matrix below on the authorized staging deployment of the published build. This post-publication qualification has its own evidence. Record the published release identity and, for each case, the App, Web, NanoHost, and Worker artifact identities, retained component attribution, protected configuration identities without secret values, and the approved deployment target. The [Release Exit Criterion](legacy:docs/specs/20260829-release_management.md#release-exit-criterion) owns pass, defect, and rerun. Retain this evidence in the release record before the dependent rollout or, for 1.0-class cycles, before stable promotion.
 
 ### Codex, Pi And OpenCode V2
 
@@ -136,13 +136,13 @@ Execute every row below separately for each of Codex, Pi and OpenCode V2 using i
 | Workspace file write | Ask the Worker to write the declared marker to an attempt-owned file in its authorized writable output root, read it back, submit the finished file with `work_artifact_submit` using the declared filename as its title, and report the matching filename and contents. | The exact terminal Turn, completed assistant Item, completed same-Turn `artifact-reference` Item for the submitted Artifact, and `artifact.read` of the submitted Artifact id. The Artifact's `turn-output` origin must identify that Turn, its title must match the declared filename, its exact UTF-8 `content.body` bytes must match the declared marker, and recomputing their digest must verify `contentDigest`; neither SSH nor the assistant's assertion is file proof. |
 | Follow-up Turn on the same Thread | Ask a new Turn to read the earlier file again, submit it with `work_artifact_submit` using the same declared filename as its title and a new submission request id, and report the same filename and contents. The preceding Thread history remains readable. | The same Thread id, distinct terminal Turn ids, retained earlier Items and the requested follow-up assistant output prove conversation continuity. The follow-up Turn's completed same-Turn `artifact-reference` Item for its own submitted Artifact and `artifact.read` of its own submitted Artifact id prove file content: the `turn-output` origin must identify the follow-up Turn, the title must match the earlier filename, the exact UTF-8 `content.body` bytes must match the earlier Artifact and declared marker, and recomputing their digest must verify `contentDigest` and match the earlier Artifact's digest. An assistant assertion alone is not file-content proof. |
 
-Worker-produced public file evidence uses synchronous `work_artifact_submit` on the built-in work MCP supply under [Worker Runtime Communication Model](../specs/20260629-worker_runtime_communication_model.md#workspace-and-artifact-plane-projections) and [Worker Agent Capability](../specs/20260703-worker_agent_capability.md#built-in-work-target). Finish writing before submission; the path must be a canonical absolute POSIX strict child of exactly one admitted output root with `registerAsArtifacts=true` and `retention=sync-on-turn-end`. Use the existing Artifact kind `file` and media type `text/plain` for the declared marker. The [Artifact owner](../specs/20260713-work_resource_interaction_model.md#artifact-and-item-lineage) binds the returned Artifact id to the producing Turn and submission request, with exact captured bytes and digest publicly readable through `artifact.read`. Artifact reads expose a title rather than a separate filename field; using the declared filename as the submission title makes the filename comparison explicit without claiming a public filesystem-path attestation. A follow-up Turn submits the same path under its own new request; the earlier Artifact remains immutable. The proof is the verified exported copy captured during each call, not a filesystem snapshot or an assistant assertion. Keep all six file cases in Worker qualification. Do not substitute operator import, an assistant-reported marker, a test-authored declaration, or an invented submission procedure.
+Worker-produced public file evidence uses synchronous `work_artifact_submit` on the built-in work MCP supply under [Worker Runtime Communication Model](legacy:docs/specs/20260629-worker_runtime_communication_model.md#workspace-and-artifact-plane-projections) and [Worker Agent Capability](legacy:docs/specs/20260703-worker_agent_capability.md#built-in-work-target). Finish writing before submission; the path must be a canonical absolute POSIX strict child of exactly one admitted output root with `registerAsArtifacts=true` and `retention=sync-on-turn-end`. Use the existing Artifact kind `file` and media type `text/plain` for the declared marker. The [Artifact owner](legacy:docs/specs/20260713-work_resource_interaction_model.md#artifact-and-item-lineage) binds the returned Artifact id to the producing Turn and submission request, with exact captured bytes and digest publicly readable through `artifact.read`. Artifact reads expose a title rather than a separate filename field; using the declared filename as the submission title makes the filename comparison explicit without claiming a public filesystem-path attestation. A follow-up Turn submits the same path under its own new request; the earlier Artifact remains immutable. The proof is the verified exported copy captured during each call, not a filesystem snapshot or an assistant assertion. Keep all six file cases in Worker qualification. Do not substitute operator import, an assistant-reported marker, a test-authored declaration, or an invented submission procedure.
 
 ## Record And Classify
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Use the [release owner's compact record](../specs/20260829-release_management.md#compact-release-record): one release-level header, one row per catalog story, and one row per Worker-qualification case.
+Use the [release owner's compact record](legacy:docs/specs/20260829-release_management.md#compact-release-record): one release-level header, one row per catalog story, and one row per Worker-qualification case.
 
 Codes: P pass, K known defect, E accepted external, N new defect, T environment or tool failure, I inconclusive. The kit regenerates verdicts from retained product records. Independently check each non-pass row and each row it cannot decide. A pass row needs no additional narrative review. Preserve story-owned independent proof, including the actor's deciding recomputation and any L6 judge. Stop a prerelease when the stories run on it and its qualification cases have the evidence the release owner requires, together with every other release obligation. Before a stable promotion, every catalog story has its pass for the release cycle under the release owner, together with every other release obligation.
 
@@ -158,7 +158,7 @@ A telemetry file in an L6 evidence bundle is diagnostic. Its absence is recorded
 
 A green gate does not authorize publication.
 
-Apply [Publication Authorization](../specs/20260829-release_management.md#publication-authorization). The standing grant first covers `v0.1.0-rc.6`; stable and changed publication paths retain their reserved boundaries. Initially reconcile the blocker backlog and establish the label before relying on it. Collect current exact-P review/main membership, successful candidate jobs, baseline/input comparison, immutable-identity observations, triage dispositions/disclosures, and prerelease/Latest flags. Keep the evidence snapshot private and bound its validity window.
+Apply [Publication Authorization](legacy:docs/specs/20260829-release_management.md#publication-authorization). The standing grant first covers `v0.1.0-rc.6`; stable and changed publication paths retain their reserved boundaries. Initially reconcile the blocker backlog and establish the label before relying on it. Collect current exact-P review/main membership, successful candidate jobs, baseline/input comparison, immutable-identity observations, triage dispositions/disclosures, and prerelease/Latest flags. Keep the evidence snapshot private and bound its validity window.
 
 Run the offline mechanical admission check immediately before creating the tag:
 
@@ -253,7 +253,7 @@ Close the release change record only when the workflow is green, the GitHub Rele
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Before `v0.1.0`, follow [Release Management](../specs/20260829-release_management.md) and the accepted [single-baseline decision](../decisions/20261114-pre_release_sql_baselines.md). Qualify the exact current candidate with one fresh Core baseline and one fresh Workspace baseline; keep the independent User and App journals unchanged.
+Before `v0.1.0`, follow [Release Management](legacy:docs/specs/20260829-release_management.md) and the accepted [single-baseline decision](legacy:docs/decisions/20261114-pre_release_sql_baselines.md). Qualify the exact current candidate with one fresh Core baseline and one fresh Workspace baseline; keep the independent User and App journals unchanged.
 
 Use the real native setup, Notebook, domain, backup and close owners. Check current schema and security constraints, real publication/readback, one Core and Workspace ledger row each, read-only connections, integrity and foreign keys, supported-ledger refusal, rollback and truthful physical/FULL acknowledgement. Preserve failed or incomplete observations rather than inferring qualification from source inspection.
 
@@ -263,7 +263,7 @@ Do not append a synthetic journal entry, construct a previous-RC corpus or run a
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Use only the coordinator's [bounded exception](../decisions/20261016-bounded_stable_promotion_rehearsal.md). Select one unused synthetic stable version `v0.0.N` and a prerelease in that version, then prepare and publish the prerelease in `notrucked/openkit` through the actual candidate, manifest and download-verification path. A synthetic reviewed assessment belongs only to that fixture. Retain the production repository's releases, tags, image identities and Latest observations before and after the rehearsal and prove equality.
+Use only the coordinator's [bounded exception](legacy:docs/decisions/20261016-bounded_stable_promotion_rehearsal.md). Select one unused synthetic stable version `v0.0.N` and a prerelease in that version, then prepare and publish the prerelease in `notrucked/openkit` through the actual candidate, manifest and download-verification path. A synthetic reviewed assessment belongs only to that fixture. Retain the production repository's releases, tags, image identities and Latest observations before and after the rehearsal and prove equality.
 
 After the source prerelease and its exact-P tag run pass, push the one authorized unused synthetic stable tag on that same commit. Watch `release-promotion.yml` through verified publication. The workflow checks the source run's current attempt and required native/publication jobs, the source manifest and reviewed notes, all platform indexes and immutable tags, and all thirteen attachments before changing scratch pointers. It copies the same indexes and attachments without rebuilding or repacking. The stable title names the stable tag; attachment names and the manifest retain the source prerelease identity.
 
@@ -307,7 +307,7 @@ node scripts/release-record.mjs --tag v0.1.0-rc.6 --draft-input /example/private
 
 The draft input has nonempty `changes` and `knownIssues` arrays. Commit only the reviewed two-section notes input. The primary owns release notes and change records.
 
-The existing uploader and verifier require the manifest attachment. Commit `release-notes/<tag>.manifest.json` with the six reviewed compatibility/recovery facts before freezing P; see [Release Management](../specs/20260829-release_management.md#machine-readable-release-manifest). The tag preflight refuses missing or unassessed facts. Neither CI success nor an authorized reset is a compatibility assertion. The producer joins P and the observed App index digest instead of accepting authored substitutes. The manifest lists the three archive and eight SBOM checksums; `SHA256SUMS` additionally checksums the manifest itself without a circular entry. Existing four-attachment releases remain immutable. Generate the manifest from existing image JSON, portable checksums, and the explicit reviewed compatibility assessment:
+The existing uploader and verifier require the manifest attachment. Commit `release-notes/<tag>.manifest.json` with the six reviewed compatibility/recovery facts before freezing P; see [Release Management](legacy:docs/specs/20260829-release_management.md#machine-readable-release-manifest). The tag preflight refuses missing or unassessed facts. Neither CI success nor an authorized reset is a compatibility assertion. The producer joins P and the observed App index digest instead of accepting authored substitutes. The manifest lists the three archive and eight SBOM checksums; `SHA256SUMS` additionally checksums the manifest itself without a circular entry. Existing four-attachment releases remain immutable. Generate the manifest from existing image JSON, portable checksums, and the explicit reviewed compatibility assessment:
 
 ```bash
 node scripts/release-record.mjs --tag v0.1.0-rc.6 --sha FULL_COMMIT --repository example/project --records /example/private/image-records --checksum-file /example/private/SHA256SUMS --assertions /example/private/assertions.json --manifest-output /example/private/openkit-release-v0.1.0-rc.6.json
@@ -321,7 +321,7 @@ For a private closeout projection, supply `--header /example/private/header.json
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Apply [Bounded Test Deployment Update](../specs/20260829-release_management.md#bounded-test-deployment-update). `a1` is staging; `a2`, the earlier persistent test deployment, is now stable production and excluded from automation. Supply the target explicitly, retain separate component results, and prove selected existing Workspace content through public reads. App receipt authentication predicates alone do not establish that content continuity. The App procedure uses prepare, idle preflight, start once, and status of the known request ID. Unknown handoff results require inspection of that ID, never a new start.
+Apply [Bounded Test Deployment Update](legacy:docs/specs/20260829-release_management.md#bounded-test-deployment-update). `a1` is staging; `a2`, the earlier persistent test deployment, is now stable production and excluded from automation. Supply the target explicitly, retain separate component results, and prove selected existing Workspace content through public reads. App receipt authentication predicates alone do not establish that content continuity. The App procedure uses prepare, idle preflight, start once, and status of the known request ID. Unknown handoff results require inspection of that ID, never a new start.
 
 Use the external [component update command](../../scripts/host-worker-update/README.md#external-operator-command) for the bounded App→NanoHost→Worker sequence. It requires protected invocation inputs, an independent retained deployment binding and current grant, verified old and target NanoHost archives, and the qualified canonical systemd posture. Its concrete adapters invoke the existing component owners. The standalone App-only CLI in `release-update-app.mjs` remains disabled.
 
@@ -341,9 +341,9 @@ Before the first workflow substitution, run `node scripts/release-tests.mjs --in
 | Concurrent Worker qualification | 6 to 8 minutes | rc.5 longest runtime group 4m49.795s plus overhead gives 5m55.623s; live concurrency remains to be measured. |
 | Total | About 90 to 115 minutes, rounded | Conditional projection, not a guarantee or timeout. Admission-proof overhead and remaining deployment blockers can defeat it. |
 
-[The ruling](../decisions/20261014-release_cadence.md#reason) links the measured CI runs. Retain actual stage timestamps on the first eligible release. Concurrency preserves twelve submitted Turns per release and changes no Provider-consumption budget.
+[The ruling](legacy:docs/decisions/20261014-release_cadence.md#reason) links the measured CI runs. Retain actual stage timestamps on the first eligible release. Concurrency preserves twelve submitted Turns per release and changes no Provider-consumption budget.
 
-Issue #193 is closed as superseded by the post-tag policy. Issue #225 (promote without rebuild) is closed, and issue #240 (doctor Skill compatibility and App-update availability) is open and was deferred to 0.1.x by the release disposition. Follow the release owner's [corrected priorities](../specs/20260829-release_management.md#implementation-gaps); this builder performs no GitHub issue mutation.
+Issue #193 is closed as superseded by the post-tag policy. Issue #225 (promote without rebuild) is closed, and issue #240 (doctor Skill compatibility and App-update availability) is open and was deferred to 0.1.x by the release disposition. Follow the release owner's [corrected priorities](legacy:docs/specs/20260829-release_management.md#implementation-gaps); this builder performs no GitHub issue mutation.
 
 ### Cadence Commands
 
@@ -376,6 +376,6 @@ After the job succeeds, use the exact reviewed control checkout and repository-r
 
 Use this repository-controlled reading order; it adds no rule.
 
-1. Start with [AGENTS.md](../../AGENTS.md), [Release Management](../specs/20260829-release_management.md), this cookbook, and [Persistent Live Acceptance](persistent-live-acceptance.md).
-2. Read [Contract Evolution](../core/contract-evolution.md), the [v0.2.0 in-place breaking-change decision](../decisions/20261129-v020_in_place_breaking_changes.md), [Test Strategy](../specs/20260529-test_strategy.md), and the [Retained Format Register](../specs/20261017-retained_format_register.md).
+1. Start with [AGENTS.md](../../AGENTS.md), [Release Management](legacy:docs/specs/20260829-release_management.md), this cookbook, and [Persistent Live Acceptance](persistent-live-acceptance.md).
+2. Read [Contract Evolution](../core/contract-evolution.md), the [v0.2.0 in-place breaking-change decision](legacy:docs/decisions/20261129-v020_in_place_breaking_changes.md), [Test Strategy](legacy:docs/specs/20260529-test_strategy.md), and the [Retained Format Register](legacy:docs/specs/20261017-retained_format_register.md).
 3. Use the [release-notes guide](../../release-notes/README.md) and [workflow guide](../../.github/workflows/README.md) for publication mechanics, then execute the direct stable path and evidence gates in this cookbook.
