@@ -1,11 +1,9 @@
 # Protocol Package
 
-Read `README.md` first. This file contains only local agent execution rules for the protocol package.
+Read `README.md` first. This file holds only the rules that apply under this path.
 
 ## Local Agent Rules
 
-- Author schemas in TypeScript + Zod.
-- Keep schema files free of business logic and runtime-specific adapters.
+- Author schemas in TypeScript and Zod. Keep schema files free of business logic and runtime-specific adapters.
 - Prefer discriminated unions and closed enums.
 - Generate JSON Schema from the Zod source and keep generated artifacts in sync.
-- Use tests first for schema behavior changes.
