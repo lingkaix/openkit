@@ -3729,3 +3729,59 @@ describe('Q05 live selected recovery inspection policy', () => {
     120_000
   );
 });
+
+it('S4P FIX-2 closes a cold canonical restore source only for its current prepared request', async () => {
+  const f = await fixture();
+  await expect(
+    admitWorkspaceBackup(
+      {
+        command: 'restore',
+        dataRoot: f.dataRoot,
+        bundleRoot: f.bundleRoot,
+        workspaceId,
+        requestId: f.requestId,
+        acknowledgeLostSafety: false,
+        expectedRelease: f.manifest.release,
+      },
+      {
+        atBoundary: (point) => {
+          if (point === 'before-target-rename')
+            throw new Error('Retain prepared restore before placement.');
+        },
+      }
+    )
+  ).rejects.toMatchObject({ code: 'recovery-required' });
+  await shutdownControlStoreWorkerClient();
+  const core = openCoreDb(f.dataRoot);
+  try {
+    const original = readRecoveryExecution(core, f.requestId)!;
+    expect(original.state).toBe('prepared');
+    restoreWorkspaceRecoveryAdmission(core);
+    const freeze = resumeWorkspaceRecoveryOwner(core, original, () => []);
+    if (freeze.status !== 'frozen') throw new Error('Expected the retained restore owner.');
+    const posts = vi.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const { canonical } = bindWorkspaceRecoveryNativeOwner(core, original, freeze);
+      if (!canonical) throw new Error('Expected the original canonical source.');
+      const client = getControlStoreWorkerClient();
+      expect(client.enterWorkspaceMutation(f.dataRoot, workspaceId)).toBeNull();
+      await client.closeWorkspaceForRecovery(canonical);
+      expect(readRecoveryExecution(core, f.requestId)).toEqual(original);
+      expect(
+        posts.mock.calls.filter(
+          ([message]) => message?.operation === 'open' && message.path === canonical.binding.path
+        )
+      ).toHaveLength(0);
+      freeze.release();
+      await expect(client.closeWorkspaceForRecovery(canonical)).rejects.toMatchObject({
+        code: 'precondition',
+        commit: 'not-committed',
+      });
+    } finally {
+      posts.mockRestore();
+      freeze.release();
+    }
+  } finally {
+    core.sqlite.close();
+  }
+}, 120_000);

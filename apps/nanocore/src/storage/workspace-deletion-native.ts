@@ -4,12 +4,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../auth/operation-authorizer.js';
 import { beginWorkspaceDeletion, completeWorkspaceDeletion } from '../workspace-sharing.js';
-import {
-  commandRequestExpiresAt,
-  commandRequestKey,
-  recordControlCommandRequestRecordInDb,
-} from './command-request-records.js';
-import { commandInputHash, presentControlFacts } from './control-store-input.js';
+import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
@@ -22,7 +17,15 @@ import {
 /** Applies one original deletion tuple inside the existing Core savepoint and covering FULL commit. */
 export function applyControlWorkspaceDeletion(
   db: CoreDb,
-  value: ControlWorkspaceDeletionInput
+  value: ControlWorkspaceDeletionInput,
+  peers: {
+    deleteTriggerReceipts: (db: CoreDb, workspaceId: string) => void;
+    deleteRecurringChildren: (db: CoreDb, workspaceId: string) => void;
+    recordReceipt: (
+      db: CoreDb,
+      input: Extract<ControlWorkspaceDeletionInput, { stage: 'complete' }>
+    ) => string;
+  }
 ): ControlWorkspaceDeletionResult {
   assertControlProductWriter(db.sqlite);
   if (db.scope !== 'core') throw new ControlProductPreconditionError();
@@ -61,12 +64,8 @@ export function applyControlWorkspaceDeletion(
   });
   // The already verified closure and recovery export retain this exact Core-homed graph.
   // Remove children first; a failure rolls back the terminal registry transition too.
-  db.sqlite
-    .prepare(`DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
-        AND json_extract(scope_json,'$.scheduleId') IN (SELECT id FROM recurring_schedules WHERE workspace_id = ?)`)
-    .run(input.workspaceId);
-  for (const table of ['recurring_occurrences', 'recurring_expired_ranges', 'recurring_schedules'])
-    db.sqlite.prepare(`DELETE FROM ${table} WHERE workspace_id = ?`).run(input.workspaceId);
+  peers.deleteTriggerReceipts(db, input.workspaceId);
+  peers.deleteRecurringChildren(db, input.workspaceId);
   for (const event of recurringAudit)
     db.sqlite
       .prepare('DELETE FROM audit_events WHERE workspace_id = ? AND audit_event_id = ?')
@@ -83,22 +82,6 @@ export function applyControlWorkspaceDeletion(
     summary: 'Workspace permanently deleted with verified recovery artifacts.',
     workspaceId: input.workspaceId,
   });
-  const createdAt = new Date().toISOString();
-  const scope = {
-    coreId: 'server',
-    actorId: input.actor.userId,
-    targetWorkspaceId: input.workspaceId,
-  };
-  const key = commandRequestKey('workspace.delete', input.request.requestId, scope);
-  recordControlCommandRequestRecordInDb(db, {
-    key,
-    command: 'workspace.delete',
-    requestId: input.request.requestId,
-    scope,
-    inputHash: commandInputHash(input.request),
-    response: { kind: 'workspace_deletion', id: input.request.requestId },
-    createdAt,
-    expiresAt: commandRequestExpiresAt(createdAt),
-  });
+  const key = peers.recordReceipt(db, input);
   return { stage: 'complete', auditEventId: audit.id, commandReceiptKey: key };
 }

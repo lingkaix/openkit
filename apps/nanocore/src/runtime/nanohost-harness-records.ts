@@ -3657,3 +3657,115 @@ export function isHarnessReleaseRefusalFenced(
     )
   );
 }
+
+/** Restores the admitted Sandbox drain only while the original idle Harness conditions hold. */
+export function restoreIdleSandboxDrainRecords(
+  owner: { readonly sqlite: Database.Database },
+  sandboxRuntimeId: string,
+  requireIdleBindings: boolean
+): void {
+  const restored = owner.sqlite
+    .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'accepting'
+    WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'ready'
+      AND cleanup_state = 'clean' AND NOT EXISTS (
+        SELECT 1 FROM harness_instance_records WHERE sandbox_runtime_id = ?
+          AND (lifecycle_state <> 'open' OR operation_state IN ('queued', 'dispatched', 'unknown')
+            OR (?=1 AND (active_turn_count<>0 OR drain_state<>'draining')))
+      ) AND (?=0 OR NOT EXISTS (
+        SELECT 1 FROM agent_session_runtime_bindings b
+        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+        WHERE h.sandbox_runtime_id=? AND (b.current_attempt_id IS NOT NULL OR b.current_turn_id IS NOT NULL)
+      ))`)
+    .run(
+      sandboxRuntimeId,
+      sandboxRuntimeId,
+      Number(requireIdleBindings),
+      Number(requireIdleBindings),
+      sandboxRuntimeId
+    );
+  if (restored.changes === 1)
+    owner.sqlite
+      .prepare(`UPDATE harness_instance_records
+    SET drain_state = 'accepting' WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open'`)
+      .run(sandboxRuntimeId);
+}
+
+/** Claims the current Sandbox and its exact idle Harness cohort under the existing Native transaction. */
+export function claimIdleSandboxDrainRecords(
+  owner: { readonly sqlite: Database.Database },
+  sandboxRuntimeId: string,
+  timestamp: string,
+  physicalAbsent: boolean
+): boolean {
+  const absent = Number(physicalAbsent);
+  const sandboxUpdate = owner.sqlite
+    .prepare(`UPDATE sandbox_runtime_records SET drain_state='draining',updated_at=?
+    WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready' AND drain_state='accepting' AND cleanup_state='clean'))`)
+    .run(timestamp, sandboxRuntimeId, absent);
+  const harnessUpdate = owner.sqlite
+    .prepare(`UPDATE harness_instance_records SET drain_state='draining',updated_at=?
+    WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (operation_state IN ('idle','settled') OR ?=1)
+    AND (?=1 OR (lifecycle_state='open' AND drain_state='accepting') OR (lifecycle_state='failed' AND drain_state='draining'
+    AND operation='session.close' AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
+    AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'))`)
+    .run(timestamp, sandboxRuntimeId, absent, absent);
+  return sandboxUpdate.changes === 1 && (physicalAbsent || harnessUpdate.changes >= 1);
+}
+
+/** Claims an idle Harness drain at the matching binding, Sandbox reference and original Epoch. */
+export function claimIdleCaptureDrainRecord(
+  owner: { readonly sqlite: Database.Database },
+  input: {
+    readonly harnessBindingRef: string;
+    readonly harnessInstanceId: string;
+    readonly agentSessionRuntimeBindingId: string;
+    readonly agentSessionId: string;
+    readonly sandboxBindingRef: string;
+    readonly originPhysicalEpoch: string;
+  }
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(`UPDATE harness_instance_records SET drain_state='draining'
+    WHERE harness_binding_ref=? AND harness_instance_id=? AND lifecycle_state='open' AND operation_state IN ('idle','settled')
+    AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+      WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
+      AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?
+      AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL)
+    AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
+    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
+      .run(
+        input.harnessBindingRef,
+        input.harnessInstanceId,
+        input.agentSessionRuntimeBindingId,
+        input.agentSessionId,
+        input.sandboxBindingRef,
+        input.originPhysicalEpoch
+      ).changes === 1
+  );
+}
+
+/** Advances only the selected Session binding's exact retained environment-check lineage. */
+export function writeHarnessEnvCheckVersions(
+  owner: { readonly sqlite: Database.Database },
+  input: {
+    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessInstanceId: string;
+    readonly agentSessionId: string;
+    readonly expectedVersionsJson: string | null;
+  },
+  next: string | null
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(`UPDATE agent_session_runtime_bindings SET runtime_env_check_versions_json=?
+    WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=? AND runtime_env_check_versions_json IS ?`)
+      .run(
+        next,
+        input.agentSessionRuntimeBindingId,
+        input.harnessInstanceId,
+        input.agentSessionId,
+        input.expectedVersionsJson
+      ).changes === 1
+  );
+}

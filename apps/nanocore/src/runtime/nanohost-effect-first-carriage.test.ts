@@ -355,30 +355,26 @@ it('uses the same native first write on all 12 fixed poll routes', async () => {
   const fixture = await nativeEffects();
   for (const kind of NANO_HOST_EFFECT_OPERATIONS) {
     const original = pinnedCommands.find((entry) => entry.kind === kind)!;
-    void fixture.dispatch.effect({ ...original, beforeDelivery: assertFixtureOwner });
+    // W6 occurrence isolation: each concurrent command carries its own canonical requestId.
+    const requestId = createHash('sha256').update(`first-carriage:${kind}`).digest('hex');
+    void fixture.dispatch.effect({ ...original, requestId, beforeDelivery: assertFixtureOwner });
     expect((await fixture.post(kind)).status, kind).toBe(200);
     const carriage = fixture.writes.filter((event) => event.kind === kind);
     expect(carriage[0]).toMatchObject({
       stage: 'head',
-      requestId: original.requestId,
+      requestId,
       generation: 1,
     });
     expect(carriage.at(-1)).toMatchObject({
       stage: 'end',
-      requestId: original.requestId,
+      requestId,
       generation: 1,
     });
     expect(carriage.at(-1)!.monotonic >= carriage[0]!.monotonic).toBe(true);
     if (kind === 'image.build') {
       expect(fixture.peerInvocations.some((call) => call.kind === kind)).toBe(false);
       expect(
-        (
-          await fixture.post(
-            'image.build/input',
-            {},
-            { 'x-openkit-request-id': original.requestId! }
-          )
-        ).status
+        (await fixture.post('image.build/input', {}, { 'x-openkit-request-id': requestId })).status
       ).toBe(200);
     }
   }

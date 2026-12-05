@@ -8,7 +8,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { prepareAuditEvent, prepareAuditEventStatement } from '../audit-events.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
@@ -50,11 +50,13 @@ import {
   commandRequestKey,
   getCommandRequestRecordFromDb,
   insertChannelInboundReservation,
+  insertNativeAdmissionReceipt,
   inspectChannelInboundReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
   mapCommandRequestRow,
   normalizeCommandRequestResponse,
+  pruneControlAdmissionReceipts,
   recordControlCommandRequestRecordInDb,
   replaceChannelInboundStage,
   serverWorkAuditResource,
@@ -111,6 +113,7 @@ import {
   appendProductEntry,
   applyControlProducts,
   assertControlProductWriter,
+  insertSkippedControlTurn,
   type PreparedControlEntry,
   readPreparedControlEntry,
 } from './control-store-products.js';
@@ -339,33 +342,6 @@ function assertReceiptOwner(owner: ControlProductOwner, scope: Record<string, st
       : scope.workspaceId !== owner.workspaceId || scope.coreId !== undefined)
   )
     throw new ControlProductPreconditionError();
-}
-
-/** The native database owner prunes ordinary expired commands; permanent event joins and other physical owners remain untouched. */
-export function pruneControlAdmissionReceipts(
-  sqlite: Database.Database,
-  owner: ControlProductOwner | { readonly kind: 'user'; readonly userId: string },
-  referenceTime: string
-): void {
-  assertControlProductWriter(sqlite);
-  z.string().datetime().parse(referenceTime);
-  if (owner.kind === 'user') {
-    sqlite
-      .prepare(
-        `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
-      )
-      .run(referenceTime, owner.userId);
-    return;
-  }
-  const scope =
-    owner.kind === 'server'
-      ? "json_extract(scope_json,'$.coreId')='server' AND json_extract(scope_json,'$.workspaceId') IS NULL"
-      : "json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL";
-  sqlite
-    .prepare(
-      `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
-    )
-    .run(referenceTime, ...(owner.kind === 'workspace' ? [owner.workspaceId] : []));
 }
 
 /** Internal reservation entry, not an additional wire producer or authority. */
@@ -723,24 +699,7 @@ export function applyControlAdmission(
       .get(response.id)
   )
     throw new ControlProductPreconditionError();
-  sqlite
-    .prepare(
-      'INSERT INTO idempotency_requests (schema_version,request_key,command_name,request_id,scope_json,input_hash,response_kind,response_id,response_json,created_at,expires_at) VALUES (1,?,?,?,?,?,?,?,?,?,?)'
-    )
-    .run(
-      receipt.key,
-      receipt.command,
-      receipt.requestId,
-      JSON.stringify(receipt.scope),
-      receipt.inputHash,
-      response.kind,
-      response.id,
-      response.conversationMetadata === undefined
-        ? null
-        : JSON.stringify(response.conversationMetadata),
-      receipt.createdAt,
-      receipt.expiresAt
-    );
+  insertNativeAdmissionReceipt(sqlite, receipt, response);
   // Same retained Audit shape, but a separate logical row-family owner; no call through a main-thread writer or fake Store.
   const audit = {
     schema_version: 1,
@@ -1099,13 +1058,8 @@ function admitKnowledgeWork(
       completedAt: input.startedAt,
       durationMs: 0,
     };
-    decodeControlProduct('turn', record, owner);
     applyControlProducts(db.sqlite, owner, products, []);
-    db.sqlite
-      .prepare(
-        'INSERT INTO control_turns (id,schema_version,revision,record_json,thread_id,agent_session_id,status) VALUES (?,1,1,?,?,NULL,?)'
-      )
-      .run(input.turnId, JSON.stringify(record), threadId, 'completed');
+    insertSkippedControlTurn(db.sqlite, owner, record);
   } else {
     applyControlProducts(db.sqlite, owner, products, []);
   }

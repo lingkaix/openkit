@@ -4,11 +4,17 @@ import { join } from 'node:path';
 import * as schemas from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { isScopeAdmitted } from './bootstrap/readiness.js';
+import { restoreWorkspaceRecoveryAdmission } from './bootstrap/workspace-recovery.js';
 import { enterMcpCaptureCall } from './runtime/worker-mcp-capture.js';
 import {
   type ControlRecoveryNativeBinding,
   getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { ensureLocalUser } from './test-support/local-user.js';
+import { createTestCoreDb, createTestStore, disposeTestStore } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const workspaceId = allocateEntityId('ws');
 const siblingId = allocateEntityId('ws');
@@ -565,5 +571,140 @@ describe('ORACLE S7 preparation cut and unknown exclusion', () => {
     expect(inspect).not.toHaveBeenCalled();
     expect(client.isWorkspaceLifecycleClosed(root, workspaceId)).toBe(true);
     expect(client.enterWorkspaceMutation(root, workspaceId)).toBeNull();
+  });
+
+  it('S4P W2 — drains admitted write on A while B accepts ordinary writes, enforces winning origin across racing freezes, retries definite blockers, and holds unknown stop until restart restores durable exclusions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 's4p-w2-freeze-lifecycle-'));
+    const coreDb = createTestCoreDb(root);
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      await disposeTestStore(root, coreDb);
+    });
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = createTestStore({ dataRoot: root });
+    const workspaceA = await store.createWorkspace('Workspace A');
+    const workspaceB = await store.createWorkspace('Workspace B');
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspaceA.id, ownerUserId });
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspaceB.id, ownerUserId });
+
+    const client = getControlStoreWorkerClient();
+    const releaseAdmittedWriteA = client.enterWorkspaceMutation(root, workspaceA.id);
+    expect(releaseAdmittedWriteA).toBeTypeOf('function');
+
+    const prepareEntered = Promise.withResolvers<void>();
+    const prepareContinue = Promise.withResolvers<void>();
+    let drainSettled = false;
+    const drainingCapture = client
+      .tryFreezeWorkspaceAfterDrain(
+        root,
+        workspaceA.id,
+        async () => {
+          prepareEntered.resolve();
+          await prepareContinue.promise;
+          return undefined;
+        },
+        () => []
+      )
+      .then((res) => {
+        drainSettled = true;
+        return res;
+      });
+
+    // While A's admitted write is held, capture waits to drain and B accepts an ordinary write.
+    await Promise.resolve();
+    expect(drainSettled).toBe(false);
+    const threadB = await store.createThread(workspaceB.id, 'Ordinary write on B during A drain');
+    expect(threadB.name).toBe('Ordinary write on B during A drain');
+
+    // Race a second synchronous freeze against A while capture is draining A.
+    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+
+    // Release A's admitted write; capture enters prepare, then finishes and owns the freeze.
+    releaseAdmittedWriteA!();
+    await prepareEntered.promise;
+    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+    prepareContinue.resolve();
+    const firstFreeze = await drainingCapture;
+    expect(firstFreeze.status).toBe('frozen');
+    if (firstFreeze.status !== 'frozen') throw new Error('Expected A capture freeze.');
+
+    // Install MOVE/recovery origin at revision 1, release live owner, and race stale vs winning origin/revision.
+    const originV1 = { admissionId: 'wsbak_winning_origin', revision: 1, candidateRef: '/cand/v1' };
+    client.restoreWorkspaceRecoveryClosed(root, workspaceA.id, originV1);
+    firstFreeze.release();
+    expect(
+      client.tryResumeWorkspaceRecovery(root, workspaceA.id, { ...originV1, revision: 2 }, () => [])
+    ).toEqual({ status: 'busy' });
+    expect(
+      client.tryResumeWorkspaceRecovery(
+        root,
+        workspaceA.id,
+        { admissionId: 'wsbak_losing_origin', revision: 1, candidateRef: '/cand/v1' },
+        () => []
+      )
+    ).toEqual({ status: 'busy' });
+    const resumedWinner = client.tryResumeWorkspaceRecovery(
+      root,
+      workspaceA.id,
+      originV1,
+      () => []
+    );
+    expect(resumedWinner.status).toBe('frozen');
+    if (resumedWinner.status !== 'frozen') throw new Error('Expected winning origin resume.');
+    expect(client.ownsWorkspaceRecoveryOrigin(root, workspaceA.id, resumedWinner, originV1)).toBe(
+      true
+    );
+    expect(
+      client.ownsWorkspaceRecoveryOrigin(root, workspaceA.id, resumedWinner, {
+        ...originV1,
+        revision: 2,
+      })
+    ).toBe(false);
+    // Clear recovery closure so definite blocker retry and unknown stop can be exercised cleanly.
+    resumedWinner.release();
+    client.reopenWorkspaceMutations(root, workspaceA.id, 'capture');
+
+    // Definite pre-effect blocker releases only its provisional gate, permitting a clean retry.
+    const blockedAttempt = await client.tryFreezeWorkspaceAfterDrain(
+      root,
+      workspaceA.id,
+      async () => [turnBlocker],
+      () => []
+    );
+    expect(blockedAttempt).toEqual({ status: 'blocked', blockers: [turnBlocker] });
+    expect(client.isWorkspaceMutationClosed(root, workspaceA.id)).toBe(false);
+    const retriedFreeze = await client.tryFreezeWorkspaceAfterDrain(
+      root,
+      workspaceA.id,
+      async () => undefined,
+      () => []
+    );
+    expect(retriedFreeze.status).toBe('frozen');
+    if (retriedFreeze.status === 'frozen') retriedFreeze.release();
+
+    // Unknown stop leaves an ownerless, originless closure that old callbacks and retries cannot reopen.
+    const unknownStop = await client.tryFreezeWorkspaceAfterDrain(
+      root,
+      workspaceA.id,
+      async () => {
+        throw new Error('Unknown physical stop during capture preparation.');
+      },
+      () => []
+    );
+    expect(unknownStop).toEqual({ status: 'blocked', blockers: [unavailable] });
+    firstFreeze.release();
+    expect(client.isWorkspaceMutationClosed(root, workspaceA.id)).toBe(true);
+    expect(client.tryFreezeWorkspace(root, workspaceA.id, () => [])).toEqual({ status: 'busy' });
+    expect(client.enterWorkspaceMutation(root, workspaceA.id)).toBeNull();
+
+    // Simulate Core restart: fresh scope state rebuilds durable exclusions and quiescence before admission.
+    await shutdownControlStoreWorkerClient();
+    const restartedRoot = nativeScopeRoot();
+    expect(
+      getControlStoreWorkerClient().isWorkspaceMutationClosed(restartedRoot, workspaceA.id)
+    ).toBe(false);
+    restoreWorkspaceRecoveryAdmission(coreDb);
+    expect(isScopeAdmitted(root, 'workspace', workspaceA.id)).toBe(true);
+    expect(isScopeAdmitted(root, 'workspace', workspaceB.id)).toBe(true);
   });
 });

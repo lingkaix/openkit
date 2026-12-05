@@ -26,6 +26,10 @@ import {
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
+import {
+  readWorkspaceDeletionRequest,
+  type WorkspaceDeletionRequestRecord,
+} from '../workspace-deletion-request.js';
 import type { FileStorageAdmission } from './artifacts/file-admission.js';
 import { reserveCanonicalFileWrite } from './canonical-write-capacity.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';
@@ -207,7 +211,7 @@ export function listRecoveryExecutions(
 /** Selects the unique finished original recovery; this grants no serving or replacement authority. */
 export function readFinishedDeletedWorkspaceRecovery(
   core: CoreDb,
-  deletion: import('../workspace-deletion-request.js').WorkspaceDeletionRequestRecord
+  deletion: WorkspaceDeletionRequestRecord
 ): RecoveryExecution | undefined {
   if (
     !['deleted', 'cleaned'].includes(deletion.phase) ||
@@ -233,7 +237,11 @@ export function readFinishedDeletedWorkspaceRecovery(
 export function bindWorkspaceRecoveryNativeOwner(
   core: CoreDb,
   owned: RecoveryExecution,
-  freeze: WorkspaceFrozenAdmission
+  freeze: WorkspaceFrozenAdmission,
+  options: {
+    readonly deletion?: WorkspaceDeletionRequestRecord;
+    readonly authorize?: () => void;
+  } = {}
 ): {
   readonly canonical?: ControlRecoveryNativeCall;
   readonly candidate: ControlRecoveryNativeCall;
@@ -256,15 +264,54 @@ export function bindWorkspaceRecoveryNativeOwner(
     refuseRecovery('recovery-required');
   assertCanonicalDirectory(privateDataRoot);
   assertCanonicalDirectory(join(privateDataRoot, 'workspaces'));
+  const assertCurrent = () => {
+    options.authorize?.();
+    const client = getControlStoreWorkerClient();
+    if (!isDeepStrictEqual(readRecoveryExecution(core, current.admission_id), current))
+      refuseRecovery('recovery-required');
+    if (
+      client.ownsWorkspaceRecoveryOrigin(core.dataRoot, current.workspace_id, freeze, {
+        admissionId: current.admission_id,
+        revision: current.revision,
+        candidateRef: current.candidate_ref,
+      })
+    )
+      return;
+    // Initial deleted recovery prepares the private candidate before the original freeze transfers.
+    const deletion = options.deletion;
+    if (
+      !deletion ||
+      current.proof.input.command !== 'restore' ||
+      current.workspace_id !== deletion.workspaceId ||
+      current.backup_id !== deletion.recoveryBackupId ||
+      current.proof.capture.manifestDigest !== deletion.recoveryBackupManifestDigest ||
+      !isDeepStrictEqual(
+        readWorkspaceDeletionRequest(core.dataRoot, deletion.workspaceId, deletion.requestId),
+        deletion
+      ) ||
+      !client.ownsWorkspaceRecoveryOrigin(core.dataRoot, deletion.workspaceId, freeze, {
+        deletionRequestId: deletion.requestId,
+        revision: deletion.expectedRegistryRevision,
+      })
+    )
+      refuseRecovery('recovery-required');
+  };
   const candidate = bindRecoveryDatabase(
     sourceDataRoot,
     privateDataRoot,
     current.workspace_id,
-    current.candidate_ref
+    current.candidate_ref,
+    assertCurrent
   );
   const root = join(sourceDataRoot, 'workspaces', current.workspace_id);
   const canonical = lstatSync(root, { throwIfNoEntry: false })
-    ? bindRecoveryDatabase(sourceDataRoot, sourceDataRoot, current.workspace_id, root)
+    ? bindRecoveryDatabase(
+        sourceDataRoot,
+        sourceDataRoot,
+        current.workspace_id,
+        root,
+        assertCurrent
+      )
     : undefined;
   getControlStoreWorkerClient().bindWorkspaceRecovery(core.dataRoot, current.workspace_id, freeze, {
     ...(canonical ? { canonical } : {}),
@@ -289,7 +336,16 @@ export function bindWorkspaceRecoveryReadmissionNativeOwner(
     sourceDataRoot,
     sourceDataRoot,
     current.workspace_id,
-    join(sourceDataRoot, 'workspaces', current.workspace_id)
+    join(sourceDataRoot, 'workspaces', current.workspace_id),
+    () => {
+      if (
+        !isDeepStrictEqual(
+          readWorkspaceRecoveryReadmission(core, owned.admission_id, freeze),
+          owned
+        )
+      )
+        refuseRecovery('recovery-required');
+    }
   );
   getControlStoreWorkerClient().bindWorkspaceRecovery(core.dataRoot, current.workspace_id, freeze, {
     canonical,
@@ -299,29 +355,55 @@ export function bindWorkspaceRecoveryReadmissionNativeOwner(
 /** Closes the final deletion source through the same exact physical recovery binding before rename. */
 export function bindWorkspaceDeletionNativeOwner(
   core: CoreDb,
-  deletion: import('../workspace-deletion-request.js').WorkspaceDeletionRequestRecord,
-  freeze: WorkspaceFrozenAdmission
+  deletion: WorkspaceDeletionRequestRecord,
+  freeze: WorkspaceFrozenAdmission,
+  authorize: () => void
 ): ControlRecoveryNativeCall {
-  const registry = core.sqlite
-    .prepare('SELECT status,revision,owner_user_id FROM workspace_registry WHERE workspace_id=?')
-    .get(deletion.workspaceId) as
-    | { status: string; revision: number; owner_user_id: string }
-    | undefined;
-  if (
-    deletion.phase !== 'closure-sealed' ||
-    !deletion.recoveryBackupId ||
-    !deletion.closureDigest ||
-    registry?.status !== 'deleting' ||
-    registry.revision !== deletion.expectedRegistryRevision + 1 ||
-    registry.owner_user_id !== deletion.originalOwnerUserId ||
-    !getControlStoreWorkerClient().ownsWorkspaceFreeze(core.dataRoot, deletion.workspaceId, freeze)
-  )
-    refuseRecovery('recovery-required');
+  const assertCurrent = () => {
+    authorize();
+    if (
+      !isDeepStrictEqual(
+        readWorkspaceDeletionRequest(core.dataRoot, deletion.workspaceId, deletion.requestId),
+        deletion
+      ) ||
+      !getControlStoreWorkerClient().ownsWorkspaceRecoveryOrigin(
+        core.dataRoot,
+        deletion.workspaceId,
+        freeze,
+        {
+          deletionRequestId: deletion.requestId,
+          revision: deletion.expectedRegistryRevision,
+        }
+      )
+    )
+      refuseRecovery('recovery-required');
+    const registry = core.sqlite
+      .prepare('SELECT status,revision,owner_user_id FROM workspace_registry WHERE workspace_id=?')
+      .get(deletion.workspaceId) as
+      | { status: string; revision: number; owner_user_id: string }
+      | undefined;
+    if (
+      deletion.phase !== 'closure-sealed' ||
+      !deletion.recoveryBackupId ||
+      !deletion.closureDigest ||
+      registry?.status !== 'deleting' ||
+      registry.revision !== deletion.expectedRegistryRevision + 1 ||
+      registry.owner_user_id !== deletion.originalOwnerUserId ||
+      !getControlStoreWorkerClient().ownsWorkspaceFreeze(
+        core.dataRoot,
+        deletion.workspaceId,
+        freeze
+      )
+    )
+      refuseRecovery('recovery-required');
+  };
+  assertCurrent();
   const canonical = bindRecoveryDatabase(
     resolve(core.dataRoot),
     resolve(core.dataRoot),
     deletion.workspaceId,
-    join(core.dataRoot, 'workspaces', deletion.workspaceId)
+    join(core.dataRoot, 'workspaces', deletion.workspaceId),
+    assertCurrent
   );
   getControlStoreWorkerClient().bindWorkspaceRecovery(core.dataRoot, deletion.workspaceId, freeze, {
     canonical,
@@ -333,7 +415,9 @@ function bindRecoveryDatabase(
   sourceDataRoot: string,
   dataRoot: string,
   workspaceId: string,
-  root: string
+  root: string,
+  assertCurrent: () => void,
+  capture?: ControlRecoveryNativeBinding['capture']
 ): ControlRecoveryNativeBinding {
   assertCanonicalDirectory(root);
   const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId: workspaceId }, root);
@@ -354,6 +438,8 @@ function bindRecoveryDatabase(
     path: realpathSync(scope.path),
     identity: `${stat.dev}:${stat.ino}`,
     sourceDataRoot,
+    assertCurrent,
+    ...(capture ? { capture: Object.freeze(capture) } : {}),
   });
 }
 
@@ -432,9 +518,12 @@ export function bindWorkspaceCaptureNativeOwner(
   core: CoreDb,
   workspaceId: string,
   captureId: string,
-  freeze: WorkspaceFrozenAdmission
+  freeze: WorkspaceFrozenAdmission,
+  authorize?: () => void
 ): ControlRecoveryNativeCall {
+  authorize?.();
   const origin = captureRecoveryOrigin(core, workspaceId, captureId);
+  const selected = readRecoveryExecution(core, captureId);
   if (
     !getControlStoreWorkerClient().ownsWorkspaceRecoveryOrigin(
       core.dataRoot,
@@ -448,11 +537,80 @@ export function bindWorkspaceCaptureNativeOwner(
     resolve(core.dataRoot),
     core.dataRoot,
     workspaceId,
-    join(core.dataRoot, 'workspaces', workspaceId)
+    join(core.dataRoot, 'workspaces', workspaceId),
+    () => {
+      authorize?.();
+      if (
+        !isDeepStrictEqual(readRecoveryExecution(core, captureId), selected) ||
+        !isDeepStrictEqual(captureRecoveryOrigin(core, workspaceId, captureId), origin) ||
+        !getControlStoreWorkerClient().ownsWorkspaceRecoveryOrigin(
+          core.dataRoot,
+          workspaceId,
+          freeze,
+          origin
+        )
+      )
+        refuseRecovery('recovery-required');
+    },
+    { id: captureId }
   );
   getControlStoreWorkerClient().bindWorkspaceRecovery(core.dataRoot, workspaceId, freeze, {
     canonical: binding,
   });
+  return Object.freeze({ freeze, binding });
+}
+
+/**
+ * Binds a fresh live pin to its request and the exact cut already held by its coordinator.
+ * The optional deletion request is the durable predecessor of the backup selected by that cut.
+ */
+export function bindWorkspaceCapturePinOwner(
+  core: CoreDb,
+  input: {
+    readonly workspaceId: string;
+    readonly captureId: string;
+    readonly captureOrigin?: 'manual' | 'automatic';
+    readonly freeze: WorkspaceFrozenAdmission;
+    readonly deletion?: WorkspaceDeletionRequestRecord;
+    readonly currentAuthority?: () => void;
+  }
+): ControlRecoveryNativeCall {
+  const { workspaceId, captureId, freeze, deletion } = input;
+  const client = getControlStoreWorkerClient();
+  const readRegistry = () =>
+    core.sqlite
+      .prepare('SELECT status,revision,owner_user_id FROM workspace_registry WHERE workspace_id=?')
+      .get(workspaceId) as { status: string; revision: number; owner_user_id: string } | undefined;
+  const original = readRegistry();
+  const origin = deletion
+    ? { deletionRequestId: deletion.requestId, revision: deletion.expectedRegistryRevision }
+    : { captureId };
+  const assertCurrent = () => {
+    input.currentAuthority?.();
+    if (
+      original?.status !== 'active' ||
+      !isDeepStrictEqual(readRegistry(), original) ||
+      !client.ownsWorkspaceRecoveryOrigin(core.dataRoot, workspaceId, freeze, origin) ||
+      (deletion &&
+        (deletion.workspaceId !== workspaceId ||
+          deletion.recoveryBackupId !== captureId ||
+          !isDeepStrictEqual(
+            readWorkspaceDeletionRequest(core.dataRoot, workspaceId, deletion.requestId),
+            deletion
+          )))
+    )
+      refuseRecovery('recovery-required');
+  };
+  assertCurrent();
+  const binding = bindRecoveryDatabase(
+    resolve(core.dataRoot),
+    core.dataRoot,
+    workspaceId,
+    join(core.dataRoot, 'workspaces', workspaceId),
+    assertCurrent,
+    { id: captureId, origin: input.captureOrigin ?? 'manual' }
+  );
+  client.bindWorkspaceRecovery(core.dataRoot, workspaceId, freeze, { canonical: binding });
   return Object.freeze({ freeze, binding });
 }
 

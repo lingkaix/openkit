@@ -42,6 +42,7 @@ import {
   type ControlTerminalTransition,
   type PreparedControlTerminal,
   prepareControlTerminal,
+  remapControlThreadOwners,
 } from './control-store-products.js';
 import type { WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
@@ -50,11 +51,17 @@ import {
   RECURRING_PORTABLE_PATHS,
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
-import { endCaptureInDb, inspectCapture } from './workspace-capture-protection.js';
+import {
+  endCaptureInDb,
+  inspectCapture,
+  protectCaptureInDb,
+} from './workspace-capture-protection.js';
 import {
   loadWorkspace,
   nativeProductScope,
   readNativeTurnHistory,
+  readWorkspaceMoveRecord,
+  writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
 /** One selected capture decision; closure verification and writer exclusion stay with its lifecycle. */
@@ -64,7 +71,23 @@ export interface ControlRecoveryCaptureInput {
   readonly state: 'finished' | 'abandoned';
 }
 
-/** Uses the original first-terminal owner inside the native covering transaction, never a new commit. */
+/** The live capture request's original pin, before its private cut is copied. */
+export interface ControlRecoveryCapturePinInput {
+  readonly workspaceId: string;
+  readonly captureId: string;
+  readonly origin: 'manual' | 'automatic';
+}
+
+/** Pins the original capture inside the native covering transaction. */
+export function applyControlRecoveryCapturePin(
+  db: WorkspaceDb,
+  input: ControlRecoveryCapturePinInput
+): void {
+  if (db.workspaceId !== input.workspaceId) throw new ControlProductPreconditionError();
+  protectCaptureInDb(db, input.workspaceId, input.captureId, { origin: input.origin });
+}
+
+/** Uses the original first-terminal owner inside the native covering transaction. */
 export function applyControlRecoveryCapture(
   db: WorkspaceDb,
   input: ControlRecoveryCaptureInput
@@ -92,40 +115,27 @@ export function applyControlRecoveryMoveOut(
     inspectCapture(db, input.workspaceId, input.captureId)?.state !== 'active'
   )
     throw new ControlProductPreconditionError();
-  const current = readProduct(
+  const workspace = readProduct(
     db.sqlite,
     { kind: 'workspace', workspaceId: input.workspaceId },
     'workspace',
     input.workspaceId
   );
+  if (!workspace) throw new ControlProductPreconditionError();
+  const current = readWorkspaceMoveRecord(db.sqlite, input.workspaceId);
   if (!current) throw new ControlProductPreconditionError();
-  // The frozen product view omits lifecycle extensions; inspect the original retained source fact.
-  const movedJson = db.sqlite
-    .prepare("SELECT json_extract(record_json, '$.movedOut') FROM control_workspaces WHERE id=?")
-    .pluck()
-    .get(input.workspaceId) as string | null;
-  const moved =
-    movedJson === null
-      ? undefined
-      : (JSON.parse(movedJson) as { backupId?: string; manifestDigest?: string });
   if (
     current.revision === input.expectedRevision + 1 &&
-    moved?.backupId === input.captureId &&
-    moved.manifestDigest === input.manifestDigest
+    current.movedOut?.backupId === input.captureId &&
+    current.movedOut.manifestDigest === input.manifestDigest
   )
     return;
-  if (current.revision !== input.expectedRevision || moved !== undefined)
+  if (current.revision !== input.expectedRevision || current.movedOut !== undefined)
     throw new ControlProductPreconditionError();
-  const result = db.sqlite
-    .prepare(
-      "UPDATE control_workspaces SET revision=revision+1, record_json=json_set(record_json, '$.movedOut', json(?)) WHERE id=? AND revision=?"
-    )
-    .run(
-      JSON.stringify({ backupId: input.captureId, manifestDigest: input.manifestDigest }),
-      input.workspaceId,
-      input.expectedRevision
-    );
-  if (result.changes !== 1) throw new ControlProductPreconditionError();
+  writeWorkspaceMoveMarkerRevision(db.sqlite, input.workspaceId, input.expectedRevision, {
+    backupId: input.captureId,
+    manifestDigest: input.manifestDigest,
+  });
   recordWorkspaceAuditEvent({
     workspaceDb: db,
     workspaceId: input.workspaceId,
@@ -285,18 +295,7 @@ export function applyControlRecoveryCleanup(
     const pairs = new Map(
       input.preparation.memberMappings.map((pair) => [pair.sourceAccountId, pair.targetAccountId])
     );
-    const threads = db.sqlite
-      .prepare(
-        "SELECT id,json_extract(record_json,'$.privateOwnerUserId') AS owner FROM control_threads"
-      )
-      .all() as { id: string; owner: string | null }[];
-    const update = db.sqlite.prepare(
-      "UPDATE control_threads SET revision=revision+1,record_json=json_set(record_json,'$.privateOwnerUserId',?) WHERE id=?"
-    );
-    for (const thread of threads) {
-      const target = thread.owner ? pairs.get(thread.owner) : undefined;
-      if (target) update.run(target, thread.id);
-    }
+    remapControlThreadOwners(db, pairs);
   }
   recoverRunningCapabilityCalls({ workspaceDb: db });
   const captures = db.sqlite

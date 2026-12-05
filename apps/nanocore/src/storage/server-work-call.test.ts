@@ -305,3 +305,149 @@ it('publishes one original Call, measured usage and finish under one durable con
     rmSync(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+it('S4P W8 — enforces single server contact CAS, inspect-original replay on duplicate contact, and prevents receipt recording from granting another contact while keeping sibling calls untouched', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w8-server-call-'));
+  const dbPath = join(root, 'state.sqlite');
+  const db = new Database(dbPath);
+  try {
+    migrate(drizzle(db), {
+      migrationsFolder: fileURLToPath(
+        new URL('../../drizzle/services/server-work/', import.meta.url)
+      ),
+    });
+  } finally {
+    db.close();
+  }
+  const require = createRequire(import.meta.url);
+  const siblingCallId = allocateEntityId('cap');
+  const siblingOcc = {
+    deploymentId: 'test-deployment',
+    sourceOwner: 'server-work' as const,
+    verb: 'admit-call' as const,
+    occurrenceKey: 'sibling-call-w8',
+  };
+  const siblingPayload = JSON.stringify({
+    kind: 'server-admit',
+    callId: siblingCallId,
+    now: '2026-11-21T01:02:00.000Z',
+    context: {
+      owner: { kind: 'server' },
+      capabilityId: 'llm.responses',
+      family: 'llm',
+      operation: 'responses.create',
+      redactionClass: 'metadata-only',
+      authorityActor: actor,
+      summary: 'sibling retained draft',
+    },
+  });
+  const siblingIntent: ServerCallAdmission = {
+    ...siblingOcc,
+    requestId: storageRequestId(siblingOcc),
+    expectedGeneration: null,
+    inputDigest: frameControlScalarText(siblingPayload).digest,
+    target: {
+      actor,
+      credentialRef: null,
+      recordRef: 'sibling-draft',
+      callId: siblingCallId,
+      threadId: null,
+      turnId: null,
+      routeRef: 'pinned-route',
+      budgetRef: null,
+    },
+  };
+  const worker = new Worker(
+    `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const assert = require('node:assert/strict');
+    (async () => {
+      const { tsImport } = await import(workerData.loader);
+      const Database = (await import(workerData.sqliteUrl)).default;
+      const {
+        claimServerWorkCallContact,
+        settleServerCallAdmission,
+        stageServerCallAdmission,
+      } = await tsImport(workerData.callUrl, workerData.testUrl);
+      const db = new Database(workerData.dbPath, { fileMustExist: true });
+      const inWriter = (fn) => db.transaction(fn).immediate();
+      const { intent, receipt, payload, siblingIntent, siblingPayload } = workerData;
+
+      // Stage call A and sibling call B.
+      inWriter(() => stageServerCallAdmission(db, intent, payload));
+      inWriter(() => stageServerCallAdmission(db, siblingIntent, siblingPayload));
+      const siblingRowBefore = db
+        .prepare('SELECT * FROM server_work_intents WHERE request_id = ?')
+        .get(siblingIntent.requestId);
+
+      // Before admission receipt is recorded, contact claim is refused.
+      assert.deepEqual(
+        inWriter(() => claimServerWorkCallContact(db, receipt)),
+        { state: 'refused' }
+      );
+
+      // Receipt settlement commits once, then first contact CAS claims once; duplicate contact returns inspect-original.
+      inWriter(() => settleServerCallAdmission(db, receipt));
+      assert.deepEqual(
+        inWriter(() => claimServerWorkCallContact(db, receipt)),
+        { state: 'claimed-now' }
+      );
+      assert.deepEqual(
+        inWriter(() => claimServerWorkCallContact(db, receipt)),
+        { state: 'inspect-original' }
+      );
+      // Re-running settlement receipt replay never grants another contact.
+      inWriter(() => settleServerCallAdmission(db, receipt));
+      assert.deepEqual(
+        inWriter(() => claimServerWorkCallContact(db, receipt)),
+        { state: 'inspect-original' }
+      );
+      assert.equal(
+        db
+          .prepare('SELECT contact_claimed FROM server_work_intents WHERE request_id = ?')
+          .pluck()
+          .get(intent.requestId),
+        1
+      );
+
+      // Sibling call B row remains untouched (contact_claimed = 0, exact same row).
+      assert.deepEqual(
+        db
+          .prepare('SELECT * FROM server_work_intents WHERE request_id = ?')
+          .get(siblingIntent.requestId),
+        siblingRowBefore
+      );
+      db.close();
+      parentPort.postMessage('passed');
+    })().catch((error) => {
+      throw error;
+    });
+    `,
+    {
+      eval: true,
+      workerData: {
+        loader: pathToFileURL(require.resolve('tsx/esm/api')).href,
+        sqliteUrl: pathToFileURL(require.resolve('better-sqlite3')).href,
+        callUrl: new URL('./server-work-call.ts', import.meta.url).href,
+        testUrl: import.meta.url,
+        dbPath,
+        intent,
+        receipt,
+        payload,
+        siblingIntent,
+        siblingPayload,
+      },
+    }
+  );
+  try {
+    expect(
+      await new Promise((resolve, reject) => {
+        worker.once('message', resolve);
+        worker.once('error', reject);
+      })
+    ).toBe('passed');
+  } finally {
+    await worker.terminate();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

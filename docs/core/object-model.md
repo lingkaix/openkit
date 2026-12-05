@@ -11,9 +11,17 @@ The JSON uses fact granularity rather than one entry for every scalar column. A 
 
 State machines are recorded in the vocabulary used by the implementation. Some objects use one enum, while others use orthogonal lifecycle, health, drain, cleanup, operation, readiness, or proof fields; those entries use composite state names. If a declared state or transition has no found writer, the JSON says so rather than inventing one. Holds name the waiting condition and the public exit operation where one was found. `exit: null` means no ordinary exit was found in current production evidence; it does not mean the hold is acceptable.
 
-The current ratchet counts are `factsWithMultipleWriters: 29` and `holdsWithoutExit: 5`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
+The current ratchet counts are `factsWithMultipleWriters: 29` and `holdsWithoutExit: 4`. These counts are diagnostics only. The checker exits nonzero only for malformed JSON, malformed citations, missing files, or line ranges outside the cited files.
 
 The Create outbox and linked consumption belong to O35 and M5. The Host receipt files belong to M8. O31 and M7 pin the Host store on readiness. C4b preserves O17, O18 and O28 exclusions after the exact applied physical fence. S5 owns the covering release for the same attempt and generation. P4 owns the retained storage availability decision.
+
+## Workspace, product and command ownership
+
+M2 owns the live Workspace registry and member writers in `workspace-sharing.ts` and the Workspace product revision writer in `workspace-file-records.ts`. A MOVE reactivation must match the original backup, captured manifest digest and moved-out revision. Registration and scoped deletion keep their original Core transactions. N2 publishes the personal Workspace pointer through its own operation in registration's transaction.
+
+M3 applies the exact admitted Thread and Turn revisions in `control-store-products.ts`, including private observation, Login and MOVE patches. Private portable staging can seed verified empty storage before publication. M5 writes the exact scoped command receipt and prunes expired keys in `command-request-records.ts`. Workspace deletion selects its permanent trigger joins before removing the original M3 recurring children. The existing Core transaction includes the registry decision, child writes and completion receipt.
+
+M7 keys fixed carriage by operation and original request ID and repeats live physical authority at first write. Native RuntimeTarget retirement retains the original target, generation and predecessor fence. The exact applied Core receipt precedes Native settlement. The old physical Epoch is terminal for Vault writer delegation. A distinct successor Epoch must establish its own readiness, and absence proof still requires the exact applied original receipt. M7 revokes the selected run's access tokens or the disabled user's access tokens through `access-token-store.ts` in the caller's existing Core transaction.
 
 ## Boundaries
 

@@ -740,4 +740,47 @@ describe('native baseline owner deciding cases', () => {
     expect(readWorkspaceBaselineIdentity(cold, identity)).toEqual(identity);
     expect(readWorkspaceSnapshotCursor(cold, identity)).toBeNull();
   });
+
+  it('S4P W8 — enforces cursor baseline null-head, exact identity and pair replay across two work slots while keeping adjacent slot unchanged', async () => {
+    const f = await nativeBaselineFixture(false);
+    const slotA = { ...identity, workSlot: 's4p-w8-slot-a' };
+    const slotB = { ...identity, workSlot: 's4p-w8-slot-b' };
+
+    await publishBaselineInitialization(f.db, slotA);
+    await publishBaselineInitialization(f.db, slotB);
+
+    await publishAcceptedBaseline(f.db, slotA, base, base.tree);
+    const slotACursorAfterAccept = readWorkspaceSnapshotCursor(f.db, slotA);
+    expect(slotACursorAfterAccept).toEqual({
+      acceptedBase: base,
+      head: base,
+      acceptedCommit: null,
+    });
+    expect(readWorkspaceSnapshotCursor(f.db, slotB)).toBeNull();
+
+    // Idempotent replay of exact pair A does not rewrite acceptedCommit; conflicting baseline refuses.
+    await publishAcceptedBaseline(f.db, slotA, base, base.tree, 'c'.repeat(64));
+    expect(readWorkspaceSnapshotCursor(f.db, slotA)).toEqual(slotACursorAfterAccept);
+    await expect(async () => publishAcceptedBaseline(f.db, slotA, next, next.tree)).rejects.toThrow(
+      'baseline identity conflicts'
+    );
+
+    // Adjacent slot B independently accepts its own distinct baseline without changing slot A.
+    const pinB = 'b'.repeat(64);
+    await publishAcceptedBaseline(f.db, slotB, next, null, pinB);
+    expect(readWorkspaceSnapshotCursor(f.db, slotB)).toEqual({
+      acceptedBase: next,
+      head: next,
+      acceptedCommit: pinB,
+    });
+    expect(readWorkspaceSnapshotCursor(f.db, slotA)).toEqual(slotACursorAfterAccept);
+
+    const cold = await f.cold();
+    expect(readWorkspaceSnapshotCursor(cold, slotA)).toEqual(slotACursorAfterAccept);
+    expect(readWorkspaceSnapshotCursor(cold, slotB)).toEqual({
+      acceptedBase: next,
+      head: next,
+      acceptedCommit: pinB,
+    });
+  });
 });

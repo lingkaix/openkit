@@ -1837,4 +1837,98 @@ describe('Coordinator intent authority', () => {
     });
     db.sqlite.close();
   });
+
+  it('S4P W8 — advances one Goal through its original serialized owner, preserves exact Goal identity and replay outcome, and leaves a sibling Goal unchanged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w8-goal-owner-'));
+    const store = createPersistentStore(root);
+    const workspace = await store.createWorkspace('S4P W8 Goal isolation');
+    const db = openWorkspaceDb(root, workspace.id);
+    applyScopedMigrations(db);
+    try {
+      const person = {
+        actor: { kind: 'local' as const, userId: 'usr_00000000-0000-7000-8000-000000000001' },
+      };
+      const createAInput = {
+        workspaceId: workspace.id,
+        requestId: '11111111-1111-4111-8111-111111111801',
+        intent: 'Goal A initial intent',
+      };
+      const createdA = await executeGoalOperation('goal.create', createAInput, person, store, db);
+      const createdB = await executeGoalOperation(
+        'goal.create',
+        {
+          workspaceId: workspace.id,
+          requestId: '11111111-1111-4111-8111-111111111802',
+          intent: 'Goal B untouched sibling intent',
+        },
+        person,
+        store,
+        db
+      );
+      const goalA = createdA.goal!;
+      const goalB = createdB.goal!;
+      expect(goalA.goalId).not.toBe(goalB.goalId);
+
+      // Exact replay of goal.create for A returns the exact original Goal without creating a duplicate.
+      const replayedA = await executeGoalOperation('goal.create', createAInput, person, store, db);
+      expect(replayedA.goal?.goalId).toBe(goalA.goalId);
+      const siblingBefore = readGoalView(store, db, goalB.goalId);
+
+      // Advance Goal A via its original owner (revise intent + card create); replay is idempotent.
+      const reviseInput = {
+        workspaceId: workspace.id,
+        threadId: goalA.threadId,
+        goalId: goalA.goalId,
+        requestId: '11111111-1111-4111-8111-111111111803',
+        expectedRevision: 0,
+        intent: 'Goal A revised intent',
+      };
+      const revised = await executeGoalOperation(
+        'goal.intent.revise',
+        reviseInput,
+        person,
+        store,
+        db
+      );
+      expect(revised.goal).toMatchObject({
+        goalId: goalA.goalId,
+        intentRevision: 1,
+        intent: 'Goal A revised intent',
+      });
+      const revisedReplay = await executeGoalOperation(
+        'goal.intent.revise',
+        reviseInput,
+        person,
+        store,
+        db
+      );
+      expect(revisedReplay.goal).toEqual(revised.goal);
+
+      // Stale expectedRevision refuses without mutating Goal A or Goal B.
+      await expect(
+        executeGoalOperation(
+          'goal.intent.revise',
+          {
+            ...reviseInput,
+            requestId: '11111111-1111-4111-8111-111111111804',
+            expectedRevision: 0,
+            intent: 'Stale revision overwrite',
+          },
+          person,
+          store,
+          db
+        )
+      ).rejects.toThrow();
+
+      expect(readGoalView(store, db, goalA.goalId).goal).toMatchObject({
+        goalId: goalA.goalId,
+        intentRevision: 1,
+        intent: 'Goal A revised intent',
+      });
+      expect(readGoalView(store, db, goalB.goalId)).toEqual(siblingBefore);
+    } finally {
+      db.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

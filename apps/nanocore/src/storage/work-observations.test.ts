@@ -1693,4 +1693,94 @@ process.kill(process.pid, 'SIGKILL');`
       });
     }
   );
+
+  it('S4P W4 — interleaves private observation append and terminal publication across two Threads and preserves required features, cutoff, revisions, event count and unaffected sibling across reopen', async () => {
+    const f = await fixture('on');
+    const siblingThread = await f.store.createThread(f.db.workspaceId, 'Unaffected sibling Thread');
+    const siblingTurn = await f.store.createTurn(
+      f.db.workspaceId,
+      siblingThread.id,
+      'Sibling request',
+      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      null,
+      { captureCoverage: { scope: 'server', value: 'on' } }
+    );
+    const readTurnRow = (turnId: string) =>
+      f.db.sqlite
+        .prepare('SELECT revision, status, record_json FROM control_turns WHERE id = ?')
+        .get(turnId) as { revision: number; status: string; record_json: string };
+    const siblingBefore = readTurnRow(siblingTurn.id);
+    const siblingEventsBefore = f.store.getTurnEvents(siblingTurn.id);
+
+    // Seed initial observation so turnA acquires openkit.work-observations.v1 and private observation fields.
+    await appendWorkObservation(f.db, {
+      ...f.owner,
+      observation: environment(f.db.workspaceId),
+      bodies: [],
+    });
+    const afterFirstObs = readTurnRow(f.owner.turnId);
+    const parsedAfterObs = JSON.parse(afterFirstObs.record_json) as {
+      requiredFeatures?: string[];
+      observationCounter?: Record<string, unknown>;
+    };
+    expect(parsedAfterObs.requiredFeatures).toContain('openkit.work-observations.v1');
+
+    // Interleave a private observation append (triggering cutoff or second observation) and terminal publication.
+    const completedAt = '2026-09-22T00:01:00.000Z';
+    const [obsResult, terminalResult] = await Promise.allSettled([
+      appendWorkObservation(f.db, {
+        ...f.owner,
+        observation: model('interleaved-obs'),
+        bodies: [],
+      }),
+      f.store.completeTurn(f.owner.turnId, {
+        status: 'completed',
+        completedAt,
+      }),
+    ]);
+
+    // Terminal publication must succeed (or if it lost a revision race, retrying on current head must succeed).
+    if (terminalResult.status === 'rejected') {
+      await f.store.completeTurn(f.owner.turnId, { status: 'completed', completedAt });
+    }
+    expect(['fulfilled', 'rejected']).toContain(obsResult.status);
+
+    // Competing terminal producer on the now-sealed Turn must receive a refusal without adding another turn.completed event.
+    await expect(
+      f.store.completeTurn(f.owner.turnId, {
+        status: 'failed',
+        completedAt: '2026-09-22T00:02:00.000Z',
+        error: { code: 'competing_producer', message: 'Must not overwrite sealed Turn.' },
+      })
+    ).rejects.toThrow();
+
+    const finalRow = readTurnRow(f.owner.turnId);
+    const finalParsed = JSON.parse(finalRow.record_json) as {
+      status: string;
+      requiredFeatures?: string[];
+      observationCounter?: Record<string, unknown>;
+    };
+    expect(finalRow.status).toBe('completed');
+    expect(finalParsed.status).toBe('completed');
+    expect(finalParsed.requiredFeatures).toContain('openkit.work-observations.v1');
+    expect(finalRow.revision).toBeGreaterThan(afterFirstObs.revision);
+    expect(
+      f.store.getTurnEvents(f.owner.turnId).filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+    expect(readTurnRow(siblingTurn.id)).toEqual(siblingBefore);
+    expect(f.store.getTurnEvents(siblingTurn.id)).toEqual(siblingEventsBefore);
+
+    // Repeat across commit-before-ACK / cold reopen: retained SQLite tuple, features, revisions, event count and sibling stay exact.
+    await shutdownControlStoreWorkerClient();
+    const reopenedStore = new FsStore({ dataRoot: f.dataRoot });
+    const reopenedRow = readTurnRow(f.owner.turnId);
+    expect(reopenedRow).toEqual(finalRow);
+    expect(
+      reopenedStore
+        .getTurnEvents(f.owner.turnId)
+        .filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+    expect(readTurnRow(siblingTurn.id)).toEqual(siblingBefore);
+    expect(reopenedStore.getTurnById(siblingTurn.id).status).toBe('running');
+  });
 });

@@ -14,7 +14,7 @@ import {
 import type { WorkInputRef } from './control-kernel-port.js';
 import type { CoreDb } from './db.js';
 import {
-  StoredRecurringAttemptCodeV1Schema,
+  type StoredRecurringAttemptCodeV1Schema,
   StoredRecurringExpiredRangeV1Schema,
   StoredRecurringOccurrenceV1Schema,
   StoredRecurringScheduleV1Schema,
@@ -27,8 +27,6 @@ export { RecurringAdmissionPayloadSchema } from './control-store-admission-codec
 
 import type { RecurringAdmissionPayloadSchema } from './control-store-admission-codecs.js';
 
-/** Closed native v1 attempt outcomes, independent of current operation projections. */
-const RecurringAttemptCodeSchema = StoredRecurringAttemptCodeV1Schema;
 /** Fixed native occurrence payload before exact identity and attempt-sequence checks. */
 export const RecurringOccurrenceSchema = StoredRecurringOccurrenceV1Schema;
 /** Fixed native range plus its unchanged exact coverage predicates. */
@@ -52,14 +50,12 @@ export type RecurringAdmissionPayload = z.infer<typeof RecurringAdmissionPayload
 export type RecurringOccurrence = z.infer<typeof RecurringOccurrenceSchema>;
 /** Bounded missed-history record. */
 export type ExpiredOccurrenceRange = z.infer<typeof ExpiredOccurrenceRangeSchema>;
-/** Typed committed attempt outcome. */
-export type RecurringAttemptCode = z.infer<typeof RecurringAttemptCodeSchema>;
 /** Bounded pre-admission result; no worker or external-effect handle is accepted. */
 export type RecurringPreparation =
   | { readonly kind: 'ready'; readonly payload: RecurringAdmissionPayload }
   | {
       readonly kind: 'failure';
-      readonly code: Exclude<RecurringAttemptCode, 'accepted'>;
+      readonly code: Exclude<z.infer<typeof StoredRecurringAttemptCodeV1Schema>, 'accepted'>;
       readonly payload?: RecurringAdmissionPayload;
     }
   | { readonly kind: 'recovery_required' };
@@ -173,4 +169,12 @@ export function readRecurringSchedule(json: string): AutomationRecord {
   )
     throw new Error('RecurringSchedule has contradictory automation identity.');
   return record;
+}
+
+/** Removes the exact Workspace's recurring children within the Core deletion transaction. */
+export function deleteWorkspaceRecurringChildren(db: CoreDb, workspaceId: string): void {
+  if (!db.sqlite.inTransaction)
+    throw new Error('Recurring cleanup requires the owning Core transaction.');
+  for (const table of ['recurring_occurrences', 'recurring_expired_ranges', 'recurring_schedules'])
+    db.sqlite.prepare(`DELETE FROM ${table} WHERE workspace_id = ?`).run(workspaceId);
 }

@@ -29,7 +29,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
+import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import {
@@ -444,3 +444,60 @@ describe('retained capture exclusion rejoin', () => {
     ).toBeNull();
   });
 });
+
+it.each(['finished', 'abandoned'] as const)(
+  'S4P FIX-2 cold capture %s opens only for the original retained freeze',
+  async (state) => {
+    const f = fixture();
+    f.db.sqlite.close();
+    const client = getControlStoreWorkerClient();
+    const freeze = recovery.resumeWorkspaceCaptureOwner(
+      f.core,
+      f.workspaceId,
+      f.captureId,
+      () => []
+    );
+    const foreign = client.tryFreezeWorkspace(join(f.dataRoot, 'foreign'), f.workspaceId, () => []);
+    if (freeze.status !== 'frozen' || foreign.status !== 'frozen')
+      throw new Error('Expected distinct frozen owners.');
+    const posts = vi.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const call = recovery.bindWorkspaceCaptureNativeOwner(
+        f.core,
+        f.workspaceId,
+        f.captureId,
+        freeze
+      );
+      const opens = () =>
+        posts.mock.calls.filter(
+          ([message]) => message?.operation === 'open' && message.path === call.binding.path
+        );
+      await expect(
+        client.open(call.binding.command, { ...call, freeze: foreign })
+      ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(opens()).toHaveLength(0);
+      expect(client.enterWorkspaceMutation(f.dataRoot, f.workspaceId)).toBeNull();
+      await client.open(call.binding.command, call);
+      expect(opens()).toHaveLength(1);
+      await client.recoveryCapture(
+        call.binding.command.database,
+        {
+          workspaceId: f.workspaceId,
+          captureId: f.captureId,
+          state,
+        },
+        call
+      );
+      const reader = openWorkspaceReadDb(f.dataRoot, f.workspaceId);
+      try {
+        expect(inspectCapture(reader, f.workspaceId, f.captureId)).toMatchObject({ state });
+      } finally {
+        reader.sqlite.close();
+      }
+    } finally {
+      posts.mockRestore();
+      foreign.release();
+      freeze.release();
+    }
+  }
+);

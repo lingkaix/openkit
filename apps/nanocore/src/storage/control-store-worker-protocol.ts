@@ -209,6 +209,7 @@ import {
 } from './control-store-publication-codecs.js';
 import type {
   ControlRecoveryCaptureInput,
+  ControlRecoveryCapturePinInput,
   ControlRecoveryCleanupInput,
   ControlRecoveryMoveOutInput,
   ControlRecoverySafetyInput,
@@ -1699,6 +1700,13 @@ const serverWorkOwnerResultSchema = z.discriminatedUnion('kind', [
 /** One result from the original Server work mutation's covering FULL commit. */
 export type ServerWorkOwnerMutationResult = z.infer<typeof serverWorkOwnerResultSchema>;
 
+/** The canonical destination and its physical identity selected by an unscoped OPEN. */
+export interface UnscopedOpenFile {
+  readonly path: string;
+  readonly parent: string;
+  readonly leaf: string | null;
+}
+
 /**
  * Trusted internal database-worker requests.
  *
@@ -1729,6 +1737,8 @@ export type ControlWorkerCommand =
           readonly dataRoot?: string;
           /** Admitted private Storage binding; never derived from an incoming content locator. */
           readonly contentMount?: ControlProductContentMount;
+          /** Transient physical proof from the client's unscoped admission gate. */
+          readonly unscopedFile?: UnscopedOpenFile;
         }
       | {
           readonly operation: 'app-kernel';
@@ -1739,6 +1749,10 @@ export type ControlWorkerCommand =
       | { readonly operation: 'recovery-history'; readonly workspaceId: string }
       | { readonly operation: 'recovery-cleanup'; readonly input: ControlRecoveryCleanupInput }
       | { readonly operation: 'recovery-capture'; readonly input: ControlRecoveryCaptureInput }
+      | {
+          readonly operation: 'recovery-capture-pin';
+          readonly input: ControlRecoveryCapturePinInput;
+        }
       | {
           readonly operation: 'recovery-source-reactivation';
           readonly input: ControlRecoverySourceReactivationInput;
@@ -2304,6 +2318,7 @@ export type ControlWorkerReply = {
         | 'publication'
         | 'recovery-cleanup'
         | 'recovery-capture'
+        | 'recovery-capture-pin'
         | 'recovery-move-out';
     }
   | {
@@ -2986,6 +3001,7 @@ export function isControlWorkerReply(value: unknown): value is ControlWorkerRepl
     reply.operation === 'products' ||
     reply.operation === 'recovery-cleanup' ||
     reply.operation === 'recovery-capture' ||
+    reply.operation === 'recovery-capture-pin' ||
     reply.operation === 'recovery-move-out' ||
     reply.operation === 'publication'
   )
@@ -3352,15 +3368,18 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       /^sha256:[0-9a-f]{64}(?![\s\S])/.test(value.input.manifestDigest) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
-  if (value.operation === 'recovery-capture')
+  if (value.operation === 'recovery-capture' || value.operation === 'recovery-capture-pin')
     return (
       exactFields(value, [...scoped, 'input']) &&
       isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'captureId', 'state']) &&
       WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
       typeof value.input.captureId === 'string' &&
       value.input.captureId.trim().length > 0 &&
-      (value.input.state === 'finished' || value.input.state === 'abandoned') &&
+      (value.operation === 'recovery-capture-pin'
+        ? exactFields(value.input, ['workspaceId', 'captureId', 'origin']) &&
+          (value.input.origin === 'manual' || value.input.origin === 'automatic')
+        : exactFields(value.input, ['workspaceId', 'captureId', 'state']) &&
+          (value.input.state === 'finished' || value.input.state === 'abandoned')) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'recovery-cleanup')
@@ -3422,6 +3441,7 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
           'serverOwner',
           'migrateServerOwner',
           'communicationExpiryPolicy',
+          'unscopedFile',
         ]
       ) &&
       typeof value.path === 'string' &&
@@ -3429,6 +3449,17 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       typeof value.create === 'boolean' &&
       (value.dataRoot === undefined ||
         (typeof value.dataRoot === 'string' && isAbsolute(value.dataRoot))) &&
+      (value.unscopedFile === undefined ||
+        (value.dataRoot === undefined &&
+          isRecord(value.unscopedFile) &&
+          exactFields(value.unscopedFile, ['path', 'parent', 'leaf']) &&
+          typeof value.unscopedFile.path === 'string' &&
+          isAbsolute(value.unscopedFile.path) &&
+          typeof value.unscopedFile.parent === 'string' &&
+          /^\d+:\d+$/.test(value.unscopedFile.parent) &&
+          (value.unscopedFile.leaf === null ||
+            (typeof value.unscopedFile.leaf === 'string' &&
+              /^\d+:\d+$/.test(value.unscopedFile.leaf))))) &&
       (value.migrateServerOwner === undefined ||
         (value.migrateServerOwner === true && value.serverOwner !== undefined && !value.create)) &&
       (value.communicationExpiryPolicy === undefined ||
