@@ -5361,6 +5361,7 @@ function readNanoHostEffectResult(
           'observingPhysicalEpoch',
           'proofKind',
           'state',
+          'writerObservation',
         ])
       );
       if (

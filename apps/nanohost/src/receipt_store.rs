@@ -119,7 +119,6 @@ pub(crate) struct ReceiptStore {
     directory: File,
     _lock: File,
     identity: StoreIdentity,
-    previous_epoch: Option<String>,
 }
 
 impl ReceiptStore {
@@ -218,7 +217,6 @@ impl ReceiptStore {
             directory,
             _lock: lock,
             identity,
-            previous_epoch: None,
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
@@ -227,7 +225,6 @@ impl ReceiptStore {
             store.check_identity()?;
             store.discard_uncommitted_receipts()?;
             if store.identity.current_physical_epoch != epoch {
-                store.previous_epoch = Some(store.identity.current_physical_epoch.clone());
                 let mut next = store.identity.clone();
                 next.current_physical_epoch = epoch.to_owned();
                 next.retired_in_current_epoch.clear();
@@ -237,24 +234,28 @@ impl ReceiptStore {
         Ok(store)
     }
 
-    /// Recognizes an original from this authenticated receipt store after the startup barrier.
-    ///
-    /// Older Epochs remain eligible through the original retained Create receipt. Retired or
-    /// unrecognized scope remains pending. This read cannot issue or replay any command.
-    pub(crate) fn recognizes_stop_origin(&self, origin: &str, input: &Value) -> io::Result<bool> {
+    /// Projects the exact original storage ref and generation from one retained Create.
+    /// An immediate predecessor without that receipt cannot supply a writer identity.
+    pub(crate) fn read_original_stop_storage(
+        &self,
+        origin: &str,
+        input: &Value,
+    ) -> io::Result<Option<(String, u64)>> {
         self.check_identity()?;
         let Some(scope) = stop_scope_digest(input) else {
-            return Ok(false);
+            return Ok(None);
         };
         let attempt_id = required_id(input, "leaseId")?;
         let sandbox_id = required_id(input, "sandboxId")?;
         if origin == self.identity.current_physical_epoch {
-            return Ok(false);
+            return Ok(None);
         }
-        if self.previous_epoch.as_deref() == Some(origin) {
-            return Ok(true);
-        }
-        for entry in fs::read_dir(&self.root)?.take(4096) {
+        let mut original_storage = None;
+        for (index, entry) in fs::read_dir(&self.root)?.take(4097).enumerate() {
+            // An incomplete census or ambiguous Create cannot supply an exact writer ref.
+            if index == 4096 {
+                return Ok(None);
+            }
             let name = entry?.file_name();
             let Some(key) = name
                 .to_str()
@@ -273,10 +274,13 @@ impl ReceiptStore {
                     .and_then(Value::as_str)
                     == Some(scope.as_str())
             {
-                return Ok(true);
+                if original_storage.is_some() {
+                    return Ok(None);
+                }
+                original_storage = Some((receipt.storage_ref, receipt.attachment_generation));
             }
         }
-        Ok(false)
+        Ok(original_storage)
     }
 
     /// Returns the store pin for authenticated readiness.

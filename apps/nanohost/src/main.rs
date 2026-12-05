@@ -670,18 +670,27 @@ fn execute_effect_command(
             } else {
                 match coordinator.stop_incarnation(incarnation, origin, name) {
                     Ok(proof) if proof.state == "deleted" => {
-                        let mut result = serde_json::json!({
+                        if let Some(storage) = coordinator.stopped_storage(incarnation, origin) {
+                            let mut result = serde_json::json!({
                             "state": "deleted",
                             "proofKind": "exact",
                             "sandboxId": name,
                             "incarnationId": incarnation,
                             "originPhysicalEpoch": origin,
                             "observingPhysicalEpoch": coordinator.physical_epoch(),
-                        });
-                        if let Some(summary) = proof.resource_summary {
-                            result["resourceSummary"] = summary;
+                            "writerObservation": stopped_writer_projection(
+                                &storage.storage_ref,
+                                &storage.scope_digest,
+                                storage.attachment_generation,
+                            ),
+                            });
+                            if let Some(summary) = proof.resource_summary {
+                                result["resourceSummary"] = summary;
+                            }
+                            result
+                        } else {
+                            serde_json::json!({"state": "stop-pending"})
                         }
-                        result
                     }
                     Ok(_) => serde_json::json!({"state": "stop-pending"}),
                     Err(epoch_coordinator::StopIncarnationError::Refused) => {
@@ -1054,14 +1063,19 @@ fn observe_prior_epoch_stop(
     let Some((origin, incarnation, name)) = scoped() else {
         return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
     };
-    if !coordinator.can_observe_predecessor_absence()
-        || !matches!(
-            receipt_store.recognizes_stop_origin(origin, &command.input),
-            Ok(true)
-        )
-    {
+    if !coordinator.can_observe_predecessor_absence() {
         return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
     }
+    // Read back the renewed writer's exact association; the retained Create only names it.
+    let Ok(Some((storage_ref, generation))) =
+        receipt_store.read_original_stop_storage(origin, &command.input)
+    else {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    };
+    let Some(scope_digest) = coordinator.read_predecessor_writer_scope(&storage_ref, generation)
+    else {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    };
     ExecutedEffectResult::Json(serde_json::json!({
         "state": "deleted",
         "proofKind": "epoch-fenced",
@@ -1069,7 +1083,22 @@ fn observe_prior_epoch_stop(
         "incarnationId": incarnation,
         "originPhysicalEpoch": origin,
         "observingPhysicalEpoch": coordinator.physical_epoch(),
+        "writerObservation": stopped_writer_projection(&storage_ref, &scope_digest, generation),
     }))
+}
+
+/// Projects writer absence independently from initialized or readable retained bytes.
+fn stopped_writer_projection(
+    storage_ref: &str,
+    scope_digest: &str,
+    generation: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "state": "detached",
+        "storageRef": storage_ref,
+        "scopeDigest": scope_digest,
+        "attachmentGeneration": generation,
+    })
 }
 
 /// Applies the existing reconnect retention rule to the actual pending-result slot.

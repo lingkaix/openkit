@@ -2544,6 +2544,20 @@ impl EpochCoordinator {
         self.predecessor_absence_qualified = true;
     }
 
+    /// Reads the original writer's exact generation after the existing startup detach barrier.
+    pub(crate) fn read_predecessor_writer_scope(
+        &self,
+        storage_ref: &str,
+        generation: u64,
+    ) -> Option<String> {
+        if !self.can_observe_predecessor_absence() {
+            return None;
+        }
+        self.persistent_volumes
+            .read_detached_writer_scope(storage_ref, generation)
+            .ok()
+    }
+
     /// Returns the epoch-retained outer route projection for successor rebinding.
     pub fn outer_route_projection(&self) -> OuterRouteProjection {
         self.route_projection.clone()
@@ -2826,6 +2840,21 @@ impl EpochCoordinator {
         name: &str,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         self.stop_selected_incarnation(id, origin, name, false)
+    }
+
+    /// Projects the original storage tuple after the exact Stop returned a detach readback.
+    pub(crate) fn stopped_storage(
+        &self,
+        id: &str,
+        origin: &str,
+    ) -> Option<&StorageAttachmentRequest> {
+        if origin != self.physical_epoch {
+            return None;
+        }
+        self.incarnation_bindings()?
+            .stopped
+            .get(id)
+            .map(|entry| &entry.storage)
     }
 
     fn stop_selected_incarnation(

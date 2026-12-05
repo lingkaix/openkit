@@ -5197,6 +5197,55 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     }
   });
 
+  it('consumes the authenticated original writer observation and rejects a malformed generation', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const scope = fixtureIncarnation('s5-writer-observation');
+      const requestId = 'a9'.padStart(64, 'e');
+      const consumeResult = vi.fn(async () => undefined);
+      const result = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId,
+        input: {
+          incarnationId: scope.incarnationId,
+          backendSessionId: scope.backendSessionId,
+          sandboxId: scope.sandboxId,
+        },
+        beforeDelivery: () => () => undefined,
+        consumeResult,
+      });
+      void result.catch(() => undefined);
+      const firstPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(firstPoll.status).toBe(200);
+      expect(JSON.parse(firstPoll.body)).toMatchObject(scopedCommand(scope, requestId));
+      const writerObservation = {
+        state: 'detached',
+        storageRef: 'worker-storage:original',
+        scopeDigest: `sha256:${'b'.repeat(64)}`,
+        attachmentGeneration: 7,
+      };
+      const route = '/api/nanohost/transport/effects/sandbox.delete/result';
+      const proof = deleteProof(scope, requestId, h.epoch);
+      const invalid = await h.post(route, {
+        ...proof,
+        writerObservation: { ...writerObservation, attachmentGeneration: 0 },
+      });
+      expect(invalid.status).toBe(409);
+      expect(consumeResult).not.toHaveBeenCalled();
+      expect(await h.post(route, { ...proof, writerObservation })).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(consumeResult).toHaveBeenCalledExactlyOnceWith({
+        ...consumedDelete(scope, h.epoch),
+        writerObservation,
+      });
+      expect(await result).toMatchObject({ writerObservation });
+    } finally {
+      await h.close();
+    }
+  });
+
   it('acknowledges StopPending as a typed cleanup hold without consuming a stop result or resending', async () => {
     const { NanoHostCleanupFencePendingError } = await import(
       './nanohost-runtime-target-records.js'

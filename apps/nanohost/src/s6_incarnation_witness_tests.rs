@@ -45,7 +45,8 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     const EPOCH_TWO: &str = "hepoch_019af584-9999-7abc-8123-456789abcdef";
     const EPOCH_THREE: &str = "hepoch_019af585-0000-7abc-8123-456789abcdef";
     let root = S6Root::new("older-stop-collision");
-    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    let (mut coordinator, worktree) =
+        EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
     coordinator.fixture_qualified_successor(EPOCH_THREE);
     let context = crate::credential_slots::CredentialSelectionContext {
         identity_id: "identity".into(),
@@ -77,7 +78,7 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     different["storage"] = json!({"storageRef": "storage-B", "attachmentGeneration": 1});
     let key = create_request_id(&different).unwrap();
     let mut exact = original.clone();
-    exact["storage"] = json!({"storageRef": "storage-A", "attachmentGeneration": 1});
+    exact["storage"] = json!({"storageRef": "storage-one", "attachmentGeneration": 1});
     let exact_key = create_request_id(&exact).unwrap();
     let mut at_e1 = open_at(EPOCH_ONE);
     assert!(matches!(
@@ -117,8 +118,8 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         proof
     };
     assert_eq!(
-        observe(&make_stop(original.clone(), EPOCH_TWO))["proofKind"],
-        "epoch-fenced"
+        observe(&make_stop(original.clone(), EPOCH_TWO)),
+        json!({"state": "stop-pending"})
     );
     assert_eq!(
         observe(&make_stop(original.clone(), EPOCH_ONE)),
@@ -127,9 +128,29 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
 
     fs::write(&exact_path, &exact_bytes).unwrap();
     fs::set_permissions(&exact_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let attached = coordinator.inspect_storage("storage-one", 1);
+    assert_eq!(attached["attachment"]["sandboxId"], VECTOR_NH_NAME);
+    assert_eq!(
+        observe(&make_stop(original.clone(), EPOCH_ONE)),
+        json!({"state": "stop-pending"})
+    );
+    test_store(&root.0.join("volumes"))
+        .release_writer(&WriterAbsenceProof::fixture(None))
+        .unwrap();
+    // Retained-byte availability is not a writer observation.
+    fs::remove_dir_all(worktree.parent().unwrap().parent().unwrap()).unwrap();
+    assert_eq!(
+        coordinator.inspect_storage("storage-one", 1)["state"],
+        "incomplete"
+    );
     let exact_proof = observe(&make_stop(original.clone(), EPOCH_ONE));
     assert_eq!(exact_proof["proofKind"], "epoch-fenced");
     assert_eq!(exact_proof["incarnationId"], VECTOR_SBXI);
+    assert_eq!(
+        exact_proof["writerObservation"],
+        json!({"state": "detached", "storageRef": "storage-one",
+            "scopeDigest": attached["scopeDigest"], "attachmentGeneration": 1})
+    );
     let other_package = make_input(VECTOR_SBXI, "different-package-of-A", "attempt-A");
     assert_eq!(
         observe(&make_stop(other_package, EPOCH_ONE)),

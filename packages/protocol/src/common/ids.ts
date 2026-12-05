@@ -143,6 +143,19 @@ export const SandboxAttachmentSelectorSchema = z.strictObject({
   attachmentGeneration: z.number().int().positive().safe(),
 });
 
+/** Observation of the original writer, independent of retained-byte condition. */
+export const SandboxStoppedWriterObservationSchema = z.strictObject({
+  state: z.literal('detached'),
+  storageRef: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[^\p{Cc}]+$/u)
+    .refine((ref) => ref.trim() === ref),
+  scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  attachmentGeneration: z.number().int().positive().safe(),
+});
+
 /** A physical stop receipt contains the observing and original Epochs or preserves the hold. */
 export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
   z.strictObject({
@@ -157,6 +170,8 @@ export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
     sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
     originPhysicalEpoch: NanoHostPhysicalEpochSchema,
     observingPhysicalEpoch: NanoHostPhysicalEpochSchema,
+    // A stop without the original writer observation cannot authorize attachment release.
+    writerObservation: SandboxStoppedWriterObservationSchema.optional(),
   }),
 ]);
 
