@@ -1594,7 +1594,7 @@ async function restoreArchivedWorkspace(
         const goals = (() => {
           const reader = openWorkspaceReadDb(stage, workspaceId);
           try {
-            return planWorkspaceGoalStops(owner, actor, reader.sqlite);
+            return planWorkspaceGoalStops(owner, actor, reader);
           } finally {
             reader.sqlite.close();
           }

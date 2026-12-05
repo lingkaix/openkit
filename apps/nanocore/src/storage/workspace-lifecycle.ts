@@ -3,9 +3,9 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { copyVerifiedFile, syncCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
-import { prepareAuditEventStatement, prepareServerAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
@@ -15,15 +15,16 @@ import {
 } from '../auth/operation-authorizer.js';
 import type { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
-import { ControlGoalCommandInputSchema } from '../runtime/goal-codecs.js';
-import { readPendingRequest } from '../runtime/pending-requests.js';
 import {
   createWorkspaceDeletionClosure,
   listWorkspaceDeletionHoldRecordIds,
+  prepareWorkspaceDeletionTerminalAudit,
 } from '../workspace-deletion-evidence.js';
 import type { FileStorageAdmission } from './artifacts/file-admission.js';
-import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
-import { commandInputHash } from './control-store-input.js';
+import {
+  prepareWorkspaceGoalStops,
+  prepareWorkspacePendingStops,
+} from './control-store-recovery.js';
 import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
@@ -334,56 +335,22 @@ function readWorkspaceRuntimeCensus(
   };
 }
 
-/** Prepares existing Goal cancellation tuples for an archive or a private restore candidate. */
+/** Supplies current Workspace authority to the existing native Goal closeout preparation. */
 export function planWorkspaceGoalStops(
-  { coreDb, workspaceId, store }: LifecycleOwner,
+  owner: LifecycleOwner,
   actor: Actor | undefined,
-  sqlite: WorkspaceDb['sqlite']
+  db: WorkspaceDb
 ) {
-  const goals = sqlite
-    .prepare(`
-      SELECT goal_id AS goalId, thread_id AS threadId,
-             json_extract(payload_json, '$.changeRevision') AS expectedRevision
-      FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
-        NOT IN ('accepted', 'cancelled') ORDER BY goal_id
-    `)
-    .all() as { goalId: string; threadId: string; expectedRevision: number }[];
-  if (!goals.length) return [];
-  if (!actor || !store)
-    throw workspaceLifecycleConflict('Workspace Goal stop authority is unavailable.');
-  const operation = 'goal.cancel';
-  return goals.map((goal) => {
-    const requestId = randomUUID();
-    const createdAt = new Date().toISOString();
-    const args = {
-      ...goal,
-      workspaceId,
-      requestId,
-      reason: 'Workspace lifecycle requires Goal cancellation.',
-    };
-    const scope = { workspaceId, threadId: goal.threadId, actorId: actor.userId };
-    return ControlGoalCommandInputSchema.parse({
-      command: { operation, arguments: args },
+  return prepareWorkspaceGoalStops(db, () => {
+    if (!actor || !owner.store)
+      throw workspaceLifecycleConflict('Workspace Goal stop authority is unavailable.');
+    return {
       context: { actor },
-      administrator: isCurrentDeploymentAdministrator(coreDb, actor)
-        ? requireCurrentDeploymentAdmin(coreDb, actor)
+      administrator: isCurrentDeploymentAdministrator(owner.coreDb, actor)
+        ? requireCurrentDeploymentAdmin(owner.coreDb, actor)
         : null,
-      resourcePolicy: store.getWorkspaceResourceAccess(workspaceId),
-      receipt: {
-        key: commandRequestKey(operation, requestId, scope),
-        command: operation,
-        requestId,
-        scope,
-        inputHash: commandInputHash(args),
-        responseKind: 'goal',
-        createdAt,
-        expiresAt: commandRequestExpiresAt(createdAt),
-      },
-      grantAdmission: null,
-      externalEvidence: [],
-      proposalTurnId: null,
-      pendingItem: null,
-    });
+      resourcePolicy: owner.store.getWorkspaceResourceAccess(owner.workspaceId),
+    };
   });
 }
 
@@ -424,37 +391,11 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
           details: { children: unsupported },
         }
       );
-    const commands: Array<
-      Parameters<
-        ReturnType<typeof getControlStoreWorkerClient>['closeWorkspaceArchiveChildren']
-      >[4][number]
-    > = [];
-    for (const label of census) {
-      if (!label.startsWith('gate:')) continue;
-      const request = readPendingRequest(db.sqlite, label.slice(5));
-      if (!request) throw workspaceLifecycleConflict('Workspace Pending request changed.');
-      const now = new Date().toISOString();
-      const binding = {
-        workspaceId,
-        threadId: request.threadId,
-        requestId: request.requestId,
-        now,
-        actor: { kind: 'user' as const, id: actor.userId },
-        expected: [{ requestId: request.requestId, sourceHash: commandInputHash(request) }],
-      };
-      commands.push({
-        operation: 'pending',
-        input: {
-          input:
-            request.kind === 'approval'
-              ? { action: 'deny', ...binding, decisionContext: actor }
-              : { action: 'invalidate', ...binding, event: 'workspace.archive' },
-          entries: [],
-          products: [],
-          receipt: null,
-        },
-      });
-    }
+    const pendingIds = census.filter((row) => row.startsWith('gate:')).map((row) => row.slice(5));
+    const commands = prepareWorkspacePendingStops(db, actor, pendingIds).map((input) => ({
+      operation: 'pending' as const,
+      input,
+    }));
     return { commands, turns };
   } finally {
     db.sqlite.close();
@@ -725,27 +666,20 @@ async function deleteArchived(
     expectedBytes: selected.bytes,
     expectedSha256: selected.sha256,
   });
-  const audit = prepareAuditEventStatement(
-    prepareServerAuditEvent({
-      coreDb,
-      workspaceId,
-      requestId,
-      actor: { id: actor.userId, kind: 'user' },
-      category: 'command',
-      action: 'workspace.delete',
-      resource: `workspace:${workspaceId}`,
-      resourceRevision: fact.revision + 1,
-      outcome: 'succeeded',
-      summary: 'Workspace deleted with a verified operational backup and retention closure.',
-    })
-  );
+  const audit = prepareWorkspaceDeletionTerminalAudit({
+    coreDb,
+    workspaceId,
+    requestId,
+    actorId: actor.userId,
+    revision: fact.revision + 1,
+  });
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
     actor,
     audit,
     receipt: {
       command: 'workspace.lifecycle-delete',
       requestId,
-      inputHash: commandInputHash({ revision: fact.revision }),
+      inputHash: `sha256:${sha256CanonicalJson({ revision: fact.revision })}`,
       result: JSON.stringify(result),
     },
   });
@@ -765,7 +699,10 @@ export async function reapDeletedWorkspace(
         "SELECT response_json FROM idempotency_requests WHERE command_name = 'workspace.lifecycle-delete' AND response_id = ? AND input_hash = ?"
       )
       .pluck()
-      .all(workspaceId, commandInputHash({ revision: fact.revision - 1 })) as string[];
+      .all(
+        workspaceId,
+        `sha256:${sha256CanonicalJson({ revision: fact.revision - 1 })}`
+      ) as string[];
     if (records.length !== 1) return false;
     const result = deletionResult.parse(JSON.parse(records[0]!));
     if (result.generation !== fact.generation) return false;
@@ -852,7 +789,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
     const goals = (() => {
       const reader = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
       try {
-        return planWorkspaceGoalStops(owner, actor, reader.sqlite);
+        return planWorkspaceGoalStops(owner, actor, reader);
       } finally {
         reader.sqlite.close();
       }
@@ -911,7 +848,7 @@ export async function deleteWorkspaceGeneration(
       owner,
       'workspace.lifecycle-delete',
       requestId,
-      commandInputHash({ revision: expectedRevision })
+      `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
     );
     if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
       return {

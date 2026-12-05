@@ -20,7 +20,12 @@ import {
   writeRetainedPrivateFile as writePrivateText,
 } from '@openkit/storage';
 import { z } from 'zod';
-import { listSqliteAuditEvents, listWorkspaceAuditEvents } from './audit-events.js';
+import {
+  listSqliteAuditEvents,
+  listWorkspaceAuditEvents,
+  prepareAuditEventStatement,
+  prepareServerAuditEvent,
+} from './audit-events.js';
 import { listWorkspaceUsageRecords } from './capability/usage-ledger.js';
 import { listStoredWorkspaceEvidenceBundles } from './evidence-bundles.js';
 import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
@@ -149,6 +154,29 @@ export function listWorkspaceDeletionHoldRecordIds(
   return [
     ...new Set(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS.flatMap((owner) => recordIds[owner])),
   ].sort();
+}
+
+/** Prepares the Core audit fact committed with the selected terminal deletion. */
+export function prepareWorkspaceDeletionTerminalAudit(input: {
+  coreDb: CoreDb;
+  workspaceId: string;
+  requestId: string;
+  actorId: string;
+  revision: number;
+}) {
+  const { actorId, revision, ...scope } = input;
+  return prepareAuditEventStatement(
+    prepareServerAuditEvent({
+      ...scope,
+      actor: { id: actorId, kind: 'user' },
+      category: 'command',
+      action: 'workspace.delete',
+      resource: `workspace:${scope.workspaceId}`,
+      resourceRevision: revision,
+      outcome: 'succeeded',
+      summary: 'Workspace deleted with a verified operational backup and retention closure.',
+    })
+  );
 }
 
 /** Creates, seals, and verifies one immutable Workspace deletion closure. */
