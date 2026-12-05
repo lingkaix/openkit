@@ -88,11 +88,21 @@ afterEach(async () => {
 function registryFact(coreDb: ReturnType<typeof createTestCoreDb>, id: string) {
   return coreDb.sqlite
     .prepare(
-      'SELECT workspace_id, owner_user_id, status, revision FROM workspace_registry WHERE workspace_id = ?'
+      'SELECT workspace_id, owner_user_id, revision FROM workspace_registry WHERE workspace_id = ?'
     )
-    .get(id) as
-    | { workspace_id: string; owner_user_id: string; status: string; revision: number }
-    | undefined;
+    .get(id) as { workspace_id: string; owner_user_id: string; revision: number } | undefined;
+}
+
+function lifecycleStateFact(coreDb: ReturnType<typeof createTestCoreDb>, id: string) {
+  const columns = coreDb.sqlite
+    .prepare('PRAGMA table_info(workspace_registry)')
+    .all()
+    .map((column) => (column as { name: string }).name);
+  if (!columns.includes('lifecycle_state')) return { column: false, state: null };
+  const row = coreDb.sqlite
+    .prepare('SELECT lifecycle_state FROM workspace_registry WHERE workspace_id = ?')
+    .get(id) as { lifecycle_state: string | null } | undefined;
+  return { column: true, state: row?.lifecycle_state ?? null };
 }
 
 function generationFact(coreDb: ReturnType<typeof createTestCoreDb>, id: string) {
@@ -166,7 +176,12 @@ function expectRegistryStatus(
   id: string,
   status: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted'
 ) {
-  expect(registryFact(coreDb, id)?.status.toLowerCase()).toBe(status);
+  expect(lifecycleStateFact(coreDb, id)).toEqual({ column: true, state: status });
+}
+
+async function expectLifecycleResponse(response: Response, state: string) {
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(((await response.clone().json()) as { state?: unknown }).state).toBe(state);
 }
 
 async function captureBackup(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
@@ -183,10 +198,21 @@ async function captureBackup(f: Awaited<ReturnType<typeof fixture>>, id = worksp
   return { backupId, files: archiveFiles(Buffer.from(await download.arrayBuffer())), report };
 }
 
-async function archiveWorkspace(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
-  return request(f.app, 'workspace.update', {
+async function archiveWorkspace(
+  f: Awaited<ReturnType<typeof fixture>>,
+  id = workspaceId,
+  deleteAfter?: boolean
+) {
+  return request(f.app, 'workspace.archive', {
     workspaceId: id,
-    status: 'archived',
+    ...(deleteAfter === undefined ? {} : { deleteAfter }),
+    requestId: randomUUID(),
+  });
+}
+
+async function unarchiveWorkspace(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
+  return request(f.app, 'workspace.unarchive', {
+    workspaceId: id,
     requestId: randomUUID(),
   });
 }
@@ -378,11 +404,21 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
         expectedRegistryRevision: 1,
         requestId: randomUUID(),
       });
-      expect(directDelete.status, await directDelete.clone().text()).toBe(409);
+      const directDeleteText = await directDelete.clone().text();
+      expect(directDelete.status, directDeleteText).toBe(409);
+      expect(directDeleteText).toContain('workspace.archive');
+      expect(directDeleteText).toContain('deleteAfter');
+      expect(lifecycleAuthority(f)).toEqual(before);
+      const recordEdit = await request(f.app, 'workspace.update', {
+        workspaceId,
+        status: 'archived',
+        requestId: randomUUID(),
+      });
+      expect(recordEdit.status, await recordEdit.clone().text()).toBe(400);
       expect(lifecycleAuthority(f)).toEqual(before);
 
       const archived = await archiveWorkspace(f);
-      expect(archived.status, await archived.clone().text()).toBe(200);
+      await expectLifecycleResponse(archived, 'archived');
       expectRegistryStatus(f.coreDb, workspaceId, 'archived');
       const blockedWrite = await request(f.app, 'thread.create', {
         workspaceId,
@@ -392,11 +428,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       });
       expect(blockedWrite.status).toBe(409);
 
-      const unarchived = await request(f.app, 'workspace.update', {
-        workspaceId,
-        status: 'active',
-        requestId: randomUUID(),
-      });
+      const unarchived = await unarchiveWorkspace(f);
       expect(unarchived.status, await unarchived.clone().text()).toBe(200);
       expectRegistryStatus(f.coreDb, workspaceId, 'active');
       const reopenedWrite = await request(f.app, 'thread.create', {
@@ -408,7 +440,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       expect(reopenedWrite.status, await reopenedWrite.clone().text()).toBe(200);
 
       const archivedAgain = await archiveWorkspace(f);
-      expect(archivedAgain.status, await archivedAgain.clone().text()).toBe(200);
+      await expectLifecycleResponse(archivedAgain, 'archived');
       expectRegistryStatus(f.coreDb, workspaceId, 'archived');
       const revision = registryFact(f.coreDb, workspaceId)!.revision;
       const deleted = await request(f.app, 'workspace.delete', {
@@ -420,6 +452,30 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       expect(deleted.status, await deleted.clone().text()).toBe(200);
       expectRegistryStatus(f.coreDb, workspaceId, 'deleted');
       expect(lifecycleAuthority(f, sibling.id)).toEqual(siblingBefore);
+    },
+    120_000
+  );
+
+  u1TargetWitness(
+    '[C-W4,W5,W8] archive with deleteAfter deletes an empty Active Workspace while deleteAfter false keeps it Archived',
+    async () => {
+      const f = await fixture();
+      const chainedTarget = await createSibling(f, 'U1 chained archive delete');
+      const archiveOnly = await createSibling(f, 'U1 archive only control');
+      const chained = await archiveWorkspace(f, chainedTarget.id, true);
+      await expectLifecycleResponse(chained, 'deleted');
+      expectRegistryStatus(f.coreDb, chainedTarget.id, 'deleted');
+      const kept = await archiveWorkspace(f, archiveOnly.id, false);
+      await expectLifecycleResponse(kept, 'archived');
+      expectRegistryStatus(f.coreDb, archiveOnly.id, 'archived');
+      expect(f.store.getWorkspace(archiveOnly.id)).toBeDefined();
+      const archivedWrite = await request(f.app, 'thread.create', {
+        workspaceId: archiveOnly.id,
+        name: 'Archived control write',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
+      expect(archivedWrite.status).toBe(409);
     },
     120_000
   );
@@ -470,7 +526,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       expect(lifecycleAuthority(f).registry).toEqual(beforeRestore.registry);
 
       const archived = await archiveWorkspace(f);
-      expect(archived.status, await archived.clone().text()).toBe(200);
+      await expectLifecycleResponse(archived, 'archived');
       expectRegistryStatus(f.coreDb, workspaceId, 'archived');
       const predecessor = generationFact(f.coreDb, workspaceId);
       expect(predecessor).toEqual({ column: true, generation: expect.any(Number) });
@@ -536,7 +592,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       ).not.toBe('closed');
       const before = lifecycleAuthority(f);
       const archived = await archiveWorkspace(f);
-      expect(archived.status, await archived.clone().text()).toBe(200);
+      await expectLifecycleResponse(archived, 'archiving');
       expectRegistryStatus(f.coreDb, workspaceId, 'archiving');
       expect(f.store.listThreads(workspaceId)).toEqual(before.threads);
       expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(true);
