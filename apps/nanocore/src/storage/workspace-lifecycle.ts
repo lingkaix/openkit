@@ -746,6 +746,7 @@ export async function runWorkspaceLifecycleExclusive<T>(
 
 /** Acknowledges W4 and completes an immediately quiescent archive under the same freeze. */
 export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, deleteAfter: boolean) {
+  admitWorkspaceLifecycle(owner, actor);
   let turns: string[] = [];
   const response = await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
@@ -804,6 +805,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
 
 /** Reopens Archived or cancels a blocked archive after selecting the same readable generation. */
 export async function unarchiveWorkspace(owner: LifecycleOwner, actor: Actor) {
+  admitWorkspaceLifecycle(owner, actor);
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
     const fact = current(owner);
@@ -824,6 +826,7 @@ export async function deleteWorkspaceGeneration(
   expectedRevision: number,
   requestId: string
 ) {
+  admitWorkspaceLifecycle(owner, actor);
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
     const fact = current(owner);
