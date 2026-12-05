@@ -23,7 +23,7 @@ import {
   resourceCatalogDocumentPath,
 } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { listSchedulerExecutionAttemptsByTurnId } from '../runtime/execution-attempts.js';
+import { provesCancelledTaskBeforeAdmission } from '../runtime/execution-attempts.js';
 import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,
@@ -39,14 +39,15 @@ import {
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
 import {
-  classifyWorkerCheckpointDiagnostics,
   hasTerminalTaskWorkerOutcome,
   listExportableWorkerCheckpoints,
-  type WorkerCheckpointRecord,
 } from '../runtime/worker-checkpoints.js';
 import { listWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
-import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
-import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
+import {
+  commandRequestExpiresAt,
+  commandRequestKey,
+  readCommandRequestRecordsFromSqlite,
+} from './command-request-records.js';
 import {
   applyControlPendingTransition,
   type ControlPendingTransition,
@@ -87,32 +88,6 @@ import {
   writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
-/** A cancelled admission without a Product Turn is terminal when no runtime ever owned it. */
-function provesNeverAdmittedTaskCheckpoint(coreDb: CoreDb, checkpoint: WorkerCheckpointRecord) {
-  if (
-    checkpoint.stage !== 'failed' ||
-    checkpoint.stopReason !== 'error' ||
-    checkpoint.goalId !== null ||
-    checkpoint.taskId !== null ||
-    checkpoint.workerSessionId !== null ||
-    checkpoint.iteration !== 0 ||
-    checkpoint.contextDigest !== null ||
-    classifyWorkerCheckpointDiagnostics(checkpoint.diagnosticsSummary) !== 'none'
-  )
-    return false;
-  const admissions = listSchedulerAdmissionLineage(coreDb, checkpoint);
-  const [admission] = admissions;
-  return (
-    admissions.length === 1 &&
-    admission?.status === 'cancelled' &&
-    admission.requestId === checkpoint.requestId &&
-    admission.workspaceId === checkpoint.workspaceId &&
-    admission.threadId === checkpoint.threadId &&
-    admission.turnId === checkpoint.turnId &&
-    listSchedulerExecutionAttemptsByTurnId(coreDb, checkpoint.turnId).length === 0
-  );
-}
-
 /** Lists Tasks whose current Thread outcome has not settled in the supplied Workspace cut. */
 export function readWorkspaceTaskCensus(db: WorkspaceDb, coreDb?: CoreDb): string[] {
   const { sqlite, workspaceId } = db;
@@ -148,7 +123,9 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb, coreDb?: CoreDb): strin
     else if (
       threadId !== undefined ||
       coreDb === undefined ||
-      !provesNeverAdmittedTaskCheckpoint(coreDb, checkpoint)
+      !provesCancelledTaskBeforeAdmission(coreDb, db, checkpoint, () =>
+        readCommandRequestRecordsFromSqlite(sqlite)
+      )
     )
       unresolved.add(`task:${checkpoint.threadId}`);
   }
