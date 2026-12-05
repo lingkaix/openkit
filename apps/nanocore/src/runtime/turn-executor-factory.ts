@@ -58,6 +58,7 @@ import {
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import {
   decode as decodeControlProduct,
   openControlStoreProductReadHandle,
@@ -83,6 +84,7 @@ import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { NanoHostCleanupOccurrence } from '../storage/nanohost-recovery-codecs.js';
 import {
+  prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
   readNanoHostPhysicalCleanupReceipt,
@@ -1287,14 +1289,14 @@ interface NanoHostIdleSandboxEviction {
   /** A settled exact local-close refusal requires wider cleanup rather than reuse or replay. */
   readonly closeCleanupRequired: boolean;
   readonly originPhysicalEpoch: string;
-  readonly physicalAbsent: boolean;
+  readonly priorEpoch: boolean;
   readonly sandboxBindingRef: string;
   readonly sandboxCompatibilityKey: string;
   readonly sandboxId: string;
   readonly sandboxRuntimeId: string;
   readonly target: NanoHostIdleSandboxAuthority['target'];
   /** Exact retained resident owner for wider cleanup; never the incoming Turn. */
-  readonly retirementOwner: WorkerBackendSessionRecord | null;
+  readonly retirementOwner: WorkerBackendSessionRecord;
 }
 
 /** Original incoming admission coordinates for the first wider retirement intent. */
@@ -3521,7 +3523,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     bindingRef: string,
     retirement?: Pick<
       NanoHostIdleSandboxEviction,
-      'originPhysicalEpoch' | 'physicalAbsent' | 'sandboxBindingRef'
+      'originPhysicalEpoch' | 'priorEpoch' | 'sandboxBindingRef'
     >
   ): Promise<void> {
     const bindings = this.readNanoHost(({ sqlite }) =>
@@ -3622,8 +3624,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<NanoHostClaimedCleanupResult> {
     const anchor = this.findDurableBackendSession(identity);
     if (!anchor) throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
-    if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch)
-      return this.observeFencedSandboxStop(anchor, carriage);
+    if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch) {
+      if (!carriage.stopOccurrence) throw new NanoHostCleanupFencePendingError();
+      return this.observeFencedSandboxStop(
+        anchor,
+        { original: carriage.stopOccurrence, observer: carriage.target },
+        carriage.assertCurrent
+      );
+    }
     if (this.liveClaimedCleanup.has(identity.packageSnapshotId))
       throw new Error('NanoHost cleanup already has a live claim owner.');
     const captureObservers = new Map<string, ReturnType<typeof observeWorkspaceCaptureWrites>>();
@@ -3763,16 +3771,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await endWorkerTurnJournalStep(store, scope, consume, 'completed', [digest]);
   }
 
-  /** Re-proves only the admitted historical stop. S5 owns every logical transition after this. */
+  /** Reads physical absence for one bound incarnation without settling its original cleanup. */
   private async observeFencedSandboxStop(
     session: WorkerBackendSessionRecord,
-    carriage: NanoHostCleanupCarriage
+    observation: NonNullable<NanoHostSessionEffectRequest['stopObservation']>,
+    assertCurrent: () => void
   ): Promise<Extract<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>> {
-    const original = carriage.stopOccurrence;
-    const observer = carriage.target;
+    const { original, observer } = observation;
     if (
       !this.sessionDispatch ||
-      !original ||
       original.physicalEpoch !== session.originPhysicalEpoch ||
       original.targetId !== session.runtimeTargetId ||
       original.deploymentId !== session.deploymentId
@@ -3784,22 +3791,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     });
     if (request.requestId !== original.deleteRequestId)
       throw new NanoHostCleanupFencePendingError();
-    carriage.assertCurrent();
+    assertCurrent();
     const { resourceSummary: _diagnostic, ...result } = requireNanoHostResultObject(
       await this.sessionDispatch.effect({
         ...request,
-        stopObservation: { original, observer },
-        beforeDelivery: () => carriage.assertCurrent,
-        consumeResult: async () => carriage.assertCurrent(),
+        stopObservation: observation,
+        beforeDelivery: () => assertCurrent,
+        consumeResult: async () => assertCurrent(),
         signal: AbortSignal.timeout(15_000),
       })
     );
-    carriage.assertCurrent();
+    assertCurrent();
     const proof = SandboxPhysicalStopResultSchema.parse({
       ...result,
       requestId: request.requestId,
     });
-    if (proof.state !== 'deleted' || proof.proofKind !== 'epoch-fenced')
+    if (
+      proof.state !== 'deleted' ||
+      proof.proofKind !== 'epoch-fenced' ||
+      proof.incarnationId !== request.input.incarnationId ||
+      proof.sandboxId !== request.input.sandboxId ||
+      proof.originPhysicalEpoch !== original.physicalEpoch ||
+      proof.observingPhysicalEpoch !== observer.physicalEpoch
+    )
       throw new NanoHostCleanupFencePendingError();
     const { identityId, deploymentId, targetId, connectionGeneration } = observer;
     return {
@@ -4559,7 +4573,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await this.handoffSandboxAgentSessionProofs(sandboxBindingRef, {
         sandboxBindingRef,
         originPhysicalEpoch,
-        physicalAbsent: !sameEpoch,
+        priorEpoch: !sameEpoch,
       });
       if (refusal && workspaceFence) {
         const owner = this.nanoHostOwner;
@@ -4994,13 +5008,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandbox.originPhysicalEpoch
     );
     if (sandboxOriginPhysicalEpoch === 'pre-witness') return 'capacity-saturated';
-    const physicalAbsent = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
+    const priorEpoch = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
     const processLocalSandbox =
-      !physicalAbsent &&
+      !priorEpoch &&
       this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey)?.sandboxRuntimeId ===
         sandbox.sandboxRuntimeId;
     if (
-      !physicalAbsent &&
+      !priorEpoch &&
       (sandbox.lifecycleState !== 'open' ||
         sandbox.healthState !== 'ready' ||
         sandbox.drainState !== 'accepting' ||
@@ -5047,7 +5061,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       readonly operationState: string;
     }>;
     if (
-      !physicalAbsent &&
+      !priorEpoch &&
       harnesses.some(
         (harness) =>
           (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
@@ -5059,7 +5073,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // A settled refused local close is cleanup work, never spare residency capacity.
     // Retire its complete idle Sandbox through the old resident's deletion owner without replay.
     const widenCleanup =
-      !physicalAbsent && harnesses.some((harness) => harness.closeCleanupRequired === 1);
+      !priorEpoch && harnesses.some((harness) => harness.closeCleanupRequired === 1);
     const liveSessions = [...this.sessions.values()].filter(
       (session) =>
         session.sharedHarness.sandbox.sandboxBindingRef === sandbox.sandboxBindingRef &&
@@ -5141,19 +5155,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return null;
     }
     if (
-      (!physicalAbsent && liveSessions.length > 0) ||
+      (!priorEpoch && liveSessions.length > 0) ||
       domainAttempts.length > 0 ||
-      (harnesses.length === 0 && !physicalAbsent) ||
+      (harnesses.length === 0 && !priorEpoch) ||
       harnesses.some(
         (harness) =>
           harness.activeTurnCount !== 0 ||
-          (!physicalAbsent && !['idle', 'settled'].includes(harness.operationState))
+          (!priorEpoch && !['idle', 'settled'].includes(harness.operationState))
       )
     ) {
       return 'capacity-saturated';
     }
     if (
-      physicalAbsent &&
+      priorEpoch &&
       this.coreDb.sqlite
         .prepare(
           "SELECT 1 FROM scheduler_execution_attempts WHERE binding_ref = ? AND phase <> 'closed' LIMIT 1"
@@ -5199,7 +5213,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         (binding) =>
           binding.currentTurnId !== null ||
           binding.currentAttemptId !== null ||
-          (!physicalAbsent &&
+          (!priorEpoch &&
             binding.lifecycleState !== 'closed' &&
             (binding.lifecycleState !== 'open' ||
               binding.cleanupState !== 'clean' ||
@@ -5237,7 +5251,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !forceRetirement &&
       !widenCleanup &&
       sandbox.sandboxCompatibilityKey === desiredKey &&
-      !physicalAbsent
+      !priorEpoch
     ) {
       return null;
     }
@@ -5254,10 +5268,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ? this.readNanoHost((native) => getWorkerBackendSession(native, retainedOwner.attemptId))
       : null;
     if (
-      (!retirementOwner && !physicalAbsent) ||
-      (retirementOwner !== null &&
-        nanoHostIncarnationIdFromBackendSessionId(retirementOwner.backendSessionId) !==
-          sandbox.sandboxRuntimeId)
+      !retirementOwner ||
+      nanoHostIncarnationIdFromBackendSessionId(retirementOwner.backendSessionId) !==
+        sandbox.sandboxRuntimeId
     ) {
       // A missing owner cannot authorize a synthetic idle execution or a guessed delete.
       return 'capacity-saturated';
@@ -5280,7 +5293,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       originPhysicalEpoch: sandboxOriginPhysicalEpoch,
       retirementOwner,
       target,
-      physicalAbsent,
+      priorEpoch,
       sandboxBindingRef: sandbox.sandboxBindingRef,
       sandboxCompatibilityKey: sandbox.sandboxCompatibilityKey,
       sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
@@ -5421,12 +5434,63 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (selectedBinding.currentSandboxBindingRef === eviction.sandboxBindingRef)
         authorizedReplacementBinding = selectedBinding;
     }
+    const readRetainedStorage = () =>
+      this.readNanoHost((owner) =>
+        getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: eviction.sandboxBindingRef })
+      );
+    const storageAtObservation = eviction.priorEpoch ? readRetainedStorage() : undefined;
+    let cleanupProved = false;
+    if (eviction.priorEpoch) {
+      const assertOriginal = () => {
+        if (
+          !isDeepStrictEqual(
+            this.inspectIncompatibleIdleSandbox(environmentPackage, forceRetirement),
+            eviction
+          ) ||
+          !isDeepStrictEqual(readRetainedStorage(), storageAtObservation)
+        )
+          throw new NanoHostCleanupFencePendingError();
+      };
+      const session = eviction.retirementOwner;
+      const fence = readAppliedNanoHostPhysicalEpochFence(
+        this.coreDb,
+        {
+          deploymentId: eviction.target.deploymentId,
+          runtimeTargetId: eviction.target.targetId,
+          physicalEpoch: eviction.originPhysicalEpoch,
+          minimumGeneration: 1,
+        },
+        null
+      );
+      const connectionGeneration = Number(fence?.intent.expectedGeneration);
+      if (!fence || connectionGeneration >= eviction.target.connectionGeneration)
+        throw new WorkerGovernanceCapacityUnavailableError(
+          'Idle Sandbox retirement requires proof of absence for its original incarnation.'
+        );
+      const original = prepareNanoHostCleanupOccurrence(
+        session,
+        { ...eviction.target, connectionGeneration, physicalEpoch: eviction.originPhysicalEpoch },
+        'sandbox.delete'
+      );
+      try {
+        await this.observeFencedSandboxStop(
+          session,
+          { original, observer: eviction.target },
+          assertOriginal
+        );
+        cleanupProved = true;
+      } catch {
+        throw new WorkerGovernanceCapacityUnavailableError(
+          'Idle Sandbox retirement requires proof of absence for its original incarnation.'
+        );
+      }
+    }
     // A completed handoff without a drain is already an inspectMaterializationCapacity outcome.
     // Refusal/crash here keeps that recoverable state; no physical cleanup has started.
     const closeBindings =
       eviction.closeAgentSessions ||
       (provedPredecessor !== undefined &&
-        !eviction.physicalAbsent &&
+        !eviction.priorEpoch &&
         !eviction.closeCleanupRequired &&
         eviction.bindings.every(
           (binding) =>
@@ -5441,7 +5505,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       current.sandboxRuntimeId !== eviction.sandboxRuntimeId ||
       current.sandboxBindingRef !== eviction.sandboxBindingRef ||
       !isDeepStrictEqual(current.target, eviction.target) ||
-      (provedPredecessor && !isDeepStrictEqual(current, eviction))
+      ((eviction.priorEpoch || provedPredecessor) && !isDeepStrictEqual(current, eviction))
     ) {
       throw new WorkerGovernanceCapacityUnavailableError(
         'NanoHost one-Sandbox capacity is occupied or unproved.'
@@ -5460,9 +5524,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('Worker storage selection changed before drain claim.');
     }
-    const originalStorageBinding = this.readNanoHost((owner) =>
-      getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: eviction.sandboxBindingRef })
-    );
+    const originalStorageBinding = readRetainedStorage();
+    if (
+      storageAtObservation !== undefined &&
+      !isDeepStrictEqual(originalStorageBinding, storageAtObservation)
+    )
+      throw new Error('Worker storage attachment changed before drain claim.');
     if (
       authorizedReplacementBinding &&
       (originalStorageBinding?.storageRef !== authorizedReplacementBinding.storageRef ||
@@ -5485,7 +5552,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sandboxCompatibilityKey: eviction.sandboxCompatibilityKey,
         runtimeTargetId: eviction.target.targetId,
         originPhysicalEpoch: eviction.originPhysicalEpoch,
-        physicalAbsent: eviction.physicalAbsent,
+        physicalAbsent: cleanupProved,
         timestamp: claimedAt,
         incoming: {
           workspaceId: environmentPackage.scope.workspaceId,
@@ -5516,11 +5583,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? { write: admitted.writeIdleHarnessDrain, authority: { target: eviction.target } }
         : undefined
     );
-    let cleanupProved = eviction.physicalAbsent;
     let cleanupRequired = eviction.closeCleanupRequired;
     try {
       await this.assertWorkspaceCaptureSettled(eviction.sandboxBindingRef);
-      if (eviction.physicalAbsent) {
+      if (eviction.priorEpoch) {
         const target = this.readIdleSandboxTarget(eviction.target.targetId);
         if (!isDeepStrictEqual(target, eviction.target))
           throw new NanoHostCleanupFencePendingError();
@@ -5529,7 +5595,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // An excluded package cannot be restored for local close; the exact wider delete below owns cleanup.
       if (
         closeBindings &&
-        eviction.retirementOwner &&
         isScopeAdmitted(this.coreDb.dataRoot, 'workspace', eviction.retirementOwner.workspaceId)
       ) {
         for (const binding of eviction.bindings) {
@@ -5577,9 +5642,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           }
         }
       }
-      if (!eviction.physicalAbsent) {
-        if (!eviction.retirementOwner)
-          throw new Error('Resident deletion has no exact retained owner.');
+      if (!eviction.priorEpoch) {
         // The close result covers the resident only. The incoming claim can change while it waits.
         if (
           cleanupRequired &&
@@ -5605,6 +5668,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         cleanupProved = true;
       }
+      if (
+        eviction.priorEpoch &&
+        !isDeepStrictEqual(this.readIdleSandboxTarget(eviction.target.targetId), eviction.target)
+      )
+        throw new NanoHostCleanupFencePendingError();
       const releasedBinding = this.readNanoHost((owner) =>
         getWorkerStorageBindingForSandbox(owner, {
           sandboxBindingRef: eviction.sandboxBindingRef,
@@ -10732,7 +10800,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     inspection: NanoHostAgentSessionContinuityInspection,
     retirement?: Pick<
       NanoHostIdleSandboxEviction,
-      'originPhysicalEpoch' | 'physicalAbsent' | 'sandboxBindingRef'
+      'originPhysicalEpoch' | 'priorEpoch' | 'sandboxBindingRef'
     >
   ): {
     environmentPackage: AgentEnvironmentPackage;
@@ -10879,13 +10947,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     inspection: NanoHostAgentSessionContinuityInspection,
     retirement?: Pick<
       NanoHostIdleSandboxEviction,
-      'originPhysicalEpoch' | 'physicalAbsent' | 'sandboxBindingRef'
+      'originPhysicalEpoch' | 'priorEpoch' | 'sandboxBindingRef'
     >
   ) {
     const digest = inspection.nativeHandleDigest;
     if (!digest) return;
     // Physical retirement is not executable admission. Keep the accepted historical proof and bytes.
-    if (retirement?.physicalAbsent && this.hasRecordedRetiringProof(inspection, retirement)) return;
+    if (retirement?.priorEpoch && this.hasRecordedRetiringProof(inspection, retirement)) return;
     const { environmentPackage, attemptId, historical, ownerAdmitted } =
       this.readDurableAgentSession(inspection, retirement);
     const attachment = this.requireDurableAgentSessionProvenance(
@@ -10958,13 +11026,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) => void | Promise<void>,
     retirement?: Pick<
       NanoHostIdleSandboxEviction,
-      'originPhysicalEpoch' | 'physicalAbsent' | 'sandboxBindingRef'
+      'originPhysicalEpoch' | 'priorEpoch' | 'sandboxBindingRef'
     >
   ): Promise<void> {
     const digest = inspection.nativeHandleDigest;
     if (!digest) return;
     // Physical retirement is not executable admission. Keep the accepted historical proof and bytes.
-    if (retirement?.physicalAbsent && this.hasRecordedRetiringProof(inspection, retirement)) return;
+    if (retirement?.priorEpoch && this.hasRecordedRetiringProof(inspection, retirement)) return;
     const liveSession = [...this.sessions.values()].find(
       (session) => session.agentSessionRuntimeBindingId === inspection.agentSessionRuntimeBindingId
     );

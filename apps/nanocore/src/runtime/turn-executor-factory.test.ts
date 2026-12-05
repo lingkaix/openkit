@@ -1372,6 +1372,94 @@ function seedAcceptedRetainedSlot(
   }
 }
 
+/**
+ * Carries a startup absence observation through the real S6 dispatcher on the admitted successor.
+ * The modeled provider recognizes the immediate predecessor proved absent at startup. It has no older receipts.
+ */
+async function observeFactoryPriorEpochStop(
+  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
+  request: NanoHostSessionEffectRequest,
+  startupPredecessorEpoch: string,
+  beforeReply?: () => void
+) {
+  const observation = request.stopObservation;
+  if (!observation) throw new Error('Expected a read-only historical Stop.');
+  const { original, observer } = observation;
+  const sessionAuthority = createNanoHostTransportSessionAuthority();
+  const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!nativeStorage) throw new Error('The fixture has no admitted NanoHost storage.');
+  const dispatch = createNanoHostSessionDispatch({ coreDb, nativeStorage, sessionAuthority });
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerNanoHostSessionEffectRoutes({ app, dispatch });
+  const listener = getRequestListener(app.fetch);
+  const physical = Promise.withResolvers<object>();
+  const server = createHttp2Server((incoming, response) => {
+    const connection = readNanoHostPhysicalConnectionContext(incoming);
+    if (incoming.url === '/' && connection) {
+      sessionAuthority.admit({
+        identityId: observer.identityId,
+        connectionGeneration: observer.connectionGeneration,
+        physicalConnection: connection,
+      });
+      physical.resolve(connection);
+      response.writeHead(204).end();
+    } else {
+      void listener(incoming, response);
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+  const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+  try {
+    expect((await postStockNanoHost(client, '/', {})).status).toBe(204);
+    await dispatch.readiness!(
+      await physical.promise,
+      Buffer.from(JSON.stringify({
+        physicalEpoch: observer.physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })),
+      { ...observer, nativeStorage, coreDb }
+    );
+    const result = dispatch.effect(request);
+    void result.catch(() => undefined);
+    const path = '/api/nanohost/transport/effects/sandbox.delete';
+    const poll = client.request({
+      ':method': 'POST',
+      ':path': path,
+      'content-type': 'application/json',
+    });
+    const response = once(poll, 'response');
+    poll.end('{}');
+    const [headers] = await response;
+    expect(headers[':status']).toBe(200);
+    expect(headers['x-openkit-origin-physical-epoch']).toBe(original.physicalEpoch);
+    const chunks: Buffer[] = [];
+    for await (const chunk of poll) chunks.push(Buffer.from(chunk));
+    const command = JSON.parse(Buffer.concat(chunks).toString());
+    expect(command).toMatchObject({ ...request.input, requestId: original.deleteRequestId });
+    beforeReply?.();
+    const proof = startupPredecessorEpoch === original.physicalEpoch
+      ? {
+          ...stockExactStopProof(command, observer.physicalEpoch),
+          originPhysicalEpoch: original.physicalEpoch,
+          proofKind: 'epoch-fenced',
+        }
+      : { state: 'stop-pending' };
+    expect((await postStockNanoHost(client, `${path}/result`, {
+      requestId: original.deleteRequestId,
+      ...proof,
+    })).status).toBe(204);
+    return await result;
+  } finally {
+    client.destroy();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  }
+}
+
 /** Records NanoHost effects while optionally mutating authority during image.inspect. */
 function createFactoryNanoHostDispatch(
   effects: NanoHostSessionEffectRequest[],
@@ -1379,6 +1467,7 @@ function createFactoryNanoHostDispatch(
     onImport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onInspect?: () => void;
     onRetirement?: () => void;
+    observeStop?: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
     onCollection?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onExport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     physicalEpoch?: string | (() => string);
@@ -1387,6 +1476,10 @@ function createFactoryNanoHostDispatch(
   return {
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+      if (request.stopObservation) {
+        if (!hooks.observeStop) throw new Error('No provider startup proof for the historical Stop.');
+        return hooks.observeStop(request);
+      }
       effects.push(request);
       if (request.kind === 'image.acquire')
         return {
@@ -18131,6 +18224,14 @@ describe('createConfiguredTurnExecutor', () => {
         });
         expect(fresh.physicalEpoch).not.toBe(target.physicalEpoch);
         await restart();
+        const dispatch = native.sessionDispatch;
+        const ordinaryEffect = dispatch.effect.bind(dispatch);
+        dispatch.effect = (requestOrConnection, carried) => {
+          const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+          return request.stopObservation
+            ? observeFactoryPriorEpochStop(coreDb, request, target.physicalEpoch!)
+            : ordinaryEffect(requestOrConnection, carried);
+        };
       };
       let first!: Awaited<ReturnType<typeof entryFor>>;
       let originalStorage!: NonNullable<ReturnType<typeof getWorkerStorageBinding>>;
@@ -18427,7 +18528,7 @@ describe('createConfiguredTurnExecutor', () => {
                 sandboxCompatibilityKey: sandbox.compatibility,
                 runtimeTargetId: sandbox.target,
                 originPhysicalEpoch: sandbox.epoch,
-                physicalAbsent: false,
+                priorEpoch: false,
                 timestamp: new Date().toISOString(),
                 incoming: {
                   workspaceId,
@@ -19796,7 +19897,7 @@ describe('createConfiguredTurnExecutor', () => {
                   input?: {
                     sandboxBindingRef: string;
                     originPhysicalEpoch: string;
-                    physicalAbsent: boolean;
+                    priorEpoch: boolean;
                   }
                 ) => Promise<void>;
               };
@@ -21728,24 +21829,40 @@ describe('createConfiguredTurnExecutor', () => {
   // Real resident setup shares gate CPU; the assertions still check fencing and no replay.
   // biome-ignore format: Preserve the unchanged lifecycle matrix body while exposing its case signal.
   it.for([
-    { label: 'previous-Epoch A2', origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: false, operation: 'dispatched' },
-    { label: 'same-Epoch A2', origin: TEST_NANOHOST_PHYSICAL_EPOCH, dirty: false, operation: 'dispatched' },
+    { label: 'previous-Epoch A2', older: false, origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: false, operation: 'dispatched' },
+    { label: 'same-Epoch A2', older: false, origin: TEST_NANOHOST_PHYSICAL_EPOCH, dirty: false, operation: 'dispatched' },
     {
       label: 'Round 33 Codex close unknown, independent Pi',
+      older: false,
       origin: TEST_NANOHOST_PHYSICAL_EPOCH,
       dirty: false,
       operation: 'unknown',
     },
-    { label: 'previous-Epoch queued', origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: false, operation: 'queued' },
-    { label: 'previous-Epoch dirty', origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: true, operation: 'dispatched' },
+    {
+      label: 'older Epoch without a retained Create receipt',
+      origin: TEST_NANOHOST_PHYSICAL_EPOCH,
+      dirty: false,
+      operation: 'unknown',
+      older: true,
+    },
+    { label: 'previous-Epoch queued', older: false, origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: false, operation: 'queued' },
+    { label: 'previous-Epoch dirty', older: false, origin: 'hepoch_019af584-ffff-7abc-8123-456789abcdef', dirty: true, operation: 'dispatched' },
   ] as const)('handles $label resident admission without replaying old Harness work', { timeout: 60_000 }, async ({
     label,
     origin,
     dirty,
     operation,
+    older,
   }, { signal }) => {
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
+    const observations: NanoHostSessionEffectRequest[] = [];
+    let startupPredecessorEpoch: string = origin;
+    let assertBeforeProof: (() => void) | undefined;
+    const observeStop = (request: NanoHostSessionEffectRequest) => {
+      observations.push(request);
+      return observeFactoryPriorEpochStop(coreDb, request, startupPredecessorEpoch, assertBeforeProof);
+    };
     const residentIncarnation = testEntityId('sbxi', 'capacity_guard_resident');
     // A production placement carries the Data Root layout marker's deployment (the Epoch fence reserves it).
     const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
@@ -21853,6 +21970,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       let transcriptEvent: unknown;
       const nativeDispatch = createFactoryNanoHostDispatch(effects, {
+        observeStop,
         physicalEpoch: () =>
           readAdmittedTestNanoHost(
             coreDb,
@@ -21897,6 +22015,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                 ) {
                   const request =
                     carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+                  if (request.stopObservation) return observeStop(request);
                   effects.push(request);
                   if (request.kind === 'image.acquire')
                     return { digest: request.input.imageReference };
@@ -22208,6 +22327,41 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
           observedAt: '2026-10-02T10:10:02.000Z',
         }));
+        assertBeforeProof = () => {
+          expect(effects).toEqual([]);
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
+            )
+          ).toEqual(retainedStorage);
+        };
+        if (older) {
+          startupPredecessorEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+          const next = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+            targetId: 'target_capacity_guard',
+            deploymentId,
+            identityId: 'identity_capacity_guard',
+            observedAt: '2026-10-02T10:11:00.000Z',
+          });
+          await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+            ...next,
+            predecessorFenced: true,
+            ready: true,
+            freshEmpty: true,
+            physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
+            observedAt: '2026-10-02T10:11:02.000Z',
+          });
+          await refuseUnproved();
+          expect(observations).toHaveLength(2);
+          expect(observations.map(({ input }) => input.incarnationId)).toEqual([
+            residentIncarnation, residentIncarnation,
+          ]);
+          expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            sqlite.prepare('SELECT * FROM retired_harness_operations').all()
+          )).toEqual([]);
+          expect(store.getTurnById(accepted.id).status).toBe('pending');
+          return;
+        }
         const nativeCommands: NonNullable<
           Awaited<ReturnType<typeof dispatchNanoHostHarnessOperation>>
         >[] = [];
@@ -22380,6 +22534,18 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .prepare('SELECT adapter_id FROM harness_instance_records')
           .all()))
           expect(retained).toEqual({ adapter_id: 'pi' });
+        expect(observations).toHaveLength(1);
+        expect(observations[0]?.input.incarnationId).toBe(residentIncarnation);
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
+          )
+        ).toMatchObject({
+          state: 'idle',
+          currentSandboxBindingRef: null,
+          attachmentGeneration: retainedStorage.attachmentGeneration,
+          revision: retainedStorage.revision + 1,
+        });
         expect(effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(1);
         expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT * FROM retired_harness_operations').all()
@@ -22483,10 +22649,20 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT operation_state FROM harness_instance_records').all())
       ).toEqual([{ operation_state: operation }]);
       await anchorNanoHostMaterialization(coreDb, backend, desiredPackage);
+      assertBeforeProof = () => {
+        expect(effects).toEqual([]);
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
+          )
+        ).toEqual(retainedStorage);
+      };
       await backend.materialize(desiredPackage, {
         sandboxBindingRef: factoryPackageBinding(coreDb, desiredPackage),
         workspaceRoots: [],
       });
+      expect(observations).toHaveLength(1);
+      expect(observations[0]?.input.incarnationId).toBe(residentIncarnation);
       expect(effects.map((effect) => effect.kind)).toEqual([
         'image.acquire',
         'image.inspect',

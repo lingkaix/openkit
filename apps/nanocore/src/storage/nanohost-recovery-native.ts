@@ -1121,7 +1121,10 @@ export function readNanoHostTerminalPhysicalCleanup(
 /** Derives the original commands and pin before posting the Native claim. */
 export function prepareNanoHostCleanupOccurrence(
   session: WorkerBackendSessionRecord,
-  target: NanoHostRuntimeTargetRecord,
+  target: Pick<
+    NanoHostRuntimeTargetRecord,
+    'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration' | 'physicalEpoch'
+  >,
   firstOperation: NanoHostCleanupOccurrence['firstOperation']
 ): NanoHostCleanupOccurrence {
   const { attemptId } = session;

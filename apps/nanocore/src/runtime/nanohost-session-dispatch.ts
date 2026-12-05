@@ -1061,7 +1061,11 @@ export function createNanoHostSessionDispatch(
             // New carriage needs the original Core decision and a Native settlement ACK.
             requireImageDecidingStorage();
           }
-          if ([...completedEffects.values()].some((completed) => completed.requestId === requestId))
+          // A read-only observation can be repeated under a newly verified owner pin.
+          if (
+            !request.stopObservation &&
+            [...completedEffects.values()].some((completed) => completed.requestId === requestId)
+          )
             throw new NanoHostEffectNotEnqueuedError(operation, requestId);
           const liveFileExport =
             operation === 'file.export' && request.input.purpose === 'artifact-submission';
@@ -1363,7 +1367,7 @@ export function createNanoHostSessionDispatch(
                 if (pendingEffects.get(key) !== pending) return;
                 pending.collectionAbort?.abort();
                 const finish = async () => {
-                  if (!pending.accepted) {
+                  if (!pending.accepted || pending.stopObservation) {
                     await removePendingEffectGroup(pendingEffects, operation, pending);
                     if (operation === 'image.acquire' || operation === 'image.build') {
                       pending.reject(new NanoHostEffectNotEnqueuedError(operation, requestId));
@@ -1652,7 +1656,8 @@ export function createNanoHostSessionDispatch(
       if (priorConnectionEffects.length > 0) {
         const mutatingOutcomeUnknown = priorConnectionEffects.some(
           (candidate) =>
-            candidate.resultOnlyGroup || !isConnectionEphemeralEffect(candidate.operation)
+            candidate.resultOnlyGroup ||
+            (!candidate.stopObservation && !isConnectionEphemeralEffect(candidate.operation))
         );
         const unknown = effectTransportError(
           409,
@@ -1682,7 +1687,8 @@ export function createNanoHostSessionDispatch(
             rejectedResultOnlyGroups.add(candidate.resultOnlyGroup);
           }
           fenceSuccessor ||=
-            Boolean(candidate.resultOnlyGroup) || !isConnectionEphemeralEffect(candidateOperation);
+            Boolean(candidate.resultOnlyGroup) ||
+            (!candidate.stopObservation && !isConnectionEphemeralEffect(candidateOperation));
           await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
           assertCurrentCarriage(physicalConnection, pollingReadiness);
           const original = candidate.resultOnlyGroup?.expectations.find(
