@@ -1,6 +1,7 @@
 //! Outside observations for exact same-Epoch Sandbox stop.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs, io,
@@ -532,25 +533,95 @@ impl StopContainers {
     }
 
     /// Removes exact stopped daemon records and checks that no original appeared again.
-    pub(crate) async fn remove_and_prove(&self) -> Result<(), &'static str> {
-        let live = self.inventory().await?;
+    pub(crate) async fn remove_and_prove(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), Cow<'static, str>> {
+        let live = tokio::time::timeout_at(deadline.into(), self.inventory())
+            .await
+            .map_err(|_| "Sandbox Docker census exceeded the original Stop allowance")??;
         if !live.is_subset(&self.ids) {
-            return Err("New Sandbox containers appeared after ingress closed");
+            return Err("New Sandbox containers appeared after ingress closed".into());
         }
         self.require_inactive_groups()?;
         for id in live {
-            let status = self
-                .client
-                .delete(format!("http://localhost/containers/{id}?force=false"))
-                .send()
-                .await
-                .map_err(|_| "Sandbox Docker removal unproved")?
-                .status();
+            let mut status = self.remove_record(&id, deadline).await?;
+            if status == http::StatusCode::CONFLICT {
+                // The cgroup can be empty before Docker observes the process exit.
+                // Recheck exact identity and state; never force removal or mutate a live group.
+                match self.observe_exit_after_conflict(&id, deadline).await {
+                    Ok(false) => continue,
+                    Ok(true) => {
+                        self.require_inactive_groups()?;
+                        status = self.remove_record(&id, deadline).await?;
+                    }
+                    Err(reason) => {
+                        return Err(format!(
+                            "Sandbox Docker removal unproved: HTTP {status}: {reason}; retry the original Sandbox Stop"
+                        )
+                        .into());
+                    }
+                }
+            }
             if status != http::StatusCode::NO_CONTENT && status != http::StatusCode::NOT_FOUND {
-                return Err("Sandbox Docker removal unproved");
+                return Err(format!(
+                    "Sandbox Docker removal unproved: HTTP {status}; retry the original Sandbox Stop"
+                )
+                .into());
             }
         }
-        self.prove_absent().await
+        tokio::time::timeout_at(deadline.into(), self.prove_absent())
+            .await
+            .map_err(|_| "Sandbox Docker absence proof exceeded the original Stop allowance")?
+            .map_err(Cow::from)
+    }
+
+    /// Preserves the private daemon status or transport error, without its response body.
+    async fn remove_record(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<http::StatusCode, Cow<'static, str>> {
+        const DELETION_EXPIRED: &str = "Sandbox Docker removal unproved: DELETE exceeded the original Stop allowance; retry the original Sandbox Stop";
+        if Instant::now() >= deadline {
+            return Err(DELETION_EXPIRED.into());
+        }
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.client
+                .delete(format!("http://localhost/containers/{id}?force=false"))
+                .send(),
+        )
+            .await
+            .map_err(|_| DELETION_EXPIRED)?
+            .map(|response| response.status())
+            .map_err(|error| {
+                format!(
+                    "Sandbox Docker removal unproved: DELETE transport: {}; retry the original Sandbox Stop",
+                    error.without_url()
+                )
+                .into()
+            })
+    }
+
+    /// Observes the original after a conflict, within the original Stop allowance.
+    /// Returns false when the exact record is already absent.
+    async fn observe_exit_after_conflict(
+        &self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<bool, &'static str> {
+        tokio::time::timeout_at(deadline.into(), async {
+            loop {
+                match self.inspect(id).await? {
+                    None => return Ok(false),
+                    Some(state) if state.inactive() => return Ok(true),
+                    Some(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "exact Docker exit not observed by the original Stop allowance")?
     }
 
     /// Rechecks independently observable facts without mutating a stopped or foreign resident.
@@ -738,6 +809,84 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn removal_conflict_rechecks_exact_exit_before_retry() {
+        let root =
+            std::env::temp_dir().join(format!("openkit-stop-removal-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let labels = serde_json::json!({
+            "openshell.ai/managed-by": "openshell",
+            "openshell.ai/sandbox-name": "original",
+            "openshell.ai/sandbox-id": "native",
+            "openshell.ai/isolation-role": "supervisor"
+        });
+        let census = serde_json::json!([{"Id": CONTAINER, "Labels": labels}]);
+        let inspection = |status, pid| {
+            serde_json::json!({
+                "Id": CONTAINER, "State": {"Pid": pid, "Status": status}, "Config": {"Labels": labels}
+            })
+        };
+        let remove = format!("DELETE /containers/{CONTAINER}?force=false");
+        let inspect = format!("GET /containers/{CONTAINER}/json");
+        let script = [
+            (
+                "GET /containers/json?all=1".into(),
+                "200 OK",
+                census.to_string(),
+            ),
+            (remove.clone(), "409 Conflict", String::new()),
+            (
+                inspect.clone(),
+                "200 OK",
+                inspection("running", 123).to_string(),
+            ),
+            (inspect, "200 OK", inspection("exited", 0).to_string()),
+            (remove, "204 No Content", String::new()),
+            ("GET /containers/json?all=1".into(), "200 OK", "[]".into()),
+        ];
+        let peer = tokio::spawn(async move {
+            for (request_line, status, body) in script {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(format!("{request_line} HTTP/1.1\r\n").as_bytes()));
+                stream.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let stopped = StopContainers {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .unix_socket(socket.clone())
+                .build()
+                .unwrap(),
+            ids: BTreeSet::from([CONTAINER.into()]),
+            groups: BTreeSet::new(),
+            name: "original".into(),
+            native_id: "native".into(),
+            cgroup_root: root.clone(),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            stopped
+                .remove_and_prove(Instant::now() + Duration::from_secs(2))
+                .await?;
+            peer.await.unwrap();
+            Ok::<(), Cow<'static, str>>(())
+        })
+        .await;
+        fs::remove_file(socket).unwrap();
+        fs::remove_dir(root).unwrap();
+        result
+            .expect("bounded removal")
+            .expect("exact exit permits the non-forced retry");
     }
 
     #[tokio::test]
