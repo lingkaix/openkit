@@ -166,8 +166,8 @@ import {
 } from './storage/workspace-backup.js';
 import { discardAbandonedWorkspaceStaging } from './storage/workspace-file-records.js';
 import {
-  reapDeletedWorkspace,
   reconcileWorkspaceLifecycles,
+  resumeDeletedWorkspaceReaping,
 } from './storage/workspace-lifecycle.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
@@ -370,7 +370,6 @@ const bootResult = await runBootPhases({
           .prepare("SELECT workspace_id FROM workspace_registry WHERE lifecycle_state = 'deleted'")
           .pluck()
           .all() as string[]) {
-          await reapDeletedWorkspace({ coreDb, workspaceId });
           // A retained or removed file behind a terminal state has no boot writer authority.
           refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });
         }
@@ -413,6 +412,7 @@ const bootResult = await runBootPhases({
           // File validation cannot query projections that still need their scoped migrations.
           FsStore.validateFileAuthority(dataRoot, serverWorkReader);
         });
+        await resumeDeletedWorkspaceReaping(coreDb);
         const indexRebuildEvents = rebuildInvalidExistingWorkspaceDerivedIndexes(dataRoot);
         await recordBootStartAudit({
           coreDb,

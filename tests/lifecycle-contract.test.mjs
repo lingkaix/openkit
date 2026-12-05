@@ -6,12 +6,33 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateLifecycleContract } from '../scripts/check-lifecycle-contract.mjs';
+import { checkWorkspaceLifecycleWriters } from '../scripts/check-workspace-lifecycle-writers.mjs';
 
 const source = new URL('../docs/core/lifecycle-contract.json', import.meta.url);
 const contract = JSON.parse(readFileSync(source, 'utf8'));
 
 test('the canonical table yields its declared census', () => {
   assert.deepEqual(validateLifecycleContract(contract), contract.counts);
+});
+
+test('the Workspace write map rejects an unmapped schema-qualified writer', () => {
+  for (const table of [
+    'workspace_registry',
+    'main.workspace_registry',
+    '"main"."WORKSPACE_REGISTRY"',
+    '[main] . [workspace_registry]',
+  ]) {
+    assert.throws(
+      () =>
+        checkWorkspaceLifecycleWriters(contract, (path) => {
+          const body = readFileSync(path, 'utf8');
+          return path.endsWith('/storage/fs-layout.ts')
+            ? `${body}\nconst unexpected = \`UPDATE ${table} SET lifecycle_state = 'deleted'\`;\n`
+            : body;
+        }),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts/
+    );
+  }
 });
 
 const brokenTables = [

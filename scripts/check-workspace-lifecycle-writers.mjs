@@ -7,8 +7,20 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
-const writeSql =
-  /\b(?:UPDATE(?:\s+OR\s+\w+)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM)\s+["`[]?workspace_registry\b/i;
+const identifier = /(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|[\w$]+)/.source;
+const separator = /(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*(?=\r?\n))/.source;
+const writeSql = new RegExp(
+  `\\b(UPDATE(?:${separator}+OR${separator}+\\w+)?|INSERT(?:${separator}+OR${separator}+\\w+)?${separator}+INTO|REPLACE${separator}+INTO|DELETE${separator}+FROM)${separator}+(?:${identifier}${separator}*\\.${separator}*)?(${identifier})`,
+  'gi'
+);
+
+function workspaceWrite(statement) {
+  for (const [, command, name] of statement.matchAll(writeSql)) {
+    const table = /^["'`[]/.test(name) ? name.slice(1, -1) : name;
+    if (table.toLowerCase() === 'workspace_registry')
+      return command.split(/\W/, 1)[0].toUpperCase();
+  }
+}
 
 function* sources(directory) {
   for (const file of readdirSync(directory, { withFileTypes: true })) {
@@ -22,7 +34,10 @@ function* sources(directory) {
 }
 
 /** Maps each production lifecycle command site to its exact Workspace transition. */
-export function checkWorkspaceLifecycleWriters(contract) {
+export function checkWorkspaceLifecycleWriters(
+  contract,
+  readSource = (path) => readFileSync(path, 'utf8')
+) {
   const expected = new Map(
     contract.transitions
       .filter(({ object }) => object === 'Workspace')
@@ -34,8 +49,8 @@ export function checkWorkspaceLifecycleWriters(contract) {
   let mapped;
   for (const path of sources(join(root, 'apps/nanocore/src'))) {
     const name = relative(root, path);
-    const body = readFileSync(path, 'utf8');
-    if (!/workspace_registry|workspaceRegistry|commitWorkspaceLifecycle|const edges/.test(body))
+    const body = readSource(path);
+    if (!/workspace_registry|workspaceRegistry|commitWorkspaceLifecycle|const edges/i.test(body))
       continue;
     const source = ts.createSourceFile(path, body, ts.ScriptTarget.Latest, true);
     const here = (node) =>
@@ -43,11 +58,9 @@ export function checkWorkspaceLifecycleWriters(contract) {
     function inspect(node) {
       if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) {
         const statement = node.getText(source);
-        if (writeSql.test(statement)) {
-          if (
-            /\b(?:INSERT|REPLACE)\b/i.test(statement) &&
-            !/\bUPDATE\s+workspace_registry\b/i.test(statement)
-          ) {
+        const command = workspaceWrite(statement);
+        if (command) {
+          if (command === 'INSERT' || command === 'REPLACE') {
             if (
               name !== initializerPath ||
               !/VALUES \([^)]*'restoring', NULL/.test(statement) ||
@@ -55,7 +68,7 @@ export function checkWorkspaceLifecycleWriters(contract) {
             )
               throw Error(`Unmapped Workspace lifecycle initialization at ${here(node)}`);
             initialized = true;
-          } else if (/\bDELETE\s+FROM\b/i.test(statement)) {
+          } else if (command === 'DELETE') {
             throw Error(`Unmapped Workspace lifecycle deletion at ${here(node)}`);
           } else if (columns.test(statement)) {
             if (name === ownerPath && /SET lifecycle_state = \?/.test(statement)) {
