@@ -1113,6 +1113,14 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('worker-storage-binding'),
     input: ControlWorkerStorageInputSchema.refine((input) => input.kind !== 'purge-pending'),
+    reservation: z
+      .strictObject({
+        attemptId: z.string().min(1),
+        coreIdentity: z.string().regex(/^\d+:\d+$/),
+        incarnationId: z.string().min(1),
+        sandboxId: z.string().min(1),
+      })
+      .optional(),
   }),
   z.strictObject({
     kind: z.literal('worker-storage-purge'),
@@ -1184,7 +1192,16 @@ export type NanoHostOwnerMutation =
       readonly kind: 'cleanup-only-classification';
       readonly input: z.infer<typeof cleanupOnlyClassification>;
     }
-  | { readonly kind: 'worker-storage-binding'; readonly input: NanoHostLocalWorkerStorageInput }
+  | {
+      readonly kind: 'worker-storage-binding';
+      readonly input: NanoHostLocalWorkerStorageInput;
+      readonly reservation?: {
+        readonly attemptId: string;
+        readonly coreIdentity: string;
+        readonly incarnationId: string;
+        readonly sandboxId: string;
+      };
+    }
   | {
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;

@@ -78,6 +78,7 @@ import {
   bindWorkspaceSqlite,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
@@ -267,6 +268,7 @@ import type {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import {
@@ -1609,8 +1611,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       return this.unavailableNanoHostRuntime();
     const original = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
     return {
       attemptId,
+      reservation: { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
       target,
       write,
       read: owner.value.read,
@@ -5967,6 +5971,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // Every incoming reservation or effect requires its durable Core AgentSession, checkpoint, package and backend anchor.
     assertCurrentWorkspaceSources(environmentPackage, this.readRuntimeConfig, this.coreDb);
     if (sharedSandbox) {
+      const resident = sharedSandbox;
+      const workspaceId = environmentPackage.scope.workspaceId;
+      const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, workspaceId);
+      const original = this.readNanoHost((owner) =>
+        readNanoHostOriginalPlacementForSandbox(owner, {
+          workspaceId,
+          runtimeTargetId: resident.runtimeTargetId,
+          originPhysicalEpoch: resident.originPhysicalEpoch,
+          incarnationId: resident.sandboxRuntimeId,
+        })
+      );
+      if (
+        workspace?.state !== 'active' ||
+        !original ||
+        original.dbGeneration !== workspace.generation ||
+        original.attachment.kind !== 'attached' ||
+        original.attachment.storageRef !== resident.workerStorageBinding.storageRef ||
+        original.attachment.attachmentGeneration !==
+          resident.workerStorageBinding.attachmentGeneration
+      )
+        throw new Error('NanoHost reuse has no matching original reservation pin.');
       identity = {
         ...identity,
         backendSessionId: nanoHostBackendSessionId(
@@ -10035,6 +10060,51 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
           throw new Error('NanoHost fixed-effect execution lineage changed.');
 
+        if (operation === 'sandbox.create') {
+          const native = this.readNanoHost((db) => {
+            const placement = getWorkerBackendSession(db, attemptId)?.originalPlacement;
+            return {
+              placement,
+              target: getNanoHostRuntimeTarget(db, identity.runtimeTargetId),
+              liveStorage:
+                placement?.attachment.kind === 'attached'
+                  ? getWorkerStorageBinding(db, { storageRef: placement.attachment.storageRef })
+                  : undefined,
+            };
+          });
+          const pin = native.placement;
+          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+          const storage = request.input.storage;
+          if (
+            !pin ||
+            workspace?.state !== 'active' ||
+            workspace.generation !== pin.dbGeneration ||
+            !native.target?.ready ||
+            native.target.identityId !== pin.hostId ||
+            native.target.receiptStoreId !== pin.hostStoreId ||
+            native.target.physicalEpoch !== pin.originalEpoch ||
+            pin.targetId !== identity.runtimeTargetId ||
+            pin.deploymentId !== identity.deploymentId ||
+            pin.originalEpoch !== originPhysicalEpoch ||
+            pin.incarnationId !== request.input.incarnationId ||
+            pin.sandboxId !== request.input.sandboxId ||
+            (pin.attachment.kind === 'compute-only'
+              ? storage !== undefined
+              : !storage ||
+                typeof storage !== 'object' ||
+                !('storageRef' in storage) ||
+                storage.storageRef !== pin.attachment.storageRef ||
+                !('attachmentGeneration' in storage) ||
+                storage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
+                native.liveStorage?.state !== 'reserved' ||
+                native.liveStorage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
+                native.liveStorage.workspaceId !== attempt.workspaceId ||
+                native.liveStorage.runtimeTargetId !== identity.runtimeTargetId ||
+                native.liveStorage.currentAgentSessionId !== identity.agentSessionId ||
+                native.liveStorage.currentThreadId !== attempt.threadId)
+          )
+            throw new Error('NanoHost Create has no matching atomic original reservation pin.');
+        }
         // An unwritten Create may wait across readiness changes after its original grant.
         if (
           operation === 'sandbox.create' &&

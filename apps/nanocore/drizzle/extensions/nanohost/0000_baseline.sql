@@ -155,6 +155,7 @@ CREATE TABLE `worker_backend_sessions` (
 	`origin_physical_epoch` text NOT NULL,
 	`backend_lineage_json` text,
 	`sandbox_binding_ref` text,
+	`original_placement_json` text,
 	`worker_route_binding_json` text,
 	`worker_recovery_json` text,
 	`schema_version` integer DEFAULT 1 NOT NULL,

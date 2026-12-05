@@ -11,7 +11,13 @@ import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
+import {
+  type CoreDb,
+  openCoreDb,
+  openWorkspaceDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
@@ -35,17 +41,25 @@ import { transitionBackendSessionThroughOwner as transitionWorkerBackendSessionS
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import * as attemptActionOwners from './execution-attempt-records.js';
+import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';
+import { nanoHostBackendSessionId, nanoHostSandboxId } from './nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
 } from './nanohost-harness.js';
-import { mutateNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import {
+  getNanoHostRuntimeTarget,
+  mutateNanoHostRuntimeTarget,
+} from './nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
   markWorkerBackendSessionLaunching,
   markWorkerBackendWorkspaceHandoffComplete,
+  readNanoHostOriginalPlacement,
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
+import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
+import { createAndReserveWorkerStorageAttachment } from './worker-storage-bindings.js';
 
 /** Stock canonical physical Epochs. Same vectors as the native environment and S6 witnesses. */
 const EPOCH_A = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -165,6 +179,199 @@ function materializingInput() {
     sandboxBindingRef: 'lease-binding:lease_backend_session',
   } as const;
 }
+
+it('pins an explicit compute-only original before Workspace Create', async () => {
+  const attachment = { kind: 'compute-only' } as const;
+  const coreDb = await createFixture();
+  const base = materializingInput();
+  const selectedGeneration = readWorkspaceLifecycle(
+    coreDb.sqlite,
+    base.lineage.workspaceId
+  )?.generation;
+  if (!selectedGeneration) throw new Error('Test Workspace lifecycle has no generation.');
+  const incarnationId = 'sbxi_019af584-1234-7abc-8123-456789abcdef';
+  const input = {
+    ...base,
+    identity: {
+      ...base.identity,
+      backendSessionId: nanoHostBackendSessionId(incarnationId, base.identity.packageSnapshotId),
+    },
+    originalReservation: {
+      dbGeneration: selectedGeneration,
+      incarnationId,
+      sandboxId: nanoHostSandboxId(incarnationId),
+      attachment,
+    },
+  };
+  await expect(
+    recordWorkerBackendSessionMaterializing(coreDb, {
+      ...input,
+      originalReservation: { ...input.originalReservation, dbGeneration: selectedGeneration + 1 },
+    })
+  ).rejects.toThrow('no matching active Workspace generation');
+  await expect(
+    recordWorkerBackendSessionMaterializing(coreDb, {
+      ...input,
+      lineage: { ...input.lineage, workspaceId: testEntityId('ws', 'absent-placement') },
+    })
+  ).rejects.toThrow('execution attempt binding does not match');
+  const session = await recordWorkerBackendSessionMaterializing(coreDb, input);
+  const ref = `worker_backend_sessions:${session.attemptId}`;
+  const persisted = readNanoHostOriginalPlacement(backendFixtureDb(coreDb), ref);
+  expect(persisted).toMatchObject({
+    ...input.originalReservation,
+    originalPlacementRef: ref,
+    hostId: 'nanohost-test',
+    hostStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    targetId: base.identity.runtimeTargetId,
+    deploymentId: base.identity.deploymentId,
+    originalEpoch: EPOCH_A,
+  });
+  await expect(recordWorkerBackendSessionMaterializing(coreDb, input)).resolves.toEqual(session);
+  await expect(
+    recordWorkerBackendSessionMaterializing(coreDb, {
+      ...input,
+      originalReservation: {
+        ...input.originalReservation,
+        attachment: {
+          kind: 'attached',
+          volumeId: 'foreign-volume',
+          volumeGeneration: 1,
+          storageRef: 'foreign-ref',
+          attachmentGeneration: 1,
+        },
+      },
+    })
+  ).rejects.toThrow('only by the V1 reserve');
+
+  const workspace = openWorkspaceDb(coreDb.dataRoot, base.lineage.workspaceId);
+  try {
+    applyScopedMigrations(workspace);
+    const attempt = attemptActionOwners.requireSchedulerExecutionAttempt(coreDb, session.attemptId);
+    expect(
+      readCreateOrReservationOccurrence(workspace, selectedGeneration, attempt, persisted!)
+    ).toEqual({
+      placement: persisted,
+      originalCreateOrReservationRef: ref,
+      create: null,
+    });
+    expect(() =>
+      readCreateOrReservationOccurrence(workspace, selectedGeneration + 1, attempt, persisted!)
+    ).toThrow('foreign Workspace');
+  } finally {
+    workspace.sqlite.close();
+  }
+});
+
+it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second atomic pin', async () => {
+  const coreDb = await createFixture();
+  const base = materializingInput();
+  const incarnationId = 'sbxi_019af584-1234-7abc-8123-456789abcdef';
+  const session = await recordWorkerBackendSessionMaterializing(coreDb, {
+    ...base,
+    identity: {
+      ...base.identity,
+      backendSessionId: nanoHostBackendSessionId(incarnationId, base.identity.packageSnapshotId),
+    },
+  });
+  const ref = `worker_backend_sessions:${session.attemptId}`;
+  const target = getNanoHostRuntimeTarget(backendFixtureDb(coreDb), session.runtimeTargetId)!;
+  const workspace = openWorkspaceDb(coreDb.dataRoot, session.workspaceId);
+  try {
+    applyScopedMigrations(workspace);
+    await openTestNativeWorkspace(workspace);
+  } finally {
+    workspace.sqlite.close();
+  }
+  const { value } = await reopenAdmittedTestNanoHost(coreDb);
+  const storageRef = testEntityId('wst', 'atomic-original-reserve');
+  const reserve = (selectedStorageRef = storageRef, selectedIncarnation = incarnationId) =>
+    createAndReserveWorkerStorageAttachment(
+      coreDb,
+      {
+        agentSessionId: session.agentSessionId,
+        authorizeContributor: () => true,
+        deploymentId: session.deploymentId,
+        storageRef: selectedStorageRef,
+        layout: {
+          family: 'openkit-worker',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+        purpose: 'work',
+        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        runtimeTargetId: session.runtimeTargetId,
+        threadId: session.threadId,
+        workspaceId: session.workspaceId,
+      },
+      {
+        attemptId: session.attemptId,
+        reservation: {
+          incarnationId: selectedIncarnation,
+          sandboxId: nanoHostSandboxId(selectedIncarnation),
+        },
+        target,
+        read: value.read,
+        write: value.owner.writeStorageAttachment,
+        authorizeContributor: () => true,
+        isCurrentAttempt: () => true,
+      }
+    );
+  const placement = () => readNanoHostOriginalPlacement(backendFixtureDb(coreDb), ref);
+  const binding = (selectedStorageRef = storageRef) =>
+    getWorkerStorageBinding(backendFixtureDb(coreDb), { storageRef: selectedStorageRef });
+
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    sqlite.exec(`CREATE TRIGGER fixture_abort_reservation_pin
+    BEFORE UPDATE OF original_placement_json ON worker_backend_sessions
+    BEGIN SELECT RAISE(ABORT, 'fixture aborted M4 pin'); END`)
+  );
+  await expect(reserve()).rejects.toThrow();
+  expect(binding()).toBeNull();
+  expect(placement()).toBeNull();
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    sqlite.exec('DROP TRIGGER fixture_abort_reservation_pin')
+  );
+
+  await expect(reserve(storageRef, 'sbxi_019af584-9999-7abc-8123-456789abcdef')).rejects.toThrow(
+    'Original Sandbox placement conflicts with its creator.'
+  );
+  expect(binding()).toBeNull();
+  expect(placement()).toBeNull();
+
+  const reserved = await reserve();
+  expect(reserved.state).toBe('reserved');
+  const original = placement();
+  expect(original).toMatchObject({
+    incarnationId,
+    attachment: {
+      kind: 'attached',
+      volumeId: storageRef,
+      volumeGeneration: reserved.attachmentGeneration,
+      storageRef,
+      attachmentGeneration: reserved.attachmentGeneration,
+    },
+  });
+  const secondRef = testEntityId('wst', 'atomic-original-second');
+  await expect(reserve(secondRef)).rejects.toThrow('Original Sandbox placement conflicts');
+  expect(binding(secondRef)).toBeNull();
+  expect(binding()).toEqual(reserved);
+  expect(placement()).toEqual(original);
+});
+
+it('does not turn a materializing row without V1 evidence into positive placement proof', async () => {
+  const coreDb = await createFixture();
+  const session = await recordWorkerBackendSessionMaterializing(coreDb, materializingInput());
+  const ref = `worker_backend_sessions:${session.attemptId}`;
+  expect(readNanoHostOriginalPlacement(backendFixtureDb(coreDb), ref)).toBeNull();
+  expect(getWorkerBackendSession(backendFixtureDb(coreDb), session.attemptId)?.state).toBe(
+    'materializing'
+  );
+});
 
 /** Stores the exact no-input AEP used by the admitted Workspace handoff check. */
 async function seedEmptyBackendHandoff(coreDb: CoreDb) {

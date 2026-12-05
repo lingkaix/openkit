@@ -9,11 +9,7 @@ import {
 } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 
-/** Retained original Q and placement selected by the Workspace journal owner. */
-export function readCreateOccurrence(
-  workspace: WorkspaceDb,
-  attempt: SchedulerExecutionAttemptRecord
-) {
+function readCreateJournalEntry(workspace: WorkspaceDb, attempt: SchedulerExecutionAttemptRecord) {
   const rows = workspace.sqlite
     .prepare(`
     SELECT e.id AS executionId, s.step_id AS stepId, s.ordinal AS ordinal
@@ -39,7 +35,17 @@ export function readCreateOccurrence(
     },
     stepId,
   };
-  const original = readExecutionJournalInvocation(workspace, ref);
+  return { original: readExecutionJournalInvocation(workspace, ref), ordinal };
+}
+
+/** Retained attached original Q selected by the Workspace journal owner. */
+export function readCreateOccurrence(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const entry = readCreateJournalEntry(workspace, attempt);
+  if (!entry) return null;
+  const { original, ordinal } = entry;
   const [
     turnId,
     packageSnapshotId,
@@ -85,6 +91,78 @@ export function readCreateOccurrence(
     identityId,
     connectionGeneration: Number(connectionGeneration),
     originPhysicalEpoch,
+  };
+}
+
+interface OriginalPlacement {
+  readonly originalCreatorAttemptId: string;
+  readonly originalPlacementRef: string;
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly targetId: string;
+  readonly hostId: string;
+  readonly originalEpoch: string;
+  readonly attachment:
+    | { readonly kind: 'compute-only' }
+    | {
+        readonly kind: 'attached';
+        readonly storageRef: string;
+        readonly attachmentGeneration: number;
+      };
+}
+
+/** Joins original Workspace Create Q to the Compute reservation; absence here is not non-send proof. */
+export function readCreateOrReservationOccurrence<Placement extends OriginalPlacement>(
+  workspace: WorkspaceDb,
+  workspaceDbGeneration: number,
+  attempt: SchedulerExecutionAttemptRecord,
+  placement: Placement
+) {
+  if (
+    placement.workspaceId !== workspace.workspaceId ||
+    placement.workspaceId !== attempt.workspaceId ||
+    placement.dbGeneration !== workspaceDbGeneration ||
+    placement.originalCreatorAttemptId !== attempt.attemptId
+  )
+    throw new Error('Original Sandbox placement has foreign Workspace or creator lineage.');
+  const entry = readCreateJournalEntry(workspace, attempt);
+  if (!entry)
+    return {
+      placement,
+      originalCreateOrReservationRef: placement.originalPlacementRef,
+      create: null,
+    };
+  const { original, ordinal } = entry;
+  const attachment = placement.attachment;
+  const refs = original.control.inputRefs;
+  const authorityOffset = attachment.kind === 'attached' ? 4 : 2;
+  const [identityId, connectionGeneration, originPhysicalEpoch] = refs.slice(authorityOffset);
+  const requestId = original.carriage.requestId;
+  if (
+    refs.length !== authorityOffset + 3 ||
+    refs[0] !== attempt.turnId ||
+    refs[1] !== attempt.inputRef ||
+    (attachment.kind === 'attached' &&
+      (refs[2] !== attachment.storageRef || refs[3] !== String(attachment.attachmentGeneration))) ||
+    original.control.workId !== attempt.turnId ||
+    original.carriage.bindingRef !== attempt.bindingRef ||
+    original.control.target?.allocationRef !== attempt.bindingRef ||
+    original.control.target?.backendKind !== 'nanohost' ||
+    original.control.target?.targetId !== placement.targetId ||
+    identityId !== placement.hostId ||
+    originPhysicalEpoch !== placement.originalEpoch ||
+    !connectionGeneration ||
+    !/^[1-9][0-9]*$/.test(connectionGeneration) ||
+    !Number.isSafeInteger(Number(connectionGeneration)) ||
+    !requestId ||
+    !/^[0-9a-f]{64}$/.test(requestId) ||
+    original.control.operationId !== requestId
+  )
+    throw new Error('NanoHost Create occurrence conflicts with its original placement.');
+  return {
+    placement,
+    originalCreateOrReservationRef: requestId,
+    create: { original, ordinal, requestId },
   };
 }
 

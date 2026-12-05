@@ -78,6 +78,8 @@ export const workerBackendSessions = sqliteTable(
     backendLineageJson: text('backend_lineage_json'),
     /** Durable scheduler-owned sandbox binding written by the final cutover. */
     sandboxBindingRef: text('sandbox_binding_ref'),
+    /** Pre-effect physical placement, including the original attachment choice. */
+    originalPlacementJson: text('original_placement_json'),
   },
   (table) => [
     index('worker_backend_sessions_lineage_idx').on(

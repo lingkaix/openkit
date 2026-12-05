@@ -518,7 +518,7 @@
     "apps/nanocore/src/runtime/execution-attempt-records.ts#const:attemptSelect": "081645f03cf1517248e4170716b2e5d1432166d46809b0776703b638e4cd6a18",
     "apps/nanocore/src/runtime/execution-journal.ts#import:prepareAuditEventStatement": "c0c03faa5188041673bdc4a22ab988e18f9f7f1ab6c912c06013646c6837903b",
     "apps/nanocore/src/runtime/pending-requests.ts#const:SELECT_COLUMNS": "fb48a130e5b33497f5e2c389b3f67b70e33d34ef770fb28bba92fe40283f4e31",
-    "apps/nanocore/src/runtime/worker-backend-session-records.ts#workerBackendSessionSelectSql": "504df773489c6c4badced32e64af328e877c2464123cda80839c8c2f6e2bb359",
+    "apps/nanocore/src/runtime/worker-backend-session-records.ts#workerBackendSessionSelectSql": "7c5a150661bcbe6ff3089c28738445e6579443aa9a9a856aeba0a5d28130c6b4",
     "apps/nanocore/src/runtime/worker-checkpoints.ts#workerCheckpointSelectSql": "bc27d7b021652931408475c9b832ffba8683e031d95f4cf4d906fde5fe8c5a3b",
     "apps/nanocore/src/scheduler-records.ts#schedulerAdmissionSelectSql": "3d88498c43d5eaef52d26b59422912c8ee7e8c6f0542dc39fe16dc562076f85f",
     "apps/nanocore/src/storage/command-request-codecs.ts#commandRequestValues": "f132e3e23746b2ddd336ac667358604fe41cd640bfb483df053ac0882834721c",

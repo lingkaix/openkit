@@ -7,14 +7,23 @@ import { z } from 'zod';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { ExecutionGrant } from '../storage/control-kernel-port.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import type { CoreDb } from '../storage/db.js';
+import { type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 import type {
   WorkerBackendSessionState,
   WorkerBackendWorkspaceHandoffState,
 } from '../storage/schema/index.js';
-import { BackendSessionRefusal } from '../storage/worker-backend-session-codecs.js';
+import {
+  BackendSessionRefusal,
+  type ControlBackendSessionInput,
+  type ControlBackendSessionResult,
+  ControlBackendSessionResultSchema,
+} from '../storage/worker-backend-session-codecs.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
+import {
+  nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
   requireStoredNanoHostPhysicalEpoch,
@@ -25,6 +34,12 @@ export { BackendSessionRefusal };
 
 /** Admitted SQLite connection that holds the native session records. */
 type WorkerBackendSessionDb = { readonly sqlite: Database.Database };
+type NanoHostOriginalPlacement = NonNullable<ControlBackendSessionResult['originalPlacement']>;
+type NanoHostOriginalReservationSelection = NonNullable<
+  Extract<ControlBackendSessionInput, { kind: 'materializing' }>['originalReservation']
+>;
+const NanoHostOriginalPlacementSchema =
+  ControlBackendSessionResultSchema.shape.originalPlacement.unwrap();
 
 /** Sets or advances liveness only from the exact retained recovery bytes on the original attempt. */
 export function compareAndSetWorkerBackendRecovery(
@@ -150,6 +165,8 @@ export interface WorkerBackendSessionRecord {
   readonly originPhysicalEpoch: string;
   /** Exact reference or NanoHost build-result lineage. */
   readonly backendLineage: WorkerBackendLineage;
+  /** Present only on the physical creator's original reservation. */
+  readonly originalPlacement?: NanoHostOriginalPlacement | undefined;
   /** Scheduler-owned sandbox binding. */
   readonly sandboxBindingRef: string;
   /** Backend-native physical session id. */
@@ -199,6 +216,8 @@ export interface RecordWorkerBackendSessionMaterializingInput {
   readonly now?: () => string;
   /** Scheduler-owned non-secret sandbox binding reference. */
   readonly sandboxBindingRef: string;
+  /** Pre-effect reservation choice, never derived from a later Volume or placement. */
+  readonly originalReservation?: NanoHostOriginalReservationSelection | undefined;
 }
 
 /** Input for one compare-and-set backend session transition. */
@@ -244,6 +263,7 @@ interface WorkerBackendSessionRow {
   readonly runtime_target_id: string;
   readonly origin_physical_epoch: string;
   readonly backend_lineage_json: string;
+  readonly original_placement_json: string | null;
   readonly sandbox_binding_ref: string;
   readonly backend_session_id: string;
   readonly staging_directory_ref: string;
@@ -349,6 +369,13 @@ export function recordWorkerBackendSessionMaterializing(
       );
     }
     const originPhysicalEpoch = runtimeTarget.physicalEpoch;
+    const computeOnly = input.originalReservation;
+    if (computeOnly && computeOnly.attachment.kind !== 'compute-only')
+      throw new BackendSessionRefusal('An attached original can be pinned only by the V1 reserve.');
+    if (computeOnly && !owner.sqlite.inTransaction)
+      throw new BackendSessionRefusal(
+        'Original Sandbox placement requires the materializing transaction.'
+      );
     const original = admitted?.attempt;
     if (
       original &&
@@ -409,7 +436,14 @@ export function recordWorkerBackendSessionMaterializing(
     const existing = selectWorkerBackendSession(owner, attemptId);
     if (existing) {
       const record = mapWorkerBackendSessionRow(existing);
-      if (!workerBackendSessionMatchesInput(record, input, originPhysicalEpoch)) {
+      if (
+        !workerBackendSessionMatchesInput(record, input, originPhysicalEpoch) ||
+        (computeOnly &&
+          (record.originalPlacement?.attachment.kind !== 'compute-only' ||
+            record.originalPlacement.incarnationId !== computeOnly.incarnationId ||
+            record.originalPlacement.sandboxId !== computeOnly.sandboxId ||
+            record.originalPlacement.dbGeneration !== computeOnly.dbGeneration))
+      ) {
         throw new BackendSessionRefusal(
           'Worker backend session identity conflicts with its durable lease.'
         );
@@ -426,8 +460,8 @@ export function recordWorkerBackendSessionMaterializing(
            attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
            package_snapshot_id, backend_kind, deployment_id, backend_version,
            backend_session_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
-           staging_directory_ref, transient_provider_instance_id, workspace_handoff_state,
-           state, physical_cleaned_at, created_at, updated_at, schema_version
+           staging_directory_ref, transient_provider_instance_id,
+           workspace_handoff_state, state, physical_cleaned_at, created_at, updated_at, schema_version
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'materializing', NULL, ?, ?, ?)`
       )
       .run(
@@ -451,6 +485,18 @@ export function recordWorkerBackendSessionMaterializing(
         timestamp,
         writeRetainedV1({}).schemaVersion
       );
+    if (computeOnly)
+      pinNanoHostOriginalReservation(owner, coreDb, {
+        attemptId,
+        workspaceId: lease.workspace_id,
+        agentSessionId: lease.agent_session_id,
+        threadId: lease.thread_id,
+        runtimeTargetId: input.identity.runtimeTargetId,
+        incarnationId: computeOnly.incarnationId,
+        sandboxId: computeOnly.sandboxId,
+        expectedDbGeneration: computeOnly.dbGeneration,
+        attachment: computeOnly.attachment,
+      });
   }
 
   return requireWorkerBackendSession(owner, attemptId);
@@ -939,7 +985,7 @@ function workerBackendSessionSelectSql(): string {
                  package_snapshot_id, backend_kind, deployment_id, backend_version,
                  backend_session_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
                  staging_directory_ref, transient_provider_instance_id, workspace_handoff_state,
-                 state, physical_cleaned_at, created_at, updated_at
+                 original_placement_json, state, physical_cleaned_at, created_at, updated_at
           FROM worker_backend_sessions`;
 }
 
@@ -998,6 +1044,9 @@ function mapWorkerBackendSessionRow(row: WorkerBackendSessionRow): WorkerBackend
     runtimeTargetId: row.runtime_target_id,
     originPhysicalEpoch: requireStoredNanoHostPhysicalEpoch(row.origin_physical_epoch),
     backendLineage: parseBackendLineage(row.backend_lineage_json),
+    ...(row.original_placement_json === null
+      ? {}
+      : { originalPlacement: readOriginalPlacement(row) }),
     sandboxBindingRef: row.sandbox_binding_ref,
     backendSessionId: row.backend_session_id,
     stagingDirectoryRef: row.staging_directory_ref,
@@ -1008,6 +1057,177 @@ function mapWorkerBackendSessionRow(row: WorkerBackendSessionRow): WorkerBackend
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }));
+}
+
+function validateOriginalPlacementBinding(
+  placement: NanoHostOriginalPlacement,
+  identity: Pick<
+    WorkerBackendSessionIdentity,
+    'backendSessionId' | 'deploymentId' | 'runtimeTargetId'
+  >
+) {
+  if (
+    placement.targetId !== identity.runtimeTargetId ||
+    placement.deploymentId !== identity.deploymentId ||
+    placement.incarnationId !==
+      nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId) ||
+    placement.sandboxId !== nanoHostSandboxId(placement.incarnationId)
+  )
+    throw new BackendSessionRefusal('Original Sandbox placement conflicts with its creator.');
+}
+
+function readOriginalPlacement(row: WorkerBackendSessionRow): NanoHostOriginalPlacement {
+  const placement = NanoHostOriginalPlacementSchema.parse(JSON.parse(row.original_placement_json!));
+  validateOriginalPlacementBinding(placement, {
+    backendSessionId: row.backend_session_id,
+    deploymentId: row.deployment_id,
+    runtimeTargetId: row.runtime_target_id,
+  });
+  if (placement.originalEpoch !== row.origin_physical_epoch)
+    throw new BackendSessionRefusal('Original Sandbox placement has a foreign Epoch.');
+  return placement;
+}
+
+/** Pins the original on M4's row in the caller's Native transaction. Never repairs a missing pin after an ACK. */
+export function pinNanoHostOriginalReservation(
+  owner: WorkerBackendSessionDb,
+  coreDb: CoreDb,
+  input: {
+    readonly attemptId: string;
+    readonly workspaceId: string;
+    readonly agentSessionId: string;
+    readonly threadId: string;
+    readonly runtimeTargetId: string;
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly expectedDbGeneration?: number;
+    readonly attachment: NanoHostOriginalPlacement['attachment'];
+  }
+): void {
+  if (!owner.sqlite.inTransaction)
+    throw new BackendSessionRefusal('Original Sandbox placement requires its Native transaction.');
+  const anchor = requireWorkerBackendSession(owner, input.attemptId);
+  const attempt = coreDb.sqlite
+    .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id = ? AND phase = 'open'
+      AND workspace_id = ? AND thread_id = ? AND turn_id = ? AND agent_session_id = ?
+      AND binding_ref = ? AND input_ref = ?`)
+    .get(
+      anchor.attemptId,
+      anchor.workspaceId,
+      anchor.threadId,
+      anchor.turnId,
+      anchor.agentSessionId,
+      anchor.sandboxBindingRef,
+      anchor.packageSnapshotId
+    );
+  if (
+    !attempt ||
+    (input.attachment.kind === 'attached' &&
+      (input.attachment.volumeId !== input.attachment.storageRef ||
+        input.attachment.volumeGeneration !== input.attachment.attachmentGeneration)) ||
+    anchor.state !== 'materializing' ||
+    anchor.originalPlacement ||
+    anchor.workspaceId !== input.workspaceId ||
+    anchor.agentSessionId !== input.agentSessionId ||
+    anchor.threadId !== input.threadId ||
+    anchor.runtimeTargetId !== input.runtimeTargetId
+  )
+    throw new BackendSessionRefusal('Original Sandbox placement conflicts with its durable lease.');
+  const target = getNanoHostRuntimeTarget(owner, input.runtimeTargetId);
+  if (
+    !target?.ready ||
+    target.physicalEpoch !== anchor.originPhysicalEpoch ||
+    target.deploymentId !== anchor.deploymentId
+  )
+    throw new BackendSessionRefusal('Original Sandbox placement has no matching physical Epoch.');
+  let workspace: ReturnType<typeof readWorkspaceLifecycle>;
+  try {
+    workspace = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
+  } catch {
+    throw new BackendSessionRefusal('Original Sandbox placement cannot read Workspace generation.');
+  }
+  if (
+    workspace?.state !== 'active' ||
+    workspace.generation === null ||
+    (input.expectedDbGeneration !== undefined &&
+      workspace.generation !== input.expectedDbGeneration)
+  )
+    throw new BackendSessionRefusal(
+      'Original Sandbox placement has no matching active Workspace generation.'
+    );
+  const placement = NanoHostOriginalPlacementSchema.parse({
+    schemaVersion: 1,
+    dbGeneration: workspace.generation,
+    sandboxId: input.sandboxId,
+    incarnationId: input.incarnationId,
+    attachment: input.attachment,
+    hostId: target.identityId,
+    hostStoreId: target.receiptStoreId,
+    deploymentId: anchor.deploymentId,
+    targetId: anchor.runtimeTargetId,
+    originalEpoch: anchor.originPhysicalEpoch,
+  });
+  validateOriginalPlacementBinding(placement, anchor);
+  if (
+    readNanoHostOriginalPlacementForSandbox(owner, {
+      workspaceId: anchor.workspaceId,
+      runtimeTargetId: anchor.runtimeTargetId,
+      originPhysicalEpoch: anchor.originPhysicalEpoch,
+      incarnationId: placement.incarnationId,
+    })
+  )
+    throw new BackendSessionRefusal('Original Sandbox incarnation already has a creator pin.');
+  const updated = owner.sqlite
+    .prepare(`UPDATE worker_backend_sessions SET original_placement_json = ?
+      WHERE attempt_id = ? AND state = 'materializing' AND original_placement_json IS NULL`)
+    .run(JSON.stringify(placement), anchor.attemptId);
+  if (updated.changes !== 1)
+    throw new BackendSessionRefusal('Original Sandbox placement is already pinned.');
+}
+
+/** Resolves the Compute-owned placement from the original creator, never from the current target. */
+export function readNanoHostOriginalPlacement(owner: WorkerBackendSessionDb, placementRef: string) {
+  const prefix = 'worker_backend_sessions:';
+  if (!placementRef.startsWith(prefix))
+    throw new BackendSessionRefusal('Original Sandbox placement reference is invalid.');
+  const creator = getWorkerBackendSession(owner, placementRef.slice(prefix.length));
+  if (!creator?.originalPlacement) return null;
+  return {
+    ...creator.originalPlacement,
+    workspaceId: creator.workspaceId,
+    originalCreatorAttemptId: creator.attemptId,
+    originalPlacementRef: placementRef,
+  };
+}
+
+/** Finds the sole M4 creator pin for an existing incarnation. A reuse attempt never creates a pin. */
+export function readNanoHostOriginalPlacementForSandbox(
+  owner: WorkerBackendSessionDb,
+  input: {
+    workspaceId: string;
+    runtimeTargetId: string;
+    originPhysicalEpoch: string;
+    incarnationId: string;
+  }
+): ReturnType<typeof readNanoHostOriginalPlacement> {
+  if (!isEntityId('sbxi', input.incarnationId))
+    throw new BackendSessionRefusal('Original Sandbox incarnation is invalid.');
+  const prefix = `${input.incarnationId}-`;
+  const rows = owner.sqlite
+    .prepare(`SELECT attempt_id FROM worker_backend_sessions
+    WHERE workspace_id = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
+      AND substr(backend_session_id, 1, ?) = ? AND original_placement_json IS NOT NULL LIMIT 2`)
+    .all(
+      input.workspaceId,
+      input.runtimeTargetId,
+      input.originPhysicalEpoch,
+      prefix.length,
+      prefix
+    ) as { attempt_id: string }[];
+  if (rows.length > 1) throw new BackendSessionRefusal('Original Sandbox placement is ambiguous.');
+  return rows[0]
+    ? readNanoHostOriginalPlacement(owner, `worker_backend_sessions:${rows[0].attempt_id}`)
+    : null;
 }
 
 /** Removes the input discriminator before persisting the exact lineage payload. */

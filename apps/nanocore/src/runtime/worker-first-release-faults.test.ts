@@ -343,6 +343,8 @@ async function faultFixture({
   useLayoutDeploymentId = false,
   beforeEffect,
   beforeStorageAttachment,
+  afterStorageReserve,
+  omitOriginalReservation = false,
   receiptStoreId,
   wireCreate = false,
   priorVolume = false,
@@ -356,6 +358,9 @@ async function faultFixture({
   beforeEffect?: Parameters<typeof operationDouble>[3];
   /** Optional pre-commit hook on M6 `writeStorageAttachment` before `withCoreHold` is acquired. */
   beforeStorageAttachment?: (input: { readonly kind: string }) => Promise<void> | undefined;
+  afterStorageReserve?: (coreDb: CoreDb, attemptId: string) => void;
+  /** Models a V1 binding reservation with no original Sandbox authority. */
+  omitOriginalReservation?: boolean;
   /** S3 readiness attestation of the Host receipt store (design section 4); omitted keeps today's body. */
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
@@ -458,15 +463,22 @@ async function faultFixture({
     store,
     workerControlGateway: gateway,
     nanoHostSessionDispatch: runtimeDispatch,
-    nanoHostRecovery: beforeStorageAttachment
-      ? {
-          ...recoveryJoins,
-          writeStorageAttachment: async (input, authority) => {
-            await beforeStorageAttachment(input);
-            return recoveryJoins.writeStorageAttachment(input, authority);
-          },
-        }
-      : recoveryJoins,
+    nanoHostRecovery:
+      beforeStorageAttachment || afterStorageReserve
+        ? {
+            ...recoveryJoins,
+            writeStorageAttachment: async (input, authority) => {
+              await beforeStorageAttachment?.(input);
+              const result = await recoveryJoins.writeStorageAttachment(
+                input,
+                omitOriginalReservation ? { ...authority, reservation: undefined } : authority
+              );
+              if (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing')
+                afterStorageReserve?.(coreDb, authority.attemptId);
+              return result;
+            },
+          }
+        : recoveryJoins,
   });
   const target = {
     deploymentId: useLayoutDeploymentId
@@ -4041,6 +4053,34 @@ it.each(['refusal', 'first-final'] as const)(
     }
   }
 );
+
+it('does not enqueue Host Create when the original reservation pin is absent', async () => {
+  const reserved = vi.fn();
+  const f = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+    omitOriginalReservation: true,
+    beforeEffect: (kind) => {
+      if (kind === 'sandbox.create') throw new Error('Fixture stopped an unauthorized enqueue.');
+    },
+    afterStorageReserve: (coreDb, attemptId) => {
+      const anchor = onNative(coreDb, (owner) => getWorkerBackendSession(owner, attemptId));
+      reserved({ state: anchor?.state, placement: anchor?.originalPlacement });
+    },
+  });
+  try {
+    await f.running.catch(() => undefined);
+    expect(reserved).toHaveBeenCalledExactlyOnceWith({
+      state: 'materializing',
+      placement: undefined,
+    });
+    expect(f.effects.some(({ kind }) => kind === 'image.inspect')).toBe(true);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 it('keeps the original running Turn when the refused predecessor waiter ends', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });

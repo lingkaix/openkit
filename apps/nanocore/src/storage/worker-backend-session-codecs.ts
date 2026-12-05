@@ -1,3 +1,7 @@
+import {
+  NanoHostPhysicalEpochSchema,
+  SandboxParticipantIncarnationSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 
 const state = z.enum([
@@ -28,6 +32,31 @@ const identity = z
     transientProviderInstanceId: z.string().nullable(),
   })
   .strict();
+const generation = z.number().int().positive().safe();
+const attachment = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('compute-only') }),
+  z.strictObject({
+    kind: z.literal('attached'),
+    volumeId: z.string().min(1),
+    volumeGeneration: generation,
+    storageRef: z.string().min(1),
+    attachmentGeneration: generation,
+  }),
+]);
+/** Exact choice made by Compute before publishing the original reservation. */
+const NanoHostOriginalReservationSelectionSchema = SandboxParticipantIncarnationSchema.omit({
+  workspaceId: true,
+}).extend({ attachment });
+/** Immutable part of the creator's materializing row, including an explicit no-attachment choice. */
+const NanoHostOriginalPlacementSchema = NanoHostOriginalReservationSelectionSchema.extend({
+  schemaVersion: z.literal(1),
+  hostId: z.string().min(1),
+  deploymentId: z.string().min(1),
+  targetId: z.string().min(1),
+  hostStoreId: z.string().regex(/^[0-9a-f]{64}$/),
+  originalEpoch: NanoHostPhysicalEpochSchema,
+});
+
 const clock = { observedAt: z.string().optional() };
 const attempt = { attemptId: z.string(), ...clock };
 /** Closed existing backend lifecycle tuples; clocks are values, never callbacks. */
@@ -45,6 +74,7 @@ export const ControlBackendSessionInputSchema = z.discriminatedUnion('kind', [
         .object({ workspaceId: z.string(), threadId: z.string(), turnId: z.string() })
         .strict(),
       sandboxBindingRef: z.string(),
+      originalReservation: NanoHostOriginalReservationSelectionSchema.optional(),
       ...clock,
     })
     .strict(),
@@ -71,6 +101,7 @@ export const ControlBackendSessionResultSchema = z.object({
   runtimeTargetId: z.string(),
   originPhysicalEpoch: z.string(),
   backendLineage: z.union([referenceLineage, buildLineage]),
+  originalPlacement: NanoHostOriginalPlacementSchema.optional(),
   sandboxBindingRef: z.string(),
   backendSessionId: z.string(),
   stagingDirectoryRef: z.string(),

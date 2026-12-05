@@ -4508,11 +4508,24 @@ class ControlStoreWorkerClient {
       const writeStorageAttachment: WriteNanoHostStorageAttachment = (input, authority) => {
         const original = structuredClone(input);
         const { attemptId, verifyBeforePost } = authority;
-        return withCoreHold(() =>
+        return withCoreHold((coreIdentity) =>
           withWorkspaceForAttempt(attemptId, async () => {
             try {
+              const reserves =
+                original.kind === 'create-and-reserve' || original.kind === 'reserve-existing';
+              const reservation =
+                reserves && authority.reservation
+                  ? { ...authority.reservation, attemptId, coreIdentity }
+                  : undefined;
               return (
-                await write({ kind: 'worker-storage-binding', input: original }, verifyBeforePost)
+                await write(
+                  {
+                    kind: 'worker-storage-binding',
+                    input: original,
+                    ...(reservation ? { reservation } : {}),
+                  },
+                  verifyBeforePost
+                )
               ).value;
             } finally {
               if (opening.host.failed) await opening.host.exited.promise;

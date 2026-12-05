@@ -148,7 +148,10 @@ import {
 } from '../runtime/runtime-evidence.js';
 import { ProjectWorkerBackendCleanupCommandSchema } from '../runtime/worker-backend-cleanup-codecs.js';
 import { projectWorkerBackendCleanupInDb } from '../runtime/worker-backend-cleanup-projection.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  pinNanoHostOriginalReservation,
+} from '../runtime/worker-backend-session-records.js';
 import {
   settleAdmittedWorkerImageInTransaction,
   WorkerImageSettlementConflict,
@@ -2664,11 +2667,47 @@ function applyNanoHostOwnerMutation(
         );
       });
     }
-    case 'worker-storage-binding':
+    case 'worker-storage-binding': {
+      const reservation = mutation.reservation;
+      if (reservation) {
+        const { coreIdentity, ...original } = reservation;
+        return withNanoHostCore(owner, coreIdentity, (coreDb) => ({
+          kind: mutation.kind,
+          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, {
+            coreDb,
+            // The Native dispatcher joins the two owners without an M6-to-M4 dependency.
+            pinOriginalReservation(binding) {
+              if (!binding.currentAgentSessionId || !binding.currentThreadId)
+                throw new ControlProductPreconditionError();
+              try {
+                pinNanoHostOriginalReservation({ sqlite }, coreDb, {
+                  ...original,
+                  workspaceId: binding.workspaceId,
+                  agentSessionId: binding.currentAgentSessionId,
+                  threadId: binding.currentThreadId,
+                  runtimeTargetId: binding.runtimeTargetId,
+                  attachment: {
+                    kind: 'attached',
+                    volumeId: binding.storageRef,
+                    volumeGeneration: binding.attachmentGeneration,
+                    storageRef: binding.storageRef,
+                    attachmentGeneration: binding.attachmentGeneration,
+                  },
+                });
+              } catch (error) {
+                if (error instanceof BackendSessionRefusal)
+                  throw new WorkerStorageBindingError('revision_conflict', error.message);
+                throw error;
+              }
+            },
+          }),
+        }));
+      }
       return {
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
       };
+    }
     case 'worker-storage-purge':
       // The Scheduler census is rechecked on the pinned Core peer inside this deciding commit.
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
