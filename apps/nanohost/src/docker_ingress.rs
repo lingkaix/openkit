@@ -45,6 +45,8 @@ struct Incarnation {
 pub(crate) struct DockerIngress {
     state: Arc<Mutex<State>>,
     listener: JoinHandle<()>,
+    /// Lifecycle bindings owned by the Epoch. Gateway socket tasks only update `state`.
+    pub(crate) incarnation_bindings: crate::epoch_coordinator::EpochIncarnationBindings,
 }
 
 impl DockerIngress {
@@ -86,6 +88,7 @@ impl DockerIngress {
         Ok(Self {
             state,
             listener: job,
+            incarnation_bindings: Default::default(),
         })
     }
 
