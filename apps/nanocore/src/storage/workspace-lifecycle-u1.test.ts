@@ -1,14 +1,27 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { zstdDecompressSync } from 'node:zlib';
 import { WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
+import { FsStore } from '../lib/store.js';
 import {
   closeSchedulerExecutionAttemptWithFence,
   markSchedulerExecutionAttemptClosing,
@@ -19,6 +32,7 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
@@ -115,6 +129,25 @@ function generationFact(coreDb: ReturnType<typeof createTestCoreDb>, id: string)
     .prepare('SELECT active_db_generation FROM workspace_registry WHERE workspace_id = ?')
     .get(id) as { active_db_generation: number | null } | undefined;
   return { column: true, generation: row?.active_db_generation ?? null };
+}
+
+function workspaceDbPath(f: Awaited<ReturnType<typeof fixture>>, id: string) {
+  const generation = generationFact(f.coreDb, id);
+  if (generation.column && typeof generation.generation === 'number')
+    return join(f.dataRoot, 'workspaces', id, 'db', `ws_${id}.gen_${generation.generation}.sqlite`);
+  return join(f.dataRoot, 'workspaces', id, 'db', 'workspace.sqlite');
+}
+
+function mainFileThreadIds(f: Awaited<ReturnType<typeof fixture>>, path: string) {
+  const copy = join(f.dataRoot, `u1-main-copy-${randomUUID()}.sqlite`);
+  copyFileSync(path, copy);
+  return fileThreadRecords(copy).map((row) => row.id);
+}
+
+function chmodDirectoryTree(path: string, mode: number) {
+  chmodSync(path, mode);
+  for (const entry of readdirSync(path, { withFileTypes: true }))
+    if (entry.isDirectory()) chmodDirectoryTree(join(path, entry.name), mode);
 }
 
 function lifecycleAuthority(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
@@ -564,6 +597,123 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       expect(existsSync(generationPath)).toBe(true);
       const backupDatabase = captured.files.get('db/workspace.sqlite')!;
       expect(fileThreadRecords(generationPath)).toEqual(backupThreadRecords(f, backupDatabase));
+    },
+    120_000
+  );
+
+  u1TargetWitness(
+    '[C-W5] archive checkpoints WAL-only rows before Archived and a checkpoint failure stays Archiving',
+    async () => {
+      const f = await fixture();
+      const positive = await createSibling(f, 'U1 archive WAL positive');
+      const negative = await createSibling(f, 'U1 archive WAL negative');
+      const positiveDb = workspaceDbPath(f, positive.id);
+      const created = await request(f.app, 'thread.create', {
+        workspaceId: positive.id,
+        name: 'WAL-only archived row',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
+      expect(created.status, await created.clone().text()).toBe(200);
+      const thread = (await created.json()) as { id: string };
+      expect(mainFileThreadIds(f, positiveDb)).not.toContain(thread.id);
+      expect(lstatSync(`${positiveDb}-wal`).size).toBeGreaterThan(32);
+      const archived = await archiveWorkspace(f, positive.id);
+      await expectLifecycleResponse(archived, 'archived');
+      expectRegistryStatus(f.coreDb, positive.id, 'archived');
+      expect(existsSync(`${positiveDb}-wal`)).toBe(false);
+      expect(existsSync(`${positiveDb}-shm`)).toBe(false);
+      expect(fileThreadRecords(positiveDb).map((row) => row.id)).toContain(thread.id);
+
+      const negativeDb = workspaceDbPath(f, negative.id);
+      const negativeWrite = await request(f.app, 'thread.create', {
+        workspaceId: negative.id,
+        name: 'Checkpoint failure retained row',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
+      expect(negativeWrite.status, await negativeWrite.clone().text()).toBe(200);
+      const negativeThread = (await negativeWrite.json()) as { id: string };
+      const blockingReader = new Database(negativeDb, { readonly: true, fileMustExist: true });
+      try {
+        blockingReader.exec('BEGIN');
+        blockingReader.prepare('SELECT count(*) FROM control_threads').get();
+        const failed = await archiveWorkspace(f, negative.id);
+        await expectLifecycleResponse(failed, 'archiving');
+        expectRegistryStatus(f.coreDb, negative.id, 'archiving');
+        expect(fileThreadRecords(negativeDb).map((row) => row.id)).toContain(negativeThread.id);
+      } finally {
+        if (blockingReader.inTransaction) blockingReader.exec('COMMIT');
+        blockingReader.close();
+      }
+    },
+    120_000
+  );
+
+  u1TargetWitness(
+    '[C-W8] interrupted deletion resumes reaping from Deleted without a writable reopen or Active regression',
+    async () => {
+      const f = await fixture();
+      const target = await createSibling(f, 'U1 interrupted deletion target');
+      const sibling = await createSibling(f, 'U1 interrupted deletion sibling');
+      const siblingBefore = lifecycleAuthority(f, sibling.id);
+      const archived = await archiveWorkspace(f, target.id);
+      await expectLifecycleResponse(archived, 'archived');
+      expectRegistryStatus(f.coreDb, target.id, 'archived');
+      const revision = registryFact(f.coreDb, target.id)!.revision;
+      const targetRoot = join(f.dataRoot, 'workspaces', target.id);
+      const parent = join(f.dataRoot, 'workspaces');
+      chmodDirectoryTree(targetRoot, 0o555);
+      chmodSync(parent, 0o555);
+      let deleted: Awaited<ReturnType<typeof request>>;
+      try {
+        deleted = await request(f.app, 'workspace.delete', {
+          workspaceId: target.id,
+          confirmation: `permanently-delete-workspace:${target.id}:${revision}`,
+          expectedRegistryRevision: revision,
+          requestId: randomUUID(),
+        });
+        expect(deleted.status, await deleted.clone().text()).toBe(200);
+        expectRegistryStatus(f.coreDb, target.id, 'deleted');
+        await shutdownControlStoreWorkerClient();
+      } finally {
+        chmodSync(parent, 0o755);
+        chmodDirectoryTree(targetRoot, 0o755);
+      }
+
+      const targetDb = workspaceDbPath(f, target.id);
+      const originalPost = Worker.prototype.postMessage;
+      const opens: unknown[] = [];
+      const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        ...args: Parameters<Worker['postMessage']>
+      ) {
+        const [message] = args as [{ operation?: string; path?: string }];
+        if (message?.operation === 'open' && message.path === targetDb) opens.push(message);
+        return originalPost.apply(this, args);
+      });
+      try {
+        const nanoHostStorage = await reopenAdmittedTestNanoHost(f.coreDb);
+        const restarted = createAppWithLocalIdentity({
+          mode: 'local',
+          dataRoot: f.dataRoot,
+          store: new FsStore({ dataRoot: f.dataRoot }),
+          coreDb: f.coreDb,
+          turnExecutor: new SimulatedTurnExecutor({ coreDb: f.coreDb }),
+          fileAdmission: f.fileAdmission,
+          nanoHostStorage,
+          releaseIdentity: { releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) },
+        });
+        const read = await request(restarted, 'workspace.read', { workspaceId: target.id });
+        expect(read.status).not.toBe(200);
+        expectRegistryStatus(f.coreDb, target.id, 'deleted');
+        expect(lifecycleStateFact(f.coreDb, target.id).state).not.toBe('active');
+        expect(existsSync(targetRoot)).toBe(false);
+        expect(opens).toEqual([]);
+        expect(lifecycleAuthority(f, sibling.id)).toEqual(siblingBefore);
+      } finally {
+        posts.mockRestore();
+      }
     },
     120_000
   );
