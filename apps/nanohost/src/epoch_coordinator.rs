@@ -1452,10 +1452,9 @@ pub(crate) enum ReservedCreate {
 
 /// Wakes the outer session when the member monitor has decided to fence.
 ///
-/// `commit_gate` covers only the failure flag and the consumption epoch. Marker
-/// removal stays outside it: a stalled unlink must not delay `fail` or the
-/// export-before-fence that follows. A consumption that began on an older epoch
-/// is discarded after the unlink, and the caller restores the marker.
+/// `commit_gate` orders fence publication, readiness consumption and unproved
+/// Stop submission admission. Filesystem and network I/O stay outside the gate.
+/// A readiness consumption that loses to a fence restores the marker.
 #[derive(Clone)]
 pub(crate) struct MemberFailureSignal {
     failed: Arc<AtomicBool>,
@@ -5382,6 +5381,84 @@ fn terminate_children(children: &mut [Child]) {
 
 #[cfg(test)]
 mod tests {
+    /// Publishes the real fence after its wait branch has yielded in the current select poll.
+    #[tokio::test]
+    async fn unproved_stop_cannot_start_after_a_mid_poll_fence() {
+        let signal = super::MemberFailureSignal::new();
+        let attempted = std::cell::Cell::new(false);
+        let mut publish_fence = true;
+        let result = crate::submit_live_stop(
+            async {
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            std::future::poll_fn(|context| {
+                if std::mem::take(&mut publish_fence) {
+                    assert!(!signal.is_failed());
+                    signal.fail();
+                    context.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(super::EpochFault::DeleteOutcomeUncertain)
+            }),
+        )
+        .await;
+
+        assert!(!attempted.get(), "an unproved Stop started after the fence");
+        let failure = result.expect_err("the published fence must return its Epoch fault");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+    }
+
+    #[tokio::test]
+    async fn unproved_stop_does_not_submit_while_a_signaled_fence_finishes() {
+        let signal = super::MemberFailureSignal::new();
+        signal.fail();
+        let attempted = std::cell::Cell::new(false);
+        let result = crate::submit_live_stop(
+            async {
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            async {
+                tokio::task::yield_now().await;
+                super::EpochFault::DeleteOutcomeUncertain
+            },
+        )
+        .await;
+        let failure = result.expect_err("the monitor has already fenced the Epoch");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+        assert!(!attempted.get(), "an unproved result may not start sending");
+    }
+
+    /// An already admitted Stop can finish its send in the poll that publishes the fence.
+    #[tokio::test]
+    async fn admitted_unproved_stop_can_finish_before_the_typed_fault() {
+        let signal = super::MemberFailureSignal::new();
+        let attempted = std::cell::Cell::new(false);
+        let result = crate::submit_live_stop(
+            async {
+                signal.fail();
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            async {
+                signal.cancelled().await;
+                super::EpochFault::DeleteOutcomeUncertain
+            },
+        )
+        .await;
+
+        assert!(
+            attempted.get(),
+            "the admitted submission can finish its send"
+        );
+        let failure = result.expect_err("an admitted send still propagates the Epoch fault");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+    }
+
     /// Uses real native H2 carriage and the local storage owner, without a deployed host.
     /// The process-global tracer needs an exact-test child so parallel tests cannot add spans or replace its provider.
     /// Keep the complete span count, including incorrectly unparented delivery spans, rather than filtering traces.
