@@ -1067,9 +1067,18 @@ fn observe_prior_epoch_stop(
     // has physical proof without a correlation to the original Create request.
     if !coordinator.can_observe_predecessor_absence()
         || receipt_store::required_id(&command.input, "leaseId").is_err()
-        || !matches!(receipt_store.is_immediate_predecessor(origin), Ok(true))
     {
         return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    }
+    match receipt_store.is_immediate_predecessor(origin) {
+        Ok(true) => {}
+        Ok(false) => {
+            return ExecutedEffectResult::Json(serde_json::json!({
+                "state": "stop-pending",
+                "reasonCode": "older-epoch-stop-unproved",
+            }));
+        }
+        Err(_) => return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"})),
     }
     ExecutedEffectResult::Json(serde_json::json!({
         "state": "deleted",

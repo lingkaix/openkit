@@ -5271,8 +5271,17 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       const firstPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(firstPoll.status).toBe(200);
       expect(JSON.parse(firstPoll.body)).toMatchObject(scopedCommand(scope, requestId));
+      const route = '/api/nanohost/transport/effects/sandbox.delete/result';
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+        await h.post(route, {
+          state: 'stop-pending',
+          reasonCode: 'older-epoch-stop-unproved',
+          requestId,
+        })
+      ).toMatchObject({ status: 409 });
+      expect(consumeResult).not.toHaveBeenCalled();
+      expect(
+        await h.post(route, {
           state: 'stop-pending',
           requestId,
         })

@@ -161,6 +161,7 @@ export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
   z.strictObject({
     requestId: z.string().regex(/^[0-9a-f]{64}$/),
     state: z.literal('stop-pending'),
+    reasonCode: z.literal('older-epoch-stop-unproved').optional(),
   }),
   z.strictObject({
     requestId: z.string().regex(/^[0-9a-f]{64}$/),

@@ -674,7 +674,7 @@
       "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
       "exit": {
         "deadline": "Next valid P1 reconciliation on Online Host or human FenceHost (H3/H4)",
-        "disposition": "S13 -> Stopped."
+        "disposition": "S13 -> Stopped on complete original proof. The current NanoHost older-Epoch Stop limit (#1054) holds unproved originals and retains their data. It does not waive the prerequisites for FenceHost or Archived -> Deleted (W8)."
       }
     },
     {

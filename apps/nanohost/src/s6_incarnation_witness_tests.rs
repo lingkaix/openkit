@@ -155,10 +155,8 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         observe(&make_stop(unbound, EPOCH_TWO)),
         json!({"state": "stop-pending"})
     );
-    assert_eq!(
-        observe(&make_stop(original.clone(), EPOCH_ONE)),
-        json!({"state": "stop-pending"})
-    );
+    let older_hold = json!({"state": "stop-pending", "reasonCode": "older-epoch-stop-unproved"});
+    assert_eq!(observe(&make_stop(original.clone(), EPOCH_ONE)), older_hold);
 
     let restore = |path: &PathBuf, record: &Value| {
         fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
@@ -171,30 +169,24 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     );
     assert_eq!(
         observe(&make_stop(original.clone(), EPOCH_ONE)),
-        json!({"state": "stop-pending"}),
+        older_hold,
         "a different Q with the same scope must not authorize the original Stop"
     );
     restore(&exact_path, &exact_record);
     assert_eq!(
         observe(&make_stop(original.clone(), EPOCH_ONE)),
-        json!({"state": "stop-pending"}),
+        older_hold,
         "the wire has no original Q, even when there is an apparently matching receipt"
     );
     let other_package = make_input(VECTOR_SBXI, "different-package-of-A", "attempt-A");
-    assert_eq!(
-        observe(&make_stop(other_package, EPOCH_ONE)),
-        json!({"state": "stop-pending"})
-    );
+    assert_eq!(observe(&make_stop(other_package, EPOCH_ONE)), older_hold);
     let report = at_e3.report(&[exact_key]);
     assert_eq!(report["reports"][0]["record"]["extensions"], json!({}));
 
     let mut legacy = exact_record;
     legacy["extensions"] = json!({});
     fs::write(&exact_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    assert_eq!(
-        observe(&make_stop(original, EPOCH_ONE)),
-        json!({"state": "stop-pending"})
-    );
+    assert_eq!(observe(&make_stop(original, EPOCH_ONE)), older_hold);
 }
 
 static NEXT_S6_ROOT: AtomicU64 = AtomicU64::new(0);

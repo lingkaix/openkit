@@ -14,15 +14,21 @@ import {
 
 /** Expected cleanup exclusion while the original physical stop remains unproved. */
 export class NanoHostCleanupFencePendingError extends Error {
+  /** Stable reason for the governed older-Epoch hold, when the authenticated Host reports it. */
+  public readonly reasonCode?: 'older-epoch-stop-unproved';
+
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
   public constructor(origin?: string) {
     super(
       origin === 'pre-witness'
         ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
-        : origin === 'physical-stop-pending'
-          ? 'NanoHost Sandbox stop remains pending.'
-          : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
+        : origin === 'older-epoch-stop-unproved'
+          ? 'NanoHost older-Epoch stop remains unproved. Use the governed Archived to Deleted path (W8) after physical stops and writer closure are proved. Human FenceHost (H3/H4) can supply physical proof only under its existing rules.'
+          : origin === 'physical-stop-pending'
+            ? 'NanoHost Sandbox stop remains pending.'
+            : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
     );
+    if (origin === 'older-epoch-stop-unproved') this.reasonCode = origin;
   }
 }
 

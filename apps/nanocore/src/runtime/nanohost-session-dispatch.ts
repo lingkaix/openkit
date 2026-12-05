@@ -2963,6 +2963,9 @@ async function settleNanoHostCorrelatedResult(
         console.info('nanohost image settlement recovered');
     }
     if (operation === 'sandbox.delete' && resultBody.state === 'stop-pending') {
+      const olderEpoch = resultBody.reasonCode === 'older-epoch-stop-unproved';
+      if (olderEpoch && !pending.stopObservation)
+        throw effectTransportError(409, 'NanoHost older-Epoch hold has no historical observation.');
       const readiness = readyPhysicalConnections.get(physicalConnection);
       if (
         !readiness ||
@@ -2978,7 +2981,11 @@ async function settleNanoHostCorrelatedResult(
       });
       recordResultCompletion = false;
       // The original allowance and exclusion stay held. This reply settles delivery only.
-      pending.reject(new NanoHostCleanupFencePendingError('physical-stop-pending'));
+      pending.reject(
+        new NanoHostCleanupFencePendingError(
+          olderEpoch ? 'older-epoch-stop-unproved' : 'physical-stop-pending'
+        )
+      );
       return;
     }
     if (isExactEffectFailure) {

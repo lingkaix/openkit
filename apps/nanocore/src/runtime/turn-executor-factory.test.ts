@@ -1447,7 +1447,7 @@ async function observeFactoryPriorEpochStop(
           originPhysicalEpoch: original.physicalEpoch,
           proofKind: 'epoch-fenced',
         }
-      : { state: 'stop-pending' };
+      : { state: 'stop-pending', reasonCode: 'older-epoch-stop-unproved' };
     expect((await postStockNanoHost(client, `${path}/result`, {
       requestId: original.deleteRequestId,
       ...proof,
@@ -21984,9 +21984,14 @@ describe('createConfiguredTurnExecutor', () => {
     const observations: NanoHostSessionEffectRequest[] = [];
     let startupPredecessorEpoch: string = origin;
     let assertBeforeProof: (() => void) | undefined;
+    const historicalHolds: unknown[] = [];
     const observeStop = (request: NanoHostSessionEffectRequest) => {
       observations.push(request);
-      return observeFactoryPriorEpochStop(coreDb, request, startupPredecessorEpoch, assertBeforeProof);
+      return observeFactoryPriorEpochStop(coreDb, request, startupPredecessorEpoch, assertBeforeProof)
+        .catch((error: unknown) => {
+          historicalHolds.push(error);
+          throw error;
+        });
     };
     const residentIncarnation = testEntityId('sbxi', 'capacity_guard_resident');
     // A production placement carries the Data Root layout marker's deployment (the Epoch fence reserves it).
@@ -22478,6 +22483,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           });
           await refuseUnproved();
           expect(observations).toHaveLength(2);
+          expect(historicalHolds).toHaveLength(2);
+          for (const hold of historicalHolds) {
+            expect(hold).toBeInstanceOf(Error);
+            expect(hold).toHaveProperty('reasonCode', 'older-epoch-stop-unproved');
+            expect((hold as Error).message).toMatch(/Archived to Deleted path \(W8\).*FenceHost \(H3\/H4\)/);
+          }
           expect(observations.map(({ input }) => input.incarnationId)).toEqual([
             residentIncarnation, residentIncarnation,
           ]);
