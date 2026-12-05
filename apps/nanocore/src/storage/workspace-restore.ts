@@ -78,6 +78,7 @@ import {
 } from './workspace-file-records.js';
 import {
   commitWorkspaceLifecycle,
+  planWorkspaceGoalStops,
   preflightWorkspaceGeneration,
   readWorkspaceDrainCensus,
   readWorkspaceLifecycleReceipt,
@@ -1448,6 +1449,7 @@ async function restoreArchivedWorkspace(
     'dataRoot' | 'coreDb' | 'currentAuthority' | 'verification'
   > & {
     actor?: Actor;
+    store?: FsStore;
     sourceBundle?: string;
   },
   input: {
@@ -1588,6 +1590,19 @@ async function restoreArchivedWorkspace(
         for (;;) {
           if (performance.now() > deadline) refuseRecovery('recovery-required');
           if (await client.recoveryHistory(database, workspaceId)) break;
+        }
+        const goals = (() => {
+          const reader = openWorkspaceReadDb(stage, workspaceId);
+          try {
+            return planWorkspaceGoalStops(owner, actor, reader.sqlite);
+          } finally {
+            reader.sqlite.close();
+          }
+        })();
+        for (const goal of goals) {
+          if (performance.now() > deadline) refuseRecovery('recovery-required');
+          owned.currentAuthority();
+          if ((await client.goal(database, goal)).refusal) refuseRecovery('safety-unproved');
         }
       } finally {
         await client.close(database);

@@ -21,6 +21,7 @@ import {
   listWorkspaceDeletionHoldRecordIds,
 } from '../workspace-deletion-evidence.js';
 import type { FileStorageAdmission } from './artifacts/file-admission.js';
+import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { commandInputHash } from './control-store-input.js';
 import {
   getControlStoreWorkerClient,
@@ -332,6 +333,59 @@ function readWorkspaceRuntimeCensus(
   };
 }
 
+/** Prepares existing Goal cancellation tuples for an archive or a private restore candidate. */
+export function planWorkspaceGoalStops(
+  { coreDb, workspaceId, store }: LifecycleOwner,
+  actor: Actor | undefined,
+  sqlite: WorkspaceDb['sqlite']
+) {
+  const goals = sqlite
+    .prepare(`
+      SELECT goal_id AS goalId, thread_id AS threadId,
+             json_extract(payload_json, '$.changeRevision') AS expectedRevision
+      FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
+        NOT IN ('accepted', 'cancelled') ORDER BY goal_id
+    `)
+    .all() as { goalId: string; threadId: string; expectedRevision: number }[];
+  if (!goals.length) return [];
+  if (!actor || !store)
+    throw workspaceLifecycleConflict('Workspace Goal stop authority is unavailable.');
+  const operation = 'goal.cancel';
+  return goals.map((goal) => {
+    const requestId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const args = {
+      ...goal,
+      workspaceId,
+      requestId,
+      reason: 'Workspace lifecycle requires Goal cancellation.',
+    };
+    const scope = { workspaceId, threadId: goal.threadId, actorId: actor.userId };
+    return ControlGoalCommandInputSchema.parse({
+      command: { operation, arguments: args },
+      context: { actor },
+      administrator: isCurrentDeploymentAdministrator(coreDb, actor)
+        ? requireCurrentDeploymentAdmin(coreDb, actor)
+        : null,
+      resourcePolicy: store.getWorkspaceResourceAccess(workspaceId),
+      receipt: {
+        key: commandRequestKey(operation, requestId, scope),
+        command: operation,
+        requestId,
+        scope,
+        inputHash: commandInputHash(args),
+        responseKind: 'goal',
+        createdAt,
+        expiresAt: commandRequestExpiresAt(createdAt),
+      },
+      grantAdmission: null,
+      externalEvidence: [],
+      proposalTurnId: null,
+      pendingItem: null,
+    });
+  });
+}
+
 /** Builds existing native Goal cancellation and Pending denial tuples from the frozen selected generation. */
 function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting: boolean) {
   const { coreDb, workspaceId, store } = owner;
@@ -345,7 +399,9 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
       ...census.filter(
         (row) => row.startsWith('agent:') && (!turns.length || !owner.interruptTurn)
       ),
-      ...(!owner.interruptTurn ? turns.map((id) => `turn:${id}`) : []),
+      ...turns
+        .filter((id) => !owner.interruptTurn || !store.getTurnById(id).agentSessionId)
+        .map((id) => `turn:${id}`),
       ...runtime.liveSandboxes
         .filter(
           (id) =>
@@ -361,7 +417,7 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
     if (unsupported.length)
       throw new OperationError(
         'workspace_lifecycle_conflict',
-        'Workspace has children without a scoped stop operation.',
+        'Workspace child census includes work without a scoped stop operation.',
         409,
         {
           details: { children: unsupported },
@@ -396,40 +452,6 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
           products: [],
           receipt: null,
         },
-      });
-    }
-    const goals = db.sqlite
-      .prepare(`
-      SELECT goal_id AS goalId, thread_id AS threadId,
-             json_extract(payload_json, '$.changeRevision') AS expectedRevision
-      FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
-        NOT IN ('accepted', 'cancelled') ORDER BY goal_id
-    `)
-      .all() as { goalId: string; threadId: string; expectedRevision: number }[];
-    for (const goal of goals) {
-      commands.push({
-        operation: 'goal',
-        input: ControlGoalCommandInputSchema.parse({
-          command: {
-            operation: 'goal.cancel',
-            arguments: {
-              ...goal,
-              workspaceId,
-              requestId: randomUUID(),
-              reason: 'Workspace archived.',
-            },
-          },
-          context: { actor },
-          administrator: isCurrentDeploymentAdministrator(coreDb, actor)
-            ? requireCurrentDeploymentAdmin(coreDb, actor)
-            : null,
-          resourcePolicy: store.getWorkspaceResourceAccess(workspaceId),
-          receipt: null,
-          grantAdmission: null,
-          externalEvidence: [],
-          proposalTurnId: null,
-          pendingItem: null,
-        }),
       });
     }
     return { commands, turns };
@@ -816,12 +838,30 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
     turns = planned.turns;
     if (fact.state === 'active')
       fact = await commitWorkspaceLifecycle(owner, freeze, 'W4', fact, { actor, deleteAfter });
-    await getControlStoreWorkerClient().closeWorkspaceArchiveChildren(
+    const client = getControlStoreWorkerClient();
+    const authorize = () => admitWorkspaceLifecycle(owner, actor);
+    await client.closeWorkspaceArchiveChildren(
       owner.coreDb.dataRoot,
       owner.workspaceId,
       freeze,
-      () => admitWorkspaceLifecycle(owner, actor),
+      authorize,
       planned.commands
+    );
+    // Pending denial can advance Goal revisions. Read the current Goals after it commits.
+    const goals = (() => {
+      const reader = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
+      try {
+        return planWorkspaceGoalStops(owner, actor, reader.sqlite);
+      } finally {
+        reader.sqlite.close();
+      }
+    })();
+    await client.closeWorkspaceArchiveChildren(
+      owner.coreDb.dataRoot,
+      owner.workspaceId,
+      freeze,
+      authorize,
+      goals.map((input) => ({ operation: 'goal', input }))
     );
     const result = await finishArchive(owner, freeze, fact, actor);
     if (result.state === 'restoring')

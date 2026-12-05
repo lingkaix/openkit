@@ -63,7 +63,7 @@ import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './work
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const u1TargetWitness = it;
-const u1FixWitness = it.fails;
+const u1FixWitness = it;
 const fixtures: Array<{ coreDb: ReturnType<typeof createTestCoreDb>; dataRoot: string }> = [];
 
 async function request(
