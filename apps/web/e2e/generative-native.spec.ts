@@ -526,6 +526,9 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
         ).data.note
     )
     .toBe('Browser committed note');
+  // The server row can commit before the browser applies the Save response to its surface.
+  await expect(noteCard.getByText('Refreshed', { exact: true })).toBeVisible();
+  await expect(noteCard.getByText('Unsaved changes', { exact: true })).toBeHidden();
   await note.fill('Keep this unsaved draft');
   const refreshed = page.waitForResponse(
     (response) =>

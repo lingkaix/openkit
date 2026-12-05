@@ -2538,7 +2538,12 @@ pub(crate) mod tests {
                                 let expected = field(0x22, &field(0x0a, b"default"));
                                 assert_eq!(&bytes[5..], expected, "rejection listing must cover the complete original workspace");
                             }
-                            observed.lock().unwrap().push((method.clone(), bytes));
+                            let first_rejection_listing = {
+                                let mut calls = observed.lock().unwrap();
+                                let first = !calls.iter().any(|(previous, _)| previous == "ListSandboxes");
+                                calls.push((method.clone(), bytes));
+                                first
+                            };
                             if method == "CreateSandbox" && case == "create-reply-lost" {
                                 respond.send_reset(h2::Reason::NO_ERROR);
                                 return;
@@ -2554,6 +2559,8 @@ pub(crate) mod tests {
                                 "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
                                 "ListSandboxes" if identity.is_some() => match case {
                                     "rejected-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
+                                    "rejected-reproof-conflict" if first_rejection_listing => ("0", Vec::new()),
+                                    "rejected-reproof-conflict" => ("0", sandbox_response("different-native-id", sandbox, 2, identity)),
                                     "rejected-foreign" => ("0", sandbox_response("foreign-id", "foreign-sandbox", 2, identity)),
                                     "rejected-conflicting-name" => ("0", sandbox_response("foreign-id", sandbox, 2,
                                         identity.map(|(_, epoch)| ("sbxi_019af584-1234-7abc-8123-456789abcdee", epoch)))),
@@ -2566,6 +2573,7 @@ pub(crate) mod tests {
                                     "invalid-argument" | "invalid-argument-delete-not-found"
                                         | "rejected-present" | "rejected-foreign"
                                         | "rejected-conflicting-name" | "rejected-missing-label"
+                                        | "rejected-reproof-conflict"
                                         | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
                                         | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
                                     "failed-precondition" => ("9", Vec::new()),

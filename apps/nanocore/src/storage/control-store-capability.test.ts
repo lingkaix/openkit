@@ -157,7 +157,7 @@ function fixture() {
     return client;
   }
 
-  return { root, db, workspaceId, database, actor, inference, open };
+  return { root, database, db, workspaceId, actor, inference, open };
 }
 
 type Inference = Awaited<ReturnType<ReturnType<typeof fixture>['inference']>>;

@@ -45,7 +45,12 @@ import {
   workspaceRecoveryCandidateDigest as candidateDigest,
   inventoryRegularFiles,
 } from './data-root-backup.js';
-import { type CoreDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
+import {
+  type CoreDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import {
   readDataRootLayoutMarker,
@@ -107,6 +112,7 @@ import {
   listRecoveryExecutions,
   openRecoveryDatabase,
   publishRecoveryProof,
+  type ReadStoppedWorkspaceTaskEvidence,
   type RecoveryExecution,
   type RecoveryProof,
   readRecoveryExecution,
@@ -475,7 +481,7 @@ export async function admitWorkspaceBackup(
   input: WorkspaceTargetRecoveryInput,
   deps: WorkspaceRecoveryDependencies = {}
 ): Promise<WorkspaceRecoveryCliReport> {
-  return withRecoveryRoot(input.dataRoot, async (core, fileAdmission) => {
+  return withRecoveryRoot(input.dataRoot, async (core, fileAdmission, readStoppedTaskEvidence) => {
     if (input.command === 'move-in') return admitTarget({ core, fileAdmission }, input, deps);
     const owner = { coreDb: core, workspaceId: input.workspaceId };
     const scope = nativeProductScope(core.dataRoot, { kind: 'server' });
@@ -522,6 +528,7 @@ export async function admitWorkspaceBackup(
           dataRoot: core.dataRoot,
           currentAuthority: () => assertTargetRecoveryOwner({ core }, input.dataRoot),
           sourceBundle: input.bundleRoot,
+          readStoppedTaskEvidence,
           verification: {
             ...WORKSPACE_BACKUP_POLICY,
             admission: fileAdmission,
@@ -1525,6 +1532,25 @@ function restoreRequestHash(input: {
   });
 }
 
+/** Reads persisted NanoHost evidence only when the final census needs to prove cancellation. */
+async function readStoppedRestoreDrainCensus(
+  db: WorkspaceDb,
+  coreDb: CoreDb,
+  readStoppedTaskEvidence: ReadStoppedWorkspaceTaskEvidence
+): Promise<string[]> {
+  let needsNativeEvidence = false;
+  const provisional = readWorkspaceDrainCensus(db, coreDb, () => {
+    needsNativeEvidence = true;
+    return undefined;
+  });
+  if (!needsNativeEvidence) return provisional;
+
+  // The candidate is closed to writers, and the original Data Root remains locked across both reads.
+  return readStoppedTaskEvidence((readNativeEvidence) =>
+    readWorkspaceDrainCensus(db, coreDb, readNativeEvidence)
+  ).catch(() => refuseRecovery('safety-unproved'));
+}
+
 /** Stages and sanitizes an Archived target without replacing any predecessor database bytes. */
 async function restoreArchivedWorkspace(
   owned: Pick<
@@ -1534,6 +1560,7 @@ async function restoreArchivedWorkspace(
     actor?: Actor;
     store?: FsStore;
     sourceBundle?: string;
+    readStoppedTaskEvidence?: ReadStoppedWorkspaceTaskEvidence;
   },
   input: {
     workspaceId: string;
@@ -1593,8 +1620,12 @@ async function restoreArchivedWorkspace(
           })
         ).manifest;
     if (manifest.sourceDeploymentId !== deploymentId) refuseRecovery('deployment-mismatch');
-    if (manifest.purpose !== 'backup' || manifest.accounts.ownerId !== predecessor.ownerId)
-      refuseRecovery('safety-unproved');
+    if (manifest.purpose !== 'backup') refuseRecovery('safety-unproved');
+    if (manifest.accounts.ownerId !== predecessor.ownerId)
+      throw new WorkspaceRecoveryError(
+        'safety-unproved',
+        'This backup belongs to a previous Workspace owner. Use workspace.unarchive to reopen the current Workspace, then capture a new backup under its current owner.'
+      );
     if (manifest.requiredFeatures.length)
       throw new WorkspaceRecoveryError(
         'safety-unproved',
@@ -1705,7 +1736,10 @@ async function restoreArchivedWorkspace(
       try {
         if (finalReader.sqlite.pragma('integrity_check', { simple: true }) !== 'ok')
           refuseRecovery('invalid-database');
-        if (readWorkspaceDrainCensus(finalReader).length) refuseRecovery('safety-unproved');
+        const blockers = owned.readStoppedTaskEvidence
+          ? await readStoppedRestoreDrainCensus(finalReader, coreDb, owned.readStoppedTaskEvidence)
+          : readWorkspaceDrainCensus(finalReader, coreDb);
+        if (blockers.length) refuseRecovery('safety-unproved');
       } finally {
         finalReader.sqlite.close();
       }
