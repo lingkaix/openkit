@@ -521,12 +521,16 @@ export async function createS5ColdCoreRecovery(
     });
   };
 
-  registerCleanup(async () => {
+  const stop = async () => {
+    if (stoppedProcess.signal.aborted) return;
     if (physical) authority.closePhysicalConnection(physical);
     client?.destroy();
     stoppedProcess.abort(new Error('S5 cold Core fixture stopped.'));
     await runtime.executionReconciler.stop().catch(() => undefined);
     if (server.listening) server.close();
+  };
+  registerCleanup(async () => {
+    await stop();
     await disposeTestStore(dataRoot, coreDb);
   });
 
@@ -539,6 +543,11 @@ export async function createS5ColdCoreRecovery(
     target,
     get generation() {
       return generation;
+    },
+    async crashCore() {
+      await stop();
+      await shutdownTestStoreWorker();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
     },
     boot: () => classifyNanoHostAttemptsAfterRestart(coreDb, recovery),
     maintenance: () =>
