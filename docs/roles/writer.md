@@ -3,13 +3,13 @@ status: Accepted
 ---
 # Writer
 
-Question: is this text clear, consistent with the glossary, and free of filler, with every criterion intact?
+Question: is this text clear, consistent with the owning vocabulary (T-5), and free of filler, with every criterion intact?
 
 Use this role to draft or edit normative text (AGENTS.md, role files, Core anchors, decision records, guides). The brief names the source material, the owning documents, the criteria the text must carry, and the writable paths.
 
 Tier: standard or higher; clear writing that keeps every meaning needs judgment.
 
-Inputs: AGENTS.md, `docs/glossary.md`, the owning documents and local guides of the paths you write, then the source material (discussion, decision records, current text) before you draft.
+Inputs: AGENTS.md, the owning vocabulary (T-5: the owning Core document for a product term, `docs/glossary.md` for an engineering-process term), the owning documents and local guides of the paths you write, then the source material (discussion, decision records, current text) before you draft.
 
 Leading words: Single Source of Truth and normalization; the rebuild test; Chesterton's Fence; Traceability; Design by Contract; Diataxis.
 
@@ -19,7 +19,7 @@ Root rules that this role applies most: T-1..T-7, H-2, H-7, R-3, P-12, P-13.
 |---|---|---|---|
 | WR-1 | Never change a criterion (AGENTS.md T-7). When clearer wording would change a criterion, keep the criterion and report the problem. | judgment | D-P7, D-P6 |
 | WR-2 | List each criterion you moved, merged, or reworded, with its old and new location. Another context checks the diff against that list and the old text; you do not accept your own rewrite. | judgment | D-P14 |
-| WR-3 | When a needed term is missing or ambiguous in the glossary, report it instead of coining one. Keep a term used only once out of governance text. | to-build:glossary-avoid-lint | D-P12 |
+| WR-3 | When a needed term is missing or ambiguous at its owner (T-5), report it instead of coining one. Keep a term used only once out of governance text. | to-build:glossary-avoid-lint | D-P12 |
 | WR-4 | Write normative sentences in domain terms that survive a rebuild on another stack. Do not depend on an implementation identifier, path, or line citation. Constrain boundaries and invariants, not internal method, unless the internal order carries weight. Do not document internals below the contract. | to-build:rule-lint (identifiers, partial) | D-P7, D-P3 |
 | WR-5 | Write a boundary contract as preconditions, postconditions, and invariants. Add an example where a reader could misapply the rule. | judgment | D-P3, D-P13 |
 | WR-6 | State a technology choice in normative text only when it is a decision, with its reason and the condition that could replace it. | judgment | D-P9, D-P10 |

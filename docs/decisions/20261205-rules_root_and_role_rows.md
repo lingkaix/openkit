@@ -1,7 +1,7 @@
 ---
 status: Accepted
 date: "2026-12-05"
-decider: Engineer, rulings ENG-RULES-ROOT-1205, ENG-INTENT-HANDLES-1205, ENG-DOC-TYPES-1205, ENG-AUDITOR-V2-1205, ENG-EIGHT-CONFIRM-1205, and ENG-TRUTH-MODEL-TRIAL-1205
+decider: Engineer, rulings ENG-RULES-ROOT-1205, ENG-INTENT-HANDLES-1205, ENG-DOC-TYPES-1205, ENG-AUDITOR-V2-1205, ENG-EIGHT-CONFIRM-1205, and ENG-TRUTH-MODEL-TRIAL-1205; review-round-2 fixes accepted by the Supervisor ruling REV-GOV-R2-ACCEPT
 ---
 # Rules Root And Role Rule Rows
 
@@ -20,7 +20,8 @@ Choice:
 - The platform guides lose their `## Owns` and `## Judgments` markers. Their binding toolchain rules are root rules TC-1 to TC-6, V-10, and Q-7; their procedures stay in the guides; their judgments are carried in the Reason section of this record with their basis and revisit conditions.
 - New subdirectory rules: `tests/support/host/AGENTS.md` holds the real-use host rules HM-1 to HM-13, and `skills/AGENTS.md` holds the operator-reference rules. Other subdirectory `AGENTS.md` files keep only path rules.
 - The three prose-presence tests are retired; `tests/agents-rules-structure.test.mjs` checks the structure of the rule files.
-- Specifications, Core, and change records stay as they are (DM-8). Their local rule files stay as transitional files until migration units M2 and M5 land.
+- Specifications, Core, and change records stay as they are (DM-8). Their local rule files stay as transitional files until migration units M2 and M5 land. Each accepted specification clause stays binding until its reviewed successor lands or the engineer retires it (H-1, H-9, DM-8).
+- Review round 2 (findings 1 to 11, ruling REV-GOV-R2-ACCEPT) tightens the landed rules without a change of direction. An accepted requirement and its implementation gap are carried separately. The repair input refers to P-10, and the auditor reads within its existing grant. The runtime credential and default-CI guards stay with the host and workflow owners until a check rejects the wrong case. A close cites the run record for identity and keeps cleanup open until its end state is shown. An agent-initiated challenge gets a Consultant check, and dissent is carried to the decider. The coordinator appends an attributed audit response, and adopted findings link one issue. The rebuild probe uses the maintained boundary artifacts. P-7a reads relevant Stories, and T-5 names each term's owner. Until a check exists, the P-30 manual reviewer covers brief lint and repeated violations. R-3 also reads older Affected Owners sections.
 
 ## Reason
 
@@ -139,3 +140,4 @@ Carried unchanged from `docs/glossary.md`.
 - Platform guides: `docs/toolchain.md`, `docs/deployment.md`, `docs/app-api.md`, and `docs/glossary.md`.
 - Checks: `scripts/validate-doc-model.mjs`, `scripts/lib/doc-fields.mjs`, and `scripts/generate-doc-index.mjs` (the `governance` type is removed); `tests/doc-model.test.mjs` and `tests/doc-fields.test.mjs` (the prose mirror tests are replaced by a type-set check); `tests/agents-rules-structure.test.mjs` (new). The retired tests are tests/agents-root-contract.test.mjs, tests/change-execution-contract.test.mjs, and tests/verification-instruments-contract.test.mjs.
 - `docs/core/truth-index.json` and `docs/core/truth-index.md`: citations of the deleted documentation model repointed to the surviving sources.
+- Review round 2: `AGENTS.md` rows R-3, H-1, H-6, H-9, S-6, W-7, T-5, DM-8, DM-10, P-7a, P-7d, P-11, P-17, P-26, P-29, the Contract layer row, and the Transitional family row; `docs/roles/auditor.md` AU-3, AU-4, AU-13; `docs/roles/coordinator.md` CO-8, CO-12, CO-13, P-22, P-24; `docs/roles/writer.md` inputs and WR-3; `tests/support/host/AGENTS.md` HM-10; `.github/workflows/AGENTS.md`; `docs/specs/AGENTS.md`; the local rule file of the audit directory.

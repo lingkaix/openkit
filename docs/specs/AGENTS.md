@@ -1,6 +1,6 @@
 # Specifications
 
-Read [`README.md`](README.md) first. This file contains only local agent execution rules for `docs/specs/`. Root `AGENTS.md` DM-8 keeps this directory as it is until migration unit M2 lands: add no new specification, and put a new contract in its structured home. The [2026-10-31 rulings](../decisions/20261031-reserved_audit_question_rulings.md) and [DOC-FINAL Information Architecture](../decisions/20261116-doc_final_information_architecture.md) record this boundary.
+Read [`README.md`](README.md) first. This file contains only local agent execution rules for `docs/specs/`. Root `AGENTS.md` DM-8 keeps this directory as it is until migration unit M2 lands: each accepted clause stays binding until its reviewed successor lands or the engineer retires it (H-1). Add no new specification; put a new contract in its structured home and a new proposal in a pending Story or an issue. Carry an accepted requirement and its implementation gap separately (H-9). The [2026-10-31 rulings](../decisions/20261031-reserved_audit_question_rulings.md) and [DOC-FINAL Information Architecture](../decisions/20261116-doc_final_information_architecture.md) record this boundary.
 
 ## Local Agent Rules
 

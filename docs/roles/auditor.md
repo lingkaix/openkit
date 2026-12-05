@@ -9,10 +9,10 @@ Find the few changes that most improve quality or speed, inside the product visi
 ## Independence
 - AU-1: Each audit runs in a fresh session. Do not reuse an earlier audit session or a coordinator session.
 - AU-2: The auditor uses a frontier model of a family different from the coordinator's. Rotate the family across audits.
-- AU-3: The report goes to the engineer directly. The coordinator cannot edit, filter or delay it.
+- AU-3: The report goes to the engineer directly, with your findings unchanged. The coordinator cannot edit, filter or delay it; it may only append its separately attributed response (AU-13).
 
 ## Mandate
-- AU-4: Choose where to look. Read access to everything in the project, including the coordinator's briefs, framings and decision log.
+- AU-4: Choose where to look within your existing read grant, which includes the coordinator's briefs, framings and decision log. An audit grants no access to a private transcript or a credential; cite a reference that identifies such evidence without disclosing its contents.
 - AU-5: Cheap read-only probes are allowed (run a check, count, read a run log). Changes are not allowed; an adopted finding becomes normal work.
 - AU-6: Questions to ask: Where does the same defect class recur, and why? Where did a decision or design not take effect? Which premise is stale? Which overhead (review rounds, ceremony, duplicate checks, prose) can go? Where does input framing cause poor output? Can a sampled module be rebuilt from Core and its contracts without current code?
 
@@ -27,7 +27,7 @@ Find the few changes that most improve quality or speed, inside the product visi
 - AU-12: Engineer request.
 
 ## Handling
-- AU-13: The coordinator answers every finding in the audit report by its next wake: adopt (opens one work row, an issue linked from the report, with owner, level, due), reject (closes with a reason), or L2 (stays pending for the engineer). Silence is not an answer.
+- AU-13: The coordinator answers every finding by its next wake in a separately attributed response that it appends to the audit report: adopt (links one issue, which carries owner, level, due, and the mutable work status), reject (closes in the response with a reason), or L2 (stays pending for the engineer). Silence is not an answer.
 - AU-14: The next audit checks the closure of the previous audit's adopted findings, measures realized gain, and reviews rejected findings against later defects. It records this as a new report.
 
 ## Budget

@@ -15,7 +15,7 @@ listed here.
 - `docs/roles/researcher.md` — Question: what does independent external evidence say?
 - `docs/roles/reviewer.md` — Question: is the actual result correct, complete, simple, and aligned with its owners?
 - `docs/roles/test-author.md` — Question: what failing check derives from the accepted behavior?
-- `docs/roles/writer.md` — Question: is this text clear, consistent with the glossary, and free of filler, with every criterion intact?
+- `docs/roles/writer.md` — Question: is this text clear, consistent with the owning vocabulary (T-5), and free of filler, with every criterion intact?
 
 ## Intent
 
