@@ -277,7 +277,7 @@ import {
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
 import {
-  stockCreateReceipt,
+  stockCreateReceipt, stockExactStopProof, TEST_NANOHOST_PHYSICAL_EPOCH,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
@@ -328,7 +328,10 @@ import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
-import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostInitialImageRequest,
+  nanoHostBackendSessionId,
+} from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -2676,8 +2679,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+                attachmentPhysicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
               })
             : scenario === 'retained-aep'
               ? new snapshotLedger.AgentEnvironmentSnapshotReadError(
@@ -2778,8 +2781,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+                attachmentPhysicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
               }
             : {}),
           errorClass:
@@ -6620,7 +6623,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
         attachmentGeneration: 1,
       };
       const backend = new FakeWorkerGovernanceBackend({
-        sandboxName: 'nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',
+        sandboxName: nanoHostBackendSessionId(
+          testEntityId('sbxi', 'attachment-before-open'),
+          'attachment-before-open'
+        ),
       });
       const materialize = backend.materialize.bind(backend);
       backend.materialize = async (...args) => ({
@@ -14409,7 +14415,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 if (request.kind === 'bridge.close') return { state: 'closed' };
                 if (failTeardown) throw new Error('original cleanup failed');
                 externalSandbox = null;
-                return { sandboxId: request.input.sandboxId, state: 'deleted' };
+                return stockExactStopProof(request.input, original.value.physicalEpoch);
               default:
                 throw new Error(`Unexpected PRE effect ${request.kind}.`);
             }
@@ -18550,7 +18556,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
               },
             };
           case 'sandbox.create':
-            return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
+            return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
           case 'bridge.open':
             return { accepted: true, integrationReady: true, state: 'open' };
           case 'reference.import':
@@ -18580,7 +18586,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
               });
             return request.kind === 'bridge.close'
               ? { state: 'closed' }
-              : { state: 'deleted', sandboxId: request.input.sandboxId };
+              : stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
           default:
             throw new Error(`Unexpected Native pre-submission effect ${request.kind}.`);
         }

@@ -330,7 +330,7 @@ async function preparationFixture() {
     physical,
     Buffer.from(
       JSON.stringify({
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       })
     ),
@@ -340,7 +340,11 @@ async function preparationFixture() {
     root,
     physical,
     settlePreparedImage,
-    target: { ...target, connectionGeneration: 1, physicalEpoch: 'a'.repeat(64) },
+    target: {
+      ...target,
+      connectionGeneration: 1,
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    },
     get db() {
       return db;
     },
@@ -365,7 +369,7 @@ async function preparationFixture() {
         physical,
         Buffer.from(
           JSON.stringify({
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
             receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
           })
         ),
@@ -893,19 +897,23 @@ it('retains one result-only image waiter when two recoveries join native abandon
   f.db.sqlite.pragma('query_only = ON');
   const expectations = [{ kind: 'image.acquire' as const, requestId, imageSettlement: identity }];
   const first = await heldCommit(2, () => f.dispatch.expectResultOnly!(expectations));
-  const second = f.dispatch.expectResultOnly!(expectations);
-  void second.catch(() => undefined);
-  releaseCommit();
-  await expect(second).rejects.toThrow(
-    'NanoHost result-only expectation conflicts with current effect state.'
-  );
+  try {
+    await expect(
+      Promise.resolve().then(() => f.dispatch.expectResultOnly!(expectations))
+    ).rejects.toThrow('NanoHost result-only expectation conflicts with current effect state.');
+  } finally {
+    releaseCommit();
+  }
   expect(first.completed()).toBe(false);
   const unknown = f.db.sqlite
     .prepare('SELECT * FROM control_execution_steps ORDER BY ordinal')
     .all();
   expect(unknown).toHaveLength(1);
   expect(unknown[0]).toMatchObject({ state: 'unknown' });
-  await f.dispatch.result(f.physical, 'image.acquire', { requestId, digest: imageDigest });
+  // The result can reach Core before the covering commit acknowledgement opens this waiter.
+  await vi.waitFor(async () => {
+    await f.dispatch.result(f.physical, 'image.acquire', { requestId, digest: imageDigest });
+  });
   // The public waiter strips transport correlation; the retained receipt below keeps the exact key.
   await expect(first.result).resolves.toEqual({
     kind: 'image.acquire',

@@ -66,7 +66,11 @@ import {
 import { observeNativeTaskStartup } from './src/test-support/native-task-admission.js';
 import { operationRequest } from './src/test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identity.js';
-import { stockCreateReceipt } from './src/test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  stockExactStopProof,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+} from './src/test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from './src/workspace-membership.js';
 
 // openkit-test-platform: posix
@@ -232,7 +236,7 @@ export async function assertCapturedOutcome(
     ...target,
     freshEmpty: true,
     observedAt: '2026-09-03T00:00:01.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     predecessorFenced: true,
     ready: true,
   });
@@ -268,7 +272,7 @@ export async function assertCapturedOutcome(
         };
       }
       if (request.kind === 'sandbox.create') {
-        return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
+        return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
       }
       if (request.kind === 'workspace.collect') {
         // This source-less fixture accepts the real empty baseline before native Turn admission.
@@ -321,8 +325,9 @@ export async function assertCapturedOutcome(
           stagingPath,
         };
       }
-      if (request.kind === 'bridge.close' || request.kind === 'sandbox.delete') {
-        return { state: 'deleted' };
+      if (request.kind === 'bridge.close') return { state: 'closed' };
+      if (request.kind === 'sandbox.delete') {
+        return stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
       }
       throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
     },

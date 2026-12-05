@@ -40,7 +40,7 @@ import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 
 const timestamp = '2026-11-20T00:00:00.000Z';
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
 const imageDigest = `sha256:${'a'.repeat(64)}`;
 const otherDigest = `sha256:${'b'.repeat(64)}`;
 const runtimeTargetId = 'fixture-nanohost-target';
@@ -134,7 +134,7 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
       write(() =>
         createNanoHostHarnessRuntime(owner, {
           ...retiredRuntime,
-          originPhysicalEpoch: 'f'.repeat(64),
+          originPhysicalEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
         })
       )
     ).toThrow('NanoHost Sandbox publication physical Epoch is not current.');

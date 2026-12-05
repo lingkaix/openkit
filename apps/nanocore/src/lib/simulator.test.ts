@@ -119,7 +119,7 @@ async function configureNativeRuntimeTarget(coreDb: CoreDb): Promise<void> {
     identityId: 'identity_local',
     allocationAt: '2026-07-05T00:00:00.000Z',
     readyAt: '2026-07-05T00:00:01.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
   });
   // Confirmed image defaults of the default fixture Agent live in the same admitted NanoHost file.
   await admitTestNativeEnvironmentForRoot(coreDb, createTestAgentSetup().manifest);

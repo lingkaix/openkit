@@ -64,7 +64,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       receiptStoreId: 'b'.repeat(64),
     })
   ).resolves.toMatchObject({ state: 'ready' });

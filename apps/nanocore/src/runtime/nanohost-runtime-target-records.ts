@@ -15,8 +15,12 @@ import {
 /** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
 export class NanoHostCleanupFencePendingError extends Error {
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
-  public constructor() {
-    super('NanoHost unknown cleanup fence has no different fresh physical Epoch proof.');
+  public constructor(origin?: string) {
+    super(
+      origin === 'pre-witness'
+        ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
+        : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
+    );
   }
 }
 

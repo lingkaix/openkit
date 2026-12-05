@@ -36,6 +36,7 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
+import { stockExactStopProof } from '../test-support/stock-nanohost-peer.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import * as workerCredentialAuthority from './agent-environment.js';
 import * as executionJournal from './execution-journal.js';
@@ -54,16 +55,25 @@ import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runt
 const EFFECT_PATH = '/api/nanohost/transport/effects/';
 const READINESS_PATH = '/api/nanohost/transport/session/readiness';
 const PROBE_PATH = '/api/nanohost/transport/fixture';
-const EPOCH = 'a'.repeat(64);
+const EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const REQUEST_ID = 'b'.repeat(64);
 const NEXT_ID = 'c'.repeat(64);
 const TEST_ALLOWANCE_MS = 10;
+const INCARNATION = 'sbxi_00000000-0000-7000-8000-000000000001';
+const SANDBOX = 'nh-asjzlhxwhcrey2dr';
+const sandboxScope = { incarnationId: INCARNATION, sandboxId: SANDBOX };
+const stopProof = stockExactStopProof(sandboxScope, EPOCH);
 
 const digest = (bytes: Buffer) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 const assertFixtureOwner = () => () => {};
 const sandboxDelete = (requestId = REQUEST_ID): NanoHostSessionEffectRequest => ({
   kind: 'sandbox.delete',
-  input: { sandboxId: 'fixture-sandbox' },
+  input: {
+    ...sandboxScope,
+    backendSessionId: `${INCARNATION}-aaaaaaaaaaaaaaaa`,
+    leaseId: testEntityId('attempt', 'first-carriage-stop'),
+    packageSnapshotId: 'package_first_carriage',
+  },
   requestId,
   beforeDelivery: assertFixtureOwner,
 });
@@ -489,8 +499,7 @@ it('lets one overlapping poll win and prevents the stale waiter from consuming i
     (
       await fixture.post('sandbox.delete/result', {
         requestId: REQUEST_ID,
-        sandboxId: 'fixture-sandbox',
-        state: 'deleted',
+        ...stopProof,
       })
     ).status
   ).toBe(204);
@@ -575,7 +584,8 @@ it('waits for the exact first file chunk before committing and withholds bytes a
   void fixture.dispatch.effect({
     kind: 'reference.import',
     input: {
-      sandboxId: 'fixture-sandbox',
+      ...sandboxScope,
+      attachmentGeneration: 1,
       slot: 'worktree',
       relativePath: 'fixture.txt',
       entryKind: 'file',
@@ -620,7 +630,8 @@ it('withholds the provider metadata prefix and first file payload when the origi
     kind: 'reference.import',
     requestId: REQUEST_ID,
     input: {
-      sandboxId: 'fixture-sandbox',
+      ...sandboxScope,
+      attachmentGeneration: 1,
       slot: 'runtime-credential',
       relativePath: 'fixture',
       entryKind: 'file',
@@ -719,7 +730,8 @@ it.each(['runtime-credential', 'runtime-credential-replace'] as const)(
       kind: 'reference.import',
       requestId: REQUEST_ID,
       input: {
-        sandboxId: 'fixture-sandbox',
+        ...sandboxScope,
+        attachmentGeneration: 1,
         slot,
         relativePath: 'fixture',
         entryKind: 'file',
@@ -748,7 +760,8 @@ it('frees the file slot on cancellation during first source read so a live file 
   const cancelled = new AbortController();
   const body = Buffer.from('file fixture');
   const file = {
-    sandboxId: 'fixture-sandbox',
+    ...sandboxScope,
+    attachmentGeneration: 1,
     slot: 'worktree',
     relativePath: 'fixture.txt',
     entryKind: 'file',
@@ -883,8 +896,7 @@ it('keeps a committed command result-only after loss and never replays it on the
     (
       await fixture.post('sandbox.delete/result', {
         requestId: NEXT_ID,
-        sandboxId: 'fixture-sandbox',
-        state: 'deleted',
+        ...stopProof,
       })
     ).status
   ).toBe(400);
@@ -892,12 +904,11 @@ it('keeps a committed command result-only after loss and never replays it on the
     (
       await fixture.post('sandbox.delete/result', {
         requestId: REQUEST_ID,
-        sandboxId: 'fixture-sandbox',
-        state: 'deleted',
+        ...stopProof,
       })
     ).status
   ).toBe(204);
-  await expect(outcome).resolves.toEqual({ sandboxId: 'fixture-sandbox', state: 'deleted' });
+  await expect(outcome).resolves.toEqual(stopProof);
   expect((await fixture.post('sandbox.delete')).status).toBe(204);
   expect(fixture.writes.filter(({ stage }) => stage === 'head')).toHaveLength(1);
   expect(fixture.peerInvocations).toEqual([{ kind: 'sandbox.delete', requestId: REQUEST_ID }]);

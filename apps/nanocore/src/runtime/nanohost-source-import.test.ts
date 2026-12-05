@@ -26,7 +26,9 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
     sha256,
     relativePath: 'session/context/original',
     requestId: 'a'.repeat(64),
-    sandboxId: 'sandbox-source',
+    sandboxId: 'nh-asjzlhxwhcrey2dr',
+    incarnationId: 'sbxi_00000000-0000-7000-8000-000000000001',
+    attachmentGeneration: 1,
     slot: 'context',
   };
   const poll = vi.fn(async (...args: Parameters<NanoHostSessionDispatch['poll']>) => {

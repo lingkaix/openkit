@@ -124,7 +124,7 @@ it('keeps the default App Login lifecycle uninstalled, unsupported and unavailab
       physicalConnection,
       Buffer.from(
         JSON.stringify({
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         })
       ),

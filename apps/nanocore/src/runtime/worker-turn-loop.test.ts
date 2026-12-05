@@ -675,7 +675,7 @@ function admittedWorker(
             ...allocation,
             freshEmpty: true,
             observedAt: timestamp,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
             receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
             predecessorFenced: true,
             ready: true,
@@ -1602,7 +1602,7 @@ it.each([
         target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
         ready, fresh_empty, physical_epoch, observed_at, slot_count
       ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1)`)
-            .run('e'.repeat(64), at);
+            .run('hepoch_019af584-eeee-7abc-8123-456789abcdef', at);
           createNanoHostHarnessRuntime(owner, {
             adapterId: 'codex',
             adapterVersion: '0.153.4',
@@ -1610,7 +1610,7 @@ it.each([
             harnessCompatibilityKey: 'd'.repeat(64),
             harnessInstanceId: 'harness',
             imageDigest: `sha256:${'f'.repeat(64)}`,
-            originPhysicalEpoch: 'e'.repeat(64),
+            originPhysicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef',
             sandboxBindingRef: 'sandbox-binding',
             sandboxCompatibilityKey: 'a'.repeat(64),
             sandboxIntegrationBindingRef: 'integration-binding',
@@ -1641,7 +1641,7 @@ it.each([
         backend_session_id, staging_directory_ref, workspace_handoff_state, state, created_at, updated_at, origin_physical_epoch
         ) VALUES ('lease_refusal', 'ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'as_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'openshell', 'deployment',
         'backend', 'staging', 'pending', 'materializing', ?, ?, ?)`)
-            .run(at, at, 'e'.repeat(64))
+            .run(at, at, 'hepoch_019af584-eeee-7abc-8123-456789abcdef')
         );
       if (kind === 'control')
         writeNanoHostFixture(coreDb, ({ sqlite }) =>

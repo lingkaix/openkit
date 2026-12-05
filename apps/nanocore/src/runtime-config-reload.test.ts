@@ -217,13 +217,13 @@ describe('NanoHost restart-required reload fencing', () => {
           ...target,
           freshEmpty: true,
           observedAt: new Date().toISOString(),
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           predecessorFenced: true,
           ready: true,
         });
         expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
           ready: true,
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         });
         if (mode === 'strict' || mode === 'read-failed') {
           const candidate = await admit();
@@ -294,7 +294,7 @@ describe('NanoHost restart-required reload fencing', () => {
           expect(authority.mayCarryWork(sessions[0]!)).toBe(true);
           expect(readAdmittedTarget(coreDb, host.identityId)).toMatchObject({
             ready: true,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           });
           return;
         }
@@ -490,7 +490,7 @@ describe('runtime config reload API', () => {
       ...target,
       freshEmpty: true,
       observedAt: new Date().toISOString(),
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       predecessorFenced: true,
       ready: true,
     });

@@ -72,8 +72,6 @@ import {
 } from './worker-backend-sessions.js';
 import { listWorkerStorageBindings } from './worker-storage-binding-records.js';
 
-const s6Witness = it.fails;
-
 const SBXI_PATTERN = /^sbxi_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HEPOCH_PATTERN =
   /^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -428,207 +426,186 @@ async function createTransportWitnessFixture() {
 }
 
 describe('S6 incarnation ownership, transport recovery, and capacity-one witnesses', () => {
-  s6Witness(
-    'W1: Core binds canonical sbxi_<uuidv7> and hepoch_<uuidv7> before Create contact, preserves them across cold reopen, and mints a fresh sbxi_ on replacement',
-    async () => {
-      const fixture = await createCoreProducerFixture();
-      const turnId = await fixture.startTurn(
-        '019af584-1001-7abc-8123-456789abcdef',
-        'S6 W1 Core canonical identity witness'
-      );
-      await fixture.native.executor.launched.promise;
-      fixture.native.executionFor(turnId).completion.resolve();
-      await fixture.native.executor.execution;
+  it('W1: Core binds canonical sbxi_<uuidv7> and hepoch_<uuidv7> before Create contact, preserves them across cold reopen, and mints a fresh sbxi_ on replacement', async () => {
+    const fixture = await createCoreProducerFixture();
+    const turnId = await fixture.startTurn(
+      '019af584-1001-7abc-8123-456789abcdef',
+      'S6 W1 Core canonical identity witness'
+    );
+    await fixture.native.executor.launched.promise;
+    fixture.native.executionFor(turnId).completion.resolve();
+    await fixture.native.executor.execution;
 
-      const createEffect = fixture.native.outside.effects.find((e) => e.kind === 'sandbox.create');
-      expect(createEffect).toBeDefined();
-      const createInput = createEffect!.input as Record<string, unknown>;
-      const firstSbxi = findCanonicalSbxi(createInput);
-      // S6 Card A + W1: Core must reserve a canonical sbxi_<uuidv7> before sandbox.create contact.
-      expect(
-        firstSbxi,
-        `sandbox.create payload lacked canonical sbxi_: ${JSON.stringify(createInput)}`
-      ).toMatch(SBXI_PATTERN);
+    const createEffect = fixture.native.outside.effects.find((e) => e.kind === 'sandbox.create');
+    expect(createEffect).toBeDefined();
+    const createInput = createEffect!.input as Record<string, unknown>;
+    const firstSbxi = findCanonicalSbxi(createInput);
+    // S6 Card A + W1: Core must reserve a canonical sbxi_<uuidv7> before sandbox.create contact.
+    expect(
+      firstSbxi,
+      `sandbox.create payload lacked canonical sbxi_: ${JSON.stringify(createInput)}`
+    ).toMatch(SBXI_PATTERN);
 
-      const beforeReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-        sessions: listWorkerBackendSessions({ sqlite }),
-        storage: listWorkerStorageBindings(
-          { sqlite },
-          { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
-        ),
-        target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
-      }));
-      expect(beforeReopen.target?.physicalEpoch).toMatch(HEPOCH_PATTERN);
+    const beforeReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
+      sessions: listWorkerBackendSessions({ sqlite }),
+      storage: listWorkerStorageBindings(
+        { sqlite },
+        { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
+      ),
+      target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
+    }));
+    expect(beforeReopen.target?.physicalEpoch).toMatch(HEPOCH_PATTERN);
 
-      // Reopen Core cold and verify the persisted incarnation binding is unchanged.
-      await fixture.coldReopen();
-      const afterReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-        sessions: listWorkerBackendSessions({ sqlite }),
-        storage: listWorkerStorageBindings(
-          { sqlite },
-          { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
-        ),
-        target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
-      }));
-      expect(afterReopen.sessions).toEqual(beforeReopen.sessions);
-      expect(afterReopen.storage).toEqual(beforeReopen.storage);
-    }
-  );
+    // Reopen Core cold and verify the persisted incarnation binding is unchanged.
+    await fixture.coldReopen();
+    const afterReopen = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
+      sessions: listWorkerBackendSessions({ sqlite }),
+      storage: listWorkerStorageBindings(
+        { sqlite },
+        { workspaceId: DEMO_WORKSPACE_ID, authorizeContributor: () => true }
+      ),
+      target: getNanoHostRuntimeTarget({ sqlite }, 'target_local'),
+    }));
+    expect(afterReopen.sessions).toEqual(beforeReopen.sessions);
+    expect(afterReopen.storage).toEqual(beforeReopen.storage);
+  });
 
-  s6Witness(
-    'W2: at public capacity one, a second request receives no placement grant while the first canonical sbxi_ claim is held',
-    async () => {
-      const fixture = await createCoreProducerFixture();
-      const secondThread = await fixture.store.createThread(
-        DEMO_WORKSPACE_ID,
-        'S6 W2 second thread'
-      );
-      const turn1 = await fixture.startTurn(
-        '019af584-2001-7abc-8123-456789abcdef',
-        'S6 W2 first claim holding slot'
-      );
-      await fixture.native.executor.launched.promise;
-      const createsBeforeSecond = fixture.native.outside.effects.filter(
-        (e) => e.kind === 'sandbox.create'
-      );
-      expect(createsBeforeSecond).toHaveLength(1);
-      const firstClaimSbxi = findCanonicalSbxi(
-        createsBeforeSecond[0]!.input as Record<string, unknown>
-      );
+  it('W2: at public capacity one, a second request receives no placement grant while the first canonical sbxi_ claim is held', async () => {
+    const fixture = await createCoreProducerFixture();
+    const secondThread = await fixture.store.createThread(DEMO_WORKSPACE_ID, 'S6 W2 second thread');
+    const turn1 = await fixture.startTurn(
+      '019af584-2001-7abc-8123-456789abcdef',
+      'S6 W2 first claim holding slot'
+    );
+    await fixture.native.executor.launched.promise;
+    const createsBeforeSecond = fixture.native.outside.effects.filter(
+      (e) => e.kind === 'sandbox.create'
+    );
+    expect(createsBeforeSecond).toHaveLength(1);
+    const firstClaimSbxi = findCanonicalSbxi(
+      createsBeforeSecond[0]!.input as Record<string, unknown>
+    );
 
-      // Submit a second Turn on another thread while Turn 1 holds the capacity-one slot.
-      await fixture.startTurn(
-        '019af584-2002-7abc-8123-456789abcdef',
-        'S6 W2 second turn blocked by held claim',
-        secondThread.id
-      );
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const createsAfterSecond = fixture.native.outside.effects.filter(
-        (e) => e.kind === 'sandbox.create'
-      );
-      expect(createsAfterSecond).toHaveLength(1);
+    // Submit a second Turn on another thread while Turn 1 holds the capacity-one slot.
+    await fixture.startTurn(
+      '019af584-2002-7abc-8123-456789abcdef',
+      'S6 W2 second turn blocked by held claim',
+      secondThread.id
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const createsAfterSecond = fixture.native.outside.effects.filter(
+      (e) => e.kind === 'sandbox.create'
+    );
+    expect(createsAfterSecond).toHaveLength(1);
 
-      fixture.native.executionFor(turn1).completion.resolve();
-      await fixture.native.executor.execution;
+    fixture.native.executionFor(turn1).completion.resolve();
+    await fixture.native.executor.execution;
 
-      // S6 Card A + W2: the held capacity-one placement claim must be identified by canonical sbxi_<uuidv7>.
-      expect(
-        firstClaimSbxi,
-        `held placement claim lacked canonical sbxi_: ${JSON.stringify(createsBeforeSecond[0]!.input)}`
-      ).toMatch(SBXI_PATTERN);
-    }
-  );
+    // S6 Card A + W2: the held capacity-one placement claim must be identified by canonical sbxi_<uuidv7>.
+    expect(
+      firstClaimSbxi,
+      `held placement claim lacked canonical sbxi_: ${JSON.stringify(createsBeforeSecond[0]!.input)}`
+    ).toMatch(SBXI_PATTERN);
+  });
 
-  s6Witness(
-    'W3: Core Create receipt route and resident admission preserve original Q and refuse mutated-input replay (S3 Create receipt absent on 824a8c5c6)',
-    async () => {
-      const fixture = await createTransportWitnessFixture();
-      // S3's keyed Create receipt surface (`/api/nanohost/transport/receipts/poll`) is not on base 824a8c5c6.
-      // S6 W3 composes with S3's Create receipt plus resident reservation across cuts.
-      const receiptPoll = await fixture.post('/api/nanohost/transport/receipts/poll', {
-        schemaVersion: 1,
-        retained: [],
-      });
-      expect(
-        receiptPoll.status,
-        `S6 W3 requires S3 Create receipt route (absent on 824a8c5c6), got status=${receiptPoll.status}`
-      ).toBe(204);
-    }
-  );
+  it('W3: Core Create receipt route and resident admission preserve original Q and refuse mutated-input replay (S3 Create receipt absent on 824a8c5c6)', async () => {
+    const fixture = await createTransportWitnessFixture();
+    // S3's keyed Create receipt surface (`/api/nanohost/transport/receipts/poll`) is not on base 824a8c5c6.
+    // S6 W3 composes with S3's Create receipt plus resident reservation across cuts.
+    const receiptPoll = await fixture.post('/api/nanohost/transport/receipts/poll', {
+      schemaVersion: 1,
+      retained: [],
+    });
+    expect(
+      receiptPoll.status,
+      `S6 W3 requires S3 Create receipt route (absent on 824a8c5c6), got status=${receiptPoll.status}`
+    ).toBe(204);
+  });
 
-  s6Witness(
-    'W9: authenticated transport refuses bare historical deleted without proof kind/scope, enforces lost-ACK discard, stale-generation fence, and single historical decision',
-    async () => {
-      const fixture = await createTransportWitnessFixture();
-      const pending = fixture.queueDelete();
-      const polled = await fixture.post(fixture.deletePath, {});
-      expect(polled.status).toBe(200);
+  it('W9: authenticated transport refuses bare historical deleted without proof kind/scope, enforces lost-ACK discard, stale-generation fence, and single historical decision', async () => {
+    const fixture = await createTransportWitnessFixture();
+    const pending = fixture.queueDelete();
+    const polled = await fixture.post(fixture.deletePath, {});
+    expect(polled.status).toBe(200);
 
-      // S6 Card C + W9: a bare historical `{state: "deleted"}` without proofKind (`exact` | `epoch-fenced`)
-      // and canonical scope must NOT be accepted as a positive physical stop proof.
-      const bareDeletedReply = {
-        requestId: fixture.requestId,
-        sandboxId: fixture.sandboxId,
-        state: 'deleted',
-      };
-      const bareResult = await fixture.post(`${fixture.deletePath}/result`, bareDeletedReply);
-      expect(
-        bareResult.status,
-        `S6 W9: bare {state: "deleted"} without proof kind/scope must be refused, got HTTP ${bareResult.status}`
-      ).toBeGreaterThanOrEqual(400);
+    // S6 Card C + W9: a bare historical `{state: "deleted"}` without proofKind (`exact` | `epoch-fenced`)
+    // and canonical scope must NOT be accepted as a positive physical stop proof.
+    const bareDeletedReply = {
+      requestId: fixture.requestId,
+      sandboxId: fixture.sandboxId,
+      state: 'deleted',
+    };
+    const bareResult = await fixture.post(`${fixture.deletePath}/result`, bareDeletedReply);
+    expect(
+      bareResult.status,
+      `S6 W9: bare {state: "deleted"} without proof kind/scope must be refused, got HTTP ${bareResult.status}`
+    ).toBeGreaterThanOrEqual(400);
 
-      // A refused bare result leaves the queued Delete unsettled; attach a handler so teardown stays clean.
-      void pending.catch(() => undefined);
-    }
-  );
+    // A refused bare result leaves the queued Delete unsettled; attach a handler so teardown stays clean.
+    void pending.catch(() => undefined);
+  });
 
-  s6Witness(
-    'W9: successor Epoch fence carries canonical hepoch_ readiness and Stopped(epoch-fenced) proof to S5 without executing S5 covering release, close, or GC',
-    async () => {
-      const fixture = await createTransportWitnessFixture();
-      const firstGeneration = fixture.generation;
-      // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
-      const e2Readiness = await fixture.successor(HEPOCH_TWO);
-      expect(
-        e2Readiness.status,
-        `S6 W9: authenticated readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e2Readiness.status} body=${e2Readiness.body}`
-      ).toBe(204);
+  it('W9: successor Epoch fence carries canonical hepoch_ readiness and Stopped(epoch-fenced) proof to S5 without executing S5 covering release, close, or GC', async () => {
+    const fixture = await createTransportWitnessFixture();
+    const firstGeneration = fixture.generation;
+    // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
+    const e2Readiness = await fixture.successor(HEPOCH_TWO);
+    expect(
+      e2Readiness.status,
+      `S6 W9: authenticated readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e2Readiness.status} body=${e2Readiness.body}`
+    ).toBe(204);
 
-      // Verify M7 retains the applied Epoch-fence receipt for S5 while O18 stays held (not released by S6).
-      const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
-      );
-      expect(targetAfter?.physicalEpoch).toBe(HEPOCH_TWO);
-      const sessionAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getWorkerBackendSession({ sqlite }, fixture.leaseId)
-      );
-      expect(sessionAfter?.state).toBe('cleanup-pending');
-      const fenceRequestId = storageRequestId(
-        vaultEpochFenceOccurrence({
-          deploymentId: fixture.target.deploymentId,
-          runtimeTargetId: fixture.target.targetId,
-          physicalEpoch: HEPOCH_ONE,
-          generation: String(firstGeneration),
-        })
-      );
-      const fence = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        readNanoHostEpochInvalidation(sqlite, fenceRequestId)
-      );
-      expect(fence).not.toBeNull();
-    }
-  );
+    // Verify M7 retains the applied Epoch-fence receipt for S5 while O18 stays held (not released by S6).
+    const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
+    );
+    expect(targetAfter?.physicalEpoch).toBe(HEPOCH_TWO);
+    const sessionAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, fixture.leaseId)
+    );
+    expect(sessionAfter?.state).toBe('cleanup-pending');
+    const fenceRequestId = storageRequestId(
+      vaultEpochFenceOccurrence({
+        deploymentId: fixture.target.deploymentId,
+        runtimeTargetId: fixture.target.targetId,
+        physicalEpoch: HEPOCH_ONE,
+        generation: String(firstGeneration),
+      })
+    );
+    const fence = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      readNanoHostEpochInvalidation(sqlite, fenceRequestId)
+    );
+    expect(fence).not.toBeNull();
+  });
 
-  s6Witness(
-    'W10: serial same-Epoch exact stop preserves canonical hepoch_ and admits B under a fresh canonical sbxi_ while successor-Epoch cut holds its slot',
-    async () => {
-      const fixture = await createTransportWitnessFixture();
-      // Boot with canonical HEPOCH_ONE.
-      const e1Readiness = await fixture.boot(HEPOCH_ONE);
-      expect(
-        e1Readiness.status,
-        `S6 W10: same-Epoch readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e1Readiness.status} body=${e1Readiness.body}`
-      ).toBe(204);
+  it('W10: serial same-Epoch exact stop preserves canonical hepoch_ and admits B under a fresh canonical sbxi_ while successor-Epoch cut holds its slot', async () => {
+    const fixture = await createTransportWitnessFixture();
+    // Boot with canonical HEPOCH_ONE.
+    const e1Readiness = await fixture.boot(HEPOCH_ONE);
+    expect(
+      e1Readiness.status,
+      `S6 W10: same-Epoch readiness must accept canonical hepoch_<uuidv7>, got HTTP ${e1Readiness.status} body=${e1Readiness.body}`
+    ).toBe(204);
 
-      // Deliver scoped exact stop proof on the SAME Epoch without changing physicalEpoch.
-      const pending = fixture.queueDelete();
-      expect((await fixture.post(fixture.deletePath, {})).status).toBe(200);
-      const exactStop = {
-        requestId: fixture.requestId,
-        sandboxId: fixture.sandboxId,
-        incarnationId: VECTOR_SBXI,
-        originPhysicalEpoch: HEPOCH_ONE,
-        observingPhysicalEpoch: HEPOCH_ONE,
-        proofKind: 'exact',
-        state: 'deleted',
-      };
-      const delivered = await fixture.post(`${fixture.deletePath}/result`, exactStop);
-      expect(delivered.status).toBe(204);
-      const settled = (await pending) as Record<string, unknown>;
-      expect(settled.proofKind).toBe('exact');
-      const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-        getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
-      );
-      expect(targetAfter?.physicalEpoch).toBe(HEPOCH_ONE);
-    }
-  );
+    // Deliver scoped exact stop proof on the SAME Epoch without changing physicalEpoch.
+    const pending = fixture.queueDelete();
+    expect((await fixture.post(fixture.deletePath, {})).status).toBe(200);
+    const exactStop = {
+      requestId: fixture.requestId,
+      sandboxId: fixture.sandboxId,
+      incarnationId: VECTOR_SBXI,
+      originPhysicalEpoch: HEPOCH_ONE,
+      observingPhysicalEpoch: HEPOCH_ONE,
+      proofKind: 'exact',
+      state: 'deleted',
+    };
+    const delivered = await fixture.post(`${fixture.deletePath}/result`, exactStop);
+    expect(delivered.status).toBe(204);
+    const settled = (await pending) as Record<string, unknown>;
+    expect(settled.proofKind).toBe('exact');
+    const targetAfter = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
+    );
+    expect(targetAfter?.physicalEpoch).toBe(HEPOCH_ONE);
+  });
 });

@@ -232,7 +232,7 @@ it.each([
         ...target,
         freshEmpty: true,
         observedAt: timestamp,
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: true,
       });

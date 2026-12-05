@@ -42,8 +42,8 @@ import {
 } from './nanohost-runtime-target.js';
 
 const targetId = 'runtime-target-test';
-const physicalEpochA = 'a'.repeat(64);
-const physicalEpochB = 'b'.repeat(64);
+const physicalEpochA = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+const physicalEpochB = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
 
 type TargetOwner = ReturnType<typeof openNanoHostTestOwner>;
 
@@ -705,7 +705,7 @@ async function retainBootTarget(fixture: ReturnType<typeof createTargetBootFixtu
         ready: true,
         freshEmpty: true,
         predecessorFenced: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: 'b'.repeat(64),
       })
     ).resolves.toMatchObject({ state: 'ready', value: { ready: true } });

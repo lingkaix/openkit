@@ -282,12 +282,12 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
     const placementOld = {
       deploymentId: readDataRootLayoutMarker(root).deploymentId,
       runtimeTargetId: 'target-w7',
-      physicalEpoch: 'c'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
       generation: '1',
     };
     const placementNew = {
       ...placementOld,
-      physicalEpoch: 'd'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-dddd-7abc-8123-456789abcdef',
       generation: '2',
     };
     const refOld = allocateEntityId('vault');

@@ -3967,7 +3967,8 @@ class ControlStoreWorkerClient {
       // The attempt selects a Workspace address. Ordinary Workspace admission owns the writer.
       const withWorkspaceForAttempt = async <Value>(
         attemptId: string,
-        run: (workspaceIdentity: string) => Promise<Value>
+        run: (workspaceIdentity: string) => Promise<Value>,
+        exclusion: 'ordinary' | 'capture' = 'ordinary'
       ): Promise<Value> => {
         let lease: WorkspaceWriterLease | undefined;
         try {
@@ -3990,7 +3991,7 @@ class ControlStoreWorkerClient {
             productOwner: scope.owner,
             contentMount: scope.contentMount,
           };
-          lease = await this.admitWorkspaceWriter(command, true);
+          lease = await this.admitWorkspaceWriter(command, true, undefined, undefined, exclusion);
           return await this.runOperation(
             async () => {
               const physical = readPhysicalDatabaseIdentity(scope.path);
@@ -5130,8 +5131,11 @@ class ControlStoreWorkerClient {
                       classification.cleanupResult?.kind === 'harness-close')
                   )
                     return withCoreHold((identity) =>
-                      withWorkspaceForAttempt(lease.grant.attemptId, (workspaceIdentity) =>
-                        commit(identity, workspaceIdentity)
+                      withWorkspaceForAttempt(
+                        lease.grant.attemptId,
+                        (workspaceIdentity) => commit(identity, workspaceIdentity),
+                        // Native checks the retained Workspace result in a read transaction.
+                        'capture'
                       )
                     );
                   return closeout ? withCoreHold(commit) : commit(coreIdentity);
@@ -6226,7 +6230,8 @@ class ControlStoreWorkerClient {
     command: Omit<OpenCommand, 'operation'>,
     registryRequired = false,
     borrowed?: WorkspaceWriterLease,
-    recovery?: ControlFrozenNativeCall
+    recovery?: ControlFrozenNativeCall,
+    exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): Promise<WorkspaceWriterLease | undefined> {
     const { dataRoot, productOwner } = command;
     if (!dataRoot || productOwner?.kind !== 'workspace') return;
@@ -6250,7 +6255,7 @@ class ControlStoreWorkerClient {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       return;
     }
-    const release = this.enterScope(owner, workspaceId, 'ordinary');
+    const release = this.enterScope(owner, workspaceId, exclusion);
     if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
     try {
       const registry = await this.readWorkspaceWriterRegistry(dataRoot, workspaceId);

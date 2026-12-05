@@ -209,7 +209,7 @@ async function fixture(
     identityId: 'fixture-identity',
     allocationAt: '2026-10-06T00:00:00.000Z',
     readyAt: '2026-10-06T00:00:00.000Z',
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
   });
   const controlGateway = createDefaultWorkerControlGateway(db, undefined, nanoHostStorage);
   const cleanupSession = vi.fn(async () => undefined);
@@ -666,8 +666,10 @@ describe('execution backend port through real Core coordination', () => {
       expect(journal.root.exclusionRefs).toEqual([attempt.attemptId, attempt.bindingRef]);
       expect(requireSchedulerAdmissionEntry(f.db, second.queueEntryId).status).toBe('queued');
 
-      await runSchedulerDispatchLoop(input).catch(() => undefined);
-      expect(effects).toHaveBeenCalledTimes(2);
+      const secondPreparation = await runSchedulerDispatchLoop(input).catch(
+        (error: unknown) => error
+      );
+      expect(effects, JSON.stringify(secondPreparation)).toHaveBeenCalledTimes(2);
       expect(attempts(f.db)).toHaveLength(2);
       expect(requireSchedulerAdmissionEntry(f.db, second.queueEntryId).status).toBe('admitted');
       expect(attempts(f.db)[1]).toMatchObject({ turn_id: second.turnId });
@@ -832,7 +834,7 @@ describe('execution backend port through real Core coordination', () => {
         ...placement,
       });
       expect(allocated.connectionGeneration).toBeGreaterThan(connectionGeneration);
-      const newEpoch = 'b'.repeat(64);
+      const newEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
       expect(newEpoch).not.toBe(anchor.value.originPhysicalEpoch);
       const ready = await transitionTestNativeRuntimeTarget(f.db, {
         kind: 'ready',

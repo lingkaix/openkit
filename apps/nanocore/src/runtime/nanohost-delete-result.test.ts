@@ -39,12 +39,14 @@ import {
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
 
-const sandboxId = 'nh-1111111111111111';
-const backendSessionId = `${sandboxId}-2222222222222222`;
+const incarnationId = 'sbxi_00000000-0000-7000-8000-000000000001';
+const sandboxId = 'nh-asjzlhxwhcrey2dr';
+const backendSessionId = `${incarnationId}-2222222222222222`;
+const originEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const leaseId = testEntityId('attempt', 'lease_backend_session');
 const packageSnapshotId = 'aepsnap_backend_session';
 const deletePath = '/api/nanohost/transport/effects/sandbox.delete';
-const deleteInput = { backendSessionId, leaseId, packageSnapshotId, sandboxId };
+const deleteInput = { backendSessionId, incarnationId, leaseId, packageSnapshotId, sandboxId };
 // Fixed canonical input independently reproduces the existing factory's complete delete identity.
 const requestId = createHash('sha256')
   .update(
@@ -57,7 +59,15 @@ const requestId = createHash('sha256')
     })
   )
   .digest('hex');
-const retainedResult = { requestId, sandboxId, state: 'deleted' };
+const deleteProof = {
+  incarnationId,
+  observingPhysicalEpoch: originEpoch,
+  originPhysicalEpoch: originEpoch,
+  proofKind: 'exact',
+  sandboxId,
+  state: 'deleted',
+};
+const retainedResult = { requestId, ...deleteProof };
 
 /** Composes real private routes, native connection admission, and durable scheduler/backend stores. */
 async function createFixture() {
@@ -170,7 +180,7 @@ async function createFixture() {
     client = connectHttp2(origin);
     expect(
       await post('/api/nanohost/transport/session/readiness', {
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: originEpoch,
         receiptStoreId: 'b'.repeat(64),
       })
     ).toEqual({ status: 204, body: '' });
@@ -330,7 +340,7 @@ describe('cleaned backend delete delivery discard', () => {
         body: JSON.stringify({ ...deleteInput, requestId }),
       });
       const lostAcknowledgement = fixture.sendDeleteWithLostAcknowledgement();
-      await expect(pending).resolves.toEqual({ sandboxId, state: 'deleted' });
+      await expect(pending).resolves.toEqual(deleteProof);
       expect(lostAcknowledgement.headers).toEqual([]);
       await fixture.transition('physical-cleaned');
       await fixture.transition('cleaned');
@@ -352,7 +362,7 @@ describe('cleaned backend delete delivery discard', () => {
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, requestId: 'd'.repeat(64) })
       ).toEqual({ status: 204, body: '' });
-      await expect(next).resolves.toEqual({ sandboxId, state: 'deleted' });
+      await expect(next).resolves.toEqual(deleteProof);
     } finally {
       await fixture.close();
     }
@@ -376,7 +386,7 @@ describe('cleaned backend delete delivery discard', () => {
         });
         await rejected;
         await fixture.transition('cleanup-failed');
-        await fixture.successor('c'.repeat(64));
+        await fixture.successor(originEpoch);
         await fixture.transition('cleanup-pending');
         await fixture.transition('physical-cleaned');
         await fixture.transition('cleaned');
@@ -558,7 +568,7 @@ describe('cleaned backend delete delivery discard', () => {
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, requestId: 'b'.repeat(64) })
       ).toEqual({ status: 204, body: '' });
-      await expect(pending).resolves.toEqual({ sandboxId, state: 'deleted' });
+      await expect(pending).resolves.toEqual(deleteProof);
     } finally {
       await fixture.close();
     }
@@ -569,7 +579,11 @@ describe('cleaned backend delete delivery discard', () => {
     try {
       await fixture.transition('physical-cleaned');
       const pending = fixture.dispatch.expectResultOnly!([
-        { kind: 'sandbox.delete', originPhysicalEpoch: 'a'.repeat(64), requestId },
+        {
+          kind: 'sandbox.delete',
+          originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+          requestId,
+        },
       ]);
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: true })
@@ -579,7 +593,7 @@ describe('cleaned backend delete delivery discard', () => {
       });
       await expect(pending).resolves.toEqual({
         kind: 'sandbox.delete',
-        result: { sandboxId, state: 'deleted' },
+        result: deleteProof,
       });
     } finally {
       await fixture.close();
@@ -594,7 +608,7 @@ describe('cleaned backend delete delivery discard', () => {
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: 'first' })
       ).toEqual({ status: 204, body: '' });
-      await expect(pending).resolves.toEqual({ sandboxId, state: 'deleted' });
+      await expect(pending).resolves.toEqual(deleteProof);
       const before = fixture.snapshot();
       expect(
         await fixture.post(`${deletePath}/result`, { ...retainedResult, extra: 'replay' })
@@ -633,7 +647,7 @@ describe('cleaned backend delete delivery discard', () => {
           status: 204,
           body: '',
         });
-        await expect(pending).resolves.toEqual({ sandboxId, state: 'deleted' });
+        await expect(pending).resolves.toEqual(deleteProof);
       } finally {
         await fixture.close();
       }

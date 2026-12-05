@@ -6,6 +6,8 @@ import { commandInputHash } from '../storage/control-store-input.js';
 /** Common fixture readiness identity for one uninterrupted Host store. */
 export const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
 
+export const TEST_NANOHOST_PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+
 /** Projects the real compact result for an admitted Create in a stock fixture. */
 export function stockCreateReceipt(
   command: Readonly<Record<string, unknown>>,
@@ -30,6 +32,21 @@ export function stockCreateReceipt(
     live: { state: 'created', outcomeDigest } as const,
     consumer: { state: 'created', outcomeDigest, receiptPhysicalEpoch: physicalEpoch } as const,
   };
+}
+
+/** Supplies the original same-Epoch stop proof to a fixture's result consumer. */
+export function stockExactStopProof(
+  command: Readonly<Record<string, unknown>>,
+  physicalEpoch: string
+) {
+  return {
+    incarnationId: command.incarnationId,
+    observingPhysicalEpoch: physicalEpoch,
+    originPhysicalEpoch: physicalEpoch,
+    proofKind: 'exact',
+    sandboxId: command.sandboxId,
+    state: 'deleted',
+  } as const;
 }
 
 type StockReply = { readonly status: number; readonly body: string };

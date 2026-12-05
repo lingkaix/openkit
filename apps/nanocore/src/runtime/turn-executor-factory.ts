@@ -84,6 +84,7 @@ import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { NanoHostCleanupOccurrence } from '../storage/nanohost-recovery-codecs.js';
 import {
   readNanoHostCleanupOnly,
+  readNanoHostInitialImageDecision,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
   verifyNanoHostPreparationCleanupPlacement,
@@ -4010,7 +4011,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (resultOnly) {
           this.cleanupRecoveryResults.set(identity.packageSnapshotId, resultOnly);
         } else {
-          throw new NanoHostCleanupFencePendingError();
+          throw new NanoHostCleanupFencePendingError(durableSandbox.originPhysicalEpoch);
         }
       }
       if (durableCleanupFailure) {
@@ -4897,6 +4898,47 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return { targetId, identityId, deploymentId, connectionGeneration, physicalEpoch };
   }
 
+  /** An unresolved image-only preparation retains its own scope and holds no Sandbox slot. */
+  private holdsSandboxSlot(attemptId: string): boolean {
+    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    if (
+      attempt.phase !== 'closing' ||
+      attempt.disposition !== 'unknown' ||
+      attempt.deadline !== null
+    )
+      return true;
+    const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
+    try {
+      return this.readNanoHost(({ sqlite }) => {
+        const cleanup = readNanoHostCleanupOnly(sqlite, attempt);
+        if (!cleanup || cleanup.session.state !== 'materializing') return true;
+        const { session } = cleanup;
+        const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+        const pkg = findNamedAgentEnvironmentPackageSnapshot(
+          workspace,
+          attempt.workspaceId,
+          session.agentSessionId,
+          session.packageSnapshotId
+        )?.snapshot;
+        return (
+          !target ||
+          !pkg ||
+          readCreateOccurrence(workspace, attempt) !== null ||
+          readNanoHostInitialImageDecision(
+            workspace,
+            pkg,
+            attempt,
+            session,
+            target,
+            attempt.updatedAt
+          ) !== 'unknown-hold'
+        );
+      });
+    } finally {
+      workspace.sqlite.close();
+    }
+  }
+
   /** Finds an idle replacement or a fenced predecessor resident proved absent in a fresh Epoch. */
   private inspectIncompatibleIdleSandbox(
     environmentPackage: AgentEnvironmentPackagePreview,
@@ -4940,7 +4982,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         runtimeTargetId,
         currentPhysicalEpoch,
         undefined
-      ).length > 0
+      ).some(({ attemptId }) => this.holdsSandboxSlot(attemptId))
         ? 'capacity-saturated'
         : null;
     }
@@ -4951,6 +4993,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
       sandbox.originPhysicalEpoch
     );
+    if (sandboxOriginPhysicalEpoch === 'pre-witness') return 'capacity-saturated';
     const physicalAbsent = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
     const processLocalSandbox =
       !physicalAbsent &&

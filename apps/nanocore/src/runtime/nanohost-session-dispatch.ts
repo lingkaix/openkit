@@ -2817,6 +2817,12 @@ async function settleNanoHostCorrelatedResult(
         'NanoHost delete result conflicts with its completed outcome.'
       );
     }
+    const command = selectCommandEffect(pendingEffects, operation);
+    if (command && !command.resultOnlyGroup)
+      throw effectTransportError(
+        400,
+        'NanoHost effect result requestId or operation does not match.'
+      );
     if (
       operation === 'sandbox.delete' &&
       canDiscardCleanedDeleteResult(
@@ -2827,12 +2833,6 @@ async function settleNanoHostCorrelatedResult(
       )
     )
       return;
-    const command = selectCommandEffect(pendingEffects, operation);
-    if (command && !command.resultOnlyGroup)
-      throw effectTransportError(
-        400,
-        'NanoHost effect result requestId or operation does not match.'
-      );
     throw new Error('NanoHost effect result does not match a pending request.');
   }
   if (!pending.accepted && !pending.resultOnlyGroup)

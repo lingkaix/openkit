@@ -17,7 +17,10 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import {
+  nanoHostBackendSessionId,
+  nanoHostSandboxIdFromBackendSessionId,
+} from './nanohost-effect-identity.js';
 import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing,
@@ -53,7 +56,10 @@ describe('workspace reconciliation records', () => {
         applyScopedMigrations(db);
         const packageSnapshotId = 'package';
         const packageDigest = createHash('sha256').update(packageSnapshotId).digest('hex');
-        const backendSessionId = `nh-${'1'.repeat(16)}-${packageDigest.slice(0, 16)}`;
+        const backendSessionId = nanoHostBackendSessionId(
+          testEntityId('sbxi', 'reconciliation'),
+          packageSnapshotId
+        );
         const identity: WorkspaceCollectionIdentity = {
           workspaceId: db.workspaceId,
           threadId: testEntityId('th', 'capture-receipt'),
@@ -112,7 +118,7 @@ describe('workspace reconciliation records', () => {
             freshEmpty: true,
             ready: true,
             predecessorFenced: true,
-            physicalEpoch: 'a'.repeat(64),
+            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
             receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
           })
         ).resolves.toMatchObject({ state: 'ready' });

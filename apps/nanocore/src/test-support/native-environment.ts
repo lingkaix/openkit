@@ -24,7 +24,10 @@ import { applyMigrations, applyServerOwnerJournal } from '../storage/migrate.js'
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
+import {
+  TEST_CREATE_RECEIPT_STORE_ID,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+} from './stock-nanohost-peer.js';
 
 /** Populates metadata-only fixtures through the raw record leaf; this does not prove native image publication. */
 export function admitTestNativeEnvironment(
@@ -215,7 +218,7 @@ export async function recordTestNativeRuntimeTarget(
     targetId,
     freshEmpty: true,
     observedAt: options.readyAt ?? new Date().toISOString(),
-    physicalEpoch: options.physicalEpoch ?? 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+    physicalEpoch: options.physicalEpoch ?? TEST_NANOHOST_PHYSICAL_EPOCH,
     receiptStoreId: 'b'.repeat(64),
     predecessorFenced: true,
     ready: true,

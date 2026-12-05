@@ -32,7 +32,7 @@ describe('operational readiness dimensions', () => {
               predecessorFenced: true,
               ready: true,
               freshEmpty: true,
-              physicalEpoch: 'a'.repeat(64),
+              physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
               slotCount: 1,
             },
           }),

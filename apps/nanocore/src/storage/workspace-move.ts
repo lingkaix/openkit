@@ -550,13 +550,15 @@ function sourceCaptureOwner(
     input.workspaceId,
     captureId
   );
-  const call = bindWorkspaceCaptureNativeOwner(
-    policy.coreDb,
-    input.workspaceId,
-    captureId,
-    freeze,
-    policy.currentAuthority
-  );
+  const bindSource = () =>
+    bindWorkspaceCaptureNativeOwner(
+      policy.coreDb,
+      input.workspaceId,
+      captureId,
+      freeze,
+      policy.currentAuthority
+    );
+  let call = bindSource();
   let proof = readRecoveryExecution(policy.coreDb, captureId);
   const current = () => {
     policy.currentAuthority();
@@ -632,12 +634,15 @@ function sourceCaptureOwner(
     await client.recoveryTargetPreparation(database, { ...selection, file }, freeze, current);
     // Refresh only after the covering ACK; unknown outcomes retain the original proof projection.
     proof = readRecoveryExecution(policy.coreDb, captureId);
+    if (kind === 'source-prepare') call = bindSource();
     current();
   };
   return {
     captureId,
     generation,
-    call,
+    get call() {
+      return call;
+    },
     current,
     publishCore,
     client,

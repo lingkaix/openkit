@@ -6,6 +6,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
+import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   prepareWorkerControlObservation,
   writeWorkerControlAcceptedRecord,
@@ -21,6 +22,7 @@ import {
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { testEntityId } from './entity-ids.js';
 import { retainPreparedTestNanoHostSubmission } from './nanohost-worker-lease.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './stock-nanohost-peer.js';
 
@@ -130,7 +132,7 @@ export function submitPreparedTestNanoHostLease(
   if (!agentSessionId || !inputRef || !bindingRef)
     throw new Error('Prepared fixture requires its original coordinates.');
   const deploymentId = 'test-worker-deployment';
-  const epoch = 'a'.repeat(64);
+  const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
   const startupDeadline = nanoHostStartupDeadline({ createdAt: observedAt });
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite
@@ -165,7 +167,7 @@ export function submitPreparedTestNanoHostLease(
         agentSessionId,
         inputRef,
         deploymentId,
-        `fixture-backend-${attemptId}`,
+        nanoHostBackendSessionId(testEntityId('sbxi', attemptId), inputRef),
         `fixture-staging-${attemptId}`,
         observedAt,
         observedAt,
@@ -265,7 +267,7 @@ export function patchTestNanoHostRecoveryProof(
         agentSessionId,
         inputRef,
         target.deploymentId,
-        `fixture-backend-${attemptId}`,
+        nanoHostBackendSessionId(testEntityId('sbxi', attemptId), inputRef),
         `fixture-staging-${attemptId}`,
         attempt.createdAt,
         attempt.createdAt,

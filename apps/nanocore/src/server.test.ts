@@ -11778,13 +11778,16 @@ describe('nanocore server', () => {
         postEffect(
           firstClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+            receiptStoreId: 'b'.repeat(64),
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 1,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: true,
       });
@@ -12029,7 +12032,10 @@ describe('nanocore server', () => {
       const candidateReadiness = await postEffect(
         secondClient,
         '/api/nanohost/transport/session/readiness',
-        JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+        JSON.stringify({
+          physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+          receiptStoreId: 'b'.repeat(64),
+        })
       );
       expect(Math.floor(candidateReadiness.status / 100)).not.toBe(2);
       await expect(
@@ -12126,20 +12132,23 @@ describe('nanocore server', () => {
         postEffect(
           thirdClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+            receiptStoreId: 'b'.repeat(64),
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 3,
         freshEmpty: true,
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: true,
       });
       const originalFence = {
         deploymentId,
         runtimeTargetId: 'integration_nanohost_main',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         minimumGeneration: 1,
       };
       const applied = readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, null);
@@ -12153,7 +12162,7 @@ describe('nanocore server', () => {
       expect(
         readAppliedNanoHostPhysicalEpochFence(
           coreDb,
-          { ...originalFence, physicalEpoch: 'b'.repeat(64) },
+          { ...originalFence, physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef' },
           null
         )
       ).toBeNull();
@@ -12280,7 +12289,10 @@ describe('nanocore server', () => {
         postEffect(
           fourthClient,
           '/api/nanohost/transport/session/readiness',
-          JSON.stringify({ physicalEpoch: 'c'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({
+            physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
+            receiptStoreId: 'b'.repeat(64),
+          })
         )
       ).resolves.toMatchObject({ body: '', status: 204 });
       await expect(
@@ -12297,7 +12309,7 @@ describe('nanocore server', () => {
       expect(authority.authoritativeGeneration('integration_nanohost_main')).toBe(4);
       expect(await readTarget()).toMatchObject({
         connectionGeneration: 4,
-        physicalEpoch: 'c'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: true,
       });
