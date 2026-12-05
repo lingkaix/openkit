@@ -1046,7 +1046,10 @@ fn observe_prior_epoch_stop(
         return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
     };
     if !coordinator.can_observe_predecessor_absence()
-        || !matches!(receipt_store.recognizes_stop_origin(origin, name), Ok(true))
+        || !matches!(
+            receipt_store.recognizes_stop_origin(origin, &command.input),
+            Ok(true)
+        )
     {
         return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
     }

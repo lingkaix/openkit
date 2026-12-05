@@ -133,6 +133,28 @@ impl DockerIngress {
         if state.active.as_deref() == Some(name) {
             state.active = None;
         }
+        Self::joined_mutations(&state, name)
+    }
+
+    /// Reads the original closed gate without changing any live admission.
+    pub(crate) fn closed_mutations(
+        &self,
+        name: &str,
+    ) -> Result<Option<BTreeSet<String>>, &'static str> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Docker admission unavailable")?;
+        if !self.is_live() || state.active.as_deref() == Some(name) {
+            return Err("original Docker admission closure unproved");
+        }
+        Self::joined_mutations(&state, name)
+    }
+
+    fn joined_mutations(
+        state: &State,
+        name: &str,
+    ) -> Result<Option<BTreeSet<String>>, &'static str> {
         let entry = state
             .entries
             .get(name)

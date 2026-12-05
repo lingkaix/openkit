@@ -241,12 +241,13 @@ impl ReceiptStore {
     ///
     /// Older Epochs remain eligible through the original retained Create receipt. Retired or
     /// unrecognized scope remains pending. This read cannot issue or replay any command.
-    pub(crate) fn recognizes_stop_origin(
-        &self,
-        origin: &str,
-        sandbox_id: &str,
-    ) -> io::Result<bool> {
+    pub(crate) fn recognizes_stop_origin(&self, origin: &str, input: &Value) -> io::Result<bool> {
         self.check_identity()?;
+        let Some(scope) = stop_scope_digest(input) else {
+            return Ok(false);
+        };
+        let attempt_id = required_id(input, "leaseId")?;
+        let sandbox_id = required_id(input, "sandboxId")?;
         if origin == self.identity.current_physical_epoch {
             return Ok(false);
         }
@@ -263,7 +264,15 @@ impl ReceiptStore {
                 continue;
             };
             let receipt = self.read_record(key)?;
-            if receipt.origin_physical_epoch == origin && receipt.sandbox_id == sandbox_id {
+            if receipt.origin_physical_epoch == origin
+                && receipt.sandbox_id == sandbox_id
+                && receipt.attempt_id == attempt_id
+                && receipt
+                    .extensions
+                    .get(STOP_SCOPE_DIGEST)
+                    .and_then(Value::as_str)
+                    == Some(scope.as_str())
+            {
                 return Ok(true);
             }
         }
@@ -329,6 +338,12 @@ impl ReceiptStore {
                 Ok(CreateAdmission::Replay(outcome))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut record = record;
+                if let Some(digest) = stop_scope_digest(input) {
+                    record
+                        .extensions
+                        .insert(STOP_SCOPE_DIGEST.to_owned(), json!(digest));
+                }
                 self.write_record(&record)?;
                 Ok(CreateAdmission::First)
             }
@@ -356,11 +371,15 @@ impl ReceiptStore {
         let reports: Vec<_> = request_ids
             .iter()
             .map(|key| {
-                let (status, record) = if intact {
+                let (status, mut record) = if intact {
                     self.lookup(key)
                 } else {
                     ("unknown", None)
                 };
+                if let Some(record) = &mut record {
+                    // The local Stop commitment adds no receipt wire field.
+                    record.extensions.remove(STOP_SCOPE_DIGEST);
+                }
                 json!({"requestId": key, "status": status, "record": record})
             })
             .collect();
@@ -600,6 +619,21 @@ impl ReceiptStore {
         fs::rename(temporary, destination)?;
         self.directory.sync_all()
     }
+}
+
+const STOP_SCOPE_DIGEST: &str = "stopScopeDigest";
+
+/// Commits the full original and package-scoped backend binding in the receipt's local extensions.
+/// A receipt without this commitment cannot identify an older Stop original.
+fn stop_scope_digest(input: &Value) -> Option<String> {
+    let incarnation = input["incarnationId"].as_str()?;
+    let backend = input["backendSessionId"].as_str()?;
+    let package = input["packageSnapshotId"].as_str()?;
+    let name = input["sandboxId"].as_str()?;
+    (crate::openshell_address::incarnation_from_backend_binding(backend, package)
+        == Some(incarnation)
+        && crate::openshell_address::sandbox_name(incarnation).as_deref() == Ok(name))
+    .then(|| canonical_hash(&json!([incarnation, backend, package])))
 }
 
 /// Recreates Core's complete canonical command hash from the private carriage.

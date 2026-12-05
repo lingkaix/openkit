@@ -1433,6 +1433,8 @@ struct SandboxIncarnation {
     stop_deadline: Option<Instant>,
 }
 
+const INCARNATION_STOP_ALLOWANCE: Duration = Duration::from_secs(90);
+
 /// The Create either bound a ready resident or proved and cleaned up a rejection.
 pub(crate) enum ReservedCreate {
     Ready,
@@ -2526,6 +2528,13 @@ impl EpochCoordinator {
         self.predecessor_absence_qualified && !self.monitor.member_failure_signal.is_failed()
     }
 
+    /// Supplies the whole-domain startup outcome to the receipt-scope witness.
+    #[cfg(test)]
+    pub(crate) fn fixture_qualified_successor(&mut self, epoch: &str) {
+        self.physical_epoch = epoch.to_owned();
+        self.predecessor_absence_qualified = true;
+    }
+
     /// Returns the epoch-retained outer route projection for successor rebinding.
     pub fn outer_route_projection(&self) -> OuterRouteProjection {
         self.route_projection.clone()
@@ -2830,13 +2839,18 @@ impl EpochCoordinator {
         let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            return Ok(if self.prove_stopped_incarnation(stopped, name).is_ok() {
-                LifecycleEffectOutput {
+            return Ok(match self.prove_stopped_incarnation(stopped, name) {
+                Ok(()) => LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
+                },
+                Err(stage) => {
+                    if stopped.native_id.is_none() {
+                        eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
+                        let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
+                    }
+                    pending()
                 }
-            } else {
-                pending()
             });
         }
         let original = self
@@ -2848,7 +2862,7 @@ impl EpochCoordinator {
             .ok_or(AddressError::Conflict)?;
         original
             .stop_deadline
-            .get_or_insert_with(|| Instant::now() + Duration::from_secs(90));
+            .get_or_insert_with(|| Instant::now() + INCARNATION_STOP_ALLOWANCE);
         let original = original.clone();
         let resource_summary = match self.stop_original(&original, name, rejected_create_absent) {
             Ok(summary) => summary,
@@ -2999,35 +3013,63 @@ impl EpochCoordinator {
         original: &SandboxIncarnation,
         name: &str,
     ) -> Result<(), &'static str> {
+        use crate::openshell_address::BoundAddress;
+
         let admitted = self
             .docker_ingress
             .as_ref()
             .ok_or("Docker admission unavailable")?
-            .close(name)?
+            .closed_mutations(name)?
             .ok_or("original Docker mutations remain unproved")?;
-        let sources = self
-            .source_projection
-            .as_ref()
-            .ok_or("Sandbox source projections unavailable")?;
-        sources.require_absent(name)?;
-        sources.require_carrier_absent(&self.run_root, name)?;
-        let native = original
-            .native_id
-            .as_deref()
-            .ok_or("original native Sandbox identity unavailable")?;
+        let sources = self.source_projection.as_ref();
+        #[cfg(not(test))]
+        if sources.is_none() {
+            return Err("Sandbox source projections unavailable");
+        }
+        #[cfg(test)]
+        if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
+            return Err("Sandbox source projections unavailable");
+        }
+        if let Some(sources) = sources {
+            sources.require_absent(name)?;
+            sources.require_carrier_absent(&self.run_root, name)?;
+        }
+        let native = original.native_id.as_deref();
         tokio::task::block_in_place(|| {
             self.runtime.block_on(async {
-                crate::sandbox_stop::StopContainers::observe(
-                    self.image_backend.docker_socket(),
-                    name,
-                    Some(native),
-                    admitted,
-                    #[cfg(test)]
-                    self.fixture_stop_cgroup_root.as_deref(),
-                )
-                .await?
-                .prove_absent()
+                tokio::time::timeout(INCARNATION_STOP_ALLOWANCE, async {
+                    if native.is_none() {
+                        // The stopped owner can lack a native ID only after a proved Create rejection.
+                        if !admitted.is_empty() {
+                            return Err("rejected Create has retained Docker mutations");
+                        }
+                        let scope = self.incarnation_scope();
+                        let mut rows = [self.incarnation_row(original)];
+                        let address = BoundAddress::from_rows(scope, &mut rows, &original.id)
+                            .map_err(|_| "rejected Create stop address conflicts")?;
+                        if self
+                            .client
+                            .observe_create_rejection_scope(&address)
+                            .await?
+                            .is_some()
+                        {
+                            return Err("rejected Create is present in Gateway inventory");
+                        }
+                    }
+                    crate::sandbox_stop::StopContainers::observe(
+                        self.image_backend.docker_socket(),
+                        name,
+                        native,
+                        admitted,
+                        #[cfg(test)]
+                        self.fixture_stop_cgroup_root.as_deref(),
+                    )
+                    .await?
+                    .prove_absent()
+                    .await
+                })
                 .await
+                .map_err(|_| "original Sandbox stop re-proof allowance ended")?
             })
         })?;
         self.persistent_volumes

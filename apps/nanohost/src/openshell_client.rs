@@ -2054,7 +2054,7 @@ impl NanoHostOpenShellClient {
                 }
                 Err(_) if replied.load(Ordering::Relaxed) => {
                     return self
-                        .list_rejected_create(bound)
+                        .observe_create_rejection_scope(bound)
                         .await
                         .map(IncarnationCreate::Rejected)
                         .map_err(IncarnationCreateFailure::ObservationUnproved);
@@ -2109,44 +2109,46 @@ impl NanoHostOpenShellClient {
         })?
     }
 
-    /// Lists the original incarnation after the final Create reply and verifies its full identity.
-    async fn list_rejected_create(
+    /// Reads the complete workspace census for a finished Create and verifies its original identity.
+    pub(crate) async fn observe_create_rejection_scope(
         &self,
         bound: &BoundAddress<'_, '_>,
     ) -> Result<Option<SandboxRef>, &'static str> {
-        use crate::openshell_address::{EPOCH_LABEL, INCARNATION_LABEL};
+        use crate::openshell_address::INCARNATION_LABEL;
 
         let scope = bound.scope();
-        let options = ListOptions {
-            label_selector: Some(format!(
-                "{INCARNATION_LABEL}={},{EPOCH_LABEL}={}",
-                bound.incarnation(),
-                scope.host_epoch
-            )),
-            ..Default::default()
-        };
         let client = self.connected().map_err(|_| "Gateway unavailable")?;
-        let mut observed = client
+        // A provider label selector would hide an incompatible occupant of the mapped name.
+        let observed = client
             .workspace(scope.workspace)
-            .list_all_sandboxes(options)
+            .list_all_sandboxes(ListOptions::default())
             .await
             .map_err(|_| "Sandbox Create rejection listing unavailable")?;
-        match observed.len() {
-            0 => Ok(None),
-            1 => {
-                let sandbox = observed.pop().expect("one listed Sandbox");
-                bound
-                    .observe(
-                        &sandbox.workspace,
-                        &sandbox.name,
-                        &sandbox.id,
-                        &sandbox.labels,
-                    )
-                    .map_err(|_| "Sandbox Create rejection listing identity conflicts")?;
-                Ok(Some(sandbox))
-            }
-            _ => Err("Sandbox Create rejection listing is ambiguous"),
+        if observed.iter().any(|row| row.workspace != scope.workspace) {
+            return Err("Sandbox Create rejection listing identity conflicts");
         }
+        let mut matches = observed.into_iter().filter(|row| {
+            row.name == bound.name()
+                || row
+                    .labels
+                    .get(INCARNATION_LABEL)
+                    .is_some_and(|id| id == bound.incarnation())
+        });
+        let Some(sandbox) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err("Sandbox Create rejection listing is ambiguous");
+        }
+        bound
+            .observe(
+                &sandbox.workspace,
+                &sandbox.name,
+                &sandbox.id,
+                &sandbox.labels,
+            )
+            .map_err(|_| "Sandbox Create rejection listing identity conflicts")?;
+        Ok(Some(sandbox))
     }
 
     /// Validates complete stock inventory against the admitted incarnation map.
@@ -2469,6 +2471,9 @@ pub(crate) mod tests {
                 (crate::openshell_address::INCARNATION_LABEL, incarnation),
                 (crate::openshell_address::EPOCH_LABEL, epoch),
             ] {
+                if value.is_empty() {
+                    continue;
+                }
                 let entry = [field(0x0a, label.as_bytes()), field(0x12, value.as_bytes())].concat();
                 metadata.extend(field(0x22, &entry));
             }
@@ -2529,15 +2534,9 @@ pub(crate) mod tests {
                                 expected.extend_from_slice(b"\x12\x09\x0a\x07default");
                                 assert_eq!(bytes, expected, "native cleanup must address the exact expected name in the default workspace");
                             }
-                            if method == "ListSandboxes" && let Some((incarnation, epoch)) = identity {
-                                let selectors = format!(
-                                    "{}={incarnation},{}={epoch}",
-                                    crate::openshell_address::INCARNATION_LABEL,
-                                    crate::openshell_address::EPOCH_LABEL,
-                                );
-                                let mut expected = field(0x1a, selectors.as_bytes());
-                                expected.extend(field(0x22, &field(0x0a, b"default")));
-                                assert_eq!(&bytes[5..], expected, "rejection listing must select both original labels and workspace");
+                            if method == "ListSandboxes" && identity.is_some() {
+                                let expected = field(0x22, &field(0x0a, b"default"));
+                                assert_eq!(&bytes[5..], expected, "rejection listing must cover the complete original workspace");
                             }
                             observed.lock().unwrap().push((method.clone(), bytes));
                             if method == "CreateSandbox" && case == "create-reply-lost" {
@@ -2556,6 +2555,9 @@ pub(crate) mod tests {
                                 "ListSandboxes" if identity.is_some() => match case {
                                     "rejected-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
                                     "rejected-foreign" => ("0", sandbox_response("foreign-id", "foreign-sandbox", 2, identity)),
+                                    "rejected-conflicting-name" => ("0", sandbox_response("foreign-id", sandbox, 2,
+                                        identity.map(|(_, epoch)| ("sbxi_019af584-1234-7abc-8123-456789abcdee", epoch)))),
+                                    "rejected-missing-label" => ("0", sandbox_response("foreign-id", sandbox, 2, Some(("", identity.unwrap().1)))),
                                     "invalid-argument" | "invalid-argument-delete-not-found"
                                     | "failed-precondition" | "resource-exhausted" => ("0", Vec::new()),
                                     _ => ("14", Vec::new()),
@@ -2563,6 +2565,7 @@ pub(crate) mod tests {
                                 "CreateSandbox" => match case {
                                     "invalid-argument" | "invalid-argument-delete-not-found"
                                         | "rejected-present" | "rejected-foreign"
+                                        | "rejected-conflicting-name" | "rejected-missing-label"
                                         | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
                                         | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
                                     "failed-precondition" => ("9", Vec::new()),

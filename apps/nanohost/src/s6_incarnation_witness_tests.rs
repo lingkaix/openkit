@@ -36,6 +36,117 @@ const SECOND_SBXI: &str = "sbxi_019af584-1234-7abc-8123-456789abcdee";
 const EPOCH_ONE: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
 
+/// W1/C: another E1 Create with the same short name cannot authorize A's release on E3.
+#[tokio::test]
+async fn w1_older_stop_refuses_a_colliding_create_receipt() {
+    use crate::epoch_coordinator::RuntimeEffectKind;
+    use crate::receipt_store::{CreateAdmission, ReceiptStore, create_request_id};
+
+    const EPOCH_TWO: &str = "hepoch_019af584-9999-7abc-8123-456789abcdef";
+    const EPOCH_THREE: &str = "hepoch_019af585-0000-7abc-8123-456789abcdef";
+    let root = S6Root::new("older-stop-collision");
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    coordinator.fixture_qualified_successor(EPOCH_THREE);
+    let context = crate::credential_slots::CredentialSelectionContext {
+        identity_id: "identity".into(),
+        deployment_id: "deployment".into(),
+    };
+    let receipts = root.0.join("receipts");
+    let open_at = |epoch| {
+        ReceiptStore::open(
+            &receipts,
+            &root.0.join("unused-volumes"),
+            &root.0.join("fence"),
+            &context,
+            epoch,
+        )
+        .unwrap()
+    };
+    let make_input = |incarnation: &str, package: &str, attempt: &str| {
+        let suffix = format!("{:x}", Sha256::digest(package.as_bytes()));
+        json!({
+            "incarnationId": incarnation,
+            "backendSessionId": format!("{incarnation}-{}", &suffix[..16]),
+            "packageSnapshotId": package,
+            "leaseId": attempt,
+            "sandboxId": crate::openshell_address::sandbox_name(incarnation).unwrap(),
+        })
+    };
+    let original = make_input(VECTOR_SBXI, "original-package-A", "attempt-A");
+    let mut different = make_input(SECOND_SBXI, "original-package-B", "attempt-A");
+    different["storage"] = json!({"storageRef": "storage-B", "attachmentGeneration": 1});
+    let key = create_request_id(&different).unwrap();
+    let mut exact = original.clone();
+    exact["storage"] = json!({"storageRef": "storage-A", "attachmentGeneration": 1});
+    let exact_key = create_request_id(&exact).unwrap();
+    let mut at_e1 = open_at(EPOCH_ONE);
+    assert!(matches!(
+        at_e1.admit(&key, EPOCH_ONE, &different).unwrap(),
+        CreateAdmission::First
+    ));
+    assert!(matches!(
+        at_e1.admit(&exact_key, EPOCH_ONE, &exact).unwrap(),
+        CreateAdmission::First
+    ));
+    drop(at_e1);
+    let exact_path = receipts.join(format!("{exact_key}.json"));
+    let exact_bytes = fs::read(&exact_path).unwrap();
+    fs::remove_file(&exact_path).unwrap();
+    // Model the truncated-name collision while retaining the real B admission commitment.
+    let path = receipts.join(format!("{key}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["sandboxId"] = original["sandboxId"].clone();
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    drop(open_at(EPOCH_TWO));
+    let at_e3 = open_at(EPOCH_THREE);
+    let make_stop = |input: Value, origin: &str| crate::PolledEffectCommand {
+        kind: RuntimeEffectKind::DeleteSandbox,
+        request_id: "a".repeat(64),
+        origin_physical_epoch: Some(origin.into()),
+        input,
+        file_data: None,
+        admission_failure: None,
+        trace_context: opentelemetry::Context::new(),
+    };
+    let observe = |command: &crate::PolledEffectCommand| {
+        let crate::ExecutedEffectResult::Json(proof) =
+            crate::observe_prior_epoch_stop(&coordinator, &at_e3, command)
+        else {
+            panic!("expected a Stop observation")
+        };
+        proof
+    };
+    assert_eq!(
+        observe(&make_stop(original.clone(), EPOCH_TWO))["proofKind"],
+        "epoch-fenced"
+    );
+    assert_eq!(
+        observe(&make_stop(original.clone(), EPOCH_ONE)),
+        json!({"state": "stop-pending"})
+    );
+
+    fs::write(&exact_path, &exact_bytes).unwrap();
+    fs::set_permissions(&exact_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let exact_proof = observe(&make_stop(original.clone(), EPOCH_ONE));
+    assert_eq!(exact_proof["proofKind"], "epoch-fenced");
+    assert_eq!(exact_proof["incarnationId"], VECTOR_SBXI);
+    let other_package = make_input(VECTOR_SBXI, "different-package-of-A", "attempt-A");
+    assert_eq!(
+        observe(&make_stop(other_package, EPOCH_ONE)),
+        json!({"state": "stop-pending"})
+    );
+    let report = at_e3.report(&[exact_key]);
+    assert_eq!(report["reports"][0]["record"]["extensions"], json!({}));
+
+    let mut legacy: Value = serde_json::from_slice(&exact_bytes).unwrap();
+    legacy["extensions"] = json!({});
+    fs::write(&exact_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        observe(&make_stop(original, EPOCH_ONE)),
+        json!({"state": "stop-pending"})
+    );
+}
+
 static NEXT_S6_ROOT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct S6Root(pub(super) PathBuf);
