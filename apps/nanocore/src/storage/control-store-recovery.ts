@@ -29,6 +29,7 @@ import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   applyPendingCloseout,
   type ControlPendingCommandInput,
+  isReadyOutcome,
   listThreadPendingRequests,
   type PreparedControlPendingCommand,
   readPendingRequest,
@@ -77,7 +78,7 @@ import {
   writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
-/** Lists Task attempts without a proved terminal Task outcome in the supplied Workspace cut. */
+/** Lists Tasks whose current Thread outcome has not settled in the supplied Workspace cut. */
 export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
   const { sqlite, workspaceId } = db;
   const scope = {
@@ -88,9 +89,10 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
   const tasks = new Set(
     sqlite
       .prepare(`
-        SELECT turn_id FROM worker_turn_checkpoints WHERE workspace_id = ?
+        SELECT thread_id FROM worker_turn_checkpoints WHERE workspace_id = ?
         UNION
-        SELECT turn_id FROM audit_events WHERE workspace_id = ? AND category = 'command'
+        SELECT thread_id FROM audit_events WHERE workspace_id = ? AND thread_id IS NOT NULL
+          AND category = 'command'
           AND action = 'task.start' AND outcome = 'succeeded' AND resource = 'turn:' || turn_id
       `)
       .pluck()
@@ -101,14 +103,30 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
     SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? AND is_current = 1
       AND turn_id = ? AND json_extract(identity_json, '$.type') = 'user-message'
   `);
-  const turns = sqlite.prepare('SELECT id FROM control_turns').pluck().all() as string[];
-  for (const id of turns) {
-    if (hasTaskInput.get(deriveEntityId('it', ['task-user', id]), id)) tasks.add(id);
+  const turns = sqlite.prepare('SELECT id, thread_id FROM control_turns').all() as {
+    id: string;
+    thread_id: string;
+  }[];
+  for (const { id, thread_id } of turns) {
+    if (!tasks.has(thread_id) && hasTaskInput.get(deriveEntityId('it', ['task-user', id]), id))
+      tasks.add(thread_id);
   }
 
+  const threadHead = sqlite.prepare(`
+    SELECT id, admission_order FROM control_turns WHERE thread_id = ?
+    ORDER BY admission_order DESC LIMIT 2
+  `);
   const unresolved: string[] = [];
-  for (const id of tasks) {
-    const history = readNativeTurnHistory(scope, id);
+  for (const threadId of tasks) {
+    const [latest, previous] = threadHead.all(threadId) as {
+      id: string;
+      admission_order: number;
+    }[];
+    const id = latest?.id;
+    const history =
+      id && latest.admission_order !== previous?.admission_order
+        ? readNativeTurnHistory(scope, id)
+        : undefined;
     if (history) {
       const { turn } = history;
       const outcomes = readNativeTurnEvents(scope, turn).flatMap((event) =>
@@ -128,11 +146,12 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb): string[] {
         outcomes.length === 1 &&
         reason &&
         hasTerminalTaskWorkerOutcome(db, turn, reason) &&
+        !listThreadPendingRequests(sqlite, workspaceId, threadId).some(isReadyOutcome) &&
         (!hasGateResponse || reason === 'aborted')
       )
         continue;
     }
-    unresolved.push(`task:${id}`);
+    unresolved.push(`task:${id ?? threadId}`);
   }
   return unresolved.sort();
 }
