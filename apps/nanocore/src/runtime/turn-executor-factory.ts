@@ -3896,7 +3896,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         durableSandbox?.sandboxBindingRef ??
         durableBackend?.sandboxBindingRef ??
         null,
-      recovery?.carriage.captureReadOnly
+      recovery?.carriage.captureReadOnly ? 'require-source-absent' : 'settle'
     );
     const abandonedCapture = disposedCaptures.has(attemptId);
     if (
@@ -4202,14 +4202,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Checks exact durable backend keys, never a filesystem inventory or a replacement attachment. */
   private async assertWorkspaceCaptureSettled(
     sandboxBindingRef: string | null,
-    readOnly = false
+    mode: 'settle' | 'verify-receipt' | 'require-source-absent' = 'settle'
   ): Promise<Set<string>> {
     const disposed = new Set<string>();
     if (!sandboxBindingRef) return disposed;
     for (const anchor of this.readNanoHost((native) =>
       readNanoHostWorkspaceCaptureAnchors(native, sandboxBindingRef)
     )) {
-      if (readOnly && (await hasOriginalWorkspaceCaptureSource(this.coreDb.dataRoot, anchor)))
+      if (
+        mode === 'require-source-absent' &&
+        (await hasOriginalWorkspaceCaptureSource(this.coreDb.dataRoot, anchor))
+      )
         throw new WorkspaceCaptureRecoveryRequired('Original Workspace capture is still present.');
       const admitted = isScopeAdmitted(this.coreDb.dataRoot, 'workspace', anchor.workspaceId);
       const db = admitted
@@ -4223,7 +4226,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             anchor,
             undefined,
             admitted ? this.sharedStore : undefined,
-            readOnly
+            mode !== 'settle'
               ? () => {
                   throw new WorkspaceCaptureRecoveryRequired(
                     'Original Workspace capture requires its publication owner.'
@@ -4286,7 +4289,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
     };
     assertCurrent();
-    await this.assertWorkspaceCaptureSettled(binding, true);
+    await this.assertWorkspaceCaptureSettled(binding, 'require-source-absent');
     return assertCurrent;
   }
 
@@ -4386,7 +4389,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const carriage = sending
       ? this.idleCleanupCarriage(identity, attemptId)
       : this.liveClaimedCleanup.get(identity.packageSnapshotId)?.carriage;
-    await this.assertWorkspaceCaptureSettled(sandboxBindingRef, carriage?.captureReadOnly);
+    await this.assertWorkspaceCaptureSettled(
+      sandboxBindingRef,
+      carriage?.captureReadOnly ? 'require-source-absent' : 'settle'
+    );
     const root = readExecutionJournalRoot(this.coreDb, candidate.ref.execution);
     const originalRefusal = refusal && isDeepStrictEqual(refusal, candidate);
     if (
@@ -4623,7 +4629,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const resident = this.findDurableSandboxBinding(identity);
     await this.assertWorkspaceCaptureSettled(
       resident?.sandboxBindingRef ?? anchor?.sandboxBindingRef ?? null,
-      cleanupCarriage?.captureReadOnly
+      cleanupCarriage?.captureReadOnly ? 'require-source-absent' : 'settle'
     );
     const origin = retiringSandboxOrigin ?? anchor?.originPhysicalEpoch;
     if (
@@ -5441,8 +5447,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const storageAtObservation = eviction.priorEpoch ? readRetainedStorage() : undefined;
     let cleanupProved = false;
     if (eviction.priorEpoch) {
-      // A pending capture still owns the original attachment and excludes retirement.
-      await this.assertWorkspaceCaptureSettled(eviction.sandboxBindingRef, true);
+      // Retained source bytes can belong to a completed capture. Only its exact receipt settles it.
+      await this.assertWorkspaceCaptureSettled(eviction.sandboxBindingRef, 'verify-receipt');
       const assertOriginal = () => {
         if (
           !isDeepStrictEqual(

@@ -359,6 +359,7 @@ import {
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 import * as captureOwner from './workspace-capture-publication.js';
 import {
+  hasOriginalWorkspaceCaptureSource,
   listWorkspaceReconciliationRecords,
   resolveWorkspaceReconciliationRecord,
 } from './workspace-reconciliation-records.js';
@@ -3253,6 +3254,122 @@ describe('createConfiguredTurnExecutor', () => {
     } finally {
       coreDb.sqlite.close();
     }
+  });
+
+  it('retires a startup predecessor with an accepted Workspace capture and retained source', async () => {
+    const label = 'restart_after_accepted_capture';
+    const previousTargetId = `target_${label}`;
+    const candidate = Buffer.from(
+      'diff --git a/file.txt b/file.txt\nnew file mode 100644\n--- /dev/null\n+++ b/file.txt\n@@ -0,0 +1 @@\n+retained\n'
+    );
+    const staging = mkdtempSync(join(tmpdir(), 'restart-capture-'));
+    let coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>> | undefined;
+    onTestFinished(() => {
+      if (coreDb?.sqlite.open) coreDb.sqlite.close();
+      rmSync(staging, { recursive: true, force: true });
+    });
+    const resident = await admitIdleSupplyResident(label, {
+      onCollection: async ({ input }) => {
+        if (input.mode === 'baseline') {
+          return {
+            outcome: 'baseline',
+            head: { tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904', manifest: '2'.repeat(40) },
+          };
+        }
+        const stagingPath = join(staging, 'complete');
+        writeFileSync(stagingPath, candidate);
+        return {
+          outcome: 'candidate',
+          head: { tree: '3'.repeat(40), manifest: '4'.repeat(40) },
+          previousHead: input.previousHead,
+          acceptedBase: input.acceptedBase,
+          unstable: false,
+          byteLength: candidate.length,
+          sha256: `sha256:${createHash('sha256').update(candidate).digest('hex')}`,
+          stagingPath,
+        };
+      },
+      beforeResidentRelease: async ({ backend, environmentPackage }) => {
+        await backend.collectWorkspaceChanges!(environmentPackage.snapshotId, true);
+      },
+    });
+    coreDb = resident.coreDb;
+    const original = resident.environmentPackage;
+    const readAccepted = () => {
+      const db = openWorkspaceDb(resident.coreDb.dataRoot, original.scope.workspaceId);
+      try {
+        return db.sqlite
+          .prepare('SELECT identity_json, candidate FROM workspace_snapshot_collections')
+          .all();
+      } finally {
+        db.sqlite.close();
+      }
+    };
+    const accepted = readAccepted();
+    expect(accepted).toEqual([expect.objectContaining({ candidate })]);
+    const source = { workspaceId: original.scope.workspaceId, packageSnapshotId: original.snapshotId };
+    await expect(hasOriginalWorkspaceCaptureSource(coreDb.dataRoot, source)).resolves.toBe(true);
+    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, previousTargetId)
+    )!;
+    const generation = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+      deploymentId: target.deploymentId,
+      identityId: target.identityId,
+      targetId: target.targetId,
+      observedAt: new Date().toISOString(),
+    });
+    await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+      ...generation,
+      physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
+      predecessorFenced: true,
+      freshEmpty: true,
+      ready: true,
+      observedAt: new Date().toISOString(),
+    });
+    const coldDb = coreDb;
+    const coldStore = new FsStore({ dataRoot: coldDb.dataRoot });
+    const originalSession = coldStore.getAgentSession(original.scope.agentSessionId);
+    const storageRef = originalSession.retainedStorage!.storageRef;
+    const effects: NanoHostSessionEffectRequest[] = [];
+    const observations: string[] = [];
+    const runtime = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb: coldDb,
+      store: coldStore,
+      env: {},
+      workerControlGateway: new WorkerControlGateway(),
+      nanoHostSessionDispatch: createFactoryNanoHostDispatch(effects, {
+        observeStop(request) {
+          observations.push(String(request.input.incarnationId));
+          return observeFactoryPriorEpochStop(coldDb, request, target.physicalEpoch!);
+        },
+      }),
+    });
+    const backend = (runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
+    const successor = await admitFactoryRetirementSuccessor(
+      coldDb,
+      coldStore,
+      original,
+      `${label}_next`
+    );
+    await expect(
+      backend.prepareAgentSessionContinuity!({
+        ...successor,
+        agentSessionId: original.scope.agentSessionId,
+        threadId: original.scope.threadId,
+        workspaceId: original.scope.workspaceId,
+        reuseAllowed: false,
+      })
+    ).resolves.toBe('closed');
+    expect(observations).toHaveLength(1);
+    expect(effects).toEqual([]);
+    expect(
+      readAdmittedTestNanoHost(coldDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef })
+      )
+    ).toMatchObject({ state: 'idle', attachmentGeneration: 1 });
+    expect(readAccepted()).toEqual(accepted);
+    await expect(hasOriginalWorkspaceCaptureSource(coldDb.dataRoot, source)).resolves.toBe(true);
   });
 
   /**
