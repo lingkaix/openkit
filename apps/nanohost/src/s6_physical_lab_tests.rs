@@ -304,7 +304,15 @@ fn run_s0_case(
         let trial = PathBuf::from(std::env::var(LAB_TRIAL_ENV).expect("LAB_TRIAL_ENV"));
         let host_mnt = std::env::var(LAB_HOST_MNT_ENV).expect("LAB_HOST_MNT_ENV");
         let host_net = std::env::var(LAB_HOST_NET_ENV).expect("LAB_HOST_NET_ENV");
-        let mut lab = S0LabEnv::enter_inner(trial.clone(), &host_mnt, &host_net, needs_docker);
+        let owned_reap =
+            exact_test.ends_with("::w4_bound_held_create_past_allowance_epoch_fault_no_revival");
+        let mut lab = S0LabEnv::enter_inner(
+            trial.clone(),
+            &host_mnt,
+            &host_net,
+            needs_docker,
+            owned_reap,
+        );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             inner_body(&mut lab);
         }));
@@ -483,10 +491,17 @@ pub(super) struct S0LabEnv {
     owned_children: Vec<(String, Child)>,
     extra_mounts: Vec<PathBuf>,
     bound_system_mounts: Vec<PathBuf>,
+    owned_reap: bool,
 }
 
 impl S0LabEnv {
-    fn enter_inner(trial: PathBuf, host_mnt: &str, host_net: &str, needs_docker: bool) -> Self {
+    fn enter_inner(
+        trial: PathBuf,
+        host_mnt: &str,
+        host_net: &str,
+        needs_docker: bool,
+        owned_reap: bool,
+    ) -> Self {
         assert_eq!(std::process::id(), 1, "S0 lab inner must run as PID 1");
         let lab_mnt = fs::read_link("/proc/self/ns/mnt")
             .expect("readlink lab mnt")
@@ -570,64 +585,24 @@ impl S0LabEnv {
             owned_children: Vec::new(),
             extra_mounts: Vec::new(),
             bound_system_mounts,
+            owned_reap,
         };
 
         if needs_docker {
             crate::persistent_volume::PersistentVolumeStore::open_fixed(env.private_sock.clone())
                 .expect("initialize the retained Volume root inside the S0 private bind");
-            env.launch(
-                "containerd",
-                Command::new("containerd").args([
-                    "--address",
-                    "/run/s6-ctr.sock",
-                    "--root",
-                    trial.join("ctr").to_str().unwrap(),
-                    "--state",
-                    "/run/s6-ctr",
-                ]),
-            );
-            wait_until(Duration::from_secs(30), "private containerd", || {
-                is_unix_socket(Path::new("/run/s6-ctr.sock"))
-            });
-            env.launch(
-                "dockerd",
-                Command::new("dockerd").args([
-                    "--config-file",
-                    "/dev/null",
-                    "--host",
-                    "unix:///run/s6-docker.sock",
-                    "--containerd",
-                    "/run/s6-ctr.sock",
-                    "--containerd-namespace",
-                    "s6-lab",
-                    "--containerd-plugins-namespace",
-                    "s6-lab-plugins",
-                    "--feature",
-                    "containerd-snapshotter=true",
-                    "--data-root",
-                    trial.join("docker").to_str().unwrap(),
-                    "--exec-root",
-                    "/run/s6-exec",
-                    "--bridge",
-                    "none",
-                    "--iptables=false",
-                    "--ip6tables=false",
-                    "--ip-forward=false",
-                    "--ip-masq=false",
-                    "--userland-proxy=false",
-                    "--exec-opt",
-                    "native.cgroupdriver=cgroupfs",
-                    "--cgroup-parent",
-                    &format!("/{cg_name}"),
-                    "--dns",
-                    "192.0.2.1",
-                    "--pidfile",
-                    "/run/s6-dockerd.pid",
-                ]),
-            );
-            wait_until(Duration::from_secs(40), "private dockerd", || {
-                is_unix_socket(&env.private_sock)
-            });
+            if owned_reap {
+                let predecessor = env.w4_slice().join("epoch-original");
+                fs::create_dir_all(&predecessor).expect("W4 private predecessor group");
+                env.start_private_docker(
+                    &env.w4_state().join("epoch-original"),
+                    &Self::w4_run().join("epoch-original"),
+                    &predecessor,
+                    true,
+                );
+            } else {
+                env.start_private_docker(&trial, Path::new("/run"), &cgroot, false);
+            }
             assert!(
                 env.docker(&["ps", "-aq"]).is_empty(),
                 "fresh private dockerd must have zero containers"
@@ -645,31 +620,7 @@ impl S0LabEnv {
         );
 
         if needs_docker {
-            let runtime_archive = std::env::var(RUNTIME_ARCHIVE_ENV).unwrap_or_else(|_| {
-                panic!(
-                    "{RUNTIME_ARCHIVE_ENV} must point to a pre-exported OpenShell 0.1.10 runtime image archive"
-                )
-            });
-            verify_runtime_archive(Path::new(&runtime_archive));
-            env.docker(&["load", "--input", &runtime_archive]);
-            env.docker(&[
-                "tag",
-                SUPERVISOR_IMAGE_ID,
-                "quay.io/ai-openshell/supervisor:0.1.10",
-            ]);
-            let worker_archive = std::env::var(WORKER_ARCHIVE_ENV).unwrap();
-            env.docker(&["load", "--input", &worker_archive]);
-            for (reference, expected_id) in [
-                (SUPERVISOR_IMAGE_ID, SUPERVISOR_IMAGE_ID),
-                (RUNTIME_IMAGE_ID, RUNTIME_IMAGE_ID),
-                (WORKER_IMAGE_REF, WORKER_IMAGE_ID),
-            ] {
-                assert_eq!(
-                    env.docker(&["image", "inspect", "--format", "{{.Id}}", reference]),
-                    expected_id,
-                    "pinned image mismatch for {reference}"
-                );
-            }
+            env.load_pinned_images();
             run_checked(
                 Command::new(&env.gateway_bin).args([
                     "generate-certs",
@@ -685,6 +636,143 @@ impl S0LabEnv {
         }
 
         env
+    }
+
+    fn w4_state(&self) -> PathBuf {
+        self.trial.join("w4-state")
+    }
+
+    fn w4_run() -> &'static Path {
+        Path::new("/run/s6-w4-epochs")
+    }
+
+    fn w4_slice(&self) -> PathBuf {
+        self.cgroot.join("openkit-nanohost.slice")
+    }
+
+    fn child_pid(&self, label: &str) -> u32 {
+        self.owned_children
+            .iter()
+            .find(|(name, _)| name == label)
+            .expect("S0 owned member")
+            .1
+            .id()
+    }
+
+    /// Launches stock private members under the selected S0 epoch directories.
+    fn start_private_docker(
+        &mut self,
+        state: &Path,
+        runtime: &Path,
+        cgroup_parent: &Path,
+        private_mounts: bool,
+    ) {
+        fs::create_dir_all(state).expect("S0 daemon state");
+        fs::create_dir_all(runtime).expect("S0 daemon run root");
+        let containerd_socket = runtime.join("s6-ctr.sock");
+        self.private_sock = runtime.join("s6-docker.sock");
+        let mut containerd = if private_mounts {
+            let mut command = Command::new("unshare");
+            command.args(["--mount", "--propagation", "private", "--", "containerd"]);
+            command
+        } else {
+            Command::new("containerd")
+        };
+        containerd
+            .arg("--address")
+            .arg(&containerd_socket)
+            .arg("--root")
+            .arg(state.join("ctr"))
+            .arg("--state")
+            .arg(runtime.join("s6-ctr"));
+        self.launch("containerd", &mut containerd);
+        wait_until(Duration::from_secs(30), "private containerd", || {
+            is_unix_socket(&containerd_socket)
+        });
+        let mut docker = if private_mounts {
+            let mut command = Command::new("nsenter");
+            let pid = self.child_pid("containerd");
+            command.args([&format!("--mount=/proc/{pid}/ns/mnt"), "--", "dockerd"]);
+            command
+        } else {
+            Command::new("dockerd")
+        };
+        docker
+            .args(["--config-file", "/dev/null", "--host"])
+            .arg(format!("unix://{}", self.private_sock.display()))
+            .arg("--containerd")
+            .arg(&containerd_socket)
+            .args([
+                "--containerd-namespace",
+                "s6-lab",
+                "--containerd-plugins-namespace",
+                "s6-lab-plugins",
+                "--feature",
+                "containerd-snapshotter=true",
+            ])
+            .arg("--data-root")
+            .arg(state.join("docker"))
+            .arg("--exec-root")
+            .arg(runtime.join("s6-exec"))
+            .args([
+                "--bridge",
+                "none",
+                "--iptables=false",
+                "--ip6tables=false",
+                "--ip-forward=false",
+                "--ip-masq=false",
+                "--userland-proxy=false",
+                "--exec-opt",
+                "native.cgroupdriver=cgroupfs",
+            ])
+            .arg("--cgroup-parent")
+            .arg(
+                Path::new("/").join(
+                    cgroup_parent
+                        .strip_prefix("/sys/fs/cgroup")
+                        .expect("S0 cgroup root"),
+                ),
+            )
+            .args(["--dns", "192.0.2.1"])
+            .arg("--pidfile")
+            .arg(runtime.join("s6-dockerd.pid"));
+        self.launch("dockerd", &mut docker);
+        wait_until(Duration::from_secs(40), "private dockerd", || {
+            is_unix_socket(&self.private_sock)
+        });
+        if private_mounts {
+            let daemon = fs::read_link(format!("/proc/{}/ns/mnt", self.child_pid("dockerd")))
+                .expect("S0 daemon mount namespace");
+            assert_ne!(daemon, fs::read_link("/proc/self/ns/mnt").unwrap());
+        }
+    }
+
+    fn load_pinned_images(&self) {
+        let runtime_archive = std::env::var(RUNTIME_ARCHIVE_ENV).unwrap_or_else(|_| {
+            panic!(
+                "{RUNTIME_ARCHIVE_ENV} must point to a pre-exported OpenShell 0.1.10 runtime image archive"
+            )
+        });
+        verify_runtime_archive(Path::new(&runtime_archive));
+        self.docker(&["load", "--input", &runtime_archive]);
+        self.docker(&[
+            "tag",
+            SUPERVISOR_IMAGE_ID,
+            "quay.io/ai-openshell/supervisor:0.1.10",
+        ]);
+        let worker_archive = std::env::var(WORKER_ARCHIVE_ENV).unwrap();
+        self.docker(&["load", "--input", &worker_archive]);
+        for (reference, expected_id) in [
+            (SUPERVISOR_IMAGE_ID, SUPERVISOR_IMAGE_ID),
+            (RUNTIME_IMAGE_ID, RUNTIME_IMAGE_ID),
+            (WORKER_IMAGE_REF, WORKER_IMAGE_ID),
+        ] {
+            assert_eq!(
+                self.docker(&["image", "inspect", "--format", "{{.Id}}", reference]),
+                expected_id,
+                "pinned image mismatch for {reference}"
+            );
+        }
     }
 
     fn launch(&mut self, label: &str, cmd: &mut Command) {
@@ -810,7 +898,11 @@ enabled = false
         port: u16,
         upstream: &Path,
     ) -> (EpochCoordinator, PathBuf, OpenShellClient) {
-        let stock_root = self.trial.join(name);
+        let stock_root = if self.owned_reap {
+            self.w4_state().join("epoch-original").join(name)
+        } else {
+            self.trial.join(name)
+        };
         fs::create_dir(&stock_root).expect("S0 stock Epoch root");
         let gateway_socket = Path::new(STOCK_GATEWAY_DOCKER_SOCKET);
         let database = stock_root.join("gateway.db");
@@ -823,8 +915,22 @@ enabled = false
         coordinator.fixture_invalidation_reports(&stock_root);
         coordinator.fixture_gateway(sdk.clone());
         coordinator.fixture_storage_layout = Some(stored_layout());
-        let sources = coordinator.fixture_s0_docker(&self.private_sock, gate, &self.cgroot);
-        self.register_mount(sources.clone());
+        let daemon_namespace = self.owned_reap.then(|| {
+            (
+                self.child_pid("dockerd"),
+                Self::w4_run().join("epoch-original").join(name),
+            )
+        });
+        let cgroup_root = if self.owned_reap {
+            self.w4_slice().join("epoch-original")
+        } else {
+            self.cgroot.clone()
+        };
+        let sources =
+            coordinator.fixture_s0_docker(&self.private_sock, gate, &cgroup_root, daemon_namespace);
+        if !self.owned_reap {
+            self.register_mount(sources.clone());
+        }
         let mut store = test_store(Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT));
         stored_association(&store, "storage-one", "sandbox-one", 1);
         store
@@ -891,6 +997,145 @@ enabled = false
     fn register_mount(&mut self, path: PathBuf) {
         self.extra_mounts.push(path);
     }
+
+    /// Gives the original private member handles to the same reaper used by NanoHost.
+    fn attach_w4_epoch_members(&mut self, coordinator: &mut EpochCoordinator) -> Vec<u32> {
+        let predecessor = self.w4_slice().join("epoch-original/cgroup.procs");
+        let pids = ["containerd", "dockerd", "coord-w4"].map(|label| self.child_pid(label));
+        for pid in pids {
+            fs::write(&predecessor, pid.to_string()).expect("place W4 predecessor member");
+        }
+        let members = self
+            .owned_children
+            .drain(..)
+            .map(|(_, child)| child)
+            .collect();
+        let evidence = self.trial.join("w4-evidence");
+        fs::create_dir(&evidence).expect("W4 evidence directory");
+        coordinator.fixture_invalidation_reports_with_members(
+            &evidence,
+            self.trial.join("w4-fence-started"),
+            members,
+        );
+        pids.to_vec()
+    }
+
+    /// Observes the old scope before cleanup and starts a fresh private daemon only after the barrier.
+    async fn restart_w4_after_fence(
+        &mut self,
+        old_pids: &[u32],
+    ) -> (Option<OpenShellClient>, Vec<String>) {
+        let state = self.w4_state();
+        let run = Self::w4_run();
+        let slice = self.w4_slice();
+        let predecessor = slice.join("epoch-original");
+        let old_state = state.join("epoch-original");
+        let mut remains = w4_directories(&old_state.join("docker/containers"));
+        remains.extend(
+            w4_directories(&predecessor)
+                .into_iter()
+                .map(|name| format!("old-cgroup:{name}")),
+        );
+        for pid in old_pids {
+            match fs::symlink_metadata(format!("/proc/{pid}")) {
+                Ok(_) => remains.push(format!("old-member:{pid}")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("observe W4 predecessor member: {error}"),
+            }
+        }
+
+        let service = slice.join("openkit-nanohost.service");
+        fs::create_dir(&service).expect("W4 private service cgroup");
+        let membership = fs::read_to_string("/proc/self/cgroup").expect("S0 current cgroup");
+        let relative = Path::new(
+            membership
+                .trim()
+                .strip_prefix("0::/")
+                .expect("S0 unified cgroup"),
+        );
+        assert!(
+            relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+        );
+        let mount_root = Path::new("/sys/fs/cgroup");
+        let mut original = fs::OpenOptions::new()
+            .write(true)
+            .open(mount_root.join(relative).join("cgroup.procs"))
+            .expect("retain S0 original cgroup");
+        let self_pid = std::process::id();
+        fs::write(service.join("cgroup.procs"), self_pid.to_string())
+            .expect("place S0 startup caller");
+        let barrier = crate::start_barrier::require_previous_failure_group_gone(
+            mount_root,
+            Path::new("/proc/self/cgroup"),
+            self_pid,
+        );
+        original
+            .write_all(self_pid.to_string().as_bytes())
+            .expect("restore S0 caller cgroup");
+        if let Err(error) = barrier {
+            if !remains.is_empty() {
+                eprintln!("S0 W4: startup refused the old members: {error}");
+                return (None, remains);
+            }
+            panic!("W4 predecessor clearance: {error}");
+        }
+        let marker = self.trial.join("w4-fence-started");
+        assert!(
+            marker.is_file(),
+            "production fence must record the old Epoch before startup"
+        );
+        let mut evidence =
+            EpochEvidenceWriter::new(self.trial.join("w4-evidence/reports")).unwrap();
+        crate::prepare_epoch_rebuild(&state, run, &marker, &mut evidence, SystemTime::now())
+            .expect("production startup must clear the old roots");
+        assert!(
+            !old_state.exists() && !run.join("epoch-original").exists(),
+            "old roots remain live"
+        );
+
+        let next_state = state.join("epoch-successor");
+        let next_group = slice.join("epoch-successor");
+        fs::create_dir(&next_group).expect("W4 private successor group");
+        self.start_private_docker(
+            &next_state,
+            &run.join("epoch-successor"),
+            &next_group,
+            false,
+        );
+        self.load_pinned_images();
+        let socket = Path::new("/run/s6-w4-next-gateway.sock");
+        let ingress = crate::docker_ingress::DockerIngress::start(socket, &self.private_sock)
+            .expect("W4 fresh Epoch ingress");
+        self.start_gateway(
+            "gateway-w4-restarted",
+            socket,
+            &next_state.join("gateway.db"),
+            17672,
+        );
+        let sdk = self.connect_sdk(17672).await;
+        ingress
+            .finish_startup()
+            .expect("W4 successor Gateway joined startup");
+        remains.extend(self.docker_cids_for(VECTOR_NH_NAME));
+        eprintln!("S0 W4-bound: production reap, startup barrier and successor census completed");
+        (Some(sdk), remains)
+    }
+}
+
+fn w4_directories(path: &Path) -> Vec<String> {
+    fs::read_dir(path)
+        .expect("scan the physical W4 predecessor root")
+        .map(|entry| entry.expect("read a physical W4 predecessor entry"))
+        .filter(|entry| {
+            entry
+                .file_type()
+                .expect("read W4 predecessor entry type")
+                .is_dir()
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 impl Drop for S0LabEnv {
@@ -926,7 +1171,7 @@ impl Drop for S0LabEnv {
                 let p = entry.path();
                 if p.is_dir() {
                     let _ = fs::write(p.join("cgroup.kill"), b"1");
-                    let _ = fs::remove_dir(&p);
+                    remove_empty_lab_cgroups(&p);
                 }
             }
         }
@@ -937,6 +1182,17 @@ impl Drop for S0LabEnv {
             }
         }
     }
+}
+
+fn remove_empty_lab_cgroups(path: &Path) {
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_empty_lab_cgroups(&entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(path);
 }
 
 fn s6_lab_policy() -> SandboxPolicy {
@@ -1330,6 +1586,8 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
             lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
             "delayed provisioning must have zero containers before release"
         );
+        let predecessor_members = matches!(release, W4Release::PastAllowance)
+            .then(|| lab.attach_w4_epoch_members(&mut coordinator));
 
         let delete_cmd = delete_command_for(&create);
         let session_root = S6Root::new("w4-lab-delete");
@@ -1364,7 +1622,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
             (session, elapsed)
         };
         let observe = async {
-            match release {
+            let host_finished = match release {
                 W4Release::BeforeAllowance => {
                     // The shipping Stop blocks while it joins Docker mutations. Run the release
                     // timer on its own task so that join cannot delay the 30-second release.
@@ -1388,21 +1646,34 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
                             eprintln!("S0 W4-pre: no wire Stop result or Host exit after pre-allowance Create release");
                         }
                     }
+                    false
                 }
                 W4Release::PastAllowance => {
-                    tokio::select! {
-                        _ = stop_finished.notified() => {}
+                    let finished = tokio::select! {
+                        _ = stop_finished.notified() => true,
                         _ = result_observed.notified() => {
                             eprintln!("S0 W4-bound: wire Stop result arrived before the held Create release");
+                            false
                         }
                         _ = tokio::time::sleep(Duration::from_secs(125)) => {
                             eprintln!("S0 W4-bound: Host did not end result carriage at the Stop allowance");
+                            false
                         }
-                    }
+                    };
                     proxy.release_hold();
+                    finished
                 }
-            }
+            };
             tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Some(predecessor_members) = predecessor_members {
+                let census = if host_finished {
+                    lab.restart_w4_after_fence(&predecessor_members).await
+                } else {
+                    (None, lab.docker_cids_for(VECTOR_NH_NAME))
+                };
+                observations_finished.notify_one();
+                return census;
+            }
             lab.stop_named_child("coord-w4");
             lab.start_gateway(
                 "gateway-w4-restarted",
