@@ -1393,6 +1393,8 @@ pub struct EpochCoordinator {
     stopped_incarnations: BTreeMap<String, SandboxIncarnation>,
     docker_ingress: Option<crate::docker_ingress::DockerIngress>,
     source_projection: Option<crate::sandbox_stop::SourceProjection>,
+    #[cfg(test)]
+    fixture_stop_cgroup_root: Option<PathBuf>,
     worker_bootstrap_monitor: Option<WorkerBootstrapMonitor>,
     #[cfg(test)]
     collection_scan_root: PathBuf,
@@ -2449,6 +2451,8 @@ impl EpochCoordinator {
             stopped_incarnations: BTreeMap::new(),
             docker_ingress: Some(docker_ingress),
             source_projection: Some(source_projection),
+            #[cfg(test)]
+            fixture_stop_cgroup_root: None,
             worker_bootstrap_monitor: None,
             #[cfg(test)]
             collection_scan_root: PathBuf::from(crate::workspace_collect::WORKSPACE_SCAN_ROOT),
@@ -2820,6 +2824,8 @@ impl EpochCoordinator {
                         name,
                         native,
                         admitted,
+                        #[cfg(test)]
+                        self.fixture_stop_cgroup_root.as_deref(),
                     ),
                 )
                 .await
@@ -2900,6 +2906,8 @@ impl EpochCoordinator {
                     name,
                     native,
                     admitted,
+                    #[cfg(test)]
+                    self.fixture_stop_cgroup_root.as_deref(),
                 )
                 .await?
                 .prove_absent()
@@ -2987,6 +2995,7 @@ impl EpochCoordinator {
                 stopped_incarnations: BTreeMap::new(),
                 docker_ingress: None,
                 source_projection: None,
+                fixture_stop_cgroup_root: None,
                 worker_bootstrap_monitor: None,
                 collection_scan_root: root.join("scans"),
                 collection_test_sandbox: Some("sandbox-one".into()),
@@ -2999,6 +3008,38 @@ impl EpochCoordinator {
         )
     }
 
+    /// Connects the real stop and projection owners to the S0 lab's private daemon.
+    #[cfg(test)]
+    pub(crate) fn fixture_s0_docker(
+        &mut self,
+        socket: &Path,
+        gate: crate::docker_ingress::DockerIngress,
+        cgroup_root: &Path,
+    ) -> PathBuf {
+        let mount_namespace = Arc::new(
+            std::fs::File::open("/proc/self/ns/mnt")
+                .expect("S0 private mount namespace")
+                .into(),
+        );
+        fs::create_dir_all(&self.run_root).expect("S0 private Epoch runtime root");
+        let sources = self.run_root.join("sources");
+        self.source_projection = Some(
+            crate::sandbox_stop::SourceProjection::start(mount_namespace, sources.clone())
+                .expect("S0 stock read-only source parent"),
+        );
+        self.docker_ingress = Some(gate);
+        self.image_backend = DockerImageBackend::new(socket.to_owned());
+        self.persistent_volumes = PersistentVolumeStore::open_fixed(socket.to_owned())
+            .expect("S0 private retained Volume root");
+        self.fixture_stop_cgroup_root = Some(cgroup_root.to_owned());
+        sources
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_s0_docker(&self) -> bool {
+        self.fixture_stop_cgroup_root.is_some()
+    }
+
     /// Substitutes the image backend command in an isolated fixture.
     #[cfg(test)]
     pub(crate) fn fixture_image_probe(&mut self, program: PathBuf) {
@@ -3009,6 +3050,70 @@ impl EpochCoordinator {
     #[cfg(test)]
     pub(crate) fn fixture_gateway(&mut self, client: openshell_sdk::OpenShellClient) {
         self.client.fixture_client(client);
+    }
+
+    /// Stops the fixture at the real provider's admitted Create reply, before readiness.
+    #[cfg(test)]
+    pub(crate) async fn fixture_begin_pending_s0_create(
+        &mut self,
+        request: &LifecycleEffectRequest,
+        spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+    ) {
+        use crate::openshell_address::BoundAddress;
+        let name = request.sandbox_id();
+        let sources = self.source_projection.as_ref().expect("S0 source owner");
+        let projection = sources.prepare(name, mounts).expect("S0 original sources");
+        self.docker_ingress
+            .as_ref()
+            .expect("S0 Docker admission")
+            .admit(name)
+            .expect("S0 original Docker gate");
+        let native = {
+            let original = self
+                .admitted_incarnation
+                .as_ref()
+                .expect("S0 Create reservation");
+            let scope = self.incarnation_scope();
+            let mut rows = [self.incarnation_row(original)];
+            let bound = BoundAddress::from_rows(scope, &mut rows, &original.id).unwrap();
+            self.client
+                .fixture_dispatch_pending_create(
+                    &bound,
+                    request.request_id(),
+                    spec,
+                    policy,
+                    mounts,
+                    &projection,
+                )
+                .await
+                .expect("stock Create is admitted before the Docker hold releases")
+        };
+        self.admitted_incarnation.as_mut().unwrap().native_id = Some(native);
+    }
+
+    /// Transfers only the unchanged physical Epoch owners to an empty simulated stop worker.
+    #[cfg(test)]
+    pub(crate) fn fixture_move_s0_epoch_to(&mut self, replacement: &mut Self) {
+        replacement.docker_ingress = self.docker_ingress.take();
+        replacement.source_projection = self.source_projection.take();
+        replacement.fixture_stop_cgroup_root = self.fixture_stop_cgroup_root.take();
+        replacement.run_root = self.run_root.clone();
+        replacement.physical_epoch = self.physical_epoch.clone();
+        std::mem::swap(
+            &mut replacement.persistent_volumes,
+            &mut self.persistent_volumes,
+        );
+        std::mem::swap(&mut replacement.image_backend, &mut self.image_backend);
+    }
+
+    /// Counts calls at the real stock Gateway client boundary in S0.
+    #[cfg(test)]
+    pub(crate) fn fixture_track_create_dispatch(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        self.client.fixture_track_create_dispatch()
     }
 
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
@@ -3139,6 +3244,9 @@ impl EpochCoordinator {
             let mut mounts = self
                 .persistent_volumes
                 .attach(sandbox_id, request, layout)?;
+            if self.has_s0_docker() {
+                return Ok(mounts);
+            }
             // The fake Gateway has no filesystem. Project only its mount sources
             // beneath the fixed native root; keep actual attachment bytes in TMPDIR.
             for mount in &mut mounts {

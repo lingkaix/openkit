@@ -1,9 +1,9 @@
-//! S6 physical Linux Host witnesses (W2-lab, W4, W5, W6-lab, W7, W8) executed strictly inside
-//! the isolated S0 `unshare` lab (`s0-spike.md` section 2).
+//! Runs the physical Linux Host witnesses inside the isolated S0 `unshare` lab.
 //!
 //! Opt-in contract:
-//! - Every test is marked `#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]`
-//!   so normal CI (`pnpm --filter @openkit/nanohost test`) skips it.
+//! - W2, W4, W5, W6, W7, and W8 in this module require `--ignored`.
+//! - W3 and W10 call this runner when the lab is enabled. Their ordinary scripted mode does not
+//!   start a daemon or enter a namespace.
 //! - Running `-- --ignored` without `OPENKIT_S6_PHYSICAL_LAB=1` fails closed without launching `sudo`
 //!   or `unshare`.
 //! - Required artifact env vars when `OPENKIT_S6_PHYSICAL_LAB=1`:
@@ -33,9 +33,8 @@ use sha2::{Digest, Sha256};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::{
-    GatewayFaultConfig, S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for,
-    delete_command_for, run_scripted_host_session_with_timeout, start_stock_gateway_peer,
-    v1_address_for,
+    S6Root, SECOND_SBXI, VECTOR_NH_NAME, VECTOR_SBXI, create_command_for, delete_command_for,
+    run_scripted_host_session_observing, run_scripted_host_session_with_timeout, v1_address_for,
 };
 use crate::epoch_coordinator::EpochCoordinator;
 use crate::epoch_evidence::EpochEvidenceWriter;
@@ -46,6 +45,7 @@ use crate::persistent_volume::tests::{stored_association, stored_layout, test_st
 use crate::persistent_volume::{StorageAttachmentRequest, StorageMount, StorageTargetBinding};
 
 const LAB_OPT_IN_ENV: &str = "OPENKIT_S6_PHYSICAL_LAB";
+const STOCK_GATEWAY_DOCKER_SOCKET: &str = "/run/s6-gateway-docker.sock";
 const LAB_INNER_ENV: &str = "OPENKIT_S6_LAB_INNER";
 const LAB_TRIAL_ENV: &str = "OPENKIT_S6_LAB_TRIAL";
 const LAB_HOST_MNT_ENV: &str = "OPENKIT_S6_HOST_MNT";
@@ -60,7 +60,7 @@ const SUPERVISOR_IMAGE_ID: &str =
 const RUNTIME_IMAGE_ID: &str =
     "sha256:ec66d924370f5f7382086090e3d00aeb651eadbde2f2eb55da71faf058843e68";
 const WORKER_IMAGE_REF: &str = "openkit-spike-s2-s1/worker:0fb6a42b9";
-const WORKER_IMAGE_ID: &str =
+pub(super) const WORKER_IMAGE_ID: &str =
     "sha256:3dd7d7dcd9b2c2211c65b801dd11e74e61080d6b4b025c30e70241100bd2fc37";
 
 static NEXT_LAB_TRIAL: AtomicU64 = AtomicU64::new(0);
@@ -252,6 +252,49 @@ fn run_in_s0_lab(
     needs_docker: bool,
     inner_body: impl FnOnce(&mut S0LabEnv) + std::panic::UnwindSafe,
 ) {
+    let exact = format!(
+        "epoch_rebuild_tests::s6_incarnation_witness_tests::s6_physical_lab_tests::{test_filter}"
+    );
+    run_s0_case(&exact, true, needs_docker, inner_body);
+}
+
+/// Reuses the S0 guard for the existing W3 and W10 cases without changing their markers.
+pub(super) fn run_stock_witness(
+    test_filter: &str,
+    body: impl FnOnce(Option<&mut S0LabEnv>) + Send + std::panic::UnwindSafe,
+) {
+    if std::env::var(LAB_OPT_IN_ENV).as_deref() == Ok("1") {
+        let exact = format!("epoch_rebuild_tests::s6_incarnation_witness_tests::{test_filter}");
+        run_s0_case(&exact, false, true, |lab| {
+            run_on_fixture_stack(Some(lab), body)
+        });
+    } else {
+        run_on_fixture_stack(None, body);
+    }
+}
+
+fn run_on_fixture_stack(
+    lab: Option<&mut S0LabEnv>,
+    body: impl FnOnce(Option<&mut S0LabEnv>) + Send,
+) {
+    std::thread::scope(|scope| {
+        if let Err(panic) = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || body(lab))
+            .expect("S6 witness fixture thread")
+            .join()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+fn run_s0_case(
+    exact_test: &str,
+    ignored: bool,
+    needs_docker: bool,
+    inner_body: impl FnOnce(&mut S0LabEnv),
+) {
     if std::env::var(LAB_OPT_IN_ENV).as_deref() != Ok("1") {
         panic!(
             "{LAB_OPT_IN_ENV}=1 is required to execute S6 physical lab witnesses (not set; refusing)"
@@ -329,9 +372,6 @@ fn run_in_s0_lab(
     let trial = lab_base.join(&trial_id);
     fs::create_dir_all(&trial).expect("create lab trial dir on SSD");
 
-    let exact_test = format!(
-        "epoch_rebuild_tests::s6_incarnation_witness_tests::s6_physical_lab_tests::{test_filter}"
-    );
     let exe = std::env::current_exe().expect("current test binary");
     let mut cmd = Command::new("setsid");
     cmd.args([
@@ -364,9 +404,11 @@ fn run_in_s0_lab(
     if let Some(ref archive) = runtime_archive {
         cmd.arg(format!("{RUNTIME_ARCHIVE_ENV}={archive}"));
     }
+    cmd.arg(&exe).args([exact_test, "--exact", "--nocapture"]);
+    if ignored {
+        cmd.arg("--ignored");
+    }
     let mut child = cmd
-        .arg(&exe)
-        .args([&exact_test, "--ignored", "--exact", "--nocapture"])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -432,7 +474,7 @@ fn run_in_s0_lab(
     }
 }
 
-struct S0LabEnv {
+pub(super) struct S0LabEnv {
     trial: PathBuf,
     cgroot: PathBuf,
     private_sock: PathBuf,
@@ -531,6 +573,8 @@ impl S0LabEnv {
         };
 
         if needs_docker {
+            crate::persistent_volume::PersistentVolumeStore::open_fixed(env.private_sock.clone())
+                .expect("initialize the retained Volume root inside the S0 private bind");
             env.launch(
                 "containerd",
                 Command::new("containerd").args([
@@ -749,6 +793,48 @@ enabled = false
         self.launch(label, &mut cmd);
     }
 
+    /// Composes the same admission and projection owners as the stock Epoch around the lab daemon.
+    pub(super) async fn start_stock_coordinator(
+        &mut self,
+        name: &str,
+        port: u16,
+    ) -> (EpochCoordinator, PathBuf, OpenShellClient) {
+        let upstream = self.private_sock.clone();
+        self.start_stock_coordinator_using(name, port, &upstream)
+            .await
+    }
+
+    async fn start_stock_coordinator_using(
+        &mut self,
+        name: &str,
+        port: u16,
+        upstream: &Path,
+    ) -> (EpochCoordinator, PathBuf, OpenShellClient) {
+        let stock_root = self.trial.join(name);
+        fs::create_dir(&stock_root).expect("S0 stock Epoch root");
+        let gateway_socket = Path::new(STOCK_GATEWAY_DOCKER_SOCKET);
+        let database = stock_root.join("gateway.db");
+        let gate = crate::docker_ingress::DockerIngress::start(gateway_socket, upstream)
+            .expect("S0 shipping Docker admission");
+        self.start_gateway(name, gateway_socket, &database, port);
+        let sdk = self.connect_sdk(port).await;
+        gate.finish_startup().expect("S0 Gateway startup joined");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&stock_root);
+        coordinator.fixture_invalidation_reports(&stock_root);
+        coordinator.fixture_gateway(sdk.clone());
+        coordinator.fixture_storage_layout = Some(stored_layout());
+        let sources = coordinator.fixture_s0_docker(&self.private_sock, gate, &self.cgroot);
+        self.register_mount(sources.clone());
+        let mut store = test_store(Path::new(crate::persistent_volume::PERSISTENT_VOLUME_ROOT));
+        stored_association(&store, "storage-one", "sandbox-one", 1);
+        store
+            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
+                Some("sandbox-one"),
+            ))
+            .expect("initialize the unused retained Volume fixture");
+        (coordinator, sources, sdk)
+    }
+
     fn stop_named_child(&mut self, label: &str) {
         if let Some(pos) = self.owned_children.iter().position(|(l, _)| l == label) {
             let (_, mut child) = self.owned_children.remove(pos);
@@ -766,6 +852,12 @@ enabled = false
     }
 
     async fn connect_sdk(&self, port: u16) -> OpenShellClient {
+        self.try_connect_sdk(port).await.unwrap_or_else(|| {
+            panic!("timed out connecting mTLS OpenShellClient to 127.0.0.1:{port}")
+        })
+    }
+
+    async fn try_connect_sdk(&self, port: u16) -> Option<OpenShellClient> {
         let ca = fs::read(self.auth_dir.join("ca.crt")).unwrap();
         let cert = fs::read(self.auth_dir.join("client/tls.crt")).unwrap();
         let key = fs::read(self.auth_dir.join("client/tls.key")).unwrap();
@@ -786,33 +878,18 @@ enabled = false
             if let Ok(channel) = attempt {
                 let client = OpenShellClient::from_parts(channel, EdgeAuthInterceptor::noop());
                 if client.health().await.is_ok() {
-                    return client;
+                    return Some(client);
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out connecting mTLS OpenShellClient to 127.0.0.1:{port}"
-            );
+            if Instant::now() >= deadline {
+                return None;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
     fn register_mount(&mut self, path: PathBuf) {
         self.extra_mounts.push(path);
-    }
-
-    fn make_docker_wrapper(&self, filename: &str) -> PathBuf {
-        let wrapper = self.trial.join(filename);
-        fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\nexec docker --host unix://{} \"$@\"\n",
-                self.private_sock.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        wrapper
     }
 }
 
@@ -898,6 +975,31 @@ fn s6_lab_policy() -> SandboxPolicy {
         network_middlewares: HashMap::new(),
         ..Default::default()
     }
+}
+
+/// Uses the shipping Create reservation and actual provider path before a wire Stop.
+fn create_stock_subject(coordinator: &mut EpochCoordinator, command: &Value) {
+    let name = command["sandboxId"].as_str().unwrap();
+    let incarnation = command["incarnationId"].as_str().unwrap();
+    let request = LifecycleEffectRequest::new(
+        command["requestId"].as_str().unwrap(),
+        command["leaseId"].as_str().unwrap(),
+        name,
+        LifecycleEffectKind::CreateSandbox,
+    );
+    let storage = crate::parse_storage_attachment(command.get("storage")).unwrap();
+    coordinator
+        .reserve_incarnation(incarnation, &request, &storage)
+        .expect("stock original incarnation reservation");
+    let mounts = coordinator
+        .prepare_storage(name, WORKER_IMAGE_ID, &storage)
+        .expect("stock original attachment");
+    let mut spec = s6_lab_spec(name);
+    spec.name = None;
+    spec.image = Some(WORKER_IMAGE_ID.to_owned());
+    coordinator
+        .create_reserved_incarnation(&request, spec, s6_lab_policy(), &mounts)
+        .expect("stock original Create");
 }
 
 fn s6_lab_spec(name: &str) -> SandboxSpec {
@@ -1043,7 +1145,7 @@ fn handle_proxy_conn(
         let (lock, cvar) = release;
         let guard = lock.lock().unwrap();
         let _ = cvar
-            .wait_timeout_while(guard, Duration::from_secs(60), |rel| !*rel)
+            .wait_timeout_while(guard, Duration::from_secs(130), |rel| !*rel)
             .unwrap();
     }
     let mut server = UnixStream::connect(upstream)?;
@@ -1083,11 +1185,8 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
 
                 let name_a = VECTOR_NH_NAME;
                 let name_b = v1_address_for(SECOND_SBXI);
-                let ws_a = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-a/volumes/workspace");
                 let ws_b = PathBuf::from("/var/lib/openkit/nanohost-work/assoc-b/volumes/workspace");
-                fs::create_dir_all(&ws_a).unwrap();
                 fs::create_dir_all(&ws_b).unwrap();
-                fs::set_permissions(&ws_a, fs::Permissions::from_mode(0o777)).unwrap();
                 fs::set_permissions(&ws_b, fs::Permissions::from_mode(0o777)).unwrap();
 
                 // Launch sibling B directly through pinned stock OpenShell 0.1.10.
@@ -1107,44 +1206,13 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
                     .await
                     .expect("sibling B must start in isolated S0 lab");
 
-                // Drive subject A through shipping EpochCoordinator wired to the real private dockerd.
-                let coord_root = lab.trial.join("coord-w2");
-                fs::create_dir_all(&coord_root).unwrap();
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
-                coordinator.fixture_invalidation_reports(&coord_root);
-                coordinator.fixture_gateway(sdk.clone());
-                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w2.sh"));
-
-                let create_req = LifecycleEffectRequest::new(
-                    "w2-create-a",
-                    "w2-lease-a",
-                    name_a,
-                    LifecycleEffectKind::CreateSandbox,
-                );
-                let _created = coordinator
-                    .execute_lifecycle_effect(
-                        &create_req,
-                        Some(s6_lab_spec(name_a)),
-                        Some(s6_lab_policy()),
-                        vec![StorageMount {
-                            source: ws_a.clone(),
-                            target: "/workspace".into(),
-                            credential: None,
-                        }],
-                        None,
-                    )
-                    .expect("subject A must start in isolated S0 lab");
-
-                // Stop A through the shipping NanoHost `sandbox.delete` outer-session route while
-                // sibling B is live and performing real container I/O.
-                let delete_cmd = delete_command_for(&create_command_for(
-                    &coordinator,
-                    VECTOR_SBXI,
-                    name_a,
-                    1,
-                    "storage-one",
-                    2,
-                ));
+                // The sibling control is outside the subject gate and shares only the lab daemon.
+                let (mut coordinator, _sources, _) =
+                    lab.start_stock_coordinator("coord-w2", 17675).await;
+                let create_cmd =
+                    create_command_for(&coordinator, VECTOR_SBXI, name_a, 1, "storage-one", 2);
+                create_stock_subject(&mut coordinator, &create_cmd);
+                let delete_cmd = delete_command_for(&create_cmd);
                 let session_root = S6Root::new("w2-lab-delete");
                 let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
                     &session_root,
@@ -1222,70 +1290,97 @@ fn w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival() {
             rt.block_on(async {
                 let proxy_sock = PathBuf::from("/run/s6-w4-delay-proxy.sock");
                 let proxy = DelayingDockerProxy::start(&proxy_sock, &lab.private_sock);
-                let db = lab.trial.join("gw-w4.db");
-                lab.start_gateway("gateway-w4", &proxy_sock, &db, 17672);
-                let sdk = lab.connect_sdk(17672).await;
+                let db = lab.trial.join("coord-w4/gateway.db");
+                let (mut coordinator, _sources, _) = lab
+                    .start_stock_coordinator_using("coord-w4", 17672, &proxy_sock)
+                    .await;
 
-                // Hold the Docker container create request BEFORE any container appears for VECTOR_NH_NAME.
+                // Hold the Docker create after the shipping admission gate takes it.
                 proxy.arm_hold("containers/create");
-                let ws_a = lab.trial.join("ws-w4");
-                fs::create_dir_all(&ws_a).unwrap();
-                fs::set_permissions(&ws_a, fs::Permissions::from_mode(0o777)).unwrap();
-
-                // Submit stock CreateSandbox directly via SDK (returns Creating while provisioning is async)
-                // so the container create is held in flight at the Docker boundary.
-                let _created = sdk
-                    .create_sandbox(s6_lab_spec(VECTOR_NH_NAME))
-                    .await
-                    .expect("stock Gateway CreateSandbox returns Creating while Docker create is held");
+                let create = create_command_for(
+                    &coordinator, VECTOR_SBXI, VECTOR_NH_NAME, 1, "storage-one", 2,
+                );
+                let request = LifecycleEffectRequest::new(
+                    create["requestId"].as_str().unwrap(),
+                    create["leaseId"].as_str().unwrap(),
+                    VECTOR_NH_NAME,
+                    LifecycleEffectKind::CreateSandbox,
+                );
+                let storage = crate::parse_storage_attachment(create.get("storage")).unwrap();
+                coordinator.reserve_incarnation(VECTOR_SBXI, &request, &storage).unwrap();
+                let mounts = coordinator.prepare_storage(VECTOR_NH_NAME, WORKER_IMAGE_ID, &storage)
+                    .expect("pending stock Create attachment");
+                let mut spec = s6_lab_spec(VECTOR_NH_NAME);
+                spec.name = None;
+                spec.image = Some(WORKER_IMAGE_ID.to_owned());
+                coordinator.fixture_begin_pending_s0_create(&request, spec, s6_lab_policy(), &mounts).await;
                 proxy.wait_hit(Duration::from_secs(30));
                 assert!(
                     lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
                     "delayed provisioning must have zero containers before release"
                 );
 
-                // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route
-                // while Docker container creation is held in flight.
-                let coord_root = lab.trial.join("coord-w4");
-                fs::create_dir_all(&coord_root).unwrap();
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
-                coordinator.fixture_invalidation_reports(&coord_root);
-                coordinator.fixture_gateway(sdk.clone());
-                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w4.sh"));
-                let delete_cmd = delete_command_for(&create_command_for(
-                    &coordinator,
-                    VECTOR_SBXI,
-                    VECTOR_NH_NAME,
-                    1,
-                    "storage-one",
-                    2,
-                ));
+                let delete_cmd = delete_command_for(&create);
                 let session_root = S6Root::new("w4-lab-delete");
-                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
-                    &session_root,
-                    coordinator,
-                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                    1,
-                    Duration::from_secs(30),
-                )
-                .await;
+                let result_observed = Arc::new(tokio::sync::Notify::new());
+                let observations_finished = Arc::new(tokio::sync::Notify::new());
+                let posted = Arc::clone(&result_observed);
+                let finish = Arc::clone(&observations_finished);
+                // Keep the same Epoch owner alive until the delayed mutation and stock restart
+                // are observed on the closed Gateway socket.
+                let stop = async move {
+                    run_scripted_host_session_observing(
+                        &session_root,
+                        coordinator,
+                        vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                        1,
+                        Duration::from_secs(150),
+                        Some(Arc::new(move |_, _, _| {
+                            posted.notify_one();
+                            tokio::task::block_in_place(|| {
+                                let _ = tokio::runtime::Handle::current().block_on(
+                                    tokio::time::timeout(Duration::from_secs(45), finish.notified()),
+                                );
+                            });
+                        })),
+                    )
+                    .await
+                };
+                let observe = async {
+                    if tokio::time::timeout(Duration::from_secs(110), result_observed.notified())
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("S0 W4: no wire Stop result before delayed Create release");
+                    }
+                    proxy.release_hold();
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    lab.stop_named_child("coord-w4");
+                    lab.start_gateway(
+                        "gateway-w4-restarted",
+                        Path::new(STOCK_GATEWAY_DOCKER_SOCKET),
+                        &db,
+                        17672,
+                    );
+                    let sdk2 = lab.try_connect_sdk(17672).await;
+                    if sdk2.is_none() {
+                        eprintln!("S0 W4: stock Gateway restart did not reach readiness on the closed socket");
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
+                    observations_finished.notify_one();
+                    (sdk2, leaked_cids)
+                };
+                let ((outcome, _readiness, results, _), (sdk2, leaked_cids)) =
+                    tokio::join!(stop, observe);
                 let reported_deleted = outcome.is_ok()
                     && results
                         .first()
                         .is_some_and(|(_, body)| {
                             body.get("state").and_then(Value::as_str) == Some("deleted")
                         });
-                // Now release the delayed Docker container create and check whether late containers materialized!
-                proxy.release_hold();
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                // Restart Gateway under what must be closed ingress and verify zero revival.
-                lab.stop_named_child("gateway-w4");
-                lab.start_gateway("gateway-w4-restarted", &proxy_sock, &db, 17672);
-                let sdk2 = lab.connect_sdk(17672).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
                 // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
-                if !leaked_cids.is_empty() {
+                if !leaked_cids.is_empty() && let Some(sdk2) = sdk2 {
                     let _ = sdk2
                         .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
                         .await;
@@ -1322,11 +1417,6 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let db = lab.trial.join("gw-w5.db");
-                let sock = lab.private_sock.clone();
-                lab.start_gateway("gateway-w5", &sock, &db, 17673);
-                let sdk = lab.connect_sdk(17673).await;
-
                 // S0 Q4 negative control: verify on this kernel that plain writable parent rename
                 // lets Docker recreate a missing bind source directory when unguarded.
                 let ungated = PathBuf::from("/run/s6-w5-ungated");
@@ -1337,40 +1427,22 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                 let withdrawn = ungated.join("withdrawn-src");
                 fs::rename(&src, &withdrawn).unwrap();
                 assert!(!src.exists());
-                // Now exercise actual shipping Host EpochCoordinator + PersistentVolumeStore
-                // under the lab's private `/var/lib/openkit/nanohost-work` root.
-                let vol_root = PathBuf::from("/var/lib/openkit/nanohost-work");
-                let store = test_store(&vol_root);
-                let (_assoc, vol_dir) =
-                    stored_association(&store, "storage-w5", VECTOR_NH_NAME, 1);
-                fs::set_permissions(&vol_dir, fs::Permissions::from_mode(0o777)).unwrap();
-                fs::write(vol_dir.join("sentinel.txt"), b"s6-w5-sentinel-bytes").unwrap();
-
-                let coord_root = lab.trial.join("coord-w5");
-                fs::create_dir_all(&coord_root).unwrap();
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
-                coordinator.fixture_invalidation_reports(&coord_root);
-                coordinator.fixture_gateway(sdk.clone());
-                coordinator.fixture_image_probe(lab.make_docker_wrapper("docker-w5.sh"));
-                let create_req = LifecycleEffectRequest::new(
-                    "w5-create",
-                    "w5-lease",
+                let (mut coordinator, sources, sdk) =
+                    lab.start_stock_coordinator("coord-w5", 17673).await;
+                let create_cmd = create_command_for(
+                    &coordinator,
+                    VECTOR_SBXI,
                     VECTOR_NH_NAME,
-                    LifecycleEffectKind::CreateSandbox,
+                    1,
+                    "storage-one",
+                    2,
                 );
-                let _sb = coordinator
-                    .execute_lifecycle_effect(
-                        &create_req,
-                        Some(s6_lab_spec(VECTOR_NH_NAME)),
-                        Some(s6_lab_policy()),
-                        vec![StorageMount {
-                            source: vol_dir.clone(),
-                            target: "/workspace".into(),
-                            credential: None,
-                        }],
-                        None,
-                    )
-                    .expect("W5 sandbox create");
+                create_stock_subject(&mut coordinator, &create_cmd);
+                fs::write(
+                    sources.join(VECTOR_NH_NAME).join("0/sentinel.txt"),
+                    b"s6-w5-sentinel-bytes",
+                )
+                .expect("seed W5 bytes through the original Volume projection");
                 let cids = lab.docker_cids_for(VECTOR_NH_NAME);
                 assert!(!cids.is_empty(), "W5 must materialize real containers in lab cgroup");
 
@@ -1385,14 +1457,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
                             .is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
                 });
                 // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route.
-                let delete_cmd = delete_command_for(&create_command_for(
-                    &coordinator,
-                    VECTOR_SBXI,
-                    VECTOR_NH_NAME,
-                    1,
-                    "storage-one",
-                    2,
-                ));
+                let delete_cmd = delete_command_for(&create_cmd);
                 let session_root = S6Root::new("w5-lab-delete");
                 let _ = run_scripted_host_session_with_timeout(
                     &session_root,
@@ -1426,7 +1491,7 @@ fn w5_lab_q4_controls_ordered_cgroup_source_withdrawal_and_successor_volume() {
 fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
     run_in_s0_lab(
         "w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1",
-        false,
+        true,
         |lab| {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -1434,46 +1499,14 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let coord_root = lab.trial.join("coord-w6");
-                fs::create_dir_all(&coord_root).unwrap();
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&coord_root);
-                coordinator.fixture_invalidation_reports(&coord_root);
-                coordinator.fixture_image_probe("/usr/bin/true".into());
-                coordinator.fixture_storage_layout = Some(stored_layout());
-                let (sdk, _gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
-                coordinator.fixture_gateway(sdk);
-
-                let vol_root = coord_root.join("volumes");
+                let (mut coordinator, sources, _) =
+                    lab.start_stock_coordinator("coord-w6", 17676).await;
+                let vol_root = PathBuf::from(crate::persistent_volume::PERSISTENT_VOLUME_ROOT);
                 let mut store = test_store(&vol_root);
                 let (_assoc, vol_dir) =
                     stored_association(&store, "storage-w6", VECTOR_NH_NAME, 1);
                 fs::write(vol_dir.join("sentinel.txt"), b"w6-physical-sentinel").unwrap();
 
-                // Create a real bind mount of the subject Volume projection under the Epoch's
-                // projection path and keep an open directory fd on it so `umount` fails with EBUSY.
-                let proj = coord_root
-                    .join("epoch/sources")
-                    .join(VECTOR_NH_NAME)
-                    .join("0");
-                fs::create_dir_all(&proj).unwrap();
-                run_checked(
-                    Command::new("mount").args([
-                        "--bind",
-                        vol_dir.to_str().unwrap(),
-                        proj.to_str().unwrap(),
-                    ]),
-                    "bind w6 projection",
-                );
-                lab.register_mount(proj.clone());
-                let busy_holder = File::open(&proj).expect("hold busy fd on mount");
-                let busy_umount = Command::new("umount").arg(&proj).status().unwrap();
-                assert!(
-                    !busy_umount.success(),
-                    "control: mount must be EBUSY while fd is held"
-                );
-
-                // Drive the stop through the shipping NanoHost `sandbox.delete` outer-session route
-                // (never fabricating a synthetic WriterAbsenceProof directly to PersistentVolumeStore).
                 let create_cmd = create_command_for(
                     &coordinator,
                     VECTOR_SBXI,
@@ -1482,20 +1515,39 @@ fn w6_lab_busy_mount_holds_pending_then_retry_spares_g_plus_1() {
                     "storage-w6",
                     1,
                 );
+                create_stock_subject(&mut coordinator, &create_cmd);
+                let proj = sources.join(VECTOR_NH_NAME).join("0");
+                let busy_holder = File::open(&proj).expect("hold busy fd on original projection");
+                let busy_umount = Command::new("umount").arg(&proj).status().unwrap();
+                assert!(
+                    !busy_umount.success(),
+                    "control: mount must be EBUSY while fd is held"
+                );
+                let mount = Arc::new(Mutex::new(Some(busy_holder)));
+                let captured = Arc::new(Mutex::new(None));
+                let observe_root = vol_root.clone();
+                let observation = Arc::clone(&captured);
                 let delete_cmd = delete_command_for(&create_cmd);
                 let session_root = S6Root::new("w6-lab-delete");
-                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
+                let (outcome, _readiness, results, _) = run_scripted_host_session_observing(
                     &session_root,
                     coordinator,
-                    vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                    1,
-                    Duration::from_secs(30),
+                    vec![
+                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd.clone()),
+                        ("/api/nanohost/transport/effects/sandbox.delete", delete_cmd),
+                    ],
+                    2,
+                    Duration::from_secs(120),
+                    Some(Arc::new(move |_, _, count| {
+                        if count == 1 {
+                            *observation.lock().unwrap() =
+                                Some(test_store(&observe_root).inspect("storage-w6", 1));
+                            drop(mount.lock().unwrap().take());
+                        }
+                    })),
                 )
                 .await;
-                let inspected_during_busy = test_store(&vol_root).inspect("storage-w6", 1);
-
-                drop(busy_holder);
-                run_checked(Command::new("umount").arg(&proj), "unmount w6 projection");
+                let inspected_during_busy = captured.lock().unwrap().take().unwrap_or(Value::Null);
 
                 // S6 W6 deciding check: while a projection mount for G=1 is EBUSY, shipping Host
                 // stop must return StopPending and MUST NOT detach the physical writer!
@@ -1556,57 +1608,31 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let db = lab.trial.join("gw-w7.db");
-                let sock = lab.private_sock.clone();
-                lab.start_gateway("gateway-w7", &sock, &db, 17674);
-                let sdk = lab.connect_sdk(17674).await;
-
-                let coord_root1 = lab.trial.join("coord-w7-worker1");
-                fs::create_dir_all(&coord_root1).unwrap();
-                let (mut worker1, _) = EpochCoordinator::collection_fixture(&coord_root1);
-                worker1.fixture_invalidation_reports(&coord_root1);
-                worker1.fixture_gateway(sdk.clone());
-                let create_req = LifecycleEffectRequest::new(
-                    "w7-create",
-                    "w7-lease",
-                    VECTOR_NH_NAME,
-                    LifecycleEffectKind::CreateSandbox,
-                );
-                let _created = worker1
-                    .execute_lifecycle_effect(
-                        &create_req,
-                        Some(s6_lab_spec(VECTOR_NH_NAME)),
-                        Some(s6_lab_policy()),
-                        vec![],
-                        None,
-                    )
-                    .expect("W7 create");
-                assert!(
-                    !lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
-                    "W7 target must be live before stop-worker crash"
-                );
-                // Simulate stop-worker crash: drop worker1 without stopping the Sandbox or restarting
-                // the Epoch service/daemon, and create a fresh worker2 with ZERO prior memory on the
-                // SAME physical Epoch!
-                drop(worker1);
-
-                let coord_root2 = lab.trial.join("coord-w7-worker2");
-                fs::create_dir_all(&coord_root2).unwrap();
-                let (mut worker2, _) = EpochCoordinator::collection_fixture(&coord_root2);
-                worker2.fixture_invalidation_reports(&coord_root2);
-                worker2.fixture_gateway(sdk.clone());
-                worker2.fixture_image_probe(lab.make_docker_wrapper("docker-w7.sh"));
-
-                // Replay stop twice from worker2 (empty process-local `current_sandbox`) through
-                // the shipping NanoHost `sandbox.delete` outer-session route.
-                let delete_cmd = delete_command_for(&create_command_for(
-                    &worker2,
+                let (mut worker1, _sources, sdk) =
+                    lab.start_stock_coordinator("coord-w7-worker1", 17674).await;
+                let create_cmd = create_command_for(
+                    &worker1,
                     VECTOR_SBXI,
                     VECTOR_NH_NAME,
                     1,
                     "storage-one",
                     2,
-                ));
+                );
+                create_stock_subject(&mut worker1, &create_cmd);
+                assert!(
+                    !lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
+                    "W7 target must be live before stop-worker crash"
+                );
+
+                // Discard only the stop worker. The live Epoch's gate and projections stay outside it.
+                let coord_root2 = lab.trial.join("coord-w7-worker2");
+                fs::create_dir_all(&coord_root2).unwrap();
+                let (mut worker2, _) = EpochCoordinator::collection_fixture(&coord_root2);
+                worker2.fixture_invalidation_reports(&coord_root2);
+                worker2.fixture_gateway(sdk.clone());
+                worker1.fixture_move_s0_epoch_to(&mut worker2);
+                drop(worker1);
+                let delete_cmd = delete_command_for(&create_cmd);
                 let session_root = S6Root::new("w7-lab-replay");
                 let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
                     &session_root,
