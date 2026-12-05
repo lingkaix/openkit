@@ -344,6 +344,12 @@ export interface RuntimeConfigManager {
   bindNativePolicyPublication(coreDb: CoreDb): Promise<void>;
   /** Publishes a committed Workspace creation or name edit without activating other saved inputs. */
   publishWorkspaceConfiguration(workspaceId: string, name: string): Promise<void>;
+  /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
+  publishWorkspaceSourceCatalog(
+    workspaceId: string,
+    catalog: WorkspaceDataSourceCatalog,
+    validate: () => void
+  ): Promise<void>;
   /** Validates and replaces only a restored target while its exact recovery freeze remains closed. */
   reloadRecoveredWorkspace(
     workspaceId: string,
@@ -833,6 +839,32 @@ export function createRuntimeConfigManager(
           ),
           diagnostics: [...current.diagnostics, ...diagnostics],
         })
+      );
+    },
+    publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      while (installation) await installation;
+      validate();
+      const dataRoot = requireDataRoot(options.dataRoot);
+      await installSnapshot(
+        createRuntimeConfigSnapshot({
+          ...current,
+          dataRoot,
+          version: current.version + 1,
+          loadedAt: new Date().toISOString(),
+          workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+            current.workspaceDataSourceCatalogs,
+            [
+              {
+                workspaceId,
+                catalog,
+                path: join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
+              },
+            ],
+            workspaceId
+          ),
+        }),
+        validate
       );
     },
     getDataRoot: () => options.dataRoot,

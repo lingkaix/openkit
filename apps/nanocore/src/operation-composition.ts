@@ -90,6 +90,7 @@ import { checkVaultGrantCommandIntent } from './vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from './vault/vault-operation-implementations.js';
 import type { VaultUnlockState } from './vault/vault-unlock-state.js';
 import { createWorkerEnvironmentOperationImplementations } from './worker-environments/worker-environment-operation-implementations.js';
+import { createWorkspaceRepositoryOperations } from './workspace/repository-supply.js';
 import { createWorkspaceDeletionOperationImplementations } from './workspace-deletion-operations.js';
 import { createWorkspaceOperationImplementations } from './workspace-operation-implementations.js';
 import { createWorkspaceSharingOperationImplementations } from './workspace-sharing-operations.js';
@@ -252,6 +253,8 @@ export interface OperationInvocationDependencies {
 /** Supplies only executable bindings, with no repeated declarative contract facts. */
 export function createOperationImplementations(dependencies: OperationInvocationDependencies) {
   const snapshot = createWorkspaceSnapshotOperationImplementations(dependencies);
+  const workspace = createWorkspaceOperationImplementations(dependencies);
+  const repository = createWorkspaceRepositoryOperations(dependencies);
   const credentialOwners = {
     coreDb: dependencies.coreDb,
     mode: dependencies.mode ?? 'local',
@@ -334,7 +337,15 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createRemainingKernelOperationImplementations(dependencies),
     createLightAppDefinitionOperationImplementations(dependencies),
     createGenerativeUiOperationImplementations(dependencies),
-    createWorkspaceOperationImplementations(dependencies),
+    {
+      ...workspace,
+      'workspace.read': (...[input, context]: Parameters<(typeof workspace)['workspace.read']>) => {
+        const view = workspace['workspace.read'](input, context);
+        const repositorySupply = repository.read(input.workspaceId, context);
+        return repositorySupply === undefined ? view : { ...view, repositorySupply };
+      },
+    },
+    repository.operations,
     createResourcePolicyOperationImplementations(dependencies),
     createWorkspaceTransferOperationImplementations(dependencies),
     createWorkspaceSharingOperationImplementations(dependencies),

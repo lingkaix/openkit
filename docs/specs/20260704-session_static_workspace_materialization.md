@@ -186,7 +186,7 @@ The control plane MAY announce materialization and collection readiness, but lar
 
 ### Source Kind Mapping
 
-Endpoint-bearing sources in this table are resolved through workspace data source catalog references per `docs/specs/20260704-workspace_data_source_catalog.md`; the manifest carries a `sourceRef` plus narrowing, and the catalog entry supplies the locator, access class, sensitivity, and vault grant reference. Source ids flow into materialization lineage.
+Endpoint-bearing sources in this table are resolved through workspace data source catalog references per `docs/specs/20260704-workspace_data_source_catalog.md`; the manifest carries a `sourceRef` plus narrowing, or a generic Worker uses the [Workspace repository attachment](20260704-workspace_data_source_catalog.md#workspace-repository-supply). The catalog entry supplies the locator, access class, sensitivity, and vault grant reference. Source ids flow into materialization lineage.
 
 | Authored input | Source kind | Default slot | First strategy |
 | --- | --- | --- | --- |

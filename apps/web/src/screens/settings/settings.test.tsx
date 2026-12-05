@@ -2089,6 +2089,46 @@ describe('General settings (board 10)', () => {
     );
   });
 
+  it('attaches and refreshes a public repository using the Workspace revision', async () => {
+    const user = userEvent.setup();
+    const url = 'https://github.com/example/project.git';
+    const configured = { state: 'configured', url, revision: 'exact-revision', active: true };
+    const readWorkspace = vi
+      .fn()
+      .mockResolvedValueOnce({ ...WORKSPACE, repositorySupply: { state: 'empty', revision: null } })
+      .mockResolvedValue({ ...WORKSPACE, repositorySupply: configured });
+    const supply = vi.fn().mockResolvedValue(configured);
+    const client = makeClient({
+      core: {},
+      operations: { 'workspace.read': readWorkspace, 'workspace.repository-supply': supply },
+    });
+    renderApp('/workspace', client);
+
+    await user.type(await screen.findByLabelText('Repository URL'), url);
+    await user.type(screen.getByLabelText('Branch'), 'main');
+    await user.click(screen.getByRole('button', { name: 'Attach repository' }));
+    await waitFor(() =>
+      expect(supply).toHaveBeenCalledWith({
+        workspaceId: WORKSPACE.id,
+        url,
+        branch: 'main',
+        expectedRevision: null,
+      })
+    );
+    expect(await screen.findByText('Repository attached.')).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(configured.revision);
+    await user.click(screen.getByRole('button', { name: 'Refresh repository' }));
+    await waitFor(() =>
+      expect(supply).toHaveBeenLastCalledWith({
+        workspaceId: WORKSPACE.id,
+        url,
+        branch: 'main',
+        expectedRevision: configured.revision,
+      })
+    );
+    expect(client.operations['runtime.file-list']).not.toHaveBeenCalled();
+  });
+
   it('shows a skeleton while workspace settings load', async () => {
     const client = makeClient({
       core: {},

@@ -231,7 +231,8 @@
         "apps/nanocore/src/storage/schema/work-product.ts",
         "apps/nanocore/src/storage/schema/goals.ts",
         "apps/nanocore/src/storage/schema/worker-turn-checkpoints.ts",
-        "apps/nanocore/src/lib/store.ts"
+        "apps/nanocore/src/lib/store.ts",
+        "apps/nanocore/src/workspace/repository-source.ts"
       ],
       "publicEntryPoints": [
         {
@@ -311,6 +312,12 @@
           "kind": "class",
           "path": "apps/nanocore/src/storage/admin-recovery-codecs.ts",
           "line": 15
+        },
+        {
+          "name": "publicWorkspaceRepositoryUrl",
+          "kind": "function",
+          "path": "apps/nanocore/src/workspace/repository-source.ts",
+          "line": 12
         }
       ]
     },
@@ -975,7 +982,9 @@
         "apps/nanocore/src/skill-candidate-artifact.ts",
         "apps/nanocore/src/telemetry-local-exporter.ts",
         "apps/nanocore/src/telemetry.ts",
-        "apps/nanocore/src/worker-mcp-routes.ts"
+        "apps/nanocore/src/worker-mcp-routes.ts",
+        "apps/nanocore/src/workspace/repository-ref.ts",
+        "apps/nanocore/src/workspace/repository-supply.ts"
       ],
       "ownedObjects": [],
       "publicEntryPoints": [
@@ -1074,6 +1083,18 @@
           "kind": "function",
           "path": "apps/nanocore/src/context/worker-context-package.ts",
           "line": 2900
+        },
+        {
+          "name": "RuntimeConfigFileService",
+          "kind": "class",
+          "path": "apps/nanocore/src/config/runtime-config-files.ts",
+          "line": 197
+        },
+        {
+          "name": "parseJsoncObject",
+          "kind": "function",
+          "path": "apps/nanocore/src/config/jsonc.ts",
+          "line": 13
         }
       ]
     },

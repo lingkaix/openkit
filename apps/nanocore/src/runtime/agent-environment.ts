@@ -75,6 +75,11 @@ import type { VaultReferenceRecord } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import type { CreateVaultInjectionReceiptInput } from '../vault-injection-receipts.js';
+import {
+  isSuppliedWorkspaceRepositoryRoot,
+  workspaceRepositoryRootId,
+  workspaceRepositorySource,
+} from '../workspace/repository-source.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import {
   isSchedulerExecutionBusyRefusal,
@@ -1249,6 +1254,14 @@ function workspaceInputSource(
     });
     const live = resolveWorkspaceDataSourceReference({ ...request, catalog: currentCatalog });
     locator = requireCredentialFreeHttpsGitLocator(resolved.locator);
+    if (
+      !authored &&
+      isSuppliedWorkspaceRepositoryRoot(root) &&
+      (workspaceRepositorySource(input.workspaceDataSourceCatalog)?.id !== sourceRef ||
+        workspaceRepositoryRootId(resolved.catalogEntryDigest) !== root.id)
+    ) {
+      throw new Error('The attached repository changed after this Turn was queued.');
+    }
     if (
       live.catalogEntryDigest !== resolved.catalogEntryDigest ||
       resolved.sourceKind !== 'git' ||

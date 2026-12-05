@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import {
   type RuntimeConfigFileDeleteRequest,
@@ -79,7 +80,13 @@ import { unknownConfigKeyMessage, unknownConfigKeys } from './unknown-config-key
 
 const CONFIG_ROOT = 'config';
 const VALID_FILE_NAME = /^[A-Za-z0-9._-]+$/;
-const DATA_SOURCE_AUTHORITY_FIELDS = ['kind', 'access', 'sensitivity', 'vaultGrantRef'] as const;
+const DATA_SOURCE_AUTHORITY_FIELDS = [
+  'kind',
+  'access',
+  'sensitivity',
+  'vaultGrantRef',
+  'locator',
+] as const;
 
 /** Reports restart requirements attributable to the authored candidate and its approval identity. */
 export function runtimeConfigCandidateRequiresRestart(plan: RuntimeConfigReloadPlan): boolean {
@@ -1089,7 +1096,15 @@ export class RuntimeConfigFileService {
         previousContent,
         nextContent
       )) {
-        await this.onDataSourceAuthorityChange(change);
+        try {
+          await this.onDataSourceAuthorityChange(change);
+        } catch {
+          throw new RuntimeConfigFileServiceError(
+            'config_file_saved_audit_unknown',
+            'The source catalog was saved. Inspect its Audit before applying it.',
+            503
+          );
+        }
       }
     }
   }
@@ -1987,7 +2002,7 @@ function dataSourceAuthorityChanges(
     const previousSource = previousSources.get(sourceId) ?? null;
     const nextSource = nextSources.get(sourceId) ?? null;
     const fields = DATA_SOURCE_AUTHORITY_FIELDS.filter(
-      (field) => (previousSource?.[field] ?? null) !== (nextSource?.[field] ?? null)
+      (field) => !isDeepStrictEqual(previousSource?.[field] ?? null, nextSource?.[field] ?? null)
     );
 
     return fields.length > 0 ? [{ workspaceId, sourceId, fields: [...fields] }] : [];

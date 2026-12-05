@@ -287,6 +287,12 @@ The following rows describe predecessor Security readers, physical homes and fix
 
 Containment introduces no new retained credential kind, sensor shape, action queue, run status or actuator enum. Its exact restrictions and evidence use existing Policy, Identity, Vault, Audit, command and EvidenceBundle fields and lifecycle. Route-group owner/switch mapping is source-authored operation metadata; deployed denies remain in ordinary Server Policy. Beyond the accepted nullable Token issuer link and co-located closed Integration selection above, the additional retained values are only `rss` in the existing feed kind, `quarantine` in Policy `lifetime.anchor.kind`, `containment` in the existing Server journal definition field, system Actor id and action `security.containment` with enforcement point `security.containment@admit` in Core PermissionDecision/Audit/journal records, and `route-group-switch` / `context-preset` in the existing Policy `container.kind` (the latter's three fixed ids activate only narrowing templates). Unknown required meanings fail closed. Qualification must prove existing-family representability before writing; another shape requires an accepted owner amendment.
 
+### Workspace Repository Supply
+
+| Family | Address | Owner | Classification | Version Marker | Reader And Writer | Witnesses | Limits |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Workspace repository supply | App API `workspace.repository-supply` and optional `workspace.read.repositorySupply`; `W/config/data-sources.jsonc`; existing remote Git Workspace root ID | S/20260704-workspace_data_source_catalog.md#workspace-repository-supply | release-coupled wire; canonical source catalog and pinned root lineage | existing schemaVersion 1, `extensions["openkit.workspace-repository"] = 1`, bound root ID `workspace-repository-<catalog entry digest hex>` | The Workspace configuration owner saves the existing catalog. Dispatch joins the exact captured root and commit to its current marked entry before Worker materialization. No new record, migration, or secondary authority. | C/workspace/repository-supply.test.ts; C/runtime/turn-workspace-context.test.ts | Existing authored manifest references retain precedence. |
+
 ## Recovery Boundary
 
 After the v0.2.0 baseline, retained format changes follow their owner and [Contract Evolution](../core/contract-evolution.md#retained-data-continuity). Before admitting a restored root, verify the supported owner ledgers and the Core baseline identity. Restore a predecessor archive and image as a matched pair.

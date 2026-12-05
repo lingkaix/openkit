@@ -13,6 +13,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { disposeTestStore } from '../test-support/store.js';
+import { workspaceSourceRefsFromAgentManifest } from './orchestrator.js';
 import { materializeWorkspaceRootsForTurn } from './turn-workspace-context.js';
 import { workerStorageDefaultWorkSlotRef } from './worker-storage-bindings.js';
 
@@ -230,6 +231,82 @@ describe('turn workspace context', () => {
     expect(remoteInput?.source).not.toHaveProperty('locator');
     expect(remoteInput?.source).not.toHaveProperty('pathRef');
     expect(JSON.stringify({ environmentPackage, workspaceRoots })).not.toContain('sourcePath');
+  });
+
+  it('T1 pins the attached repository for an unchanged generic Worker and refuses a stale root', async () => {
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const url = 'https://github.com/example/project.git';
+    const store = await createDemoStore({ dataRoot });
+    const setup = createTestAgentSetup({ imageRef: 'openkit/worker-codex:dev' });
+    const manifest = { ...setup.manifest, workspace: { inputs: [] } };
+    const catalog = remoteGitCatalog({ commit: REMOTE_COMMIT, url });
+    Object.assign(catalog.sources[0]!, {
+      id: 'workspace-repository',
+      sensitivity: 'public',
+      extensions: { 'openkit.workspace-repository': 1 },
+    });
+    const catalogConfig = {
+      catalog,
+      path: `workspaces/${workspaceId}/config/data-sources.jsonc`,
+      workspaceId,
+    };
+    const snapshot = createInMemoryRuntimeConfigSnapshot({
+      dataRoot: null,
+      workspaceDataSourceCatalogs: [catalogConfig],
+    });
+    const workspaceRoots = materializeWorkspaceRootsForTurn(snapshot, store, workspaceId, manifest);
+    expect(workspaceRoots).toEqual([
+      {
+        id: expect.stringMatching(/^workspace-repository-[0-9a-f]{64}$/),
+        access: 'read-write',
+        sourceKind: 'remote-git',
+        sourceCommit: REMOTE_COMMIT,
+        workerPath: '/workspace/openkit',
+      },
+    ]);
+    const turn = await store.createTurn(
+      workspaceId,
+      'th_00000000-0000-7000-8000-000000000001',
+      'Read the supplied project',
+      { kind: 'user', id: LOCAL_USER_ID }
+    );
+    const materialize = (selected: WorkspaceDataSourceCatalog) =>
+      resolveAgentEnvironmentPackage({
+        agentSetup: { ...setup, manifest },
+        agentSessionId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
+        triggerActor: turn.triggerActor,
+        backend: { kind: 'openshell' },
+        createdAt: '2026-08-22T00:01:00.000Z',
+        turn,
+        userId: LOCAL_USER_ID,
+        workspaceRoots,
+        workspaceCwd: '/workspace/openkit',
+        workspaceDataSourceCatalog: selected,
+        workspaceSourceRefs: workspaceSourceRefsFromAgentManifest(manifest, workspaceRoots)!,
+      });
+    const environment = await materialize(catalog);
+    expect(environment.workspace.inputs).toMatchObject([
+      {
+        source: { sourceId: 'workspace-repository', commit: REMOTE_COMMIT, url },
+      },
+    ]);
+
+    const changed = structuredClone(catalog);
+    changed.sources[0]!.locator.url = 'https://github.com/example/other.git';
+    await expect(materialize(changed)).rejects.toMatchObject({
+      code: 'workspace_data_source_blocked',
+      message: expect.stringContaining('changed after this Turn was queued'),
+    });
+
+    const authored = {
+      ...manifest,
+      workspace: {
+        inputs: [{ id: 'existing', access: 'read-write' as const, sourceRef: 'explicit' }],
+      },
+    };
+    expect(() => materializeWorkspaceRootsForTurn(snapshot, store, workspaceId, authored)).toThrow(
+      'Workspace data source not found: explicit'
+    );
   });
 
   it.each([
