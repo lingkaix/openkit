@@ -924,6 +924,12 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
 
       const cancelling = await createSibling(f, 'U1 archive cancellation authority target');
       insertActiveMember(f, cancelling.id, memberId);
+      await request(f.app, 'thread.create', {
+        workspaceId: cancelling.id,
+        name: 'WAL-only archive cancellation row',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
       const cancellingDb = workspaceDbPath(f, cancelling.id);
       const blockingReader = new Database(cancellingDb, { readonly: true, fileMustExist: true });
       try {
