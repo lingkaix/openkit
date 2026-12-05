@@ -587,6 +587,69 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     }
   }, 120_000);
 
+  it('[C-W1] refuses a current blocked Task and admits its later completed outcome', async () => {
+    const f = await fixture();
+    const thread = await f.store.createThread(workspaceId, 'U1 Task continuation');
+    const actor = { kind: 'user', id: f.ownerId } as const;
+    const blocked = await f.store.createTurn(workspaceId, thread.id, 'Initial Task', actor);
+    const admittedAt = new Date().toISOString();
+    await f.store.createItem({
+      id: deriveEntityId('it', ['task-user', blocked.id]),
+      type: 'user-message',
+      owner: blocked.owner,
+      threadId: thread.id,
+      turnId: blocked.id,
+      actor,
+      createdAt: admittedAt,
+      completedAt: admittedAt,
+      status: 'completed',
+      text: 'Initial Task',
+    });
+    await f.store.completeTurn(
+      blocked.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'budget_exhausted' }
+    );
+    const blockedCapture = await captureBackup(f);
+    const refusedArchive = await archiveWorkspace(f);
+    expect(refusedArchive.status, await refusedArchive.clone().text()).toBe(409);
+    expect(await refusedArchive.json()).toMatchObject({
+      details: { children: [`task:${blocked.id}`] },
+    });
+
+    const resumed = await f.store.createTurn(workspaceId, thread.id, 'User continuation', actor);
+    await f.store.completeTurn(
+      resumed.id,
+      { status: 'completed', completedAt: new Date().toISOString() },
+      { stopReason: 'completed' }
+    );
+    const completedCapture = await captureBackup(f);
+    await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+    const before = generationFact(f.coreDb, workspaceId);
+    const restore = (backupId: string) =>
+      request(f.app, 'workspace.backup-restore', {
+        workspaceId,
+        backupId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: false,
+      });
+    const refusedRestore = await restore(blockedCapture.backupId);
+    expect(refusedRestore.status, await refusedRestore.clone().text()).toBe(409);
+    expectRegistryStatus(f.coreDb, workspaceId, 'archived');
+    expect(generationFact(f.coreDb, workspaceId)).toEqual(before);
+
+    const admitted = await restore(completedCapture.backupId);
+    expect(admitted.status, await admitted.clone().text()).toBe(200);
+    expectRegistryStatus(f.coreDb, workspaceId, 'active');
+    expect(generationFact(f.coreDb, workspaceId).generation).toBe(
+      (before.generation as number) + 1
+    );
+    expect(f.store.listThreadTurns(workspaceId, thread.id).map((turn) => turn.id)).toEqual([
+      blocked.id,
+      resumed.id,
+    ]);
+  }, 120_000);
+
   it('[C-W1,W8] carries a quarantine legal hold added after capture into the restored generation', async () => {
     const f = await fixture();
     const captured = await captureBackup(f);
