@@ -10152,7 +10152,8 @@ class ControlStoreWorkerClient {
     if (!commands.length) return;
     const recovery = this.bindWorkspaceArchive(dataRoot, workspaceId, freeze, authorize);
     const { command } = recovery.binding;
-    if (!this.openings.has(command.database)) await this.open(command, recovery);
+    const openedForArchive = !this.openings.has(command.database);
+    if (openedForArchive) await this.open(command, recovery);
     try {
       for (const child of commands) {
         if (
@@ -10175,7 +10176,7 @@ class ControlStoreWorkerClient {
           throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
     } finally {
-      await this.close(command.database, recovery);
+      if (openedForArchive) await this.close(command.database, recovery);
     }
   }
 

@@ -48,6 +48,7 @@ import {
 } from '@openkit/protocol';
 import type { StorageContent } from '@openkit/storage';
 import {
+  assertCanonicalRegularFile,
   copyFileForCut,
   copyVerifiedFile as copyStorageFile,
   ensureCanonicalDirectory,
@@ -1201,6 +1202,11 @@ function graph(
 ) {
   const root = join(dataRoot, 'workspaces', workspaceId);
   const path = workspaceFileDbPath(root, workspaceId);
+  try {
+    assertCanonicalRegularFile(path);
+  } catch {
+    refuse('incomplete-closure');
+  }
   const db = database(path);
   let capturedRevision: number;
   try {
@@ -2517,12 +2523,30 @@ async function captureWorkspaceBackup(
         failure(error, 'source-unavailable');
       }
     }
-    if (lock && readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId)?.state !== 'active')
+    const stoppedLifecycle = lock
+      ? readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId)
+      : undefined;
+    const readOnlyCut =
+      !!archivedCut || (stoppedLifecycle?.state === 'archived' && input.purpose === 'backup');
+    if (lock && !readOnlyCut && stoppedLifecycle?.state !== 'active')
       refuse('workspace-unavailable');
     const sourceWorkspace = join(sourceRoot, 'workspaces', input.workspaceId);
     const sourceDatabase = workspaceDbPath(sourceRoot, input.workspaceId);
     const sourceDatabaseEntry = relative(sourceWorkspace, sourceDatabase);
     if (!(await stat(sourceDatabase).catch(() => null))?.isFile()) refuse('workspace-unavailable');
+    if (readOnlyCut) {
+      for (const [suffix, maximum] of [
+        ['-wal', 0],
+        ['-journal', 0],
+      ] as const) {
+        try {
+          const sidecar = await lstat(`${sourceDatabase}${suffix}`);
+          if (!sidecar.isFile() || sidecar.size > maximum) refuse('recovery-required');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+    }
     const output = resolve(input.bundleRoot);
     if (
       output === sourceRoot ||
@@ -2679,7 +2703,7 @@ async function captureWorkspaceBackup(
     ownedOutput = true;
     if (!live) syncCanonicalDirectory(dirname(output));
     staging ??= privateRoot(dirname(output), input.workspaceId);
-    if (archivedCut) startedAt = new Date().toISOString();
+    if (readOnlyCut) startedAt = new Date().toISOString();
     else if (!verifiedParent) {
       if (live) {
         const path = workspaceDbPath(sourceRoot, input.workspaceId);
@@ -2736,7 +2760,7 @@ async function captureWorkspaceBackup(
         });
         continue;
       }
-      if (archivedCut && path === sourceDatabaseEntry) {
+      if (readOnlyCut && path === sourceDatabaseEntry) {
         // W5 synced and closed this selected database. A raw read avoids creating
         // derived WAL or SHM files when the retired source directory is read-only.
         await copyFileForCut({
@@ -3032,7 +3056,7 @@ async function captureWorkspaceBackup(
         // completion retains the seal for inspection; a proved active decision does not.
         captureFinished = finish !== 0;
         if (finish !== 1) refuse('recovery-required');
-      } else if (archivedCut) {
+      } else if (readOnlyCut) {
         captureFinished = true;
       } else if (!verifiedParent) {
         const writer = captureDatabase(sourceRoot, input.workspaceId);

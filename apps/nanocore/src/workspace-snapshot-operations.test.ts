@@ -33,7 +33,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { openWorkspaceReadDb } from './storage/db.js';
+import { openWorkspaceReadDb, readWorkspaceLifecycle } from './storage/db.js';
 import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
@@ -1826,9 +1826,10 @@ describe('C-a composed snapshot App API', () => {
       expect(accessTokens.getOpenKitAccessTokenRecord(f.coreDb, issued.tokenId)?.status).toBe(
         'revoked'
       );
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        false
-      );
+      expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)?.state).toBe('archived');
+      expect(
+        getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId, 'capture')
+      ).toBe(false);
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, sibling.id)).toBe(
         false
       );

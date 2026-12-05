@@ -611,7 +611,7 @@ Delete starts from Archived and commits Deleted before reaping the selected gene
 
 ### Workspace lifecycle storage
 
-The Instance Manager selects one database generation through the Core registry. Serving readers, stopped maintenance and recovery use the selected path. Portable images continue to use `db/workspace.sqlite`. The Workspace writer checks Active before ordinary open. An archive can borrow the existing exclusive binding for Goal cancellation, Pending denial, and its final checkpoint. Retained native incarnations without generation and membership stop evidence keep the Workspace Archiving. An idle retained Volume alone does not block ordinary archive.
+The Instance Manager selects one database generation through the Core registry. Serving readers, stopped maintenance and recovery use the selected path. Portable images continue to use `db/workspace.sqlite`. Stopped capture of an Archived selection copies its checkpointed bytes under the data-root lock without a source SQLite writer or capture row. The Workspace writer checks Active before ordinary open. An archive can borrow the existing exclusive binding for Goal cancellation, Pending denial, and its final checkpoint. Retained native incarnations without generation and membership stop evidence keep the Workspace Archiving. An idle retained Volume alone does not block ordinary archive.
 
 Same-ID restore accepts an Archived predecessor. It verifies the sanitized image and its final scoped file inventory before W1 selects the successor. Core commits the original request receipt with W1. An identical replay reads that receipt, including after a later archive.
 
