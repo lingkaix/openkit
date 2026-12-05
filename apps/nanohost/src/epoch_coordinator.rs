@@ -1452,10 +1452,9 @@ pub(crate) enum ReservedCreate {
 
 /// Wakes the outer session when the member monitor has decided to fence.
 ///
-/// `commit_gate` covers only the failure flag and the consumption epoch. Marker
-/// removal stays outside it: a stalled unlink must not delay `fail` or the
-/// export-before-fence that follows. A consumption that began on an older epoch
-/// is discarded after the unlink, and the caller restores the marker.
+/// `commit_gate` orders fence publication, readiness consumption and unproved
+/// Stop submission admission. Filesystem and network I/O stay outside the gate.
+/// A readiness consumption that loses to a fence restores the marker.
 #[derive(Clone)]
 pub(crate) struct MemberFailureSignal {
     failed: Arc<AtomicBool>,
@@ -1998,6 +1997,12 @@ impl EpochMemberMonitor {
 
     /// Joins the existing fence before a completed local effect can publish its result.
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
+        // The monitor publishes the fence before it can finish cleanup and send the fault.
+        if self.member_failure_signal.is_failed()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
         let fault = match self.member_failure.try_recv() {
             Ok(fault) => Some(fault),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2537,25 +2542,11 @@ impl EpochCoordinator {
         self.predecessor_absence_qualified && !self.monitor.member_failure_signal.is_failed()
     }
 
-    /// Supplies the whole-domain startup outcome to the receipt-scope witness.
+    /// Supplies the whole-domain startup outcome to the historical Stop witness.
     #[cfg(test)]
     pub(crate) fn fixture_qualified_successor(&mut self, epoch: &str) {
         self.physical_epoch = epoch.to_owned();
         self.predecessor_absence_qualified = true;
-    }
-
-    /// Reads the original writer's exact generation after the existing startup detach barrier.
-    pub(crate) fn read_predecessor_writer_scope(
-        &self,
-        storage_ref: &str,
-        generation: u64,
-    ) -> Option<String> {
-        if !self.can_observe_predecessor_absence() {
-            return None;
-        }
-        self.persistent_volumes
-            .read_detached_writer_scope(storage_ref, generation)
-            .ok()
     }
 
     /// Returns the epoch-retained outer route projection for successor rebinding.
@@ -2866,11 +2857,18 @@ impl EpochCoordinator {
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         use crate::openshell_address::sandbox_name;
 
-        let pending = || LifecycleEffectOutput {
-            state: "stop-pending".to_owned(),
-            resource_summary: None,
+        let pending = |coordinator: &mut Self| {
+            coordinator
+                .check_member_liveness()
+                .map_err(StopIncarnationError::Epoch)?;
+            Ok(LifecycleEffectOutput {
+                state: "stop-pending".to_owned(),
+                resource_summary: None,
+            })
         };
 
+        self.check_member_liveness()
+            .map_err(StopIncarnationError::Epoch)?;
         if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
             return Err(StopIncarnationError::Refused);
         }
@@ -2879,19 +2877,17 @@ impl EpochCoordinator {
             .ok_or(StopIncarnationError::Refused)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            return Ok(match self.prove_stopped_incarnation(stopped, name) {
-                Ok(()) => LifecycleEffectOutput {
+            return match self.prove_stopped_incarnation(stopped, name) {
+                Ok(()) => Ok(LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
-                },
-                Err(stage) => {
-                    if stopped.native_id.is_none() {
-                        eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
-                        let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
-                    }
-                    pending()
+                }),
+                Err(stage) if stopped.native_id.is_none() => {
+                    eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
+                    Err(self.fence_unproved_stop())
                 }
-            });
+                Err(_) => pending(self),
+            };
         }
         let original = self
             .incarnation_bindings_mut()
@@ -2920,11 +2916,9 @@ impl EpochCoordinator {
                 {
                     // A terminal cutoff is not a pending result. Fence the original
                     // Epoch without creating anything for the session to submit.
-                    let fault = EpochFault::DeleteOutcomeUncertain;
-                    let _ = self.settle::<()>(Err(fault.clone()));
-                    return Err(StopIncarnationError::Epoch(fault));
+                    return Err(self.fence_unproved_stop());
                 }
-                return Ok(pending());
+                return pending(self);
             }
         };
         let bindings = self
@@ -2937,6 +2931,13 @@ impl EpochCoordinator {
             state: "deleted".to_owned(),
             resource_summary,
         })
+    }
+
+    /// Enters the Delete failure owner without constructing a Stop result.
+    fn fence_unproved_stop(&mut self) -> StopIncarnationError {
+        let fault = EpochFault::DeleteOutcomeUncertain;
+        let _ = self.settle::<()>(Err(fault.clone()));
+        StopIncarnationError::Epoch(fault)
     }
 
     fn stop_original(
@@ -5395,6 +5396,84 @@ fn terminate_children(children: &mut [Child]) {
 
 #[cfg(test)]
 mod tests {
+    /// Publishes the real fence after its wait branch has yielded in the current select poll.
+    #[tokio::test]
+    async fn unproved_stop_cannot_start_after_a_mid_poll_fence() {
+        let signal = super::MemberFailureSignal::new();
+        let attempted = std::cell::Cell::new(false);
+        let mut publish_fence = true;
+        let result = crate::submit_live_stop(
+            async {
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            std::future::poll_fn(|context| {
+                if std::mem::take(&mut publish_fence) {
+                    assert!(!signal.is_failed());
+                    signal.fail();
+                    context.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(super::EpochFault::DeleteOutcomeUncertain)
+            }),
+        )
+        .await;
+
+        assert!(!attempted.get(), "an unproved Stop started after the fence");
+        let failure = result.expect_err("the published fence must return its Epoch fault");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+    }
+
+    #[tokio::test]
+    async fn unproved_stop_does_not_submit_while_a_signaled_fence_finishes() {
+        let signal = super::MemberFailureSignal::new();
+        signal.fail();
+        let attempted = std::cell::Cell::new(false);
+        let result = crate::submit_live_stop(
+            async {
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            async {
+                tokio::task::yield_now().await;
+                super::EpochFault::DeleteOutcomeUncertain
+            },
+        )
+        .await;
+        let failure = result.expect_err("the monitor has already fenced the Epoch");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+        assert!(!attempted.get(), "an unproved result may not start sending");
+    }
+
+    /// An already admitted Stop can finish its send in the poll that publishes the fence.
+    #[tokio::test]
+    async fn admitted_unproved_stop_can_finish_before_the_typed_fault() {
+        let signal = super::MemberFailureSignal::new();
+        let attempted = std::cell::Cell::new(false);
+        let result = crate::submit_live_stop(
+            async {
+                signal.fail();
+                attempted.set(true);
+                Ok(())
+            },
+            &signal,
+            async {
+                signal.cancelled().await;
+                super::EpochFault::DeleteOutcomeUncertain
+            },
+        )
+        .await;
+
+        assert!(
+            attempted.get(),
+            "the admitted submission can finish its send"
+        );
+        let failure = result.expect_err("an admitted send still propagates the Epoch fault");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+    }
+
     /// Uses real native H2 carriage and the local storage owner, without a deployed host.
     /// The process-global tracer needs an exact-test child so parallel tests cannot add spans or replace its provider.
     /// Keep the complete span count, including incorrectly unparented delivery spans, rather than filtering traces.
