@@ -11,17 +11,13 @@ import {
   pendingRequestItemId,
   readPendingRequest,
 } from '../runtime/pending-requests.js';
-import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
+import { openWorkspaceDb, type WorkspaceDb, workspaceDbPath } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 
 /** Retained evidence of one Workspace: file digests by path and committed row digests by table. */
 export interface WorkspaceEvidence {
   readonly files: Record<string, string>;
   readonly content: Record<string, string>;
-}
-
-function workspaceDatabasePath(dataRoot: string, workspaceId: string): string {
-  return join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite');
 }
 
 /** Opens one stopped root's Workspace database for production seed writers, then closes it. */
@@ -63,7 +59,7 @@ export function copyRetainedPendingHistory(
   requestId: string,
   count: number
 ): string[] {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -165,7 +161,7 @@ export function readPendingRow(
   workspaceId: string,
   requestId: string
 ): Record<string, unknown> {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -187,7 +183,7 @@ export function removeTrailingPublicationItem(
   turnId: string,
   itemId: string
 ): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -204,7 +200,7 @@ export function removeTrailingPublicationItem(
 
 /** Reads every retained Pending record of one Workspace through the production record reader. */
 export function readPendingRecords(dataRoot: string, workspaceId: string): PendingRequestRecord[] {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -226,7 +222,7 @@ export function readPendingRecord(
   workspaceId: string,
   requestId: string
 ): PendingRequestRecord | null {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -248,7 +244,7 @@ export function writePendingPublication(
   requestId: string,
   turnId: string | null
 ): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -272,7 +268,7 @@ export function writePendingHeldResult(
   bytes: string
 ): () => void {
   const write = (value: string | null) => {
-    const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+    const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
       fileMustExist: true,
     });
     try {
@@ -283,7 +279,7 @@ export function writePendingHeldResult(
       sqlite.close();
     }
   };
-  const reader = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const reader = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -313,7 +309,7 @@ export function writePendingDisposition(
   disposition: string,
   reason: string
 ): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -333,7 +329,7 @@ export function writePendingDisposition(
  * @returns Number of changed rows.
  */
 export function reviseGoalIntent(dataRoot: string, workspaceId: string, goalId: string): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -358,7 +354,7 @@ export function touchPendingRow(
   requestId: string,
   updatedAt: string
 ): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -382,7 +378,7 @@ export function writeCapabilityCallColumn(
   column: 'turn_id' | 'workspace_id',
   value: string
 ): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -401,7 +397,7 @@ export function writeCapabilityCallColumn(
  */
 export function hideWorkspaceTurnSelector(dataRoot: string, workspaceId: string): () => void {
   const rename = (from: string, to: string) => {
-    const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+    const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
       fileMustExist: true,
     });
     try {
@@ -456,7 +452,7 @@ export function seedEndedGoalTask(
     planVersionId: 'plan_b5_task',
     cardRevision: 0,
   });
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -483,8 +479,7 @@ export function seedEndedGoalTask(
  * @returns Writes the original row back.
  */
 export function removeGoal(dataRoot: string, workspaceId: string, goalId: string): () => void {
-  const open = () =>
-    new Database(workspaceDatabasePath(dataRoot, workspaceId), { fileMustExist: true });
+  const open = () => new Database(workspaceDbPath(dataRoot, workspaceId), { fileMustExist: true });
   const sqlite = open();
   let row: Record<string, unknown> | undefined;
   try {
@@ -524,8 +519,7 @@ export function removeWorkObservation(
   turnId: string,
   sequence: number
 ): () => void {
-  const open = () =>
-    new Database(workspaceDatabasePath(dataRoot, workspaceId), { fileMustExist: true });
+  const open = () => new Database(workspaceDbPath(dataRoot, workspaceId), { fileMustExist: true });
   const sqlite = open();
   let row: Record<string, unknown> | undefined;
   try {
@@ -570,11 +564,11 @@ export function contradictTurnCompletionStopReason(
   turnId: string,
   stopReason: string
 ): () => void {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   const write = (rowid: number, content: string) => {
-    const writer = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+    const writer = new Database(workspaceDbPath(dataRoot, workspaceId), {
       fileMustExist: true,
     });
     try {
@@ -646,7 +640,7 @@ export function contradictTurnRecord(
   value: unknown
 ): () => void {
   const write = (record: string) => {
-    const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+    const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
       fileMustExist: true,
     });
     try {
@@ -657,7 +651,7 @@ export function contradictTurnRecord(
       sqlite.close();
     }
   };
-  const reader = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const reader = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -690,7 +684,7 @@ export function writeAgentSessionStatus(
   status: string
 ): () => void {
   const write = (value: { status: string; record_json: string }) => {
-    const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+    const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
       fileMustExist: true,
     });
     try {
@@ -704,7 +698,7 @@ export function writeAgentSessionStatus(
       sqlite.close();
     }
   };
-  const reader = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const reader = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -724,7 +718,7 @@ export function writeAgentSessionStatus(
 
 /** Counts retained capability calls, so a replay that calls upstream again is visible. */
 export function capabilityCallCount(dataRoot: string, workspaceId: string): number {
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });
@@ -758,7 +752,7 @@ export function workspaceEvidence(dataRoot: string, workspaceId: string): Worksp
     }
   };
   walk(workspaceRoot);
-  const sqlite = new Database(workspaceDatabasePath(dataRoot, workspaceId), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
   });

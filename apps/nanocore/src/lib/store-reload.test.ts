@@ -34,7 +34,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { openCoreDb } from '../storage/db.js';
-import { ensureLayout } from '../storage/fs-layout.js';
+import { ensureLayout, workspaceDbPath } from '../storage/fs-layout.js';
 import {
   applyMigrations,
   applyNativeScopeMigrations,
@@ -80,7 +80,7 @@ function workspaceSql<T>(
   workspaceId: string,
   inspect: (db: Database.Database) => T
 ): T {
-  const db = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const db = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -404,12 +404,15 @@ function retainedTree(dataRoot: string, root: string): Record<string, Buffer | s
     const parts = relative(dataRoot, path).split(sep);
     if (parts.length === 3)
       return parts[0] === 'server' && parts[1] === 'db' && parts[2] === 'core.sqlite';
+    const prefix = `ws_${parts[1]}.gen_`;
     return (
       parts.length === 4 &&
       parts[1] !== '.staging' &&
       parts[2] === 'db' &&
       ((parts[0] === 'users' && parts[3] === 'user.sqlite') ||
-        (parts[0] === 'workspaces' && parts[3] === 'workspace.sqlite'))
+        (parts[0] === 'workspaces' &&
+          parts[3]?.startsWith(prefix) &&
+          /^[1-9]\d*\.sqlite$/.test(parts[3].slice(prefix.length))))
     );
   };
   const visit = (directory: string, prefix = '') => {

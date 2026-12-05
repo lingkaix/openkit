@@ -17,19 +17,14 @@ import {
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { setImmediate as nextTurn } from 'node:timers/promises';
-import { Worker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import { FsStore } from '../lib/store.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recoveryJournalFact } from '../test-support/recovery-journal.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileAdmissionError, FileStorageAdmission } from './artifacts/file-admission.js';
 import {
@@ -45,13 +40,13 @@ import {
   parseWorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './workspace-backup-bundle.js';
-import { nativeProductScope } from './workspace-file-records.js';
 import { moveOutWorkspace } from './workspace-move.js';
 import {
   runWorkspaceRecoveryCli,
   type WorkspaceRecoveryCliReport,
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
+import { readRecoveryExecution } from './workspace-recovery-journal.js';
 import { admitWorkspaceBackup } from './workspace-restore.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
@@ -293,8 +288,8 @@ async function fixture() {
   };
 }
 
-/** Retains a real prepared MOVE after placement, before its registration transaction. */
-async function placedMoveFixture() {
+/** Retains one real prepared MOVE before any whole-tree placement. */
+async function heldMoveFixture() {
   const f = await fixture();
   let placed = false;
   await expect(
@@ -312,12 +307,14 @@ async function placedMoveFixture() {
         atBoundary(boundary) {
           if (boundary !== 'after-target-rename') return;
           placed = true;
-          throw new Error('Retain the real placed MOVE for selected registration.');
         },
       }
     )
-  ).rejects.toMatchObject({ code: 'recovery-required' });
-  expect(placed).toBe(true);
+  ).rejects.toMatchObject({
+    code: 'recovery-required',
+    message: expect.stringContaining('openkit-restore workspace abandon'),
+  });
+  expect(placed).toBe(false);
   return f;
 }
 
@@ -428,69 +425,84 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     }
   });
 
-  it('WM 405, 419–439: explicit owner/member mapping preserves identities, provenance and private audiences', async () => {
+  it('holds an exact mapped MOVE candidate without publishing the legacy whole tree', async () => {
     const f = await fixture();
     const output: string[] = [];
-    const promise = runCli(f.argv, (line) => output.push(line), f);
-    await expect(promise).resolves.toMatchObject({
-      command: 'move-in',
-      disposition: 'imported',
-      workspaceId,
-      nextAction: 'none',
-      droppedSourceMemberIds: [f.sourceOwner],
-      restrictedRecovery: false,
-      capture: {
-        backupId: f.manifest.backupId,
-        manifestDigest: f.manifestDigest,
-        sourceDeploymentId: f.manifest.sourceDeploymentId,
-        knowledgeBaseIds: [f.knowledgeBaseId],
-      },
+    const refuse = () => runCli(f.argv, (line) => output.push(line), f);
+    await expect(refuse()).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
     });
-    const report = await promise;
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([
-      expect.objectContaining({
-        workspace_id: workspaceId,
-        owner_user_id: f.targetOwner,
-        status: 'active',
-      }),
-    ]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          workspace_id: workspaceId,
-          user_id: f.targetOwner,
-          status: 'active',
-        }),
-        expect.objectContaining({
-          workspace_id: workspaceId,
-          user_id: f.targetMember,
-          status: 'active',
-        }),
-      ])
+    expect(output).toEqual([]);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+
+    const core = openCoreDb(f.dataRoot);
+    let candidate: string;
+    try {
+      const owned = readRecoveryExecution(core, f.requestId);
+      expect(owned).toMatchObject({
+        state: 'prepared',
+        proof: {
+          input: {
+            targetOwnerId: f.targetOwner,
+            memberMappings: [{ sourceAccountId: f.sourceMember, targetAccountId: f.targetMember }],
+          },
+          capture: {
+            backupId: f.manifest.backupId,
+            manifestDigest: f.manifestDigest,
+            sourceDeploymentId: f.manifest.sourceDeploymentId,
+            knowledgeBaseIds: [f.knowledgeBaseId],
+          },
+        },
+      });
+      candidate = owned!.candidate_ref;
+    } finally {
+      core.sqlite.close();
+    }
+    const db = new Database(join(candidate, 'db', 'workspace.sqlite'), {
+      readonly: true,
+      fileMustExist: true,
+    });
+    try {
+      const content = (table: 'control_workspaces' | 'control_threads', id: string) =>
+        JSON.parse(
+          String(db.prepare(`SELECT record_json FROM ${table} WHERE id = ?`).pluck().get(id))
+        );
+      expect(content('control_workspaces', workspaceId)).toMatchObject({ id: workspaceId });
+      expect(content('control_threads', f.mappedThread.id)).toMatchObject({
+        visibility: 'private',
+        privateOwnerUserId: f.sourceMember,
+      });
+      expect(content('control_threads', f.unmappedThread.id)).toMatchObject({
+        visibility: 'private',
+        privateOwnerUserId: f.sourceOwner,
+      });
+    } finally {
+      db.close();
+    }
+    expect(readFileSync(join(candidate, 'config', 'workspace.jsonc'))).toEqual(
+      readFileSync(join(f.bundleRoot, 'config', 'workspace.jsonc'))
     );
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toHaveLength(2);
-    expect(
-      readDefaultKnowledgeBaseId({
-        dataRoot: f.dataRoot,
-        scope: { kind: 'workspace', workspaceId },
-      })
-    ).toBe(f.knowledgeBaseId);
-    const store = new FsStore({ dataRoot: f.dataRoot });
-    expect(store.getWorkspace(workspaceId)).toMatchObject({
-      id: workspaceId,
-      importedFrom: {
-        sourceWorkspaceId: workspaceId,
-        sourceDeploymentId: f.manifest.sourceDeploymentId,
-        manifestDigest: f.manifestDigest,
-      },
+    const source = inventoryRegularFiles(f.bundleRoot);
+    const select = [
+      '--data-root',
+      f.dataRoot,
+      '--workspace-id',
+      workspaceId,
+      '--request-id',
+      f.requestId,
+    ];
+    await refuses(f, 'recovery-required', ['finish', ...select]);
+    await expect(runCli(['abandon', ...select], () => {}, f)).resolves.toMatchObject({
+      disposition: 'abandoned',
+      selection: { kind: 'admission', requestId: f.requestId },
     });
-    expect(isThreadIdVisible(store, workspaceId, f.mappedThread.id, f.targetMember)).toBe(true);
-    expect(isThreadIdVisible(store, workspaceId, f.mappedThread.id, f.targetOwner)).toBe(false);
-    expect(isThreadIdVisible(store, workspaceId, f.unmappedThread.id, f.targetMember)).toBe(false);
-    expect(isThreadIdVisible(store, workspaceId, f.unmappedThread.id, f.targetOwner)).toBe(false);
-    expect(store.getThread(workspaceId, f.unmappedThread.id).visibility).toBe('private');
-    expect(output.map((line) => JSON.parse(line))).toEqual([report]);
-    expect(output.join('')).not.toContain(f.root);
+    expect(inventoryRegularFiles(f.bundleRoot)).toEqual(source);
+    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
   }, 120_000);
 
   it.each([
@@ -558,38 +570,56 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     120_000
   );
 
-  it('WM 434–435: exact committed retry wins before inactive mapping or damaged bundle is revalidated', async () => {
+  it('WM 434–435: an exact held MOVE retry leaves the candidate private after mapping revocation', async () => {
     const f = await fixture();
-    const promise = runCli(f.argv, () => {}, f);
-    await expect(promise).resolves.toMatchObject({ disposition: 'imported' });
-    const committed = await promise;
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
+    });
     const core = openCoreDb(f.dataRoot);
+    const prepared = readRecoveryExecution(core, f.requestId);
+    expect(prepared).toMatchObject({ state: 'prepared' });
+    const candidate = inventoryRegularFiles(prepared!.candidate_ref);
     core.sqlite.transaction(() => disableCanonicalUser(core, f.targetMember))();
-    core.sqlite.close();
-    writeFileSync(join(f.bundleRoot, 'seal.json'), 'AFTER-COMMIT-DAMAGE');
-    const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
-    const members = rows(coreDbPath(f.dataRoot), 'workspace_members');
-    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(committed);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(registry);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual(members);
+    try {
+      writeFileSync(join(f.bundleRoot, 'seal.json'), 'AFTER-PREPARE-DAMAGE');
+      await refuses(f, 'mapping-refused');
+      expect(readRecoveryExecution(core, f.requestId)).toEqual(prepared);
+      expect(inventoryRegularFiles(prepared!.candidate_ref)).toEqual(candidate);
+      expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
+      expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+      expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+    } finally {
+      core.sqlite.close();
+    }
   }, 120_000);
 
-  it('WM 434–435: changed owner under a committed request refuses request-conflict', async () => {
+  it('WM 434–435: changed owner under a held MOVE request refuses request-conflict', async () => {
     const f = await fixture();
-    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'imported' });
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
+    });
     await refuses(
       f,
       'request-conflict',
       f.argv.map((value) => (value === f.targetOwner ? f.targetMember : value))
     );
-  }, 120_000);
-
-  it('WM 438–441: failed member INSERT rolls back registration/result, then exact owned finish commits once', async () => {
-    const f = await fixture();
-    refuseMemberCommit(f.dataRoot);
-    await refuses(f, 'recovery-required');
     expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
     expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+  }, 120_000);
+
+  it('WM 438–441: deferred MOVE never reaches member registration, even on exact finish', async () => {
+    const f = await fixture();
+    refuseMemberCommit(f.dataRoot);
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
+    });
+    const registry = () => rows(coreDbPath(f.dataRoot), 'workspace_registry');
+    const members = () => rows(coreDbPath(f.dataRoot), 'workspace_members');
+    expect(registry()).toEqual([]);
+    expect(members()).toEqual([]);
     const select = [
       '--data-root',
       f.dataRoot,
@@ -603,24 +633,25 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
       disposition: 'quarantined',
       workspaceId,
       selection: { kind: 'admission', requestId: f.requestId },
+      nextAction: 'abandon',
     });
     const core = new Database(coreDbPath(f.dataRoot), { fileMustExist: true });
-    core.exec('DROP TRIGGER d0_refuse_members');
-    core.close();
-    await expect(runCli(['finish', ...select], () => {}, f)).resolves.toMatchObject({
-      command: 'finish',
-      disposition: 'imported',
-      workspaceId,
-      capture: { backupId: f.manifest.backupId, manifestDigest: f.manifestDigest },
+    try {
+      core.exec('DROP TRIGGER d0_refuse_members');
+    } finally {
+      core.close();
+    }
+    await expect(runCli(['finish', ...select], () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
     });
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toHaveLength(1);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toHaveLength(2);
-    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'imported' });
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toHaveLength(2);
+    expect(registry()).toEqual([]);
+    expect(members()).toEqual([]);
+    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
   }, 120_000);
 
-  it('rolls the complete placed MOVE registration and result back after a late admission failure, then explicitly finishes once', async () => {
-    const f = await placedMoveFixture();
+  it('preserves the complete prepared MOVE tuple across exact finish refusal', async () => {
+    const f = await heldMoveFixture();
     const corePath = coreDbPath(f.dataRoot);
     const tuple = () =>
       Object.fromEntries(
@@ -632,136 +663,55 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
           'audit_events',
         ].map((table) => [table, rows(corePath, table)])
       );
-    const before = tuple();
-    const placedBytes = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-    const sealedBytes = inventoryRegularFiles(f.bundleRoot);
-    expect(before.workspace_registry).toEqual([]);
-    expect(before.workspace_members).toEqual([]);
-    const fault = new Database(corePath, { fileMustExist: true });
+    const core = openCoreDb(f.dataRoot);
     try {
-      // Fail after the new registry, both memberships and the terminal result
-      // have run, at the final admission state change in their same transaction.
-      fault.exec(`CREATE TRIGGER d0_refuse_target_terminal
-        BEFORE UPDATE OF phase ON control_executions
-        WHEN NEW.definition_version='core-workspace-recovery/v1' AND OLD.phase='open' AND NEW.phase='closed' AND NEW.terminal_cause IS NULL
-        BEGIN SELECT RAISE(ABORT, 'TARGET_TERMINAL_FAULT'); END`);
+      const admission = readRecoveryExecution(core, f.requestId)!;
+      expect(admission).toMatchObject({ state: 'prepared' });
+      const candidate = inventoryRegularFiles(admission.candidate_ref);
+      const sealed = inventoryRegularFiles(f.bundleRoot);
+      const before = tuple();
+      expect(before.workspace_registry).toEqual([]);
+      expect(before.workspace_members).toEqual([]);
+      const select = [
+        '--data-root',
+        f.dataRoot,
+        '--workspace-id',
+        workspaceId,
+        '--request-id',
+        f.requestId,
+      ];
+      const finish = () => runCli(['finish', ...select], () => {}, f);
+      await expect(finish()).rejects.toMatchObject({
+        code: 'recovery-required',
+        message: expect.stringContaining('openkit-restore workspace abandon'),
+      });
+      await expect(finish()).rejects.toMatchObject({ code: 'recovery-required' });
+      expect(tuple()).toEqual(before);
+      expect(inventoryRegularFiles(admission.candidate_ref)).toEqual(candidate);
+      expect(inventoryRegularFiles(f.bundleRoot)).toEqual(sealed);
+      expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
     } finally {
-      fault.close();
+      core.sqlite.close();
     }
-    const select = [
-      '--data-root',
-      f.dataRoot,
-      '--workspace-id',
-      workspaceId,
-      '--request-id',
-      f.requestId,
-    ];
-    await refuses(f, 'recovery-required', ['finish', ...select]);
-    expect(tuple()).toEqual(before);
-    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placedBytes);
-    expect(inventoryRegularFiles(f.bundleRoot)).toEqual(sealedBytes);
-    await expect(runCli(['inspect', ...select], () => {}, f)).resolves.toMatchObject({
-      disposition: 'quarantined',
-      selection: { kind: 'admission', requestId: f.requestId },
-    });
-    const repair = new Database(corePath, { fileMustExist: true });
-    try {
-      repair.exec('DROP TRIGGER d0_refuse_target_terminal');
-    } finally {
-      repair.close();
-    }
-    await expect(runCli(['finish', ...select], () => {}, f)).resolves.toMatchObject({
-      command: 'finish',
-      disposition: 'imported',
-      workspaceId,
-    });
-    const committed = tuple();
-    expect(committed.workspace_registry).toEqual([
-      expect.objectContaining({
-        workspace_id: workspaceId,
-        owner_user_id: f.targetOwner,
-        status: 'active',
-      }),
-    ]);
-    expect(committed.workspace_members).toEqual(
-      expect.arrayContaining(
-        [f.targetOwner, f.targetMember].map((user_id) =>
-          expect.objectContaining({ workspace_id: workspaceId, user_id, status: 'active' })
-        )
-      )
-    );
-    expect(committed.workspace_members).toHaveLength(2);
-    const observer = new Database(corePath, { readonly: true, fileMustExist: true });
-    const admission = recoveryJournalFact(observer, f.requestId, f.dataRoot)!;
-    observer.close();
-    expect(admission.state).toBe('finished');
-    expect(JSON.parse(admission.proof_json).result).toMatchObject({
-      disposition: 'imported',
-      workspaceId,
-    });
-    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(
-      JSON.parse(admission.proof_json).result
-    );
-    expect(tuple()).toEqual(committed);
-    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placedBytes);
-    expect(inventoryRegularFiles(f.bundleRoot)).toEqual(sealedBytes);
   }, 120_000);
 
   it.each(['owner', 'member'] as const)(
-    'refuses the selected MOVE when its mapped %s becomes disabled during the actual Core posting hold',
+    'refuses the selected MOVE when its mapped %s is disabled before exact finish',
     async (accountKind) => {
-      const f = await placedMoveFixture();
-      const scope = nativeProductScope(f.dataRoot, { kind: 'server' });
-      const database = `core:${scope.path}`;
-      const client = getControlStoreWorkerClient();
-      await client.open({
-        database,
-        path: scope.path,
-        dataRoot: f.dataRoot,
-        create: false,
-        initialize: 'core',
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      });
-      let release = await client.pauseForDataRootBackup(database);
-      const tuple = () =>
-        Object.fromEntries(
-          [
-            'control_executions',
-            'control_execution_steps',
-            'workspace_registry',
-            'workspace_members',
-            'audit_events',
-          ].map((table) => [table, rows(scope.path, table)])
-        );
-      const before = tuple();
-      const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-      const publication = vi.spyOn(client, 'recoveryTargetRegistration');
-      const actualOpen = client.open.bind(client);
-      let upstreamOpenRejected = false;
-      let upstreamOpenFailure: unknown;
-      const opening = vi.spyOn(client, 'open').mockImplementation((...args) => {
-        const operation = actualOpen(...args);
-        void operation.catch((error: unknown) => {
-          if (args[0].database === database) {
-            upstreamOpenRejected = true;
-            upstreamOpenFailure = error;
-          }
-        });
-        return operation;
-      });
-      const posts = vi.spyOn(Worker.prototype, 'postMessage');
-      const registrationPosts = () =>
-        posts.mock.calls.filter(
-          ([message]) =>
-            message.operation === 'recovery-target-registration' &&
-            message.database === database &&
-            message.input?.admissionId === f.requestId &&
-            message.input?.workspaceId === workspaceId
-        );
-      let settled = false;
-      const command = runCli(
-        [
+      const f = await heldMoveFixture();
+      const core = openCoreDb(f.dataRoot);
+      const writer = getControlStoreWorkerClient();
+      const registration = vi.spyOn(writer, 'recoveryTargetRegistration');
+      try {
+        const admission = readRecoveryExecution(core, f.requestId)!;
+        expect(admission).toMatchObject({ state: 'prepared' });
+        const before = inventoryRegularFiles(admission.candidate_ref);
+        core.sqlite
+          .transaction(() =>
+            disableCanonicalUser(core, accountKind === 'owner' ? f.targetOwner : f.targetMember)
+          )
+          .immediate();
+        await refuses(f, 'mapping-refused', [
           'finish',
           '--data-root',
           f.dataRoot,
@@ -769,53 +719,16 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
           workspaceId,
           '--request-id',
           f.requestId,
-        ],
-        () => {},
-        f
-      ).then(
-        (result) => {
-          settled = true;
-          return { result };
-        },
-        (error) => {
-          settled = true;
-          return { error };
-        }
-      );
-      try {
-        // A failed Core open can start cleanup before the producer settles. Its
-        // close needs this hold released, so observe the real rejection separately.
-        while (!publication.mock.calls.length && !settled && !upstreamOpenRejected)
-          await nextTurn();
-        expect(
-          upstreamOpenFailure,
-          'Actual selected Core open rejected before registration.'
-        ).toBeUndefined();
-        expect(publication).toHaveBeenCalledTimes(1);
-        expect(settled).toBe(false);
-        expect(registrationPosts()).toEqual([]);
-        const writer = openCoreDb(f.dataRoot);
-        try {
-          writer.sqlite
-            .transaction(() =>
-              disableCanonicalUser(writer, accountKind === 'owner' ? f.targetOwner : f.targetMember)
-            )
-            .immediate();
-        } finally {
-          writer.sqlite.close();
-        }
-        release();
-        release = () => {};
-        expect(await command).toMatchObject({ error: { code: 'mapping-refused' } });
-        expect(registrationPosts()).toHaveLength(1);
-        expect(tuple()).toEqual(before);
-        expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
+        ]);
+        expect(registration).not.toHaveBeenCalled();
+        expect(readRecoveryExecution(core, f.requestId)).toEqual(admission);
+        expect(inventoryRegularFiles(admission.candidate_ref)).toEqual(before);
+        expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
+        expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+        expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
       } finally {
-        release();
-        await command;
-        opening.mockRestore();
-        publication.mockRestore();
-        posts.mockRestore();
+        registration.mockRestore();
+        core.sqlite.close();
       }
     },
     120_000

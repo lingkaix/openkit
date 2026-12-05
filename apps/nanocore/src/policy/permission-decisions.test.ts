@@ -328,13 +328,13 @@ describe('permission decision recorder', () => {
     async (ownerScope) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-permission-public-fixture-'));
       let coreDb = openCoreDb(dataRoot);
+      applyMigrations(coreDb);
       let workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       const contextSummary = {
         fixture: ['g', 'hp_publicFixture sk-Latn'].join(''),
         nested: ['hf_publicFixture'],
       };
       try {
-        applyMigrations(coreDb);
         applyScopedMigrations(workspaceDb);
         if (ownerScope === 'workspace') await openTestNativeWorkspace(workspaceDb);
         const recorded = await recordProductPermissionDecision({

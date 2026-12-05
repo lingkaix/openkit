@@ -47,7 +47,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import * as dbOwner from '../storage/db.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
@@ -2455,7 +2455,7 @@ describe('terminal failed-start product recovery', () => {
         workspaceId: launchedPackage.scope.workspaceId,
       });
       expect(launchWorkspaceDb.sqlite.name).toBe(
-        join(f.dataRoot, 'workspaces', launchedPackage.scope.workspaceId, 'db/workspace.sqlite')
+        workspaceDbPath(f.dataRoot, launchedPackage.scope.workspaceId)
       );
       expect(backend.prepareLaunch).toHaveBeenCalledWith(
         await vi.mocked(backend.materialize).mock.results[0]!.value,

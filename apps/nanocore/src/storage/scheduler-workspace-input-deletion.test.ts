@@ -19,7 +19,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, readWorkspaceLifecycle } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { readWorkspaceQueueInput } from './workspace-queue-inputs.js';
 
@@ -73,15 +73,45 @@ it('deletes the original Workspace bytes while retaining a text-free cancelled s
       },
     });
     const deletionRequestId = randomUUID();
+    const headers = { authorization: `Bearer ${token.secret}` };
+    const direct = await app.request(
+      ...operationRequest(
+        'workspace.delete',
+        { workspaceId: workspace.id },
+        {
+          headers,
+          body: JSON.stringify({
+            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+            expectedRegistryRevision: 1,
+            requestId: deletionRequestId,
+          }),
+        }
+      )
+    );
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    expect(readWorkspaceQueueInput(dataRoot, scope, inputRef)).toEqual({
+      text,
+      originalInvocationId: requestId,
+    });
+    const archived = await app.request(
+      ...operationRequest('workspace.archive', { workspaceId: workspace.id }, { headers })
+    );
+    expect(archived.status, await archived.clone().text()).toBe(200);
+    expect(await archived.json()).toMatchObject({ state: 'archived' });
+    const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
     const response = await app.request(
       ...operationRequest(
         'workspace.delete',
         { workspaceId: workspace.id },
         {
-          headers: { authorization: `Bearer ${token.secret}` },
+          headers,
           body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
+            confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
+            expectedRegistryRevision: revision,
             requestId: deletionRequestId,
           }),
         }
@@ -111,9 +141,9 @@ it('deletes the original Workspace bytes while retaining a text-free cancelled s
       expect(columnNames).not.toContain('turn_input');
       expect(
         reopened.sqlite
-          .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
+          .prepare('SELECT lifecycle_state FROM workspace_registry WHERE workspace_id = ?')
           .get(workspace.id)
-      ).toEqual({ status: 'deleted' });
+      ).toEqual({ lifecycle_state: 'deleted' });
       expect(
         reopened.sqlite
           .prepare(

@@ -37,6 +37,7 @@ import { openWorkspaceReadDb } from './storage/db.js';
 import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
+import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
 import { readRecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
   openAdmittedTestNanoHost,
@@ -1374,11 +1375,19 @@ describe('C-a composed snapshot App API', () => {
         const input = { workspaceId, backupId, requestId, acknowledgeLostSafety: false };
         const publish = durableBytes.publishCanonicalPath;
         let reachedPlacement = false;
+        let unselectedPlacement: { candidateExists: boolean; selection: string } | undefined;
         const intercept = vi
           .spyOn(durableBytes, 'publishCanonicalPath')
           .mockImplementation((source, destination) => {
             if (destination === candidate) {
               reachedPlacement = true;
+              if (decision === 'reopen') {
+                publish(source, destination);
+                unselectedPlacement = {
+                  candidateExists: existsSync(candidate),
+                  selection: workspaceDbPath(f.dataRoot, workspaceId),
+                };
+              }
               throw new Error('Interrupt publication before selecting the new generation.');
             }
             return publish(source, destination);
@@ -1386,6 +1395,8 @@ describe('C-a composed snapshot App API', () => {
         const interrupted = await request(f.app, 'workspace.backup-restore', input);
         intercept.mockRestore();
         expect(reachedPlacement).toBe(true);
+        if (decision === 'reopen')
+          expect(unselectedPlacement).toEqual({ candidateExists: true, selection: predecessor });
         expect(interrupted.ok).toBe(false);
         expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
         expect(readFileSync(predecessor)).toEqual(predecessorBytes);
@@ -1487,6 +1498,99 @@ describe('C-a composed snapshot App API', () => {
     },
     120_000
   );
+
+  it('replays an atomic W1 commit after the native host loses its reply', async () => {
+    const f = await fixture();
+    const requestId = randomUUID();
+    const backupId = allocateEntityId('wsbak');
+    try {
+      await f.store.updateThread(workspaceId, DEMO_THREAD_ID, { name: 'History in the backup' });
+      const captured = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId,
+        purpose: 'backup',
+      });
+      expect(captured.status, await captured.clone().text()).toBe(200);
+      await f.store.updateThread(workspaceId, DEMO_THREAD_ID, { name: 'Archived predecessor' });
+      await archiveForRestore(f.app);
+      const root = join(f.dataRoot, 'workspaces', workspaceId);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(
+        workspaceGenerationPath(root, workspaceId, 1)
+      );
+      const input = { workspaceId, backupId, requestId, acknowledgeLostSafety: false };
+      const client = getControlStoreWorkerClient() as unknown as {
+        receive(value: unknown, host: { worker: Worker }): void;
+      };
+      const receive = client.receive.bind(client);
+      const postMessage = Worker.prototype.postMessage;
+      let writeId: unknown;
+      let lostCommitReply = false;
+      let closedHost: Promise<number> | undefined;
+      const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        ...args: Parameters<Worker['postMessage']>
+      ) {
+        const [command] = args as [
+          {
+            id?: unknown;
+            operation?: string;
+            statements?: { parameters?: readonly unknown[] }[];
+          },
+        ];
+        if (
+          command.operation === 'write' &&
+          command.statements?.some(({ parameters }) => parameters?.includes(requestId))
+        )
+          writeId = command.id;
+        return postMessage.apply(this, args);
+      });
+      const replies = vi.spyOn(client, 'receive').mockImplementation((value, host) => {
+        const reply = value as { id?: unknown; operation?: string; status?: string };
+        if (
+          writeId !== undefined &&
+          reply.id === writeId &&
+          reply.operation === 'write' &&
+          reply.status === 'ok'
+        ) {
+          lostCommitReply = true;
+          closedHost = host.worker.terminate();
+        } else receive(value, host);
+      });
+      try {
+        const interrupted = await request(f.app, 'workspace.backup-restore', input);
+        expect(lostCommitReply).toBe(true);
+        expect(interrupted.ok).toBe(false);
+      } finally {
+        posts.mockRestore();
+        replies.mockRestore();
+        await closedHost;
+      }
+      const receipt = () =>
+        readWorkspaceLifecycleReceipt(
+          { coreDb: f.coreDb, workspaceId },
+          'workspace.backup-restore',
+          requestId
+        );
+      const original = receipt();
+      expect(original).toEqual(expect.any(String));
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(selected).toBe(workspaceGenerationPath(root, workspaceId, 2));
+      const selectedBytes = readFileSync(selected);
+      await shutdownControlStoreWorkerClient();
+      const nanoHostStorage = await reopenAdmittedTestNanoHost(f.coreDb);
+      const store = new FsStore({ dataRoot: f.dataRoot });
+      const restarted = createAppWithLocalIdentity({ ...f.appOptions, store, nanoHostStorage });
+      const replay = await request(restarted, 'workspace.backup-restore', input);
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toEqual(JSON.parse(original!));
+      expect(receipt()).toBe(original);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+      expect(readFileSync(selected)).toEqual(selectedBytes);
+      expect(store.getThread(workspaceId, DEMO_THREAD_ID).name).toBe('History in the backup');
+    } finally {
+      closeTestCoreDb(f.coreDb);
+    }
+  }, 120_000);
 
   it('inspects the original target admission created by real public restore and refuses an unknown request', async () => {
     const f = await fixture();
@@ -1719,7 +1823,7 @@ describe('C-a composed snapshot App API', () => {
         const frozen = blocker === 'current freeze';
         expect(ApiErrorSchema.parse(await response.json())).toMatchObject({
           code: 'workspace_lifecycle_conflict',
-          message: 'Restore requires an Archived Workspace.',
+          message: expect.stringContaining('workspace.archive'),
         });
         if (turn) {
           expect(f.store.getTurnById(turn.id)).toEqual(turn);

@@ -24,7 +24,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -562,6 +562,13 @@ function tree(root: string): Record<string, string> {
       ];
     })
   );
+}
+
+/**
+ * Names only the selected database. Other generations remain in the tree comparison.
+ */
+function selectedTreeDatabase(dataRoot: string): string {
+  return `/db/${basename(workspaceDbPath(dataRoot, workspaceId))}`;
 }
 
 /** A read-only existing database observation proves the actual native rows in the cut. */
@@ -2469,8 +2476,9 @@ describe('C-a nonwaiting native holds', () => {
       );
       const afterSessionWrite = tree(f.workspaceRoot);
       // SQLite readers may update SHM lock metadata; canonical rows and every other byte stay exact.
-      delete beforeSessionWrite['/db/workspace.sqlite-shm'];
-      delete afterSessionWrite['/db/workspace.sqlite-shm'];
+      const selectedShm = `${selectedTreeDatabase(f.dataRoot)}-shm`;
+      delete beforeSessionWrite[selectedShm];
+      delete afterSessionWrite[selectedShm];
       expect(afterSessionWrite).toEqual(beforeSessionWrite);
       expect(checkpointPosts(database)).toHaveLength(0);
       expect(checkpointPosts(siblingDatabase)).toHaveLength(1);
@@ -4536,11 +4544,8 @@ describe('C-a independent sealed generations', () => {
       }
       expect(tree(previousInput.bundleRoot)).toEqual(previousBytes);
       const afterSource = tree(f.workspaceRoot);
-      for (const path of [
-        '/db/workspace.sqlite',
-        '/db/workspace.sqlite-wal',
-        '/db/workspace.sqlite-shm',
-      ]) {
+      const selected = selectedTreeDatabase(f.dataRoot);
+      for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
         delete beforeSource[path];
         delete afterSource[path];
       }
@@ -5279,11 +5284,8 @@ describe('C-a independent sealed generations', () => {
     expect(result).toBeUndefined();
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
     const afterSource = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete beforeSource[path];
       delete afterSource[path];
     }
@@ -5469,11 +5471,8 @@ describe('C-a independent sealed generations', () => {
     expect(readFileSync(sourcePath)).toEqual(authored);
     expect(lstatSync(sourcePath).mode & 0o777).toBe(0o640);
     const after = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete before[path];
       delete after[path];
     }
@@ -5536,11 +5535,8 @@ describe('C-a independent sealed generations', () => {
     }
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
     const afterSource = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete beforeSource[path];
       delete afterSource[path];
     }
@@ -5617,11 +5613,8 @@ describe('C-a independent sealed generations', () => {
       expect(calls).toBe(1);
       expect(publishedDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
       const afterSource = tree(f.workspaceRoot);
-      for (const path of [
-        '/db/workspace.sqlite',
-        '/db/workspace.sqlite-wal',
-        '/db/workspace.sqlite-shm',
-      ]) {
+      const selected = selectedTreeDatabase(f.dataRoot);
+      for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
         delete beforeSource[path];
         delete afterSource[path];
       }

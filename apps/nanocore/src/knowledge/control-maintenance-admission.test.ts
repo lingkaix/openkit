@@ -21,6 +21,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { settleStagedServerWorkCommand } from '../storage/server-work-command.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -100,7 +101,7 @@ function fixture(kind: 'workspace' | 'user' = 'workspace') {
     });
   });
   let nativeClient: ReturnType<typeof getControlStoreWorkerClient> | undefined;
-  const path = join(root, 'workspaces', workspaceId, 'db', 'workspace.sqlite');
+  const path = workspaceDbPath(root, workspaceId);
   onTestFinished(async () => {
     await nativeClient?.shutdown();
     await worker.terminate();

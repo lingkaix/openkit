@@ -130,7 +130,7 @@ import {
   openWorkspaceDb,
   serverStoragePath,
 } from '../storage/db.js';
-import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { ensureLayout, readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
@@ -28337,7 +28337,7 @@ describe('retired Workspace resident isolation', () => {
           ).toBe(false);
           // Read-only owner observation proves retained native provenance; it grants no executable admission.
           const retainedReader = openControlStoreProductReadHandle(
-            join(dataRoot, 'workspaces', retiredWorkspaceId, 'db', 'workspace.sqlite'),
+            workspaceDbPath(dataRoot, retiredWorkspaceId),
             { kind: 'workspace', workspaceId: retiredWorkspaceId }
           );
           try {

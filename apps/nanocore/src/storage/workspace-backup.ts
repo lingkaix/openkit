@@ -1811,7 +1811,7 @@ export async function runWorkspaceSnapshotMaintenance(
   const workspaceIds = (
     input.source.coreDb.sqlite
       .prepare(
-        "SELECT workspace_id FROM workspace_registry WHERE status='active' ORDER BY workspace_id"
+        "SELECT workspace_id FROM workspace_registry WHERE status='active' AND lifecycle_state <> 'deleted' ORDER BY workspace_id"
       )
       .pluck()
       .all() as string[]
@@ -2653,7 +2653,7 @@ async function captureWorkspaceBackup(
           accounts: {
             ownerId: sqlite
               .prepare(
-                "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active'"
+                "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active' AND lifecycle_state <> 'deleted'"
               )
               .pluck()
               .get(input.workspaceId) as string,

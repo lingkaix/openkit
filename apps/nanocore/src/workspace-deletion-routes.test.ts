@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
+import * as durableBytes from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { expect, it, vi } from 'vitest';
@@ -26,7 +27,6 @@ import {
   revokeOpenKitAccessTokenRecord,
 } from './auth/access-token-store.js';
 import type { AuthVariables } from './auth/middleware.js';
-import { requireAdministratorOperation } from './auth/operation-authorizer.js';
 import { disableCanonicalUser } from './auth/user-lifecycle.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { SimulatedTurnExecutor } from './lib/simulator.js';
@@ -67,19 +67,21 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
+import {
+  openCoreDb,
+  openWorkspaceDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from './storage/db.js';
+import { workspaceDbPath } from './storage/fs-layout.js';
 import { retrieveWorkspaceKnowledge } from './storage/index-rebuild.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   readWorkspaceSnapshotMetadata,
-  withVerifiedWorkspaceSnapshotSource,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  withVerifiedWorkspaceBackupBundle,
 } from './storage/workspace-backup-bundle.js';
-import {
-  readRecoveryExecution,
-  resumeWorkspaceRecoveryOwner,
-} from './storage/workspace-recovery-journal.js';
-import { finishWorkspaceRecoveryAtCore } from './storage/workspace-restore.js';
 import {
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
@@ -95,13 +97,16 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { recoveryJournalFact } from './test-support/recovery-journal.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,
 } from './worker-environments/worker-environment-operations.js';
-import { WORKSPACE_DELETION_LEGAL_HOLD_OWNERS } from './workspace-deletion-evidence.js';
+import {
+  existingWorkspaceDeletionClosureRoot,
+  verifyWorkspaceDeletionClosure,
+  WORKSPACE_DELETION_LEGAL_HOLD_OWNERS,
+} from './workspace-deletion-evidence.js';
 import * as deletionRequestOwner from './workspace-deletion-request.js';
 import {
   createWorkspaceDeletionRequest,
@@ -145,6 +150,7 @@ it.each(['workspace', 'server-admin'] as const)(
         mode: 'server',
         store,
         workerMcpGateway: gateway,
+        nanoHostStorage: await openAdmittedTestNanoHost(coreDb),
       });
       const headers = {
         authorization: `Bearer ${token.secret}`,
@@ -189,12 +195,21 @@ it.each(['workspace', 'server-admin'] as const)(
         )
       );
       expect(response.status).toBe(409);
-      // Current API Projection owns the personal deletion code and absence of details.
-      const error = await response.json();
-      expect(error.code).toBe('personal_workspace_not_deletable');
-      expect(error).not.toHaveProperty('details');
+      expect(await response.json()).toMatchObject({
+        code: 'workspace_lifecycle_conflict',
+        message: expect.stringContaining('workspace.archive'),
+      });
+      const chained = await app.request(
+        ...operationRequest('workspace.archive', { workspaceId, deleteAfter: true }, { headers })
+      );
+      expect(chained.status, await chained.clone().text()).toBe(409);
+      const error = await chained.json();
+      expect(error).toMatchObject({
+        code: 'workspace_deletion_blocked',
+        details: { holdRecordIds: [] },
+      });
       expect(
-        parseWorkspaceSharingError(new ApiCallError(response.status, error.message, error))
+        parseWorkspaceSharingError(new ApiCallError(chained.status, error.message, error))
       ).not.toBeNull();
       expect(close).not.toHaveBeenCalled();
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(dataRoot, workspaceId)).toBe(
@@ -604,6 +619,8 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
         workspaceDb.sqlite.close();
       }
       const app = createApp({
+        nanoHostStorage: await openAdmittedTestNanoHost(coreDb),
+        releaseIdentity: { releaseTag: null, sourceCommit: '1'.repeat(40) },
         coreDb,
         dataRoot,
         mode: 'local',
@@ -614,21 +631,33 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
         owner === 'evidence-bundle'
           ? '00000000-0000-4000-8000-000000000013'
           : '00000000-0000-4000-8000-000000000014';
-      const response = await app.request(
-        ...operationRequest(
-          'workspace.delete',
-          { workspaceId: workspace.id },
-          {
-            body: JSON.stringify({
-              confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-              expectedRegistryRevision: 1,
-              requestId,
-            }),
-            headers: { 'content-type': 'application/json' },
-            method: 'POST',
-          }
-        )
+      const deleteFrom = (revision: number) =>
+        app.request(
+          ...operationRequest(
+            'workspace.delete',
+            { workspaceId: workspace.id },
+            {
+              body: JSON.stringify({
+                confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
+                expectedRegistryRevision: revision,
+                requestId,
+              }),
+            }
+          )
+        );
+      const direct = await deleteFrom(1);
+      expect(direct.status).toBe(409);
+      expect(await direct.json()).toMatchObject({
+        code: 'workspace_lifecycle_conflict',
+        message: expect.stringContaining('workspace.archive'),
+      });
+      const archive = await app.request(
+        ...operationRequest('workspace.archive', { workspaceId: workspace.id })
       );
+      expect(archive.status, await archive.clone().text()).toBe(200);
+      expect(await archive.json()).toMatchObject({ state: 'archived' });
+      const before = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!;
+      const response = await deleteFrom(before.revision);
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({
         code: 'workspace_deletion_blocked',
@@ -641,11 +670,7 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
           join(dataRoot, 'server', 'exports', 'workspace-deletions', workspace.id, requestId)
         )
       ).toBe(false);
-      expect(
-        coreDb.sqlite
-          .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
-          .get(workspace.id)
-      ).toEqual({ revision: 1, status: 'active' });
+      expect(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)).toEqual(before);
     } finally {
       coreDb.sqlite.close();
       await shutdownControlStoreWorkerClient();
@@ -654,7 +679,7 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
   }
 );
 
-it('refuses running work before admission and preserves exact deletion retry after cleanup failure', async () => {
+it('refuses direct Active deletion without disturbing a busy AgentSession', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-deletion-route-'));
   const coreDb = openCoreDb(dataRoot);
   const workerMcpGateway = createDefaultWorkerMcpGateway(coreDb);
@@ -691,10 +716,11 @@ it('refuses running work before admission and preserves exact deletion retry aft
       { visibility: 'private', privateOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001' }
     );
     const timestamp = new Date().toISOString();
+    const sessionId = testEntityId('as', 'session_workspace_deletion_blocker');
     await store.createAgentSession({
       agentId: 'agent_codex_host',
       createdAt: timestamp,
-      id: testEntityId('as', 'session_workspace_deletion_blocker'),
+      id: sessionId,
       message: null,
       status: 'busy',
       threadId: thread.id,
@@ -725,7 +751,6 @@ it('refuses running work before admission and preserves exact deletion retry aft
       workspace.id,
       requestId
     );
-    const requestPath = join(requestRoot, 'request.json');
     const beforeRegistry = coreDb.sqlite
       .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
       .get(workspace.id);
@@ -737,15 +762,9 @@ it('refuses running work before admission and preserves exact deletion retry aft
     expect(response.status).toBe(409);
     const refusal = await response.json();
     expect(refusal).toMatchObject({
-      code: 'workspace_blocked',
-      details: {
-        workspaceId: workspace.id,
-        operation: 'delete',
-        retryable: false,
-        blockers: expect.any(Array),
-      },
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
     });
-    expect(refusal.details.blockers.length).toBeGreaterThan(0);
     expect(JSON.stringify(refusal)).not.toContain(dataRoot);
     expect(closeWorkspaceMcpSessions).not.toHaveBeenCalled();
     expect(existsSync(requestRoot)).toBe(false);
@@ -761,126 +780,7 @@ it('refuses running work before admission and preserves exact deletion retry aft
     expect(lstatSync(sourceRoot).ino).toBe(sourceInode);
     expect(store.getThread(workspace.id, thread.id)).toEqual(thread);
 
-    await store.updateAgentSession(testEntityId('as', 'session_workspace_deletion_blocker'), {
-      status: 'closed',
-      updatedAt: new Date().toISOString(),
-    });
-    closeWorkspaceMcpSessions.mockRejectedValueOnce(new Error('injected MCP cleanup failure'));
-    const cleanupFailure = await remove();
-    expect(cleanupFailure.status).toBe(409);
-    expect(await cleanupFailure.json()).toMatchObject({ code: 'recovery_required' });
-    expect(closeWorkspaceMcpSessions).toHaveBeenCalledExactlyOnceWith(workspace.id);
-    expect(existsSync(sourceRoot)).toBe(true);
-    expect(lstatSync(sourceRoot).ino).toBe(sourceInode);
-    expect(store.getThread(workspace.id, thread.id)).toEqual(thread);
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
-        .get(workspace.id)
-    ).toEqual(beforeRegistry);
-    expect(coreDb.sqlite.prepare('SELECT * FROM idempotency_requests').all()).toEqual(
-      beforeReceipts
-    );
-    expect(coreDb.sqlite.prepare('SELECT * FROM audit_events').all()).toEqual(beforeAudits);
-
-    const requestRootStat = lstatSync(requestRoot);
-    const requestStat = lstatSync(requestPath);
-    const requestRecord = JSON.parse(readFileSync(requestPath, 'utf8')) as Record<string, unknown>;
-    const retainedRequest = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
-    expect(requestRootStat.isDirectory()).toBe(true);
-    expect(requestRootStat.mode & 0o777).toBe(0o700);
-    expect(requestStat.isFile()).toBe(true);
-    expect(requestStat.mode & 0o777).toBe(0o600);
-    expect(requestRecord).toMatchObject({
-      confirmation,
-      expectedRegistryRevision: 1,
-      originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      phase: 'requested',
-      requestId,
-      schemaVersion: 1,
-      workspaceId: workspace.id,
-      recoveryBackupId: expect.any(String),
-    });
-    expect(
-      existsSync(
-        join(
-          dataRoot,
-          'server',
-          'backups',
-          'workspaces',
-          workspace.id,
-          requestRecord.recoveryBackupId as string,
-          'seal.json'
-        )
-      )
-    ).toBe(false);
-    expect(JSON.stringify(requestRecord)).not.toContain(dataRoot);
-    const changedInput = await remove({
-      confirmation: `permanently-delete-workspace:${workspace.id}:2`,
-      expectedRegistryRevision: 2,
-      requestId,
-    });
-    expect(changedInput.status).toBe(409);
-    expect(await changedInput.json()).toMatchObject({ code: 'idempotency_key_conflict' });
-    const competingRequest = await remove({
-      ...input,
-      requestId: '00000000-0000-4000-8000-000000000015',
-    });
-    expect(competingRequest.status).toBe(409);
-    expect(await competingRequest.json()).toMatchObject({ code: 'workspace_deletion_in_progress' });
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(
-      retainedRequest
-    );
-    expect(closeWorkspaceMcpSessions).toHaveBeenCalledTimes(1);
-
-    const retry = await remove();
-    expect(retry.status, await retry.clone().text()).toBe(200);
-    const result = await retry.json();
-    expect(result).toMatchObject({
-      deletion: { phase: 'cleaned', status: 'deleted', workspaceId: workspace.id },
-    });
-    expect(closeWorkspaceMcpSessions).toHaveBeenCalledTimes(2);
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toMatchObject({
-      originalOwnerUserId: requestRecord.originalOwnerUserId,
-      recoveryBackupId: requestRecord.recoveryBackupId,
-      phase: 'cleaned',
-    });
-    expect(
-      coreDb.sqlite
-        .prepare(
-          'SELECT owner_user_id, status, revision FROM workspace_registry WHERE workspace_id = ?'
-        )
-        .get(workspace.id)
-    ).toEqual({ owner_user_id: requestRecord.originalOwnerUserId, status: 'deleted', revision: 3 });
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?')
-        .get(requestId)
-    ).toEqual({ count: 1 });
-    expect(
-      coreDb.sqlite
-        .prepare(
-          "SELECT COUNT(*) AS count FROM audit_events WHERE workspace_id = ? AND request_id = ? AND outcome = 'succeeded'"
-        )
-        .get(workspace.id, requestId)
-    ).toEqual({ count: 1 });
-    const replay = await remove();
-    expect(replay.status).toBe(200);
-    expect(await replay.json()).toEqual(result);
-    expect(closeWorkspaceMcpSessions).toHaveBeenCalledTimes(2);
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?')
-        .get(requestId)
-    ).toEqual({ count: 1 });
-    expect(
-      coreDb.sqlite
-        .prepare(
-          "SELECT COUNT(*) AS count FROM audit_events WHERE workspace_id = ? AND request_id = ? AND outcome = 'succeeded'"
-        )
-        .get(workspace.id, requestId)
-    ).toEqual({ count: 1 });
+    expect(store.getAgentSession(sessionId).status).toBe('busy');
   } finally {
     await workerMcpGateway.close();
     coreDb.sqlite.close();
@@ -2142,7 +2042,7 @@ it.each(['export', 'closure', 'staged-contradiction'] as const)(
   }
 );
 
-it('preserves private Thread ownership only through the exact current deletion recovery backup', async () => {
+it('preserves private Thread ownership only in the sealed W8 backup', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-private-deletion-backup-'));
   const coreDb = openCoreDb(dataRoot);
   try {
@@ -2167,6 +2067,7 @@ it('preserves private Thread ownership only through the exact current deletion r
       'conversation',
       { visibility: 'private', privateOwnerUserId }
     );
+    const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const app = createApp({
       coreDb,
       dataRoot,
@@ -2175,91 +2076,110 @@ it('preserves private Thread ownership only through the exact current deletion r
       turnExecutor: new SimulatedTurnExecutor({ coreDb }),
       releaseIdentity: {
         releaseTag: null,
-        sourceCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        sourceCommit,
       },
     });
     const requestId = '00000000-0000-4000-8000-000000000974';
-    const deleted = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            requestId,
-            expectedRegistryRevision: 1,
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-          }),
-        }
-      )
-    );
-    expect(deleted.status, await deleted.clone().text()).toBe(200);
-    expect(await deleted.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
-    const request = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
-    const backup = await readWorkspaceSnapshotMetadata({
-      ...WORKSPACE_BACKUP_POLICY,
-      dataRoot,
-      workspaceId: workspace.id,
-      backupId: request.recoveryBackupId!,
-    });
-    const wrongRequest = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: '00000000-0000-4000-8000-000000000975',
-            requestId: randomUUID(),
-          }),
-        }
-      )
-    );
-    expect(wrongRequest.status).toBe(409);
-    expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(request);
-    expect(
-      (
-        await readWorkspaceSnapshotMetadata({
-          ...WORKSPACE_BACKUP_POLICY,
-          dataRoot,
-          workspaceId: workspace.id,
-          backupId: request.recoveryBackupId!,
-        })
-      ).manifestDigest
-    ).toBe(backup.manifestDigest);
-    const recoveryRequestId = randomUUID();
-    const recover = () =>
+    const remove = (revision: number) =>
       app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              requestId,
+              expectedRegistryRevision: revision,
+              confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
+            }),
+          }
+        )
+      );
+    const direct = await remove(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision);
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    const archive = await app.request(
+      ...operationRequest('workspace.archive', { workspaceId: workspace.id })
+    );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
+    const deleted = await remove(revision);
+    expect(deleted.status, await deleted.clone().text()).toBe(200);
+    const result = await deleted.json();
+    expect(result).toMatchObject({ deletion: { phase: 'cleaned' } });
+    expect(JSON.stringify(result)).not.toContain(privateThread.id);
+    const readReceipt = () =>
+      coreDb.sqlite
+        .prepare(
+          "SELECT response_json FROM idempotency_requests WHERE request_id = ? AND command_name = 'workspace.lifecycle-delete'"
+        )
+        .pluck()
+        .get(requestId) as string;
+    const receipt = readReceipt();
+    const backup = join(
+      dataRoot,
+      'server/backups/workspaces',
+      workspace.id,
+      result.deletion.recoveryBackupId
+    );
+    const manifestPath = join(backup, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const manifestBytes = readFileSync(manifestPath);
+    for (const deletionRequestId of [requestId, '00000000-0000-4000-8000-000000000975']) {
+      const refused = await app.request(
         ...operationRequest(
           'workspace.deleted-recover',
           { workspaceId: workspace.id },
-          { body: JSON.stringify({ deletionRequestId: requestId, requestId: recoveryRequestId }) }
+          { body: JSON.stringify({ deletionRequestId, requestId: randomUUID() }) }
         )
       );
-    const recovered = await recover();
-    expect(recovered.status, await recovered.clone().text()).toBe(200);
-    const result = await recovered.json();
-    expect(result).toMatchObject({
-      command: 'restore',
-      disposition: 'restored',
-      workspaceId: workspace.id,
-    });
-    expect(JSON.stringify(result)).not.toContain(privateThread.id);
-    expect(store.getThread(workspace.id, privateThread.id)).toEqual(
-      expect.objectContaining({ id: privateThread.id, visibility: 'private', privateOwnerUserId })
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({
+        code: 'recovery_required',
+        message: expect.stringContaining('retained backup and deletion closure'),
+      });
+      expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
+      expect(readReceipt()).toBe(receipt);
+    }
+    await withVerifiedWorkspaceBackupBundle(
+      {
+        ...WORKSPACE_BACKUP_POLICY,
+        bundleRoot: backup,
+        stagingParent: dataRoot,
+        admission: new FileStorageAdmission(dataRoot, () => 0n),
+        expectedRelease: { version: 'source', buildId: sourceCommit },
+      },
+      async (bundle) => {
+        expect(bundle.manifestDigest).toBe(JSON.parse(receipt).recoveryBackupManifestDigest);
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of bundle.readFile('db/workspace.sqlite')) chunks.push(chunk);
+        const path = join(dataRoot, 'private-retention.sqlite');
+        writeFileSync(path, Buffer.concat(chunks));
+        const sqlite = new Database(path, { readonly: true, fileMustExist: true });
+        try {
+          const row = sqlite
+            .prepare('SELECT record_json FROM control_threads WHERE id = ?')
+            .pluck()
+            .get(privateThread.id);
+          expect(JSON.parse(String(row))).toEqual(
+            expect.objectContaining({
+              id: privateThread.id,
+              visibility: 'private',
+              privateOwnerUserId,
+            })
+          );
+        } finally {
+          sqlite.close();
+        }
+      }
     );
-    const replay = await recover();
+    const replay = await remove(revision);
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(result);
-    expect(
-      (
-        await readWorkspaceSnapshotMetadata({
-          ...WORKSPACE_BACKUP_POLICY,
-          dataRoot,
-          workspaceId: workspace.id,
-          backupId: request.recoveryBackupId!,
-        })
-      ).manifestDigest
-    ).toBe(backup.manifestDigest);
+    expect(readReceipt()).toBe(receipt);
+    expect(readFileSync(manifestPath)).toEqual(manifestBytes);
   } finally {
     coreDb.sqlite.close();
     await shutdownControlStoreWorkerClient();
@@ -2362,30 +2282,47 @@ it('retains a Thread-owned retrieval trace in the verified operational deletion 
     );
     const unboundRequestId = '00000000-0000-4000-8000-000000000903';
     const requestId = '00000000-0000-4000-8000-000000000902';
-    const response = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
+    const remove = (revision: number) =>
+      app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
+              expectedRegistryRevision: revision,
+              requestId,
+            }),
+          }
+        )
+      );
+    const direct = await remove(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision);
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    const archive = await app.request(
+      ...operationRequest('workspace.archive', { workspaceId: workspace.id })
     );
-
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const response = await remove(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision);
     expect(response.status, await response.clone().text()).toBe(200);
     const deleted = await response.json();
     expect(deleted).toMatchObject({
       deletion: { phase: 'cleaned', status: 'deleted', workspaceId: workspace.id },
     });
-    const deletion = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
+    const readReceipt = () =>
+      coreDb.sqlite
+        .prepare(
+          "SELECT response_json FROM idempotency_requests WHERE request_id = ? AND command_name = 'workspace.lifecycle-delete'"
+        )
+        .pluck()
+        .get(requestId) as string;
+    const receipt = readReceipt();
+    const deletion = JSON.parse(receipt);
     expect(deletion).toMatchObject({
-      phase: 'cleaned',
       recoveryBackupId: deleted.deletion.recoveryBackupId,
       recoveryBackupManifestDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
     });
@@ -2399,17 +2336,21 @@ it('retains a Thread-owned retrieval trace in the verified operational deletion 
       )
     );
     expect(unboundRecovery.status).toBe(409);
+    expect(await unboundRecovery.json()).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringContaining('retained backup and deletion closure'),
+    });
     expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(deletion);
-    const exportedTrace = await withVerifiedWorkspaceSnapshotSource(
+    expect(readReceipt()).toBe(receipt);
+    const exportedTrace = await withVerifiedWorkspaceBackupBundle(
       {
         ...WORKSPACE_BACKUP_POLICY,
-        dataRoot,
-        source: {
-          kind: 'local-snapshot',
-          workspaceId: workspace.id,
-          backupId: deletion.recoveryBackupId!,
-        },
+        bundleRoot: join(
+          dataRoot,
+          'server/backups/workspaces',
+          workspace.id,
+          deletion.recoveryBackupId
+        ),
         stagingParent: join(dataRoot, 'server', 'backups'),
         admission: new FileStorageAdmission(dataRoot, () => 0n),
         expectedRelease: {
@@ -2437,7 +2378,6 @@ it('retains a Thread-owned retrieval trace in the verified operational deletion 
 
 it('terminates ordinary Workspace authority and retains exact Core tombstone lineage', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-deletion-terminal-'));
-  const workspaceBackupParent = mkdtempSync(join(tmpdir(), 'openkit-workspace-deletion-backup-'));
   const coreDb = openCoreDb(dataRoot);
 
   try {
@@ -2520,25 +2460,34 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
       .run(workspace.id, nowIso, nowIso);
     expect(privateThread.privateOwnerUserId).toBe('usr_00000000-0000-7000-8000-000000000001');
     const canonicalWorkspaceRoot = join(dataRoot, 'workspaces', workspace.id);
-    const workspaceBackupRoot = join(workspaceBackupParent, 'workspace');
-    cpSync(canonicalWorkspaceRoot, workspaceBackupRoot, { recursive: true });
-
     const requestId = '00000000-0000-4000-8000-000000000011';
-    const response = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
+    const remove = (revision: number) =>
+      app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            body: JSON.stringify({
+              confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
+              expectedRegistryRevision: revision,
+              requestId,
+            }),
+          }
+        )
+      );
+    const direct = await remove(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision);
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    const archive = await app.request(
+      ...operationRequest('workspace.archive', { workspaceId: workspace.id })
     );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const archived = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!;
+    const response = await remove(archived.revision);
 
     expect(response.status, await response.clone().text()).toBe(200);
     const deleted = await response.json();
@@ -2553,11 +2502,19 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
         workspaceId: workspace.id,
       },
     });
-    const completedRequest = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
+    const readReceipt = () =>
+      coreDb.sqlite
+        .prepare(
+          "SELECT response_json FROM idempotency_requests WHERE request_id = ? AND command_name = 'workspace.lifecycle-delete'"
+        )
+        .pluck()
+        .get(requestId) as string;
+    const receipt = readReceipt();
+    const completedRequest = JSON.parse(receipt);
     expect(completedRequest.recoveryBackupId).toBe(deleted.deletion.recoveryBackupId);
-    expect(completedRequest.closureId).toBe(`wsclose_delete_${requestId}`);
+    expect(completedRequest.closureId).toBe(deleted.deletion.closureId);
     const workspaceExportsRoot = join(dataRoot, 'server', 'exports', 'workspaces', workspace.id);
-    expect(existsSync(join(workspaceExportsRoot, priorExport.exportId))).toBe(false);
+    expect(existsSync(join(workspaceExportsRoot, priorExport.exportId))).toBe(true);
     const workspaceBackupsRoot = join(dataRoot, 'server', 'backups', 'workspaces', workspace.id);
     expect(readdirSync(workspaceBackupsRoot).filter((entry) => entry !== 'objects')).toEqual([
       completedRequest.recoveryBackupId,
@@ -2565,13 +2522,13 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
     expect(
       coreDb.sqlite
         .prepare(
-          `SELECT owner_user_id, status, revision
+          `SELECT owner_user_id, lifecycle_state AS status, revision
            FROM workspace_registry WHERE workspace_id = ?`
         )
         .get(workspace.id)
     ).toEqual({
       owner_user_id: 'usr_00000000-0000-7000-8000-000000000001',
-      revision: 3,
+      revision: archived.revision + 1,
       status: 'deleted',
     });
     expect(
@@ -2622,294 +2579,51 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
       listActiveWorkspaceIdsForActor(coreDb, 'usr_00000000-0000-7000-8000-000000000001')
     ).not.toContain(workspace.id);
 
-    const deletionRequestPath = join(
+    const closureRoot = existingWorkspaceDeletionClosureRoot(
       dataRoot,
-      'server',
-      'exports',
-      'workspace-deletions',
       workspace.id,
-      requestId,
-      'request.json'
+      completedRequest.closureId
     );
-    const cleanupSentinel = join(dataRoot, 'server', 'deletion-cleanup-sentinel');
-    writeFileSync(cleanupSentinel, 'must survive');
-    writeFileSync(
-      deletionRequestPath,
-      `${JSON.stringify({
-        ...completedRequest,
-        cleanedAt: null,
-        phase: 'deleted',
-        stagingRelativePath: 'server',
-      })}\n`
-    );
-    const unsafeCleanupReplay = await app.request(
+    const verifyClosure = () =>
+      verifyWorkspaceDeletionClosure({
+        closureRoot,
+        workspaceId: workspace.id,
+        originalOwnerUserId: privateThread.privateOwnerUserId!,
+        sourceRegistryRevision: archived.revision,
+        requestId,
+        closureId: completedRequest.closureId,
+        recoveryBackupId: completedRequest.recoveryBackupId,
+        recoveryBackupManifestDigest: completedRequest.recoveryBackupManifestDigest,
+      });
+    expect(verifyClosure().manifestDigest).toBe(completedRequest.closureDigest);
+    expect(lstatSync(closureRoot).mode & 0o777).toBe(0o700);
+    expect(lstatSync(join(closureRoot, 'workspace-closure.json')).mode & 0o777).toBe(0o600);
+    const unexpected = join(closureRoot, 'unexpected.txt');
+    writeFileSync(unexpected, 'not inventoried');
+    expect(verifyClosure).toThrow();
+    rmSync(unexpected);
+    expect(verifyClosure().manifestDigest).toBe(completedRequest.closureDigest);
+    const refused = await app.request(
       ...operationRequest(
-        'workspace.delete',
+        'workspace.deleted-recover',
         { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
+        { body: JSON.stringify({ deletionRequestId: requestId, requestId: randomUUID() }) }
       )
     );
-    expect(unsafeCleanupReplay.status).toBe(409);
-    expect(existsSync(cleanupSentinel)).toBe(true);
-    writeFileSync(deletionRequestPath, `${JSON.stringify(completedRequest)}\n`);
-    writeWorkspaceDeletionRequest(dataRoot, {
-      ...completedRequest,
-      cleanedAt: null,
-      phase: 'deleted',
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringContaining('retained backup and deletion closure'),
     });
-
-    const deletionReplay = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(deletionReplay.status, await deletionReplay.clone().text()).toBe(200);
-    expect(await deletionReplay.json()).toMatchObject({
-      deletion: { phase: 'cleaned', status: 'deleted', workspaceId: workspace.id },
-    });
-
-    const stagingRoot = join(dataRoot, completedRequest.stagingRelativePath!);
-    cpSync(workspaceBackupRoot, stagingRoot, { recursive: true });
-    cpSync(workspaceBackupRoot, canonicalWorkspaceRoot, { recursive: true });
-    writeWorkspaceDeletionRequest(dataRoot, {
-      ...completedRequest,
-      cleanedAt: null,
-      phase: 'deleted',
-    });
-    const contradictoryCleanup = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(contradictoryCleanup.status).toBe(409);
-    expect(existsSync(stagingRoot)).toBe(true);
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId).phase).toBe('deleted');
-
-    rmSync(stagingRoot, { recursive: true });
-    writeWorkspaceDeletionRequest(dataRoot, completedRequest);
-    const contradictoryReplay = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-            expectedRegistryRevision: 1,
-            requestId,
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(contradictoryReplay.status).toBe(409);
-    const activeWorkspaceIds = listActiveWorkspaceIdsForActor(
-      coreDb,
-      'usr_00000000-0000-7000-8000-000000000001'
-    );
-    const contradictoryRecovery = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: requestId,
-            requestId: '00000000-0000-4000-8000-000000000031',
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(contradictoryRecovery.status).toBe(409);
-    expect(
-      listActiveWorkspaceIdsForActor(coreDb, 'usr_00000000-0000-7000-8000-000000000001')
-    ).toEqual(activeWorkspaceIds);
-    rmSync(canonicalWorkspaceRoot, { recursive: true });
-
-    const reboundRequest = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
-    writeWorkspaceDeletionRequest(dataRoot, {
-      ...reboundRequest,
-      originalOwnerUserId: 'usr_00000000-0000-73d4-904a-d4c4b905df7c',
-    });
-    const unboundRecovery = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: requestId,
-            requestId: '00000000-0000-4000-8000-000000000017',
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(unboundRecovery.status).toBe(409);
-    writeWorkspaceDeletionRequest(dataRoot, reboundRequest);
-
-    const closureRoot = join(
-      dataRoot,
-      'server',
-      'exports',
-      'workspace-closures',
-      workspace.id,
-      reboundRequest.closureId!
-    );
-    const activeBeforeManifestTamper = listActiveWorkspaceIdsForActor(
-      coreDb,
-      'usr_00000000-0000-7000-8000-000000000001'
-    );
-    const exportManifestPath = join(
-      workspaceBackupsRoot,
-      reboundRequest.recoveryBackupId!,
-      'manifest.json'
-    );
-    const exportManifestText = readFileSync(exportManifestPath, 'utf8');
-    const exportManifest = JSON.parse(exportManifestText) as Record<string, unknown>;
-    writeFileSync(
-      exportManifestPath,
-      `${JSON.stringify({ ...exportManifest, sourceDeploymentId: 'tampered' }, null, 2)}\n`
-    );
-    const tamperedExportRecovery = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: requestId,
-            requestId: '00000000-0000-4000-8000-000000000032',
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(tamperedExportRecovery.status).toBe(409);
-    writeFileSync(exportManifestPath, exportManifestText);
-
-    const closureManifestPath = join(closureRoot, 'workspace-closure.json');
-    const closureManifestText = readFileSync(closureManifestPath, 'utf8');
-    const closureManifest = JSON.parse(closureManifestText) as Record<string, unknown>;
-    writeFileSync(
-      closureManifestPath,
-      `${JSON.stringify({ ...closureManifest, sourceDeploymentId: 'tampered' }, null, 2)}\n`
-    );
-    const tamperedClosureRecovery = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: requestId,
-            requestId: '00000000-0000-4000-8000-000000000033',
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(tamperedClosureRecovery.status).toBe(409);
-    expect(
-      listActiveWorkspaceIdsForActor(coreDb, 'usr_00000000-0000-7000-8000-000000000001')
-    ).toEqual(activeBeforeManifestTamper);
-    expect(readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId)).toEqual(reboundRequest);
-    writeFileSync(closureManifestPath, closureManifestText);
-
-    const unexpectedClosureFile = join(closureRoot, 'unexpected.txt');
-    writeFileSync(unexpectedClosureFile, 'not inventoried');
-    const extendedClosureRecovery = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({
-            deletionRequestId: requestId,
-            requestId: '00000000-0000-4000-8000-000000000018',
-          }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(extendedClosureRecovery.status).toBe(409);
-    rmSync(unexpectedClosureFile);
-
-    const recoveryRequestId = '00000000-0000-4000-8000-000000000012';
-    const recoveryResponse = await app.request(
-      ...operationRequest(
-        'workspace.deleted-recover',
-        { workspaceId: workspace.id },
-        {
-          body: JSON.stringify({ deletionRequestId: requestId, requestId: recoveryRequestId }),
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        }
-      )
-    );
-    expect(recoveryResponse.status, await recoveryResponse.clone().text()).toBe(200);
-    const recovered = await recoveryResponse.json();
-    expect(recovered).toMatchObject({
-      command: 'restore',
-      disposition: 'restored',
-      workspaceId: workspace.id,
-      selection: { kind: 'admission', requestId: recoveryRequestId },
-      restrictedRecovery: false,
-      nextAction: 'none',
-    });
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT owner_user_id, status FROM workspace_registry WHERE workspace_id = ?')
-        .get(workspace.id)
-    ).toEqual({ owner_user_id: 'usr_00000000-0000-7000-8000-000000000001', status: 'active' });
-    expect(
-      coreDb.sqlite
-        .prepare(
-          `SELECT user_id, status FROM workspace_members
-           WHERE workspace_id = ? ORDER BY user_id`
-        )
-        .all(workspace.id)
-    ).toEqual([
-      { status: 'active', user_id: 'usr_00000000-0000-7000-8000-000000000001' },
-      { status: 'removed', user_id: 'usr_00000000-0000-7d56-82f8-ec994b63859b' },
-    ]);
-    expect(store.getThread(workspace.id, privateThread.id)?.privateOwnerUserId).toBe(
-      privateThread.privateOwnerUserId
-    );
+    const replay = await remove(archived.revision);
+    expect(replay.status, await replay.clone().text()).toBe(200);
+    expect(await replay.json()).toEqual(deleted);
+    expect(readReceipt()).toBe(receipt);
+    expect(existsSync(canonicalWorkspaceRoot)).toBe(false);
   } finally {
     coreDb.sqlite.close();
     await shutdownControlStoreWorkerClient();
     rmSync(dataRoot, { force: true, recursive: true });
-    rmSync(workspaceBackupParent, { force: true, recursive: true });
   }
 });
 
@@ -2935,12 +2649,7 @@ async function nativeDeletionRouteFixture(admitNanoHost = true) {
     turnExecutor: new SimulatedTurnExecutor({ coreDb }),
   });
   const requestId = randomUUID();
-  const input = {
-    confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-    expectedRegistryRevision: 1,
-    requestId,
-  };
-  const invoke = () =>
+  const invoke = (expectedRegistryRevision = 1) =>
     app.request(
       ...operationRequest(
         'workspace.delete',
@@ -2948,11 +2657,25 @@ async function nativeDeletionRouteFixture(admitNanoHost = true) {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(input),
+          body: JSON.stringify({
+            confirmation: `permanently-delete-workspace:${workspace.id}:${expectedRegistryRevision}`,
+            expectedRegistryRevision,
+            requestId,
+          }),
         }
       )
     );
   return { dataRoot, coreDb, workspace, requestId, invoke, app, store, actorId };
+}
+
+/** Selects the current Archived predecessor through the API before a deletion fault is injected. */
+async function archiveDeletionFixture(f: Awaited<ReturnType<typeof nativeDeletionRouteFixture>>) {
+  const archive = await f.app.request(
+    ...operationRequest('workspace.archive', { workspaceId: f.workspace.id })
+  );
+  expect(archive.status, await archive.clone().text()).toBe(200);
+  expect(await archive.json()).toMatchObject({ state: 'archived' });
+  return readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)!;
 }
 
 /** Exact regular-file bytes after native close and rename; no live WAL/SHM exclusions. */
@@ -2966,30 +2689,19 @@ function stagedDeletionBytes(root: string) {
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
 }
 
-it('rolls deleted target reactivation, Audit and result back together on late admission failure, then finishes with query-only Main', async () => {
+it('refuses legacy reactivation with query-only Main and preserves the exact W8 tuple', async () => {
   const f = await nativeDeletionRouteFixture();
-  let releaseRecovery: (() => void) | undefined;
   try {
-    const sibling = await f.store.createWorkspace('Healthy beside deleted recovery');
+    const sibling = await f.store.createWorkspace('Healthy beside terminal deletion');
     recordWorkspaceOwnerMembership({
       coreDb: f.coreDb,
       workspaceId: sibling.id,
       ownerUserId: f.actorId,
     });
-    const deleted = await f.invoke();
+    const archived = await archiveDeletionFixture(f);
+    const deleted = await f.invoke(archived.revision);
     expect(deleted.status, await deleted.clone().text()).toBe(200);
-    const deletion = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    const recoveryRequestId = randomUUID();
-    const recover = () =>
-      f.app.request(
-        ...operationRequest(
-          'workspace.deleted-recover',
-          { workspaceId: f.workspace.id },
-          {
-            body: JSON.stringify({ deletionRequestId: f.requestId, requestId: recoveryRequestId }),
-          }
-        )
-      );
+    const result = await deleted.json();
     const tuple = () => ({
       registry: f.coreDb.sqlite
         .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
@@ -2997,153 +2709,50 @@ it('rolls deleted target reactivation, Audit and result back together on late ad
       members: f.coreDb.sqlite
         .prepare('SELECT * FROM workspace_members ORDER BY workspace_id,user_id')
         .all(),
-      admission: recoveryJournalFact(f.coreDb.sqlite, recoveryRequestId, f.dataRoot),
       audit: f.coreDb.sqlite
-        .prepare(
-          "SELECT * FROM audit_events WHERE action='workspace.deleted-recover' AND request_id=? ORDER BY rowid"
-        )
-        .all(recoveryRequestId),
+        .prepare('SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY audit_event_id')
+        .all(f.workspace.id),
+      receipts: f.coreDb.sqlite
+        .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
+        .all(f.requestId),
     });
-    const before = tuple();
-    const siblingBytes = stagedDeletionBytes(join(f.dataRoot, 'workspaces', sibling.id));
-    // The final admission state change follows registry reactivation, its Audit
-    // and the updated original report. They must all roll back with this fault.
-    f.coreDb.sqlite.exec(`CREATE TRIGGER deletion_recovery_terminal_failure
-      BEFORE UPDATE OF phase ON control_executions
-      WHEN NEW.definition_version='core-workspace-recovery/v1' AND OLD.phase='open' AND NEW.phase='closed' AND NEW.terminal_cause IS NULL
-      BEGIN SELECT RAISE(ABORT, 'DELETION_RECOVERY_TERMINAL_FAULT'); END`);
-    const refused = await recover();
-    expect(refused.status, await refused.clone().text()).toBe(200);
-    const pending = await refused.json();
-    expect(pending).toEqual({
-      command: 'restore',
-      disposition: 'pending',
-      workspaceId: f.workspace.id,
-      selection: { kind: 'admission', requestId: recoveryRequestId },
-      droppedSourceMemberIds: [],
-      restrictedRecovery: false,
-      nextAction: 'finish',
-    });
-    const prepared = tuple();
-    expect(prepared.registry).toEqual(before.registry);
-    expect(prepared.members).toEqual(before.members);
-    expect(prepared.audit).toEqual([]);
-    expect(prepared.admission).toMatchObject({
-      admission_id: recoveryRequestId,
-      workspace_id: f.workspace.id,
-      backup_id: deletion.recoveryBackupId,
-      state: 'prepared',
-      revision: 1,
-    });
-    const proof = JSON.parse((prepared.admission as { proof_json: string }).proof_json);
-    expect(proof.result.disposition).toBe('quarantined');
-    expect(proof.capture.manifestDigest).toBe(deletion.recoveryBackupManifestDigest);
-    expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(true);
-    expect(existsSync((prepared.admission as { candidate_ref: string }).candidate_ref)).toBe(false);
-    const placedBytes = stagedDeletionBytes(join(f.dataRoot, 'workspaces', f.workspace.id));
-    const owned = readRecoveryExecution(f.coreDb, recoveryRequestId)!;
-    // The original public admission already fenced this empty fixture's runtime.
-    // Rejoin its exact owner for the SQL tuple; physical digest/integrity checks
-    // still run in the real selected producer, without another public census.
-    const freeze = resumeWorkspaceRecoveryOwner(f.coreDb, owned, () => []);
-    if (freeze.status !== 'frozen')
-      throw new Error('Expected exact deleted target recovery owner.');
-    releaseRecovery = freeze.release;
-    const actor = { kind: 'local' as const, userId: f.actorId };
-    const owner = {
-      core: f.coreDb,
-      actor,
-      native: { freeze },
-      currentAuthority: () => {
-        requireAdministratorOperation(f.coreDb, actor, 'api.call');
-        expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(
-          deletion
-        );
-      },
-      deletedRecovery: { deletion, actorId: f.actorId },
-    };
-    const finish = () =>
-      finishWorkspaceRecoveryAtCore(owner, {
-        dataRoot: f.dataRoot,
-        workspaceId: f.workspace.id,
-        selection: { kind: 'admission' as const, requestId: recoveryRequestId },
-      });
-    await expect(finish()).rejects.toBeInstanceOf(Error);
-    expect(tuple()).toEqual(prepared);
-    expect(stagedDeletionBytes(join(f.dataRoot, 'workspaces', f.workspace.id))).toEqual(
-      placedBytes
-    );
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(deletion);
-    expect(stagedDeletionBytes(join(f.dataRoot, 'workspaces', sibling.id))).toEqual(siblingBytes);
-    f.coreDb.sqlite.exec('DROP TRIGGER deletion_recovery_terminal_failure');
+    const terminal = tuple();
+    const recoveryRequestId = randomUUID();
     f.coreDb.sqlite.pragma('query_only = ON');
-    expect(() =>
-      f.coreDb.sqlite
-        .prepare(
-          `UPDATE control_executions SET revision=revision WHERE id IN (SELECT execution_id FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.requestId')=?)`
-        )
-        .run(recoveryRequestId)
-    ).toThrow(/readonly/i);
-    const selectedResult = await finish();
-    expect(selectedResult).toMatchObject({
-      command: 'finish',
-      disposition: 'restored',
-      workspaceId: f.workspace.id,
-      selection: { kind: 'admission', requestId: recoveryRequestId },
-    });
-    freeze.release();
-    // Public terminal readmission still validates the real Store/config and
-    // returns the original deleted-recovery report before ordinary serving.
-    const recovered = await recover();
-    expect(recovered.status, await recovered.clone().text()).toBe(200);
-    const result = await recovered.json();
-    expect(result).toMatchObject({
-      disposition: 'restored',
-      workspaceId: f.workspace.id,
-      currentRevision: deletion.expectedRegistryRevision + 3,
-      selection: { kind: 'admission', requestId: recoveryRequestId },
-    });
-    const committed = tuple();
-    expect(committed.registry).toContainEqual(
-      expect.objectContaining({
-        workspace_id: f.workspace.id,
-        owner_user_id: deletion.originalOwnerUserId,
-        status: 'active',
-        revision: deletion.expectedRegistryRevision + 3,
-      })
+    expect(f.coreDb.sqlite.pragma('query_only', { simple: true })).toBe(1);
+    const recovery = await f.app.request(
+      ...operationRequest(
+        'workspace.deleted-recover',
+        { workspaceId: f.workspace.id },
+        { body: JSON.stringify({ deletionRequestId: f.requestId, requestId: recoveryRequestId }) }
+      )
     );
-    expect(committed.members).toEqual(prepared.members);
-    expect(committed.admission).toMatchObject({ state: 'finished', revision: 2 });
-    const retained = JSON.parse((committed.admission as { proof_json: string }).proof_json);
-    expect(retained.result).toMatchObject({
-      disposition: 'restored',
-      currentRevision: deletion.expectedRegistryRevision + 3,
-      selection: { kind: 'admission', requestId: recoveryRequestId },
+    expect(recovery.status).toBe(409);
+    expect(await recovery.json()).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringContaining('retained backup and deletion closure'),
     });
-    expect(committed.audit).toEqual([
-      expect.objectContaining({
-        action: 'workspace.deleted-recover',
-        actor_json: JSON.stringify({ kind: 'user', id: f.actorId }),
-        request_id: recoveryRequestId,
-        workspace_id: f.workspace.id,
-        outcome: 'succeeded',
-      }),
-    ]);
-    const replay = await recover();
+    expect(tuple()).toEqual(terminal);
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT 1 FROM idempotency_requests WHERE request_id = ?')
+        .get(recoveryRequestId)
+    ).toBeUndefined();
+    const replay = await f.invoke(archived.revision);
     expect(replay.status, await replay.clone().text()).toBe(200);
     expect(await replay.json()).toEqual(result);
-    expect(tuple()).toEqual(committed);
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(deletion);
-    expect(stagedDeletionBytes(join(f.dataRoot, 'workspaces', sibling.id))).toEqual(siblingBytes);
+    expect(tuple()).toEqual(terminal);
+    expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(false);
+    const siblingThread = await f.store.createThread(sibling.id, 'Still writable');
+    expect(f.store.getThread(sibling.id, siblingThread.id)).toEqual(siblingThread);
   } finally {
-    releaseRecovery?.();
-    f.coreDb.sqlite.close();
     await shutdownControlStoreWorkerClient();
+    f.coreDb.sqlite.close();
     rmSync(f.dataRoot, { recursive: true, force: true });
   }
 }, 120_000);
 
-it('runs the complete deletion API with Main Core query-only and replays the exact durable terminal truth after native shutdown', async () => {
+it('commits W8 with Main Core query-only and replays the exact retained result after native shutdown', async () => {
   const f = await nativeDeletionRouteFixture();
   try {
     f.coreDb.sqlite.pragma('query_only = ON');
@@ -3153,55 +2762,75 @@ it('runs the complete deletion API with Main Core query-only and replays the exa
         .prepare('UPDATE workspace_registry SET revision = revision WHERE workspace_id = ?')
         .run(f.workspace.id)
     ).toThrowError(expect.objectContaining({ code: 'SQLITE_READONLY' }));
-    const response = await f.invoke();
+    const direct = await f.invoke();
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    const archive = await f.app.request(
+      ...operationRequest('workspace.archive', { workspaceId: f.workspace.id })
+    );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const archived = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)!;
+    const response = await f.invoke(archived.revision);
     expect(response.status, await response.clone().text()).toBe(200);
     const body = await response.json();
-    const request = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(request).toMatchObject({
-      phase: 'cleaned',
-      retainedStaging: false,
-      terminalAuditEventId: expect.any(String),
-      commandReceiptKey: expect.any(String),
-      recoveryBackupId: expect.any(String),
-      recoveryBackupManifestDigest: expect.any(String),
-      closureId: expect.any(String),
-      closureDigest: expect.any(String),
-    });
+    expect(body.deletion).toMatchObject({ phase: 'cleaned', retainedStaging: false });
     expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(false);
-    expect(existsSync(join(f.dataRoot, request.stagingRelativePath!))).toBe(false);
     const terminal = () => ({
-      registry: f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
-        .get(f.workspace.id),
+      registry: readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id),
       audit: f.coreDb.sqlite
         .prepare(
           "SELECT * FROM audit_events WHERE workspace_id = ? AND action = 'workspace.delete'"
         )
         .all(f.workspace.id),
-      receipt: f.coreDb.sqlite
-        .prepare('SELECT * FROM idempotency_requests WHERE request_key = ?')
-        .get(request.commandReceiptKey),
+      receipts: f.coreDb.sqlite
+        .prepare(
+          "SELECT * FROM idempotency_requests WHERE request_id = ? AND command_name = 'workspace.lifecycle-delete'"
+        )
+        .all(f.requestId) as { response_json: string }[],
     });
     const committed = terminal();
-    expect(committed.registry).toMatchObject({ status: 'deleted', revision: 3 });
+    expect(committed.registry).toMatchObject({ state: 'deleted', revision: archived.revision + 1 });
     expect(committed.audit).toHaveLength(1);
     expect(committed.audit[0]).toMatchObject({
-      audit_event_id: request.terminalAuditEventId,
+      audit_event_id: expect.any(String),
       request_id: f.requestId,
     });
-    expect(committed.receipt).toMatchObject({
-      command_name: 'workspace.delete',
-      request_id: f.requestId,
-      response_kind: 'workspace_deletion',
-      response_id: f.requestId,
+    expect(committed.receipts).toEqual([
+      expect.objectContaining({
+        request_key: expect.any(String),
+        request_id: f.requestId,
+        response_kind: 'storage-receipt',
+        response_id: f.workspace.id,
+      }),
+    ]);
+    const result = JSON.parse(committed.receipts[0]!.response_json);
+    const closureRoot = existingWorkspaceDeletionClosureRoot(
+      f.dataRoot,
+      f.workspace.id,
+      result.closureId
+    );
+    const closure = verifyWorkspaceDeletionClosure({
+      closureRoot,
+      workspaceId: f.workspace.id,
+      originalOwnerUserId: f.actorId,
+      sourceRegistryRevision: archived.revision,
+      requestId: f.requestId,
+      closureId: result.closureId,
+      recoveryBackupId: result.recoveryBackupId,
+      recoveryBackupManifestDigest: result.recoveryBackupManifestDigest,
     });
+    expect(closure.manifestDigest).toBe(result.closureDigest);
     await shutdownControlStoreWorkerClient();
-    // The replay must reconcile retained truth and must not submit another native mutation.
-    const replay = await f.invoke();
+    // Replay returns W8 truth with the writer still fenced and no new Audit or receipt.
+    const replay = await f.invoke(archived.revision);
     expect(replay.status, await replay.clone().text()).toBe(200);
     expect(await replay.json()).toEqual(body);
     expect(terminal()).toEqual(committed);
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(request);
+    expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(false);
   } finally {
     await shutdownControlStoreWorkerClient();
     f.coreDb.sqlite.close();
@@ -3209,43 +2838,27 @@ it('runs the complete deletion API with Main Core query-only and replays the exa
   }
 }, 30_000);
 
-it('retains exact staged bytes and file request after a late native receipt failure and completes only on the explicit same-request retry', async () => {
+it('retains the Archived generation and sealed evidence after a W8 receipt failure', async () => {
   const f = await nativeDeletionRouteFixture();
   try {
-    // Valid owner setup precedes this physical SQL fault. No authority or receipt is fabricated.
+    const archive = await f.app.request(
+      ...operationRequest('workspace.archive', { workspaceId: f.workspace.id })
+    );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const archived = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)!;
+    const workspaceRoot = join(f.dataRoot, 'workspaces', f.workspace.id);
+    const originalBytes = stagedDeletionBytes(workspaceRoot);
+    expect(originalBytes.length).toBeGreaterThan(0);
+    // Stop the actual W8 savepoint after its registry update. No receipt or authority is fabricated.
     f.coreDb.sqlite.exec(`CREATE TRIGGER deletion_route_receipt_failure
-      BEFORE INSERT ON idempotency_requests WHEN NEW.command_name = 'workspace.delete'
+      BEFORE INSERT ON idempotency_requests WHEN NEW.command_name = 'workspace.lifecycle-delete'
       BEGIN SELECT RAISE(ABORT, 'injected route terminal receipt failure'); END`);
     f.coreDb.sqlite.pragma('query_only = ON');
-    const failed = await f.invoke();
-    expect(failed.status).toBe(409);
-    const staged = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(staged).toMatchObject({
-      phase: 'staged',
-      terminalAuditEventId: null,
-      commandReceiptKey: null,
-      recoveryBackupManifestDigest: expect.any(String),
-      closureDigest: expect.any(String),
-    });
-    const stagingRoot = join(f.dataRoot, staged.stagingRelativePath!);
-    expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(false);
-    expect(existsSync(stagingRoot)).toBe(true);
-    const requestPath = join(
-      f.dataRoot,
-      'server',
-      'exports',
-      'workspace-deletions',
-      f.workspace.id,
-      f.requestId,
-      'request.json'
-    );
-    const requestBytes = readFileSync(requestPath);
-    const bytes = stagedDeletionBytes(stagingRoot);
-    expect(bytes.length).toBeGreaterThan(0);
+    const failed = await f.invoke(archived.revision);
+    expect(failed.ok).toBe(false);
     const sql = () => ({
-      registry: f.coreDb.sqlite
-        .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ?')
-        .get(f.workspace.id),
+      registry: readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id),
       audit: f.coreDb.sqlite
         .prepare(
           "SELECT * FROM audit_events WHERE workspace_id = ? AND action = 'workspace.delete'"
@@ -3256,36 +2869,45 @@ it('retains exact staged bytes and file request after a late native receipt fail
         .all(f.requestId),
     });
     const rolledBack = sql();
-    expect(rolledBack.registry).toMatchObject({ status: 'deleting', revision: 2 });
-    expect(rolledBack.audit).toEqual([]);
-    expect(rolledBack.receipt).toEqual([]);
-    const retryFailure = await f.invoke();
-    expect(retryFailure.status).toBe(409);
+    expect(rolledBack).toEqual({ registry: archived, audit: [], receipt: [] });
+    expect(stagedDeletionBytes(workspaceRoot)).toEqual(originalBytes);
+    const backupParent = join(f.dataRoot, 'server', 'backups', 'workspaces', f.workspace.id);
+    const closureParent = join(
+      f.dataRoot,
+      'server',
+      'exports',
+      'workspace-closures',
+      f.workspace.id
+    );
+    const retained = [backupParent, closureParent].map((parent) => {
+      const entries = readdirSync(parent);
+      expect(entries).toHaveLength(1);
+      const path = join(parent, entries[0]!);
+      const bytes = stagedDeletionBytes(path);
+      expect(bytes.length).toBeGreaterThan(0);
+      return { path, bytes };
+    });
+    expect((await f.invoke(archived.revision)).ok).toBe(false);
     expect(sql()).toEqual(rolledBack);
-    expect(readFileSync(requestPath)).toEqual(requestBytes);
-    expect(stagedDeletionBytes(stagingRoot)).toEqual(bytes);
-    // Remove only the injected failure through a separate physical fixture handle.
+    expect(stagedDeletionBytes(workspaceRoot)).toEqual(originalBytes);
+    for (const { path, bytes } of retained) expect(stagedDeletionBytes(path)).toEqual(bytes);
     const repair = openCoreDb(f.dataRoot);
     try {
       repair.sqlite.exec('DROP TRIGGER deletion_route_receipt_failure');
     } finally {
       repair.sqlite.close();
     }
-    const retry = await f.invoke();
+    const retry = await f.invoke(archived.revision);
     expect(retry.status, await retry.clone().text()).toBe(200);
-    const completed = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(completed).toMatchObject({
-      ...staged,
-      phase: 'cleaned',
-      retainedStaging: false,
-      cleanedAt: expect.any(String),
-      terminalAuditEventId: expect.any(String),
-      commandReceiptKey: expect.any(String),
+    expect(await retry.json()).toMatchObject({
+      deletion: { phase: 'cleaned', requestId: f.requestId },
     });
-    expect(existsSync(stagingRoot)).toBe(false);
-    expect(sql().registry).toMatchObject({ status: 'deleted', revision: 3 });
-    expect(sql().audit).toHaveLength(1);
-    expect(sql().receipt).toHaveLength(1);
+    expect(existsSync(workspaceRoot)).toBe(false);
+    const committed = sql();
+    expect(committed.registry).toMatchObject({ state: 'deleted', revision: archived.revision + 1 });
+    expect(committed.audit).toHaveLength(1);
+    expect(committed.receipt).toHaveLength(1);
+    for (const { path, bytes } of retained) expect(stagedDeletionBytes(path)).toEqual(bytes);
   } finally {
     await shutdownControlStoreWorkerClient();
     f.coreDb.sqlite.close();
@@ -3432,6 +3054,52 @@ function unavailableDeletionStorageRead(
   return () => read.mockRestore();
 }
 
+it('rechecks Worker storage absence at the W8 commit after sealing the deletion cut', async () => {
+  const f = await nativeDeletionRouteFixture();
+  const original = durableBytes.copyVerifiedFile;
+  let restoreRead: (() => void) | undefined;
+  const inspect = vi.spyOn(durableBytes, 'copyVerifiedFile');
+  try {
+    const archived = await archiveDeletionFixture(f);
+    const selected = workspaceDbPath(f.dataRoot, f.workspace.id);
+    const sourceBytes = readFileSync(selected);
+    inspect.mockImplementation(async (input) => {
+      const result = await original(input);
+      if (input.sourcePath === selected && !input.destinationPath && !restoreRead)
+        restoreRead = unavailableDeletionStorageRead(f, 'bindings');
+      return result;
+    });
+    const refused = await f.invoke(archived.revision);
+    expect(restoreRead).toBeDefined();
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringContaining('administration.cleanup-read'),
+    });
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(archived);
+    expect(readFileSync(selected)).toEqual(sourceBytes);
+    expect(
+      f.coreDb.sqlite
+        .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
+        .all(f.requestId)
+    ).toEqual([]);
+    inspect.mockRestore();
+    restoreRead?.();
+    restoreRead = undefined;
+    const retry = await f.invoke(archived.revision);
+    expect(retry.status, await retry.clone().text()).toBe(200);
+    expect(await retry.json()).toMatchObject({
+      deletion: { phase: 'cleaned', requestId: f.requestId },
+    });
+  } finally {
+    inspect.mockRestore();
+    restoreRead?.();
+    await shutdownControlStoreWorkerClient();
+    f.coreDb.sqlite.close();
+    rmSync(f.dataRoot, { recursive: true, force: true });
+  }
+});
+
 it.each([
   'idle',
   'reserved',
@@ -3446,6 +3114,7 @@ it.each([
   'unreadable-contributors',
 ])('refuses deletion before destruction for unproved Worker storage: %s', async (shape) => {
   const f = await nativeDeletionRouteFixture();
+  const before = await archiveDeletionFixture(f);
   const { db, binding } = deletionStorageFixture(f);
   let restoreRead: (() => void) | undefined;
   try {
@@ -3485,26 +3154,22 @@ it.each([
       if (shape === 'unreadable-contributors')
         restoreRead = unavailableDeletionStorageRead(f, 'contributors');
     }
-    const response = await f.invoke();
+    const response = await f.invoke(before.revision);
     expect(response.status, await response.clone().text()).toBe(409);
     const error = await response.json();
     expect(error).toMatchObject({ code: 'recovery_required' });
-    expect(error.message).toMatch(/inspect.*cleanup.*retry/i);
+    expect(error.message).toContain('workspace.unarchive');
     expect(error.message).toContain('administration.cleanup-read');
     expect(error.message).toContain('worker-environment.purge');
     expect(error.message).toMatch(/purge.*only.*active.*contributor/i);
     expect(error.message).toMatch(/cleanup.*unavailable.*after-v0.1.0/i);
     expect(JSON.stringify(error)).not.toContain(binding.storageRef);
     expect(JSON.stringify(error)).not.toContain('private-thread');
-    expect(
-      f.coreDb.sqlite
-        .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
-        .get(f.workspace.id)
-    ).toEqual({ status: 'active', revision: 1 });
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(before);
     expect(existsSync(join(f.dataRoot, 'workspaces', f.workspace.id))).toBe(true);
     expect(
       getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, f.workspace.id)
-    ).toBe(false);
+    ).toBe(true);
     expect(
       existsSync(
         join(f.dataRoot, workspaceDeletionStagingRelativePath(f.workspace.id, f.requestId))
@@ -3611,9 +3276,11 @@ it.each(['retained', 'unreadable', 'already-removed-staging'])(
 it.each([true, false])(
   'requires admitted empty Worker storage evidence before Workspace deletion (owner %s)',
   async (admitted) => {
-    const f = await nativeDeletionRouteFixture(admitted);
+    const f = await nativeDeletionRouteFixture();
     try {
-      const response = await f.invoke();
+      const archived = await archiveDeletionFixture(f);
+      if (!admitted) await shutdownControlStoreWorkerClient();
+      const response = await f.invoke(archived.revision);
       if (admitted) {
         expect(response.status, await response.clone().text()).toBe(200);
         expect(await response.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
@@ -3624,6 +3291,7 @@ it.each([true, false])(
           message: expect.stringMatching(/Worker storage absence cannot be proved/),
         });
         expect(f.store.getWorkspace(f.workspace.id).id).toBe(f.workspace.id);
+        expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(archived);
       }
     } finally {
       await shutdownControlStoreWorkerClient();
@@ -3640,7 +3308,8 @@ it('admits deletion with proved purged Worker storage without disclosing hidden 
     db.sqlite
       .prepare("UPDATE worker_storage_bindings SET state = 'purged', purged_at = ?")
       .run(binding.createdAt);
-    const response = await f.invoke();
+    const archived = await archiveDeletionFixture(f);
+    const response = await f.invoke(archived.revision);
     expect(response.status, await response.clone().text()).toBe(200);
     expect(await response.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
   } finally {
@@ -3651,19 +3320,34 @@ it('admits deletion with proved purged Worker storage without disclosing hidden 
   }
 });
 
-it('replays historical cleaned requests without rewriting them when Worker storage is retained', async () => {
+it('replays a cleaned W8 receipt without rewriting it when Worker storage is later recorded', async () => {
   const f = await nativeDeletionRouteFixture();
   let db: ReturnType<typeof deletionStorageFixture>['db'] | undefined;
   try {
-    const first = await f.invoke();
+    const archived = await archiveDeletionFixture(f);
+    const first = await f.invoke(archived.revision);
     expect(first.status, await first.clone().text()).toBe(200);
-    const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
-    expect(retained.phase).toBe('cleaned');
-    ({ db } = deletionStorageFixture(f));
-    const replay = await f.invoke();
+    const body = await first.json();
+    expect(body).toMatchObject({ deletion: { phase: 'cleaned', requestId: f.requestId } });
+    const receipts = () =>
+      f.coreDb.sqlite
+        .prepare('SELECT * FROM idempotency_requests WHERE request_id = ?')
+        .all(f.requestId);
+    const retained = receipts();
+    expect(retained).toHaveLength(1);
+    const terminal = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id);
+    const storage = deletionStorageFixture(f);
+    db = storage.db;
+    const laterBinding = getWorkerStorageBinding(db, { storageRef: storage.binding.storageRef });
+    expect(laterBinding).toMatchObject({ state: 'idle', attachmentGeneration: 1 });
+    const replay = await f.invoke(archived.revision);
     expect(replay.status, await replay.clone().text()).toBe(200);
-    expect(await replay.json()).toEqual(await first.json());
-    expect(readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId)).toEqual(retained);
+    expect(await replay.json()).toEqual(body);
+    expect(receipts()).toEqual(retained);
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(terminal);
+    expect(getWorkerStorageBinding(db, { storageRef: storage.binding.storageRef })).toEqual(
+      laterBinding
+    );
   } finally {
     db?.sqlite.close();
     await shutdownControlStoreWorkerClient();
@@ -3791,9 +3475,25 @@ it.each([false, true])(
     );
     const purge = deletionStoragePurgeFixture(f);
     try {
-      const refused = await f.invoke();
+      const direct = await f.invoke();
+      expect(direct.status).toBe(409);
+      expect(await direct.json()).toMatchObject({
+        code: 'workspace_lifecycle_conflict',
+        message: expect.stringContaining('workspace.archive'),
+      });
+      const chained = () =>
+        f.app.request(
+          ...operationRequest('workspace.archive', {
+            workspaceId: f.workspace.id,
+            deleteAfter: true,
+          })
+        );
+      const refused = await chained();
       expect(refused.status).toBe(409);
       expect((await refused.json()).message).toMatch(/purge.*only.*active.*contributor/i);
+      expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toMatchObject({
+        state: 'active',
+      });
       const current = getWorkerStorageBinding(db, { storageRef: binding.storageRef })!;
       const result = await purge.purge(current.storageRef, current.revision);
       expect(result.status, await result.clone().text()).toBe(visible ? 200 : 404);
@@ -3804,13 +3504,14 @@ it.each([false, true])(
           state: 'purged',
           purgedAt: expect.any(String),
         });
-        const retried = await f.invoke();
+        const archived = await archiveDeletionFixture(f);
+        const retried = await f.invoke(archived.revision);
         expect(retried.status, await retried.clone().text()).toBe(200);
         expect(await retried.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
       } else {
         expect(purge.purgeStorage).not.toHaveBeenCalled();
         expect(getWorkerStorageBinding(db, { storageRef: current.storageRef })?.state).toBe('idle');
-        expect(await f.invoke()).toMatchObject({ status: 409 });
+        expect(await chained()).toMatchObject({ status: 409 });
       }
     } finally {
       db.sqlite.close();
@@ -3900,53 +3601,42 @@ it('resumes exact deleted request after repairing a read fault over owner-proved
   }
 });
 
-it('S4P FIX-2 readmits an exact deleted recovery without reopening its clean canonical writer', async () => {
+it('replays an exact W8 deletion after cold restart without opening its retired Workspace writer', async () => {
   const f = await nativeDeletionRouteFixture();
   const reload = vi.spyOn(f.store, 'reloadRecoveredWorkspace');
   const posts = vi.spyOn(Worker.prototype, 'postMessage');
   try {
-    const deleted = await f.invoke();
+    const archived = await archiveDeletionFixture(f);
+    const selected = workspaceDbPath(f.dataRoot, f.workspace.id);
+    const deleted = await f.invoke(archived.revision);
     expect(deleted.status, await deleted.clone().text()).toBe(200);
-    const requestId = randomUUID();
-    const recover = () =>
-      f.app.request(
-        ...operationRequest(
-          'workspace.deleted-recover',
-          { workspaceId: f.workspace.id },
-          {
-            body: JSON.stringify({ deletionRequestId: f.requestId, requestId }),
-          }
-        )
-      );
-    reload.mockImplementationOnce(() => {
-      throw new Error('Stop after deleting recovery is finished, before serving readmission.');
-    });
-    const interrupted = await recover();
-    expect(interrupted.status, await interrupted.clone().text()).toBe(200);
-    expect(await interrupted.json()).toMatchObject({ disposition: 'pending' });
-    expect(readRecoveryExecution(f.coreDb, requestId)?.state).toBe('finished');
+    const result = await deleted.json();
+    expect(result).toMatchObject({ deletion: { phase: 'cleaned' } });
+    const committed = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id);
     await shutdownControlStoreWorkerClient();
     await reopenAdmittedTestNanoHost(f.coreDb);
     posts.mockClear();
-    const client = getControlStoreWorkerClient();
-    const close = vi.spyOn(client, 'closeWorkspaceForRecovery');
-    const response = await recover();
-    expect(response.status, await response.clone().text()).toBe(200);
-    expect(await response.json()).toMatchObject({
-      disposition: 'restored',
-      selection: { kind: 'admission', requestId },
+    const refused = await f.app.request(
+      ...operationRequest(
+        'workspace.deleted-recover',
+        { workspaceId: f.workspace.id },
+        { body: JSON.stringify({ deletionRequestId: f.requestId, requestId: randomUUID() }) }
+      )
+    );
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringContaining('retained backup and deletion closure'),
     });
-    const path = join(f.dataRoot, 'workspaces', f.workspace.id, 'db/workspace.sqlite');
-    expect(close.mock.calls).toEqual([
-      [
-        expect.objectContaining({
-          freeze: expect.objectContaining({ status: 'frozen' }),
-          binding: expect.objectContaining({ path, assertCurrent: expect.any(Function) }),
-        }),
-      ],
-    ]);
+    const response = await f.invoke(archived.revision);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toEqual(result);
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(committed);
+    expect(reload).not.toHaveBeenCalled();
     expect(
-      posts.mock.calls.filter(([message]) => message?.operation === 'open' && message.path === path)
+      posts.mock.calls.filter(
+        ([message]) => message?.operation === 'open' && message.path === selected
+      )
     ).toHaveLength(0);
   } finally {
     posts.mockRestore();

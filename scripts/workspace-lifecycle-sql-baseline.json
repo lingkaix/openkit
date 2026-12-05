@@ -452,7 +452,7 @@
     "apps/nanocore/src/storage/workspace-lifecycle.ts#commitWorkspaceLifecycle": {
       "raw": 1,
       "opaque": 1,
-      "hash": "75d01a4ed84598b9185058c7906d274620e6168b2665dad1da8c1ae7f7b50412"
+      "hash": "bd2b12af64a244b7311ef90fe47723bd34bc9325bdc972bedf0bebcd51030541"
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts#readWorkspaceRuntimeCensus": {
       "opaque": 1,
@@ -557,6 +557,10 @@
     "apps/nanocore/src/storage/control-store-worker.ts#receive": "981322a1655f8745925189174b0bc0775b64e60c697b6796132bd41713d3d543",
     "apps/nanocore/src/storage/migrate.ts#import:prepareAuditEventStatement": "c0c03faa5188041673bdc4a22ab988e18f9f7f1ab6c912c06013646c6837903b",
     "apps/nanocore/src/storage/recurring-portable-history.ts#readRecurringPortableCoreCut": "edb4c66f2512de1dd8410a837efd952f214c9c24dd4adaf39fbb396c712116cd",
+    "apps/nanocore/src/storage/recurring-records.ts#const:deleteWorkspaceRecurringOccurrencesSql": "db2384a6f9938e1af403d618858b6c46dcf91498578336a5293127414d0083c6",
+    "apps/nanocore/src/storage/recurring-records.ts#const:deleteWorkspaceRecurringRangesSql": "a10090532a0eae3de613d7314dda38e3f7cecc3d6360f822be84b51ddb8bbdda",
+    "apps/nanocore/src/storage/recurring-records.ts#const:deleteWorkspaceRecurringSchedulesSql": "dafde9381d09296388424a4f6c7171c6696504029a6bf93af6fa2b343fabb5b8",
+    "apps/nanocore/src/storage/recurring-records.ts#deleteWorkspaceRecurringChildren": "7fa6b01bf6691117e00aef64775856444daddd0e4d521732fc70c1751e5c44db",
     "apps/nanocore/src/storage/standalone-audit-native.ts#import:prepareAuditEventStatement": "c0c03faa5188041673bdc4a22ab988e18f9f7f1ab6c912c06013646c6837903b",
     "apps/nanocore/src/storage/vault-native-codecs.ts#vaultGrantSelectSql": "8a3a61132e7bbd0929fb4354efbb7a843f9aa605bb5457ec68db108dd59c0d9a",
     "apps/nanocore/src/storage/vault-native-codecs.ts#vaultInjectionPlanSelectSql": "ffaf47ef24c43e86b8c517325fc84aab0cf7141f6e15984bc2956acbafc6a082",
@@ -573,9 +577,16 @@
     "apps/nanocore/src/storage/workspace-handoff-read.ts#listWorkerOutputManifests": "fb2038043d3377fed90c201d49f9d1dd2f4cd9445f89a08687c1f36ba39c3978",
     "apps/nanocore/src/storage/workspace-handoff-read.ts#listWorkspaceInputSnapshots": "415d077804c3da735651fbd013b1bf2d2e6e3f122a6d6c05cb967ed5700b3e45",
     "apps/nanocore/src/storage/workspace-handoff-read.ts#listWorkspaceMaterializationRecords": "96aaf18b4ad5bd301b33498864c8ada91d18c82991e2e8cc5b254426ebf3d7f7",
+    "apps/nanocore/src/storage/workspace-lifecycle.ts#import:prepareWorkspaceDeletionRetirements": "59333ca1b1994ac7fae59b66798d2beaf675a8f288667327f2091e2161222352",
     "apps/nanocore/src/storage/workspace-lifecycle.ts#import:prepareWorkspaceDeletionTerminalAudit": "8b9355bda3ebc0d69ce6c2a293a2b7815f09d6d66c534c8b311cfadd175c9019",
     "apps/nanocore/src/workspace-deletion-evidence.ts#captureRecurringClosureHistory": "8a7d90222c9845d51e2a7e7ce313e92351b6645ea0bd97e8b1f7f945eb913085",
+    "apps/nanocore/src/workspace-deletion-evidence.ts#import:deleteWorkspaceRecurringChildren": "35cefc882fb0ef91f933ff7f56bc930557996da086eeacddff44ecc53a783141",
     "apps/nanocore/src/workspace-deletion-evidence.ts#import:prepareAuditEventStatement": "b271ef5002df1e549fcf188b75b263b6d78b87bef12c0ff824f4008f5cb7a684",
-    "apps/nanocore/src/workspace-deletion-evidence.ts#prepareWorkspaceDeletionTerminalAudit": "cb973da261636ad7d53d0327d6485abac6c07864eb80480bf73bfd2aadf936b9"
+    "apps/nanocore/src/workspace-deletion-evidence.ts#import:removeWorkspaceDeletionMembersSql": "97ea48f8c2502f657f92d3eeb94990e78dbdeb8d4eb4864be36e1c27821a7eba",
+    "apps/nanocore/src/workspace-deletion-evidence.ts#import:revokeWorkspaceDeletionInvitationsSql": "45598c9da4020c1058a587480bda6382ef31d41c1c10e4ac40ade6a1124bcabc",
+    "apps/nanocore/src/workspace-deletion-evidence.ts#prepareWorkspaceDeletionRetirements": "6110454e70b8d924c793a702cef7515873cd949492e6d0dcb5d6e97385443bcd",
+    "apps/nanocore/src/workspace-deletion-evidence.ts#prepareWorkspaceDeletionTerminalAudit": "cb973da261636ad7d53d0327d6485abac6c07864eb80480bf73bfd2aadf936b9",
+    "apps/nanocore/src/workspace-sharing.ts#const:removeWorkspaceDeletionMembersSql": "b54b06b7688dbf77f07bb7111e6ce9610da2c8704e5856d29478c9f47b54488b",
+    "apps/nanocore/src/workspace-sharing.ts#const:revokeWorkspaceDeletionInvitationsSql": "deffcb097825bbd948251e63bf227a797514101431e0b5a56364eddf2e2df902"
   }
 }

@@ -49,6 +49,8 @@ import {
 } from './migrate.js';
 import * as schema from './schema/index.js';
 
+export { workspaceDbPath };
+
 /** Resolves an installed Server owner to its canonical SQLite path. */
 export function serverStoragePath(
   dataRoot: string,
