@@ -100,6 +100,7 @@ import {
 } from './workspace-backup-bundle.js';
 import { protectCapture } from './workspace-capture-protection.js';
 import { nativeProductScope, readNativeTurnHistory } from './workspace-file-records.js';
+import { archiveWorkspace } from './workspace-lifecycle.js';
 import { inspectWorkspaceRecoveryAtCore } from './workspace-move.js';
 import {
   runWorkspaceRecoveryCli,
@@ -898,6 +899,23 @@ async function readmissionFixture(
   };
 }
 
+/** Closes the live predecessor before invoking the stopped W7 command. */
+async function archiveRestorePredecessor(f: Awaited<ReturnType<typeof fixture>>) {
+  const coreDb = openCoreDb(f.dataRoot);
+  try {
+    await openAdmittedTestNanoHost(coreDb);
+    const archived = await archiveWorkspace(
+      { coreDb, workspaceId, store: f.store },
+      { kind: 'user', userId: f.ownerId },
+      false
+    );
+    expect(archived.state).toBe('archived');
+  } finally {
+    coreDb.sqlite.close();
+    await shutdownControlStoreWorkerClient();
+  }
+}
+
 describe('D0-2 same-deployment restore', () => {
   it('restores long Knowledge paths through the existing Notebook and backup readers', async () => {
     const f = await fixture(false, false, true);
@@ -905,6 +923,11 @@ describe('D0-2 same-deployment restore', () => {
     const original = readTestWorkspaceNotebookSelection(f.dataRoot, workspaceId);
     const content = original.notebook.readRevision(original.head.notebookCommit).files[path];
     expect(content).toContain('Portable long page.');
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    await archiveRestorePredecessor(f);
     const result = await runCli(f.argv, () => {}, f);
     expect(result.disposition).toBe('restored');
     const restored = readTestWorkspaceNotebookSelection(f.dataRoot, workspaceId);
@@ -913,6 +936,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('uses server.fileReserveBytes for stopped restore before publishing any replacement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
     writeFileSync(
       join(f.dataRoot, 'config/server.jsonc'),
@@ -2862,6 +2886,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 377: a verified bundle from another deployment refuses deployment-mismatch before replacement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     f.writeManifest({ ...f.manifest, sourceDeploymentId: allocateEntityId('dep') });
     const before = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
     await refuses(f, 'deployment-mismatch');
@@ -2948,6 +2973,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 389 / exact-command restart: committed restore wins before rereading a subsequently damaged bundle', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     const first = runCli(f.argv, () => {}, f);
     await expect(first).resolves.toMatchObject({ disposition: 'restored', workspaceId });
     const committed = await first;
@@ -2959,6 +2985,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 389 / command identity: changed backup under the same request refuses request-conflict', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
     f.writeManifest({ ...f.manifest, backupId: allocateEntityId('wsbak') });
     await refuses(f, 'request-conflict');
@@ -2968,6 +2995,7 @@ describe('D0-2 same-deployment restore', () => {
     'WM 356, 379: a different installed %s refuses release-mismatch',
     async (field) => {
       const f = await fixture();
+      await archiveRestorePredecessor(f);
       writeFileSync(
         f.releaseIdentityPath,
         JSON.stringify({

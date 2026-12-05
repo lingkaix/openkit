@@ -191,6 +191,7 @@ import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import * as canonicalWrites from './storage/canonical-write-capacity.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
+import { workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { findAcceptedRecurringOccurrenceForQueue } from './storage/recurring-records.js';
@@ -8677,9 +8678,7 @@ async function createMcpCommitFixture(
   const coreDb = openCopiedMcpCore(dataRoot);
   let actor: Parameters<FsStore['createTurn']>[3] = { kind: 'user', id: ensureLocalUser(coreDb) };
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  const nativeTrace = observeNativeMcpPhysicalCommits(
-    join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite')
-  );
+  const nativeTrace = observeNativeMcpPhysicalCommits(workspaceDbPath(dataRoot, workspaceId));
   const store = await reopenCopiedMcpStore(dataRoot);
   const threadId = 'th_00000000-0000-7000-8000-000000000001';
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actor.id, workspaceId });
@@ -9811,7 +9810,7 @@ describe('MCP proved failure and admitted schema observation', () => {
     async (observation) => {
       const f = await createMcpCommitFixture();
       const client = getControlStoreWorkerClient();
-      const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+      const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
       const hold = Promise.withResolvers<void>();
       const pending: Promise<unknown>[] = [];
       const schema = vi.spyOn(client, 'workspaceCapability');
@@ -9967,7 +9966,7 @@ describe('MCP native admission and original closeout', () => {
   it('projects proved native admission refusal as not-committed before contact', async () => {
     const f = await createMcpCommitFixture();
     const client = getControlStoreWorkerClient();
-    const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
     const hold = Promise.withResolvers<void>();
     const pending: Promise<unknown>[] = [];
     try {
@@ -10007,7 +10006,7 @@ describe('MCP native admission and original closeout', () => {
   it('projects direct server-list native admission refusal after its count credit', async () => {
     const f = await createMcpCommitFixture();
     const client = getControlStoreWorkerClient();
-    const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
     const hold = Promise.withResolvers<void>();
     const pending: Promise<unknown>[] = [];
     try {
@@ -10070,12 +10069,12 @@ describe('MCP native admission and original closeout', () => {
           }
         });
       const client = getControlStoreWorkerClient();
-      const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+      const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
       const siblingId = testEntityId('ws', 'mcp-pressure');
       const sibling = openWorkspaceDb(f.dataRoot, siblingId);
       applyScopedMigrations(sibling);
       await openTestNativeWorkspace(sibling);
-      const siblingDatabase = `workspace:${join(f.dataRoot, 'workspaces', siblingId, 'db', 'workspace.sqlite')}`;
+      const siblingDatabase = `workspace:${workspaceDbPath(f.dataRoot, siblingId)}`;
       const materialCall = await startCapabilityCall({
         workspaceDb: sibling,
         workspaceId: siblingId,
@@ -10390,8 +10389,7 @@ describe('MCP native admission and original closeout', () => {
               ? (owned[0] as (typeof progress)[number])
               : undefined;
           const selected = preview
-            ? database ===
-              `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`
+            ? database === `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`
               ? preview.item
               : undefined
             : caller;
@@ -10551,7 +10549,7 @@ describe('MCP native admission and original closeout', () => {
     const RETAINED_PROGRESS_PUBLICATION = 'progress' as const;
     const f = await createMcpCommitFixture();
     const client = getControlStoreWorkerClient();
-    const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
     const turns: Array<Awaited<ReturnType<FsStore['createTurn']>>> = [];
     const actor = f.environmentPackage.scope.triggerActor;
     for (let index = 0; index < 147; index++) {
@@ -10783,7 +10781,7 @@ describe('MCP native admission and original closeout', () => {
   it('surfaces native terminal Item failure without rewriting the completed effect', async () => {
     const f = await createMcpCommitFixture();
     const client = getControlStoreWorkerClient();
-    const database = `workspace:${join(f.dataRoot, 'workspaces', f.workspaceId, 'db', 'workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(f.dataRoot, f.workspaceId)}`;
     const callId = deriveEntityId('cap', [
       'mcp',
       f.environmentPackage.snapshotId,

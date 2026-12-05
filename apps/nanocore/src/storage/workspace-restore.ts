@@ -34,7 +34,7 @@ import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { WorkspaceDeletionRequestRecord } from '../workspace-deletion-request.js';
 import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { FileAdmissionError, FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandInputHash } from './control-store-input.js';
 import type { WorkspaceFrozenAdmission } from './control-store-worker-client.js';
 import {
@@ -194,7 +194,7 @@ function requestIdentity(input: TargetArgs) {
         ),
       ];
 }
-/** Publishes a proved candidate before one Core registration/result transaction; failure retains ownership. */
+/** Replays an existing result or places an exact historical deleted-recovery target. */
 async function finishTarget(
   owner: TargetCoreOwner,
   owned: RecoveryExecution,
@@ -215,6 +215,7 @@ async function finishTarget(
   if (expectedRelease && !isDeepStrictEqual(expectedRelease, owned.proof.manifest.release))
     refuseRecovery('release-mismatch');
   mapping(core, input, owned.proof.manifest, owned.proof.capture.manifestDigest);
+  if (!owner.deletedRecovery) refuseWholeTreePlacement();
   const workspaceId = owned.workspace_id;
   const final = join(core.dataRoot, 'workspaces', workspaceId);
   const predecessor = workspaceRecoveryPredecessorRoot(owned);
@@ -272,6 +273,14 @@ async function finishTarget(
     deps.atBoundary?.('after-registration-commit');
     return report;
   });
+}
+
+/** A rejected placement retains its private proof for the existing abandon command. */
+function refuseWholeTreePlacement(): never {
+  throw new WorkspaceRecoveryError(
+    'recovery-required',
+    'Legacy whole-tree placement is deferred. Use openkit-restore workspace abandon for this admission.'
+  );
 }
 
 /** Checks the exact retained target on private bytes without acquiring a published Main writer. */
@@ -468,10 +477,45 @@ export async function admitWorkspaceBackup(
 ): Promise<WorkspaceRecoveryCliReport> {
   return withRecoveryRoot(input.dataRoot, async (core, fileAdmission) => {
     if (input.command === 'move-in') return admitTarget({ core, fileAdmission }, input, deps);
-    const manifest = readWorkspaceBackupManifest(input.bundleRoot);
-    if (manifest.workspaceId !== input.workspaceId) refuseRecovery('deployment-mismatch');
+    const owner = { coreDb: core, workspaceId: input.workspaceId };
     const scope = nativeProductScope(core.dataRoot, { kind: 'server' });
+    let restoreFailed = false;
     try {
+      const prior = readWorkspaceLifecycleReceipt(
+        owner,
+        'workspace.backup-restore',
+        input.requestId
+      );
+      if (prior) {
+        const committed = WorkspaceSnapshotReportSchema.parse(JSON.parse(prior));
+        if (!committed.capture) refuseRecovery('recovery-required');
+        readWorkspaceLifecycleReceipt(
+          owner,
+          'workspace.backup-restore',
+          input.requestId,
+          restoreRequestHash({ ...input, backupId: committed.capture.backupId })
+        );
+        let manifest: WorkspaceBackupManifest | undefined;
+        try {
+          manifest = readWorkspaceBackupManifest(input.bundleRoot);
+        } catch (error) {
+          // A damaged bundle cannot repeat any effect after an exact committed request.
+          if (!(error instanceof WorkspaceRecoveryError && error.code === 'invalid-bundle'))
+            throw error;
+        }
+        if (
+          manifest &&
+          (manifest.backupId !== committed.capture.backupId ||
+            manifest.workspaceId !== input.workspaceId ||
+            `sha256:${sha256Hex(await readFile(join(input.bundleRoot, WORKSPACE_BACKUP_MANIFEST_FILE)))}` !==
+              committed.capture.manifestDigest)
+        )
+          refuseRecovery('request-conflict');
+        const { source, ...capture } = committed.capture;
+        return recoveryReport('restore', 'restored', { ...capture, ...(source ? { source } : {}) });
+      }
+      const manifest = readWorkspaceBackupManifest(input.bundleRoot);
+      if (manifest.workspaceId !== input.workspaceId) refuseRecovery('deployment-mismatch');
       const result = await restoreArchivedWorkspace(
         {
           coreDb: core,
@@ -490,8 +534,30 @@ export async function admitWorkspaceBackup(
       if (!result.capture) refuseRecovery('recovery-required');
       const { source, ...capture } = result.capture;
       return recoveryReport('restore', 'restored', { ...capture, ...(source ? { source } : {}) });
+    } catch (error) {
+      restoreFailed = true;
+      if (error instanceof OperationError && error.code === 'workspace_lifecycle_conflict')
+        throw new WorkspaceRecoveryError('recovery-required', error.message);
+      if (error instanceof OperationError && error.code === 'request-conflict')
+        refuseRecovery('request-conflict');
+      if (
+        error instanceof ControlStoreWorkerError &&
+        error.code === 'no-space' &&
+        error.commit === 'not-committed'
+      )
+        refuseRecovery('capacity-exceeded');
+      throw error;
     } finally {
-      await getControlStoreWorkerClient().close(`core:${scope.path}`);
+      await getControlStoreWorkerClient()
+        .close(`core:${scope.path}`)
+        .catch((error: unknown) => {
+          // A guard can refuse before the first native Core open. Keep the primary failure.
+          if (
+            !restoreFailed &&
+            !(error instanceof ControlStoreWorkerError && error.code === 'not-open')
+          )
+            throw error;
+        });
     }
   });
 }
@@ -742,6 +808,8 @@ async function admitTarget(
       result,
     }
   );
+  // Verify the bundle and its explicit mapping, but do not open a private writer for deferred placement.
+  if (!owner.deletedRecovery) refuseWholeTreePlacement();
   const owned = readRecoveryExecution(core, input.requestId)!;
   const map = mapping(core, input, owned.proof.manifest, owned.proof.capture.manifestDigest);
   const previousProofHash = commandInputHash(owned.proof);
@@ -1442,6 +1510,22 @@ async function restoreEntryExists(path: string): Promise<boolean> {
   }
 }
 
+const restorePredecessorRequired =
+  'Restore requires an Archived Workspace. Use workspace.archive before retrying restore.';
+
+/** Binds one restore receipt to its exact Workspace, backup and explicit loss consent. */
+function restoreRequestHash(input: {
+  workspaceId: string;
+  backupId: string;
+  acknowledgeLostSafety: boolean;
+}): string {
+  return commandInputHash({
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+    acknowledgeLostSafety: input.acknowledgeLostSafety,
+  });
+}
+
 /** Stages and sanitizes an Archived target without replacing any predecessor database bytes. */
 async function restoreArchivedWorkspace(
   owned: Pick<
@@ -1463,16 +1547,12 @@ async function restoreArchivedWorkspace(
   const { dataRoot, coreDb, actor } = owned;
   const owner = { ...owned, workspaceId };
   owned.currentAuthority();
-  const inputHash = commandInputHash({
-    workspaceId,
-    backupId,
-    acknowledgeLostSafety: input.acknowledgeLostSafety,
-  });
+  const inputHash = restoreRequestHash(input);
   const readReceipt = () =>
     readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
   // An ineligible request must not wait for a writer or a capture on an Active generation.
   if (!readReceipt() && readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state !== 'archived')
-    throw workspaceLifecycleConflict('Restore requires an Archived Workspace.');
+    throw workspaceLifecycleConflict(restorePredecessorRequired);
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     owned.currentAuthority();
     const replay = readReceipt();
@@ -1492,8 +1572,7 @@ async function restoreArchivedWorkspace(
       predecessor.generation === null ||
       predecessor.deleteAfter
     )
-      throw workspaceLifecycleConflict('Restore requires an Archived Workspace.');
-    preflightWorkspaceGeneration(owner);
+      throw workspaceLifecycleConflict(restorePredecessorRequired);
     const previousPath = workspaceDbPath(dataRoot, workspaceId);
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const snapshotSource = owned.sourceBundle
@@ -1514,13 +1593,14 @@ async function restoreArchivedWorkspace(
             backupId,
           })
         ).manifest;
-    if (
-      manifest.sourceDeploymentId !== deploymentId ||
-      manifest.purpose !== 'backup' ||
-      manifest.accounts.ownerId !== predecessor.ownerId ||
-      manifest.requiredFeatures.length !== 0
-    )
+    if (manifest.sourceDeploymentId !== deploymentId) refuseRecovery('deployment-mismatch');
+    if (manifest.purpose !== 'backup' || manifest.accounts.ownerId !== predecessor.ownerId)
       refuseRecovery('safety-unproved');
+    if (manifest.requiredFeatures.length)
+      throw new WorkspaceRecoveryError(
+        'safety-unproved',
+        'This backup requires a feature unavailable for overwrite restore. Use workspace.unarchive to reopen the Archived predecessor.'
+      );
     owned.currentAuthority();
     const generation = predecessor.generation + 1;
     const root = join(dataRoot, 'workspaces', workspaceId);
@@ -1528,6 +1608,23 @@ async function restoreArchivedWorkspace(
     const stagingRoot = workspaceRestoreStagePath(dataRoot, workspaceId, generation);
     if ((await restoreEntryExists(stagingRoot)) || (await restoreEntryExists(path)))
       refuseRecovery('candidate-conflict');
+    // A capacity refusal must leave the cold predecessor unopened. The verified cut and
+    // private candidate coexist during staging, which rechecks capacity as it writes.
+    const inventoryBytes = manifest.inventory.reduce((sum, entry) => sum + BigInt(entry.bytes), 0n);
+    try {
+      owned.verification.admission
+        .reserve({
+          stagingBytes: inventoryBytes,
+          extractionBytes: inventoryBytes,
+          derivativeBytes: 0n,
+          publicationBytes: 0n,
+        })
+        .release();
+    } catch (error) {
+      if (error instanceof FileAdmissionError) refuseRecovery('capacity-exceeded');
+      throw error;
+    }
+    preflightWorkspaceGeneration(owner);
     const restoring = await commitWorkspaceLifecycle(
       owner,
       freeze,

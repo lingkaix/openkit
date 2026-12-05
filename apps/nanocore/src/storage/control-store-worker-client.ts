@@ -212,6 +212,7 @@ import type { getWorkerBackendSession } from '../runtime/worker-backend-session-
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
+  isWorkspaceWorkerStorageProvedAbsent,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
@@ -3410,6 +3411,18 @@ class ControlStoreWorkerClient {
         reason: 'missing',
       }
     );
+  }
+
+  /** Checks complete Worker storage absence on the admitted NanoHost reader. */
+  provesWorkspaceWorkerStorageAbsent(dataRoot: string, workspaceId: string): boolean {
+    try {
+      const evidence = this.readAdmittedNanoHost(dataRoot, (sqlite) =>
+        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId)
+      );
+      return evidence.state === 'ready' && evidence.value;
+    } catch {
+      return false;
+    }
   }
 
   /** Binds gated NanoHost methods through existing-only admission and one acknowledged opening. */

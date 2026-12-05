@@ -7,6 +7,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { type CoreDb, serverStoragePath } from '../storage/db.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { resumeDeletedWorkspaceReaping } from '../storage/workspace-lifecycle.js';
 
 /** Provisions a private fixture and joins the real acknowledged Native and Core workers. */
 export async function openAdmittedTestNanoHost(coreDb: CoreDb) {
@@ -29,6 +30,7 @@ export async function openAdmittedTestNanoHost(coreDb: CoreDb) {
 
 /** Rejoins the persisted Native owner after the fixture's previous generation exits. */
 export async function reopenAdmittedTestNanoHost(coreDb: CoreDb) {
+  await resumeDeletedWorkspaceReaping(coreDb);
   const storage = await prepareNanoHostOwner(coreDb, { enabled: () => true });
   if (storage.state !== 'ready') throw new Error(`NanoHost admission: ${storage.reason}`);
   latestAdmittedOwners.set(coreDb.dataRoot, storage.value.owner);

@@ -451,7 +451,9 @@ export function captureRecoveryOrigin(
 ): WorkspaceRecoveryFreezeOrigin {
   if (
     !core.sqlite
-      .prepare("SELECT 1 FROM workspace_registry WHERE workspace_id=? AND status='active'")
+      .prepare(
+        "SELECT 1 FROM workspace_registry WHERE workspace_id=? AND status='active' AND lifecycle_state <> 'deleted'"
+      )
       .get(workspaceId)
   )
     refuseRecovery('recovery-required');

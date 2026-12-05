@@ -314,8 +314,13 @@ export async function inspectWorkspaceRecovery(
   return withRecoveryRoot(input.dataRoot, async (core) => {
     const id =
       input.selection.kind === 'capture' ? input.selection.backupId : input.selection.requestId;
-    if (!readRecoveryExecution(core, id)) return incompleteCapture(input, 'inspect');
-    if (input.selection.kind !== 'capture') return inspectWorkspaceRecoveryAtCore(core, input);
+    const selected = readRecoveryExecution(core, id);
+    if (!selected) return incompleteCapture(input, 'inspect');
+    if (input.selection.kind !== 'capture') {
+      const report = inspectWorkspaceRecoveryAtCore(core, input);
+      // Stopped recovery cannot publish a prepared legacy whole tree.
+      return selected.state === 'prepared' ? { ...report, nextAction: 'abandon' } : report;
+    }
     const current = source(input.dataRoot, input.workspaceId);
     try {
       return inspectWorkspaceRecoveryAtCore(core, input, {

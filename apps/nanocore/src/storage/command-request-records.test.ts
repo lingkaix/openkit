@@ -36,7 +36,7 @@ import {
   type UserDb,
   type WorkspaceDb,
 } from './db.js';
-import { coreDbPath } from './fs-layout.js';
+import { coreDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { controlThreads } from './schema/index.js';
 
@@ -439,10 +439,10 @@ describe('native receipt ownership and replay', () => {
       admission
     );
     expect(created.id).toBe(threadId);
-    const reader = openControlStoreProductReadHandle(
-      join(dataRoot, 'workspaces', workspace.id, 'db', 'workspace.sqlite'),
-      { kind: 'workspace', workspaceId: workspace.id }
-    );
+    const reader = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspace.id), {
+      kind: 'workspace',
+      workspaceId: workspace.id,
+    });
     try {
       const db = bindWorkspaceSqlite(reader.sqlite, dataRoot, workspace.id);
       const readThread = (id: string) =>

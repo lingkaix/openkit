@@ -58,7 +58,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from './storage/db.js';
-import { readDataRootLayoutMarker } from './storage/fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
 import {
   inspectNanoHostRuntimeTargetTransition,
@@ -356,10 +356,7 @@ async function populate(f: Fixture) {
     workspaceId: quarantinedId,
     ownerUserId: f.actor.userId,
   });
-  writeFileSync(
-    join(f.dataRoot, 'workspaces', quarantinedId, 'db', 'workspace.sqlite'),
-    'Unreadable cleanup fixture authority'
-  );
+  writeFileSync(workspaceDbPath(f.dataRoot, quarantinedId), 'Unreadable cleanup fixture authority');
   await verifyAndMigrateExistingScopedDatabases(f.dataRoot);
   const execution = attempt(f.coreDb);
   const storage = await populateRuntime(f, execution);

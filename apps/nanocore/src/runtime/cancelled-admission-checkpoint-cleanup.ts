@@ -495,7 +495,9 @@ async function readCleanupHistory(
       (id) => id !== '.staging'
     );
     const retained = coreDb.sqlite
-      .prepare("SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted'")
+      .prepare(
+        "SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'"
+      )
       .all() as { workspace_id: string }[];
     if (retained.some((row) => !workspaceIds.includes(row.workspace_id)))
       return { status: 'unreadable' };

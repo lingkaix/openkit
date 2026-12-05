@@ -54,10 +54,10 @@ import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js
 import {
   RECURRING_PORTABLE_PATHS,
   readRecurringPortableFiles,
-  readRecurringPortableHistory,
 } from '../storage/recurring-portable-history.js';
 import { WORKSPACE_BACKUP_DATABASE_FORMATS } from '../storage/workspace-backup.js';
 import { withVerifiedWorkspaceBackupBundle } from '../storage/workspace-backup-bundle.js';
+import { archiveWorkspace } from '../storage/workspace-lifecycle.js';
 import {
   finishWorkspaceMove,
   moveOutWorkspace,
@@ -1349,12 +1349,12 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
   }, 120_000);
 
   it.each(['restore', 'move-in'] as const)(
-    '%s retains recurring history inert across the next real boot without starting an occurrence',
+    '%s keeps its recurring bundle exact and starts no imported occurrence on the next boot',
     async (command) => {
       const f = await recurringFixture();
       const prepared = await captureRecurring(f, command === 'restore' ? 'backup' : 'move');
-      let targetRoot = f.dataRoot;
-      let ownerId = f.ownerId;
+      const targetRoot = join(f.commandRoot, 'target');
+      cpSync(baseTemplate.demoOnlyRoot, targetRoot, { recursive: true });
       if (command === 'move-in') {
         await expect(
           runCli(
@@ -1375,77 +1375,73 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
             f
           )
         ).resolves.toMatchObject({ disposition: 'moved-out' });
-        targetRoot = join(f.commandRoot, 'target');
-        cpSync(baseTemplate.demoOnlyRoot, targetRoot, { recursive: true });
-        // The target is otherwise native and configured; its demo Workspace is an unrelated identity collision.
-        // Remove only that fixture authority before admission and keep the real server/configuration owners.
+        // The fresh target keeps its real deployment owners without a duplicate Workspace.
         rmSync(join(targetRoot, 'workspaces', DEMO_WORKSPACE_ID), { recursive: true, force: true });
-        const targetCore = openCoreDb(targetRoot);
-        ownerId = ensureLocalUser(targetCore);
-        targetCore.sqlite.close();
       }
-      const argv =
-        command === 'restore'
-          ? [
-              command,
-              '--data-root',
-              targetRoot,
-              '--bundle-root',
-              f.bundleRoot,
-              '--workspace-id',
-              f.badId,
-              '--request-id',
-              randomUUID(),
-            ]
-          : [
-              command,
-              '--data-root',
-              targetRoot,
-              '--bundle-root',
-              f.bundleRoot,
-              '--target-owner-id',
-              ownerId,
-              '--request-id',
-              randomUUID(),
-            ];
-      await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
-        disposition: command === 'restore' ? 'restored' : 'imported',
-        workspaceId: f.badId,
-      });
-      const historyPath = join(
-        targetRoot,
-        'workspaces',
-        f.badId,
-        'imports/recurrence-history.json'
-      );
-      const history = readFileSync(historyPath, 'utf8');
-      const graph = readRecurringPortableHistory(JSON.parse(history));
+      const core = openCoreDb(targetRoot);
+      let ownerId: string;
+      try {
+        ownerId = ensureLocalUser(core);
+        if (command === 'restore') {
+          await openAdmittedTestNanoHost(core);
+          recordWorkspaceOwnerMembership({
+            coreDb: core,
+            workspaceId: f.badId,
+            ownerUserId: ownerId,
+          });
+          await expect(
+            archiveWorkspace(
+              { coreDb: core, workspaceId: f.badId, store: new FsStore({ dataRoot: targetRoot }) },
+              { kind: 'local', userId: ownerId },
+              false
+            )
+          ).resolves.toMatchObject({ state: 'archived' });
+        }
+      } finally {
+        core.sqlite.close();
+        await shutdownControlStoreWorkerClient();
+      }
+      const graph = await recurringBundle(f);
       expect(graph.schedules).toContainEqual(
         expect.objectContaining({ originScheduleId: f.scheduleId })
       );
-      expect(graph.occurrences.length).toBeGreaterThan(0);
-      expect(graph.expiredRanges.length).toBeGreaterThan(0);
+      const sealed = bytes(f.bundleRoot);
       const before = schedulingState(targetRoot, f.badId);
-      if (command === 'move-in') expect(before.scheduler_admission_entries).toEqual([]);
-      else {
-        // Existing source queue history may remain, but it cannot retain dispatch authority.
-        const entries = before.scheduler_admission_entries as { status: string }[];
-        expect(
-          entries.every((entry) => ['cancelled', 'expired', 'denied'].includes(entry.status))
-        ).toBe(true);
-      }
+      const predecessor = command === 'restore' ? workspaceDbPath(targetRoot, f.badId) : undefined;
+      const predecessorBytes = predecessor ? readFileSync(predecessor) : undefined;
+      const requestId = randomUUID();
+      const argv = [
+        command,
+        '--data-root',
+        targetRoot,
+        '--bundle-root',
+        f.bundleRoot,
+        '--request-id',
+        requestId,
+        ...(command === 'restore' ? ['--workspace-id', f.badId] : ['--target-owner-id', ownerId]),
+      ];
+      await expect(runCli(argv, () => {}, f)).rejects.toMatchObject(
+        command === 'restore'
+          ? { code: 'safety-unproved', message: expect.stringContaining('workspace.unarchive') }
+          : {
+              code: 'recovery-required',
+              message: expect.stringContaining('openkit-restore workspace abandon'),
+            }
+      );
+      expect(before.scheduler_admission_entries).toEqual([]);
       expect(before.scheduler_execution_attempts).toEqual([]);
-      const core = openCoreDb(targetRoot);
-      try {
-        const schedules = new AutomationStore(core);
-        expect(await schedules.collectScanCandidates(new Date().toISOString())).toEqual([]);
-      } finally {
-        core.sqlite.close();
+      expect(schedulingState(targetRoot, f.badId)).toEqual(before);
+      if (predecessor) {
+        expect(workspaceDbPath(targetRoot, f.badId)).toBe(predecessor);
+        expect(readFileSync(predecessor)).toEqual(predecessorBytes);
       }
+      expect(
+        existsSync(join(targetRoot, 'workspaces', f.badId, 'imports/recurrence-history.json'))
+      ).toBe(false);
       const server = await boot(targetRoot);
       await server.stop();
       expect(schedulingState(targetRoot, f.badId)).toEqual(before);
-      expect(readFileSync(historyPath, 'utf8')).toBe(history);
+      expect(bytes(f.bundleRoot)).toEqual(sealed);
     },
     120_000
   );
@@ -1510,21 +1506,14 @@ function crashTargetState(dataRoot: string, workspaceId: string, requestId: stri
   }
 }
 
-const allTargetCrashPoints: readonly WorkspaceRecoveryBoundary[] = [
-  'before-target-rename',
-  'after-target-rename',
-  'before-registration-commit',
-  'after-registration-commit',
-];
-
 const targetCrashPoints: readonly WorkspaceRecoveryBoundary[] = [
   'before-target-rename',
   'before-registration-commit',
   'after-registration-commit',
 ];
 
-/** Crashes the real admission call without running its catch/finally or an injected storage double. */
-async function crashTargetAdmission(
+/** Observes the historical crash cut and proves stopped MOVE refuses before reaching it. */
+async function refuseTargetBeforeCrash(
   input: WorkspaceTargetRecoveryInput,
   workspaceId: string,
   point: WorkspaceRecoveryBoundary
@@ -1661,7 +1650,7 @@ async function crashTargetAdmission(
           if (boundary === 'before-target-rename' || boundary === 'after-target-rename') crash(boundary);
         },
       }).then(() => { outcome = { returnedWithoutCrash: true }; },
-        error => { outcome = { code: error.code }; });
+        error => { outcome = { code: error.code, message: error.message }; });
       let beforeObserved = false;
       while (!outcome) {
         const gate = selectedWorker?.registrationGate;
@@ -1712,10 +1701,13 @@ async function crashTargetAdmission(
     clearTimeout(deadline);
   });
   try {
-    expect(await done, output).toBe(73);
+    expect(await done, output).toBe(75);
     expect(JSON.parse(output)).toEqual({
-      point,
-      visited: allTargetCrashPoints.slice(0, allTargetCrashPoints.indexOf(point) + 1),
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
+      visited: [],
+      nativeRegistrationReached: false,
+      workerErrors: [],
     });
   } finally {
     clearTimeout(deadline);
@@ -1833,7 +1825,7 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
   }, 120_000);
 
   it.each(targetCrashPoints)(
-    '%s: cold publication, isolated boot and explicit same-request finish',
+    '%s: deferred target refuses before publication and keeps the next boot isolated',
     async (point) => {
       const commandRoot = mkdtempSync(join(tmpdir(), 'd0-target-crash-'));
       disposals.push(() => rmSync(commandRoot, { recursive: true, force: true }));
@@ -1851,52 +1843,32 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
         memberMappings: [{ sourceAccountId: source.ownerId, targetAccountId: memberId }],
         expectedRelease,
       };
-      await crashTargetAdmission(input, workspaceId, point);
-      const placed = point !== 'before-target-rename';
-      const committed = point === 'after-registration-commit';
+      await refuseTargetBeforeCrash(input, workspaceId, point);
       const cold = crashTargetState(targetRoot, workspaceId, requestId);
-      expect.soft(cold.placed).toBe(placed);
-      expect.soft(cold.candidatePresent).toBe(!placed);
-      expect.soft(cold.core.admission).toMatchObject({
-        state: committed ? 'finished' : 'prepared',
-        backup_id: backupId,
-      });
+      expect(cold.placed).toBe(false);
+      expect(cold.candidatePresent).toBe(true);
+      expect(cold.core.admission).toMatchObject({ state: 'prepared', backup_id: backupId });
       const proof = JSON.parse(cold.core.admission.proof_json);
-      expect
-        .soft(proof.capture)
-        .toMatchObject({ backupId, workspaceId, manifestDigest: capture.capture!.manifestDigest });
-      expect
-        .soft(proof.result)
-        .toMatchObject({ disposition: committed ? 'imported' : 'quarantined', workspaceId });
-      const expectedRegistry = [
-        expect.objectContaining({
-          workspace_id: workspaceId,
-          owner_user_id: ownerId,
-          status: 'active',
-        }),
-      ];
-      const expectedMembers = [ownerId, memberId]
-        .sort()
-        .map((user_id) =>
-          expect.objectContaining({ workspace_id: workspaceId, user_id, status: 'active' })
-        );
-      expect.soft(cold.core.registry).toEqual(committed ? expectedRegistry : []);
-      expect.soft(cold.core.members).toEqual(committed ? expectedMembers : []);
-      expect.soft(JSON.parse(cold.workspace.authority.record_json)).toMatchObject({
-        id: workspaceId,
-        importedFrom: {
-          sourceWorkspaceId: workspaceId,
-          sourceDeploymentId: capture.capture!.sourceDeploymentId,
-          manifestDigest: capture.capture!.manifestDigest,
-        },
+      expect(proof.capture).toMatchObject({
+        backupId,
+        workspaceId,
+        manifestDigest: capture.capture!.manifestDigest,
       });
-      expect
-        .soft(cold.workspace.calls)
-        .toEqual([expect.objectContaining({ call_id: source.callId, status: 'unknown' })]);
-      expect.soft(cold.workspace.pending).toEqual([]);
-      expect.soft(cold.core.queued).toEqual([]);
-      expect.soft(cold.core.attempts).toEqual([]);
-      expect.soft(bytes(bundleRoot)).toEqual(sealedBytes);
+      expect(proof.result).toMatchObject({ disposition: 'quarantined', workspaceId });
+      expect(cold.core.registry).toEqual([]);
+      expect(cold.core.members).toEqual([]);
+      expect(cold.core.queued).toEqual([]);
+      expect(cold.core.attempts).toEqual([]);
+      expect(JSON.parse(cold.workspace.authority.record_json)).toMatchObject({ id: workspaceId });
+      const candidate = bytes(cold.core.admission.candidate_ref);
+      expect(candidate).toEqual(
+        Object.fromEntries(
+          Object.entries(sealedBytes).filter(
+            ([path]) => !['/manifest.json', '/seal.json'].includes(path)
+          )
+        )
+      );
+      expect(bytes(bundleRoot)).toEqual(sealedBytes);
 
       const starting = boot(targetRoot);
       await expect.soft(starting).resolves.toMatchObject({ call: expect.any(Function) });
@@ -1912,16 +1884,12 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
           credentialSecret
         );
         expect.soft(healthy.status, await healthy.clone().text()).toBe(200);
-        const affected = committed
-          ? await server.call('thread.list', { workspaceId }, credentialSecret)
-          : await server.call(
-              'thread.create',
-              { workspaceId, name: 'Must not publish unfinished target', requestId: randomUUID() },
-              credentialSecret
-            );
-        expect
-          .soft(committed ? [200] : [403, 409], await affected.clone().text())
-          .toContain(affected.status);
+        const affected = await server.call(
+          'thread.create',
+          { workspaceId, name: 'Must not publish unfinished target', requestId: randomUUID() },
+          credentialSecret
+        );
+        expect.soft([403, 409], await affected.clone().text()).toContain(affected.status);
         await server.stop();
         expect.soft(callStatus(targetRoot, DEMO_WORKSPACE_ID, siblingCall)).toBe('unknown');
       }
@@ -1949,39 +1917,24 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
           )
         )
         .resolves.toMatchObject({
-          disposition: committed ? 'imported' : 'quarantined',
+          disposition: 'quarantined',
+          nextAction: 'abandon',
           workspaceId,
           selection,
           capture: { backupId, manifestDigest: capture.capture!.manifestDigest },
         });
-      const recovering = finishWorkspaceRecovery({ dataRoot: targetRoot, workspaceId, selection });
-      await expect.soft(recovering).resolves.toMatchObject({
-        command: 'finish',
-        disposition: 'imported',
-        workspaceId,
-        selection,
-        nextAction: 'none',
-        capture: { backupId, manifestDigest: capture.capture!.manifestDigest },
+      await expect(
+        finishWorkspaceRecovery({ dataRoot: targetRoot, workspaceId, selection })
+      ).rejects.toMatchObject({
+        code: 'recovery-required',
+        message: expect.stringContaining('openkit-restore workspace abandon'),
       });
-      const recovered = await recovering.catch(() => undefined);
-      // The required result assertion already failed; do not mask it with dependent retry errors.
-      if (!recovered) return;
-      const finished = crashTargetState(targetRoot, workspaceId, requestId);
-      expect.soft(finished.core.admission.state).toBe('finished');
-      expect.soft(finished.placed).toBe(true);
-      expect.soft(finished.candidatePresent).toBe(false);
-      expect.soft(finished.core.registry).toEqual(expectedRegistry);
-      expect.soft(finished.core.members).toEqual(expectedMembers);
-      expect.soft(finished.workspace).toEqual(cold.workspace);
-      expect.soft(finished.core.queued).toEqual([]);
-      expect.soft(finished.core.attempts).toEqual([]);
-      const retry = await admitWorkspaceBackup(input);
-      expect.soft(retry).toEqual(JSON.parse(finished.core.admission.proof_json).result);
-      await expect
-        .soft(finishWorkspaceRecovery({ dataRoot: targetRoot, workspaceId, selection }))
-        .resolves.toEqual(recovered);
-      expect.soft(crashTargetState(targetRoot, workspaceId, requestId)).toEqual(finished);
-      expect.soft(bytes(bundleRoot)).toEqual(sealedBytes);
+      await expect(admitWorkspaceBackup(input)).rejects.toMatchObject({
+        code: 'recovery-required',
+      });
+      expect(crashTargetState(targetRoot, workspaceId, requestId)).toEqual(cold);
+      expect(bytes(cold.core.admission.candidate_ref)).toEqual(candidate);
+      expect(bytes(bundleRoot)).toEqual(sealedBytes);
     },
     120_000
   );

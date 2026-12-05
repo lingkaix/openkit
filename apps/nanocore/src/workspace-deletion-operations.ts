@@ -18,7 +18,7 @@ import { OperationError } from './operation-error.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { workspaceRecoveryCandidateDigest } from './storage/data-root-backup.js';
-import type { CoreDb } from './storage/db.js';
+import { type CoreDb, readWorkspaceLifecycle } from './storage/db.js';
 import {
   readWorkspaceRecoveryBlockers,
   WORKSPACE_BACKUP_POLICY,
@@ -170,9 +170,7 @@ async function recoverOriginalDeletedWorkspace(
   const { actor, workspaceId, requestId } = value;
   const { coreDb: core, dataRoot, store, fileAdmission, runtimeConfigManager: manager } = input;
   if (!core || !dataRoot || !store || !fileAdmission || !manager) throw recoveryRequired();
-  const deletion = readWorkspaceDeletionRequest(dataRoot, workspaceId, value.deletionRequestId);
-  if (!['deleted', 'cleaned'].includes(deletion.phase)) throw recoveryRequired();
-  const currentAuthority = () => {
+  const authorize = () => {
     if (
       evaluateProductAuthorization(
         core,
@@ -183,6 +181,19 @@ async function recoverOriginalDeletedWorkspace(
       ).effect !== 'allow'
     )
       throw value.accessDenied;
+  };
+  if (readWorkspaceLifecycle(core.sqlite, workspaceId)?.state === 'deleted') {
+    authorize();
+    throw new OperationError(
+      'recovery_required',
+      'This Workspace is terminal. Inspect its retained backup and deletion closure.',
+      409
+    );
+  }
+  const deletion = readWorkspaceDeletionRequest(dataRoot, workspaceId, value.deletionRequestId);
+  if (!['deleted', 'cleaned'].includes(deletion.phase)) throw recoveryRequired();
+  const currentAuthority = () => {
+    authorize();
     const actual = readWorkspaceDeletionRequest(dataRoot, workspaceId, value.deletionRequestId);
     if (!isDeepStrictEqual(actual, deletion)) throw recoveryRequired();
     const previous = readRecoveryExecution(core, requestId);

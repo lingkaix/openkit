@@ -34,12 +34,17 @@ import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { listWorkspaceExternalTriggerAdmissions } from './storage/external-trigger-admissions.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import {
+  deleteWorkspaceRecurringChildren,
   ExpiredOccurrenceRangeSchema,
   readRecurringOccurrence,
   readRecurringSchedule,
 } from './storage/recurring-records.js';
 import { assertSafeWorkspacePathSegment } from './storage/workspace-file-records.js';
 import { listExportableWorkspaceVaultUseRecords } from './vault/vault-use-records.js';
+import {
+  removeWorkspaceDeletionMembersSql,
+  revokeWorkspaceDeletionInvitationsSql,
+} from './workspace-sharing.js';
 
 const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const RECURRING_HISTORY_FEATURE = 'workspace.recurring-history.v1';
@@ -128,6 +133,43 @@ export type WorkspaceDeletionClosure = z.infer<typeof WorkspaceDeletionClosureSc
 export type VerifiedWorkspaceDeletionClosure = WorkspaceDeletionClosure & {
   readonly manifestDigest: string;
 };
+
+/** Prepares retirement of the Core facts already retained in the exact sealed closure. */
+export function prepareWorkspaceDeletionRetirements(
+  coreDb: CoreDb,
+  workspaceId: string,
+  ownerId: string,
+  now: string
+) {
+  const recurringAudit = listSqliteAuditEvents(coreDb.sqlite, workspaceId, true);
+  const triggerReceipts = listWorkspaceExternalTriggerAdmissions(coreDb, workspaceId);
+  return [
+    {
+      mode: 'run' as const,
+      sql: removeWorkspaceDeletionMembersSql,
+      parameters: [now, now, workspaceId, ownerId],
+    },
+    {
+      mode: 'run' as const,
+      sql: revokeWorkspaceDeletionInvitationsSql,
+      parameters: [now, now, workspaceId],
+    },
+    ...triggerReceipts.map(({ scheduleId, eventKey }) => ({
+      mode: 'run' as const,
+      sql: `DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
+        AND json_extract(scope_json,'$.scheduleId') = ? AND request_id = ?`,
+      parameters: [scheduleId, eventKey],
+      expectChanges: 1,
+    })),
+    ...deleteWorkspaceRecurringChildren(undefined, workspaceId),
+    ...recurringAudit.map(({ id }) => ({
+      mode: 'run' as const,
+      sql: 'DELETE FROM audit_events WHERE workspace_id = ? AND audit_event_id = ?',
+      parameters: [workspaceId, id],
+      expectChanges: 1,
+    })),
+  ];
+}
 
 /** Returns product-safe legal-hold record ids from every current durable owner. */
 export function listWorkspaceDeletionHoldRecordIds(

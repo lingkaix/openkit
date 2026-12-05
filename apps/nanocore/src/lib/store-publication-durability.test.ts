@@ -14,6 +14,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { createTestStore } from '../test-support/store.js';
 import { createThread as createThreadCommand } from '../thread-routes.js';
 import { FsStore } from './store.js';
@@ -395,7 +396,7 @@ describe('Store publishes only persisted record candidates', () => {
           (error: unknown) => ({ error })
         );
       pending.push(result);
-      const databasePath = join(f.root, 'workspaces', f.workspace.id, 'db', 'workspace.sqlite');
+      const databasePath = workspaceDbPath(f.root, f.workspace.id);
       const heldPath = `${databasePath}.held`;
       try {
         await gate.reached;
