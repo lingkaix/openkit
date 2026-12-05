@@ -1422,6 +1422,15 @@ pub(crate) struct EpochIncarnationBindings {
     stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
+/// Stop refusals before observation or at the terminal Epoch boundary.
+#[derive(Debug)]
+pub(crate) enum StopIncarnationError {
+    /// The request cannot act on the admitted original.
+    Refused,
+    /// The original remains unproved and the Epoch must end without a Stop result.
+    Epoch(EpochFault),
+}
+
 /// One Epoch-local original reservation, held even when the provider reply is lost.
 #[derive(Clone)]
 struct SandboxIncarnation {
@@ -2815,7 +2824,7 @@ impl EpochCoordinator {
         id: &str,
         origin: &str,
         name: &str,
-    ) -> Result<LifecycleEffectOutput, crate::openshell_address::AddressError> {
+    ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         self.stop_selected_incarnation(id, origin, name, false)
     }
 
@@ -2825,8 +2834,8 @@ impl EpochCoordinator {
         origin: &str,
         name: &str,
         rejected_create_absent: bool,
-    ) -> Result<LifecycleEffectOutput, crate::openshell_address::AddressError> {
-        use crate::openshell_address::{AddressError, sandbox_name};
+    ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
+        use crate::openshell_address::sandbox_name;
 
         let pending = || LifecycleEffectOutput {
             state: "stop-pending".to_owned(),
@@ -2834,9 +2843,11 @@ impl EpochCoordinator {
         };
 
         if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
-            return Err(AddressError::Conflict);
+            return Err(StopIncarnationError::Refused);
         }
-        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
+        let bindings = self
+            .incarnation_bindings()
+            .ok_or(StopIncarnationError::Refused)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
             return Ok(match self.prove_stopped_incarnation(stopped, name) {
@@ -2855,12 +2866,12 @@ impl EpochCoordinator {
         }
         let original = self
             .incarnation_bindings_mut()
-            .ok_or(AddressError::Unknown)?
+            .ok_or(StopIncarnationError::Refused)?
             .admitted
             .as_mut()
             .filter(|entry| entry.id == id)
-            .ok_or(AddressError::Conflict)?;
-        original
+            .ok_or(StopIncarnationError::Refused)?;
+        let deadline = *original
             .stop_deadline
             .get_or_insert_with(|| Instant::now() + INCARNATION_STOP_ALLOWANCE);
         let original = original.clone();
@@ -2868,23 +2879,28 @@ impl EpochCoordinator {
             Ok(summary) => summary,
             Err(stage) => {
                 eprintln!("nanohost Sandbox stop pending: {stage}");
-                if self
-                    .docker_ingress
-                    .as_ref()
-                    .is_none_or(|ingress| !ingress.is_live())
+                if Instant::now() >= deadline
+                    || self
+                        .docker_ingress
+                        .as_ref()
+                        .is_none_or(|ingress| !ingress.is_live())
                     || self
                         .source_projection
                         .as_ref()
                         .is_none_or(|sources| sources.require_closed_gate().is_err())
                 {
-                    let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
+                    // A terminal cutoff is not a pending result. Fence the original
+                    // Epoch without creating anything for the session to submit.
+                    let fault = EpochFault::DeleteOutcomeUncertain;
+                    let _ = self.settle::<()>(Err(fault.clone()));
+                    return Err(StopIncarnationError::Epoch(fault));
                 }
                 return Ok(pending());
             }
         };
         let bindings = self
             .incarnation_bindings_mut()
-            .ok_or(AddressError::Unknown)?;
+            .ok_or(StopIncarnationError::Refused)?;
         bindings.admitted = None;
         bindings.stopped.insert(id.to_owned(), original);
         self.current_sandbox = None;
@@ -2899,12 +2915,12 @@ impl EpochCoordinator {
         original: &SandboxIncarnation,
         name: &str,
         rejected_create_absent: bool,
-    ) -> Result<Option<serde_json::Value>, &'static str> {
+    ) -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
         let deadline = original
             .stop_deadline
             .ok_or("original Sandbox stop allowance unavailable")?;
         if Instant::now() >= deadline {
-            return Err("original Sandbox stop allowance ended");
+            return Err("original Sandbox stop allowance ended".into());
         }
         let ingress = self
             .docker_ingress
@@ -2913,11 +2929,11 @@ impl EpochCoordinator {
         let sources = self.source_projection.as_ref();
         #[cfg(not(test))]
         if sources.is_none() {
-            return Err("Sandbox source projections unavailable");
+            return Err("Sandbox source projections unavailable".into());
         }
         #[cfg(test)]
         if sources.is_none() && self.fixture_stop_cgroup_root.is_none() {
-            return Err("Sandbox source projections unavailable");
+            return Err("Sandbox source projections unavailable".into());
         }
         // Closing is the first native cut and is monotonic across retries.
         let admitted = tokio::task::block_in_place(|| {
@@ -2930,7 +2946,7 @@ impl EpochCoordinator {
         })?;
         let native = original.native_id.as_deref();
         if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
-            return Err("original native Sandbox identity unavailable");
+            return Err("original native Sandbox identity unavailable".into());
         }
         if self.bridge.is_some() {
             self.monitor
@@ -2988,14 +3004,10 @@ impl EpochCoordinator {
             sources.require_carrier_absent(&self.run_root, name)?;
         }
         tokio::task::block_in_place(|| {
-            self.runtime.block_on(async {
-                tokio::time::timeout_at(deadline.into(), containers.remove_and_prove())
-                    .await
-                    .map_err(|_| "original Sandbox stop allowance ended")?
-            })
+            self.runtime.block_on(containers.remove_and_prove(deadline))
         })?;
         if Instant::now() >= deadline {
-            return Err("original Sandbox stop allowance ended");
+            return Err("original Sandbox stop allowance ended".into());
         }
         self.persistent_volumes
             .detach_stopped_writer(name, &original.storage)?;
@@ -3003,7 +3015,7 @@ impl EpochCoordinator {
         self.remove_credentials_after_absence()
             .map_err(|_| "Sandbox Provider cleanup unproved")?;
         if Instant::now() >= deadline {
-            return Err("original Sandbox stop allowance ended");
+            return Err("original Sandbox stop allowance ended".into());
         }
         Ok(resource_summary)
     }

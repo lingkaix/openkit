@@ -188,10 +188,12 @@ fn parse_nanohost_session_inputs(
     })
 }
 
-/// One completed effect retained until its matching result is acknowledged.
+/// One effect execution observation; completed replies stay until acknowledged.
 enum ExecutedEffectResult {
     /// Compact Create evidence, committed by the session before reply.
     Create(CreateOutcome),
+    /// An unproved Stop ended the Epoch before any result could be made.
+    StopEpochFault(EpochFault),
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
     /// Complete verified raw export tuple eligible for exact successor resend.
@@ -680,7 +682,12 @@ fn execute_effect_command(
                         result
                     }
                     Ok(_) => serde_json::json!({"state": "stop-pending"}),
-                    Err(_) => serde_json::json!({"failureCode": "effect_failed"}),
+                    Err(epoch_coordinator::StopIncarnationError::Refused) => {
+                        serde_json::json!({"failureCode": "effect_failed"})
+                    }
+                    Err(epoch_coordinator::StopIncarnationError::Epoch(fault)) => {
+                        return Ok(ExecutedEffectResult::StopEpochFault(fault));
+                    }
                 }
             };
             Ok(ExecutedEffectResult::Json(result))
@@ -1276,6 +1283,43 @@ fn attach_member_failure(failure: OuterSessionFailure, fault: EpochFault) -> Out
     }
 }
 
+/// Closes Stop result carriage on a terminal Epoch fault, not a Stop result.
+fn stop_epoch_result_failure(fault: EpochFault) -> OuterSessionFailure {
+    attach_member_failure(
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Result,
+            OuterSessionOperation::DeleteSandbox,
+            None,
+            "nanohost epoch member failed",
+        ),
+        fault,
+    )
+}
+
+/// Drains the same accepted Stop reply before it handles an observed Epoch fault.
+///
+/// An unresponsive peer must not delay the terminal fence indefinitely. A failed or
+/// unacknowledged delivery does not reopen admission or make another Stop result.
+async fn submit_stop_before_fault(
+    submit: impl Future<Output = Result<(), OuterSessionFailure>>,
+    epoch_fault: impl Future<Output = EpochFault>,
+) -> Result<(), OuterSessionFailure> {
+    const STOP_RESULT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        fault = epoch_fault => {
+            match tokio::time::timeout(STOP_RESULT_DRAIN_LIMIT, submit).await {
+                Ok(Ok(())) => {}
+                Ok(Err(failure)) => eprintln!("nanohost Stop result before Epoch fault: {failure}"),
+                Err(_) => eprintln!("nanohost Stop result not acknowledged before Epoch fault"),
+            }
+            Err(stop_epoch_result_failure(fault))
+        }
+        result = &mut submit => result,
+    }
+}
+
 fn readiness_member_failure() -> OuterSessionFailure {
     OuterSessionFailure::terminal(
         OuterSessionStage::Readiness,
@@ -1529,11 +1573,14 @@ async fn run_sessions(
                     loop {
                         if let Some((command, result)) = pending_result.as_ref() {
                             let operation = OuterSessionOperation::from(command.kind);
-                            let submission = tokio::select! {
-                                submitted = async {
+                            let submission = {
+                                let submit = async {
                                     match result {
                                         ExecutedEffectResult::Create(_) => {
                                             unreachable!("Create outcomes are delivered from the receipt store")
+                                        }
+                                        ExecutedEffectResult::StopEpochFault(_) => {
+                                            unreachable!("a terminal Stop has no result to submit")
                                         }
                                         ExecutedEffectResult::Json(result) => {
                                             nanocore_session::submit_effect_result(
@@ -1560,17 +1607,24 @@ async fn run_sessions(
                                             ).await
                                         }
                                     }
-                                } => submitted,
-                                fault = coordinator.wait() => {
-                                    return Err(attach_member_failure(
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Result,
-                                            operation,
-                                            None,
-                                            "nanohost epoch member failed",
-                                        ),
-                                        fault,
-                                    ));
+                                };
+                                if command.kind == RuntimeEffectKind::DeleteSandbox {
+                                    submit_stop_before_fault(submit, coordinator.wait()).await
+                                } else {
+                                    tokio::select! {
+                                        submitted = submit => submitted,
+                                        fault = coordinator.wait() => {
+                                            return Err(attach_member_failure(
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Result,
+                                                    operation,
+                                                    None,
+                                                    "nanohost epoch member failed",
+                                                ),
+                                                fault,
+                                            ));
+                                        }
+                                    }
                                 }
                             };
                             if let Err(failure) = submission {
@@ -1676,7 +1730,9 @@ async fn run_sessions(
                             };
                             // A synchronous effect must not publish success while Harness
                             // completion is still crossing the export-before-fence barrier.
-                            if let Err(fault) = coordinator.check_member_liveness() {
+                            if !matches!(&executed, Ok(ExecutedEffectResult::StopEpochFault(_)))
+                                && let Err(fault) = coordinator.check_member_liveness()
+                            {
                                 let reason = if matches!(fault, EpochFault::CreateOutcomeUncertain(_)) {
                                     executed.as_ref().err().copied().unwrap_or("nanohost epoch member failed")
                                 } else {
@@ -1693,6 +1749,10 @@ async fn run_sessions(
                                 ));
                             }
                             let result = match executed {
+                                Ok(ExecutedEffectResult::StopEpochFault(fault)) => {
+                                    return Err(stop_epoch_result_failure(fault)
+                                        .with_reconnect_after(Some(generation)));
+                                }
                                 Ok(ExecutedEffectResult::Create(outcome)) => {
                                     if matches!(create_admission, Some(CreateAdmission::First)) {
                                         receipt_store.settle(&command.request_id, outcome.clone())
@@ -2052,6 +2112,28 @@ mod tests {
     };
     use crate::epoch_coordinator::{RuntimeBackend, configured_backend};
     use crate::nanocore_session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
+
+    #[tokio::test]
+    async fn stop_result_submission_finishes_when_the_epoch_fault_is_ready_first() {
+        let mut submitted = false;
+        let failure = super::submit_stop_before_fault(
+            async {
+                // The reply is accepted locally but its send has not completed.
+                tokio::task::yield_now().await;
+                submitted = true;
+                Ok(())
+            },
+            std::future::ready(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain),
+        )
+        .await
+        .expect_err("the fault remains terminal after the reply is submitted");
+        assert!(submitted);
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=result operation=sandbox.delete")
+        );
+    }
 
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
     #[test]
