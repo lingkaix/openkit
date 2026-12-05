@@ -175,6 +175,20 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
 }
 
 /**
+ * Releases a lock after whole-root replacement may have moved or removed its diagnostic entry.
+ *
+ * @param lock Acquired lock to close.
+ * @throws Error when diagnostic metadata removal fails for a reason other than prior replacement.
+ */
+export function releaseReplacedDataRootLock(lock: DataRootLock): void {
+  try {
+    lock.release();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+/**
  * Updates diagnostic holder metadata while directory ownership is held.
  *
  * @param lockPath Holder-metadata path.

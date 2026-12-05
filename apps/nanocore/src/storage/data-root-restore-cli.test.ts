@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   copyFileSync,
   existsSync,
@@ -15,6 +17,7 @@ import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished } from 'vitest';
 
+import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -60,6 +63,31 @@ async function provisionOwner(dataRoot: string, owner: SplitStorageOwner): Promi
   return serverStoragePath(dataRoot, owner);
 }
 
+function startDirectoryFlockHolder(dataRoot: string) {
+  const runtimeDir = join(dataRoot, 'server', 'runtime');
+  mkdirSync(runtimeDir, { recursive: true });
+  const child = spawn('flock', ['--exclusive', runtimeDir, '-c', 'echo lock-held; exec sleep 30'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = once(child, 'exit');
+  const ready = Promise.race([
+    once(child.stdout, 'data').then(([chunk]) => {
+      expect(String(chunk)).toBe('lock-held\n');
+    }),
+    exited.then(() => {
+      throw new Error('Directory flock holder exited before readiness.');
+    }),
+  ]);
+  return { child, exited, ready };
+}
+
+async function stopDirectoryFlockHolder(
+  holder: ReturnType<typeof startDirectoryFlockHolder>
+): Promise<void> {
+  holder.child.kill('SIGKILL');
+  await holder.exited;
+}
+
 describe('data-root restore operator cli', () => {
   it('parses backup and target data-root arguments', () => {
     expect(
@@ -79,18 +107,54 @@ describe('data-root restore operator cli', () => {
     });
   });
 
-  it('refuses to restore while a NanoCore lock file is present', async () => {
-    const backupRoot = mkdtempSync(join(tmpdir(), 'openkit-restore-cli-backup-'));
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restore-cli-target-'));
+  it('refuses to restore while a live data-root flock is held', async () => {
+    const { backupRoot, dataRoot, seal } = restoreFixture();
+    seal('drb_0190f4c8-0000-7000-8000-000000000009');
+    const holder = startDirectoryFlockHolder(dataRoot);
 
-    mkdirSync(join(dataRoot, 'server', 'runtime'), { recursive: true });
-    writeFileSync(join(dataRoot, 'server', 'runtime', 'nanocore.lock'), '{"bootId":"boot_1"}\n');
+    try {
+      await holder.ready;
+      await expect(
+        runDataRootRestoreCli(['--backup-root', backupRoot, '--data-root', dataRoot], () => {})
+      ).rejects.toThrow('Refusing to restore while NanoCore appears to be running');
+    } finally {
+      await stopDirectoryFlockHolder(holder);
+    }
+  });
 
-    await expect(
-      Promise.resolve().then(() =>
-        runDataRootRestoreCli(['--backup-root', backupRoot, '--data-root', dataRoot])
-      )
-    ).rejects.toThrow('Refusing to restore while NanoCore appears to be running');
+  it('restores after replacing stale lock metadata once the flock is held', async () => {
+    const { backupRoot, dataRoot, seal } = restoreFixture();
+    const lockPath = join(dataRoot, 'server', 'runtime', 'nanocore.lock');
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, '{"bootId":"boot_stale"}\n');
+    seal('drb_0190f4c8-0000-7000-8000-000000000010');
+
+    const summary = await runDataRootRestoreCli(
+      ['--backup-root', backupRoot, '--data-root', dataRoot],
+      () => {}
+    );
+
+    expect(summary.restored).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(join(dataRoot, 'server', 'layout.json'))).toBe(true);
+  });
+
+  it('holds the data-root flock while restore is running', async () => {
+    const { backupRoot, dataRoot, seal } = restoreFixture();
+    mkdirSync(dataRoot);
+    seal('drb_0190f4c8-0000-7000-8000-000000000011');
+    const restore = runDataRootRestoreCli(
+      ['--backup-root', backupRoot, '--data-root', dataRoot],
+      () => {}
+    );
+
+    try {
+      expect(() =>
+        acquireDataRootLock(dataRoot, { bootId: 'competing-restore-test' }).release()
+      ).toThrow(DataRootLockError);
+    } finally {
+      await restore;
+    }
   });
 
   it.skipIf(process.platform === 'win32')(
@@ -117,7 +181,7 @@ describe('data-root restore operator cli', () => {
           ],
           () => {}
         )
-      ).rejects.toThrow('Refusing to restore while NanoCore appears to be running');
+      ).rejects.toThrow(/ELOOP/);
       expect(existsSync(stagingParent)).toBe(false);
       expect(readlinkSync(lockPath)).toBe('missing-holder');
       expect(readFileSync(currentPath, 'utf8')).toBe('current bytes\n');
@@ -151,6 +215,23 @@ describe('data-root restore operator cli', () => {
     expect(summary.checkedFiles).toContain('server/db/core.sqlite');
     expect(JSON.stringify(summary)).not.toContain(dataRoot);
     expect(JSON.stringify(summary)).not.toContain(backupRoot);
+  });
+
+  it('leaves a missing target absent when a restore predecessor requires recovery', async () => {
+    const { backupRoot, dataRoot, seal } = restoreFixture();
+    seal('drb_0190f4c8-0000-7000-8000-000000000012');
+    const previousRoot = `${dataRoot}.restore-previous`;
+    const predecessorFile = join(previousRoot, 'previous.txt');
+    mkdirSync(previousRoot);
+    writeFileSync(predecessorFile, 'preserved bytes\n');
+
+    await expect(
+      runDataRootRestoreCli(['--backup-root', backupRoot, '--data-root', dataRoot], () => {})
+    ).rejects.toThrow(/Recovery is required/);
+
+    expect(readFileSync(predecessorFile, 'utf8')).toBe('preserved bytes\n');
+    expect(existsSync(dataRoot)).toBe(false);
+    expect(existsSync(join(dataRoot, 'server', 'runtime'))).toBe(false);
   });
 
   it('restores into an absent child of a writable parent', async () => {

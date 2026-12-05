@@ -1,7 +1,15 @@
-import { lstatSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 
-import { dataRootLockPath } from '../bootstrap/lock.js';
-import { restoreDataRootBackup } from './data-root-backup.js';
+import { ensureCanonicalDirectory } from '@openkit/storage';
+
+import {
+  acquireDataRootLock,
+  DataRootLockError,
+  dataRootLockPath,
+  releaseReplacedDataRootLock,
+} from '../bootstrap/lock.js';
+import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-backup.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {
@@ -49,30 +57,43 @@ export function parseDataRootRestoreArgs(argv: readonly string[]): DataRootResto
  * @param argv Argument vector after the script name.
  * @param write Output sink for the redacted JSON summary.
  * @returns Operator-safe restore summary.
- * @throws Error when arguments are invalid, NanoCore appears active, or restore fails.
+ * @throws Error when arguments are invalid, the data-root lock is held, or restore fails.
  */
 export async function runDataRootRestoreCli(
   argv: readonly string[],
   write: (line: string) => void = (line) => process.stdout.write(line)
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
+  assertDataRootRestoreRecoveryClear(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
-
-  if (lstatSync(lockPath, { throwIfNoEntry: false })) {
-    throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`);
+  ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
+  let lock: ReturnType<typeof acquireDataRootLock>;
+  try {
+    lock = acquireDataRootLock(args.dataRoot, { bootId: randomUUID() });
+  } catch (error) {
+    if (error instanceof DataRootLockError) {
+      throw new Error(`Refusing to restore while NanoCore appears to be running: ${lockPath}`, {
+        cause: error,
+      });
+    }
+    throw error;
   }
 
-  const restored = await restoreDataRootBackup(args);
-  const summary: DataRootRestoreCliSummary = {
-    backupId: restored.manifest.id,
-    backupMode: restored.manifest.backupMode,
-    consistency: restored.manifest.consistency,
-    checkedFiles: restored.checkedFiles,
-    restored: true,
-  };
+  try {
+    const restored = await restoreDataRootBackup({ ...args, targetLock: lock });
+    const summary: DataRootRestoreCliSummary = {
+      backupId: restored.manifest.id,
+      backupMode: restored.manifest.backupMode,
+      consistency: restored.manifest.consistency,
+      checkedFiles: restored.checkedFiles,
+      restored: true,
+    };
 
-  write(`${JSON.stringify(summary, null, 2)}\n`);
-  return summary;
+    write(`${JSON.stringify(summary, null, 2)}\n`);
+    return summary;
+  } finally {
+    releaseReplacedDataRootLock(lock);
+  }
 }
 
 /**
