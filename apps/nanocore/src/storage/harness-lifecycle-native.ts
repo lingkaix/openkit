@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
@@ -15,6 +16,7 @@ import {
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostRetirementProof } from '../runtime/nanohost-retirement-proof-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
@@ -246,24 +248,52 @@ function sealStoppedSandboxIngress(
   )
     throw new ControlProductPreconditionError();
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  const create = (() => {
+  const { create, retained } = (() => {
     try {
-      const pin = readCreateOrReservationOccurrence(workspace, generation, attempt, placement);
-      const occurrence = readCreateOccurrence(workspace, attempt);
-      return pin.create?.requestId === occurrence?.requestId ? occurrence : null;
+      return workspace.sqlite
+        .transaction(() => {
+          const pin = readCreateOrReservationOccurrence(workspace, generation, attempt, placement);
+          const occurrence = readCreateOccurrence(workspace, attempt);
+          return {
+            create: pin.create?.requestId === occurrence?.requestId ? occurrence : null,
+            retained: input.retainedReleaseProof
+              ? readOriginalNanoHostRetirementProof(workspace, attempt)
+              : null,
+          };
+        })
+        .deferred();
     } finally {
       workspace.sqlite.close();
     }
   })();
+  const recorded = retained?.state === 'completed' ? retained.proof : undefined;
+  if (
+    input.retainedReleaseProof &&
+    (!recorded ||
+      recorded.fenceRef !== input.fenceRef ||
+      recorded.createRequestId !== create?.requestId ||
+      recorded.placementDigest !== commandInputHash(anchor.originalPlacement) ||
+      recorded.claim.sandboxIncarnation !== placement.incarnationId ||
+      recorded.claim.dbGeneration !== generation ||
+      recorded.observer.targetId !== placement.targetId ||
+      recorded.observer.identityId !== placement.hostId ||
+      recorded.observer.deploymentId !== placement.deploymentId ||
+      recorded.observer.connectionGeneration !== input.observingGeneration ||
+      !isDeepStrictEqual(recorded.stop, stop))
+  )
+    throw new ControlProductPreconditionError();
   if (
     !create ||
     readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
       'requested' ||
     !target?.ready ||
+    !target.physicalEpoch ||
     target.identityId !== placement.hostId ||
     target.deploymentId !== placement.deploymentId ||
-    target.physicalEpoch !== stop.observingPhysicalEpoch ||
-    target.connectionGeneration !== input.observingGeneration ||
+    (recorded && target.connectionGeneration > input.observingGeneration
+      ? target.physicalEpoch === stop.originPhysicalEpoch
+      : target.physicalEpoch !== stop.observingPhysicalEpoch ||
+        target.connectionGeneration !== input.observingGeneration) ||
     (stop.proofKind === 'epoch-fenced'
       ? !target.freshEmpty ||
         !target.predecessorFenced ||
@@ -320,6 +350,7 @@ function sealStoppedSandboxIngress(
     storageRef,
     generation: attachmentGeneration,
     workSlotRef: binding.currentWorkSlotRef,
+    ...(recorded ? { expectedClaim: recorded.claim } : {}),
     timestamp: input.timestamp,
   });
 }

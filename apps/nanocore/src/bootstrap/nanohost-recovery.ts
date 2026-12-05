@@ -757,7 +757,7 @@ export function bindBootNanoHostAttemptRecovery(
         observed: NanoHostClaimedCleanupResult,
         requestId: string,
         pinnedFence: string | null,
-        createRequestId?: string
+        retainedCreateRequestId?: string
       ) => {
         const current = readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
         if (
@@ -772,11 +772,12 @@ export function bindBootNanoHostAttemptRecovery(
           observed.proof.requestId !== requestId ||
           observed.proof.proofKind !== 'epoch-fenced' ||
           observed.proof.originPhysicalEpoch !== session.originPhysicalEpoch ||
-          observed.proof.observingPhysicalEpoch !== target.physicalEpoch ||
+          (retainedCreateRequestId === undefined &&
+            (observed.proof.observingPhysicalEpoch !== target.physicalEpoch ||
+              observed.observer.connectionGeneration !== target.connectionGeneration)) ||
           observed.observer.identityId !== target.identityId ||
           observed.observer.deploymentId !== target.deploymentId ||
           observed.observer.targetId !== target.targetId ||
-          observed.observer.connectionGeneration !== target.connectionGeneration ||
           observed.proof.sandboxId !==
             nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) ||
           observed.proof.incarnationId !==
@@ -789,7 +790,8 @@ export function bindBootNanoHostAttemptRecovery(
           const writer = observed.proof.writerObservation;
           if (
             !census ||
-            (createRequestId !== undefined && census.create.requestId !== createRequestId) ||
+            (retainedCreateRequestId !== undefined &&
+              census.create.requestId !== retainedCreateRequestId) ||
             census.create.storageRef !== writer.storageRef ||
             census.create.generation !== writer.attachmentGeneration
           )
@@ -802,6 +804,7 @@ export function bindBootNanoHostAttemptRecovery(
           attemptId: current.attempt.attemptId,
           fenceRef: current.attempt.fenceRef,
           observingGeneration: observed.observer.connectionGeneration,
+          ...(retainedCreateRequestId === undefined ? {} : { retainedReleaseProof: true }),
           stop: observed.proof,
           timestamp: now(),
         });
@@ -1018,7 +1021,7 @@ export function bindBootNanoHostAttemptRecovery(
           schedulerExecutionCorrelation(lease.attempt),
           exact.fenceRef
         );
-        if (!currentObserver) return hold; // The original proof survives; no replacement Stop is issued.
+        // The Native writer rereads O35 before sealing even when the original observer is gone.
         return inspectFencedResult(observed, requestId, exact.fenceRef, pin.createRequestId);
       }
       if (!occurrence && (!close || committedFence)) return hold;

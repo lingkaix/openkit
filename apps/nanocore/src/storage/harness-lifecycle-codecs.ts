@@ -142,6 +142,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     attemptId: identity,
     fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     observingGeneration: z.number().int().positive().safe(),
+    retainedReleaseProof: z.literal(true).optional(),
     stop: SandboxPhysicalStopResultSchema,
     timestamp,
   }),
