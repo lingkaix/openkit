@@ -251,13 +251,13 @@ async function retainIncarnationLease(
 
 async function closeIncarnationLease(
   f: Awaited<ReturnType<typeof fixture>>,
-  input: { suffix: string }
+  input: { suffix: string; turnId: string }
 ) {
   const attemptId = testEntityId('attempt', `u1_lease_${input.suffix}`);
   const closing = markSchedulerExecutionAttemptClosing(f.coreDb, {
     attemptId,
     cause: 'turn-failed',
-    outcomeRef: `turn:${attemptId}:failed`,
+    outcomeRef: `turn:${input.turnId}:failed`,
   });
   const correlation = schedulerExecutionCorrelation(closing);
   const proof = {
@@ -301,7 +301,13 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     });
     expect(created.status, await created.clone().text()).toBe(200);
     const fresh = (await created.json()) as { id: string };
-    const database = captured.files.get('db/workspace.sqlite');
+    const downloadAfterWrite = await request(f.app, 'workspace.backup-download', {
+      workspaceId,
+      backupId: captured.backupId,
+    });
+    expect(downloadAfterWrite.status, await downloadAfterWrite.clone().text()).toBe(200);
+    const filesAfterWrite = archiveFiles(Buffer.from(await downloadAfterWrite.arrayBuffer()));
+    const database = filesAfterWrite.get('db/workspace.sqlite');
     expect(database).toBeDefined();
     const records = backupThreadRecords(f, database!);
     expect(records.map((row) => row.id)).toContain(DEMO_THREAD_ID);
@@ -510,7 +516,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     '[C-W4,W5,P2] terminal Turns and one closed participant do not prove whole-incarnation quiescence',
     async () => {
       const f = await fixture();
-      await retainIncarnationLease(f, {
+      const closedLease = await retainIncarnationLease(f, {
         suffix: 'closed_member',
         bindingRef: 'sandbox_u1_closed_incarnation',
       });
@@ -518,7 +524,10 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
         suffix: 'unproved_member',
         bindingRef: 'sandbox_u1_unproved_incarnation',
       });
-      await closeIncarnationLease(f, { suffix: 'closed_member' });
+      await closeIncarnationLease(f, {
+        suffix: 'closed_member',
+        turnId: closedLease.turn.id,
+      });
       expect(
         requireSchedulerExecutionAttempt(
           f.coreDb,
