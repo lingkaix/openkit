@@ -159,7 +159,7 @@ This specification owns repository verification calibration and task-external ex
 
 ## Implementation
 
-- Boundary and ownership checks: `tests/verification-instruments-contract.test.mjs`.
+- Boundary and ownership checks: `tests/agents-rules-structure.test.mjs` (rule-file structure; the prose-presence projection is retired).
 - Story contract-reference validation: `scripts/validate-story-schema.mjs`, `scripts/lib/story-metadata.mjs`.
 
 ## Implementation Gaps

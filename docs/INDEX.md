@@ -14,18 +14,19 @@ and are not listed here.
 
 ## Role Contracts
 
-- `docs/roles/auditor.md` — Use this role for incremental fidelity or discretionary assurance scrutiny under docs/change-execution.md, an engineer-directed or owning-rule…
-- `docs/roles/builder.md` — Use this role to implement a repository change.
-- `docs/roles/consultant.md` — Use this role for early scrutiny of an uncertain or consequential proposal, an unresolved route, or fresh direction observation under docs/change-execution.md.
-- `docs/roles/researcher.md` — Use this role to collect independent external evidence that may inform an OpenKit decision.
-- `docs/roles/reviewer.md` — Use this role as the normal independent review for a material feature, bugfix, refactor, or documentation change before acceptance or commit, and whenever…
-- `docs/roles/test-author.md` — Use this role when an independent test design would materially reduce uncertainty, and to decide the disposition of existing tests that a change fails when…
-- `docs/roles/writer.md` — Use this role to draft the text of a documentation-led change, or to edit a documentation diff for clarity and consistency.
+- `docs/roles/auditor.md` — Find the few changes that most improve quality or speed, inside the product vision and the engineering doctrine.
+- `docs/roles/builder.md` — Question: what is the smallest coherent change inside the owned paths?
+- `docs/roles/consultant.md` — Question: is the work worth doing, and is the route reasonable and feasible?
+- `docs/roles/coordinator.md` — The coordinator is the primary of the whole project work state.
+- `docs/roles/researcher.md` — Question: what does independent external evidence say?
+- `docs/roles/reviewer.md` — Question: is the actual result correct, complete, simple, and aligned with its owners?
+- `docs/roles/test-author.md` — Question: what failing check derives from the accepted behavior?
+- `docs/roles/writer.md` — Question: is this text clear, consistent with the glossary, and free of filler, with every criterion intact?
 
 ## Intent
 
 - `docs/change-execution-rationale.md` — This intent document preserves observations behind `docs/change-execution.md`.
-- `docs/engineering-doctrine.md` — This document explains the delegation premise and the observations behind repository governance.
+- `docs/engineering-doctrine.md` — `docs/engineering-doctrine.md` is the engineer's engineering handle, paired with `docs/product-vision.md` for product intent.
 - `docs/product-vision.md` — > 文档说明： 本文使用中文书写，proper names、canonical terms、product names、technical identifiers 与其他专有 item 保留 English 原词；这项 document-local exception 仅适用于…
 
 ## Core Model
