@@ -760,6 +760,37 @@ export function acceptSchedulerExecutionObservation(
     .immediate();
 }
 
+/** Records a qualified physical stop on its exact closing attempt, without changing disposition. */
+export function commitClosingSchedulerAttemptFenceInDb(
+  coreDb: CoreDb,
+  input: {
+    readonly correlation: ExecutionBackendCorrelation;
+    readonly fenceRef: string;
+    readonly now?: () => string;
+  }
+): SchedulerExecutionAttemptRecord {
+  return coreDb.sqlite
+    .transaction(() => {
+      const attempt = requireSchedulerExecutionAttempt(coreDb, input.correlation.attemptId);
+      if (
+        attempt.phase !== 'closing' ||
+        commandInputHash(schedulerExecutionCorrelation(attempt)) !==
+          commandInputHash(input.correlation) ||
+        !/^sha256:[0-9a-f]{64}$/.test(input.fenceRef) ||
+        (attempt.fenceRef !== null && attempt.fenceRef !== input.fenceRef)
+      )
+        throw new ExecutionAttemptRefusal('Physical stop has no exact closing attempt.');
+      if (attempt.fenceRef === input.fenceRef) return attempt;
+      recordLifecycle(coreDb, attempt, {
+        kind: 'observe',
+        timestamp: input.now?.() ?? new Date().toISOString(),
+        outputRefs: [`fence:${input.fenceRef}`],
+      });
+      return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    })
+    .immediate();
+}
+
 /** Revokes new authority before cancellation or terminal handoff; the first cause survives late facts. */
 export function markSchedulerExecutionAttemptClosing(
   coreDb: CoreDb,

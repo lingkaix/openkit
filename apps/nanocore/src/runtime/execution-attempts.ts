@@ -1,10 +1,15 @@
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import type { ControlExecutionAttemptCommand } from '../storage/execution-attempt-codecs.js';
+import {
+  type ControlExecutionAttemptCommand,
+  ExecutionAttemptRefusal,
+} from '../storage/execution-attempt-codecs.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import * as records from './execution-attempt-records.js';
+import type { ExecutionBackendCorrelation } from './execution-backend.js';
 import { notifySchedulerCapacityRelease } from './scheduler-capacity-wake.js';
 
 export { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js';
@@ -201,6 +206,23 @@ export async function closeSchedulerExecutionAttemptWithFence(
   ))!;
   if (closed.phase === 'closed') notifySchedulerCapacityRelease(db.dataRoot);
   return closed;
+}
+
+/** Commits the M5-qualified original physical stop without closing the attempt. */
+export async function commitClosingSchedulerAttemptFence(
+  db: CoreDb,
+  correlation: ExecutionBackendCorrelation,
+  fenceRef: string
+) {
+  await publishAttempt(db, { kind: 'observe-closing-fence', correlation, fenceRef });
+  const committed = records.requireSchedulerExecutionAttempt(db, correlation.attemptId);
+  if (
+    committed.phase !== 'closing' ||
+    committed.fenceRef !== fenceRef ||
+    !isDeepStrictEqual(records.schedulerExecutionCorrelation(committed), correlation)
+  )
+    throw new ExecutionAttemptRefusal('Physical stop fence could not be read back.');
+  return committed;
 }
 
 /** Commits an exact backend observation without replacing definite acceptance with uncertainty. */

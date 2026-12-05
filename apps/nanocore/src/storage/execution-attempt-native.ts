@@ -90,6 +90,8 @@ export function applyControlExecutionAttempt(
       });
     case 'observe':
       return records.acceptSchedulerExecutionObservation(db, input.observation);
+    case 'observe-closing-fence':
+      return records.commitClosingSchedulerAttemptFenceInDb(db, { ...input, ...now });
     case 'closing':
       return records.markSchedulerExecutionAttemptClosing(db, {
         attemptId: input.attemptId,
@@ -130,7 +132,7 @@ export function controlExecutionAttemptLanes(
           db,
           input.kind === 'observe'
             ? input.observation!.attemptId
-            : input.kind === 'close-with-fence'
+            : input.kind === 'close-with-fence' || input.kind === 'observe-closing-fence'
               ? input.correlation.attemptId
               : input.attemptId
         );

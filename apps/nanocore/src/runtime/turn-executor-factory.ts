@@ -130,6 +130,7 @@ import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
+  commitClosingSchedulerAttemptFence,
   isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsForTurn,
   recordSchedulerExecutionOperation,
@@ -3627,11 +3628,34 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!anchor) throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
     if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch) {
       if (!carriage.stopOccurrence) throw new NanoHostCleanupFencePendingError();
-      return this.observeFencedSandboxStop(
+      const original = carriage.stopOccurrence;
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId);
+      const observed = await this.observeFencedSandboxStop(
         anchor,
-        { original: carriage.stopOccurrence, observer: carriage.target },
+        { original, observer: carriage.target },
         carriage.assertCurrent
       );
+      if (attempt.phase === 'closing') {
+        carriage.assertCurrent();
+        const receipt = readAppliedNanoHostPhysicalEpochFence(
+          this.coreDb,
+          {
+            deploymentId: original.deploymentId,
+            runtimeTargetId: original.targetId,
+            physicalEpoch: original.physicalEpoch,
+            minimumGeneration: original.connectionGeneration,
+          },
+          attempt.fenceRef
+        );
+        if (!receipt) throw new NanoHostCleanupFencePendingError();
+        await commitClosingSchedulerAttemptFence(
+          this.coreDb,
+          schedulerExecutionCorrelation(attempt),
+          receipt.receiptDigest
+        );
+      }
+      // This read-only arm does not release the physical claim or publish terminal cleanup.
+      return observed;
     }
     if (this.liveClaimedCleanup.has(identity.packageSnapshotId))
       throw new Error('NanoHost cleanup already has a live claim owner.');
