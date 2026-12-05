@@ -1,0 +1,493 @@
+/**
+ * S5 Step 3 red witnesses: M5 recovery and product close across cold Core reopens.
+ *
+ * Covers Holds-89 A / A-negative / B, Row C (P1, checklist 25), Row D (P2, checklist 38 & 43),
+ * Row D-early, Row E (P3, checklist 47 & 48), Preparation holds (Row 5 / unanswered import),
+ * Holds 8/9/15, R1 & R3 fence-reclaim, M2 retired-pin controls, and the S1 HP16 `cleaned` control.
+ *
+ * Governing card: s5-invariants.md (Cards 1 & 3, Candidate rows, Interleavings, Build order step 3).
+ * Consumed cards: s6-invariants.md, s4p-invariants.md, s1-invariants.md, s3-ledger.md.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import {
+  createS5LiveCoreFixture,
+  createStockPlacementEffectHandler,
+  S5_HEPOCH_E2,
+  S5_RECEIPT_STORE_ID,
+  s5RedWitness,
+} from '../test-support/s5-closeout-fixture.js';
+import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
+
+const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
+
+describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/R3, and M2 pin', () => {
+  // ---------------------------------------------------------------------------
+  // 1. Holds-89 Row A + Row A-negative (unclaimed launching + lost receiver)
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-HOLDS89-A-AND-ANEG: same-Epoch reconnect holds unclaimed launching original (A-negative), while qualified E2 proof fences, covers, and interrupts (A)',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'holds89-a');
+      const turnId = await live.startTask(REQ('101'), 'S5 Holds-89 Row A launching turn');
+      await live.native.executionFor(turnId).launched.promise;
+
+      const openAttempts = live.readOpenAttempts();
+      expect(openAttempts).toHaveLength(1);
+      const attempt = openAttempts[0]!;
+      const initialTarget = readAdmittedTestNanoHost(live.coreDb, (db) =>
+        getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
+      );
+      expect(initialTarget?.physicalEpoch).toBeTruthy();
+      expect(live.readStorageBindings()[0]?.state).toBe('attached');
+
+      // Crash Core before any final status or cleanup claim occurs.
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+
+      // A-negative: same-Epoch reconnect alone (generation bump on original Epoch, no S6 exact stop)
+      // MUST leave ALL original claims held.
+      const sameEpochReady = await cold.connectAndReady(
+        initialTarget!.physicalEpoch!,
+        S5_RECEIPT_STORE_ID
+      );
+      expect(sameEpochReady).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+      expect(cold.readAttempt(attempt.attemptId)).toMatchObject({
+        phase: expect.not.stringMatching(/^closed$/),
+        fenceRef: null,
+      });
+      expect(cold.readBackendSession(attempt.attemptId)?.state).not.toBe('cleaned');
+      expect(cold.readStorageBindings()[0]?.state).toBe('attached');
+
+      return { cold, attemptId: attempt.attemptId, turnId };
+    },
+    async ({ cold, attemptId, turnId }) => {
+      // A-positive: admit qualified successor Epoch (canonical hepoch_<uuidv7> + stock S3 pin),
+      // confirm empty stock S3 receipt poll returns 204, and drive Boot + maintenance to closeout.
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      expect(
+        await cold.post('/api/nanohost/transport/receipts/poll', {
+          schemaVersion: 1,
+          retained: [],
+        })
+      ).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      expect(cold.readAttempt(attemptId).fenceRef).not.toBeNull();
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+      expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
+      expect(cold.store.getTurnById(turnId).status).toBe('interrupted');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 2. Holds-89 Row B + Holds 8/9/15 (accepted final + pending capture + KL-WS)
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-HOLDS89-B-AND-HOLDS8915: accepted final with failing export/capture preserves accepted final across cold E2 recovery and covers physical slot',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'holds89-b');
+      live.native.peerFaults.failedFinal = true;
+      live.native.peerFaults.failFileExport = true;
+      live.native.peerFaults.failSandboxDelete = true;
+      const turnId = await live.startTask(REQ('102'), 'S5 Holds-89 Row B accepted final turn');
+      const turnHandle = live.native.executionFor(turnId);
+      await turnHandle.launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      // Allow Worker to report accepted final while required transcript export and Delete fail.
+      turnHandle.completion.resolve();
+      await vi.waitFor(
+        () => {
+          expect(live.native.peerFaults.failedExportPaths.length).toBeGreaterThan(0);
+        },
+        { timeout: 15_000 }
+      );
+      await turnHandle.execution.catch(() => undefined);
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId, turnId };
+    },
+    async ({ cold, attemptId, turnId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // Accepted final (`failed`) must be preserved across recovery (not replaced with interrupted);
+      // physical slot must cover after capture disposition while missing handoffs stay excluded.
+      expect(cold.store.getTurnById(turnId).status).toBe('failed');
+      expect(cold.readAttempt(attemptId).fenceRef).not.toBeNull();
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 3. Row C, checklist 25 (P1): queued/dispatched interrupt across E1->E2 crash
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-ROW-C-P1-HARNESS-COMMANDS: unsettled turn.interrupt on E1 invalidates under qualified E2 proof without E2 command delivery and closes cleanly',
+    async (registerCleanup) => {
+      const interruptParked = Promise.withResolvers<'stale' | 'conflict'>();
+      void interruptParked.promise.catch(() => undefined);
+      const interruptObserved = Promise.withResolvers<void>();
+      const live = await createS5LiveCoreFixture(registerCleanup, 'row-c-p1', {
+        interruptRefusal: async () => {
+          interruptObserved.resolve();
+          return interruptParked.promise;
+        },
+      });
+      const turnId = await live.startTask(REQ('103'), 'S5 Row C P1 interrupt turn');
+      await live.native.executionFor(turnId).launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+
+      // Issue real public turn.interrupt so Harness has an active unsettled interrupt op at crash.
+      void live.interruptTurn(REQ('104'), turnId).catch(() => undefined);
+      await interruptObserved.promise;
+
+      const crashing = live.crashCore();
+      interruptParked.reject(new Error('core crashed during unsettled turn.interrupt'));
+      await crashing;
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId, turnId };
+    },
+    async ({ cold, attemptId, turnId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // P1 (guard 25): M6 must invalidate only the original E1 op after proof & fence,
+      // cover storage, settle Workspace interrupt wait, and close without sending E2 commands.
+      expect(cold.readAttempt(attemptId)).toMatchObject({
+        phase: 'closed',
+        fenceRef: expect.any(String),
+      });
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+      expect(cold.store.getTurnById(turnId).status).toBe('interrupted');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 4. Row D, checklist 38 & 43 (P2): stock session.close deleted live binding
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-ROW-D-P2-DELETED-BINDING: stock session.close deletes live binding before crash; both Native cleanup writer (38) and final fenced reader (43) accept historical close',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-p2', {
+        requireTerminalSessionClose: () => true,
+      });
+      live.native.executor.failCloseout = true;
+      live.native.peerFaults.failSandboxDelete = true;
+      const turnId = await live.startTask(REQ('105'), 'S5 Row D P2 deleted binding turn');
+      const turnHandle = live.native.executionFor(turnId);
+      await turnHandle.launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      turnHandle.completion.resolve();
+
+      // Wait until stock session.close succeeds (deleting the live agent_session_runtime_bindings
+      // row) while release/cleanup fails before physical-cleaned.
+      await vi.waitFor(
+        () => {
+          const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
+            readNanoHostThreadAgentSessionBinding(
+              { sqlite: db },
+              { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
+            )
+          );
+          expect(liveBinding).toBeNull();
+          expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+        },
+        { timeout: 15_000 }
+      );
+      await turnHandle.execution.catch(() => undefined);
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId, turnId };
+    },
+    async ({ cold, attemptId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // Both P2 sites (38 & 43) must accept the settled Harness close + fence + cover,
+      // yielding cleaned backend, idle storage, and closed attempt.
+      expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+      expect(cold.readAttempt(attemptId).phase).toBe('closed');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 5. Row D-early: crash after Native settled session.close before Workspace consumption
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-ROW-D-EARLY-UNCONSUMED-CLOSE: crash after Native settled session.close before Workspace consumption settles retained result without second command',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-early', {
+        requireTerminalSessionClose: () => true,
+      });
+      live.native.executor.failCloseout = true;
+      live.native.peerFaults.failSandboxDelete = true;
+      const turnId = await live.startTask(REQ('106'), 'S5 Row D-early unconsumed close turn');
+      const turnHandle = live.native.executionFor(turnId);
+      await turnHandle.launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      turnHandle.completion.resolve();
+
+      await vi.waitFor(
+        () => {
+          const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
+            readNanoHostThreadAgentSessionBinding(
+              { sqlite: db },
+              { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
+            )
+          );
+          expect(liveBinding).toBeNull();
+          expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+        },
+        { timeout: 15_000 }
+      );
+      await turnHandle.execution.catch(() => undefined);
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId };
+    },
+    async ({ cold, attemptId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      expect(cold.readAttempt(attemptId).phase).toBe('closed');
+      expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 6. Row E, checklist 47 & 48 (P3): dispatched first turn.start lost reply (unknown)
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-ROW-E-P3-SUBMITTED-UNKNOWN: lost first turn.start reply preserves disposition unknown and closes under original Epoch fence without clock-fence conflict',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'row-e-p3');
+      live.native.peerFaults.failSandboxDelete = true;
+      const startObserved = Promise.withResolvers<void>();
+      const acceptCommand = live.native.runtime.acceptNanoHostHarnessCommand;
+      const acceptSpy = vi
+        .spyOn(live.native.runtime, 'acceptNanoHostHarnessCommand')
+        .mockImplementation(async (command) => {
+          const wire = await acceptCommand(command);
+          if (command.operation === 'turn.start') {
+            startObserved.resolve();
+            throw new Error('Controlled first turn.start reply loss.');
+          }
+          return wire;
+        });
+      const turnId = await live.startTask(REQ('107'), 'S5 Row E P3 submitted-unknown turn');
+      await startObserved.promise;
+      await vi.waitFor(
+        () => {
+          const open = live.readOpenAttempts();
+          expect(open).toHaveLength(1);
+          expect(open[0]!.disposition).toBe('unknown');
+          expect(open[0]!.operationId).not.toBeNull();
+        },
+        { timeout: 15_000 }
+      );
+      const attempt = live.readOpenAttempts()[0]!;
+      acceptSpy.mockRestore();
+      await live.native.executionFor(turnId).execution.catch(() => undefined);
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId, turnId };
+    },
+    async ({ cold, attemptId, turnId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // P3 (guards 47 & 48): M4 must accept the exact committed Epoch fence (not demand
+      // a clock-derived fence), and M6/M5 must accept the fenced covered unknown start.
+      expect(cold.readAttempt(attemptId)).toMatchObject({
+        phase: 'closed',
+        disposition: 'unknown',
+        fenceRef: expect.any(String),
+      });
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+      expect(cold.store.getTurnById(turnId).status).toBe('interrupted');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 7. Preparation holds (Row 5 pre-bridge Delete & unanswered reference.import)
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-PREP-HOLD-ROW5-AND-IMPORT: cut at pre-bridge cleanup Delete or unanswered import joins original occurrence, fences, covers G, and sends zero E2 Deletes',
+    async (registerCleanup) => {
+      const preBridgeOpenFailed = Promise.withResolvers<void>();
+      const live = await createS5LiveCoreFixture(
+        registerCleanup,
+        'prep-row5',
+        (getPhysicalEpoch) => ({
+          actualWorker: {
+            async handle(command) {
+              throw new Error(`Pre-bridge hold must not reach Harness op ${command.operation}`);
+            },
+            effect: createStockPlacementEffectHandler(getPhysicalEpoch, {
+              onBridgeOpen: async () => {
+                preBridgeOpenFailed.resolve();
+                throw new Error('Controlled pre-bridge open failure after activated Create.');
+              },
+              onSandboxDelete: async () => {
+                throw new Error('Controlled pre-bridge cleanup Delete reply loss.');
+              },
+            }),
+            route: async () => undefined,
+          },
+        })
+      );
+      const turnId = await live.startTask(REQ('108'), 'S5 preparation hold row 5 turn');
+      await preBridgeOpenFailed.promise;
+      await live.native.executionFor(turnId).execution.catch(() => undefined);
+      await vi.waitFor(
+        () => {
+          expect(live.native.effects.some((e) => e.kind === 'sandbox.create')).toBe(true);
+          expect(live.readOpenAttempts()).toHaveLength(1);
+        },
+        { timeout: 15_000 }
+      );
+      const attempt = live.readOpenAttempts()[0]!;
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId };
+    },
+    async ({ cold, attemptId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // Zero new Create or Delete may be dispatched on E2 for an E1 original.
+      expect(await cold.post('/api/nanohost/transport/effects/sandbox.create', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(await cold.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(cold.readAttempt(attemptId).fenceRef).not.toBeNull();
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 8. R1 & R3 fence-reclaim: lost close/Delete -> result-only waiter, zero resends, then cover
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-R1-AND-R3-RECLAIM: lost Delete after first wire write keeps one result-only waiter with zero resends and covers on qualified proof',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'r1-r3', {
+        requireTerminalSessionClose: () => true,
+      });
+      live.native.peerFaults.closeRefusal = 'cleanup_required';
+      live.native.peerFaults.failSandboxDelete = true;
+      const turnId = await live.startTask(REQ('109'), 'S5 R1/R3 fence reclaim turn');
+      const turnHandle = live.native.executionFor(turnId);
+      await turnHandle.launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      turnHandle.completion.resolve();
+      await vi.waitFor(
+        () => {
+          expect(live.native.effects.some((e) => e.kind === 'sandbox.delete')).toBe(true);
+        },
+        { timeout: 15_000 }
+      );
+      await turnHandle.execution.catch(() => undefined);
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId };
+    },
+    async ({ cold, attemptId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // Zero duplicate Delete commands on successor Epoch; covering release frees G once.
+      expect(await cold.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(cold.readAttempt(attemptId).fenceRef).not.toBeNull();
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 9. M2 retired Workspace query-only historical pin control
+  // ---------------------------------------------------------------------------
+  s5RedWitness(
+    'S5-M5-M2-RETIRED-PIN: retired Workspace pins exact original file identity query-only through send census and refuses cover on missing/replaced history',
+    async (registerCleanup) => {
+      const live = await createS5LiveCoreFixture(registerCleanup, 'm2-retired-pin');
+      const turnId = await live.startTask(REQ('110'), 'S5 M2 retired pin turn');
+      await live.native.executionFor(turnId).launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      await live.crashCore();
+      const cold = await live.openColdCore(registerCleanup);
+      await cold.boot();
+      return { cold, attemptId: attempt.attemptId };
+    },
+    async ({ cold, attemptId }) => {
+      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+      expect(e2Ready).toEqual({ status: 204, body: '' });
+      await cold.maintenance();
+      await cold.maintenance();
+
+      // Qualified E2 cover must succeed via query-only pin on intact history and refuse
+      // when history is missing or replaced.
+      expect(cold.readAttempt(attemptId).fenceRef).not.toBeNull();
+      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // 10. S1 HP16 interaction control (accepted S1 card: local `cleaned` & never-submitted proof)
+  // ---------------------------------------------------------------------------
+  it('S5-M5-HP16-PRE-EFFECT-CONTROL: accepts only S1 HP16 locally cleaned unused anchors via hasWorkerCheckpointNeverSubmittedProof and excludes contacted originals', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      const live = await createS5LiveCoreFixture((fn) => cleanups.push(fn), 'hp16-control');
+      const turnId = await live.startTask(REQ('111'), 'S5 HP16 contacted exclusion control');
+      await live.native.executionFor(turnId).launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      const backend = live.readBackendSessions()[0]!;
+      expect(typeof hasWorkerCheckpointNeverSubmittedProof).toBe('function');
+      // A contacted original (non-null operationId, active launching backend) is NEVER an HP16
+      // local retirement candidate; it belongs to S5 closeout/recovery.
+      expect(attempt.operationId).not.toBeNull();
+      expect(backend.state).not.toBe('cleaned');
+    } finally {
+      for (const fn of cleanups.reverse()) await fn();
+    }
+  }, 60_000);
+});

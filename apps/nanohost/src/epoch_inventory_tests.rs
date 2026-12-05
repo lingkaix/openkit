@@ -668,3 +668,9 @@ fn epoch_inventory_startup_export_timeout_preserves_export_before_fence_order() 
     );
     assert_private(&report, &fixture.root);
 }
+
+#[path = "s5_h2_fixture_witness_tests.rs"]
+mod s5_h2_fixture_witness_tests;
+
+#[path = "s5_physical_lab_tests.rs"]
+mod s5_physical_lab_tests;
