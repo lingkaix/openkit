@@ -2049,8 +2049,8 @@ describe('createConfiguredTurnExecutor', () => {
         attemptId,
         sandboxBindingRef: 'sandbox-binding-pre-witness-cleanup',
       });
-      const identity = backend.planSession(environmentPackage);
       await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
+      const identity = backend.planSession(environmentPackage);
       const sandboxRuntimeId = nanoHostEffectIdentity.nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
       const sandboxCompatibilityKey = 'c'.repeat(64);
       await createNanoHostHarnessRuntime(coreDb, {
@@ -7705,7 +7705,7 @@ describe('createConfiguredTurnExecutor', () => {
           : await dispatchEffect(request);
         // The original idle cleanup reader verifies this exact Sandbox in the delete receipt.
         return request.kind === 'sandbox.delete'
-          ? { sandboxId: request.input.sandboxId, state: 'deleted' }
+          ? stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH)
           : result;
       };
       let settled = false;
@@ -11646,7 +11646,9 @@ describe('createConfiguredTurnExecutor', () => {
           if (uncertain && request.kind === 'sandbox.delete') {
             throw new Error('NanoHost sandbox delete outcome is unknown.');
           }
-          return {};
+          return request.kind === 'sandbox.delete'
+            ? stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH)
+            : { state: 'closed' };
         },
         async poll() {
           return null;
@@ -11695,8 +11697,9 @@ describe('createConfiguredTurnExecutor', () => {
           attemptId: testEntityId('attempt', 'lease_absent_cleanup'),
           sandboxBindingRef: 'sandbox-binding-absent-cleanup',
         });
-        const identity = backend.planSession(environmentPackage);
         await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
+        const identity = backend.planSession(environmentPackage);
+        const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
         await createNanoHostHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
@@ -11705,10 +11708,10 @@ describe('createConfiguredTurnExecutor', () => {
           harnessInstanceId: 'harness-absent-cleanup',
           imageDigest: `sha256:${'a'.repeat(64)}`,
           originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          sandboxBindingRef: identity.backendSessionId,
+          sandboxBindingRef: 'sandbox-binding-absent-cleanup',
           sandboxCompatibilityKey: 'b'.repeat(64),
           sandboxIntegrationBindingRef: 'integration-sandbox-binding-absent-cleanup',
-          sandboxRuntimeId: 'sandbox-runtime-absent-cleanup',
+          sandboxRuntimeId: incarnationId,
           runtimeTargetId: 'target_absent_cleanup',
           timestamp: '2026-08-21T00:00:00.000Z',
         });
@@ -11717,7 +11720,7 @@ describe('createConfiguredTurnExecutor', () => {
             agentSessionId: environmentPackage.scope.agentSessionId,
             deploymentId: 'deployment_absent_cleanup',
             runtimeTargetId: 'target_absent_cleanup',
-            sandboxBindingRef: identity.backendSessionId,
+            sandboxBindingRef: 'sandbox-binding-absent-cleanup',
             threadId: environmentPackage.scope.threadId,
             workspaceId: environmentPackage.scope.workspaceId,
           });
@@ -11734,9 +11737,9 @@ describe('createConfiguredTurnExecutor', () => {
           .prepare(
             `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
                   drain_state AS drainState, cleanup_state AS cleanupState
-           FROM sandbox_runtime_records WHERE sandbox_runtime_id = 'sandbox-runtime-absent-cleanup'`
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
           )
-          .get());
+          .get(incarnationId));
         if (uncertain) {
           expect(sandbox).not.toEqual({
             cleanupState: 'clean',
@@ -11758,13 +11761,17 @@ describe('createConfiguredTurnExecutor', () => {
             mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
               .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?')
               .run('hepoch_019af584-0001-7abc-8123-456789abcdef'));
-            await expect(runtime.cleanupBackendSession(identity)).resolves.toBeUndefined();
+            await expect(runtime.cleanupBackendSession(identity)).rejects.toThrow(
+              /no different fresh physical Epoch proof/i
+            );
             expect(
               readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-            ).toEqual({ count: 0 });
+            ).toEqual({ count: 1 });
           }
         }
-        expect(operations).toEqual(['bridge.close', 'sandbox.delete']);
+        expect(operations).toEqual(
+          storagePresent ? ['bridge.close', 'sandbox.delete'] : ['sandbox.delete']
+        );
       } finally {
         coreDb.sqlite.close();
       }
@@ -11793,12 +11800,14 @@ describe('createConfiguredTurnExecutor', () => {
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
       let beforeCleanupResult = async () => {};
+      let cleanupProof: ReturnType<typeof stockExactStopProof> | undefined;
       const expectResultOnly = vi.fn(async () => {
         await beforeCleanupResult();
         if (outcome === 'failed' || outcome === 'unknown') {
           throw new Error(`Sandbox cleanup ${outcome}.`);
         }
-        return { kind: 'sandbox.delete' as const, result: {} };
+        if (!cleanupProof) throw new Error('Fixture requires an exact original Stop result.');
+        return { kind: 'sandbox.delete' as const, result: cleanupProof };
       });
       const sessionDispatch: NanoHostSessionDispatch = {
         async effect(requestOrConnection, carriedRequest) {
@@ -11854,8 +11863,13 @@ describe('createConfiguredTurnExecutor', () => {
           attemptId: testEntityId('attempt', 'lease_pending_cleanup'),
           sandboxBindingRef: 'lease-binding:pending-cleanup',
         });
-        const identity = backend.planSession(environmentPackage);
         await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
+        const identity = backend.planSession(environmentPackage);
+        const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+        cleanupProof = stockExactStopProof(
+          { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+          TEST_NANOHOST_PHYSICAL_EPOCH
+        );
         await transitionWorkerBackendSessionState(coreDb, {
           attemptId: testEntityId('attempt', 'lease_pending_cleanup'),
           fromState: 'materializing',
@@ -12024,7 +12038,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   );
 
-  it('releases a no-Sandbox storage reservation only after later fresh-ready cleanup proof', async () => {
+  it('holds an unproved no-Sandbox storage reservation across later fresh readiness', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
     const sessionDispatch: NanoHostSessionDispatch = {
@@ -12206,7 +12220,7 @@ describe('createConfiguredTurnExecutor', () => {
         )
         .run(freshAt, freshAt, identity.runtimeTargetId));
       await expect(runtime.cleanupBackendSession(identity)).rejects.toThrow(
-        /matches more than one Worker storage binding/i
+        /no different fresh physical Epoch proof/i
       );
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef }))).toMatchObject({
         revision: 2,
@@ -12225,16 +12239,18 @@ describe('createConfiguredTurnExecutor', () => {
         },
         currentAdmittedTestNanoHostOwner(coreDb)?.workerStorageBinding
       );
-      await expect(runtime.cleanupBackendSession(identity)).resolves.toBeUndefined();
+      await expect(runtime.cleanupBackendSession(identity)).rejects.toThrow(
+        /no different fresh physical Epoch proof/i
+      );
 
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef }))).toMatchObject({
         attachmentGeneration: 1,
-        currentAgentSessionId: null,
+        currentAgentSessionId: identity.agentSessionId,
         currentSandboxBindingRef: null,
-        currentThreadId: null,
-        currentWorkSlotRef: null,
-        revision: 3,
-        state: 'idle',
+        currentThreadId: environmentPackage.scope.threadId,
+        currentWorkSlotRef: reserved.currentWorkSlotRef,
+        revision: reserved.revision,
+        state: 'reserved',
       });
       expect(effects).toEqual([]);
     } finally {
@@ -12242,7 +12258,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it('settles one poll-first unknown fence only after strictly later fresh-ready proof', async () => {
+  it('retains one poll-first unknown fence through strictly later fresh readiness', async () => {
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
     const resultOnlyRejectors: Array<(error: Error) => void> = [];
@@ -12310,9 +12326,10 @@ describe('createConfiguredTurnExecutor', () => {
         attemptId: testEntityId('attempt', 'lease_post_fence'),
         sandboxBindingRef: 'lease-binding:post-fence',
       });
-      const identity = initialBackend.planSession(environmentPackage);
       await anchorNanoHostMaterialization(coreDb, initialBackend, environmentPackage);
+      const identity = initialBackend.planSession(environmentPackage);
       const incarnation = nanoHostEffectIdentity.nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+      const siblingIncarnation = testEntityId('sbxi', 'post-fence-sibling');
       expect(incarnation).toMatch(entityIdPattern('sbxi'));
       expect(nanoHostEffectIdentity.nanoHostSandboxId(incarnation)).toMatch(/^nh-[a-z2-7]{16}$/);
       const sandboxCompatibilityKey = 'c'.repeat(64);
@@ -12327,7 +12344,7 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: 'sandbox-binding-post-fence',
         sandboxCompatibilityKey,
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-post-fence',
-        sandboxRuntimeId: 'sandbox-runtime-post-fence',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: identity.runtimeTargetId,
         timestamp: '2026-08-21T00:00:00.000Z',
       });
@@ -12360,7 +12377,7 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: 'sandbox-binding-post-fence-sibling',
         sandboxCompatibilityKey: '4'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-post-fence-sibling',
-        sandboxRuntimeId: 'sandbox-runtime-post-fence-sibling',
+        sandboxRuntimeId: siblingIncarnation,
         runtimeTargetId: identity.runtimeTargetId,
         timestamp: '2026-08-21T00:00:00.000Z',
       });
@@ -12380,9 +12397,9 @@ describe('createConfiguredTurnExecutor', () => {
                   h.drain_state AS harnessDrainState
            FROM sandbox_runtime_records s
            JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
-           WHERE s.sandbox_runtime_id = 'sandbox-runtime-post-fence'`
+           WHERE s.sandbox_runtime_id = ?`
         )
-        .get()) as Record<string, unknown> & { readonly updatedAt: string };
+        .get(incarnation)) as Record<string, unknown> & { readonly updatedAt: string };
       expect(fenced).toEqual({
         cleanupState: 'unknown',
         harnessDrainState: 'draining',
@@ -12420,10 +12437,9 @@ describe('createConfiguredTurnExecutor', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id IN ('sandbox-runtime-post-fence',
-                                             'sandbox-runtime-post-fence-sibling')`
+               WHERE sandbox_runtime_id IN (?, ?)`
             )
-            .get())
+            .get(incarnation, siblingIncarnation))
         ).toEqual({ count: 2 });
       }
 
@@ -12452,10 +12468,9 @@ describe('createConfiguredTurnExecutor', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id IN ('sandbox-runtime-post-fence',
-                                             'sandbox-runtime-post-fence-sibling')`
+               WHERE sandbox_runtime_id IN (?, ?)`
             )
-            .get())
+            .get(incarnation, siblingIncarnation))
         ).toEqual({ count: 2 });
       } finally {
         try {
@@ -12474,9 +12489,9 @@ describe('createConfiguredTurnExecutor', () => {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
             `UPDATE sandbox_runtime_records SET ${column} = ?
-             WHERE sandbox_runtime_id = 'sandbox-runtime-post-fence'`
+             WHERE sandbox_runtime_id = ?`
           )
-          .run(invalidValue));
+          .run(invalidValue, incarnation));
         expect(() => restartedRuntime.prepareBackendCleanup(identity)).toThrow(/contradictory/i);
         expect(resultOnlyRegistrations).toBe(1);
         expect(effects).toEqual([]);
@@ -12484,17 +12499,16 @@ describe('createConfiguredTurnExecutor', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id IN ('sandbox-runtime-post-fence',
-                                             'sandbox-runtime-post-fence-sibling')`
+               WHERE sandbox_runtime_id IN (?, ?)`
             )
-            .get())
+            .get(incarnation, siblingIncarnation))
         ).toEqual({ count: 2 });
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
             `UPDATE sandbox_runtime_records SET ${column} = ?
-             WHERE sandbox_runtime_id = 'sandbox-runtime-post-fence'`
+             WHERE sandbox_runtime_id = ?`
           )
-          .run(restoredValue));
+          .run(restoredValue, incarnation));
       }
 
       for (const [observedOffsetMs, predecessorFenced, ready, freshEmpty] of [
@@ -12507,7 +12521,8 @@ describe('createConfiguredTurnExecutor', () => {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
             `UPDATE nanohost_runtime_targets
-             SET predecessor_fenced = ?, ready = ?, fresh_empty = ?, observed_at = ?
+             SET predecessor_fenced = ?, ready = ?, fresh_empty = ?, observed_at = ?,
+                 physical_epoch = ?
              WHERE target_id = ?`
           )
           .run(
@@ -12515,6 +12530,7 @@ describe('createConfiguredTurnExecutor', () => {
             ready,
             freshEmpty,
             new Date(new Date(fenced.updatedAt).getTime() + observedOffsetMs).toISOString(),
+            ready ? TEST_NANOHOST_PHYSICAL_EPOCH : null,
             identity.runtimeTargetId
           ));
         const rejectorIndex = resultOnlyRejectors.length;
@@ -12529,18 +12545,17 @@ describe('createConfiguredTurnExecutor', () => {
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, cleanup_state AS cleanupState
                FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id = 'sandbox-runtime-post-fence'`
+               WHERE sandbox_runtime_id = ?`
             )
-            .get())
+            .get(incarnation))
         ).toEqual({ cleanupState: 'unknown', lifecycleState: 'failed' });
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               `SELECT COUNT(*) AS count FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id IN ('sandbox-runtime-post-fence',
-                                             'sandbox-runtime-post-fence-sibling')`
+               WHERE sandbox_runtime_id IN (?, ?)`
             )
-            .get())
+            .get(incarnation, siblingIncarnation))
         ).toEqual({ count: 2 });
       }
 
@@ -12561,7 +12576,7 @@ describe('createConfiguredTurnExecutor', () => {
       restartedRuntime.prepareBackendCleanup(identity);
       const freshCleanup = restartedRuntime.cleanupBackendSession(identity);
       resultOnlyRejectors[freshRejectorIndex]?.(new Error('Old result-only cleanup was rebuilt.'));
-      await expect(freshCleanup).resolves.toBeUndefined();
+      await expect(freshCleanup).rejects.toThrow(/no different fresh physical Epoch proof/i);
 
       expect(resultOnlyRegistrations).toBe(1);
       expect(effects).toEqual([]);
@@ -12577,8 +12592,12 @@ describe('createConfiguredTurnExecutor', () => {
           .all())
       ).toEqual([
         {
+          harnessInstanceId: 'harness-post-fence',
+          sandboxRuntimeId: incarnation,
+        },
+        {
           harnessInstanceId: 'harness-post-fence-sibling',
-          sandboxRuntimeId: 'sandbox-runtime-post-fence-sibling',
+          sandboxRuntimeId: siblingIncarnation,
         },
       ]);
     } finally {
@@ -12612,7 +12631,8 @@ describe('createConfiguredTurnExecutor', () => {
           };
         }
       ).backend;
-      const projectingPrefix = 'a'.repeat(16);
+      const originalIncarnation = testEntityId('sbxi', 'lookup_a');
+      const otherIncarnation = testEntityId('sbxi', 'lookup_unmatched');
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -12622,16 +12642,16 @@ describe('createConfiguredTurnExecutor', () => {
         imageDigest: `sha256:${'1'.repeat(64)}`,
         originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         sandboxBindingRef: 'sandbox-binding-lookup-a',
-        sandboxCompatibilityKey: `${projectingPrefix}${'c'.repeat(48)}`,
+        sandboxCompatibilityKey: 'c'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-a',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-a',
+        sandboxRuntimeId: originalIncarnation,
         runtimeTargetId: 'target_lookup',
         timestamp: '2026-08-21T00:00:00.000Z',
       });
       const nonProjectingIdentity: WorkerGovernanceBackendSessionIdentity = {
         agentSessionId: testEntityId('as', 'as_lookup_none'),
         backendKind: 'openshell',
-        backendSessionId: `nh-${projectingPrefix.slice(0, 15)}b-${'0'.repeat(16)}`,
+        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_none'),
         deploymentId: 'deployment_lookup',
         packageSnapshotId: 'aepsnap_lookup_none',
         runtimeTargetId: 'target_lookup',
@@ -12649,17 +12669,32 @@ describe('createConfiguredTurnExecutor', () => {
         imageDigest: `sha256:${'2'.repeat(64)}`,
         originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         sandboxBindingRef: 'sandbox-binding-lookup-dup',
-        sandboxCompatibilityKey: `${projectingPrefix}${'d'.repeat(48)}`,
+        sandboxCompatibilityKey: 'd'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-dup',
         sandboxRuntimeId: 'sandbox-runtime-lookup-dup',
         runtimeTargetId: 'target_lookup',
         timestamp: '2026-08-21T00:00:00.000Z',
       });
+      const ambiguousAgent = testEntityId('as', 'as_lookup_ambiguous');
+      await openNanoHostAgentSessionBinding(coreDb, {
+        agentSessionCompatibilityKey: 'e'.repeat(64),
+        agentSessionId: ambiguousAgent,
+        agentSessionRuntimeBindingId: 'binding-lookup-dup',
+        effectiveSetupGeneration: 1,
+        harnessInstanceId: 'harness-lookup-dup',
+        threadId: 'th_00000000-0000-79ee-8305-d2c3357bd6fa',
+        timestamp: '2026-08-21T00:00:00.000Z',
+        workspaceId: 'ws_00000000-0000-7372-b5d3-9ed01d53b7fc',
+      });
+      expect(backend.findDurableSandboxBinding({
+        ...nonProjectingIdentity,
+        backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_none'),
+      })?.sandboxBindingRef).toBe('sandbox-binding-lookup-a');
       expect(() =>
         backend.findDurableSandboxBinding({
           ...nonProjectingIdentity,
-          agentSessionId: testEntityId('as', 'as_lookup_ambiguous'),
-          backendSessionId: `nh-${projectingPrefix}-${'0'.repeat(16)}`,
+          agentSessionId: ambiguousAgent,
+          backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_ambiguous'),
           packageSnapshotId: 'aepsnap_lookup_ambiguous',
           stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
         })
@@ -12690,7 +12725,7 @@ describe('createConfiguredTurnExecutor', () => {
            ) VALUES (
              '${testEntityId('attempt', 'lease_lookup_worker')}', 'ws_00000000-0000-7372-b5d3-9ed01d53b7fc', 'th_00000000-0000-75af-a582-f592a850d0e6',
              'tu_00000000-0000-7963-abd2-3651e8c769fa', 'as_00000000-0000-7076-8b53-ad40211a7a2a', 'aepsnap_lookup_worker', 'openshell',
-             'deployment_lookup', 'nh-1111111111111111', 'target_lookup',
+             'deployment_lookup', '${nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_worker'), 'aepsnap_lookup_worker')}', 'target_lookup',
              '${TEST_NANOHOST_PHYSICAL_EPOCH}', '{}',
              'sandbox-binding-lookup-worker',
              'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
@@ -12701,7 +12736,7 @@ describe('createConfiguredTurnExecutor', () => {
       const workerIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
         agentSessionId: testEntityId('as', 'as_lookup_worker'),
-        backendSessionId: `nh-${'e'.repeat(16)}-${'0'.repeat(16)}`,
+        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_worker'),
         packageSnapshotId: 'aepsnap_lookup_worker',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
       };
@@ -12737,7 +12772,7 @@ describe('createConfiguredTurnExecutor', () => {
       const agentIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
         agentSessionId: testEntityId('as', 'as_lookup_agent'),
-        backendSessionId: `nh-${'f'.repeat(16)}-${'0'.repeat(16)}`,
+        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_agent'),
         packageSnapshotId: 'aepsnap_lookup_agent',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_agent',
       };
@@ -15127,9 +15162,8 @@ describe('createConfiguredTurnExecutor', () => {
       },
     });
     await authorizeNanoHostPackage(factoryCoreDb, environmentPackage);
-    const identity = backend.planSession(environmentPackage);
-
     await anchorNanoHostMaterialization(factoryCoreDb, backend, environmentPackage);
+    const identity = backend.planSession(environmentPackage);
     await expect(
       backend.materialize(environmentPackage, {
         sandboxBindingRef: factoryPackageBinding(factoryCoreDb, environmentPackage),
@@ -15143,6 +15177,8 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('rolls back fresh storage creation when contributor reservation fails', async () => {
+    const coreDb = await createFactoryCoreDb();
+    onTestFinished(() => coreDb.sqlite.close());
     const packageSnapshotId = 'aepsnap_factory_reservation_failure';
     const operations: string[] = [];
     const sessionDispatch: NanoHostSessionDispatch = {
@@ -15166,7 +15202,7 @@ describe('createConfiguredTurnExecutor', () => {
         throw new Error('Unexpected semantic route.');
       },
     };
-    mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
       .prepare(
         `INSERT INTO nanohost_runtime_targets (
            target_id, identity_id, deployment_id, connection_generation,
@@ -15181,7 +15217,7 @@ describe('createConfiguredTurnExecutor', () => {
       ));
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      coreDb: factoryCoreDb,
+      coreDb,
       env: {},
       nanoHostSessionDispatch: sessionDispatch,
       workerControlGateway: new WorkerControlGateway(),
@@ -15212,19 +15248,19 @@ describe('createConfiguredTurnExecutor', () => {
       },
       snapshotId: packageSnapshotId,
     });
-    await authorizeNanoHostPackage(factoryCoreDb, environmentPackage);
+    await authorizeNanoHostPackage(coreDb, environmentPackage);
     // This persistent trigger runs inside the worker-owned create-and-reserve transaction. Its
     // refusal must roll back the earlier binding insert as well as the contributor insert.
-    mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER reject_test_storage_contributor
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`CREATE TRIGGER reject_test_storage_contributor
       BEFORE INSERT ON worker_storage_contributors BEGIN
         SELECT RAISE(ABORT, 'test reservation write failure');
       END`));
 
     try {
-      await anchorNanoHostMaterialization(factoryCoreDb, backend, environmentPackage);
+      await anchorNanoHostMaterialization(coreDb, backend, environmentPackage);
       await expect(
         backend.materialize(environmentPackage, {
-          sandboxBindingRef: factoryPackageBinding(factoryCoreDb, environmentPackage),
+          sandboxBindingRef: factoryPackageBinding(coreDb, environmentPackage),
           workspaceRoots: [],
         })
       ).rejects.toMatchObject({
@@ -15233,14 +15269,14 @@ describe('createConfiguredTurnExecutor', () => {
         name: ControlStoreWorkerError.name,
       });
       expect(
-        readAdmittedTestNanoHost(factoryCoreDb, (sqlite) => sqlite
+        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare('SELECT COUNT(*) AS count FROM worker_storage_bindings WHERE workspace_id = ?')
           .get(environmentPackage.scope.workspaceId))
       ).toEqual({ count: 0 });
       expect(operations).toEqual(['image.acquire', 'image.inspect']);
     } finally {
       // The trigger lives on the shared root's NanoHost file; a leftover breaks every later admission.
-      mutateAdmittedTestNanoHost(factoryCoreDb, (sqlite) =>
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite.exec('DROP TRIGGER reject_test_storage_contributor')
       );
     }
@@ -15284,11 +15320,8 @@ describe('createConfiguredTurnExecutor', () => {
       await expect(fixture.cleanup()).resolves.toMatchObject({ state: 'physical-cleaned' });
 
       expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.slice(3).map((effect) => effect.kind)).toEqual([
-        'bridge.close',
-        'sandbox.delete',
-      ]);
-      expect(fixture.effects[4]).toMatchObject({
+      expect(fixture.effects.slice(3).map((effect) => effect.kind)).toEqual(['sandbox.delete']);
+      expect(fixture.effects[3]).toMatchObject({
         input: { leaseId: fixture.leaseId, sandboxId: fixture.effects[2]?.input.sandboxId },
       });
       expect(
@@ -15330,14 +15363,14 @@ describe('createConfiguredTurnExecutor', () => {
       expect(attached?.state).toBe('attached');
       await expect(fixture.cleanup()).rejects.toThrow('Sandbox cleanup delete-failed.');
       expect(readStorage()).toEqual(attached);
-      expect(fixture.effects.slice(3).map(({ kind }) => kind)).toEqual(['bridge.close', 'sandbox.delete']);
+      expect(fixture.effects.slice(3).map(({ kind }) => kind)).toEqual(['sandbox.delete']);
       const attempt = attempts.requireSchedulerExecutionAttempt(fixture.coreDb, fixture.leaseId);
       const original = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         readNanoHostCleanupOnly(sqlite, attempt)
       );
       expect(original).toMatchObject({
         session: { state: 'cleanup-failed', physicalCleanedAt: null },
-        proof: { occurrence: { deleteRequestId: fixture.effects[4]?.requestId } },
+        proof: { occurrence: { deleteRequestId: fixture.effects[3]?.requestId } },
       });
 
       await expect(fixture.cleanup()).rejects.toBeInstanceOf(ControlProductPreconditionError);
@@ -15346,7 +15379,7 @@ describe('createConfiguredTurnExecutor', () => {
         .run('hepoch_019af584-0001-7abc-8123-456789abcdef', fixture.identity.runtimeTargetId));
       await expect(fixture.cleanup()).rejects.toBeInstanceOf(ControlProductPreconditionError);
       expect(readStorage()).toEqual(attached);
-      expect(fixture.effects).toHaveLength(5);
+      expect(fixture.effects).toHaveLength(4);
       expect(fixture.expectResultOnly).not.toHaveBeenCalled();
     } finally {
       fixture.coreDb.sqlite.close();
@@ -15370,7 +15403,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(before.state).toBe('attached');
       await expect(fixture.cleanup()).rejects.toThrow('Worker storage revision changed.');
       expect(fixture.expectResultOnly).not.toHaveBeenCalled();
-      expect(fixture.effects.slice(3).map(({ kind }) => kind)).toEqual(['bridge.close', 'sandbox.delete']);
+      expect(fixture.effects.slice(3).map(({ kind }) => kind)).toEqual(['sandbox.delete']);
       expect(readStorage()).toEqual({ ...before, revision: before.revision + 1 });
     } finally {
       fixture.coreDb.sqlite.close();
@@ -18967,7 +19000,11 @@ describe('createConfiguredTurnExecutor', () => {
             ['agent_session_runtime_bindings', 'agent_session_runtime_binding_id', 'wrong-binding'],
             ['agent_session_runtime_bindings', 'native_handle_digest', 'e'.repeat(64)],
             ['worker_backend_sessions', 'thread_id', threadIds[1]!],
-            ['worker_backend_sessions', 'origin_physical_epoch', 'e'.repeat(64)],
+            [
+              'worker_backend_sessions',
+              'origin_physical_epoch',
+              'hepoch_019af584-0001-7abc-8123-456789abcdef',
+            ],
             [
               'worker_backend_sessions',
               'backend_lineage_json',
@@ -18976,7 +19013,7 @@ describe('createConfiguredTurnExecutor', () => {
             [
               'worker_backend_sessions',
               'backend_session_id',
-              `nh-${'e'.repeat(16)}-${'f'.repeat(16)}`,
+              nanoHostBackendSessionId(testEntityId('sbxi', 'foreign_proof'), anchor.packageSnapshotId),
             ],
             ['worker_backend_sessions', 'runtime_target_id', 'wrong-target'],
             ['worker_backend_sessions', 'attempt_id', wrongAttempt],
@@ -24041,6 +24078,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         expect(incarnationId).toMatch(entityIdPattern('sbxi'));
         expect(sandboxId).toMatch(/^nh-[a-z2-7]{16}$/);
         sandboxIds.push(sandboxId);
+        expect(
+          attempts.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+            attemptId: testEntityId('attempt', `lease-${snapshotId}`),
+            cause: 'turn-start-failed',
+            noOutstandingEffects: true,
+          })
+        ).toMatchObject({ phase: 'closed', disposition: 'not_accepted' });
       }
 
       expect(new Set(sandboxIds).size).toBe(sandboxIds.length);
@@ -25778,9 +25822,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                       'UPDATE worker_backend_sessions SET origin_physical_epoch = ? WHERE attempt_id = ?'
                     )
                     .run(
-                      anchor.originPhysicalEpoch === 'e'.repeat(64)
-                        ? 'f'.repeat(64)
-                        : 'e'.repeat(64),
+                      'hepoch_019af584-0001-7abc-8123-456789abcdef',
                       attemptId
                     ));
                 else if (fact === 'current-epoch')
@@ -25789,9 +25831,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                       'UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?'
                     )
                     .run(
-                      anchor.originPhysicalEpoch === 'd'.repeat(64)
-                        ? 'e'.repeat(64)
-                        : 'd'.repeat(64),
+                      'hepoch_019af584-0001-7abc-8123-456789abcdef',
                       anchor.runtimeTargetId
                     ));
                 else
@@ -25935,8 +25975,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         (
           await post(`${deletePath}/result`, {
             requestId: deleteRequest!.requestId,
-            sandboxId: deleteRequest!.input.sandboxId,
-            state: 'deleted',
+            ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
           })
         ).status
       ).toBe(204);
@@ -26004,22 +26043,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     const physical = () =>
       f.effects.filter(({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete');
     const createOwner = () => {
-      const dispatch = createFactoryNanoHostDispatch(f.effects);
-      const deliver = dispatch.effect.bind(dispatch);
-      dispatch.effect = async (connectionOrRequest, carried) => {
-        const request = carried ?? (connectionOrRequest as NanoHostSessionEffectRequest);
-        const result = carried ? await deliver(connectionOrRequest, carried) : await deliver(request);
-        return request.kind === 'sandbox.delete'
-          ? { state: 'deleted', sandboxId: request.input.sandboxId }
-          : result;
-      };
       return createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
         store,
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         env: {},
-        nanoHostSessionDispatch: dispatch,
+        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
         workerControlGateway: new WorkerControlGateway(),
       });
     };
@@ -26361,12 +26391,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
   for (const { title, failedFinal, consumedClose } of [
     {
-      title: 'releases a genuinely unknown close only after complete closeout and a fresh physical fence (failed final=true)',
+      title: 'holds a genuinely unknown close across a fresh physical Epoch (failed final=true)',
       failedFinal: true,
       consumedClose: false,
     },
     {
-      title: 'releases a genuinely unknown close only after complete closeout and a fresh physical fence (failed final=false)',
+      title: 'holds a genuinely unknown close across a fresh physical Epoch (failed final=false)',
       failedFinal: false,
       consumedClose: false,
     },
@@ -26614,6 +26644,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         );
       const attachment = retainedAttachment();
       if (!consumedClose) {
+        expect(attachment).not.toBeNull();
         const successor = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
           targetId: anchor.runtimeTargetId,
           identityId: target.identityId,
@@ -26658,6 +26689,33 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         } finally {
           expect(updateReadyClock(later.observedAt).changes).toBe(1);
         }
+
+        await expect(maintenance()).rejects.toThrow('Native attempt recovery failed');
+        await assertHeld();
+        expect(retainedAttachment()).toEqual(attachment);
+        const ended = await reader.readEndedSteps(journalRef);
+        workspace.sqlite.close();
+        await shutdownControlStoreWorkerClient();
+        coreDb.sqlite.close();
+        cold = openCoreDb(dataRoot);
+        await openAdmittedTestNanoHost(cold);
+        coldWorkspace = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
+        await openTestNativeWorkspace(coldWorkspace);
+        const coldReader = createExecutionStepJournalReader(coldWorkspace, journalRef.owner);
+        const coldStore = new FsStore({ dataRoot });
+        expect(await coldReader.readExecution(journalRef)).toEqual(closing);
+        expect(await coldReader.readEndedSteps(journalRef)).toEqual(ended);
+        expect(unknownBytes(coldWorkspace)).toEqual(originalUnknown);
+        expect(coldStore.getTurnById(turnId)).toEqual(heldTurn);
+        expect(coldStore.getThread(DEMO_WORKSPACE_ID, sibling.id)).toEqual(sibling);
+        expect(releases(cold)).toEqual([]);
+        expect(terminalEvents(coldStore)).toEqual([]);
+        expect(
+          readAdmittedTestNanoHost(cold, (sqlite) =>
+            getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: anchor.sandboxBindingRef })
+          )
+        ).toEqual(attachment);
+        return;
       } else {
         expect(attachment).not.toBeNull();
         // Keep the valid observation and change only the close reference sent to the deciding CAS.
@@ -26743,7 +26801,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   }
 
   it.each([false, true])(
-    'continues fenced accepted-final closeout through factory maintenance (cold=%s)',
+    'holds fenced accepted-final closeout through factory maintenance (cold=%s)',
     async (cold) => {
       const label = `accepted_closeout_${cold}`;
       const coreDb = await createFactoryCoreDb();
@@ -27003,42 +27061,30 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           physicalEpoch: laterEpoch,
           observedAt: new Date(Math.max(Date.now(), nextObservationMs + 1)).toISOString(),
         });
-        const actualRelease = backend.release.bind(backend);
-        vi.spyOn(backend, 'release').mockImplementation(async (input) => {
-          const result = await actualRelease(input);
-          if (result.state === 'released') {
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT 1 FROM sandbox_runtime_records').get())
-            ).toBeUndefined();
-            expect(
-              readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: storage.storageRef }))
-            ).toMatchObject({
-              state: 'idle',
-              revision: storage.revision + 1,
-              currentSandboxBindingRef: null,
-            });
-            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe(
-              'closing'
-            );
-          }
-          return result;
-        });
+        const release = vi.spyOn(backend, 'release');
         const beforeFreshProofWarnings = warn.mock.calls.length;
         ticks[0]!();
-        await expect(service.runOnce()).resolves.toBeUndefined();
+        await expect(service.runOnce()).rejects.toThrow('Scheduler recovery maintenance failed');
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(nativeMaintenance).toHaveBeenCalledTimes(4);
         expect(checkpoints).toHaveBeenCalledTimes(4);
-        expect(warn.mock.calls).toHaveLength(beforeFreshProofWarnings);
-        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
-          phase: 'closed',
-          terminalCause: 'worker-final-status',
-          fenceRef: expect.any(String),
+        expect(
+          warn.mock.calls
+            .slice(beforeFreshProofWarnings)
+            .map(([text]) => JSON.parse(String(text)).attributes['openkit.error.code'])
+        ).toEqual([
+          'scheduler.native_attempt_recovery_failed',
+          'scheduler.native_recovery_stage_failed',
+          'scheduler.attempt_maintenance_failed',
+        ]);
+        expect(release).toHaveBeenCalledTimes(1);
+        await expect(release.mock.results[0]!.value).resolves.not.toMatchObject({
+          state: 'released',
         });
+        assertFence();
         expect(new FsStore({ dataRoot: coreDb.dataRoot }).getTurnById(pkg.scope.turnId)).toEqual(
           completed
         );
-        expect(f.effects).toHaveLength(beforeEffects);
         const next = await completeNanoHostPackage({
           scope: {
             ...pkg.scope,
@@ -27059,18 +27105,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           workerControlGateway: new WorkerControlGateway(),
         });
         const native = (fresh.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
-        await anchorNanoHostMaterialization(coreDb, native, next);
-        await expect(
-          native.materialize(next, {
-            sandboxBindingRef: factoryPackageBinding(coreDb, next),
-            workspaceRoots: [],
-          })
-        ).resolves.toMatchObject({ packageSnapshotId: next.snapshotId });
-        expect(f.effects.slice(beforeEffects).map((effect) => effect.kind)).toEqual([
-          'image.acquire',
-          'image.inspect',
-          'sandbox.create',
-        ]);
+        await expect(native.inspectMaterializationCapacity?.(next)).resolves.toBe('capacity-saturated');
+        await expect(anchorNanoHostMaterialization(coreDb, native, next)).rejects.toMatchObject({
+          message: 'Execution placement has an unresolved writer.',
+        });
+        expect(f.effects).toHaveLength(beforeEffects);
+        assertFence();
       } finally {
         await service.stop();
         vi.restoreAllMocks();

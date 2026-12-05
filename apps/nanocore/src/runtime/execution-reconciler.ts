@@ -350,6 +350,8 @@ export class ExecutionReconciler {
         return { ...selected, action: 'delete' };
       return;
     }
+    // Late consumption ends the result-only wait. The original unknown and its exclusion stay held.
+    if (original.state === 'unknown' && consumed) return;
     if (
       original.state === 'intent' ||
       (original.state === 'unknown' && original.control.outputRefs.length === 0 && !consumed)

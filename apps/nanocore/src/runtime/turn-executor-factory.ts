@@ -10668,6 +10668,65 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       .get(workspaceId) as string | undefined;
   }
 
+  /** A proved no-effect preparation did not publish the resident AgentSession's native proof. */
+  private readNativeProofAnchor(agentSessionId: string) {
+    const closedWithoutEffects = this.coreDb.sqlite.prepare(`
+      SELECT 1 FROM scheduler_execution_attempts AS a
+      JOIN scheduler_admission_entries AS q
+        ON q.queue_entry_id = a.queue_entry_id AND q.workspace_id = a.workspace_id
+        AND q.thread_id = a.thread_id AND q.turn_id = a.turn_id
+      WHERE a.attempt_id = ? AND a.schema_version = 1 AND q.schema_version = 1 AND a.phase = 'closed' AND a.disposition = 'not_accepted'
+        AND a.operation_id IS NULL AND a.deadline IS NULL
+        AND a.agent_session_id = ? AND a.workspace_id = ? AND a.thread_id = ? AND a.turn_id = ?
+        AND a.input_ref = ? AND a.binding_ref = ? AND q.backend_id = 'nanohost'
+    `);
+    return this.readNanoHost(({ sqlite }) => {
+      const anchors = sqlite
+        .prepare(`SELECT schema_version AS schemaVersion, attempt_id AS attemptId,
+          workspace_id AS workspaceId, thread_id AS threadId,
+          turn_id AS turnId, package_snapshot_id AS packageSnapshotId,
+          sandbox_binding_ref AS sandboxBindingRef, runtime_target_id AS runtimeTargetId,
+          origin_physical_epoch AS originPhysicalEpoch,
+          worker_route_binding_json AS routeBinding, worker_recovery_json AS recovery
+          FROM worker_backend_sessions WHERE agent_session_id = ?
+          ORDER BY created_at DESC, attempt_id DESC`)
+        .iterate(agentSessionId) as NodeJS.Iterator<
+        Pick<
+          WorkerBackendSessionRecord,
+          | 'attemptId'
+          | 'workspaceId'
+          | 'threadId'
+          | 'turnId'
+          | 'packageSnapshotId'
+          | 'sandboxBindingRef'
+          | 'runtimeTargetId'
+          | 'originPhysicalEpoch'
+        > & { schemaVersion: unknown; routeBinding: string | null; recovery: string | null }
+      >;
+      const noEffectPackages = new Set<string>();
+      for (const anchor of anchors) {
+        readRetainedV1(anchor, () => anchor);
+        if (
+          anchor.routeBinding === null &&
+          anchor.recovery === null &&
+          closedWithoutEffects.get(
+            anchor.attemptId,
+            agentSessionId,
+            anchor.workspaceId,
+            anchor.threadId,
+            anchor.turnId,
+            anchor.packageSnapshotId,
+            anchor.sandboxBindingRef
+          )
+        ) {
+          noEffectPackages.add(anchor.packageSnapshotId);
+          continue;
+        }
+        return { ...anchor, noEffectPackages };
+      }
+    });
+  }
+
   /** Reads the immutable prior package and lease; retirement selects only a read-only historical owner. */
   private readDurableAgentSession(
     inspection: NanoHostAgentSessionContinuityInspection,
@@ -10681,16 +10740,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     historical: AgentEnvironmentPackageSnapshotReadRecord;
     ownerAdmitted: boolean;
   } {
-    const latest = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT attempt_id AS attemptId, workspace_id AS workspaceId,
-                package_snapshot_id AS packageSnapshotId
-         FROM worker_backend_sessions WHERE agent_session_id = ?
-         ORDER BY created_at DESC, attempt_id DESC LIMIT 1`
-        )
-        .get(inspection.agentSessionId)
-    ) as { attemptId: string; workspaceId: string; packageSnapshotId: string } | undefined;
+    const latest = this.readNativeProofAnchor(inspection.agentSessionId);
     if (!latest) throw new Error('Workspace release collection lineage is unavailable.');
     const workspaceStatus = this.readRetiringWorkspaceStatus(latest.workspaceId);
     if (workspaceStatus === 'deleted') {
@@ -10737,27 +10787,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     workSlotRef?: string
   ): boolean {
     if (!inspection.nativeHandleDigest) return false;
-    const latest = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(`
-      SELECT attempt_id AS attemptId, workspace_id AS workspaceId, thread_id AS threadId,
-        package_snapshot_id AS packageSnapshotId, sandbox_binding_ref AS sandboxBindingRef,
-        runtime_target_id AS runtimeTargetId, origin_physical_epoch AS originPhysicalEpoch
-      FROM worker_backend_sessions WHERE agent_session_id = ?
-      ORDER BY created_at DESC, attempt_id DESC LIMIT 1
-    `)
-        .get(inspection.agentSessionId)
-    ) as
-      | {
-          attemptId: string;
-          workspaceId: string;
-          threadId: string;
-          packageSnapshotId: string;
-          sandboxBindingRef: string;
-          runtimeTargetId: string;
-          originPhysicalEpoch: string;
-        }
-      | undefined;
+    const latest = this.readNativeProofAnchor(inspection.agentSessionId);
     if (!latest) return false;
     // The cleanup owner already knows the exact Workspace; opaque executable discovery excludes it.
     const scope = nativeProductMetadataScope(this.coreDb.dataRoot, {
@@ -10809,7 +10839,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       return false;
     if (
-      session.environmentPackageSnapshotId !== latest.packageSnapshotId ||
+      session.environmentPackageSnapshotId === null ||
+      (session.environmentPackageSnapshotId !== latest.packageSnapshotId &&
+        !latest.noEffectPackages.has(session.environmentPackageSnapshotId)) ||
       session.workspaceId !== latest.workspaceId ||
       session.threadId !== latest.threadId ||
       latest.sandboxBindingRef !== retirement.sandboxBindingRef ||

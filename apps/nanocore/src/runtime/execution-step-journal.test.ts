@@ -177,7 +177,11 @@ import type {
   ExecutionJournalSpan,
 } from './execution-step-journal.js';
 import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
@@ -2652,13 +2656,14 @@ describe('persisted execution journal contracts', () => {
     );
     const { attemptId, createdAt } = attempt;
     const sandboxKey = '8'.repeat(64);
-    const sandboxId = `nh-${sandboxKey.slice(0, 16)}`;
+    const incarnationId = testEntityId('sbxi', 'idle-reservation');
+    const sandboxId = nanoHostSandboxId(incarnationId);
     const target = getNanoHostRuntimeTarget(native, `test-target-${turnId}`)!;
     const originPhysicalEpoch = target.physicalEpoch!;
     const identity = {
       agentSessionId,
       backendKind: 'openshell' as const,
-      backendSessionId: `${sandboxId}-${'9'.repeat(16)}`,
+      backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
       deploymentId: target.deploymentId,
       packageSnapshotId,
       runtimeTargetId: target.targetId,
@@ -2675,9 +2680,10 @@ describe('persisted execution journal contracts', () => {
         sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
         max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
         drain_state, cleanup_state, created_at, updated_at
-      ) VALUES ('idle-sandbox', ?, ?, ?, 'idle-integration', ?, 'image', 'local',
+      ) VALUES (?, ?, ?, ?, 'idle-integration', ?, 'image', 'local',
         2, 2, 1, 'open', 'ready', 'draining', 'clean', ?, ?)`)
         .run(
+          incarnationId,
           target.targetId,
           originPhysicalEpoch,
           sandboxBindingRef,
@@ -2691,9 +2697,9 @@ describe('persisted execution journal contracts', () => {
         runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
         max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
         drain_state, next_sequence, operation_state, created_at, updated_at
-      ) VALUES ('idle-harness', 'idle-sandbox', 'idle-harness-binding', 'compat', 'local',
+      ) VALUES ('idle-harness', ?, 'idle-harness-binding', 'compat', 'local',
         'adapter', 'version', 1, '[]', 2, 1, 0, 0, 'open', 'draining', 1, 'idle', ?, ?)`)
-        .run(createdAt, createdAt);
+        .run(incarnationId, createdAt, createdAt);
     });
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,
@@ -2810,11 +2816,21 @@ describe('persisted execution journal contracts', () => {
           settleCoreIdleJournal(f.db, intent, 'completed', digest, executionJournalProcessWitness())
         )
         .immediate();
-    return { f, native, effect, reserve, settle, target, sandboxBindingRef, originPhysicalEpoch };
+    return {
+      f,
+      native,
+      effect,
+      reserve,
+      settle,
+      target,
+      sandboxBindingRef,
+      originPhysicalEpoch,
+      incarnationId,
+    };
   }
 
   it('reserves the exact draining Core idle scope only with admitted vacant Native placement', () => {
-    const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch } =
+    const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch, incarnationId } =
       idleCleanupFixture();
     const bridge = effect('bridge.close');
     expect(() => reserve(bridge.input, false)).toThrow(
@@ -2901,7 +2917,7 @@ describe('persisted execution journal contracts', () => {
             ...bridge.input.identity,
             agentSessionId: siblingSession,
             packageSnapshotId: 'sibling-package',
-            backendSessionId: `${bridge.input.sandboxId}-${'1'.repeat(16)}`,
+            backendSessionId: nanoHostBackendSessionId(incarnationId, 'sibling-package'),
             stagingDirectoryRef: 'sibling-staging',
           },
         },
@@ -2914,7 +2930,10 @@ describe('persisted execution journal contracts', () => {
     native.setup((sqlite) =>
       sqlite
         .prepare('UPDATE worker_backend_sessions SET backend_session_id=? WHERE attempt_id=?')
-        .run(`nh-${'2'.repeat(16)}-${'1'.repeat(16)}`, sibling.attemptId)
+        .run(
+          nanoHostBackendSessionId(testEntityId('sbxi', 'other-idle-resident'), 'sibling-package'),
+          sibling.attemptId
+        )
     );
 
     reserve(bridge.input);

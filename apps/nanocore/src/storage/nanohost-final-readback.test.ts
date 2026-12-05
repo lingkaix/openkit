@@ -2169,7 +2169,8 @@ describe('K8b accepted-final readback', () => {
     async (when) => {
       const fixture = await createFixture();
       const final = await pauseCancellationFinal(fixture);
-      const deadline = fixture.original.lease.grant.deadline;
+      const deadline = final.livenessDeadline;
+      expect(Date.parse(deadline)).toBeLessThan(Date.parse(fixture.original.lease.grant.deadline));
       let clock = new Date(Date.parse(deadline) - 1).toISOString();
       const ports = recoveryPorts(() => clock);
       const closeout = vi.fn(async () => {});

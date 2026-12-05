@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,6 +56,7 @@ import {
   classifyNanoHostAttemptsAfterRestart,
   runNanoHostAttemptRecoveryMaintenance,
 } from './nanohost-attempt-recovery.js';
+import { nanoHostBackendSessionId } from './nanohost-effect-identity.js';
 import * as productTurnStart from './product-turn-start.js';
 import { startSchedulerAttemptMaintenanceService } from './scheduler-attempt-maintenance-service.js';
 import {
@@ -68,9 +69,8 @@ import {
 } from './worker-backend-sessions.js';
 
 /** Derives the retained identity of one modeled NanoHost Sandbox attempt. */
-function recoveryBackendSessionId(agentSessionId: string) {
-  const digest = createHash('sha256').update(agentSessionId).digest('hex');
-  return `nh-${digest.slice(0, 16)}-${digest.slice(16, 32)}`;
+function recoveryBackendSessionId(agentSessionId: string, packageSnapshotId: string) {
+  return nanoHostBackendSessionId(testEntityId('sbxi', agentSessionId), packageSnapshotId);
 }
 
 /** Creates real authorized attempts; it supplies no backend acceptance or cleanup proof. */
@@ -174,7 +174,7 @@ async function fixture() {
             )
             .run(
               JSON.stringify({ imageRef: 'openkit/worker-codex:dev' }),
-              recoveryBackendSessionId(agentSessionId),
+              recoveryBackendSessionId(agentSessionId, inputRef),
               original.attemptId
             );
         });
@@ -197,7 +197,7 @@ async function fixture() {
         identity: {
           agentSessionId,
           backendKind: 'openshell',
-          backendSessionId: recoveryBackendSessionId(agentSessionId),
+          backendSessionId: recoveryBackendSessionId(agentSessionId, inputRef),
           deploymentId: target.deploymentId,
           packageSnapshotId: inputRef,
           runtimeTargetId: target.targetId,
@@ -682,7 +682,10 @@ describe('Native attempt liveness and recovery', () => {
       expect(f.recovery.cleanupBackendSession).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
           agentSessionId: binding.lineage.agentSessionId,
-          backendSessionId: recoveryBackendSessionId(binding.lineage.agentSessionId),
+          backendSessionId: recoveryBackendSessionId(
+            binding.lineage.agentSessionId,
+            binding.lineage.packageSnapshotId
+          ),
           packageSnapshotId: binding.lineage.packageSnapshotId,
         })
       );
