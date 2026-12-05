@@ -23,6 +23,7 @@ let executable;
 
 before(async () => {
   const source = path.join(producerRoot, 'apps/nanohost/src/live_inspection.rs');
+  const runtimeIdentity = path.join(producerRoot, 'apps/nanohost/src/runtime_identity.rs');
   await assert.doesNotReject(
     fs.access(source),
     'P02 before P29: the live inspection producer must be present'
@@ -49,7 +50,7 @@ before(async () => {
   );
   await fs.writeFile(
     path.join(buildRoot, 'producer.rs'),
-    `#![allow(dead_code)]\n#[path = ${JSON.stringify(source)}]\nmod live_inspection;\ninclude!(${JSON.stringify(fileURLToPath(new URL('./native-inspection-fixture.rs', import.meta.url)))});\n`
+    `#![allow(dead_code)]\n#[path = ${JSON.stringify(source)}]\nmod live_inspection;\n#[path = ${JSON.stringify(runtimeIdentity)}]\nmod runtime_identity;\ninclude!(${JSON.stringify(fileURLToPath(new URL('./native-inspection-fixture.rs', import.meta.url)))});\n`
   );
   // Cargo metadata and artifacts are private. No producer source/manifest/lock is written.
   const built = spawnSync(
@@ -221,7 +222,7 @@ async function fixture(t, mode) {
     identityId: 'host-fixture',
     deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000003',
     connectionGeneration: 8,
-    physicalEpoch: '2'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-2222-7abc-8123-456789abcdef',
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,

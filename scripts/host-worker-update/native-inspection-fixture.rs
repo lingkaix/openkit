@@ -21,7 +21,11 @@ async fn main() {
     let root = std::path::PathBuf::from(args.next().expect("private fixture root"));
     let mode = args.next().expect("fixture scenario");
     let gateway = Gateway(Command::new("/bin/sleep").arg("60").spawn().unwrap());
-    let state = InspectionState::new("2".repeat(64), gateway.0.id()).unwrap();
+    let state = InspectionState::new(
+        "hepoch_019af584-2222-7abc-8123-456789abcdef".into(),
+        gateway.0.id(),
+    )
+    .unwrap();
     state.admit(
         "host-fixture",
         "dep_0190f4c8-0000-7000-8000-000000000003",

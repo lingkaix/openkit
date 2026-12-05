@@ -172,7 +172,9 @@ async function fixture(t, platform = 'linux/amd64') {
       identityId: 'configured-host',
       deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000001',
       connectionGeneration: isOld ? 7 : 8,
-      physicalEpoch: (isOld ? 'a' : 'b').repeat(64),
+      physicalEpoch: isOld
+        ? 'hepoch_019af584-0000-7abc-8123-456789abcdef'
+        : 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       predecessorFenced: true,
       ready: true,
       freshEmpty: true,
@@ -567,8 +569,8 @@ for (const [label, mutate] of [
   [
     'same physical Epoch',
     (host) => {
-      host.runtimeTarget.physicalEpoch = 'a'.repeat(64);
-      host.inspection.physicalEpoch = 'a'.repeat(64);
+      host.runtimeTarget.physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+      host.inspection.physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
     },
   ],
   [
