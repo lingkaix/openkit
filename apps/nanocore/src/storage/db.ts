@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isEntityId } from '@openkit/protocol';
 import {
@@ -682,13 +682,18 @@ export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: strin
  * Opens one workspace-scope database under an already resolved workspace root.
  *
  * @param input Data root, Workspace id, and resolved workspace root.
- * @returns Raw SQLite and Drizzle handles for the staged workspace database.
+ * @returns Raw SQLite and Drizzle handles for the selected generation or private staged image.
  */
 export function openWorkspaceDbAtRoot(input: {
   dataRoot: string;
   workspaceId: string;
   workspaceRoot: string;
 }): WorkspaceDb {
+  if (
+    resolve(input.workspaceRoot) ===
+    resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId)
+  )
+    return openWorkspaceDb(input.dataRoot, input.workspaceId);
   ensureWorkspaceLayoutRoot(input.workspaceRoot);
 
   const sqlite = openOwnedSqlite(join(input.workspaceRoot, 'db', 'workspace.sqlite'), 'workspace');

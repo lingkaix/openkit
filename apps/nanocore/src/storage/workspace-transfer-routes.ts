@@ -845,7 +845,7 @@ function createVerifiedWorkspaceExportFiles({
     workspaceMaterialRevisions: workspaceRowFamilies.workspaceMaterialRows.revisions,
     workspaceMaterials: workspaceRowFamilies.workspaceMaterialRows.materials,
     agentSessions: store.listWorkspaceAgentSessions(workspaceId),
-    turnEvents: turns.map((turn) => [turn.id, readWorkspaceTurnEvents(workspaceRoot, turn)]),
+    turnEvents: turns.map((turn) => [turn.id, readWorkspaceTurnEvents(scope, turn)]),
     portableFileState,
     recurringHistory,
     ...(dataSourceCatalog ? { dataSourceCatalog } : {}),

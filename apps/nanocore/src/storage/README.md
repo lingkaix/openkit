@@ -157,7 +157,7 @@ This directory owns NanoCore's physical data-root layout, ownership-scoped SQLit
 | --- | --- |
 | Server control state, authentication, scheduler records | `server/db/core.sqlite` |
 | User-scoped command idempotency, PermissionDecision and AuditEvent records | `users/<userId>/db/user.sqlite` |
-| Workspace-scoped ledgers and transactional recovery | `workspaces/<workspaceId>/db/workspace.sqlite` |
+| Workspace-scoped ledgers and transactional recovery | `workspaces/<workspaceId>/db/ws_<workspaceId>.gen_<generation>.sqlite` |
 | Workspace and AgentSession metadata, Workspace Threads, Turns and ordered product history | Owning Workspace SQLite |
 | Server Threads, Turns, ordered product history, observations, Calls, Usage and EvidenceBundle metadata | `server/services/server-work/state.sqlite` |
 | Channel bindings, challenges, disclosures, local pairing Audit and Attention delivery | `server/services/communication/state.sqlite` |
@@ -202,6 +202,8 @@ Capture uses one request-scoped private worker and one nonwaiting process-local 
 The frozen cut uses one authoritative namespace inventory, independent unverified mutable copies and online SQLite backups. Per-file payload digest and sync happen after release, together with private-cut graph validation, independent digest-pool publication and cleanup. Only the precisely protected native digest family can remain source-dependent at release; materialize its bytes privately before canonical validation. No hardlinks, reflink assumption, new native host or changed native admission limit is used. A private worker removes capture's bulk Main work; libuv, CPU and disk remain shared and require matched-baseline LOAD qualification.
 
 Online generations live at `server/backups/workspaces/<workspaceId>/<backupId>/` with the original manifest and seal. Independent digest objects are shared only inside that Workspace's `objects/` pool. Existing objects are verified rather than recopied; no object is a live-source hard link. Exact sealed retries retain their original bytes and report. `readBlockers` reads retained target facts, preserves eligible actions, and collapses hidden or unreadable authority into one unavailable sentinel. The three administrator operations capture, verify and download use this owner; daily scheduling and retention are separate maintenance activation.
+
+Boot recognizes `db/workspace.sqlite` under the exact Workspace backup ID path as a portable member. The live Workspace reader uses the registry generation. The backup reader still verifies the manifest, seal, and member bytes before use.
 
 Offline restore and MOVE publish captured nonterminal Turns as interrupted through the native terminal owner, without replaying effects or deciding physical cleanup. Separate Pending closeout Turns retain their own complete publication. Restore predecessors keep original Workspace identity under the existing admission's private container, outside live Workspace enumeration; stopped checkpoint maintenance includes their native Turn and receipt history through the retained recovery owner and refuses unreadable evidence.
 

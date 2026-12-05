@@ -21,7 +21,12 @@ import { createTestStore } from '../test-support/store.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { admitDataRootForBoot, openCoreDb, recordDataRootDeploymentMove } from './db.js';
-import { coreDbPath, ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
+import {
+  coreDbPath,
+  ensureLayout,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+} from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import {
   dataRootInventory,
@@ -281,13 +286,7 @@ describe('NanoCore startup storage layout', () => {
         join(dataRoot, 'server', 'evidence'),
         join(dataRoot, 'server', 'exports'),
         join(dataRoot, 'users', 'usr_00000000-0000-7000-8000-000000000001', 'db'),
-        join(
-          dataRoot,
-          'workspaces',
-          'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28',
-          'db',
-          'workspace.sqlite'
-        ),
+        workspaceDbPath(dataRoot, 'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28'),
         join(
           dataRoot,
           'workspaces',

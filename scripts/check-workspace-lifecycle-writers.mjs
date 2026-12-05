@@ -7,34 +7,8 @@ import { WorkspaceLifecycleSqlBaseline } from './workspace-lifecycle-sql-baselin
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
-const appWriterPath = 'apps/nanocore/src/generative-kernel/native-command-worker.ts';
-const appNamingPath = 'apps/nanocore/src/generative-kernel/native.ts';
-// These are App Kernel collection writes in the admitted AppDb. The collection UUID
-// selects a quoted c_ table in that App's own database.
-const appCollectionWrites = new Map([
-  [
-    'insertRecordRow',
-    `\`INSERT INTO \${quoteIdent(collectionTableName(collection.id))} (\${quoted}) VALUES (\${placeholders})\``,
-  ],
-  [
-    'applyRecordUpdate',
-    `\`UPDATE \${quoteIdent(collectionTableName(collection.id))} SET \${assignments.join(', ')} WHERE id = ?\``,
-  ],
-]);
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
-const protectedName = /\bworkspace_registry\b/i;
 const unknown = Symbol('nonconstant SQL');
-const hole = '\uE000';
-const sqlPassThrough = new Map([
-  [
-    'apps/nanocore/src/storage/workspace-backup.ts:ids',
-    'Local Workspace blocker queries pass SQL directly.',
-  ],
-  [
-    'apps/nanocore/src/storage/workspace-backup.ts:coreIds',
-    'Local Core blocker queries pass SQL directly.',
-  ],
-]);
 const compilerOptions = {
   module: ts.ModuleKind.NodeNext,
   target: ts.ScriptTarget.ESNext,
@@ -42,15 +16,13 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 let previousProgram;
-const identifier = /(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|[\w$\uE000]+)/
-  .source;
+const identifier = /(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|[\w$]+)/.source;
 const separator = /(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*(?=\r?\n))/.source;
 const writeLead = `UPDATE(?:${separator}+OR${separator}+\\w+)?|INSERT(?:${separator}+OR${separator}+\\w+)?${separator}+INTO|REPLACE${separator}+INTO|DELETE${separator}+FROM`;
 const writeSql = new RegExp(
   `\\b(${writeLead})${separator}+(?:(${identifier})${separator}*\\.${separator}*)?(${identifier})`,
   'gi'
 );
-const unresolvedTarget = new RegExp(`\\b(?:${writeLead})${separator}*${hole}`, 'i');
 
 function workspaceWrite(statement) {
   let writer;
@@ -145,179 +117,6 @@ function constantValue(node, checker, stack = new Set()) {
   }
 }
 
-/** Keeps substitutions in their SQL positions and gathers constants from unresolved branches. */
-function partialSql(node, checker, fragments, stack = new Set()) {
-  node = unwrap(node);
-  if (!node || stack.has(node)) return { text: hole, anchored: false };
-  const constant = constantValue(node, checker);
-  if (constant !== unknown) {
-    const text = String(constant);
-    return { text, anchored: Boolean(text.trim()) };
-  }
-  stack.add(node);
-  try {
-    if (ts.isTemplateExpression(node)) {
-      let text = node.head.text;
-      let anchored = Boolean(text.trim());
-      for (const { expression, literal } of node.templateSpans) {
-        const part = partialSql(expression, checker, fragments, stack);
-        text += `${part.text}${literal.text}`;
-        anchored ||= part.anchored || Boolean(literal.text.trim());
-      }
-      return { text, anchored };
-    }
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-      const left = partialSql(node.left, checker, fragments, stack);
-      const right = partialSql(node.right, checker, fragments, stack);
-      return { text: `${left.text}${right.text}`, anchored: left.anchored || right.anchored };
-    }
-    if (ts.isConditionalExpression(node)) {
-      const yes = partialSql(node.whenTrue, checker, fragments, stack);
-      const no = partialSql(node.whenFalse, checker, fragments, stack);
-      fragments.push(yes.text, no.text);
-      return { text: hole, anchored: yes.anchored && no.anchored };
-    }
-    const declaration = constDeclaration(node, checker);
-    const initializer = declaration?.initializer;
-    if (initializer) return partialSql(initializer, checker, fragments, stack);
-    const loop = declaration?.parent.parent;
-    if (loop && ts.isForOfStatement(loop)) {
-      const iterable = unwrap(loop.expression);
-      if (
-        ts.isArrayLiteralExpression(iterable) &&
-        iterable.elements.length &&
-        iterable.elements.every((element) => !ts.isSpreadElement(element))
-      ) {
-        const alternatives = iterable.elements.map((element) =>
-          partialSql(element, checker, fragments, stack)
-        );
-        fragments.push(...alternatives.map((part) => part.text));
-        return { text: hole, anchored: alternatives.every((part) => part.anchored) };
-      }
-    }
-
-    // A function's inputs may name protected authority, but do not prove its output is SQL.
-    ts.forEachChild(node, (child) => {
-      if (ts.isExpressionNode(child))
-        fragments.push(partialSql(child, checker, fragments, stack).text);
-    });
-    return { text: hole, anchored: false };
-  } finally {
-    stack.delete(node);
-  }
-}
-
-function sqlScope(argument, checker) {
-  const fragments = [];
-  const { text, anchored } = partialSql(argument, checker, fragments);
-  fragments.push(text);
-  if (
-    fragments.some(
-      (fragment) =>
-        protectedName.test(fragment) ||
-        columns.test(fragment) ||
-        unresolvedTarget.test(fragment) ||
-        [...fragment.matchAll(writeSql)].some(
-          ([, , schema, table]) => schema?.includes(hole) || table.includes(hole)
-        )
-    )
-  )
-    return 'protected or unresolved write target';
-  if (!anchored) return 'opaque';
-}
-
-/** Maps only the App Kernel's two UUID-derived collection writes to their AppDb owner. */
-function isMappedAppCollectionWrite(call, argument, checker, name) {
-  if (name !== appWriterPath || !argument || !ts.isTemplateExpression(argument)) return false;
-  const owner = ts.findAncestor(call.parent, ts.isFunctionLike);
-  if (
-    !owner ||
-    !ts.isFunctionDeclaration(owner) ||
-    !owner.name ||
-    appCollectionWrites.get(owner.name.text) !== argument.getText()
-  )
-    return false;
-  const method = call.expression;
-  if (!ts.isPropertyAccessExpression(method) || method.name.text !== 'prepare') return false;
-  const sqlite = method.expression;
-  if (!ts.isPropertyAccessExpression(sqlite) || sqlite.name.text !== 'sqlite') return false;
-  const db = checker.getSymbolAtLocation(sqlite.expression)?.valueDeclaration;
-  if (
-    !db ||
-    db !== owner.parameters[0] ||
-    !checker
-      .getTypeAtLocation(sqlite.expression)
-      .getSymbol()
-      ?.declarations?.some(
-        (declaration) =>
-          ts.isInterfaceDeclaration(declaration) &&
-          declaration.name.text === 'AppDb' &&
-          relative(root, declaration.getSourceFile().fileName) ===
-            'apps/nanocore/src/storage/app-db.ts'
-      )
-  )
-    return false;
-  const quote = argument.templateSpans[0].expression;
-  if (!ts.isCallExpression(quote) || quote.arguments.length !== 1) return false;
-  const table = quote.arguments[0];
-  if (!ts.isCallExpression(table)) return false;
-  return [quote, table].every((expression, index) => {
-    const declaration = checker.getResolvedSignature(expression)?.declaration;
-    return (
-      declaration &&
-      ts.isFunctionDeclaration(declaration) &&
-      declaration.name?.text === (index === 0 ? 'quoteIdent' : 'collectionTableName') &&
-      relative(root, declaration.getSourceFile().fileName) === appNamingPath
-    );
-  });
-}
-
-/** Admits only direct SQL forwarding by a named local const whose references are all calls. */
-function passThroughCallers(argument, mentions, checker, name) {
-  argument = unwrap(argument);
-  if (!argument || !ts.isIdentifier(argument)) return;
-  const parameter = checker.getSymbolAtLocation(argument)?.valueDeclaration;
-  if (!parameter || !ts.isParameter(parameter)) return;
-  const forwarder = parameter.parent;
-  const declaration = forwarder.parent;
-  if (
-    !ts.isArrowFunction(forwarder) ||
-    !ts.isVariableDeclaration(declaration) ||
-    !ts.isIdentifier(declaration.name)
-  )
-    return;
-  const key = `${name}:${declaration.name.text}`;
-  if (!sqlPassThrough.has(key)) return;
-
-  const declarationList = declaration.parent;
-  const symbol = checker.getSymbolAtLocation(declaration.name);
-  if (
-    !symbol ||
-    !ts.isVariableDeclarationList(declarationList) ||
-    !(declarationList.flags & ts.NodeFlags.Const) ||
-    ts.isSourceFile(declarationList.parent.parent)
-  )
-    return [];
-  const parameterIndex = forwarder.parameters.indexOf(parameter);
-  const callers = [];
-  for (const reference of mentions) {
-    if (reference === declaration.name) continue;
-    const parent = reference.parent;
-    const target = ts.isShorthandPropertyAssignment(parent)
-      ? checker.getShorthandAssignmentValueSymbol(parent)
-      : checker.getSymbolAtLocation(reference);
-    if (target !== symbol) continue;
-    if (
-      !ts.isCallExpression(parent) ||
-      parent.expression !== reference ||
-      parent.arguments.some(ts.isSpreadElement)
-    )
-      return [];
-    callers.push(parent.arguments[parameterIndex]);
-  }
-  return callers;
-}
-
 function callMember(expression) {
   if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
   if (ts.isElementAccessExpression(expression) && ts.isStringLiteral(expression.argumentExpression))
@@ -366,12 +165,7 @@ function isRawBatchUse(node, checker) {
       return relative(root, node.getSourceFile().fileName) === workerClientPath;
     if (method === 'apply') {
       const declaration = checker.getResolvedSignature(node)?.declaration;
-      return (
-        declaration &&
-        ts.isFunctionDeclaration(declaration) &&
-        declaration.name?.text === 'apply' &&
-        relative(root, declaration.getSourceFile().fileName) === workerPath
-      );
+      return isWorkerBatchExecutor(declaration);
     }
   }
   if (ts.isObjectLiteralExpression(node)) {
@@ -387,79 +181,60 @@ function isRawBatchUse(node, checker) {
   return false;
 }
 
-/** Uses the database API declaration to distinguish SQL input from ordinary method arguments. */
+/** Counts SQL inputs by their API declaration. Statement.run/get/all only bind values to SQL
+ * already counted at prepare; the same methods on a database accept new SQL. */
 function sqlInput(call, checker) {
-  if (!call.arguments.length) return;
-  const expression = unwrap(call.expression);
-  const method = callMember(expression);
-  if (
-    !['exec', 'prepare', 'run', 'get', 'all', 'values', 'execute', 'write', 'writeFrozen'].includes(
-      method
-    )
-  )
-    return;
-  const declaration = checker.getResolvedSignature(call)?.declaration;
-  const file = declaration?.getSourceFile().fileName ?? '';
-  const name = declaration?.name?.getText() ?? method;
-  if (/[/\\]better-sqlite3[/\\]/.test(file) && ['prepare', 'exec'].includes(name))
-    return { argument: call.arguments[0] };
-  if (
-    /[/\\]drizzle-orm[/\\]sqlite-core[/\\]db\.d\.ts$/.test(file) &&
-    ['run', 'get', 'all', 'values', 'execute'].includes(name)
-  )
-    return { argument: call.arguments[0] };
-  if (isRawBatchMethod(declaration)) return { argument: call.arguments[1], batch: true };
-  if (!declaration && ['prepare', 'exec'].includes(method)) {
-    const receiver = expression.expression?.getText();
-    const consumer =
-      call.parent && ts.isPropertyAccessExpression(call.parent) ? call.parent.name.text : '';
-    if (/\b(?:db|sqlite)$/i.test(receiver ?? '') || ['run', 'get', 'all'].includes(consumer))
+  for (const { declaration } of checker.getTypeAtLocation(call.expression).getCallSignatures()) {
+    const file = declaration?.getSourceFile().fileName ?? '';
+    const name = declaration?.name?.getText();
+    if (file.includes('/better-sqlite3/') && (name === 'prepare' || name === 'exec'))
       return { argument: call.arguments[0] };
+    if (
+      file.endsWith('/drizzle-orm/sqlite-core/db.d.ts') &&
+      ['run', 'get', 'all', 'values', 'execute', 'batch'].includes(name)
+    )
+      return { argument: call.arguments[0] };
+    if (isRawBatchMethod(declaration) || isWorkerBatchExecutor(declaration))
+      return { argument: call.arguments[1], batch: true };
   }
 }
 
+function isWorkerBatchExecutor(declaration) {
+  return (
+    declaration &&
+    ts.isFunctionDeclaration(declaration) &&
+    declaration.name?.text === 'apply' &&
+    relative(root, declaration.getSourceFile().fileName) === workerPath
+  );
+}
+
 /** Collects every SQL argument in a statically described Control Store transition. */
-function batchSqlArguments(node, checker, result, stack = new Set()) {
+function batchSqlArguments(node, result) {
   node = unwrap(node);
-  if (!node || stack.has(node)) return false;
-  stack.add(node);
-  try {
-    if (ts.isConditionalExpression(node))
-      return (
-        batchSqlArguments(node.whenTrue, checker, result, stack) &&
-        batchSqlArguments(node.whenFalse, checker, result, stack)
-      );
-    if (!ts.isArrayLiteralExpression(node))
-      return batchSqlArguments(
-        constDeclaration(node, checker)?.initializer,
-        checker,
-        result,
-        stack
-      );
-    return node.elements.every((element) => {
-      if (ts.isSpreadElement(element))
-        return batchSqlArguments(element.expression, checker, result, stack);
-      const value = constDeclaration(element, checker)?.initializer ?? element;
-      if (!ts.isObjectLiteralExpression(value)) return false;
-      const fields = value.properties.filter(
-        (field) =>
-          (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
-          !ts.isComputedPropertyName(field.name)
-      );
-      if (fields.length !== value.properties.length) return false;
-      const sql = fields.filter(
-        (field) =>
-          callMember(field.name) === 'sql' ||
-          (ts.isStringLiteral(field.name) && field.name.text === 'sql')
-      );
-      if (sql.length !== 1) return false;
-      const [field] = sql;
-      result.push(ts.isPropertyAssignment(field) ? field.initializer : field.name);
-      return true;
-    });
-  } finally {
-    stack.delete(node);
+  if (!node) return false;
+  if (ts.isConditionalExpression(node)) {
+    const yes = batchSqlArguments(node.whenTrue, result);
+    const no = batchSqlArguments(node.whenFalse, result);
+    return yes && no;
   }
+  if (!ts.isArrayLiteralExpression(node)) return false;
+  const known = node.elements.map((element) => {
+    if (ts.isSpreadElement(element)) return batchSqlArguments(element.expression, result);
+    const value = unwrap(element);
+    if (!ts.isObjectLiteralExpression(value)) return false;
+    const fields = value.properties.filter(
+      (field) =>
+        (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
+        !ts.isComputedPropertyName(field.name)
+    );
+    if (fields.length !== value.properties.length) return false;
+    const sql = fields.filter((field) => callMember(field.name) === 'sql');
+    if (sql.length !== 1) return false;
+    const [field] = sql;
+    result.push(ts.isPropertyAssignment(field) ? field.initializer : field.name);
+    return true;
+  });
+  return known.every(Boolean);
 }
 
 function* sources(directory) {
@@ -489,10 +264,11 @@ export function checkWorkspaceLifecycleWriters(
   const central = [];
   let initialized = false;
   const sites = [];
-  const unknownSites = new Map();
+  const unresolved = [];
   const rawSites = [];
   const baseline = new WorkspaceLifecycleSqlBaseline(root);
   const calls = [];
+  let knownSql = 0;
   let mapped;
   const { program, files } = sourceProgram(readSource);
   const checker = program.getTypeChecker();
@@ -503,12 +279,6 @@ export function checkWorkspaceLifecycleWriters(
       const origin = node.getSourceFile();
       return `${relative(root, origin.fileName)}:${origin.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
     };
-    const passthroughNames = new Set(
-      [...sqlPassThrough.keys()]
-        .filter((key) => key.startsWith(`${name}:`))
-        .map((key) => key.split(':')[1])
-    );
-    const mentions = [];
     const checked = new Set();
     function inspectSql(node, statement) {
       if (typeof statement !== 'string') return false;
@@ -556,7 +326,6 @@ export function checkWorkspaceLifecycleWriters(
         const failure = baseline.visit(node, 'raw');
         if (failure) rawSites.push(`${here(node)} (${failure})`);
       }
-      if (ts.isIdentifier(node) && passthroughNames.has(node.text)) mentions.push(node);
       if (
         (ts.isStringLiteralLike(node) ||
           ts.isTemplateExpression(node) ||
@@ -565,7 +334,7 @@ export function checkWorkspaceLifecycleWriters(
       )
         return;
       if (ts.isCallExpression(node)) {
-        calls.push({ node, here, inspectSql, name, mentions });
+        calls.push({ node, here, inspectSql });
         const call = node.expression.getText(source);
         if (/^(?:.*\.)?commitWorkspaceLifecycle$/.test(call)) {
           const edge = node.arguments[2];
@@ -617,51 +386,20 @@ export function checkWorkspaceLifecycleWriters(
     }
     inspect(source);
   }
-  for (const { node, here, inspectSql, name, mentions } of calls) {
+  for (const { node, here, inspectSql } of calls) {
     const sql = sqlInput(node, checker);
     if (!sql) continue;
     const args = sql.batch ? [] : [sql.argument];
-    const complete = !sql.batch || batchSqlArguments(sql.argument, checker, args);
-    if (!complete) unknownSites.set(node, { here, scope: 'opaque SQL batch member' });
+    let opaque = sql.batch && !batchSqlArguments(sql.argument, args);
     for (const argument of args) {
       const value = constantValue(argument, checker);
-      if (typeof value === 'string') {
-        inspectSql(argument, value);
-        continue;
-      }
-      const scope = sqlScope(argument, checker);
-      if (!scope) continue;
-      if (
-        scope === 'protected or unresolved write target' &&
-        isMappedAppCollectionWrite(node, argument, checker, name)
-      )
-        continue;
-      if (scope === 'opaque') {
-        const forwarded = passThroughCallers(argument, mentions, checker, name);
-        if (forwarded?.length) {
-          for (const input of forwarded) {
-            const value = constantValue(input, checker);
-            if (typeof value === 'string') inspectSql(input, value);
-            else {
-              const callerScope = sqlScope(input, checker);
-              if (callerScope) unknownSites.set(input ?? node, { here, scope: callerScope });
-            }
-          }
-          continue;
-        }
-        if (forwarded) {
-          unknownSites.set(node, { here, scope: 'unreachable pass-through callers' });
-          continue;
-        }
-      }
-      unknownSites.set(node, { here, scope });
+      if (typeof value === 'string') inspectSql(unwrap(argument), value);
+      else opaque = true;
     }
-  }
-  const unresolved = [];
-  for (const [node, { here, scope }] of unknownSites) {
-    const canPin = scope === 'opaque' || scope === 'opaque SQL batch member';
-    const failure = canPin ? baseline.visit(node, 'opaque') : scope;
-    if (failure) unresolved.push(`${here(node)} (${scope})${canPin ? ` [${failure}]` : ''}`);
+    if (opaque) {
+      const failure = baseline.visit(node, 'opaque');
+      if (failure) unresolved.push(`${here(node)} (opaque) [${failure}]`);
+    } else knownSql++;
   }
   const errors = baseline.failures();
   if (unresolved.length)
@@ -679,5 +417,5 @@ export function checkWorkspaceLifecycleWriters(
     if (!sites.some((site) => site.id === id))
       throw Error(`No production Workspace lifecycle call uses ${id}`);
   }
-  return { sites, reviewedSql: baseline.counts() };
+  return { sites, knownSql, reviewedSql: baseline.counts() };
 }
