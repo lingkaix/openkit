@@ -15,7 +15,7 @@
         "filesWithoutModule": 147,
         "filesInTwoModules": 23,
         "forbiddenEdges": 1373,
-        "nonPublicCrossModuleImports": 2201
+        "nonPublicCrossModuleImports": 2200
       }
     },
     "truth-index": {
