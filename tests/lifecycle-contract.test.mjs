@@ -66,6 +66,74 @@ for (const [form, literal] of [
   });
 }
 
+const sqlProbePath = '/storage/fs-layout.ts';
+const sqlProbe = (body) => (path) =>
+  path.endsWith(sqlProbePath) ? body : readFileSync(path, 'utf8');
+
+for (const [form, body] of [
+  [
+    'concatenation',
+    'sqlite.prepare(\'UPDATE "main".\' + \'"workspace_registry" SET lifecycle_state = lifecycle_state\').run();',
+  ],
+  ['parentheses', `sqlite.prepare((${JSON.stringify(qualifiedUpdate)})).run();`],
+  [
+    'constant template substitution',
+    `sqlite.prepare(\`UPDATE "main"."workspace_\${("regis" + "try")}" SET lifecycle_state = lifecycle_state\`).run();`,
+  ],
+  [
+    'const identifier',
+    'const table = "workspace_registry";\nsqlite.prepare(\'UPDATE "main"."\' + table + \'" SET lifecycle_state = lifecycle_state\').run();',
+  ],
+]) {
+  test(`the Workspace write map folds a SQL ${form}`, () => {
+    assert.throws(
+      () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts/
+    );
+  });
+}
+
+test('the Workspace write map refuses a runtime SQL argument at a database write site', () => {
+  const body = [
+    'declare const sqlite: import("better-sqlite3").Database;',
+    'const name = "workspace_registry";',
+    'function write(name: string) {',
+    `  const statement = \`UPDATE "main"."\${name}" SET lifecycle_state = lifecycle_state\`;`,
+    '  sqlite.prepare(statement).run();',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+    /Unmapped nonconstant SQL at \d+ database sites:[\s\S]*apps\/nanocore\/src\/storage\/fs-layout\.ts:5/
+  );
+});
+
+for (const [label, statement, reason] of [
+  [
+    'a protected column in a concatenated fragment',
+    `sqlite.exec('UPDATE other_table SET ' + ('life' + 'cycle_state') + ' = ' + input);`,
+    'protected or unresolved write target',
+  ],
+  [
+    'a nonconstant table position',
+    `sqlite.exec(\`DELETE FROM "main"."\${input}" WHERE id = 1\`);`,
+    'protected or unresolved write target',
+  ],
+  ['opaque SQL outside a declared pass-through', 'sqlite.exec(input);', 'opaque'],
+]) {
+  test(`the scoped Workspace SQL guard refuses ${label}`, () => {
+    const body = [
+      'declare const sqlite: import("better-sqlite3").Database;',
+      'declare const input: string;',
+      statement,
+    ].join('\n');
+    assert.throws(
+      () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+      (error) => error.message.includes(`apps/nanocore/src/storage/fs-layout.ts:3 (${reason})`)
+    );
+  });
+}
+
 const brokenTables = [
   ['missing trigger', (c) => delete c.transitions[0].trigger, /trigger/],
   [
