@@ -42,6 +42,7 @@ const probe = vi.hoisted(() => ({
   events: [] as Record<string, unknown>[],
   onPhase: undefined as undefined | ((phase: string) => Promise<void>),
   onGenericOpenPost: undefined as undefined | (() => void),
+  onNativeRequestRef: undefined as undefined | (() => void),
   errors: [] as string[],
   mainPhase: 'setup',
   workerOrdinal: 0,
@@ -216,6 +217,13 @@ vi.mock('node:worker_threads', async (load) => {
               })
           );
         }
+        if (role === 'native') {
+          const ref = this.ref.bind(this);
+          this.ref = () => {
+            ref();
+            probe.onNativeRequestRef?.();
+          };
+        }
         const post = this.postMessage.bind(this);
         this.postMessage = (message, ...args) => {
           if (message?.operation && 'id' in message)
@@ -315,6 +323,7 @@ const handles: { sqlite: Database.Database }[] = [];
 afterEach(async () => {
   probe.onPhase = undefined;
   probe.onGenericOpenPost = undefined;
+  probe.onNativeRequestRef = undefined;
   for (const handle of handles.splice(0)) if (handle.sqlite.open) handle.sqlite.close();
   await shutdownControlStoreWorkerClient();
   probe.facts = undefined;
@@ -927,15 +936,25 @@ it.each(['posting hold', 'native delivery'] as const)(
       mkdirSync(parent);
     };
     const resume = cut === 'posting hold' ? await client.pauseForDataRootBackup() : undefined;
-    if (!resume) probe.onGenericOpenPost = changeParent;
+    const admitted = Promise.withResolvers<void>();
+    if (resume) probe.onNativeRequestRef = admitted.resolve;
+    else probe.onGenericOpenPost = changeParent;
     const boundary = record('unscoped-open');
     const refusal = expect
       .soft(client.open({ database: 'generic', path, create: true }))
       .rejects.toMatchObject({ code: 'invalid-request', commit: 'not-committed' });
     if (resume) {
       try {
+        // Native is retained after the original request takes its posting slot.
+        // Change the parent after selection and before the hold releases the request.
+        const reachedHold = await Promise.race([
+          admitted.promise.then(() => true),
+          refusal.then(() => false),
+        ]);
+        expect(reachedHold).toBe(true);
         changeParent();
       } finally {
+        probe.onNativeRequestRef = undefined;
         resume();
       }
     }
