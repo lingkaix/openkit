@@ -33,6 +33,11 @@ import {
   readNanoHostRecoveredHarnessClose,
 } from '../runtime/nanohost-harness-records.js';
 import {
+  type NanoHostRetirementProof,
+  readOriginalNanoHostRetirementProof,
+  retainOriginalNanoHostRetirementProof,
+} from '../runtime/nanohost-retirement-proof.js';
+import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
 } from '../runtime/nanohost-runtime-target-records.js';
@@ -873,23 +878,101 @@ export function bindBootNanoHostAttemptRecovery(
               },
               committedFence
             );
-            return receipt &&
-              Number(receipt.intent.expectedGeneration) < target.connectionGeneration
-              ? { predecessor, receipt, createRequestId: original.create.requestId }
-              : null;
+            const placement = original.anchor.originalPlacement;
+            const binding = getWorkerStorageBinding(
+              { sqlite },
+              { storageRef: original.create.storageRef }
+            );
+            if (
+              !receipt ||
+              Number(receipt.intent.expectedGeneration) >= target.connectionGeneration ||
+              !placement ||
+              placement.attachment.kind !== 'attached' ||
+              !binding?.currentWorkSlotRef ||
+              binding.workspaceId !== session.workspaceId ||
+              binding.runtimeTargetId !== session.runtimeTargetId ||
+              binding.deploymentId !== session.deploymentId ||
+              binding.currentSandboxBindingRef !== session.sandboxBindingRef ||
+              binding.attachmentGeneration !== placement.attachment.attachmentGeneration ||
+              !['attached', 'unknown'].includes(binding.state)
+            )
+              return null;
+            const claims = sqlite
+              .prepare(`SELECT participant_id AS participantId,
+              original_launch_ref AS originalLaunchRef, sandbox_incarnation AS sandboxIncarnation,
+              db_generation AS dbGeneration FROM sandbox_participants original WHERE workspace_id=?
+              AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=? AND attempt_id=?
+              AND agent_session_id=? AND thread_id=? AND turn_id=? AND role='worker'
+              AND original_placement_ref=? AND storage_ref=? AND attachment_generation=?
+              AND work_slot_ref=? AND state IN ('claimed','closing') AND schema_version=1
+              AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer
+                WHERE peer.sandbox_incarnation=original.sandbox_incarnation
+                  AND peer.participant_id<>original.participant_id AND peer.state IN ('claimed','closing')) LIMIT 2`)
+              .all(
+                session.workspaceId,
+                placement.dbGeneration,
+                placement.sandboxId,
+                placement.incarnationId,
+                session.attemptId,
+                session.agentSessionId,
+                session.threadId,
+                session.turnId,
+                `worker_backend_sessions:${session.attemptId}`,
+                binding.storageRef,
+                binding.attachmentGeneration,
+                binding.currentWorkSlotRef
+              ) as NanoHostRetirementProof['claim'][];
+            const claim = claims[0];
+            if (
+              claims.length !== 1 ||
+              !claim ||
+              !isEntityId('sp', claim.participantId) ||
+              !/^[0-9a-f]{64}$/.test(claim.originalLaunchRef)
+            )
+              return null;
+            return {
+              predecessor,
+              receipt,
+              claim,
+              createRequestId: original.create.requestId,
+              placementDigest: commandInputHash(placement),
+              writer: {
+                state: 'detached' as const,
+                storageRef: binding.storageRef,
+                scopeDigest: binding.scopeDigest,
+                attachmentGeneration: binding.attachmentGeneration,
+              },
+            };
           });
           return read.state === 'ready' ? read.value : null;
         };
         const pin = readPin();
         if (!pin) return hold;
-        const observed = await cleanupOwners.cleanupClaimedBackendSession(identity, {
-          kind: 'transient-predecessor-inspection',
-          target,
-          predecessor: pin.predecessor,
-          assertCurrent: () => {
-            if (!isDeepStrictEqual(readPin(), pin)) throw new ControlProductPreconditionError();
-          },
-        });
+        const assertPin = () => {
+          if (!isDeepStrictEqual(readPin(), pin)) throw new ControlProductPreconditionError();
+        };
+        const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
+        const retainedProof = (() => {
+          try {
+            return workspace.sqlite
+              .transaction(() => readOriginalNanoHostRetirementProof(workspace, lease.attempt))
+              .deferred();
+          } finally {
+            workspace.sqlite.close();
+          }
+        })();
+        const observed = retainedProof
+          ? {
+              kind: 'epoch-fenced' as const,
+              proof: retainedProof.proof.stop,
+              observer: retainedProof.proof.observer,
+            }
+          : await cleanupOwners.cleanupClaimedBackendSession(identity, {
+              kind: 'transient-predecessor-inspection',
+              target,
+              predecessor: pin.predecessor,
+              assertCurrent: assertPin,
+            });
         const requestId = createNanoHostEffectRequest(
           session,
           session.attemptId,
@@ -899,12 +982,44 @@ export function bindBootNanoHostAttemptRecovery(
             sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
           }
         ).requestId!;
-        return inspectFencedResult(
-          observed,
-          requestId,
-          pin.receipt.receiptDigest,
-          pin.createRequestId
+        if (
+          observed.kind !== 'epoch-fenced' ||
+          observed.proof.requestId !== requestId ||
+          observed.proof.originPhysicalEpoch !== pin.predecessor.physicalEpoch ||
+          observed.proof.originPhysicalEpoch === observed.proof.observingPhysicalEpoch ||
+          observed.proof.incarnationId !== pin.claim.sandboxIncarnation ||
+          observed.proof.sandboxId !==
+            nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) ||
+          observed.observer.deploymentId !== pin.predecessor.deploymentId ||
+          observed.observer.identityId !== pin.predecessor.identityId ||
+          observed.observer.targetId !== pin.predecessor.targetId ||
+          !isDeepStrictEqual(observed.proof.writerObservation, pin.writer)
+        )
+          return hold;
+        const currentObserver =
+          observed.observer.connectionGeneration === target.connectionGeneration &&
+          observed.proof.observingPhysicalEpoch === target.physicalEpoch;
+        if (!retainedProof && !currentObserver) return hold;
+        const exact = {
+          attemptId: session.attemptId,
+          createRequestId: pin.createRequestId,
+          placementDigest: pin.placementDigest,
+          fenceRef: pin.receipt.receiptDigest,
+          claim: pin.claim,
+          stop: observed.proof,
+          observer: observed.observer,
+        };
+        if (retainedProof && !isDeepStrictEqual(retainedProof.proof, exact)) return hold;
+        assertPin();
+        await retainOriginalNanoHostRetirementProof(coreDb.dataRoot, lease.attempt, exact);
+        assertPin();
+        await commitClosingSchedulerAttemptFence(
+          coreDb,
+          schedulerExecutionCorrelation(lease.attempt),
+          exact.fenceRef
         );
+        if (!currentObserver) return hold; // The original proof survives; no replacement Stop is issued.
+        return inspectFencedResult(observed, requestId, exact.fenceRef, pin.createRequestId);
       }
       if (!occurrence && (!close || committedFence)) return hold;
 

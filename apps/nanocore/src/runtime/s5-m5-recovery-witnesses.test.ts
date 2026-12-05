@@ -22,13 +22,16 @@ import {
   createS5LiveCoreFixture,
   createStockPlacementEffectHandler,
   S5_HEPOCH_E2,
+  S5_HEPOCH_E3,
   S5_RECEIPT_STORE_ID,
   s5RedWitness,
 } from '../test-support/s5-closeout-fixture.js';
+import * as attemptOwner from './execution-attempts.js';
 import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
+import { readOriginalNanoHostRetirementProof } from './nanohost-retirement-proof.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
 
@@ -143,13 +146,19 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     }
   );
 
-  it.each(['immediate predecessor', 'same Epoch', 'no immutable pin'] as const)(
+  it.each([
+    'immediate predecessor',
+    'same Epoch',
+    'no immutable pin',
+    'lost Core before M4',
+  ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s)',
     async (cut) => {
       const sameEpoch = cut === 'same Epoch';
       const cleanups: Array<() => Promise<void>> = [];
       const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
       let pass: Promise<void> | undefined;
+      let cutFence: { mockRestore(): void } | undefined;
       try {
         const live = await createS5LiveCoreFixture(register, 'holds89-a-transient');
         const turnId = await live.startTask(
@@ -222,6 +231,11 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           expect(cold.readStorageBindings()[0]).toEqual(binding);
           return;
         }
+        if (cut === 'lost Core before M4') {
+          cutFence = vi
+            .spyOn(attemptOwner, 'commitClosingSchedulerAttemptFence')
+            .mockRejectedValueOnce(new Error('Lost Core between Workspace Stop proof and M4.'));
+        }
         const raw = runNanoHostAttemptRecoveryMaintenance(cold.coreDb, {
           ...cold.recovery,
           now: () => afterDeadline,
@@ -274,6 +288,59 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             writerObservation: { ...originalStorage, state: 'detached' },
           })
         ).toEqual({ status: 204, body: '' });
+        if (cut === 'lost Core before M4') {
+          await expect(raw).rejects.toSatisfy(
+            (error: unknown) =>
+              error instanceof AggregateError &&
+              error.errors.some(
+                (cause) =>
+                  cause instanceof Error &&
+                  cause.message === 'Lost Core between Workspace Stop proof and M4.'
+              )
+          );
+          cutFence?.mockRestore();
+          cutFence = undefined;
+          const retained = (current: typeof cold) => {
+            const workspace = openAdmittedWorkspaceReadDb(
+              current.coreDb.dataRoot,
+              attempt.workspaceId
+            );
+            try {
+              return readOriginalNanoHostRetirementProof(
+                workspace,
+                current.readAttempt(attempt.attemptId)
+              );
+            } finally {
+              workspace.sqlite.close();
+            }
+          };
+          const saved = retained(cold);
+          expect(saved?.state).toBe('completed');
+          expect(saved?.proof.stop.writerObservation).toEqual({
+            ...originalStorage,
+            state: 'detached',
+          });
+          expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+          await cold.crashCore();
+          const reopened = await live.openColdCore(register);
+          const replayDispatch = vi.spyOn(reopened.dispatch, 'effect');
+          const replayWait = vi.spyOn(reopened.dispatch, 'expectResultOnly');
+          await reopened.boot();
+          expect((await reopened.connectAndReady(S5_HEPOCH_E3)).status).toBe(204);
+          await runNanoHostAttemptRecoveryMaintenance(reopened.coreDb, {
+            ...reopened.recovery,
+            now: () => afterDeadline,
+          });
+          expect(reopened.readAttempt(attempt.attemptId)).toMatchObject({
+            phase: 'closing',
+            fenceRef: saved!.proof.fenceRef,
+          });
+          expect(retained(reopened)).toEqual(saved);
+          expect(replayDispatch).not.toHaveBeenCalled();
+          expect(replayWait).not.toHaveBeenCalled();
+          expect(reopened.readStorageBindings()[0]).toEqual(binding);
+          return;
+        }
         await raw;
         expect(await cold.post(route, {})).toEqual({ status: 204, body: '' });
         expect(await cold.post('/api/nanohost/transport/effects/bridge.close', {})).toEqual({
@@ -301,7 +368,9 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             AND json_extract(control_json, '$.kind') IN ('inspect-cleanup','release')`)
             .all(census!.create.original.ref.execution.executionId, attempt.attemptId);
           expect(obligations).toContainEqual({ kind: 'release' });
-          expect(obligations).not.toContainEqual({ kind: 'inspect-cleanup' });
+          expect(obligations.filter(({ kind }) => kind === 'inspect-cleanup')).toEqual([
+            { kind: 'inspect-cleanup' },
+          ]);
         } finally {
           journal.sqlite.close();
         }
@@ -350,6 +419,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           body: '',
         });
       } finally {
+        cutFence?.mockRestore();
         for (const cleanup of cleanups.reverse()) await cleanup();
         await pass;
       }

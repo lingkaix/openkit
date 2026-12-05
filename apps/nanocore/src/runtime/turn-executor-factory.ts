@@ -3616,22 +3616,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           assertOriginal
         );
         assertOriginal();
-        const receipt = readAppliedNanoHostPhysicalEpochFence(
-          this.coreDb,
-          {
-            deploymentId: predecessor.deploymentId,
-            runtimeTargetId: predecessor.targetId,
-            physicalEpoch: predecessor.physicalEpoch,
-            minimumGeneration: predecessor.connectionGeneration,
-          },
-          attempt.fenceRef
-        );
-        if (!receipt) throw new NanoHostCleanupFencePendingError();
-        await commitClosingSchedulerAttemptFence(
-          this.coreDb,
-          schedulerExecutionCorrelation(attempt),
-          receipt.receiptDigest
-        );
+        // The absence owner must persist the exact Workspace Stop proof before M4 can fence.
         return observed;
       } finally {
         for (const snapshot of snapshots) snapshot.release();
