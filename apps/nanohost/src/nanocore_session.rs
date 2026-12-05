@@ -1455,7 +1455,7 @@ impl std::fmt::Display for OuterSessionFailure {
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
 pub(crate) fn is_physical_epoch(value: &str) -> bool {
-    crate::openshell_address::canonical_v7(value, "hepoch_")
+    crate::runtime_identity::canonical_v7(value, "hepoch_")
 }
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
@@ -2656,7 +2656,7 @@ async fn poll_reference_import(
         let headers = response.headers();
         let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
             .ok()
-            .filter(|value| crate::openshell_address::canonical_v7(value, "sbxi_"))
+            .filter(|value| crate::runtime_identity::canonical_v7(value, "sbxi_"))
             .ok_or_else(|| terminal("reference.import incarnation selector invalid"))?
             .to_owned();
         let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)
@@ -3706,6 +3706,8 @@ mod tests {
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
 
+    const TEST_IMPORT_INCARNATION: &str = "sbxi_018f1234-5678-7abc-8123-456789abcdef";
+
     /// Provider metadata framing must not become credential bytes or implicit native authority.
     #[tokio::test]
     async fn provider_import_prefix_preserves_sealed_material_and_rejects_unknown_authority() {
@@ -3759,6 +3761,8 @@ mod tests {
                     .header("content-type", FILE_CONTENT_TYPE)
                     .header("content-length", body_length.to_string())
                     .header(REQUEST_ID_HEADER, "a".repeat(64))
+                    .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                    .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                     .header(SLOT_HEADER, "runtime-credential")
                     .header(RELATIVE_PATH_HEADER, "provider/plan/receipt")
                     .header(ENTRY_KIND_HEADER, "file")
@@ -4732,6 +4736,8 @@ mod tests {
                         if kind == "file" { body.len() } else { 0 }.to_string(),
                     )
                     .header(REQUEST_ID_HEADER, "a".repeat(64))
+                    .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                    .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                     .header(SLOT_HEADER, slot)
                     .header(
                         RELATIVE_PATH_HEADER,
@@ -5812,6 +5818,8 @@ mod tests {
                             .header("content-type", FILE_CONTENT_TYPE)
                             .header("content-length", "0")
                             .header(REQUEST_ID_HEADER, expected_request_id.as_str())
+                            .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                            .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                             .header(SLOT_HEADER, "worker-supply")
                             .header(RELATIVE_PATH_HEADER, "session/supply/empty");
                         if case == "missing-header" {
@@ -6076,8 +6084,7 @@ mod tests {
 
     const TEST_RECEIPT_STORE_ID: &str =
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const TEST_PHYSICAL_EPOCH: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_PHYSICAL_EPOCH: &str = "hepoch_019af584-1111-7abc-8123-456789abcdef";
 
     fn scripted_outer_server(
         generation: u64,
@@ -8499,15 +8506,18 @@ mod tests {
                 .is_err()
         );
     }
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn h1_r3_real_poll_dispatch_collector_and_sender() {
+        use crate::epoch_coordinator::EpochCoordinator;
+
         let root = std::env::temp_dir().join(format!("openkit-h1-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (mut coordinator, worktree) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+            EpochCoordinator::admitted_collection_fixture(&root).await;
         std::fs::write(worktree.join("a"), b"base").unwrap();
         let mut input: serde_json::Value =
             serde_json::from_slice(&collect_command_body(false)).unwrap();
+        input["sandboxId"] = serde_json::json!(EpochCoordinator::COLLECTION_FIXTURE_NAME);
         input["mode"] = serde_json::json!("baseline");
         input["acceptedBase"] = serde_json::Value::Null;
         input["previousHead"] = serde_json::Value::Null;

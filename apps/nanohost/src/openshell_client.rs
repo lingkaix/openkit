@@ -7,9 +7,11 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use openshell_sdk::raw::proto::{
     CreateSandboxRequest, CreateSshSessionRequest, ExecSandboxEvent, ExecSandboxInput,
@@ -28,8 +30,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
+use tonic::codegen::Body as _;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
-use tower::service_fn;
+use tower::{Service, ServiceExt, service_fn};
 
 use crate::environment_provider::{
     AbsenceProof, Absent, EnvironmentProvider, KeepAbsent, KeepPresent, LifecycleEffectError,
@@ -1892,7 +1895,35 @@ pub(crate) async fn dormant_provider_refresh_status(
         .collect()
 }
 
-// The current Host session has no admitted v1 incarnation-row projection.
+/// Distinguishes a closed provider request from uncertain Create delivery.
+pub(crate) enum IncarnationCreateFailure {
+    /// No trustworthy error reply or ready object was received.
+    Unproved(AddressError, CreateCertaintyLossPoint),
+    /// The peer replied, but the exact scoped inventory could not be proved.
+    ObservationUnproved(&'static str),
+}
+
+impl From<AddressError> for IncarnationCreateFailure {
+    fn from(error: AddressError) -> Self {
+        Self::Unproved(error, CreateCertaintyLossPoint::CreateRequestUnproved)
+    }
+}
+
+/// Observed disposition of the original Create on the pinned provider.
+pub(crate) enum IncarnationCreate {
+    Ready(SandboxRef),
+    Rejected(Option<SandboxRef>),
+}
+
+/// Recognizes a well-formed final gRPC error field without using its code to decide Create.
+fn has_final_grpc_error(headers: &http::HeaderMap) -> bool {
+    let mut statuses = headers.get_all("grpc-status").iter();
+    statuses
+        .next()
+        .is_some_and(|value| matches!(value.as_bytes(), [b'1'..=b'9'] | [b'1', b'0'..=b'6']))
+        && statuses.next().is_none()
+}
+
 #[allow(dead_code)]
 impl NanoHostOpenShellClient {
     /// Reads the original operation address only. A miss leaves delivery unknown.
@@ -1929,15 +1960,22 @@ impl NanoHostOpenShellClient {
         mounts: &[StorageMount],
         deadline: tokio::time::Instant,
     ) -> Result<SandboxRef, AddressError> {
-        self.create_projected_incarnation(
-            bound,
-            original_intent,
-            spec,
-            policy,
-            (mounts, None),
-            deadline,
-        )
-        .await
+        match self
+            .create_projected_incarnation(
+                bound,
+                original_intent,
+                spec,
+                policy,
+                (mounts, None),
+                deadline,
+            )
+            .await
+        {
+            Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
+            Err(IncarnationCreateFailure::Unproved(error, _)) => Err(error),
+            Ok(IncarnationCreate::Rejected(_))
+            | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
+        }
     }
 
     /// Sends the original Create with only the Epoch-owned daemon projections.
@@ -1949,10 +1987,10 @@ impl NanoHostOpenShellClient {
         policy: SandboxPolicy,
         storage: (&[StorageMount], Option<&Path>),
         deadline: tokio::time::Instant,
-    ) -> Result<SandboxRef, AddressError> {
+    ) -> Result<IncarnationCreate, IncarnationCreateFailure> {
         bound.create_labels(original_intent, &mut spec.labels)?;
         if spec.name.is_some() {
-            return Err(AddressError::Conflict);
+            return Err(AddressError::Conflict.into());
         }
         let client = self.connected().map_err(|_| AddressError::Unknown)?;
         let request = Self::sandbox_create_request(
@@ -1963,12 +2001,48 @@ impl NanoHostOpenShellClient {
             bound.scope().workspace,
         )
         .map_err(|_| AddressError::Conflict)?;
+        // Tonic synthesizes Status for missing trailers and transport errors. Mark
+        // only an error status carried by this RPC's actual final response frame.
+        let replied = Arc::new(AtomicBool::new(false));
+        let channel = client.channel();
+        let observe_reply = Arc::clone(&replied);
+        let transport = service_fn(move |request| {
+            let mut channel = channel.clone();
+            let observe_reply = Arc::clone(&observe_reply);
+            async move {
+                let response = channel.ready().await?.call(request).await?;
+                let grpc = response.status() == http::StatusCode::OK
+                    && response
+                        .headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| {
+                            value == "application/grpc" || value.starts_with("application/grpc+")
+                        });
+                if grpc
+                    && response.body().is_end_stream()
+                    && has_final_grpc_error(response.headers())
+                {
+                    observe_reply.store(true, Ordering::Relaxed);
+                }
+                Ok::<_, tonic::transport::Error>(response.map(|body| {
+                    tonic::body::Body::new(body.map_frame(move |frame| {
+                        if grpc && frame.trailers_ref().is_some_and(has_final_grpc_error) {
+                            observe_reply.store(true, Ordering::Relaxed);
+                        }
+                        frame
+                    }))
+                }))
+            }
+        });
+        let mut grpc =
+            openshell_sdk::raw::GrpcClient::with_interceptor(transport, client.auth_interceptor());
         tokio::time::timeout_at(deadline, async {
             #[cfg(test)]
             if let Some(observer) = &self.fixture_create_dispatch {
                 let _ = observer.send(bound.name().to_owned());
             }
-            let accepted_id = match client.raw_grpc().create_sandbox(request).await {
+            let accepted_id = match grpc.create_sandbox(request).await {
                 Ok(response) => {
                     let meta = response
                         .into_inner()
@@ -1978,11 +2052,14 @@ impl NanoHostOpenShellClient {
                     bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
                     meta.id
                 }
-                // The original receipt owns replay. A provider collision is never adoption.
-                Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                    return Err(AddressError::Conflict);
+                Err(_) if replied.load(Ordering::Relaxed) => {
+                    return self
+                        .list_rejected_create(bound)
+                        .await
+                        .map(IncarnationCreate::Rejected)
+                        .map_err(IncarnationCreateFailure::ObservationUnproved);
                 }
-                Err(_) => return Err(AddressError::Unknown),
+                Err(_) => return Err(AddressError::Unknown.into()),
             };
             #[cfg(test)]
             if let Some(accepted) = &self.fixture_accepted_create {
@@ -1991,22 +2068,85 @@ impl NanoHostOpenShellClient {
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
-                    .await?
-                    .ok_or(AddressError::Unknown)?;
+                    .await
+                    .and_then(|sandbox| sandbox.ok_or(AddressError::Unknown))
+                    .map_err(|error| {
+                        IncarnationCreateFailure::Unproved(
+                            error,
+                            CreateCertaintyLossPoint::ReadyObservationUnproved,
+                        )
+                    })?;
                 if observed.id != accepted_id {
-                    return Err(AddressError::Conflict);
+                    return Err(AddressError::Conflict.into());
                 }
                 match observed.phase {
-                    SandboxPhase::Ready => return Ok(observed),
-                    SandboxPhase::Error | SandboxPhase::Deleting => {
-                        return Err(AddressError::Unknown);
+                    SandboxPhase::Ready => return Ok(IncarnationCreate::Ready(observed)),
+                    SandboxPhase::Error => {
+                        return Err(IncarnationCreateFailure::Unproved(
+                            AddressError::Unknown,
+                            CreateCertaintyLossPoint::ReadyErrorPhase,
+                        ));
+                    }
+                    SandboxPhase::Deleting => {
+                        return Err(IncarnationCreateFailure::Unproved(
+                            AddressError::Unknown,
+                            CreateCertaintyLossPoint::ReadyObservationUnproved,
+                        ));
                     }
                     _ => tokio::time::sleep(READY_POLL_INITIAL_DELAY).await,
                 }
             }
         })
         .await
-        .map_err(|_| AddressError::Unknown)?
+        .map_err(|_| {
+            if replied.load(Ordering::Relaxed) {
+                IncarnationCreateFailure::ObservationUnproved(
+                    "Sandbox Create rejection listing timed out",
+                )
+            } else {
+                AddressError::Unknown.into()
+            }
+        })?
+    }
+
+    /// Lists the original incarnation after the final Create reply and verifies its full identity.
+    async fn list_rejected_create(
+        &self,
+        bound: &BoundAddress<'_, '_>,
+    ) -> Result<Option<SandboxRef>, &'static str> {
+        use crate::openshell_address::{EPOCH_LABEL, INCARNATION_LABEL};
+
+        let scope = bound.scope();
+        let options = ListOptions {
+            label_selector: Some(format!(
+                "{INCARNATION_LABEL}={},{EPOCH_LABEL}={}",
+                bound.incarnation(),
+                scope.host_epoch
+            )),
+            ..Default::default()
+        };
+        let client = self.connected().map_err(|_| "Gateway unavailable")?;
+        let mut observed = client
+            .workspace(scope.workspace)
+            .list_all_sandboxes(options)
+            .await
+            .map_err(|_| "Sandbox Create rejection listing unavailable")?;
+        match observed.len() {
+            0 => Ok(None),
+            1 => {
+                let sandbox = observed.pop().expect("one listed Sandbox");
+                bound
+                    .observe(
+                        &sandbox.workspace,
+                        &sandbox.name,
+                        &sandbox.id,
+                        &sandbox.labels,
+                    )
+                    .map_err(|_| "Sandbox Create rejection listing identity conflicts")?;
+                Ok(Some(sandbox))
+            }
+            _ => Err("Sandbox Create rejection listing is ambiguous"),
+        }
     }
 
     /// Validates complete stock inventory against the admitted incarnation map.
@@ -2301,15 +2441,39 @@ pub(crate) mod tests {
         pub calls: GatewayCalls,
     }
 
-    /// Encodes one pinned SandboxResponse without introducing another protobuf dependency.
-    fn sandbox_response(id: &str, name: &str, phase: u8) -> Vec<u8> {
-        fn field(tag: u8, value: &[u8]) -> Vec<u8> {
-            assert!(value.len() < 128);
-            [vec![tag, value.len() as u8], value.to_vec()].concat()
+    /// Encodes a length-delimited fixture field in the pinned protobuf.
+    fn field(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut len = value.len();
+        let mut bytes = vec![tag];
+        while len >= 128 {
+            bytes.push((len as u8 & 0x7f) | 0x80);
+            len >>= 7;
         }
-        // openshell.proto: response.sandbox=1; sandbox.metadata=1, status=3;
-        // datamodel.proto: metadata.id=1, name=2; SandboxStatus.phase=6.
-        let metadata = [field(0x0a, id.as_bytes()), field(0x12, name.as_bytes())].concat();
+        bytes.push(len as u8);
+        bytes.extend_from_slice(value);
+        bytes
+    }
+
+    /// Encodes one pinned SandboxResponse without introducing another protobuf dependency.
+    fn sandbox_response(
+        id: &str,
+        name: &str,
+        phase: u8,
+        identity: Option<(&str, &str)>,
+    ) -> Vec<u8> {
+        // openshell.proto: response.sandbox=1; sandbox.metadata=1, status=3.
+        // datamodel.proto: metadata.id=1, name=2, labels=4, workspace=7; SandboxStatus.phase=6.
+        let mut metadata = [field(0x0a, id.as_bytes()), field(0x12, name.as_bytes())].concat();
+        if let Some((incarnation, epoch)) = identity {
+            for (label, value) in [
+                (crate::openshell_address::INCARNATION_LABEL, incarnation),
+                (crate::openshell_address::EPOCH_LABEL, epoch),
+            ] {
+                let entry = [field(0x0a, label.as_bytes()), field(0x12, value.as_bytes())].concat();
+                metadata.extend(field(0x22, &entry));
+            }
+            metadata.extend(field(0x3a, b"default"));
+        }
         field(
             0x0a,
             &[field(0x0a, &metadata), field(0x1a, &[0x30, phase])].concat(),
@@ -2319,6 +2483,15 @@ pub(crate) mod tests {
     /// Runs only the external gRPC peer; the production SDK and lifecycle mapping stay intact.
     pub(crate) async fn create_gateway_fixture(
         case: &'static str,
+    ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+        create_gateway_fixture_for(case, "sandbox-one", None).await
+    }
+
+    /// Runs the scripted Gateway with the original provider name and immutable lineage.
+    pub(crate) async fn create_gateway_fixture_for(
+        case: &'static str,
+        sandbox: &'static str,
+        identity: Option<(&'static str, &'static str)>,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2350,13 +2523,27 @@ pub(crate) mod tests {
                             }
                             if matches!(method.as_str(), "GetSandbox" | "DeleteSandbox") {
                                 // Name is the pinned native lookup key for both deletion and NotFound proof.
-                                let name = b"sandbox-one";
+                                let name = sandbox.as_bytes();
                                 let mut expected = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
                                 expected.extend_from_slice(name);
                                 expected.extend_from_slice(b"\x12\x09\x0a\x07default");
                                 assert_eq!(bytes, expected, "native cleanup must address the exact expected name in the default workspace");
                             }
+                            if method == "ListSandboxes" && let Some((incarnation, epoch)) = identity {
+                                let selectors = format!(
+                                    "{}={incarnation},{}={epoch}",
+                                    crate::openshell_address::INCARNATION_LABEL,
+                                    crate::openshell_address::EPOCH_LABEL,
+                                );
+                                let mut expected = field(0x1a, selectors.as_bytes());
+                                expected.extend(field(0x22, &field(0x0a, b"default")));
+                                assert_eq!(&bytes[5..], expected, "rejection listing must select both original labels and workspace");
+                            }
                             observed.lock().unwrap().push((method.clone(), bytes));
+                            if method == "CreateSandbox" && case == "create-reply-lost" {
+                                respond.send_reset(h2::Reason::NO_ERROR);
+                                return;
+                            }
                             let absent = deleted.load(std::sync::atomic::Ordering::SeqCst);
                             if (method == "DeleteSandbox" && case == "delete-stalled")
                                 || (method == "GetSandbox" && absent && case == "absence-stalled")
@@ -2365,9 +2552,17 @@ pub(crate) mod tests {
                             }
                             let (code, payload) = match method.as_str() {
                                 "ListSandboxes" if case == "fresh-empty" => ("0", Vec::new()),
-                                "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
+                                "ListSandboxes" if case == "fresh-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
+                                "ListSandboxes" if identity.is_some() => match case {
+                                    "rejected-present" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
+                                    "rejected-foreign" => ("0", sandbox_response("foreign-id", "foreign-sandbox", 2, identity)),
+                                    "invalid-argument" | "invalid-argument-delete-not-found"
+                                    | "failed-precondition" | "resource-exhausted" => ("0", Vec::new()),
+                                    _ => ("14", Vec::new()),
+                                },
                                 "CreateSandbox" => match case {
                                     "invalid-argument" | "invalid-argument-delete-not-found"
+                                        | "rejected-present" | "rejected-foreign"
                                         | "delete-not-found-unproved" | "delete-unproved" | "absence-error"
                                         | "absence-unproved" | "delete-stalled" | "absence-stalled" => ("3", Vec::new()),
                                     "failed-precondition" => ("9", Vec::new()),
@@ -2377,19 +2572,19 @@ pub(crate) mod tests {
                                     "aborted" => ("10", Vec::new()),
                                     "already-exists" => ("6", Vec::new()),
                                     "invalid-response" => ("0", Vec::new()),
-                                    "wrong-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 1)),
+                                    "wrong-name" => ("0", sandbox_response("native-id", "other-name", 1, identity)),
+                                    _ => ("0", sandbox_response("native-id", sandbox, 1, identity)),
                                 },
                                 "GetSandbox" if absent && matches!(case, "absence-error" | "delete-not-found-unproved") => ("14", Vec::new()),
                                 "GetSandbox" if absent && case != "absence-unproved" => ("5", Vec::new()),
                                 "GetSandbox" => match case {
                                     "observation-unproved" => ("14", Vec::new()),
-                                    "wrong-id" => ("0", sandbox_response("other-id", "sandbox-one", 2)),
-                                    "wrong-error-id" => ("0", sandbox_response("other-id", "sandbox-one", 3)),
-                                    "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1)),
-                                    "timeout" => ("0", sandbox_response("native-id", "sandbox-one", 1)),
-                                    "foreign-delete-completed" | "foreign-delete-accepted" => ("0", sandbox_response("native-id", "sandbox-one", 2)),
-                                    _ => ("0", sandbox_response("native-id", "sandbox-one", 3)),
+                                    "wrong-id" => ("0", sandbox_response("other-id", sandbox, 2, identity)),
+                                    "wrong-error-id" => ("0", sandbox_response("other-id", sandbox, 3, identity)),
+                                    "wrong-pending-name" => ("0", sandbox_response("native-id", "other-name", 1, identity)),
+                                    "timeout" => ("0", sandbox_response("native-id", sandbox, 1, identity)),
+                                    "foreign-delete-completed" | "foreign-delete-accepted" | "ready-collection" => ("0", sandbox_response("native-id", sandbox, 2, identity)),
+                                    _ => ("0", sandbox_response("native-id", sandbox, 3, identity)),
                                 },
                                 "DeleteSandbox" => {
                                     deleted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2405,7 +2600,14 @@ pub(crate) mod tests {
                                 }
                                 _ => panic!("unexpected Gateway method"),
                             };
-                            if code != "0" {
+                            if code != "0" && case == "rejected-present" && method == "CreateSandbox" {
+                                let mut stream = respond.send_response(http::Response::builder().status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(()).unwrap(), false).unwrap();
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static(code));
+                                stream.send_trailers(trailers).unwrap();
+                            } else if code != "0" {
                                 respond.send_response(http::Response::builder().status(200)
                                     .header("content-type", "application/grpc")
                                     .header("grpc-status", code).body(()).unwrap(), true).unwrap();

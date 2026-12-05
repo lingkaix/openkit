@@ -993,9 +993,6 @@ pub(super) async fn run_scripted_host_session_observing(
 /// No peer supplies missing identity; verifies canonical `sbxi_`, `hepoch_`, provider labels,
 /// and cold Core reopen readback at both ends.
 #[test]
-#[should_panic(
-    expected = "S6 W1: real Core sandbox.create must carry canonical sbxi_<uuidv7> before provider contact"
-)]
 fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
     on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -1237,9 +1234,6 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
 /// discrepancy, wrong generation, wrong scope, and delayed stop after replacement cause zero
 /// foreign mutation or release and preserve the original claims.
 #[test]
-#[should_panic(
-    expected = "S6 W1: colliding Create must return a typed conflict without fencing the Epoch"
-)]
 fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutation() {
     on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -1350,9 +1344,6 @@ fn w1_input_conflicts_and_provider_discrepancies_refuse_with_zero_foreign_mutati
 /// shim poll, valid Close (one revoke, route joined, bootstrap monitor still live, writer held),
 /// plus wrong-generation Open and stale same-short-name Close rejected before SDK dispatch.
 #[test]
-#[should_panic(
-    expected = "S6 W2: stale same-short-name Close must return a typed binding conflict without fencing the Epoch"
-)]
 fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
     on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -1587,9 +1578,6 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
 /// must not return detached, purging tomb must not be purged by stop, and detached writer with
 /// unknown bytes must stay quarantined instead of becoming `"available"`.
 #[test]
-#[should_panic(
-    expected = "S6 W6: unreadable/corrupt subject metadata must fail closed and never prove detach"
-)]
 fn w6_physical_store_and_receiver_generation_and_identity_fences() {
     let root = S6Root::new("w6-store");
     let store_root = root.0.join("volumes");

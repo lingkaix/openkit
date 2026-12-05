@@ -419,18 +419,19 @@ fn credential_carrier_import_refuses_short_long_and_wrong_digest_bodies() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_bytes() {
     let fixture = Fixture::new();
-    let (coordinator, worktree) = crate::epoch_coordinator::EpochCoordinator::collection_fixture(
-        &fixture.root.join("collection"),
-    );
+    use crate::epoch_coordinator::EpochCoordinator;
+
+    let (coordinator, worktree) =
+        EpochCoordinator::admitted_collection_fixture(&fixture.root.join("collection")).await;
     let material = synthetic();
     fs::write(worktree.join(component()), &material).unwrap();
     let request_id = "ac".repeat(32);
     let input = json!({
         "requestId":request_id, "storageRef":"storage-one", "scopeDigest":format!("sha256:{}", "b".repeat(64)),
-        "attachmentGeneration":1, "sandboxId":"sandbox-one", "workSlot":"slotA", "collectionId":"synthetic",
+        "attachmentGeneration":1, "sandboxId":EpochCoordinator::COLLECTION_FIXTURE_NAME, "workSlot":"slotA", "collectionId":"synthetic",
         "mode":"baseline", "acceptedBase":null, "previousHead":null,
         "checkValues":{"runtimeEnv":[String::from_utf8(material.clone()).unwrap()],
             "loopbackDigests":[format!("{:x}", Sha256::digest(synthetic())), format!("{:x}", Sha256::digest(synthetic()))]}

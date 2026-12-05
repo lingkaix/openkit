@@ -142,7 +142,7 @@ impl InspectionState {
     pub(crate) fn new(epoch: String, gateway_pid: u32) -> Result<Arc<Self>, Failure> {
         let coordinator = ProcessStamp::read(std::process::id())?;
         let gateway = ProcessStamp::read(gateway_pid)?;
-        if !hex64(&epoch) || gateway == coordinator {
+        if !crate::runtime_identity::canonical_v7(&epoch, "hepoch_") || gateway == coordinator {
             return Err(Failure::MeasurementUnavailable);
         }
         Ok(Arc::new(Self {
@@ -1057,7 +1057,8 @@ fn validate_reply(value: Value, nonce: &str, peer: &ProcessStamp) -> Result<Valu
     }
     if string("outcome") != Some("observed")
         || !string("machineIdentityDigest").is_some_and(hex64)
-        || !string("physicalEpoch").is_some_and(hex64)
+        || !string("physicalEpoch")
+            .is_some_and(|epoch| crate::runtime_identity::canonical_v7(epoch, "hepoch_"))
         || !string("identityId").is_some_and(|s| !s.is_empty())
         || !string("deploymentId").is_some_and(|s| !s.is_empty())
         || !value["connectionGeneration"]

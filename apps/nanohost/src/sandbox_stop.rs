@@ -307,7 +307,7 @@ pub(crate) struct StopContainers {
     ids: BTreeSet<String>,
     groups: BTreeSet<PathBuf>,
     name: String,
-    native_id: String,
+    native_id: Option<String>,
     cgroup_root: PathBuf,
 }
 
@@ -316,7 +316,7 @@ impl StopContainers {
     pub(crate) async fn observe(
         socket: &Path,
         name: &str,
-        native_id: &str,
+        native_id: Option<&str>,
         admitted: BTreeSet<String>,
         #[cfg(test)] fixture_cgroup_root: Option<&Path>,
     ) -> Result<Self, &'static str> {
@@ -331,7 +331,7 @@ impl StopContainers {
             ids: admitted,
             groups: BTreeSet::new(),
             name: name.to_owned(),
-            native_id: native_id.to_owned(),
+            native_id: native_id.map(str::to_owned),
             #[cfg(not(test))]
             cgroup_root: PathBuf::from(CGROUP_ROOT),
             #[cfg(test)]
@@ -353,7 +353,9 @@ impl StopContainers {
     fn owns(&self, labels: Option<&BTreeMap<String, String>>) -> bool {
         labels.is_some_and(|labels| {
             labels.get("openshell.ai/sandbox-name") == Some(&self.name)
-                && labels.get("openshell.ai/sandbox-id") == Some(&self.native_id)
+                && self.native_id.as_ref().is_some_and(|native_id| {
+                    labels.get("openshell.ai/sandbox-id") == Some(native_id)
+                })
                 && labels
                     .get("openshell.ai/managed-by")
                     .is_some_and(|value| value == "openshell")
@@ -782,7 +784,7 @@ mod tests {
         let stopped = StopContainers::observe(
             &socket,
             "original",
-            "native",
+            Some("native"),
             BTreeSet::from([CONTAINER.to_owned()]),
             Some(&root),
         )

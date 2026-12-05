@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
+use crate::runtime_identity::canonical_v7;
+
 pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
 pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
 
@@ -114,6 +116,11 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         &self.name
     }
 
+    /// Returns the exact original identity for the scoped listing.
+    pub(crate) fn incarnation(&self) -> &str {
+        self.row.incarnation
+    }
+
     /// Project reserved labels only from the original admitted create.
     pub(crate) fn create_labels(
         &self,
@@ -204,23 +211,6 @@ pub(crate) fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
         }
     }
     Ok(name)
-}
-
-/// Checks the exact protocol grammar of one typed UUIDv7 runtime identity.
-pub(crate) fn canonical_v7(value: &str, prefix: &str) -> bool {
-    let Some(uuid) = value.strip_prefix(prefix).map(str::as_bytes) else {
-        return false;
-    };
-    uuid.len() == 36
-        && uuid[14] == b'7'
-        && matches!(uuid[19], b'8' | b'9' | b'a' | b'b')
-        && uuid.iter().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                matches!(byte, b'0'..=b'9' | b'a'..=b'f')
-            }
-        })
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ mod openshell_release;
 mod persistent_volume;
 mod receipt_store;
 mod resource_summary;
+mod runtime_identity;
 mod sandbox_bridge;
 mod start_barrier;
 mod telemetry;
@@ -580,7 +581,11 @@ fn execute_create_command(
         coordinator.retire_unmaterialized_incarnation(&request);
         return Ok(inspect_create_failure(coordinator, &storage));
     }
-    coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?;
+    if let epoch_coordinator::ReservedCreate::Rejected =
+        coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?
+    {
+        return Ok(inspect_create_failure(coordinator, &storage));
+    }
     let inspection =
         coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
     if inspection["state"] != "attached"
@@ -1669,12 +1674,17 @@ async fn run_sessions(
                             // A synchronous effect must not publish success while Harness
                             // completion is still crossing the export-before-fence barrier.
                             if let Err(fault) = coordinator.check_member_liveness() {
+                                let reason = if matches!(fault, EpochFault::CreateOutcomeUncertain(_)) {
+                                    executed.as_ref().err().copied().unwrap_or("nanohost epoch member failed")
+                                } else {
+                                    "nanohost epoch member failed"
+                                };
                                 return Err(attach_member_failure(
                                     OuterSessionFailure::terminal(
                                         OuterSessionStage::Execute,
                                         OuterSessionOperation::from(command.kind),
                                         None,
-                                        "nanohost epoch member failed",
+                                        reason,
                                     ),
                                     fault,
                                 ));
@@ -2199,7 +2209,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture;
+                    use crate::openshell_client::tests::create_gateway_fixture_for;
+
+                    const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
+                    const SANDBOX: &str = "nh-asjzlhxwhcrey2dr";
+                    const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
                     use std::task::Poll;
                     use tokio::net::TcpListener;
 
@@ -2240,8 +2254,11 @@ mod tests {
                             &root,
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
-                        let (client, gateway) = create_gateway_fixture(case).await;
-                        let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+                        let (client, gateway) =
+                            create_gateway_fixture_for(case, SANDBOX, Some((INCARNATION, EPOCH))).await;
+                        let (mut coordinator, worktree) =
+                            EpochCoordinator::collection_fixture_for(&root, SANDBOX);
+                        let docker_reads = coordinator.fixture_empty_stop_daemon(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
@@ -2339,7 +2356,8 @@ mod tests {
                                         .find(|entry| entry["kind"] == "sandbox.create")
                                         .unwrap()["command"]
                                         .clone();
-                                    command["sandboxId"] = serde_json::json!("sandbox-one");
+                                    assert_eq!(command["sandboxId"], SANDBOX);
+                                    assert_eq!(command["incarnationId"], INCARNATION);
                                     command["storage"] = serde_json::json!({"storageRef": "storage-one",
                                         "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
                                         "layoutDigest": layout.layout_digest(),
@@ -2360,7 +2378,7 @@ mod tests {
                                 };
                                 let response = http::Response::builder()
                                     .status(if payload.is_some() { 200 } else { 204 })
-                                    .header("x-openkit-origin-physical-epoch", "a".repeat(64))
+                                    .header("x-openkit-origin-physical-epoch", EPOCH)
                                     .header(
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
@@ -2453,7 +2471,7 @@ mod tests {
                                 .collect();
                             assert_eq!(reports.len(), 1);
                             assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
-                            assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
+                            assert_eq!(reports[0]["fields"]["sandbox"], SANDBOX);
                             assert_eq!(reports[0]["fields"]["attempt"], *observed_key.lock().unwrap());
                             assert_eq!(
                                 reports[0]["fields"]["certainty_loss"],
@@ -2472,26 +2490,14 @@ mod tests {
                                 .count(),
                             1
                         );
-                        let deletes: Vec<_> = calls
-                            .iter()
-                            .filter(|(method, _)| method == "DeleteSandbox")
-                            .collect();
-                        assert_eq!(
-                            deletes.len(),
-                            usize::from(
-                                clean
-                                    || matches!(
-                                        case,
-                                        "delete-unproved" | "absence-error" | "delete-not-found-unproved"
-                                    )
-                            )
+                        let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+                        assert!(
+                            !methods.contains(&"DeleteSandbox"),
+                            "{case}: Create recovery must use the exact Stop owner"
                         );
-                        if let Some((_, request)) = deletes.first() {
-                            let name = b"sandbox-one";
-                            let mut exact = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
-                            exact.extend_from_slice(name);
-                            exact.extend_from_slice(b"\x12\x09\x0a\x07default");
-                            assert_eq!(*request, exact, "delete must use the exact expected name in the default workspace");
+                        if clean {
+                            assert_eq!(methods, ["CreateSandbox", "ListSandboxes"], "{case}");
+                            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 2);
                         }
                         drop(calls);
                         std::fs::remove_dir_all(&root).unwrap();
@@ -2593,7 +2599,10 @@ mod tests {
                     };
                     let response = http::Response::builder()
                         .status(if payload.is_some() { 200 } else { 204 })
-                        .header("x-openkit-origin-physical-epoch", "a".repeat(64))
+                        .header(
+                            "x-openkit-origin-physical-epoch",
+                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
+                        )
                         .header(
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),

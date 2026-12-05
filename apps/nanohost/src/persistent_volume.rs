@@ -3497,12 +3497,15 @@ pub(crate) mod tests {
         let root = temporary_root();
         let mut store = test_store(&root);
         let (_, volume) = stored_association(&store, "storage-one", "sandbox-one", 3);
-        fs::create_dir(store.association_path("unrelated-corrupt")).unwrap();
+        let corrupt = store.association_path("unrelated-corrupt");
+        fs::create_dir(&corrupt).unwrap();
         fs::write(volume.join("retained.txt"), b"retained work").unwrap();
 
-        store
-            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(None))
-            .unwrap();
+        let proof = crate::epoch_coordinator::WriterAbsenceProof::fixture(None);
+        assert!(store.release_writer(&proof).is_err());
+        assert_eq!(store.inspect("storage-one", 3)["state"], "attached");
+        fs::remove_dir(&corrupt).unwrap();
+        store.release_writer(&proof).unwrap();
 
         assert_eq!(store.inspect("storage-one", 3)["state"], "available");
         assert_eq!(
@@ -3620,10 +3623,18 @@ pub(crate) mod tests {
         stored_association(&store, "storage-one", "sandbox-one", 3);
         fs::create_dir(store.association_path("unrelated-corrupt")).unwrap();
 
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-one".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 3,
+            layout_digest: stored_layout().layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-one-volume".into(),
+            }],
+        };
         store
-            .release_writer(&crate::epoch_coordinator::WriterAbsenceProof::fixture(
-                Some("sandbox-one"),
-            ))
+            .detach_stopped_writer("sandbox-one", &request)
             .unwrap();
 
         assert_eq!(store.inspect("storage-one", 3)["state"], "available");
