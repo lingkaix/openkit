@@ -517,6 +517,7 @@ import { ControlRecoveryTargetRegistrationRefusalSchema } from './workspace-reco
 import {
   applyControlRecoveryTargetPreparation,
   applyControlRecoveryTargetRegistration,
+  applyWorkspaceRestorePublicationInDb,
   prepareControlRecoveryTargetPreparation,
 } from './workspace-recovery-target-native.js';
 import {
@@ -5300,6 +5301,10 @@ function flush(owner: OwnedDatabase): void {
           } else if (request.operation === 'runtime-policy-publication') {
             throw new ControlProductPreconditionError(); // A publication barrier never joins an SQL batch.
           } else {
+            if (request.workspaceRestore) {
+              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+              applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);
+            }
             const results = apply(sqlite, request.statements);
             outcome = {
               version: CONTROL_WORKER_VERSION,

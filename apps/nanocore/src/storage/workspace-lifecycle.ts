@@ -212,17 +212,37 @@ export async function commitWorkspaceLifecycle(
     (edgeId === 'W3' && fact.generation !== null)
   )
     throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
-  if (edgeId === 'W1' && (!options.receipt || options.generation !== (fact.generation ?? 0) + 1))
+  if (
+    edgeId === 'W1' &&
+    (!options.receipt || fact.generation === null || options.generation !== fact.generation + 1)
+  )
     throw workspaceLifecycleConflict('Workspace restore generation changed.');
   if (edgeId === 'W6' && fact.deleteAfter)
     throw workspaceLifecycleConflict('Workspace has a pending archive and delete.');
   const deleteAfter =
     options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
   const now = new Date().toISOString();
-  const posting = client.bindWorkspaceLifecycleWrite(database, workspaceId, freeze, () => {
-    options.currentAuthority?.();
-    if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
-  });
+  const workspaceRestore =
+    edgeId === 'W1' && options.receipt && fact.generation !== null
+      ? {
+          workspaceId,
+          requestId: options.receipt.requestId,
+          ownerId: fact.ownerId,
+          actorId: options.actor?.userId ?? null,
+          revision: fact.revision,
+          generation: fact.generation,
+        }
+      : undefined;
+  const posting = client.bindWorkspaceLifecycleWrite(
+    database,
+    workspaceId,
+    freeze,
+    () => {
+      options.currentAuthority?.();
+      if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
+    },
+    workspaceRestore
+  );
   await client.write(
     database,
     [
