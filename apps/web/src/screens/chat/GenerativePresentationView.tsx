@@ -8,14 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
-import {
-  Card,
-  InlineAlert,
-  ItemCard,
-  isObservedAccessDenied,
-  ObservedState,
-  useObservedQuery,
-} from '../../primitives';
+import { Card, InlineAlert, ItemCard, ObservedState, useObservedQuery } from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import type { ThreadItem } from './data';
 
@@ -46,7 +39,6 @@ export function GenerativePresentationView({
   const presentationKey = ['generative-presentation', itemWorkspaceId, item.presentationId];
   const [refreshed, setRefreshed] = useState(false);
   const [refreshError, setRefreshError] = useState<Error | null>(null);
-  const [submitDenial, setSubmitDenial] = useState<Error | null>(null);
   const query = useObservedQuery(
     {
       queryKey: presentationKey,
@@ -59,9 +51,10 @@ export function GenerativePresentationView({
       retry: false,
     },
     {
+      scope: { kind: 'workspace', workspaceId: itemWorkspaceId ?? undefined },
       staleAfterMs: 60_000,
       observedAt: (presentation) => presentation.observedAt,
-      externalError: submitDenial ?? refreshError,
+      externalError: refreshError,
     }
   );
   const [conflict, setConflict] = useState<string | null>(null);
@@ -73,21 +66,28 @@ export function GenerativePresentationView({
   const historical = !refreshed;
 
   const refresh = useMutation({
-    mutationFn: async (event: { name: string; surfaceId: string; sourceComponentId: string }) =>
+    mutationFn: async ({
+      event,
+    }: {
+      event: { name: string; surfaceId: string; sourceComponentId: string };
+      presentationSnapshot: NonNullable<typeof presentation>;
+    }) =>
       client.operations['generative-ui.refresh']({
         workspaceId: workspaceIdForOwner(item.owner),
         presentationId: item.presentationId,
         version: 'v0.9',
         action: { ...event, timestamp: new Date().toISOString() },
       }),
-    onSuccess: (result) => {
-      draft.current = readDraft(surface, messages);
+    onSuccess: (result, submitted) => {
+      const snapshot = submitted.presentationSnapshot;
+      draft.current = readDraft(surface, snapshot.messages);
       setRefreshError(null);
       setRefreshed(true);
-      if (presentation) {
+      // A pending Save owns the next committed revision; a clear or replacement ends this writer.
+      if (!submit.isPending && queryClient.getQueryData(presentationKey) === snapshot) {
         queryClient.setQueryData(presentationKey, {
-          ...presentation,
-          messages: [...messages.slice(0, 2), ...result.messages],
+          ...snapshot,
+          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
           observedAt: result.observedAt,
         });
       }
@@ -99,11 +99,16 @@ export function GenerativePresentationView({
     },
   });
   const submit = useMutation({
-    mutationFn: async (event: {
-      name: string;
-      surfaceId: string;
-      sourceComponentId: string;
-      context: Record<string, unknown>;
+    mutationFn: async ({
+      event,
+    }: {
+      event: {
+        name: string;
+        surfaceId: string;
+        sourceComponentId: string;
+        context: Record<string, unknown>;
+      };
+      presentationSnapshot: NonNullable<typeof presentation>;
     }) => {
       submitRequestId.current ??= createRequestId();
       return client.operations['generative-ui.action']({
@@ -121,15 +126,16 @@ export function GenerativePresentationView({
       });
     },
     onSuccess: (result, submitted) => {
-      draft.current = readDraft(surface, messages, submitted.context.values);
+      const snapshot = submitted.presentationSnapshot;
+      draft.current = readDraft(surface, snapshot.messages, submitted.event.context.values);
       setConflict(null);
-      setSubmitDenial(null);
       submitRequestId.current = null;
       setRefreshed(true);
-      if (presentation) {
+      // A command-denial clear or a newer verification ends this older writer's authority.
+      if (queryClient.getQueryData(presentationKey) === snapshot) {
         queryClient.setQueryData(presentationKey, {
-          ...presentation,
-          messages: [...messages.slice(0, 2), ...result.messages],
+          ...snapshot,
+          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
           observedAt: result.observedAt,
         });
       }
@@ -138,9 +144,6 @@ export function GenerativePresentationView({
       if (error instanceof ApiCallError && error.code !== null) {
         submitRequestId.current = null;
       }
-      setSubmitDenial(
-        error instanceof ApiCallError && isObservedAccessDenied(error) ? error : null
-      );
       setConflict(error instanceof Error ? error.message : 'The record could not be updated.');
     },
   });
@@ -159,22 +162,29 @@ export function GenerativePresentationView({
     if (!surfaceId) {
       return;
     }
-    const admitted = presentation?.actions.find((candidate) => candidate.name === action.name);
+    if (!presentation) return;
+    const admitted = presentation.actions.find((candidate) => candidate.name === action.name);
     if (!admitted) {
       return;
     }
     if (admitted.kind === 'refresh') {
-      refresh.mutate({ name: action.name, surfaceId, sourceComponentId });
+      refresh.mutate({
+        event: { name: action.name, surfaceId, sourceComponentId },
+        presentationSnapshot: presentation,
+      });
       return;
     }
     if (submit.isPending) {
       return;
     }
     submit.mutate({
-      name: action.name,
-      surfaceId,
-      sourceComponentId,
-      context: structuredClone(action.context ?? {}),
+      event: {
+        name: action.name,
+        surfaceId,
+        sourceComponentId,
+        context: structuredClone(action.context ?? {}),
+      },
+      presentationSnapshot: presentation,
     });
   };
 

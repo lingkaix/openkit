@@ -742,7 +742,12 @@ export function useThreadDashboards(
         row.poll ?? false
       )
     ),
-    { staleAfterMs: 0 }
+    {
+      staleAfterMs: 0,
+      scope: rows.flatMap((row) =>
+        row.workspaceId ? [{ kind: 'workspace' as const, workspaceId: row.workspaceId }] : []
+      ),
+    }
   );
 }
 

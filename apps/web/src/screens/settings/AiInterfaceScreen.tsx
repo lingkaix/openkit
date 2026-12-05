@@ -107,7 +107,7 @@ export function AiInterfaceScreen() {
       gcTime: 0,
       retry: false,
     },
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const inventoryData = inventory.kind === 'observed' ? inventory.data : undefined;
   const accountLists = useObservedQueries(
@@ -126,7 +126,7 @@ export function AiInterfaceScreen() {
       gcTime: 0,
       retry: false,
     })),
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const listedAccounts = accountLists.flatMap((query) =>
     query.kind === 'observed' ? [query.data] : []
@@ -159,7 +159,7 @@ export function AiInterfaceScreen() {
         refetchOnReconnect: false,
       }))
     ),
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const accounts = quotaQueries.reduce(
     (rows, query) =>
@@ -180,7 +180,7 @@ export function AiInterfaceScreen() {
       gcTime: 0,
       retry: false,
     },
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const diagnosticsData = diagnostics.kind === 'observed' ? diagnostics.data : undefined;
 
@@ -820,7 +820,7 @@ function AccountControls({
       gcTime: 0,
       retry: false,
     },
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const statusData = status.kind === 'observed' ? status.data : undefined;
   const quotaKey = [...settingsKeys.aiInterface, 'quota', providerId, account.accountSlotId];
@@ -832,7 +832,7 @@ function AccountControls({
       retry: false,
       enabled: false,
     },
-    { staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
+    { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
   const quotaData = quotaRead.kind === 'observed' ? quotaRead.data : undefined;
   const quotaAccount = overlayConnectedAppQuota(
@@ -975,6 +975,7 @@ function AccountControls({
       retry: false,
     },
     {
+      scope: { kind: 'server' },
       staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS,
       observedAt: (observation) => observation.observedAt,
     }
@@ -1016,283 +1017,298 @@ function AccountControls({
             />
           </>
         ) : null}
-        <div className="flex min-w-0 w-full flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <p className="text-wrap text-sm font-bold text-fg-strong">{live.displayName}</p>
-            <p className="text-wrap text-xs text-fg-muted">
-              {live.quotaPlanType ?? live.planLabel ?? 'Plan not reported'}
-              {live.quotaBilling?.sharedAllowance === true ? ' · Shared allowance' : ''}
-            </p>
-          </div>
-          <StatusLight tone={disconnected ? 'notice' : statusLabel.tone}>
-            {disconnected ? `${statusLabel.label} · may be stale` : statusLabel.label}
-          </StatusLight>
-        </div>
-        <div className="flex min-w-0 w-full flex-col gap-1">
-          {status.kind === 'observed' ? (
-            <ObservedState
-              observedAt={status.observedAt}
-              retained={status.retained}
-              staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
-            />
-          ) : null}
-        </div>
-        <QuotaStatus
-          account={live}
-          providerId={providerId}
-          retained={quotaRead.kind === 'observed' && quotaRead.retained}
-        />
-        {providerId === 'openai-codex' ? (
-          <CodexSubscriptionControls
-            account={live}
-            client={client}
-            disconnected={disconnected}
-            providerId={providerId}
-            statusKey={statusKey}
-            onAccountSnapshot={(next) => queryClient.setQueryData(statusKey, next)}
-            onAccountsChanged={onAccountsChanged}
-            onQuotaRefresh={() => quota.mutate()}
-            onStatusRefresh={() => void status.refetch()}
-          />
-        ) : null}
-        {live.inferenceObservation?.accessRejected ? (
-          <div className="flex min-w-0 w-full flex-col gap-1">
-            <p className="text-wrap text-sm font-bold text-fg-strong">Inference access rejected</p>
-            <p className="text-wrap text-xs text-fg-muted">
-              Inference was rejected for the current credential. The login may still be refreshable;
-              use Sign in again to recover access.
-            </p>
-            <QuotaInstant
-              label="Inference rejection observed"
-              value={live.inferenceObservation.accessRejected.observedAt}
-            />
-          </div>
-        ) : null}
-        {live.inferenceObservation?.quotaExhausted ? (
-          <div className="flex min-w-0 w-full flex-col gap-1">
-            <p className="text-wrap text-sm font-bold text-fg-strong">Inference quota exhausted</p>
-            <p className="text-wrap text-xs text-fg-muted">
-              Inference reported quota exhaustion. Use Refresh quota to check the live quota
-              posture.
-            </p>
-            <QuotaInstant
-              label="Inference exhaustion observed"
-              value={live.inferenceObservation.quotaExhausted.observedAt}
-            />
-          </div>
-        ) : null}
-        {live.message ? <p className="text-wrap text-xs text-fg-muted">{live.message}</p> : null}
-        {live.status === 'pending' && live.verificationUrl && live.userCode ? (
-          <p className="min-w-0 w-full text-wrap text-xs text-fg">
-            Open{' '}
-            <a
-              className="font-bold text-accent outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-              href={live.verificationUrl}
-              rel="noreferrer"
-              target="_blank"
-            >
-              {live.verificationUrl}
-            </a>{' '}
-            and enter <code>{live.userCode}</code>
-          </p>
-        ) : null}
-        {(quotaRead.kind === 'failed' || quotaRead.kind === 'denied') && !quota.isError ? (
+        {status.kind === 'denied' ? (
           <InlineAlert
-            message={dependencyMessage(quotaRead.error, 'account quota')}
-            onRetry={() => void quotaRead.refetch()}
-          />
-        ) : null}
-        {login.isError ? (
-          <InlineAlert
-            message={dependencyMessage(login.error, "Couldn't start login.")}
-            onRetry={() => login.mutate()}
-          />
-        ) : null}
-        {cancel.isError ? (
-          <InlineAlert
-            message={dependencyMessage(cancel.error, "Couldn't cancel login.")}
-            onRetry={() => cancel.mutate()}
-          />
-        ) : null}
-        {quota.isError ? (
-          <InlineAlert
-            message={dependencyMessage(quota.error, "Couldn't refresh quota.")}
-            onRetry={refresh}
-          />
-        ) : null}
-        {status.kind === 'denied' ||
-        status.kind === 'failed' ||
-        (status.kind === 'observed' && status.retained) ? (
-          <InlineAlert
-            message={dependencyMessage(
-              status.kind === 'denied' || status.kind === 'failed'
-                ? status.error
-                : status.kind === 'observed'
-                  ? status.refreshError
-                  : null,
-              "Couldn't refresh login status."
-            )}
+            message={dependencyMessage(status.error, 'login status')}
             onRetry={() => void status.refetch()}
           />
-        ) : null}
-        <div className="flex min-w-0 w-full flex-wrap gap-2">
-          <Button size="sm" isDisabled={disconnected || quota.isPending} onPress={refresh}>
-            Refresh quota
-          </Button>
-          {live.status === 'pending' ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={disconnected || cancel.isPending || !live.interactionId}
-              onPress={() => cancel.mutate()}
-            >
-              Cancel login
-            </Button>
-          ) : rejectedLogin ||
-            live.status === 'logged_out' ||
-            live.status === 'error' ||
-            live.status === 'unavailable' ? (
-            <Button
-              size="sm"
-              isDisabled={disconnected || login.isPending}
-              onPress={() => login.mutate()}
-            >
-              {rejectedLogin ? 'Sign in again' : 'Start login'}
-            </Button>
-          ) : null}
-        </div>
-        {providerId === 'xai' ? (
-          <details
-            className="min-w-0 w-full border-t border-border pt-3"
-            onToggle={(event) => {
-              setCostsOpen(event.currentTarget.open);
-            }}
-          >
-            <summary className="cursor-pointer text-sm font-medium text-fg">
-              Balance and costs
-            </summary>
-            <div className="mt-3 flex min-w-0 w-full flex-col gap-2">
-              <BillingAmount label="Prepaid" cents={live.quotaBilling?.prepaidBalanceCents} />
-              <BillingAmount label="Extra spend" cents={live.quotaBilling?.onDemandUsedCents} />
-              <BillingAmount label="Spend cap" cents={live.quotaBilling?.onDemandCapCents} />
-              {autoTopup.isFetching ? (
-                <p className="text-xs text-fg-muted">Checking auto top-up…</p>
-              ) : null}
-              {autoTopupError ? (
-                <InlineAlert
-                  message={
-                    autoTopup.kind === 'denied'
-                      ? dependencyMessage(autoTopup.error, 'auto top-up')
-                      : 'Auto top-up query failed.'
-                  }
-                  onRetry={() => void autoTopup.refetch()}
+        ) : (
+          <>
+            <div className="flex min-w-0 w-full flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-wrap text-sm font-bold text-fg-strong">{live.displayName}</p>
+                <p className="text-wrap text-xs text-fg-muted">
+                  {live.quotaPlanType ?? live.planLabel ?? 'Plan not reported'}
+                  {live.quotaBilling?.sharedAllowance === true ? ' · Shared allowance' : ''}
+                </p>
+              </div>
+              <StatusLight tone={disconnected ? 'notice' : statusLabel.tone}>
+                {disconnected ? `${statusLabel.label} · may be stale` : statusLabel.label}
+              </StatusLight>
+            </div>
+            <div className="flex min-w-0 w-full flex-col gap-1">
+              {status.kind === 'observed' ? (
+                <ObservedState
+                  observedAt={status.observedAt}
+                  retained={status.retained}
+                  staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
                 />
               ) : null}
-              {shownAutoTopup ? (
-                <>
-                  <p className="text-xs text-fg">
-                    Auto top-up{' '}
-                    {rule?.enabled === true
-                      ? 'enabled'
-                      : rule?.enabled === false
-                        ? 'disabled'
-                        : 'not reported'}
-                  </p>
-                  {rule?.thresholdCents !== undefined ? (
-                    <BillingAmount label="Top-up threshold" cents={rule.thresholdCents} />
-                  ) : null}
-                  {rule?.amountCents !== undefined ? (
-                    <BillingAmount label="Top-up amount" cents={rule.amountCents} />
-                  ) : null}
-                  {rule?.monthlyCapCents !== undefined ? (
-                    <BillingAmount label="Monthly top-up cap" cents={rule.monthlyCapCents} />
-                  ) : null}
-                  <ObservedState
-                    observedAt={shownAutoTopup.observedAt}
-                    retained={autoTopup.kind === 'observed' && autoTopup.retained}
-                    staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
-                    label="Auto top-up checked"
-                  />
-                </>
-              ) : null}
             </div>
-          </details>
-        ) : null}
-        <details className="min-w-0 w-full border-t border-border pt-3">
-          <summary className="cursor-pointer text-sm font-medium text-fg">Account settings</summary>
-          <div className="mt-3 flex min-w-0 w-full flex-col gap-3">
-            <p className="text-wrap text-xs text-fg-muted">
-              Slot {live.accountSlotId} · {live.boundProviderCount} provider bindings
-            </p>
-            {live.accountLabel ? (
-              <p className="text-wrap text-xs text-fg-muted">{live.accountLabel}</p>
+            <QuotaStatus
+              account={live}
+              providerId={providerId}
+              retained={quotaRead.kind === 'observed' && quotaRead.retained}
+            />
+            {providerId === 'openai-codex' ? (
+              <CodexSubscriptionControls
+                account={live}
+                client={client}
+                disconnected={disconnected}
+                providerId={providerId}
+                statusKey={statusKey}
+                onAccountSnapshot={(next) => queryClient.setQueryData(statusKey, next)}
+                onAccountsChanged={onAccountsChanged}
+                onQuotaRefresh={() => quota.mutate()}
+                onStatusRefresh={() => void status.refetch()}
+              />
             ) : null}
-            {live.quotaSubscriptionActive !== null ? (
-              <p className="text-xs text-fg-muted">
-                Build subscription eligibility:{' '}
-                {live.quotaSubscriptionActive ? 'eligible' : 'not eligible'}
+            {live.inferenceObservation?.accessRejected ? (
+              <div className="flex min-w-0 w-full flex-col gap-1">
+                <p className="text-wrap text-sm font-bold text-fg-strong">
+                  Inference access rejected
+                </p>
+                <p className="text-wrap text-xs text-fg-muted">
+                  Inference was rejected for the current credential. The login may still be
+                  refreshable; use Sign in again to recover access.
+                </p>
+                <QuotaInstant
+                  label="Inference rejection observed"
+                  value={live.inferenceObservation.accessRejected.observedAt}
+                />
+              </div>
+            ) : null}
+            {live.inferenceObservation?.quotaExhausted ? (
+              <div className="flex min-w-0 w-full flex-col gap-1">
+                <p className="text-wrap text-sm font-bold text-fg-strong">
+                  Inference quota exhausted
+                </p>
+                <p className="text-wrap text-xs text-fg-muted">
+                  Inference reported quota exhaustion. Use Refresh quota to check the live quota
+                  posture.
+                </p>
+                <QuotaInstant
+                  label="Inference exhaustion observed"
+                  value={live.inferenceObservation.quotaExhausted.observedAt}
+                />
+              </div>
+            ) : null}
+            {live.message ? (
+              <p className="text-wrap text-xs text-fg-muted">{live.message}</p>
+            ) : null}
+            {live.status === 'pending' && live.verificationUrl && live.userCode ? (
+              <p className="min-w-0 w-full text-wrap text-xs text-fg">
+                Open{' '}
+                <a
+                  className="font-bold text-accent outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                  href={live.verificationUrl}
+                  rel="noreferrer"
+                  target="_blank"
+                >
+                  {live.verificationUrl}
+                </a>{' '}
+                and enter <code>{live.userCode}</code>
               </p>
             ) : null}
-            {live.quotaAccountObservedAt ? (
-              <QuotaInstant label="Account checked" value={live.quotaAccountObservedAt} />
-            ) : null}
-            <TextField
-              className="min-w-0 w-full"
-              label="Account display name"
-              value={displayName}
-              onChange={setDisplayName}
-              isDisabled={disconnected}
-            />
-            {rename.isError ? (
+            {(quotaRead.kind === 'failed' || quotaRead.kind === 'denied') && !quota.isError ? (
               <InlineAlert
-                message={dependencyMessage(rename.error, "Couldn't rename this account.")}
-                onRetry={() => rename.mutate()}
+                message={dependencyMessage(quotaRead.error, 'account quota')}
+                onRetry={() => void quotaRead.refetch()}
               />
             ) : null}
-            {remove.isError ? (
+            {login.isError ? (
               <InlineAlert
-                message={dependencyMessage(remove.error, "Couldn't delete this account.")}
-                onRetry={() => remove.mutate()}
+                message={dependencyMessage(login.error, "Couldn't start login.")}
+                onRetry={() => login.mutate()}
               />
             ) : null}
-            {logout.isError ? (
+            {cancel.isError ? (
               <InlineAlert
-                message={dependencyMessage(logout.error, "Couldn't log out this account.")}
-                onRetry={() => logout.mutate()}
+                message={dependencyMessage(cancel.error, "Couldn't cancel login.")}
+                onRetry={() => cancel.mutate()}
+              />
+            ) : null}
+            {quota.isError ? (
+              <InlineAlert
+                message={dependencyMessage(quota.error, "Couldn't refresh quota.")}
+                onRetry={refresh}
+              />
+            ) : null}
+            {status.kind === 'failed' || (status.kind === 'observed' && status.retained) ? (
+              <InlineAlert
+                message={dependencyMessage(
+                  status.kind === 'failed'
+                    ? status.error
+                    : status.kind === 'observed'
+                      ? status.refreshError
+                      : null,
+                  "Couldn't refresh login status."
+                )}
+                onRetry={() => void status.refetch()}
               />
             ) : null}
             <div className="flex min-w-0 w-full flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={disconnected || rename.isPending || !displayName.trim()}
-                onPress={() => rename.mutate()}
-              >
-                Rename account
+              <Button size="sm" isDisabled={disconnected || quota.isPending} onPress={refresh}>
+                Refresh quota
               </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={disconnected || logout.isPending}
-                onPress={() => logout.mutate()}
-              >
-                Log out
-              </Button>
-              <Button
-                size="sm"
-                variant="negative"
-                fillStyle="outline"
-                isDisabled={disconnected || remove.isPending}
-                onPress={() => {
-                  if (!window.confirm('Delete this account slot?')) return;
-                  remove.mutate();
+              {live.status === 'pending' ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={disconnected || cancel.isPending || !live.interactionId}
+                  onPress={() => cancel.mutate()}
+                >
+                  Cancel login
+                </Button>
+              ) : rejectedLogin ||
+                live.status === 'logged_out' ||
+                live.status === 'error' ||
+                live.status === 'unavailable' ? (
+                <Button
+                  size="sm"
+                  isDisabled={disconnected || login.isPending}
+                  onPress={() => login.mutate()}
+                >
+                  {rejectedLogin ? 'Sign in again' : 'Start login'}
+                </Button>
+              ) : null}
+            </div>
+            {providerId === 'xai' ? (
+              <details
+                className="min-w-0 w-full border-t border-border pt-3"
+                onToggle={(event) => {
+                  setCostsOpen(event.currentTarget.open);
                 }}
               >
-                Remove account
-              </Button>
-            </div>
-          </div>
-        </details>
+                <summary className="cursor-pointer text-sm font-medium text-fg">
+                  Balance and costs
+                </summary>
+                <div className="mt-3 flex min-w-0 w-full flex-col gap-2">
+                  <BillingAmount label="Prepaid" cents={live.quotaBilling?.prepaidBalanceCents} />
+                  <BillingAmount label="Extra spend" cents={live.quotaBilling?.onDemandUsedCents} />
+                  <BillingAmount label="Spend cap" cents={live.quotaBilling?.onDemandCapCents} />
+                  {autoTopup.isFetching ? (
+                    <p className="text-xs text-fg-muted">Checking auto top-up…</p>
+                  ) : null}
+                  {autoTopupError ? (
+                    <InlineAlert
+                      message={
+                        autoTopup.kind === 'denied'
+                          ? dependencyMessage(autoTopup.error, 'auto top-up')
+                          : 'Auto top-up query failed.'
+                      }
+                      onRetry={() => void autoTopup.refetch()}
+                    />
+                  ) : null}
+                  {shownAutoTopup ? (
+                    <>
+                      <p className="text-xs text-fg">
+                        Auto top-up{' '}
+                        {rule?.enabled === true
+                          ? 'enabled'
+                          : rule?.enabled === false
+                            ? 'disabled'
+                            : 'not reported'}
+                      </p>
+                      {rule?.thresholdCents !== undefined ? (
+                        <BillingAmount label="Top-up threshold" cents={rule.thresholdCents} />
+                      ) : null}
+                      {rule?.amountCents !== undefined ? (
+                        <BillingAmount label="Top-up amount" cents={rule.amountCents} />
+                      ) : null}
+                      {rule?.monthlyCapCents !== undefined ? (
+                        <BillingAmount label="Monthly top-up cap" cents={rule.monthlyCapCents} />
+                      ) : null}
+                      <ObservedState
+                        observedAt={shownAutoTopup.observedAt}
+                        retained={autoTopup.kind === 'observed' && autoTopup.retained}
+                        staleAfterMs={PROVIDER_OBSERVATION_STALE_AFTER_MS}
+                        label="Auto top-up checked"
+                      />
+                    </>
+                  ) : null}
+                </div>
+              </details>
+            ) : null}
+            <details className="min-w-0 w-full border-t border-border pt-3">
+              <summary className="cursor-pointer text-sm font-medium text-fg">
+                Account settings
+              </summary>
+              <div className="mt-3 flex min-w-0 w-full flex-col gap-3">
+                <p className="text-wrap text-xs text-fg-muted">
+                  Slot {live.accountSlotId} · {live.boundProviderCount} provider bindings
+                </p>
+                {live.accountLabel ? (
+                  <p className="text-wrap text-xs text-fg-muted">{live.accountLabel}</p>
+                ) : null}
+                {live.quotaSubscriptionActive !== null ? (
+                  <p className="text-xs text-fg-muted">
+                    Build subscription eligibility:{' '}
+                    {live.quotaSubscriptionActive ? 'eligible' : 'not eligible'}
+                  </p>
+                ) : null}
+                {live.quotaAccountObservedAt ? (
+                  <QuotaInstant label="Account checked" value={live.quotaAccountObservedAt} />
+                ) : null}
+                <TextField
+                  className="min-w-0 w-full"
+                  label="Account display name"
+                  value={displayName}
+                  onChange={setDisplayName}
+                  isDisabled={disconnected}
+                />
+                {rename.isError ? (
+                  <InlineAlert
+                    message={dependencyMessage(rename.error, "Couldn't rename this account.")}
+                    onRetry={() => rename.mutate()}
+                  />
+                ) : null}
+                {remove.isError ? (
+                  <InlineAlert
+                    message={dependencyMessage(remove.error, "Couldn't delete this account.")}
+                    onRetry={() => remove.mutate()}
+                  />
+                ) : null}
+                {logout.isError ? (
+                  <InlineAlert
+                    message={dependencyMessage(logout.error, "Couldn't log out this account.")}
+                    onRetry={() => logout.mutate()}
+                  />
+                ) : null}
+                <div className="flex min-w-0 w-full flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={disconnected || rename.isPending || !displayName.trim()}
+                    onPress={() => rename.mutate()}
+                  >
+                    Rename account
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={disconnected || logout.isPending}
+                    onPress={() => logout.mutate()}
+                  >
+                    Log out
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="negative"
+                    fillStyle="outline"
+                    isDisabled={disconnected || remove.isPending}
+                    onPress={() => {
+                      if (!window.confirm('Delete this account slot?')) return;
+                      remove.mutate();
+                    }}
+                  >
+                    Remove account
+                  </Button>
+                </div>
+              </div>
+            </details>
+          </>
+        )}
       </section>
     </Card>
   );

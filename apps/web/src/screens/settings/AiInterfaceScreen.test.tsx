@@ -872,6 +872,52 @@ describe('Gateway deployment-admin workflow', () => {
     }
   );
 
+  it.each([401, 403])(
+    'withholds account slot evidence when the initial login-status read returns HTTP %s',
+    async (status) => {
+      renderScreen(
+        makeClient({
+          operations: {
+            'provider-subscription.account-status': vi
+              .fn()
+              .mockRejectedValue(new ApiCallError(status, 'private-status-denial')),
+          },
+        })
+      );
+      const codex = await screen.findByRole('region', { name: 'OpenAI Codex' });
+      expect(await within(codex).findByText(/Access denied: login status/)).toBeInTheDocument();
+      expect(within(codex).queryByText('Codex primary')).not.toBeInTheDocument();
+      expect(within(codex).queryByText('Account settings')).not.toBeInTheDocument();
+      expect(within(codex).queryByRole('button', { name: 'Start login' })).not.toBeInTheDocument();
+      expect(within(codex).queryByText('Fresh')).not.toBeInTheDocument();
+      expect(within(codex).queryByText('Retained')).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-status-denial/)).not.toBeInTheDocument();
+    }
+  );
+
+  it.each([401, 403])(
+    'closes account controls when a pending-login status read returns HTTP %s',
+    async (status) => {
+      const user = userEvent.setup();
+      const getAccountStatus = vi
+        .fn()
+        .mockResolvedValueOnce(CODEX_ACCOUNT)
+        .mockRejectedValueOnce(new ApiCallError(status, 'private-status-denial'))
+        .mockResolvedValue(CODEX_ACCOUNT);
+      const client = makeClient({
+        operations: { 'provider-subscription.account-status': getAccountStatus },
+      });
+      renderScreen(client);
+      const card = await screen.findByRole('region', { name: 'OpenAI Codex' });
+      await user.click(within(card).getByRole('button', { name: 'Start login' }));
+      expect(await screen.findByText('Access denied')).toBeInTheDocument();
+      expect(getAccountStatus).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('region', { name: 'OpenAI Codex' })).not.toBeInTheDocument();
+      expect(screen.queryByText('Account settings')).not.toBeInTheDocument();
+      expect(screen.queryByText(/private-status-denial/)).not.toBeInTheDocument();
+    }
+  );
+
   it('shows access denied with retry and never asks for a server-admin token', async () => {
     const user = userEvent.setup();
     const listProviders = vi.fn().mockRejectedValue(
@@ -1158,6 +1204,7 @@ describe('Gateway deployment-admin workflow', () => {
     vi.mocked(client.operations['local-ai.enable']).mockRejectedValueOnce(
       new ApiCallError(403, 'denied')
     );
+    localStatus.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
     await user.click(within(card).getByRole('switch', { name: 'I accept the model license' }));
     await user.click(within(card).getByRole('button', { name: 'Enable local speech' }));
     await waitFor(() => expect(card.querySelector('time')).not.toBeInTheDocument());
@@ -1199,6 +1246,9 @@ describe('Gateway deployment-admin workflow', () => {
     const card = screen.getByText('Local Small LLM').parentElement as HTMLElement;
     expect(await within(card).findByText(/ready/)).toBeInTheDocument();
     expect(within(card).getByText('Fresh')).toBeInTheDocument();
+    vi.mocked(client.operations['local-ai.status']).mockRejectedValueOnce(
+      new ApiCallError(403, 'private llm denial')
+    );
     await user.click(within(card).getByRole('button', { name: 'Disable local LLM' }));
     await waitFor(() => expect(card.querySelector('time')).not.toBeInTheDocument());
     expect(within(card).queryByText(/ready/)).not.toBeInTheDocument();
@@ -2206,8 +2256,11 @@ describe('Gateway dependency and routing completion', () => {
     await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(await screen.findByText(/Login observation: Access denied/)).toBeInTheDocument();
+    const guided = document.getElementById('guided-subscription-setup') as HTMLElement;
     for (const step of ['Slot creation', 'Profile creation', 'Device login'])
-      expect(screen.getByText(`${step}: completed`)).toBeInTheDocument();
+      expect(within(guided).getByText(`${step}: completed`)).toBeInTheDocument();
+    expect(within(guided).queryByText('Fresh')).not.toBeInTheDocument();
+    expect(within(guided).queryByText('Retained')).not.toBeInTheDocument();
     status.mockResolvedValue({ ...PENDING_ACCOUNT, accountSlotId: 'secondary' });
     await user.click(screen.getByRole('button', { name: 'Retry login observation' }));
     expect(await screen.findByText('Login observation: completed')).toBeInTheDocument();
@@ -2360,8 +2413,12 @@ describe('Round 2 Gateway dependency recovery', () => {
             )
           : await screen.findByText('Access denied');
       await waitFor(() => expect(createFile).toHaveBeenCalledTimes(1));
-      expect(screen.getByText('Slot creation: completed')).toBeInTheDocument();
-      expect(screen.getByText(/Profile creation: Access denied/)).toBeInTheDocument();
+      const guided = document.getElementById('guided-subscription-setup') as HTMLElement;
+      expect(within(guided).getByText('Slot creation: completed')).toBeInTheDocument();
+      expect(within(guided).getByText(/Profile creation: Access denied/)).toBeInTheDocument();
+      expect(within(guided).queryByText('Device login: completed')).not.toBeInTheDocument();
+      expect(within(guided).queryByText('Fresh')).not.toBeInTheDocument();
+      expect(within(guided).queryByText('Retained')).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeDisabled();
       getDiagnostics.mockResolvedValue(GATEWAY_DIAGNOSTICS);
       listAccounts.mockImplementation(

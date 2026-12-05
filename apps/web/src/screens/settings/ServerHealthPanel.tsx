@@ -125,7 +125,10 @@ export function ServerHealthPanel() {
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
     },
-    { staleAfterMs: SERVER_HEALTH_STALE_AFTER_MS }
+    {
+      scope: { kind: 'server' },
+      staleAfterMs: SERVER_HEALTH_STALE_AFTER_MS,
+    }
   );
   const current =
     health.kind === 'observed' && (health.isFetchedAfterMount || !health.isFetching)

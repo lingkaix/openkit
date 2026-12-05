@@ -521,7 +521,11 @@ function WorkerEnvironmentSection({
       enabled: Boolean(workspaceId && inspectedStorageRef),
       retry: false,
     },
-    { staleAfterMs: 5 * 60_000 }
+    {
+      // The row joins host-owned environment state with the selected Workspace association.
+      scope: [{ kind: 'server' }, { kind: 'workspace', workspaceId: workspaceId ?? undefined }],
+      staleAfterMs: 5 * 60_000,
+    }
   );
   const statusRetained = status.kind === 'observed' && status.retained;
   const shownStatus = status.kind === 'observed' ? status.data : undefined;
