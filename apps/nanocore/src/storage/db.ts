@@ -25,6 +25,7 @@ import {
   ownMainScopeReadHandle,
 } from './control-store-product-records.js';
 import {
+  bindWorkspaceGenerationReader,
   coreDbPath,
   type DataRootLayoutMarker,
   ensureLayout,
@@ -463,6 +464,8 @@ export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: stri
     core.sqlite.close();
   }
 }
+
+bindWorkspaceGenerationReader(readWorkspaceLifecycleAtRoot);
 
 /**
  * Opens the boot or explicit setup Core writer; serving reads use openCoreReadDb.

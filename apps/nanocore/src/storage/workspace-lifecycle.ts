@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
 import { lstat, open, readdir, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { copyVerifiedFile, syncCanonicalDirectory } from '@openkit/storage';
+import {
+  copyVerifiedFile,
+  removeIdentifiedCanonicalEntry,
+  syncCanonicalDirectory,
+} from '@openkit/storage';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -14,13 +17,12 @@ import {
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
 import type { FsStore } from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   createWorkspaceDeletionClosure,
   listWorkspaceDeletionHoldRecordIds,
   prepareWorkspaceDeletionTerminalAudit,
 } from '../workspace-deletion-evidence.js';
-import type { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   prepareWorkspaceGoalStops,
   prepareWorkspacePendingStops,
@@ -41,6 +43,7 @@ import {
   captureArchivedWorkspaceForDeletion,
   readBlockers,
   WORKSPACE_BACKUP_POLICY,
+  type WorkspaceBackupCreateInput,
 } from './workspace-backup.js';
 import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-file-records.js';
 
@@ -66,7 +69,10 @@ interface LifecycleOwner {
   store?: FsStore;
   interruptTurn?: (turnId: string) => Promise<void>;
   deletion?:
-    | { admission: FileStorageAdmission; release: { version: string; buildId: string } }
+    | {
+        admission: WorkspaceBackupCreateInput['admission'];
+        release: { version: string; buildId: string };
+      }
     | undefined;
 }
 
@@ -98,7 +104,11 @@ function admitWorkspaceLifecycle(
     !authorization ||
     (!authorization.isOwner && !isCurrentDeploymentAdministrator(coreDb, actor))
   )
-    throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+    throw new OperationError(
+      WORKSPACE_ACCESS_DENIED.code,
+      WORKSPACE_ACCESS_DENIED.message,
+      WORKSPACE_ACCESS_DENIED.status
+    );
   if (!destructive) return;
   const fact = current(owner);
   const db = openRetention();
@@ -479,29 +489,6 @@ async function statIfPresent(path: string) {
   }
 }
 
-/** Removes a verified leaf from its already opened parent without following a substituted path. */
-async function removeRetiredLeaf(
-  entry: { path: string; directory: boolean; identity: string },
-  expectedParent: string
-): Promise<void> {
-  const parentPath = dirname(entry.path);
-  const parent = await open(parentPath, constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    const stat = await parent.stat();
-    const pinned = `/proc/self/fd/${parent.fd}`;
-    if (`${stat.dev}:${stat.ino}` !== expectedParent || (await realpath(pinned)) !== parentPath)
-      throw workspaceLifecycleConflict('Workspace removal parent identity changed.');
-    const path = join(pinned, basename(entry.path));
-    const child = await lstat(path);
-    if (`${child.dev}:${child.ino}` !== entry.identity || child.isDirectory() !== entry.directory)
-      throw workspaceLifecycleConflict('Workspace removal entry identity changed.');
-    if (entry.directory) await rmdir(path);
-    else await unlink(path);
-  } finally {
-    await parent.close();
-  }
-}
-
 /** Checks canonical ancestors and mount boundaries and returns only the verified removal inventory. */
 async function inspectRetiredWorkspace(
   dataRoot: string,
@@ -713,7 +700,7 @@ export async function reapDeletedWorkspace(
     for (const entry of location.census) {
       const parent = identities.get(dirname(entry.path));
       if (!parent) return false;
-      await removeRetiredLeaf(entry, parent);
+      await removeIdentifiedCanonicalEntry(entry, parent);
     }
     syncCanonicalDirectory(
       dirname(dirname(dirname(workspaceDbPath(coreDb.dataRoot, workspaceId))))
