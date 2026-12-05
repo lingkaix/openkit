@@ -15,7 +15,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { PROTOCOL_VERSION } from '@openkit/protocol';
 import { ApiCallError } from './errors.js';
-import type { ClientTransport } from './transport.js';
+import type { ClientRequestOptions, ClientTransport } from './transport.js';
 
 /** Knowledge Manager answer request input. */
 export type KnowledgeManagerAnswerInput = KnowledgeManagerAnswerRequest;
@@ -68,17 +68,20 @@ export interface AppApiClient {
   /** Downloads one verified Workspace export as a raw archive stream. */
   downloadWorkspaceExportArchive(
     workspaceId: string,
-    exportId: string
+    exportId: string,
+    options?: ClientRequestOptions
   ): Promise<ReadableStream<Uint8Array>>;
 }
 
 /** Creates the NanoCore App API client. */
 export function createAppApiClient(transport: ClientTransport): AppApiClient {
   return {
-    downloadWorkspaceExportArchive: (workspaceId, exportId) =>
+    downloadWorkspaceExportArchive: (workspaceId, exportId, options) =>
       transport.getStream(
         `/api/app/workspaces/${workspaceId}/exports/${exportId}/archive`,
-        'application/vnd.openkit.workspace-export+tar.zstd'
+        'application/vnd.openkit.workspace-export+tar.zstd',
+        undefined,
+        options
       ),
   };
 }

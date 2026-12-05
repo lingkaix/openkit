@@ -300,7 +300,6 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
-  readAdmittedNanoHostAttempt,
 } from './storage/control-store-worker-client.js';
 import {
   captureSecurityCanaryAuditObservation,
@@ -320,6 +319,10 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
+import {
+  readAdmittedNanoHostAttempt,
+  readNanoHostTerminalPhysicalCleanup,
+} from './storage/nanohost-recovery-native.js';
 import type { AdmittedNanoHostTransportStorage } from './storage/nanohost-transport-owner.js';
 import {
   resolveAdmittedNanoHostFinalBinding,
@@ -886,6 +889,7 @@ export async function prepareNanoHostOwner(
         inspect: inspectCoreNanoHostTerminalRelease,
         inspectRecovery: inspectCoreNanoHostRecoveryRelease,
         projectStep: nanoHostTerminalReleaseWorkspaceStep,
+        readPhysicalCleanup: readNanoHostTerminalPhysicalCleanup,
       },
       getWorkerBackendSession,
       hasQueuedNanoHostHarnessOperation,

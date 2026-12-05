@@ -40,12 +40,20 @@ async function selectWorkspace(page: Page, workspaceName: string) {
 
 async function openNewTask(page: Page) {
   // B2: on a phone, New Task lives in the More drawer's Workspace group ⋯ menu.
-  await page
-    .getByRole('navigation', { name: 'Sections' })
-    .getByRole('button', { name: 'More', exact: true })
-    .click();
-  const drawer = page.getByRole('dialog', { name: 'More' });
-  await expect(drawer).toBeVisible();
+  // Workspace settings replaces that drawer with the settings list, so return to the app first.
+  const sections = page.getByRole('navigation', { name: 'Sections' });
+  const openMore = async () => {
+    await sections.getByRole('button', { name: 'More', exact: true }).click();
+    const drawer = page.getByRole('dialog', { name: 'More' });
+    await expect(drawer).toBeVisible();
+    return drawer;
+  };
+  if (/\/settings(?:\/|$)/.test(new URL(page.url()).pathname)) {
+    const settingsDrawer = await openMore();
+    await settingsDrawer.getByRole('button', { name: 'Back to app', exact: true }).click();
+    await expect(settingsDrawer).toBeHidden();
+  }
+  const drawer = await openMore();
   await drawer
     .getByRole('button', { name: / options$/ })
     .first()

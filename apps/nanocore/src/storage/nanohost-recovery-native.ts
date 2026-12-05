@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, readRetainedV1, WorkspaceIdSchema } from '@openkit/protocol';
+import { canonicalJsonText, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -14,6 +14,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
+  readKernelSchedulerGrantInDb,
   readUnusedWorkerTurnJournal,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
@@ -60,50 +61,28 @@ import {
 } from './control-store-product-records.js';
 import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
+import { ServerOwnerAdmissionError } from './migrate.js';
+import {
+  type NanoHostCleanupOccurrence,
+  NanoHostCleanupOccurrenceSchema,
+  type NanoHostHarnessCloseProofSchema,
+  type NanoHostUnenqueuedTurnStart,
+  NanoHostWorkerRecoveryState,
+  type NanoHostWorkspaceCleanupProof,
+  nanoHostPhysicalCleanupSchema,
+  nanoHostRecoveryClockSchema,
+} from './nanohost-recovery-codecs.js';
 import {
   listBackendWorkspaceHandles,
   listWorkspaceMaterializationRecords,
 } from './workspace-handoff-read.js';
 
-const clock = z.iso.datetime({ precision: 3 });
-/** Retains the original transport pin on the existing Native recovery claim. */
-export const NanoHostCleanupOccurrenceSchema = z.strictObject({
-  targetId: z.string().min(1),
-  identityId: z.string().min(1),
-  deploymentId: z.string().min(1),
-  connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
-  firstOperation: z.enum(['bridge.close', 'sandbox.delete']),
-  firstRequestId: z.string().regex(/^[a-f0-9]{64}$/),
-  deleteRequestId: z.string().regex(/^[a-f0-9]{64}$/),
-});
-
-export type NanoHostCleanupOccurrence = z.output<typeof NanoHostCleanupOccurrenceSchema>;
-
-/** The live submit owner stopped this exact grant before entering the Harness queue. */
-export const NanoHostUnenqueuedTurnStartSchema = z.strictObject({
-  operationId: z.string().min(1),
-  requestId: z.string().nullable(),
-  runtimeBindingId: z.string().min(1),
-  harnessInstanceId: z.string().min(1),
-  connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: NanoHostCleanupOccurrenceSchema.shape.physicalEpoch,
-  refusedAt: clock,
-});
-
-export type NanoHostUnenqueuedTurnStart = z.output<typeof NanoHostUnenqueuedTurnStartSchema>;
-
-const physicalCleanup = z.strictObject({
-  connectionGeneration: z.number().int().positive().safe(),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
-  observedAt: clock,
-});
 /** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
 const cleanupOnlyRecovery = z.strictObject({
   version: z.literal(1),
   kind: z.literal('cleanup-only'),
   occurrence: NanoHostCleanupOccurrenceSchema.nullable(),
-  physicalCleanup: physicalCleanup.optional(),
+  physicalCleanup: nanoHostPhysicalCleanupSchema.optional(),
   readyBindingProof: z
     .string()
     .regex(/^sha256:[a-f0-9]{64}$/)
@@ -749,7 +728,10 @@ export function applyNanoHostCleanupOnlyMutation(
     if (current.session.state !== 'materializing') throw new ControlProductPreconditionError();
     // These transitions retire a proved unused anchor in one commit, without a physical receipt.
     const owner = { sqlite };
-    const key = { attemptId: attempt.attemptId, now: () => clock.parse(observedAt) };
+    const key = {
+      attemptId: attempt.attemptId,
+      now: () => nanoHostRecoveryClockSchema.parse(observedAt),
+    };
     transitionWorkerBackendSessionState(owner, {
       ...key,
       fromState: 'materializing',
@@ -783,7 +765,10 @@ export function applyNanoHostCleanupOnlyMutation(
     throw new Error('Unused NanoHost cleanup placement changed.');
   const { session, proof } = current;
   const owner = { sqlite };
-  const key = { attemptId: attempt.attemptId, now: () => clock.parse(observedAt) };
+  const key = {
+    attemptId: attempt.attemptId,
+    now: () => nanoHostRecoveryClockSchema.parse(observedAt),
+  };
   const write = (value: CleanupOnlyRecovery) => {
     writeWorkerBackendCleanupRecovery(owner, attempt.attemptId, canonicalJsonText(value));
   };
@@ -957,26 +942,6 @@ export function applyNanoHostCleanupOnlyMutation(
   return physical;
 }
 
-export const NanoHostWorkerRecoveryState = z.strictObject({
-  version: z.literal(1),
-  sessionCompatibilityKey: z.string().nullable(),
-  startupDeadline: clock,
-  heartbeatTimeoutMs: z.number().int().positive().safe(),
-  heartbeatDeadline: clock,
-  lastAcceptedHeartbeatAt: clock.nullable(),
-  lastWorkerSequence: z.number().int().nonnegative().safe().nullable(),
-  workerProcessKeyHash: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{43}$/)
-    .nullable(),
-  recoveryState: z.enum(['awaiting-reconnect', 'needs-evidence']).nullable(),
-  recoveryDeadline: clock.nullable(),
-  cleanupOccurrence: NanoHostCleanupOccurrenceSchema.optional(),
-  cleanupUnknownAt: clock.optional(),
-  physicalCleanup: physicalCleanup.optional(),
-});
-export type NanoHostWorkerRecoveryState = z.output<typeof NanoHostWorkerRecoveryState>;
-
 export type SubmittedNanoHostGrant = Extract<ExecutionGrant, { readonly deadline: string }>;
 
 export interface NanoHostRecoveryLease {
@@ -989,20 +954,6 @@ export interface NanoHostRecoveryLease {
     | 'workerCapabilityTokenHash'
   >;
 }
-
-/** Reference the admitted writer resolves in the original pinned Workspace. */
-export const NanoHostWorkspaceCleanupProofSchema = z.strictObject({
-  kind: z.literal('workspace-cleaned'),
-  step: z.strictObject({
-    execution: z.strictObject({
-      owner: z.strictObject({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }),
-      executionId: z.string().min(1),
-    }),
-    stepId: z.string().min(1),
-  }),
-  invocationId: z.string().min(1),
-});
-export type NanoHostWorkspaceCleanupProof = z.output<typeof NanoHostWorkspaceCleanupProofSchema>;
 
 /** Reads only the original inspection in the caller's pinned Workspace snapshot. */
 export function matchesNanoHostCleanupInspection(
@@ -1035,13 +986,6 @@ export function matchesNanoHostCleanupInspection(
     isDeepStrictEqual(control.outputRefs, state === 'completed' ? [session.backendSessionId] : [])
   );
 }
-
-/** Private reference to an original Harness command, independently read by the deciding writer. */
-export const NanoHostHarnessCloseProofSchema = z.strictObject({
-  kind: z.literal('harness-close'),
-  operationId: z.string().regex(/^[a-f0-9]{64}$/),
-  sequence: z.number().int().nonnegative().safe(),
-});
 
 /** Readers on the pinned peer openings held through a first Native receipt write. */
 export interface NanoHostCleanupProofReaders {
@@ -1145,6 +1089,41 @@ export function readNanoHostRecoveryLease(sqlite: Database.Database, lease: Nano
   };
 }
 
+/** Resolves the first submitted Core grant before reading its recovery evidence in NanoHost. */
+export function readAdmittedNanoHostAttempt(
+  core: CoreDb,
+  sqlite: Database.Database,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const { attemptId, agentSessionId, inputRef, bindingRef, operationId } = attempt;
+  if (!operationId || !agentSessionId || !inputRef || !bindingRef || !attempt.deadline)
+    throw new ServerOwnerAdmissionError('recovery-required');
+  const grant = readKernelSchedulerGrantInDb(
+    core,
+    { owner: { kind: 'server' }, executionId: attemptId },
+    operationId
+  );
+  if (!grant?.deadline || grant.backendId !== 'nanohost')
+    throw new ServerOwnerAdmissionError('recovery-required');
+  const lease = { grant, attempt: { ...attempt, agentSessionId, inputRef, bindingRef } };
+  return { lease, ...readNanoHostRecoveryLease(sqlite, lease) };
+}
+
+/**
+ * Reads the original physical cleanup evidence while the caller holds the admitted Native read.
+ * The unused preparation and the submitted lease retain different proof authorities.
+ */
+export function readNanoHostTerminalPhysicalCleanup(
+  core: CoreDb,
+  sqlite: Database.Database,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const preparation = readNanoHostCleanupOnly(sqlite, attempt);
+  return preparation
+    ? preparation.proof?.physicalCleanup
+    : readAdmittedNanoHostAttempt(core, sqlite, attempt).proof.physicalCleanup;
+}
+
 /** Derives the original commands and pin before posting the Native claim. */
 export function prepareNanoHostCleanupOccurrence(
   session: WorkerBackendSessionRecord,
@@ -1183,7 +1162,7 @@ export function applyNanoHostWorkerSubmission(
 ): WorkerBackendSessionRecord {
   assertControlProductWriter(sqlite);
   const { lease, placement } = input;
-  const observedAt = clock.parse(input.observedAt);
+  const observedAt = nanoHostRecoveryClockSchema.parse(input.observedAt);
   const startupDeadline = nanoHostStartupDeadline(lease.attempt);
   if (
     lease.attempt.phase !== 'open' ||
@@ -1247,7 +1226,7 @@ function includesOriginalCleanupGeneration(
 function includesCleanupPlacement(
   lease: NanoHostRecoveryLease,
   session: WorkerBackendSessionRecord,
-  receipt: z.output<typeof physicalCleanup>,
+  receipt: z.output<typeof nanoHostPhysicalCleanupSchema>,
   target: NanoHostRuntimeTargetRecord
 ): boolean {
   return (
@@ -1262,7 +1241,7 @@ function includesCleanupPlacement(
 export function verifyNanoHostPreparationCleanupPlacement(
   lease: NanoHostRecoveryLease,
   session: WorkerBackendSessionRecord,
-  receipt: z.output<typeof physicalCleanup>,
+  receipt: z.output<typeof nanoHostPhysicalCleanupSchema>,
   target: NanoHostRuntimeTargetRecord
 ): boolean {
   return (
@@ -1406,7 +1385,7 @@ export function applyNanoHostAuditedOrphanRetirement(
       attemptId: input.lease.grant.attemptId,
       fromState: 'physical-cleaned',
       toState: 'cleaned',
-      now: () => clock.parse(input.observedAt),
+      now: () => nanoHostRecoveryClockSchema.parse(input.observedAt),
     }
   );
 }
@@ -1534,7 +1513,7 @@ export function applyNanoHostRecoveryMutation(
   cleanupReaders?: NanoHostCleanupProofReaders
 ): WorkerBackendSessionRecord {
   assertControlProductWriter(sqlite);
-  const observedAt = clock.parse(input.observedAt);
+  const observedAt = nanoHostRecoveryClockSchema.parse(input.observedAt);
   const { session, proof, attempt } = readNanoHostRecoveryLease(sqlite, input.lease);
   if (
     !isDeepStrictEqual(session, input.expectedSession) ||
@@ -1722,7 +1701,7 @@ export function applyNanoHostRecoveryMutation(
     return session;
   }
   if (input.kind !== 'arm-reconnect') throw new Error('Unknown NanoHost recovery stage.');
-  const classifiedAt = clock.parse(input.classifiedAt);
+  const classifiedAt = nanoHostRecoveryClockSchema.parse(input.classifiedAt);
   const recoveryDeadline =
     proof.recoveryDeadline ??
     new Date(
@@ -1761,7 +1740,7 @@ export function recordNanoHostRecoveryHeartbeat(
 ): void {
   assertControlProductWriter(sqlite);
   const { attempt, proof, session } = readNanoHostRecoveryLease(sqlite, lease);
-  const acceptedAt = clock.parse(input.acceptedAt);
+  const acceptedAt = nanoHostRecoveryClockSchema.parse(input.acceptedAt);
   if (
     attempt.phase !== 'open' ||
     session.state !== 'launching' ||

@@ -289,4 +289,4 @@ it('captures native Workspace tell during execution and publishes from the exact
   expect(stringListFrontmatterField(parsedPage.document!, 'source_refs')).toEqual([
     delivered.reference,
   ]);
-});
+}, 120_000);

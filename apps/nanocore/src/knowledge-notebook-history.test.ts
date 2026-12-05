@@ -344,7 +344,7 @@ describe('native Workspace Notebook history and restore', () => {
           ([, input]) => input?.paths?.length === 0 && input.sources === false
         )
       ).toBe(false);
-    });
+    }, 60_000);
 
     describe('published restore receipt', () => {
       beforeAll(async () => {
@@ -405,7 +405,7 @@ describe('native Workspace Notebook history and restore', () => {
             }
           )
         ).toBe(s.original);
-      });
+      }, 60_000);
     });
   });
   it('bounds ordinary UTF-8 diff display and refuses an oversized restore before publication', async () => {

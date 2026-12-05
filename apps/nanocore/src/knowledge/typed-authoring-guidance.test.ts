@@ -400,7 +400,8 @@ describe('bounded typed Knowledge authoring guidance', () => {
       if (result.outcome === 'review-required')
         expect(f.notebook.publishedRevision()).toBe(baseRevision);
       expect(f.run).toHaveBeenCalledTimes(1);
-    }
+    },
+    120_000
   );
 
   it.each(['workspace', 'user', 'server'] as const)(

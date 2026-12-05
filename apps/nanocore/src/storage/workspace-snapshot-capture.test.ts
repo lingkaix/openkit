@@ -93,6 +93,7 @@ import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-supp
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import { listWorkspaceDeletionRequests } from '../workspace-deletion-request.js';
@@ -1698,6 +1699,7 @@ describe('C-a additional owner families', () => {
         freshEmpty: true,
         observedAt: now(),
         physicalEpoch: 'a'.repeat(64),
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       })

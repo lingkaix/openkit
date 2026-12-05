@@ -13,10 +13,8 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import {
-  NanoHostWorkerRecoveryState,
-  readNanoHostPhysicalCleanupReceipt,
-} from '../storage/nanohost-recovery-native.js';
+import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
+import { readNanoHostPhysicalCleanupReceipt } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { resolveAdmittedNanoHostFinalBinding } from '../storage/nanohost-worker-binding.js';
@@ -35,6 +33,7 @@ import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-l
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -245,6 +244,7 @@ async function createFixture() {
         ready: true,
         freshEmpty: true,
         physicalEpoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       });
       if (ready.state !== 'ready' || !ready.value?.ready)
         throw new Error('Fixture reconnect is not ready.');

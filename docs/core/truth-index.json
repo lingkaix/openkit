@@ -1547,8 +1547,8 @@
           "kind": "wire-schema",
           "symbol": "physicalEpoch: z.string().regex",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 815,
-          "lineEnd": 815
+          "lineStart": 816,
+          "lineEnd": 816
         }
       ],
       "tests": [
@@ -1769,8 +1769,8 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 836,
-          "lineEnd": 836
+          "lineStart": 837,
+          "lineEnd": 837
         }
       ],
       "tests": [
@@ -1819,8 +1819,8 @@
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 5040,
-          "lineEnd": 5040,
+          "lineStart": 5041,
+          "lineEnd": 5041,
           "name": "S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold"
         },
         {

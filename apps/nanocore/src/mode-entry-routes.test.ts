@@ -1888,7 +1888,8 @@ describe('conversation.submit worker acceptance wait', () => {
         id: 'ar_00000000-0000-74d6-92c6-39a9c2b53457',
         title: 'Task context',
         body: 'Keep this context.',
-        requestId,
+        // Use a distinct import request ID so chat and worker artifact-reference items do not collide with the Artifact head.
+        requestId: '0190f4c8-0000-7000-8000-000000000500',
       });
       const body = conversationBody({
         input: 'Keep this Task Worker running.',

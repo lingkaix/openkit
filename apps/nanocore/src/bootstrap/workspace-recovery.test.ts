@@ -49,7 +49,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openCoreReadDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
-import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-native.js';
+import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import {
   RECURRING_PORTABLE_PATHS,

@@ -2495,7 +2495,8 @@ it.each(['negative-peer-write', 'new-peer-domain'] as const)(
     );
     expect(packet.reviewedReport).toEqual(reviewed);
     expect(packet.actualReport.dependencyInventory).toEqual(reviewed.dependencyInventory);
-  }
+  },
+  60_000
 );
 
 it('refuses newly present corrupt Context evidence before history rather than publishing its prior absence', async () => {

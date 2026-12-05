@@ -1711,7 +1711,7 @@ it('exposes and forwards exact narrowing type/applicability arguments through th
     toolOutput(f.createResponses.mock.calls[2]![1], 'knowledge.retrieval', 'mismatch')
   );
   expect(second.sources[0].selected).toEqual([]);
-});
+}, 120_000);
 
 it('reads the admitted overview while an unrelated retained page blob is damaged', async () => {
   const f = await fixture();

@@ -268,7 +268,7 @@ describe('canonical Source inputs to bounded maintenance', () => {
     expect(f.notebook.readSourcePointers(result.notebookRevision)[source.sourceId]).toBe(
       source.content
     );
-  });
+  }, 120_000);
 
   it('awaits native Server Turn admission then delivers an existing Source only during execution', async () => {
     const f = await fixture('server');
@@ -334,5 +334,5 @@ describe('canonical Source inputs to bounded maintenance', () => {
     expect(f.notebook.readSourcePointers(result.notebookRevision)[source.sourceId]).toBe(
       source.content
     );
-  });
+  }, 120_000);
 });

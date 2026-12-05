@@ -41,6 +41,7 @@ import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -567,11 +568,14 @@ async function foreignAuthority(f: Fixture) {
 /** Commits the original exact readiness tuple on the admitted NanoHost owner. */
 async function upsertTarget(
   f: Fixture,
-  input: Omit<Extract<ControlRuntimeTargetInput, { kind: 'ready' }>, 'kind'>
+  input: Omit<Extract<ControlRuntimeTargetInput, { kind: 'ready' }>, 'kind' | 'receiptStoreId'> & {
+    readonly receiptStoreId?: string;
+  }
 ) {
   const outcome = await transitionAdmittedNanoHostRuntimeTarget(f.storage.value, {
     kind: 'ready',
     ...input,
+    receiptStoreId: input.receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
   });
   if (outcome.state !== 'ready') throw new Error(`NanoHost RuntimeTarget: ${outcome.reason}`);
   return outcome.value!;

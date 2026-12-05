@@ -78,6 +78,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
 import {
   createWorkspaceDeletionRequest,
   readWorkspaceDeletionRequest,
@@ -292,6 +293,7 @@ async function readyTarget(f: Fixture) {
     predecessorFenced: true,
     ready: true,
     physicalEpoch: EPOCH,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
   });
   if (!ready?.ready) throw new Error('Expected an admitted RuntimeTarget.');
   return target;
@@ -787,6 +789,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
     predecessorFenced: true,
     ready: true,
     physicalEpoch: newEpoch,
+    receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
   });
   expect(ready).toMatchObject({ ready: true, freshEmpty: true, physicalEpoch: newEpoch });
   const newBinding = 'replacement-sandbox-binding';

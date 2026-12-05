@@ -79,6 +79,7 @@ import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
+import * as executionAttempts from './execution-attempts.js';
 import {
   acceptSchedulerExecutionObservation,
   bindSchedulerExecutionAttemptSession,
@@ -6433,6 +6434,62 @@ function s3S5Witness(
 }
 
 describe('S3 Create receipt witnesses: live wire delivery', () => {
+  s3Witness(
+    'does not recover an acknowledged Create while its live producer prepares Bridge Open',
+    async () => {
+      const bridgeReached = Promise.withResolvers<void>();
+      const resumeBridge = Promise.withResolvers<void>();
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+      });
+      try {
+        const command = await s3PollCreate(f.post);
+        const recordOperation = executionAttempts.recordSchedulerExecutionOperation;
+        vi.spyOn(executionAttempts, 'recordSchedulerExecutionOperation').mockImplementation(
+          async (db, input) => {
+            if (input.attemptId === command.leaseId && input.operationId !== command.requestId) {
+              bridgeReached.resolve();
+              await resumeBridge.promise;
+            }
+            return recordOperation(db, input);
+          }
+        );
+        const { storageRef, attachmentGeneration } = command.storage;
+        const readVolume = () =>
+          onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }));
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await bridgeReached.promise;
+        const attached = readVolume();
+        expect(attached).toMatchObject({ state: 'attached', attachmentGeneration });
+        expect(requireSchedulerExecutionAttempt(f.coreDb, command.leaseId)).toMatchObject({
+          operationId: command.requestId,
+          phase: 'open',
+          disposition: 'accepted',
+          deadline: null,
+        });
+        expect(
+          await f.post(s3Paths.receiptsPoll, {
+            schemaVersion: 1,
+            retained: [{ requestId: command.requestId, attemptId: command.leaseId }],
+          })
+        ).toEqual({ status: 204, body: '' });
+        expect(readVolume()).toEqual(attached);
+        resumeBridge.resolve();
+        await s3CompleteTurn(f);
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      } finally {
+        resumeBridge.resolve();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
   for (const cut of ['result lost before Core', 'result ACK lost after Core commit'] as const) {
     s3Witness(
       `W6 consumes one live created Create exactly once when the ${cut} and the Host replays on G2`,
@@ -7550,7 +7607,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   }
 
   s3Witness(
-    'FIX-2 W2: genuine C1a after the failed-step commit closes without Volume writes',
+    'closes after the Create fails before requesting a reservation, with zero Volume writes',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('C1a');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
@@ -7584,7 +7641,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await core.maintenance();
         expect(
           requireSchedulerExecutionAttempt(core.db, id).phase,
-          'C1a physical history contains zero reservations'
+          'the Create failed before it requested a reservation'
         ).toBe('closed');
         expect(volumeCount(core.db)).toBe(0);
         await s3ExpectNoCreate(core.post);
@@ -7599,29 +7656,34 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   );
 
   s3Witness(
-    'FIX-3 W10: a real C1b holds when Native storage is restored before Q failure',
+    'holds a failed Create after Native reloads an earlier snapshot and releases the recovered reservation once',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('C1b');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
       try {
         const id = testEntityId('attempt', 'fault-lease');
         expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('intent');
-        const binding = onNative(f.coreDb, ({ sqlite }) =>
-          sqlite
-            .prepare(`SELECT state, attachment_generation AS generation, storage_ref AS storageRef
-                      FROM worker_storage_bindings`)
-            .get()
-        ) as { storageRef: string };
-        expect(binding).toMatchObject({ state: 'reserved', generation: 1 });
+        const reservation = onNative(f.coreDb, ({ sqlite }) => {
+          const binding = sqlite.prepare('SELECT * FROM worker_storage_bindings').get() as {
+            storage_ref: string;
+            revision: number;
+          };
+          const contributors = sqlite
+            .prepare('SELECT * FROM worker_storage_contributors WHERE storage_ref=?')
+            .all(binding.storage_ref) as Record<string, unknown>[];
+          return { binding, contributors };
+        });
+        expect(reservation.binding).toMatchObject({ state: 'reserved', attachment_generation: 1 });
+        const storageRef = reservation.binding.storage_ref;
         core = await s3ColdCore(f);
         mutateAdmittedTestNanoHost(core.db, (sqlite) => {
           sqlite
             .prepare('DELETE FROM worker_storage_contributors WHERE storage_ref=?')
-            .run(binding.storageRef);
+            .run(storageRef);
           expect(
             sqlite
               .prepare('DELETE FROM worker_storage_bindings WHERE storage_ref=?')
-              .run(binding.storageRef).changes
+              .run(storageRef).changes
           ).toBe(1);
         });
         await core.boot();
@@ -7647,8 +7709,44 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await s3ExpectNoCreate(core.post);
         expect(
           requireSchedulerExecutionAttempt(core.db, id).phase,
-          'original C1b release was never proved'
+          'the recorded reservation still has no release proof'
         ).toBe('closing');
+        expect(
+          onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toBeNull();
+
+        // Recover the original reservation bytes from the newer Native snapshot.
+        mutateAdmittedTestNanoHost(core.db, (sqlite) => {
+          for (const [table, rows] of [
+            ['worker_storage_bindings', [reservation.binding]],
+            ['worker_storage_contributors', reservation.contributors],
+          ] as const) {
+            for (const row of rows) {
+              const columns = Object.keys(row);
+              sqlite
+                .prepare(
+                  `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
+                )
+                .run(...Object.values(row));
+            }
+          }
+        });
+        await core.maintenance();
+        expect(requireSchedulerExecutionAttempt(core.db, id).phase).toBe('closed');
+        const released = onNative(core.db, (owner) =>
+          getWorkerStorageBinding(owner, { storageRef })
+        );
+        expect(released).toMatchObject({
+          state: 'idle',
+          attachmentGeneration: 1,
+          revision: reservation.binding.revision + 1,
+        });
+        await core.boot();
+        await core.maintenance();
+        expect(
+          onNative(core.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
+        ).toEqual(released);
+        await s3ExpectNoCreate(core.post);
       } finally {
         releaseParked();
         await core?.close();
@@ -7659,7 +7757,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
   );
 
   s3Witness(
-    'FIX-3 W2: a committed reservation request holds before Native receives it',
+    'holds a failed Create when Core recorded the reservation request and Native never received it',
     async () => {
       const { f, releaseParked } = await s3StartAtPreGrantCut('requested');
       let core: Awaited<ReturnType<typeof s3ColdCore>> | undefined;

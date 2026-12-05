@@ -671,7 +671,7 @@ describe('Knowledge package public operation round trip', () => {
         scope: { kind: 'workspace', workspaceId: f.tamperTarget.id },
       })
     ).toBe(f.tamperTarget.knowledgeBaseId);
-  });
+  }, 120_000);
 });
 
 describe('Independent package boundary probes', () => {

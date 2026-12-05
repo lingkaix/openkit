@@ -40,6 +40,7 @@ import {
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
+import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
@@ -145,7 +146,10 @@ async function readyFixtureTarget(
     ready,
     freshEmpty,
     physicalEpoch,
-  }: UpsertNanoHostRuntimeTargetInput
+    receiptStoreId,
+  }: Omit<UpsertNanoHostRuntimeTargetInput, 'receiptStoreId'> & {
+    readonly receiptStoreId?: string;
+  }
 ) {
   return transitionFixtureTarget(coreDb, {
     kind: 'ready',
@@ -158,6 +162,7 @@ async function readyFixtureTarget(
     ready,
     freshEmpty,
     physicalEpoch,
+    receiptStoreId: receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
   });
 }
 

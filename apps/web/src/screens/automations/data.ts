@@ -2,6 +2,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { workspaceReadSignal } from '../account/leave-scope';
 
 /** Server-owned definition and bounded history projections. */
 export type Automation = Awaited<
@@ -30,8 +31,9 @@ export function useAutomations(workspaceId: string) {
   return useQuery({
     queryKey: automationKeys.list(workspaceId),
     queryFn: async ({ signal }) => {
-      const result = await client.operations['automation.list']({});
-      signal.throwIfAborted();
+      const readSignal = workspaceReadSignal(workspaceId, signal);
+      const result = await client.operations['automation.list']({}, { signal: readSignal });
+      readSignal.throwIfAborted();
       return result.items.filter((record) => record.workspaceId === workspaceId);
     },
     retry: false,
@@ -48,12 +50,16 @@ export function useAutomationHistory(workspaceId: string, id: string) {
     queryKey: automationKeys.history(workspaceId, id),
     initialPageParam: null as string | null,
     queryFn: async ({ pageParam, signal }) => {
-      const result = await client.operations['automation.history']({
-        automationId: id,
-        limit: 32,
-        ...(pageParam ? { before: pageParam } : {}),
-      });
-      signal.throwIfAborted();
+      const readSignal = workspaceReadSignal(workspaceId, signal);
+      const result = await client.operations['automation.history'](
+        {
+          automationId: id,
+          limit: 32,
+          ...(pageParam ? { before: pageParam } : {}),
+        },
+        { signal: readSignal }
+      );
+      readSignal.throwIfAborted();
       return result;
     },
     getNextPageParam: (last) => last.nextBefore ?? undefined,
