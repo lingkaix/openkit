@@ -22734,7 +22734,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     async (originPhysicalEpoch, withHarness, withStorage, operationState) => {
       const coreDb = await createFactoryCoreDb();
       const effects: NanoHostSessionEffectRequest[] = [];
+      const observations: NanoHostSessionEffectRequest[] = [];
       const residentId = testEntityId('sbxi', 'capacity-guard-resident');
+      const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
+      const originalEpoch =
+        originPhysicalEpoch === 'pre-witness' ? TEST_NANOHOST_PHYSICAL_EPOCH : originPhysicalEpoch;
       try {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
@@ -22742,9 +22746,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                target_id, identity_id, deployment_id, connection_generation,
                predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
              ) VALUES ('target_capacity_guard', 'identity_capacity_guard',
-                       'deployment_capacity_guard', 1, 1, 1, 1, '${TEST_NANOHOST_PHYSICAL_EPOCH}', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
+                       ?, 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
           )
-          .run('2026-09-06T00:00:00.000Z'));
+          .run(deploymentId, originalEpoch, '2026-09-06T00:00:00.000Z'));
         await createNanoHostHarnessRuntime(coreDb, {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
@@ -22752,7 +22756,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           harnessCompatibilityKey: 'c'.repeat(64),
           harnessInstanceId: 'harness-capacity-guard',
           imageDigest: `sha256:${'1'.repeat(64)}`,
-          originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+          originPhysicalEpoch: originalEpoch,
           sandboxBindingRef: 'sandbox-binding-capacity-guard',
           sandboxCompatibilityKey: 'b'.repeat(64),
           sandboxIntegrationBindingRef: 'integration-binding-capacity-guard',
@@ -22791,6 +22795,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const sessionDispatch: NanoHostSessionDispatch = {
           async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
             const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+            if (request.stopObservation) {
+              observations.push(request);
+              return observeFactoryPriorEpochStop(coreDb, request, originalEpoch);
+            }
             effects.push(request);
             if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
             if (request.kind === 'image.inspect') return nanoHostImageInspection(request);
@@ -22815,6 +22823,32 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const backend = (
           runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend }
         ).backend;
+        if (originPhysicalEpoch !== 'pre-witness') {
+          const residentPackage = await completeNanoHostPackage({
+            scope: {
+              agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+              threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
+              turnId: testEntityId('tu', 'turn_capacity_guard_original'),
+              workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
+            },
+            snapshotId: 'snapshot_capacity_guard_original',
+          });
+          await authorizeNanoHostPackage(coreDb, residentPackage);
+          await anchorNanoHostMaterialization(coreDb, backend, residentPackage);
+          const originalAttemptId = coreDb.sqlite
+            .prepare('SELECT attempt_id FROM scheduler_execution_attempts WHERE input_ref = ?')
+            .pluck()
+            .get(residentPackage.snapshotId) as string;
+          await closeFactoryAttempt(coreDb, originalAttemptId);
+          mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+            sqlite.prepare(`UPDATE worker_backend_sessions
+              SET backend_session_id = ?, sandbox_binding_ref = 'sandbox-binding-capacity-guard',
+                state = 'cleaned', workspace_handoff_state = 'complete',
+                physical_cleaned_at = '2026-09-06T00:01:00.000Z'
+              WHERE attempt_id = ?`)
+              .run(nanoHostBackendSessionId(residentId, residentPackage.snapshotId), originalAttemptId)
+          );
+        }
         const desiredPackage = await completeNanoHostPackage({
           runtime: {
             image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
@@ -22831,13 +22865,29 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const retainedStorage = withStorage
           ? await attachNanoHostStorageFixture(coreDb, {
               agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
-              deploymentId: 'deployment_capacity_guard',
+              deploymentId,
               runtimeTargetId: 'target_capacity_guard',
               sandboxBindingRef: 'sandbox-binding-capacity-guard',
               threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
               workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
             })
           : null;
+        if (originPhysicalEpoch !== 'pre-witness') {
+          const successor = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
+            deploymentId,
+            identityId: 'identity_capacity_guard',
+            targetId: 'target_capacity_guard',
+            observedAt: '2026-09-06T00:02:00.000Z',
+          });
+          await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
+            ...successor,
+            predecessorFenced: true,
+            ready: true,
+            freshEmpty: true,
+            physicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
+            observedAt: '2026-09-06T00:02:01.000Z',
+          });
+        }
         for (const readinessField of ['ready', 'fresh_empty', 'predecessor_fenced']) {
           // A target that is not ready has no physical Epoch; the target codec refuses that mix.
           const unset = readinessField === 'ready' ? 'ready = 0, physical_epoch = NULL' : `${readinessField} = 0`;
@@ -22931,6 +22981,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           sandboxBindingRef: factoryPackageBinding(coreDb, desiredPackage),
           workspaceRoots: [],
         });
+        expect(observations).toHaveLength(1);
+        expect(observations[0]?.input.incarnationId).toBe(residentId);
         expect(effects.map((effect) => effect.kind)).toEqual([
           'image.acquire',
           'image.inspect',
