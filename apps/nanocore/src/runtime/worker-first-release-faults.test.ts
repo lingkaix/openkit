@@ -6274,6 +6274,60 @@ function s3S5Witness(
 }
 
 describe('S3 Create receipt witnesses: live wire delivery', () => {
+  s3Witness.each([false, true])(
+    'keeps a live Create deliverable when the Host polls receipts before enqueue (reconnect: %s)',
+    async (reconnect) => {
+      const preparing = Promise.withResolvers<string>();
+      const enqueue = Promise.withResolvers<void>();
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+        async beforeEffect(operation, request) {
+          if (operation !== 'sandbox.create') return;
+          expect(request.requestId).toBeDefined();
+          preparing.resolve(request.requestId!);
+          await enqueue.promise;
+        },
+      });
+      try {
+        const requestId = await preparing.promise;
+        if (reconnect) await f.connectFreshEpoch(DIGEST);
+        const receiptPoll = await f.post(s3Paths.receiptsPoll, { schemaVersion: 1, retained: [] });
+        enqueue.resolve();
+        if (receiptPoll.status === 200) {
+          expect(JSON.parse(receiptPoll.body).queries).toEqual([requestId]);
+          expect(
+            await f.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: DIGEST,
+                  lastReadinessGeneration: f.connectionGeneration(),
+                },
+                [{ requestId, status: 'absent', record: null }]
+              )
+            )
+          ).toEqual({ status: 204, body: '' });
+        }
+        const command = await s3PollCreate(f.post);
+        expect(command.requestId).toBe(requestId);
+        expect(receiptPoll).toEqual({ status: 204, body: '' });
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await s3CompleteTurn(f);
+        await s3ExpectNoCreate(f.post);
+      } finally {
+        enqueue.resolve();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
   s3Witness(
     'does not recover an acknowledged Create while its live producer prepares Bridge Open',
     async () => {

@@ -688,6 +688,15 @@ export const bindCreateReceiptRecovery =
           await retainCreateEpochHold(coreDb, attempt, subject, currentPhysicalEpoch);
         continue;
       }
+      // A same-Epoch open intent can still belong to first delivery, even before the live
+      // dispatcher has a pending command. Boot marks surviving Create attempts closing.
+      // The dispatcher independently queries an accepted live command on a successor connection.
+      if (
+        attempt.phase === 'open' &&
+        create.original.state === 'intent' &&
+        create.originPhysicalEpoch === currentPhysicalEpoch
+      )
+        continue;
       let accepted:
         | {
             readonly digest: string;

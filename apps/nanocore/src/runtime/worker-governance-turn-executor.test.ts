@@ -9386,9 +9386,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
     coreDb.sqlite.close();
   }, 60_000);
 
-  it.each([false, true])(
-    'persists primary HTTP facts with unknown teardown: %s',
-    async (cleanupFails) => {
+  it.each([
+    { cleanupError: null, cleanupMessage: null },
+    { cleanupError: new Error('teardown failed'), cleanupMessage: 'teardown failed' },
+    {
+      cleanupError: new ControlStoreWorkerError('busy', 'not-committed'),
+      cleanupMessage: 'Control database writer operation failed (busy, commit not-committed).',
+    },
+    {
+      cleanupError: new SyntaxError('Private cleanup record bytes'),
+      cleanupMessage: 'The record could not be processed.',
+    },
+  ])(
+    'persists primary HTTP facts with cleanup diagnostic $cleanupMessage',
+    async ({ cleanupError, cleanupMessage }) => {
       const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-primary-fetch-failure-')));
       applyMigrations(coreDb);
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -9425,7 +9436,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
         await attempts.acceptSchedulerExecutionObservation(coreDb, await backend.inspect(input));
         throw primaryError;
       });
-      backend.failTeardown = cleanupFails;
+      if (cleanupError) {
+        vi.spyOn(backend, 'cleanupSession').mockImplementationOnce(async () => {
+          backend.calls.push('cleanupSession');
+          throw cleanupError;
+        });
+      }
       const executor = await createAdmittedModeledWorkerExecutor({
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
@@ -9451,8 +9467,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           }
         );
         await expect(execution).rejects.toThrow(
-          cleanupFails
-            ? 'Worker execution failed and the first backend cleanup attempt failed'
+          cleanupError
+            ? 'The first backend cleanup attempt failed.'
             : 'Repository access returned HTTP 403'
         );
         expect(store.getTurnById(turn.id)).toMatchObject({
@@ -9470,16 +9486,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
           ])
         );
         expect(backend.calls.filter((call) => call === 'cleanupSession')).toHaveLength(1);
-        if (cleanupFails) {
+        if (cleanupError) {
           await expect(execution).rejects.toMatchObject({
-            errors: [primaryError, expect.objectContaining({ message: 'teardown failed' })],
+            cause: primaryError,
+            errors: [primaryError, cleanupError],
           });
           const originalTurn = structuredClone(store.getTurnById(turn.id));
           const originalSession = structuredClone(
             store.getAgentSession(testEntityId('as', 'as_fetch_failure'))
           );
           const originalEvents = structuredClone(store.getTurnEvents(turn.id));
-          expect(originalTurn.error).toMatchObject({ code: 'worker_governance_turn_failed' });
+          expect(originalTurn.error).toMatchObject({
+            code: 'worker_governance_turn_failed',
+            message: `Worker execution failed. ${primaryError.message} The first backend cleanup attempt failed. ${cleanupMessage}`,
+          });
           expect(originalSession.message).toBe(originalTurn.error?.message);
           const attemptId = testEntityId('attempt', `lease_${turn.id}`);
           const submitted = readRetainedNanoHostSubmission(coreDb, attemptId);
@@ -9504,7 +9524,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
               getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${turn.id}`))
             )?.state
           ).toBe('cleanup-failed');
-          backend.failTeardown = false;
           const reloaded = await createDemoStore({ dataRoot: coreDb.dataRoot });
           const recovery = {
             executionBackend: backend,
@@ -9573,9 +9592,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 data: expect.objectContaining({ stopReason: 'error' }),
               }),
             ])
-          );
-          expect(originalTurn.error?.message).toBe(
-            `Worker execution failed and the first backend cleanup attempt failed: ${primaryError.message}`
           );
         }
       } finally {
