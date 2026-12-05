@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
+import { canonicalJsonText, SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkspaceDb } from '../storage/db.js';
@@ -10,7 +10,8 @@ import {
 } from './execution-journal.js';
 import type { ExecutionStepRef } from './execution-step-journal.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
-import { readCreateOccurrence } from './nanohost-create-journal.js';
+import { readConsumption, readCreateOccurrence } from './nanohost-create-journal.js';
+import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
 
 export const nanoHostRetirementProofOperation = 'worker.inspect-original-stop';
 const text = z.string().min(1);
@@ -109,4 +110,80 @@ export function readOriginalNanoHostRetirementProof(
   )
     throw new Error('NanoHost original release has conflicting retained Stop proof.');
   return { retirementRef: subject.ref, ref, proof, intent, state: invocation.state };
+}
+
+/** Only the exact queued inspection can end with this no-send disposition. */
+export function readOriginalNanoHostInspectionNoSend(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  slot: NanoHostSealedInspectionSlot
+) {
+  const retained = readOriginalNanoHostRetirementProof(workspace, attempt);
+  if (retained?.state !== 'completed' || retained.proof.fenceRef !== attempt.fenceRef) return null;
+  const execution = retained.retirementRef.execution;
+  const rows = workspace.sqlite
+    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
+    WHERE execution_id=? AND json_extract(control_json,'$.attemptId')=?
+    AND json_extract(invocation_json,'$.carriage.operation')='session.inspect'
+    AND json_extract(invocation_json,'$.carriage.requestId')=?
+    AND json_extract(invocation_json,'$.carriage.sequence')=?
+    AND json_extract(invocation_json,'$.carriage.bindingRef')=? LIMIT 2`)
+    .all(
+      execution.executionId,
+      attempt.attemptId,
+      slot.operationId,
+      slot.sequence,
+      slot.bindingRef
+    ) as { stepId: string }[];
+  if (rows.length !== 1) return null;
+  const childRef = { execution, stepId: rows[0]!.stepId };
+  const child = readExecutionJournalInvocation(workspace, childRef);
+  const parent = child.parent;
+  if (
+    child.control.kind !== 'inspect-session' ||
+    child.control.operationId !== slot.operationId ||
+    !parent ||
+    !isDeepStrictEqual(parent.ref.execution, execution)
+  )
+    return null;
+  const wait = readExecutionJournalInvocation(workspace, parent.ref);
+  if (
+    wait.control.kind !== 'inspect-session' ||
+    wait.control.attemptId !== attempt.attemptId ||
+    wait.carriage.operation !== 'worker.session.inspect.wait' ||
+    wait.carriage.sequence !== null ||
+    wait.carriage.bindingRef !== slot.bindingRef ||
+    wait.parent !== null
+  )
+    return null;
+  const childIntent = readRetainedExecutionJournalIntent(workspace, childRef);
+  if (readConsumption(workspace, childIntent)) return null;
+  const childCount = workspace.sqlite
+    .prepare(`SELECT COUNT(*) FROM control_execution_steps
+    WHERE execution_id=? AND parent_step_id=?`)
+    .pluck()
+    .get(execution.executionId, wait.ref.stepId);
+  if (childCount !== 1) return null;
+  const noSendRef = `worker.no-send/v1:${canonicalJsonText({
+    retirementRef: retained.retirementRef,
+    fenceRef: retained.proof.fenceRef,
+    slot,
+    child: childRef,
+    wait: wait.ref,
+  })}`;
+  if (
+    ![child, wait].every((step) =>
+      step.state === 'intent'
+        ? step.control.outputRefs.length === 0
+        : step.state === 'cancelled' && isDeepStrictEqual(step.control.outputRefs, [noSendRef])
+    )
+  )
+    return null;
+  return {
+    noSendRef,
+    child,
+    childIntent,
+    wait,
+    waitIntent: readRetainedExecutionJournalIntent(workspace, wait.ref),
+  };
 }

@@ -16,7 +16,10 @@ import {
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
-import { readOriginalNanoHostRetirementProof } from '../runtime/nanohost-retirement-proof-records.js';
+import {
+  readOriginalNanoHostInspectionNoSend,
+  readOriginalNanoHostRetirementProof,
+} from '../runtime/nanohost-retirement-proof-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
@@ -248,7 +251,7 @@ function sealStoppedSandboxIngress(
   )
     throw new ControlProductPreconditionError();
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  const { create, retained } = (() => {
+  const { create, retained, noSend } = (() => {
     try {
       return workspace.sqlite
         .transaction(() => {
@@ -259,6 +262,9 @@ function sealStoppedSandboxIngress(
             retained: input.retainedReleaseProof
               ? readOriginalNanoHostRetirementProof(workspace, attempt)
               : null,
+            noSend: input.noSendInspection
+              ? readOriginalNanoHostInspectionNoSend(workspace, attempt, input.noSendInspection)
+              : null,
           };
         })
         .deferred();
@@ -267,6 +273,11 @@ function sealStoppedSandboxIngress(
     }
   })();
   const recorded = retained?.state === 'completed' ? retained.proof : undefined;
+  if (
+    input.noSendInspection &&
+    (!recorded || noSend?.child.state !== 'cancelled' || noSend.wait.state !== 'cancelled')
+  )
+    throw new ControlProductPreconditionError();
   if (
     input.retainedReleaseProof &&
     (!recorded ||
@@ -351,8 +362,14 @@ function sealStoppedSandboxIngress(
     generation: attachmentGeneration,
     workSlotRef: binding.currentWorkSlotRef,
     ...(recorded ? { expectedClaim: recorded.claim } : {}),
-    timestamp: input.timestamp,
   });
+  if (input.noSendInspection && recorded)
+    records.expireNanoHostSealedInspectionSlot(
+      owner,
+      recorded.claim,
+      input.noSendInspection,
+      input.timestamp
+    );
 }
 
 function refuseHarnessLifecycle(error: unknown): never {
