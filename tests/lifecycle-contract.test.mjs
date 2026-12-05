@@ -108,28 +108,26 @@ test('the Workspace write map refuses a runtime SQL argument at a database write
   );
 });
 
-for (const [label, statement, reason] of [
+for (const [label, statement] of [
   [
     'a protected column in a concatenated fragment',
     `sqlite.exec('UPDATE other_table SET ' + ('life' + 'cycle_state') + ' = ' + input);`,
-    'protected or unresolved write target',
   ],
-  [
-    'a nonconstant table position',
-    `sqlite.exec(\`DELETE FROM "main"."\${input}" WHERE id = 1\`);`,
-    'protected or unresolved write target',
-  ],
-  ['opaque SQL outside a declared pass-through', 'sqlite.exec(input);', 'opaque'],
+  ['a nonconstant table position', `sqlite.exec(\`DELETE FROM "main"."\${input}" WHERE id = 1\`);`],
+  ['opaque SQL outside the baseline', 'sqlite.exec(input);'],
+  ['a parameter with a statement terminator', 'sqlite.exec(input + ";");'],
+  ['a literal prefix with a parameter body', 'sqlite.exec("/* prefix */ " + input);'],
 ]) {
-  test(`the scoped Workspace SQL guard refuses ${label}`, () => {
+  test(`the Workspace SQL census refuses ${label}`, () => {
     const body = [
       'declare const sqlite: import("better-sqlite3").Database;',
-      'declare const input: string;',
-      statement,
+      'function injected(input: string) {',
+      `  ${statement}`,
+      '}',
     ].join('\n');
     assert.throws(
       () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
-      (error) => error.message.includes(`apps/nanocore/src/storage/fs-layout.ts:3 (${reason})`)
+      /fs-layout\.ts:3 \(opaque\).*#injected sha256:/
     );
   });
 }
@@ -149,7 +147,7 @@ test('the collection writer mapping requires the admitted App database', () => {
           ? body
           : readFileSync(path, 'utf8')
       ),
-    /native-command-worker\.ts:4 \(protected or unresolved write target\)/
+    /native-command-worker\.ts:4 \(opaque\)/
   );
 });
 

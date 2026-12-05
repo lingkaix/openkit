@@ -490,7 +490,7 @@ describe('scoped storage databases', () => {
       'workspaces',
       'ws_00000000-0000-73c3-900f-8d310e4ba201',
       'db',
-      'workspace.sqlite'
+      'ws_ws_00000000-0000-73c3-900f-8d310e4ba201.gen_1.sqlite'
     );
 
     try {

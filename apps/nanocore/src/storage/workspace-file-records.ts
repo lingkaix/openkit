@@ -2597,12 +2597,15 @@ export function projectWorkspaceSystemRecord(workspace: WorkspaceRecord) {
   return preserveDescriptiveRecord(record, known, known) as typeof known;
 }
 
-/** Reads the complete native transcript, never a mutable event file. */
-export function readWorkspaceTurnEvents(workspaceRoot: string, turn: Turn): SseEventEnvelope[] {
-  return readNativeTurnEvents(
-    nativeProductScope(dirname(dirname(workspaceRoot)), turn.owner, workspaceRoot),
-    turn
-  ) as SseEventEnvelope[];
+/** Reads the complete transcript from the selected native Workspace scope. */
+export function readWorkspaceTurnEvents(scope: NativeProductScope, turn: Turn): SseEventEnvelope[] {
+  if (
+    scope.owner.kind !== 'workspace' ||
+    turn.owner.kind !== 'workspace' ||
+    scope.owner.workspaceId !== turn.owner.workspaceId
+  )
+    throw new Error('Workspace transcript requires its owning Workspace.');
+  return readNativeTurnEvents(scope, turn) as SseEventEnvelope[];
 }
 
 /**

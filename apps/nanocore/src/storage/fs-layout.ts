@@ -509,7 +509,16 @@ function resolveWorkspaceDatabase(
     throw new Error('Workspace generation reader is unavailable.');
   const selected = dataRoot ? readSelectedWorkspaceGeneration!(dataRoot, workspaceId) : undefined;
   if (selected?.generation === null) throw new Error('Workspace has no published database.');
-  if (!selected && portable) return join(workspaceRoot, 'db', 'workspace.sqlite');
+  if (!selected && portable) {
+    if (!dataRoot) return join(workspaceRoot, 'db', 'workspace.sqlite');
+    try {
+      // A provisioned Data Root may have a private first generation before its registry commit.
+      readDataRootLayoutMarker(dataRoot);
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      return join(workspaceRoot, 'db', 'workspace.sqlite');
+    }
+  }
   return workspaceGenerationPath(workspaceRoot, workspaceId, selected?.generation ?? 1);
 }
 
@@ -672,11 +681,13 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
     )
       throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
 
-    if (
-      path.endsWith(`${sep}workspace.sqlite`) &&
-      !/^workspaces\/[^/]+\/db\/workspace\.sqlite$/.test(reportPath)
-    ) {
-      throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
+    if (path.endsWith(`${sep}workspace.sqlite`)) {
+      const snapshot =
+        /^server\/backups\/workspaces\/([^/]+)\/([^/]+)\/db\/workspace\.sqlite$/.exec(reportPath);
+      // The backup owner verifies this portable member before use. Boot does not open it as authority.
+      if (snapshot && isEntityId('ws', snapshot[1]) && isEntityId('wsbak', snapshot[2])) continue;
+      if (!/^workspaces\/[^/]+\/db\/workspace\.sqlite$/.test(reportPath))
+        throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
     }
   }
 }

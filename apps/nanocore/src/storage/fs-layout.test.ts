@@ -41,6 +41,7 @@ import {
   ensureWorkspaceLayout,
   readDataRootLayoutMarker,
   resolveDataRootPath,
+  workspaceFileDbPath,
 } from './fs-layout.js';
 
 import { applyMigrations } from './migrate.js';
@@ -741,6 +742,43 @@ describe('ensureLayout', () => {
     );
 
     expect(() => ensureLayout(root)).toThrow(/database ownership violation/);
+  });
+
+  it('admits a portable SQLite member only at its canonical Workspace backup location', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
+    ensureLayout(root);
+    const pool = join(
+      root,
+      'server',
+      'backups',
+      'workspaces',
+      'ws_00000000-0000-73c3-900f-8d310e4ba201'
+    );
+    const backup = join(pool, 'wsbak_00000000-0000-7000-8000-000000000001', 'db');
+    mkdirSync(backup, { recursive: true });
+    writeFileSync(join(backup, 'workspace.sqlite'), 'retained backup member');
+    const misplaced = join(pool, 'unowned', 'db');
+    mkdirSync(misplaced, { recursive: true });
+    writeFileSync(join(misplaced, 'workspace.sqlite'), 'unowned database');
+
+    expect(() => ensureLayout(root)).toThrow(/database ownership violation: .*unowned/);
+    rmSync(misplaced, { recursive: true });
+    expect(() => ensureLayout(root)).not.toThrow();
+    expect(readFileSync(join(backup, 'workspace.sqlite'), 'utf8')).toBe('retained backup member');
+  });
+
+  it('selects generation one before registration only in a provisioned Data Root', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'openkit-layout-'));
+    ensureLayout(root);
+    const workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201';
+    const workspace = join(root, 'workspaces', workspaceId);
+    expect(workspaceFileDbPath(workspace, workspaceId)).toBe(
+      join(workspace, 'db', `ws_${workspaceId}.gen_1.sqlite`)
+    );
+    const isolated = join(root, 'capture', 'workspaces', workspaceId);
+    expect(workspaceFileDbPath(isolated, workspaceId)).toBe(
+      join(isolated, 'db', 'workspace.sqlite')
+    );
   });
 
   it('allows canonical database filenames under their owning scopes', async () => {

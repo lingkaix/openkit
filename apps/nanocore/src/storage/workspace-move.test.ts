@@ -84,22 +84,28 @@ function rows(path: string, table: string): unknown[] {
 }
 
 /** Copies a stopped owner's actual files, preserving required modes and omitting empty directories. */
-function copyInventory(source: string, target: string, relative = '') {
+function copyInventory(source: string, target: string, sourceDatabase: string, relative = '') {
   const result: { path: string; bytes: number; sha256: string; mode: number }[] = [];
   for (const name of readdirSync(join(source, relative)).sort()) {
     const path = relative ? `${relative}/${name}` : name;
     if (/^(indexes|logs|projections)(\/|$)/.test(path)) continue;
     const from = join(source, path);
     const stat = statSync(from);
-    if (stat.isDirectory()) result.push(...copyInventory(source, target, path));
+    if (stat.isDirectory()) result.push(...copyInventory(source, target, sourceDatabase, path));
     else {
       expect(stat.isFile()).toBe(true);
-      const to = join(target, path);
+      const entryPath = from === sourceDatabase ? 'db/workspace.sqlite' : path;
+      const to = join(target, entryPath);
       mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
       copyFileSync(from, to);
       chmodSync(to, stat.mode & 0o777);
       const bytes = readFileSync(to);
-      result.push({ path, bytes: bytes.length, sha256: sha(bytes), mode: stat.mode & 0o777 });
+      result.push({
+        path: entryPath,
+        bytes: bytes.length,
+        sha256: sha(bytes),
+        mode: stat.mode & 0o777,
+      });
     }
   }
   return result;
@@ -164,7 +170,11 @@ async function fixture() {
   });
   const bundleRoot = join(root, 'bundle');
   mkdirSync(bundleRoot, { mode: 0o700 });
-  const inventory = copyInventory(join(parent, 'workspaces', workspaceId), bundleRoot);
+  const inventory = copyInventory(
+    join(parent, 'workspaces', workspaceId),
+    bundleRoot,
+    workspaceDbPath(parent, workspaceId)
+  );
   const sourceDb = new Database(workspaceDbPath(sourceRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,

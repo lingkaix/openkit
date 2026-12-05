@@ -30,10 +30,10 @@ describe('storage layout report', () => {
   it('T1 reports each current baseline only for its native owner without changing bytes', async () => {
     const root = createDataRoot();
     const core = openCoreDb(root);
+    applyMigrations(core);
     const workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201';
     const workspace = openWorkspaceDb(root, workspaceId);
     try {
-      applyMigrations(core);
       applyScopedMigrations(workspace);
       const tables = workspace.sqlite
         .prepare(
@@ -60,11 +60,11 @@ describe('storage layout report', () => {
   it('reports target database ledgers', async () => {
     const dataRoot = createDataRoot();
     const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
     const userDb = openUserDb(dataRoot, 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b');
     const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
 
     try {
-      applyMigrations(coreDb);
       applyScopedMigrations(userDb);
       applyScopedMigrations(workspaceDb);
 

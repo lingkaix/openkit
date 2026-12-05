@@ -736,22 +736,31 @@ export async function runWorkspaceLifecycleExclusive<T>(
   execute: (freeze: WorkspaceFrozenAdmission) => Promise<T>
 ): Promise<T> {
   const { coreDb, workspaceId } = owner;
+  return getControlStoreWorkerClient().runWorkspaceDeletionExclusive(
+    coreDb.dataRoot,
+    workspaceId,
+    () => withWorkspaceLifecycleFreeze(owner, execute)
+  );
+}
+
+/** Acquires the writer drain under the caller's existing Workspace topology lock. */
+async function withWorkspaceLifecycleFreeze<T>(
+  { coreDb, workspaceId }: LifecycleOwner,
+  execute: (freeze: WorkspaceFrozenAdmission) => Promise<T>
+): Promise<T> {
   const client = getControlStoreWorkerClient();
-  return client.runWorkspaceDeletionExclusive(coreDb.dataRoot, workspaceId, async () => {
-    const freeze = await client.tryFreezeWorkspaceAfterDrain(
-      coreDb.dataRoot,
-      workspaceId,
-      async () => [],
-      () => []
-    );
-    if (freeze.status !== 'frozen')
-      throw workspaceLifecycleConflict('Workspace admission is busy.');
-    try {
-      return await execute(freeze);
-    } finally {
-      freeze.release();
-    }
-  });
+  const freeze = await client.tryFreezeWorkspaceAfterDrain(
+    coreDb.dataRoot,
+    workspaceId,
+    async () => [],
+    () => []
+  );
+  if (freeze.status !== 'frozen') throw workspaceLifecycleConflict('Workspace admission is busy.');
+  try {
+    return await execute(freeze);
+  } finally {
+    freeze.release();
+  }
 }
 
 /** Acknowledges W4 and completes an immediately quiescent archive under the same freeze. */
@@ -830,28 +839,41 @@ export async function deleteWorkspaceGeneration(
   requestId: string
 ) {
   admitWorkspaceLifecycle(owner, actor);
-  return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
-    admitWorkspaceLifecycle(owner, actor);
-    const fact = current(owner);
-    if (fact.state === 'active')
-      throw workspaceLifecycleConflict(
-        'Use workspace.archive with deleteAfter: true to delete an Active Workspace.'
+  const { coreDb, workspaceId } = owner;
+  return getControlStoreWorkerClient().runWorkspaceDeletionExclusive(
+    coreDb.dataRoot,
+    workspaceId,
+    async () => {
+      admitWorkspaceLifecycle(owner, actor);
+      const fact = current(owner);
+      if (fact.state === 'active')
+        throw workspaceLifecycleConflict(
+          'Use workspace.archive with deleteAfter: true to delete an Active Workspace.'
+        );
+      const replay = readWorkspaceLifecycleReceipt(
+        owner,
+        'workspace.lifecycle-delete',
+        requestId,
+        `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
       );
-    const replay = readWorkspaceLifecycleReceipt(
-      owner,
-      'workspace.lifecycle-delete',
-      requestId,
-      `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
-    );
-    if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
-      return {
-        ...deletionResult.parse(JSON.parse(replay)),
-        cleaned: await reapDeletedWorkspace(owner),
-      };
-    if (fact.state !== 'archived' || fact.revision !== expectedRevision)
+      // The Deleted gate stays closed while the exact receipt authorizes physical reaping.
+      if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
+        return {
+          ...deletionResult.parse(JSON.parse(replay)),
+          cleaned: await reapDeletedWorkspace(owner),
+        };
+      if (fact.state === 'archived')
+        return withWorkspaceLifecycleFreeze(owner, (freeze) => {
+          const frozen = current(owner);
+          if (frozen.state !== 'archived' || frozen.revision !== expectedRevision)
+            throw workspaceLifecycleConflict(
+              'Delete requires the current Archived Workspace revision.'
+            );
+          return deleteArchived(owner, freeze, frozen, actor, requestId);
+        });
       throw workspaceLifecycleConflict('Delete requires the current Archived Workspace revision.');
-    return deleteArchived(owner, freeze, fact, actor, requestId);
-  });
+    }
+  );
 }
 
 /** Rejoins durable Workspace work in the existing recovery and maintenance pass. */
@@ -873,22 +895,32 @@ export async function reconcileWorkspaceLifecycles(
   for (const workspaceId of workspaces) {
     const owner = { coreDb, store, workspaceId };
     try {
-      const stillArchiving = await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
-        const fact = current(owner);
-        if (fact.state === 'archiving')
-          return (await finishArchive(owner, freeze, fact)).state === 'archiving';
-        else if (fact.state === 'deleted') await reapDeletedWorkspace(owner);
-        else if (fact.state === 'restoring') {
-          if (fact.generation === null) {
-            await commitWorkspaceLifecycle(owner, freeze, 'W3', fact);
-            return;
+      const stillArchiving = await getControlStoreWorkerClient().runWorkspaceDeletionExclusive(
+        coreDb.dataRoot,
+        workspaceId,
+        async () => {
+          if (current(owner).state === 'deleted') {
+            await reapDeletedWorkspace(owner);
+            return false;
           }
-          // After process loss this owner retains the selector. A deterministic path alone
-          // cannot prove which process created a leftover stage or next-generation file.
-          preflightWorkspaceGeneration(owner);
-          await commitWorkspaceLifecycle(owner, freeze, 'W2', fact);
+          return withWorkspaceLifecycleFreeze(owner, async (freeze) => {
+            const fact = current(owner);
+            if (fact.state === 'archiving')
+              return (await finishArchive(owner, freeze, fact)).state === 'archiving';
+            if (fact.state === 'restoring') {
+              if (fact.generation === null) {
+                await commitWorkspaceLifecycle(owner, freeze, 'W3', fact);
+                return false;
+              }
+              // After process loss this owner retains the selector. A deterministic path alone
+              // cannot prove which process created a leftover stage or next-generation file.
+              preflightWorkspaceGeneration(owner);
+              await commitWorkspaceLifecycle(owner, freeze, 'W2', fact);
+            }
+            return false;
+          });
         }
-      });
+      );
       if (stillArchiving && interruptTurn) {
         const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
         let turns: string[];

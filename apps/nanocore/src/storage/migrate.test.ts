@@ -363,6 +363,9 @@ describe('database setup', () => {
         'workspace_id',
         'owner_user_id',
         'status',
+        'lifecycle_state',
+        'active_db_generation',
+        'delete_after',
         'revision',
         'created_at',
         'updated_at',
@@ -905,7 +908,7 @@ describe('database setup', () => {
       ]);
       expect(listTableNames(workspaceDb)).not.toContain('session');
       expect(workspaceDbPath(dataRoot, 'workspace_1')).toMatch(
-        /workspaces\/workspace_1\/db\/workspace\.sqlite$/
+        /workspaces\/workspace_1\/db\/ws_workspace_1\.gen_1\.sqlite$/
       );
     } finally {
       workspaceDb.sqlite.close();

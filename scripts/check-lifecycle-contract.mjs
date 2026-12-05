@@ -231,8 +231,9 @@ if (import.meta.main) {
     const contract = JSON.parse(readFileSync(path, 'utf8'));
     console.log(JSON.stringify(validateLifecycleContract(contract)));
     if (!process.argv[2]) {
-      const { sites, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
+      const { sites, knownSql, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
       for (const { id, site } of sites) console.log(`${id} ${site}`);
+      console.log(`SQLite SQL inputs: ${knownSql} constant, ${reviewedSql.opaque} opaque`);
       console.log(
         `Reviewed SQL baseline: ${reviewedSql.opaque} opaque sites, ${reviewedSql.raw} raw batch uses`
       );

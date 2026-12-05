@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Worker as NativeWorker } from 'node:worker_threads';
@@ -291,8 +291,9 @@ function snapshot(f: Fixture) {
   });
   const core = recoveryJournalFacts(observer, f.dataRoot);
   observer.close();
-  const workspace = rows(join(copy, 'workspace', 'workspace.sqlite'), 'control_workspaces');
-  const audit = rows(join(copy, 'workspace', 'workspace.sqlite'), 'audit_events');
+  const retainedWorkspace = join(copy, 'workspace', basename(workspacePath));
+  const workspace = rows(retainedWorkspace, 'control_workspaces');
+  const audit = rows(retainedWorkspace, 'audit_events');
   return {
     core,
     owned: core.find((row) => row.admission_id === f.backupId)!,

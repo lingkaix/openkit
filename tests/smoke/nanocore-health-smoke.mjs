@@ -6,16 +6,21 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { prepareNanoHostOwner } from '../../apps/nanocore/dist/app.js';
 import { ensureLocalUser } from '../../apps/nanocore/dist/auth/identity.js';
 import { FsStore } from '../../apps/nanocore/dist/lib/store.js';
+import { FileStorageAdmission } from '../../apps/nanocore/dist/storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../../apps/nanocore/dist/storage/control-store-worker-client.js';
-import { openCoreDb } from '../../apps/nanocore/dist/storage/db.js';
+import { openCoreDb, readWorkspaceLifecycle } from '../../apps/nanocore/dist/storage/db.js';
 import { applyMigrations } from '../../apps/nanocore/dist/storage/migrate.js';
 import { nanoHostStoreDescriptor } from '../../apps/nanocore/dist/storage/nanohost-store-descriptor.js';
-import { createWorkspaceDeletionRequest } from '../../apps/nanocore/dist/workspace-deletion-request.js';
+import {
+  archiveWorkspace,
+  deleteWorkspaceGeneration,
+} from '../../apps/nanocore/dist/storage/workspace-lifecycle.js';
 import { recordWorkspaceOwnerMembership } from '../../apps/nanocore/dist/workspace-membership.js';
 import { observeInitialMaintenance } from './nanocore-maintenance-observer.mjs';
 
@@ -30,7 +35,7 @@ async function main() {
   const appPort = await findOpenPort();
   const nanoHostPort = await findOpenPort();
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-nano-smoke-'));
-  const deletion = await seedWorkspaceDeletionRequest(dataRoot);
+  const deletion = await seedWorkspaceDeletion(dataRoot);
   await writeNanoHostConfig(dataRoot, nanoHostPort);
   const child = spawn(
     process.execPath,
@@ -161,8 +166,8 @@ async function main() {
   }
 }
 
-/** Seeds one active Workspace and pre-listener deletion request in the disposable data root. */
-async function seedWorkspaceDeletionRequest(dataRoot) {
+/** Commits a deletion before boot so the listener must recover the fence and exact receipt. */
+async function seedWorkspaceDeletion(dataRoot) {
   const coreDb = openCoreDb(dataRoot);
   try {
     applyMigrations(coreDb);
@@ -182,18 +187,31 @@ async function seedWorkspaceDeletionRequest(dataRoot) {
       ownerUserId: localUserId,
       workspaceId: workspace.id,
     });
+    const admitted = await prepareNanoHostOwner(coreDb, { enabled: () => true });
+    if (admitted.state !== 'ready') {
+      throw new Error(`Unable to admit the smoke fixture's NanoHost store: ${admitted.reason}.`);
+    }
+    const actor = { kind: 'user', userId: localUserId };
+    const lifecycle = {
+      coreDb,
+      store,
+      workspaceId: workspace.id,
+      deletion: {
+        admission: new FileStorageAdmission(dataRoot, () => 0n),
+        release: { version: 'source', buildId: '1'.repeat(40) },
+      },
+    };
+    const archived = await archiveWorkspace(lifecycle, actor, false);
+    const fact = readWorkspaceLifecycle(coreDb.sqlite, workspace.id);
+    if (archived.state !== 'archived' || fact?.state !== 'archived') {
+      throw new Error('The smoke Workspace did not reach Archived.');
+    }
     const request = {
-      confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-      expectedRegistryRevision: 1,
+      confirmation: `permanently-delete-workspace:${workspace.id}:${fact.revision}`,
+      expectedRegistryRevision: fact.revision,
       requestId: '00000000-0000-4000-8000-000000000001',
     };
-    createWorkspaceDeletionRequest(dataRoot, {
-      ...request,
-      createdAt: new Date().toISOString(),
-      initiatingUserId: localUserId,
-      originalOwnerUserId: localUserId,
-      workspaceId: workspace.id,
-    });
+    await deleteWorkspaceGeneration(lifecycle, actor, fact.revision, request.requestId);
     return { request, workspaceId: workspace.id };
   } finally {
     coreDb.sqlite.close();
