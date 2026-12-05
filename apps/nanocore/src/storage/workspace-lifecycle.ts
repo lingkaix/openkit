@@ -430,7 +430,7 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
     if (unsupported.length)
       throw new OperationError(
         'workspace_lifecycle_conflict',
-        'Workspace child census includes work without a scoped stop operation.',
+        'Workspace child census includes work without a scoped stop operation. Settle the listed work and retry workspace.archive.',
         409,
         {
           details: { children: unsupported },
@@ -905,6 +905,10 @@ export async function deleteWorkspaceGeneration(
             );
           return deleteArchived(owner, freeze, frozen, actor, requestId);
         });
+      if (fact.state === 'archiving')
+        throw workspaceLifecycleConflict(
+          'Wait for archive to complete or use workspace.unarchive to return to Active.'
+        );
       throw workspaceLifecycleConflict('Delete requires the current Archived Workspace revision.');
     }
   );
