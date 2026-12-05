@@ -673,8 +673,8 @@
       "spec": {
         "heading": "Durable Image Settlement",
         "path": "docs/specs/20260910-persistent_worker_volumes.md",
-        "lineStart": 221,
-        "lineEnd": 221
+        "lineStart": 223,
+        "lineEnd": 223
       },
       "schemaTypes": [
         {
@@ -1547,8 +1547,8 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 19,
-          "lineEnd": 19
+          "lineStart": 20,
+          "lineEnd": 20
         }
       ],
       "tests": [
