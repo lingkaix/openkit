@@ -602,6 +602,8 @@ fn execute_create_command(
     })
 }
 
+type EffectExecution = Result<ExecutedEffectResult, &'static str>;
+
 /// Calls the one existing local owner selected by a fixed effect path.
 ///
 /// # Errors
@@ -611,7 +613,7 @@ fn execute_create_command(
 fn execute_effect_command(
     coordinator: &mut EpochCoordinator,
     command: &mut PolledEffectCommand,
-) -> Result<ExecutedEffectResult, &'static str> {
+) -> EffectExecution {
     let mut observation = telemetry::Observation::start(
         if matches!(
             command.kind,
@@ -1288,6 +1290,42 @@ fn stop_epoch_result_failure(fault: EpochFault) -> OuterSessionFailure {
     )
 }
 
+/// Stages a completed Stop in the existing result slot before checking member liveness.
+///
+/// A terminal Stop with no reply still ends carriage. Other effects retain the
+/// Harness export-before-fence checkpoint before result publication.
+fn stage_stop_or_check_liveness(
+    command: PolledEffectCommand,
+    executed: EffectExecution,
+    pending_result: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
+    check_member_liveness: impl FnOnce() -> Result<(), EpochFault>,
+) -> Result<Option<(PolledEffectCommand, EffectExecution)>, OuterSessionFailure> {
+    let executed = match executed {
+        Ok(ExecutedEffectResult::StopEpochFault(fault)) => {
+            return Err(stop_epoch_result_failure(fault));
+        }
+        Ok(result @ ExecutedEffectResult::Json(_))
+            if command.kind == RuntimeEffectKind::DeleteSandbox =>
+        {
+            *pending_result = Some((command, result));
+            return Ok(None);
+        }
+        other => other,
+    };
+    check_member_liveness().map_err(|fault| {
+        attach_member_failure(
+            OuterSessionFailure::terminal(
+                OuterSessionStage::Execute,
+                OuterSessionOperation::from(command.kind),
+                None,
+                "nanohost epoch member failed",
+            ),
+            fault,
+        )
+    })?;
+    Ok(Some((command, executed)))
+}
+
 /// Drains the same accepted Stop reply before it handles an observed Epoch fault.
 ///
 /// An unresponsive peer must not delay the terminal fence indefinitely. A failed or
@@ -1720,26 +1758,16 @@ async fn run_sessions(
                                 }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };
-                            // A synchronous effect must not publish success while Harness
-                            // completion is still crossing the export-before-fence barrier.
-                            if !matches!(&executed, Ok(ExecutedEffectResult::StopEpochFault(_)))
-                                && let Err(fault) = coordinator.check_member_liveness()
-                            {
-                                return Err(attach_member_failure(
-                                    OuterSessionFailure::terminal(
-                                        OuterSessionStage::Execute,
-                                        OuterSessionOperation::from(command.kind),
-                                        None,
-                                        "nanohost epoch member failed",
-                                    ),
-                                    fault,
-                                ));
-                            }
+                            let Some((mut command, executed)) = stage_stop_or_check_liveness(
+                                command,
+                                executed,
+                                pending_result,
+                                || coordinator.check_member_liveness(),
+                            ).map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                            else {
+                                continue;
+                            };
                             let result = match executed {
-                                Ok(ExecutedEffectResult::StopEpochFault(fault)) => {
-                                    return Err(stop_epoch_result_failure(fault)
-                                        .with_reconnect_after(Some(generation)));
-                                }
                                 Ok(ExecutedEffectResult::Create(outcome)) => {
                                     if matches!(create_admission, Some(CreateAdmission::First)) {
                                         receipt_store.settle(&command.request_id, outcome.clone())
@@ -2120,6 +2148,84 @@ mod tests {
                 .to_string()
                 .contains("stage=result operation=sandbox.delete")
         );
+    }
+
+    #[tokio::test]
+    async fn stop_checkpoint_stages_scoped_reply_before_handling_member_fault() {
+        use crate::epoch_coordinator::{EpochFault, RuntimeEffectKind};
+        use std::cell::Cell;
+
+        let epoch = "hepoch_019af584-8888-7abc-8abc-aabbccddeeff";
+        let request_id = "ab".repeat(32);
+        let proof = serde_json::json!({
+            "state": "deleted",
+            "proofKind": "exact",
+            "sandboxId": "nh-keplbp5c6sa3ohuf",
+            "incarnationId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
+            "originPhysicalEpoch": epoch,
+            "observingPhysicalEpoch": epoch,
+        });
+        let command = || super::PolledEffectCommand {
+            kind: RuntimeEffectKind::DeleteSandbox,
+            request_id: request_id.clone(),
+            origin_physical_epoch: Some(epoch.into()),
+            input: serde_json::Value::Null,
+            file_data: None,
+            admission_failure: None,
+            trace_context: opentelemetry::Context::new(),
+        };
+        // Execution has returned its proof. The member fault is ready but no reply is stored yet.
+        let fault = Cell::new(Some(EpochFault::MemberExited(None)));
+        let mut pending = None;
+        let continuing = super::stage_stop_or_check_liveness(
+            command(),
+            Ok(super::ExecutedEffectResult::Json(proof.clone())),
+            &mut pending,
+            || Err(fault.take().expect("pending member fault")),
+        )
+        .expect("stage the existing reply without taking the fault");
+        assert!(continuing.is_none());
+        let (queued_command, super::ExecutedEffectResult::Json(queued_proof)) = pending
+            .take()
+            .expect("completed Stop staged in result slot")
+        else {
+            panic!("staged Stop must have a wire result");
+        };
+        let mut submitted = None;
+        let failure = super::submit_stop_before_fault(
+            async {
+                tokio::task::yield_now().await;
+                submitted = Some((queued_command.request_id, queued_proof));
+                Ok(())
+            },
+            std::future::ready(fault.take().expect("fault was not consumed at staging")),
+        )
+        .await
+        .expect_err("member fault remains terminal after submission");
+        assert_eq!(submitted, Some((request_id.clone(), proof)));
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=result operation=sandbox.delete")
+        );
+
+        // Without a reply, the same checkpoint still reports the member fault.
+        fault.set(Some(EpochFault::MemberExited(None)));
+        let Err(failure) = super::stage_stop_or_check_liveness(
+            command(),
+            Err("no Stop result"),
+            &mut pending,
+            || Err(fault.take().expect("pending member fault")),
+        ) else {
+            panic!("a Stop without a reply must propagate the member fault");
+        };
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=execute operation=sandbox.delete")
+        );
+        assert!(pending.is_none());
+        assert!(fault.take().is_none());
     }
 
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
