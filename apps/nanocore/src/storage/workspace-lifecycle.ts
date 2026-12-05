@@ -32,7 +32,6 @@ import {
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from './control-store-worker-client.js';
-import type { ControlSqlStatement } from './control-store-worker-protocol.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import {
   openWorkspaceReadDb,
@@ -182,7 +181,6 @@ export async function commitWorkspaceLifecycle(
     generation?: number;
     deleteAfter?: boolean;
     receipt?: LifecycleReceipt;
-    audit?: ControlSqlStatement;
   } = {}
 ): Promise<Fact> {
   const { coreDb, workspaceId } = owner;
@@ -202,7 +200,7 @@ export async function commitWorkspaceLifecycle(
     throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
   if (options.actor)
     admitWorkspaceLifecycle(owner, options.actor, edgeId === 'W4' && options.deleteAfter);
-  if (edgeId === 'W8' && (!options.actor || !options.receipt || !options.audit))
+  if (edgeId === 'W8' && (!options.actor || !options.receipt))
     throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
   const { from, to } = edges[edgeId];
   if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
@@ -257,7 +255,17 @@ export async function commitWorkspaceLifecycle(
           },
         ]
       : []),
-    ...(options.audit ? [options.audit] : []),
+    ...(edgeId === 'W8' && options.actor && options.receipt
+      ? [
+          prepareWorkspaceDeletionTerminalAudit({
+            coreDb,
+            workspaceId,
+            requestId: options.receipt.requestId,
+            actorId: options.actor.userId,
+            revision: fact.revision + 1,
+          }),
+        ]
+      : []),
   ]);
   return current(owner);
 }
@@ -663,16 +671,8 @@ async function deleteArchived(
     expectedBytes: selected.bytes,
     expectedSha256: selected.sha256,
   });
-  const audit = prepareWorkspaceDeletionTerminalAudit({
-    coreDb,
-    workspaceId,
-    requestId,
-    actorId: actor.userId,
-    revision: fact.revision + 1,
-  });
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
     actor,
-    audit,
     receipt: {
       command: 'workspace.lifecycle-delete',
       requestId,

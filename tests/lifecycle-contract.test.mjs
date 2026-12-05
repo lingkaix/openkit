@@ -134,6 +134,54 @@ for (const [label, statement, reason] of [
   });
 }
 
+test('the collection writer mapping requires the admitted App database', () => {
+  const body = [
+    "import type { CoreDb } from '../storage/db.js';",
+    "import { collectionTableName, quoteIdent } from './native.js';",
+    'function insertRecordRow(appDb: CoreDb, collection: { id: string }, quoted: string, placeholders: string) {',
+    `  appDb.sqlite.prepare(\`INSERT INTO \${quoteIdent(collectionTableName(collection.id))} (\${quoted}) VALUES (\${placeholders})\`).run();`,
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      checkWorkspaceLifecycleWriters(contract, (path) =>
+        path.endsWith('/generative-kernel/native-command-worker.ts')
+          ? body
+          : readFileSync(path, 'utf8')
+      ),
+    /native-command-worker\.ts:4 \(protected or unresolved write target\)/
+  );
+});
+
+test('the write map rejects a new raw statement-batch caller with constant SQL', () => {
+  const body = [
+    "import { getControlStoreWorkerClient } from './control-store-worker-client.js';",
+    "getControlStoreWorkerClient().write('core:fixture', [",
+    "  { mode: 'get', sql: 'SELECT 1', parameters: [] },",
+    ']);',
+  ].join('\n');
+  assert.throws(
+    () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+    /Unmapped raw statement-batch caller:[\s\S]*apps\/nanocore\/src\/storage\/fs-layout\.ts:2/
+  );
+});
+
+test('the write map rejects a change to a listed SQL producer', () => {
+  assert.throws(
+    () =>
+      checkWorkspaceLifecycleWriters(contract, (path) => {
+        const body = readFileSync(path, 'utf8');
+        return path.endsWith('/src/audit-events.ts')
+          ? body.replace(
+              '  assertNoUnsafeAuditValue(input);',
+              '  // drift\n  assertNoUnsafeAuditValue(input);'
+            )
+          : body;
+      }),
+    /Workspace SQL proof changed: apps\/nanocore\/src\/audit-events\.ts#prepareAuditEventStatement/
+  );
+});
+
 const brokenTables = [
   ['missing trigger', (c) => delete c.transitions[0].trigger, /trigger/],
   [
