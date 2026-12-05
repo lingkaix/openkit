@@ -5,6 +5,7 @@ import type { CoreDb } from '../storage/db.js';
 import type { ControlExecutionAttemptCommand } from '../storage/execution-attempt-codecs.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import * as records from './execution-attempt-records.js';
+import { notifySchedulerCapacityRelease } from './scheduler-capacity-wake.js';
 
 export { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js';
 
@@ -159,7 +160,7 @@ export async function closeSchedulerExecutionAttemptWithoutEffects(
   db: CoreDb,
   input: Parameters<typeof records.closeSchedulerExecutionAttemptWithoutEffects>[1]
 ) {
-  return withSchedulerPreparationPublication(
+  const closed = await withSchedulerPreparationPublication(
     db,
     input.attemptId,
     async () =>
@@ -175,6 +176,9 @@ export async function closeSchedulerExecutionAttemptWithoutEffects(
         input.now
       ))!
   );
+  // A requeued contender still waits for the owner of the occupied slot to make progress.
+  if (!input.requeue && closed.phase === 'closed') notifySchedulerCapacityRelease(db.dataRoot);
+  return closed;
 }
 
 /** Commits the original close-with-fence tuple before its dependent effect or handoff. */
@@ -185,7 +189,7 @@ export async function closeSchedulerExecutionAttemptWithFence(
     { readonly proof: import('./execution-backend.js').ExecutionReleaseProof }
   >
 ) {
-  return (await publishAttempt(
+  const closed = (await publishAttempt(
     db,
     {
       kind: 'close-with-fence',
@@ -195,6 +199,8 @@ export async function closeSchedulerExecutionAttemptWithFence(
     },
     input.now
   ))!;
+  if (closed.phase === 'closed') notifySchedulerCapacityRelease(db.dataRoot);
+  return closed;
 }
 
 /** Commits an exact backend observation without replacing definite acceptance with uncertainty. */

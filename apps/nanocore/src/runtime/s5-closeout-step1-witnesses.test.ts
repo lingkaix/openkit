@@ -854,17 +854,16 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
   // ---------------------------------------------------------------------------
   // 6. S6 legacy 64-hex physicalEpoch rejection control
   // ---------------------------------------------------------------------------
-  s5Step1Witness(
-    'S5-STEP1-S6-LEGACY-EPOCH-REJECT: readiness refuses legacy 64-hex physicalEpoch once canonical hepoch_<uuidv7> is enforced',
-    async (registerCleanup) => {
-      const fixture = await createStockS3TransportRoot(registerCleanup);
-      return { fixture };
-    },
-    async ({ fixture }) => {
+  it('S5-STEP1-S6-LEGACY-EPOCH-REJECT: readiness refuses legacy 64-hex physicalEpoch', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      const fixture = await createStockS3TransportRoot((cleanup) => cleanups.push(cleanup));
       const legacyReadiness = await fixture.connectAndReady(LEGACY_HEX_EPOCH);
       expect(legacyReadiness.status).toBeGreaterThanOrEqual(400);
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup();
     }
-  );
+  });
 
   // ---------------------------------------------------------------------------
   // 7. S6 StopPending + same-Epoch reconnect negative control

@@ -12,14 +12,16 @@ import {
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
 
-/** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
+/** Expected cleanup exclusion while the original physical stop remains unproved. */
 export class NanoHostCleanupFencePendingError extends Error {
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
   public constructor(origin?: string) {
     super(
       origin === 'pre-witness'
         ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
-        : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
+        : origin === 'physical-stop-pending'
+          ? 'NanoHost Sandbox stop remains pending.'
+          : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
     );
   }
 }

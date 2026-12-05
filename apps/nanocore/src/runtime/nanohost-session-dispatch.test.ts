@@ -5197,6 +5197,48 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     }
   });
 
+  it('acknowledges StopPending as a typed cleanup hold without consuming a stop result or resending', async () => {
+    const { NanoHostCleanupFencePendingError } = await import(
+      './nanohost-runtime-target-records.js'
+    );
+    const h = await startW6Http2Host();
+    try {
+      const scope = fixtureIncarnation('s5-stop-pending');
+      const requestId = '9'.padStart(64, 'e');
+      const consumeResult = vi.fn(async () => undefined);
+      const result = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId,
+          input: {
+            incarnationId: scope.incarnationId,
+            backendSessionId: scope.backendSessionId,
+            sandboxId: scope.sandboxId,
+          },
+          beforeDelivery: () => () => undefined,
+          consumeResult,
+        })
+        .catch((error: unknown) => error);
+      const firstPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(firstPoll.status).toBe(200);
+      expect(JSON.parse(firstPoll.body)).toMatchObject(scopedCommand(scope, requestId));
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          state: 'stop-pending',
+          requestId,
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(consumeResult).not.toHaveBeenCalled();
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(await result).toBeInstanceOf(NanoHostCleanupFencePendingError);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation', async () => {
     const { NanoHostEffectNotEnqueuedError } = await import('./nanohost-session-dispatch.js');
     const h = await startW6Http2Host();

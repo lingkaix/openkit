@@ -88,10 +88,7 @@ import type {
   PreparedCurrentAgentSession,
   TurnStartRuntimeContext,
 } from './types';
-import {
-  recordWorkerBackendSessionMaterializing,
-  transitionWorkerBackendSessionState,
-} from './worker-backend-sessions';
+import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions';
 import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
@@ -2014,112 +2011,138 @@ describe('scheduler dispatch loop', () => {
     }
   );
 
-  it('ends overlapping background passes and later dispatches queued admissions in FIFO order', async () => {
-    // The modeled completion records its final through the packaged self-check owner.
-    vi.stubEnv('OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR', '1');
-    onTestFinished(() => vi.unstubAllEnvs());
-    const coreDb = createMigratedCoreDb(false);
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const executor = await NativeCompletingTurnExecutor.create(coreDb);
-    const manifest = agentManifest();
-    const gate = Promise.withResolvers<void>();
-    const entered = Promise.withResolvers<void>();
-    const prepare = executor.prepareAgentSessionForTurn.bind(executor);
-    let preparations = 0;
-    executor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
-      preparations += 1;
-      if (preparation.turn.id === testEntityId('tu', 'turn_claim_first')) {
-        entered.resolve();
-        await gate.promise;
-      }
-      return prepare(ownerStore, preparation);
-    };
-    await seedLocalSchedulerTarget(coreDb);
-    const snapshot = createInMemoryRuntimeConfigSnapshot({
-      agentManifests: [manifest],
-      dataRoot: null,
-      gatewayConfig: createTestGatewayConfig(),
-      providerRegistry: localProviderRegistry(),
-    });
-    const errors: unknown[] = [];
-    let timerTick: (() => void) | undefined;
-    const service = startSchedulerDispatchRetryService({
-      coreDb,
-      store,
-      turnExecutor: executor,
-      executionBackend: executor.executionBackend,
-
-      intervalMs: 60_000,
-      runtimeConfigSnapshot: () => snapshot,
-      onError: (error) => errors.push(error),
-      setInterval: (callback) => {
-        timerTick = callback;
-        return 'test-timer';
-      },
-      clearInterval: () => {},
-    });
-    for (const [index, suffix] of ['first', 'second', 'third'].entries()) {
-      const thread = await store.createThread('ws_00000000-0000-7000-8000-000000000001', suffix);
-      await publishTestAdmission(
-        store,
-        await createTestQueueEntry(coreDb, {
-          backendId: 'nanohost',
-          queueEntryId: `queue_claim_${suffix}`,
-          requestId: fixtureRequestId(`queue_claim_${suffix}`),
-          turnId: testEntityId('tu', `turn_claim_${suffix}`),
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: thread.id,
-          text: suffix,
-          requestedAgentId: manifest.id,
-          triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-          now: () => `2026-07-05T00:00:0${index}.000Z`,
-        })
-      );
-    }
-    const firstRun = service.runOnce();
-    try {
-      await vi.waitFor(() => expect(preparations).toBe(1), { timeout: 1000 });
-      timerTick?.();
-      const overlapPending = service.runOnce();
-      expect(preparations).toBe(1);
-      const overlap = await overlapPending;
-      expect(overlap?.startedTurns).toEqual([]);
-      expect(errors).toEqual([]);
-      gate.resolve();
-      await firstRun;
-      const [firstLease] = coreDb.sqlite
-        .prepare('SELECT attempt_id FROM scheduler_execution_attempts')
-        .all() as { attempt_id: string }[];
-      await closeOwnedExecutionAttempt(coreDb, {
-        attemptId: firstLease!.attempt_id,
+  it.each(['timer retry after pause', 'committed release'] as const)(
+    'ends overlapping passes and dispatches queued admissions in FIFO order on %s',
+    async (wake) => {
+      // The modeled completion records its final through the packaged self-check owner.
+      vi.stubEnv('OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR', '1');
+      onTestFinished(() => vi.unstubAllEnvs());
+      const coreDb = createMigratedCoreDb(false);
+      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-      for (const suffix of ['second', 'third']) {
-        const result = await service.runOnce();
-        expect(result?.startedTurns[0]?.dispatch.entry.queueEntryId).toBe(`queue_claim_${suffix}`);
-        await closeOwnedExecutionAttempt(coreDb, {
-          attemptId: result!.startedTurns[0]!.dispatch.attempt.attemptId,
-        });
+      const executor = await NativeCompletingTurnExecutor.create(coreDb);
+      const manifest = agentManifest();
+      const gate = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const prepare = executor.prepareAgentSessionForTurn.bind(executor);
+      let preparations = 0;
+      executor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+        preparations += 1;
+        if (preparation.turn.id === testEntityId('tu', 'turn_claim_first')) {
+          entered.resolve();
+          await gate.promise;
+        }
+        return prepare(ownerStore, preparation);
+      };
+      await seedLocalSchedulerTarget(coreDb);
+      const snapshot = createInMemoryRuntimeConfigSnapshot({
+        agentManifests: [manifest],
+        dataRoot: null,
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: localProviderRegistry(),
+      });
+      const errors: unknown[] = [];
+      let timerTick: (() => void) | undefined;
+      let paused = false;
+      const service = startSchedulerDispatchRetryService({
+        coreDb,
+        store,
+        turnExecutor: executor,
+        executionBackend: executor.executionBackend,
+
+        intervalMs: 60_000,
+        runtimeConfigSnapshot: () => ({
+          ...snapshot,
+          openKitConfig: {
+            ...snapshot.openKitConfig,
+            security: { ...snapshot.openKitConfig.security, pauseAgentWork: paused },
+          },
+        }),
+        onError: (error) => errors.push(error),
+        setInterval: (callback) => {
+          timerTick = callback;
+          return 'test-timer';
+        },
+        clearInterval: () => {},
+      });
+      for (const [index, suffix] of ['first', 'second', 'third'].entries()) {
+        const thread = await store.createThread('ws_00000000-0000-7000-8000-000000000001', suffix);
+        await publishTestAdmission(
+          store,
+          await createTestQueueEntry(coreDb, {
+            backendId: 'nanohost',
+            queueEntryId: `queue_claim_${suffix}`,
+            requestId: fixtureRequestId(`queue_claim_${suffix}`),
+            turnId: testEntityId('tu', `turn_claim_${suffix}`),
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            threadId: thread.id,
+            text: suffix,
+            requestedAgentId: manifest.id,
+            triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+            now: () => `2026-07-05T00:00:0${index}.000Z`,
+          })
+        );
       }
-      expect(preparations).toBe(3);
-      expect(executor.calls.map((call) => call.turnId)).toEqual([
-        testEntityId('tu', 'turn_claim_first'),
-        testEntityId('tu', 'turn_claim_second'),
-        testEntityId('tu', 'turn_claim_third'),
-      ]);
-      expect(errors).toEqual([]);
-    } finally {
-      gate.resolve();
-      await firstRun;
-      service.stop();
-      await drainNativeCompletions(coreDb);
-      coreDb.sqlite.close();
+      const firstRun = service.runOnce();
+      try {
+        await vi.waitFor(() => expect(preparations).toBe(1), { timeout: 1000 });
+        timerTick?.();
+        const overlapPending = service.runOnce();
+        expect(preparations).toBe(1);
+        const overlap = await overlapPending;
+        expect(overlap?.startedTurns).toEqual([]);
+        expect(errors).toEqual([]);
+        gate.resolve();
+        await firstRun;
+        const [firstLease] = coreDb.sqlite
+          .prepare('SELECT attempt_id FROM scheduler_execution_attempts')
+          .all() as { attempt_id: string }[];
+        const close = async (attemptId: string) => {
+          paused = wake === 'timer retry after pause';
+          expect(await closeOwnedExecutionAttempt(coreDb, { attemptId })).toMatchObject({
+            phase: 'closed',
+          });
+        };
+        await close(firstLease!.attempt_id);
+        for (const [index, suffix] of ['second', 'third'].entries()) {
+          if (wake === 'timer retry after pause') {
+            expect(executor.calls).toHaveLength(index + 1);
+            expect(await service.runOnce()).toMatchObject({
+              startedTurns: [],
+              terminalResult: { reason: 'agent-work-paused' },
+            });
+            paused = false;
+            timerTick!();
+          }
+          const turnId = testEntityId('tu', `turn_claim_${suffix}`);
+          const attemptId = await vi.waitFor(() => {
+            expect(executor.calls[index + 1]?.turnId).toBe(turnId);
+            const [attempt] = attemptRecords.listSchedulerExecutionAttemptsByTurnId(coreDb, turnId);
+            expect(attempt?.disposition).toBe('accepted');
+            return attempt!.attemptId;
+          });
+          await close(attemptId);
+        }
+        expect(preparations).toBe(3);
+        expect(executor.calls.map((call) => call.turnId)).toEqual([
+          testEntityId('tu', 'turn_claim_first'),
+          testEntityId('tu', 'turn_claim_second'),
+          testEntityId('tu', 'turn_claim_third'),
+        ]);
+        expect(errors).toEqual([]);
+      } finally {
+        gate.resolve();
+        await firstRun;
+        service.stop();
+        await drainNativeCompletions(coreDb);
+        coreDb.sqlite.close();
+      }
     }
-  });
+  );
 
   it.each(
     [true, false].flatMap((separateHandle) =>

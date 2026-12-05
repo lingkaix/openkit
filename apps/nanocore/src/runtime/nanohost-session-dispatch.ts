@@ -103,6 +103,7 @@ import {
 } from './nanohost-harness.js';
 import {
   getNanoHostRuntimeTarget,
+  NanoHostCleanupFencePendingError,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
   upsertNanoHostRuntimeTarget,
@@ -2977,7 +2978,7 @@ async function settleNanoHostCorrelatedResult(
       });
       recordResultCompletion = false;
       // The original allowance and exclusion stay held. This reply settles delivery only.
-      pending.reject(effectTransportError(409, 'NanoHost Sandbox stop remains pending.'));
+      pending.reject(new NanoHostCleanupFencePendingError('physical-stop-pending'));
       return;
     }
     if (isExactEffectFailure) {
