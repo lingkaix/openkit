@@ -331,6 +331,7 @@ import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recove
 import {
   createNanoHostInitialImageRequest,
   nanoHostBackendSessionId,
+  nanoHostSandboxId,
 } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
@@ -14308,8 +14309,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 throw new Error('materialize failed after external effect');
               }
               case 'bridge.close':
-              case 'sandbox.delete':
+              case 'sandbox.delete': {
                 expect(request.input.sandboxId).toBe(externalSandbox);
+                const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
+                if (!physicalEpoch) throw new Error('Cleanup requires its original physical Epoch.');
                 if (heldProducer) {
                   if (!producerConnection)
                     throw new Error('Cleanup producer readiness is required.');
@@ -14323,11 +14326,23 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     const holderId = createHash('sha256')
                       .update(`${request.requestId}:slot-holder`)
                       .digest('hex');
+                    const holderIncarnation = testEntityId('sbxi', 'cleanup-slot-holder');
+                    const holderSandbox = nanoHostSandboxId(holderIncarnation);
+                    const holderInput = {
+                      backendSessionId: nanoHostBackendSessionId(
+                        holderIncarnation,
+                        'cleanup-slot-holder'
+                      ),
+                      incarnationId: holderIncarnation,
+                      sandboxId: holderSandbox,
+                    };
                     const holderConsumed = vi.fn(async () => {});
                     const holder = heldProducer.effect({
                       kind: 'sandbox.delete',
                       requestId: holderId,
-                      input: { sandboxId: 'other-slot-holder' },
+                      input: holderInput,
+                      signal: request.signal,
+                      deliveryDeadlineUnixMs: request.deliveryDeadlineUnixMs,
                       beforeDelivery: () => () => {},
                       consumeResult: holderConsumed,
                     });
@@ -14337,7 +14352,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     );
                     expect(holderCommand).toMatchObject({
                       requestId: holderId,
-                      sandboxId: 'other-slot-holder',
+                      sandboxId: holderSandbox,
                     });
                     const first = heldProducer.effect(originalRequest);
                     await expect(first).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
@@ -14364,8 +14379,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     try {
                       await heldProducer.result(producerConnection, 'sandbox.delete', {
                         requestId: holderId,
-                        sandboxId: 'other-slot-holder',
-                        state: 'deleted',
+                        ...stockExactStopProof(holderInput, physicalEpoch),
                       });
                     } catch (error) {
                       // A failed original receipt ACK must leave the slot occupied, not admit a successor.
@@ -14382,7 +14396,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                       throw error;
                     }
                     await expect(holder).resolves.toMatchObject({
-                      sandboxId: 'other-slot-holder',
+                      sandboxId: holderSandbox,
                       state: 'deleted',
                     });
                     expect(holderConsumed).toHaveBeenCalledOnce();
@@ -14398,7 +14412,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   const result =
                     request.kind === 'bridge.close'
                       ? { state: 'closed' }
-                      : { sandboxId: request.input.sandboxId, state: 'deleted' };
+                      : stockExactStopProof(command!, physicalEpoch);
                   await heldProducer.result(producerConnection, request.kind, {
                     ...result,
                     requestId: request.requestId,
@@ -14415,7 +14429,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 if (request.kind === 'bridge.close') return { state: 'closed' };
                 if (failTeardown) throw new Error('original cleanup failed');
                 externalSandbox = null;
-                return stockExactStopProof(request.input, original.value.physicalEpoch);
+                return stockExactStopProof(request.input, physicalEpoch);
+              }
               default:
                 throw new Error(`Unexpected PRE effect ${request.kind}.`);
             }
@@ -14479,12 +14494,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
           triggerActor: turn.triggerActor,
           workspaceRoots: [],
         });
-        await start.catch(() => undefined);
+        const failure = await start.catch((error: unknown) => error);
         let attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, attemptId)
-          )
+          ),
+          failure instanceof AggregateError ? failure.errors.map(String).join('\n') : String(failure)
         ).toMatchObject({
           state: expectedState,
         });
@@ -14513,7 +14529,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
           'image.acquire',
           'image.inspect',
           'sandbox.create',
-          'bridge.close',
           'sandbox.delete',
         ]);
         expect(cleanup.every(({ requestId }) => requestId !== create.requestId)).toBe(true);
@@ -14523,9 +14538,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostCleanupOnly(sqlite, attempt)
         );
-        expect(original?.proof?.occurrence?.deleteRequestId).toBe(cleanup[1]?.requestId);
+        expect(original?.proof?.occurrence?.deleteRequestId).toBe(cleanup[0]?.requestId);
         if (provesNeverEnqueued) {
-          expect(producerRefusals).toEqual([cleanup[1]?.requestId]);
+          expect(producerRefusals).toEqual([cleanup[0]?.requestId]);
           expect(original?.proof?.physicalCleanup?.observedAt).toBe(
             original?.session.physicalCleanedAt
           );

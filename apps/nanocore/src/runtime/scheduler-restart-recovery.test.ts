@@ -123,6 +123,7 @@ import {
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import {
   stockCreateReceipt,
+  stockExactStopProof,
   TEST_CREATE_RECEIPT_STORE_ID,
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
@@ -159,6 +160,7 @@ import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
   nanoHostBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
 } from './nanohost-effect-identity.js';
 import {
@@ -2913,18 +2915,19 @@ async function acknowledgeFixturePhysicalCleanup(
       return { lease, expectedSession: session, expectedRecovery: proof, target, observedAt };
     });
   const before = current();
-  const occurrence = prepareNanoHostCleanupOccurrence(
-    before.expectedSession,
-    before.target,
-    'sandbox.delete'
-  );
-  const claimed = await owner.classifyRecovery({
-    ...before,
-    kind: 'transition',
-    toState: 'cleanup-pending',
-    cleanupOccurrence: occurrence,
-  });
-  if (claimed.state !== 'ready') throw new Error('Fixture cleanup claim did not commit.');
+  const retained = before.expectedRecovery.cleanupOccurrence;
+  const occurrence =
+    retained ??
+    prepareNanoHostCleanupOccurrence(before.expectedSession, before.target, 'sandbox.delete');
+  if (!retained) {
+    const claimed = await owner.classifyRecovery({
+      ...before,
+      kind: 'transition',
+      toState: 'cleanup-pending',
+      cleanupOccurrence: occurrence,
+    });
+    if (claimed.state !== 'ready') throw new Error('Fixture cleanup claim did not commit.');
+  }
   const result = await owner.classifyRecovery({
     ...current(),
     kind: 'transition',
@@ -2956,7 +2959,41 @@ function testClaimedRecovery(
     nanoHostSessionDispatch,
     nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }),
   });
-  const physical = vi.fn(runtime.cleanupClaimedBackendSession);
+  const physical = vi.fn<BootNanoHostCleanupOwners['cleanupClaimedBackendSession']>(
+    async (identity, carriage) => {
+      if (nanoHostSessionDispatch) return runtime.cleanupClaimedBackendSession(identity, carriage);
+      const original = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const session = getWorkerBackendSessionByPackage({ sqlite }, identity.packageSnapshotId);
+        const lease = session && readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
+        return lease && readNanoHostRecoveryLease(sqlite, lease);
+      });
+      const occurrence = original?.proof.cleanupOccurrence;
+      if (!occurrence || occurrence.physicalEpoch !== original.session.originPhysicalEpoch)
+        throw new Error('The fixture has no exact original Stop claim.');
+      carriage.assertCurrent();
+      if (carriage.stopOccurrence) {
+        expect(carriage.stopOccurrence).toEqual(occurrence);
+        const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+        return {
+          kind: 'epoch-fenced',
+          proof: {
+            ...stockExactStopProof(
+              { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+              occurrence.physicalEpoch
+            ),
+            proofKind: 'epoch-fenced',
+            observingPhysicalEpoch: carriage.target.physicalEpoch!,
+            requestId: occurrence.deleteRequestId,
+          },
+          observer: carriage.target,
+        };
+      }
+      if (occurrence.firstOperation === 'bridge.close')
+        carriage.admit({ kind: 'bridge.close', requestId: occurrence.firstRequestId });
+      carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
+      return { kind: 'deleted', requestId: occurrence.deleteRequestId };
+    }
+  );
   const commitOrphanAudit = vi.fn(owner.commitOrphanAudit);
   const retire = vi.fn<BootNanoHostCleanupOwners['commitOrphanRetirement']>((input, audit) =>
     owner.classifyRecovery({ ...input, audit })
@@ -3028,7 +3065,7 @@ function testFixtureClaimedRecovery(coreDb: Awaited<ReturnType<typeof createMigr
     boot.physical.mockImplementation(physical);
     return drainTestRecovery(db, { ...boot.input, ...input });
   };
-  return { drain, settleFenced };
+  return { drain, settleFenced, physical: boot.physical };
 }
 
 /** Counts only the completed release for this exact Core execution. */
@@ -3073,7 +3110,8 @@ function fixturePreparationCleanup(
 /** Reports a new authenticated Epoch for the original target with no carried effects. */
 async function fenceTestRecoveryEpoch(
   coreDb: Awaited<ReturnType<typeof createMigratedCoreDb>>,
-  observedAt = '2026-07-05T00:00:59.000Z'
+  observedAt = '2026-07-05T00:00:59.000Z',
+  physicalEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef'
 ) {
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
   const result = owner.readRuntimeTarget('runtime-target-test');
@@ -3091,9 +3129,14 @@ async function fenceTestRecoveryEpoch(
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+    physicalEpoch,
     receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
   });
+}
+
+/** Readmits the modeled peer that can complete an original same-Epoch Stop. */
+function readmitFixtureOriginalEpoch(coreDb: CoreDb) {
+  return fenceTestRecoveryEpoch(coreDb, undefined, TEST_NANOHOST_PHYSICAL_EPOCH);
 }
 
 /** Exercises the two independent startup owners in the order used by index.ts. */
@@ -3488,7 +3531,12 @@ function testDeploymentId(coreDb: Awaited<ReturnType<typeof createMigratedCoreDb
 
 /** Returns one production-shaped NanoHost backend attempt identity for a fixture suffix. */
 function testNanoHostBackendSessionId(suffix: string): string {
-  return nanoHostBackendSessionId(testEntityId('sbxi', suffix), suffix);
+  const turnId = testEntityId('tu', `turn_${suffix}`);
+  const agentSessionId = testEntityId('as', `as_${suffix}`);
+  return nanoHostBackendSessionId(
+    testEntityId('sbxi', suffix),
+    `aepsnap_${turnId}_${agentSessionId}`
+  );
 }
 
 /** Retains the original submit grant through the production Core grant writer for one fixture attempt. */
@@ -3794,7 +3842,7 @@ class RejectRecoveredTurnExecutor implements TurnExecutor {
  */
 async function createHeldHandoffFixture(
   suffix: string,
-  fenced: boolean | 'pause-at-allocation',
+  fenced: boolean,
   anchorState: 'launching' | 'physical-cleaned' | 'unpublished' = 'launching'
 ) {
   const f = await createFailedStartFixture(
@@ -3913,6 +3961,7 @@ async function createHeldHandoffFixture(
     },
   });
   const effects: unknown[] = [];
+  let originalStopRequestId: string | undefined;
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     coreDb: f.coreDb,
@@ -3924,6 +3973,19 @@ async function createHeldHandoffFixture(
       : {}),
     nanoHostSessionDispatch: {
       async effect(request) {
+        if (
+          request.kind === 'sandbox.delete' &&
+          originalStopRequestId &&
+          request.requestId === originalStopRequestId &&
+          request.cleanupCarriage
+        ) {
+          originalStopRequestId = undefined;
+          request.cleanupCarriage.admit({ kind: 'sandbox.delete', requestId: request.requestId });
+          (await request.beforeDelivery?.())?.();
+          const result = stockExactStopProof(request.input, storageTarget.physicalEpoch!);
+          await request.consumeResult?.(result);
+          return result;
+        }
         effects.push(request);
         throw new Error('No physical delivery is permitted.');
       },
@@ -3936,7 +3998,6 @@ async function createHeldHandoffFixture(
       },
     },
   });
-  let finishEpochFence: (() => Promise<unknown>) | undefined;
   if (fenced) {
     const generation = await transitionTestNativeRuntimeTarget(f.coreDb, {
       kind: 'allocate',
@@ -3945,21 +4006,19 @@ async function createHeldHandoffFixture(
       observedAt: '2026-07-05T00:01:00.000Z',
       targetId: 'runtime-target-test',
     });
-    finishEpochFence = () =>
-      transitionTestNativeRuntimeTarget(f.coreDb, {
-        kind: 'ready',
-        connectionGeneration: generation.connectionGeneration,
-        deploymentId: generation.deploymentId,
-        identityId: generation.identityId,
-        targetId: generation.targetId,
-        freshEmpty: true,
-        predecessorFenced: true,
-        ready: true,
-        observedAt: '2026-07-05T00:01:01.000Z',
-        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      });
-    if (fenced === true) await finishEpochFence();
+    await transitionTestNativeRuntimeTarget(f.coreDb, {
+      kind: 'ready',
+      connectionGeneration: generation.connectionGeneration,
+      deploymentId: generation.deploymentId,
+      identityId: generation.identityId,
+      targetId: generation.targetId,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      observedAt: '2026-07-05T00:01:01.000Z',
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+    });
   }
   await bootTestNanoHost(f.coreDb);
   const input = testRecoveryInput(f.coreDb, {
@@ -3989,26 +4048,63 @@ async function createHeldHandoffFixture(
       return { status: result.status };
     },
   });
+  const acknowledgeOriginalStop = async () => {
+    const attempt = attempts.requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    const { original, target } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
+      original: readNanoHostCleanupOnly(sqlite, attempt),
+      target: getNanoHostRuntimeTarget({ sqlite }, 'runtime-target-test'),
+    }));
+    const occurrence = original?.proof?.occurrence;
+    if (!original || !occurrence || target?.physicalEpoch !== occurrence.physicalEpoch)
+      throw new Error('The fixture has no admitted exact Stop in its original Epoch.');
+    const { backendKind, ...identity } = original.session;
+    if (backendKind !== 'openshell') throw new Error('The fixture has no NanoHost Stop owner.');
+    originalStopRequestId = occurrence.deleteRequestId;
+    const result = await runtime.cleanupClaimedBackendSession(
+      { ...identity, backendKind },
+      {
+        target,
+        cleanupOnly: true,
+        captureReadOnly: true,
+        assertCurrent() {
+          expect(
+            readAdmittedTestNanoHost(f.coreDb, (sqlite) => readNanoHostCleanupOnly(sqlite, attempt))
+          ).toEqual(original);
+        },
+        admit: (command) =>
+          expect(command).toEqual({
+            kind: 'sandbox.delete',
+            requestId: occurrence.deleteRequestId,
+          }),
+      }
+    );
+    expect(originalStopRequestId).toBeUndefined();
+    if (result.kind !== 'deleted') throw new Error('The original Stop did not prove cleanup.');
+    const acknowledged = await nativeStorage.owner.commitCleanupOnly({
+      attemptId,
+      observationHash: commandInputHash({ attempt, ...original }),
+      target,
+      observedAt: input.now!(),
+      classification: { kind: 'result', result },
+    });
+    expect(acknowledged).toMatchObject({ state: 'ready', value: { state: 'physical-cleaned' } });
+  };
   return {
     ...f,
     attemptId,
     input,
     effects,
     storage,
-    finishEpochFence,
+    acknowledgeOriginalStop,
     clock: { now: input.now!() },
   };
 }
 
 describe('scheduler restart recovery', () => {
   it.each(['ordinary', 'release-failure'] as const)(
-    'FS-CORE T2a settles a lost unpublished handoff after the original Epoch fence: %s',
+    'FS-CORE T2a settles a lost unpublished handoff from the original Stop receipt: %s',
     async (boundary) => {
-      const f = await createHeldHandoffFixture(
-        'fs_core_lost_handoff',
-        'pause-at-allocation',
-        'unpublished'
-      );
+      const f = await createHeldHandoffFixture('fs_core_lost_handoff', false, 'unpublished');
       try {
         if (boundary === 'release-failure')
           vi.spyOn(f.input.executionBackend, 'release').mockRejectedValueOnce(
@@ -4021,9 +4117,10 @@ describe('scheduler restart recovery', () => {
             workspaceId: workspaceIdForOwner(f.turn.owner),
           })
         ).toContainEqual(expect.objectContaining({ kind: 'worker-attempt' }));
-        // First cold cleanup can retain a failed inspection; the next pass consumes its Epoch proof.
+        // First cold cleanup has no original result. The next pass reads the exact Stop receipt.
         await Promise.allSettled([runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)]);
-        await f.finishEpochFence?.();
+        await f.acknowledgeOriginalStop();
+        await fenceTestRecoveryEpoch(f.coreDb);
         if (boundary === 'release-failure') {
           await expect(runNanoHostAttemptRecoveryMaintenance(f.coreDb, f.input)).rejects.toSatisfy(
             (error: unknown) => hasRecoveryFailure(error, 'Injected lost release acknowledgement.')
@@ -4150,7 +4247,7 @@ describe('scheduler restart recovery', () => {
   });
 
   it('FS-CORE T2a preserves handoff rows published while cleanup acknowledgement is pending', async () => {
-    const f = await createHeldHandoffFixture('fs_core_late_handoff', true, 'unpublished');
+    const f = await createHeldHandoffFixture('fs_core_late_handoff', false, 'unpublished');
     const cleanup = f.input.cleanupPreparation;
     if (!cleanup) throw new Error('Fixture requires the admitted preparation cleanup owner.');
     const workspaceId = workspaceIdForOwner(f.turn.owner);
@@ -4211,6 +4308,7 @@ describe('scheduler restart recovery', () => {
         proof: { occurrence: expect.any(Object) },
       });
       await Promise.allSettled([runNanoHostAttemptRecoveryMaintenance(f.coreDb, recoveryInput)]);
+      await f.acknowledgeOriginalStop();
       await runNanoHostAttemptRecoveryMaintenance(f.coreDb, recoveryInput);
       expect(published).toBe(true);
       expect(f.store.getTurnById(f.turnId).status).toBe('interrupted');
@@ -4365,6 +4463,7 @@ describe('scheduler restart recovery', () => {
     const leaseId = testEntityId('attempt', `lease_${suffix}`);
     const runtimeTargetId = 'runtime-target-test';
     const effects: NanoHostSessionEffectRequest[] = [];
+    const stopObservations: NanoHostSessionEffectRequest[] = [];
     const observeUnknown: Array<() => Promise<void>> = [];
     const resultOnlyRejectors: Array<(error: Error) => void> = [];
     let resultOnlyRegistrations = 0;
@@ -4375,7 +4474,20 @@ describe('scheduler restart recovery', () => {
         requestOrConnection: object,
         carriedRequest?: NanoHostSessionEffectRequest
       ): Promise<unknown> {
-        effects.push(carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest));
+        const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+        if (request.kind === 'sandbox.delete' && request.stopObservation) {
+          stopObservations.push(request);
+          const { original, observer } = request.stopObservation;
+          return {
+            state: 'deleted',
+            proofKind: 'epoch-fenced',
+            incarnationId: request.input.incarnationId,
+            sandboxId: request.input.sandboxId,
+            originPhysicalEpoch: original.physicalEpoch,
+            observingPhysicalEpoch: observer.physicalEpoch,
+          };
+        }
+        effects.push(request);
         return {};
       },
       expectResultOnly(expectations) {
@@ -4632,21 +4744,39 @@ describe('scheduler restart recovery', () => {
       await recordSuccessorReady(2);
       const finalMaintenance = drainTestRecovery(coreDb, restartedInput);
       rejectUnexpectedRegistrations();
-      await expect(finalMaintenance).resolves.toBeUndefined();
+      await expect(finalMaintenance).rejects.toSatisfy((error: unknown) =>
+        hasRecoveryFailure(error, 'NanoHost original cleanup outcome is unknown.')
+      );
 
       expect(resultOnlyRegistrations).toBe(2);
       expect(cleanupExpectations).toHaveLength(2);
       expect(cleanupExpectations[1]).toEqual(cleanupExpectations[0]);
       expect(effects).toEqual([]);
+      expect(stopObservations).toEqual([
+        expect.objectContaining({
+          kind: 'sandbox.delete',
+          requestId:
+            initial.proof.cleanupOccurrence?.deleteRequestId ??
+            prepareNanoHostCleanupOccurrence(initial.session, initial.target, 'sandbox.delete')
+              .deleteRequestId,
+          stopObservation: {
+            original: expect.objectContaining({ physicalEpoch: initial.target.physicalEpoch }),
+            observer: expect.objectContaining({
+              connectionGeneration: successor.connectionGeneration,
+              physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+            }),
+          },
+        }),
+      ]);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
       ).toMatchObject({
-        state: 'cleaned',
+        state,
       });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
           ?.physicalCleanedAt
-      ).not.toBeNull();
+      ).toBeNull();
       expect(
         observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
       ).toBe('closing');
@@ -4655,7 +4785,7 @@ describe('scheduler restart recovery', () => {
     }
   }
 
-  it('retains a poll-first unknown fence while re-deriving only exact read-only expectations until fresh-ready cleanup', () =>
+  it('retains a poll-first unknown fence through a scoped successor Stop observation', () =>
     witnessOriginalCleanupUnknown('cleanup-pending'));
   it('retains the poll-first unknown fence after the original cleanup failed', () =>
     witnessOriginalCleanupUnknown('cleanup-failed'));
@@ -5541,7 +5671,7 @@ describe('scheduler restart recovery', () => {
           );
         }
 
-        await fenceTestRecoveryEpoch(coreDb);
+        await readmitFixtureOriginalEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
         const cleanup = boot.physical;
         const project = vi.fn(async () => ({ status: 'failed' as const }));
@@ -5798,7 +5928,7 @@ describe('scheduler restart recovery', () => {
       });
       // The launching seed already completed the Native handoff, which production requires before launch.
       await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
 
       await expect(
@@ -5954,7 +6084,7 @@ describe('scheduler restart recovery', () => {
           });
         }
 
-        await fenceTestRecoveryEpoch(coreDb);
+        await readmitFixtureOriginalEpoch(coreDb);
         const boot = testClaimedRecovery(coreDb);
         const physical = boot.physical.getMockImplementation()!;
         boot.physical.mockImplementation(async (session, carriage) => {
@@ -6059,6 +6189,7 @@ describe('scheduler restart recovery', () => {
             Awaited<ReturnType<NonNullable<NanoHostSessionDispatch['expectResultOnly']>>>
           >().promise
       );
+      let observedAt = '2026-07-05T00:01:00.000Z';
       const boot = testClaimedRecovery(coreDb, {
         effect,
         expectResultOnly,
@@ -6077,7 +6208,8 @@ describe('scheduler restart recovery', () => {
         listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
           (record) => record.phase === 'teardown'
         );
-      await expect(recoverTestStartup(coreDb, boot.input)).resolves.toMatchObject({
+      const input = { ...boot.input, now: () => observedAt };
+      await expect(recoverTestStartup(coreDb, input)).resolves.toMatchObject({
         failedAttemptIds: [],
       });
       expect(expectResultOnly).toHaveBeenCalledExactlyOnceWith([
@@ -6102,15 +6234,27 @@ describe('scheduler restart recovery', () => {
         physicalCleanedAt: null,
       });
 
-      await expect(drainTestRecovery(coreDb, boot.input)).rejects.toSatisfy((error: unknown) =>
+      await expect(drainTestRecovery(coreDb, input)).rejects.toSatisfy((error: unknown) =>
         hasRecoveryFailure(error, 'no exact physical cleanup acknowledgement')
       );
       expect(boot.physical).not.toHaveBeenCalled();
       expect(teardown()).toEqual([]);
-      await fenceTestRecoveryEpoch(coreDb);
       const settledAt = '2026-07-05T00:01:02.000Z';
-      await drainTestRecovery(coreDb, { ...boot.input, now: () => settledAt });
-      expect(boot.physical).toHaveBeenCalledTimes(1);
+      observedAt = settledAt;
+      const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
+        initial.session.backendSessionId
+      );
+      const [expectation] = expectResultOnly.mock.calls[0]![0];
+      if (!expectation?.consumeResult)
+        throw new Error('Fixture requires the original result consumer.');
+      await expectation.consumeResult(
+        stockExactStopProof(
+          { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+          initial.session.originPhysicalEpoch
+        )
+      );
+      await drainTestRecovery(coreDb, input);
+      expect(boot.physical).not.toHaveBeenCalled();
       expect(effect).not.toHaveBeenCalled();
       expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
       expect(
@@ -6181,7 +6325,7 @@ describe('scheduler restart recovery', () => {
         )
         .run(testEntityId('attempt', `lease_${suffix}`));
 
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       await runRestartRecoveryThroughMaintenance(coreDb, {
         ...boot.input,
@@ -6223,7 +6367,7 @@ describe('scheduler restart recovery', () => {
       });
       const attemptId = testEntityId('attempt', `lease_${suffix}`);
       const deadline = readRetainedNanoHostSubmission(coreDb, attemptId)!.lease.grant.deadline;
-      const target = await fenceTestRecoveryEpoch(coreDb);
+      const target = await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       await expect(
         drainTestRecovery(coreDb, {
@@ -6297,7 +6441,7 @@ describe('scheduler restart recovery', () => {
     try {
       dispatchLease(coreDb, suffix, undefined, false);
       await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
 
       await expect(
@@ -6365,7 +6509,7 @@ describe('scheduler restart recovery', () => {
       dispatchLease(coreDb, suffix, undefined, false);
       await recordTestAgentEnvironmentPackage(workspaceDb, { suffix, workspaceInputIds: [] });
       await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-      const target = await fenceTestRecoveryEpoch(coreDb);
+      const target = await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       const readReceipt = (db: typeof coreDb) => {
         const { lease } = readRetainedNanoHostSubmission(db, attemptId)!;
@@ -6842,7 +6986,7 @@ describe('scheduler restart recovery', () => {
         workspaceInputIds: [],
       });
       await recordBackendSession(coreDb, suffix, 'launching', undefined, true);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
 
       await runRestartRecoveryThroughMaintenance(coreDb, {
@@ -6955,7 +7099,7 @@ describe('scheduler restart recovery', () => {
       );
       await recordBackendSession(coreDb, 'aggregate_a', 'launching', undefined, true);
       await recordBackendSession(coreDb, 'aggregate_b', 'launching', undefined, true);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       const physical = boot.physical.getMockImplementation()!;
       const runRestartRecoveryThroughMaintenance: typeof recover = (db, input) => {
@@ -7083,7 +7227,7 @@ describe('scheduler restart recovery', () => {
       });
 
       const before = attempts.requireSchedulerExecutionAttempt(coreDb, closing.attemptId);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       await recoverTestStartup(coreDb, boot.input);
       expect(boot.physical).not.toHaveBeenCalled();
@@ -7198,7 +7342,7 @@ describe('scheduler restart recovery', () => {
       proof,
       fenceRef: released.fenceRef!,
     });
-    const target = await fenceTestRecoveryEpoch(coreDb);
+    const target = await readmitFixtureOriginalEpoch(coreDb);
     const first = testClaimedRecovery(coreDb);
     const lease = readRetainedNanoHostSubmission(coreDb, closing.attemptId)!.lease;
     const { session, proof: originalProof } = readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -7427,7 +7571,7 @@ describe('scheduler restart recovery', () => {
       });
 
       const before = attempts.requireSchedulerExecutionAttempt(coreDb, closing.attemptId);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       await recoverTestStartup(coreDb, boot.input);
       expect(boot.physical).not.toHaveBeenCalled();
@@ -7659,9 +7803,15 @@ describe('scheduler restart recovery', () => {
       ).toEqual({ count: 1 });
 
       await fenceTestRecoveryEpoch(coreDb, '2026-07-05T00:01:59.000Z');
-      await recovery.settleFenced(coreDb, {
-        now: () => '2026-07-05T00:02:00.000Z',
-        projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+      await expect(
+        recovery.settleFenced(coreDb, {
+          now: () => '2026-07-05T00:02:00.000Z',
+          projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+        })
+      ).rejects.toBeInstanceOf(AggregateError);
+      await expect(recovery.physical.mock.results.at(-1)?.value).resolves.toMatchObject({
+        kind: 'epoch-fenced',
+        proof: { originPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH },
       });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -7675,7 +7825,8 @@ describe('scheduler restart recovery', () => {
           getWorkerBackendSession({ sqlite }, testEntityId('attempt', 'lease_failed_shared_second'))
         )
       ).toMatchObject({
-        state: 'cleaned',
+        state: 'cleanup-failed',
+        physicalCleanedAt: null,
       });
       expect(
         coreDb.sqlite
@@ -7683,7 +7834,7 @@ describe('scheduler restart recovery', () => {
             "SELECT COUNT(*) AS count FROM audit_events WHERE action = 'scheduler.orphan-backend-retired'"
           )
           .get()
-      ).toEqual({ count: 2 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           getWorkerBackendSession({ sqlite }, testEntityId('attempt', 'lease_unrelated_survivor'))
@@ -7704,7 +7855,7 @@ describe('minimal scheduler reconnect contract', () => {
       const attemptId = testEntityId('attempt', 'lease_prelaunch_only');
       const original = requireNanoHostExecutionAttempt(coreDb, attemptId);
       expect(original.lastWorkerSequence).toBe(0);
-      await fenceTestRecoveryEpoch(coreDb);
+      await readmitFixtureOriginalEpoch(coreDb);
       const boot = testClaimedRecovery(coreDb);
       await runRestartRecoveryThroughMaintenance(coreDb, {
         ...boot.input,
@@ -9566,7 +9717,7 @@ describe('minimal scheduler reconnect contract', () => {
           );
           expect(reconcileAcceptedFinalStatus).not.toHaveBeenCalled();
           expect(boot.physical).not.toHaveBeenCalled();
-          await fenceTestRecoveryEpoch(coreDb);
+          await acknowledgeFixturePhysicalCleanup(coreDb, leaseId, new Date().toISOString());
         }
         await drainTestRecovery(coreDb, input);
         expect(reconcileAcceptedFinalStatus).toHaveBeenCalledTimes(1);
@@ -9583,7 +9734,7 @@ describe('minimal scheduler reconnect contract', () => {
             state: 'physical-cleaned',
             physicalCleanedAt: expect.any(String),
           });
-          expect(boot.physical).toHaveBeenCalledOnce();
+          expect(boot.physical).not.toHaveBeenCalled();
         } else {
           expect(delegated).toEqual(original);
           expect(boot.physical).not.toHaveBeenCalled();

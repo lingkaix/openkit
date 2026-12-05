@@ -1131,7 +1131,7 @@ describe('D0-3 actual next-boot admission', () => {
                 .prepare(`UPDATE nanohost_runtime_targets SET
                 physical_epoch=?, connection_generation=connection_generation+1,
                 ready=1, fresh_empty=1, predecessor_fenced=0`)
-                .run('b'.repeat(64));
+                .run(testEntityId('hepoch', 'unfenced-boot-successor'));
               fixtureWriter
                 .prepare(
                   'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?'

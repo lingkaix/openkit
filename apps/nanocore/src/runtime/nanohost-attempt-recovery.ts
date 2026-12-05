@@ -76,7 +76,6 @@ import {
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
 } from './worker-backend-session-records.js';
-import { isWorkerCancellationFinalCause } from './worker-control-final-receipt.js';
 import {
   type AcceptedWorkerFinalStatus,
   getWorkerControlAcceptedFinalStatus,
@@ -1204,10 +1203,14 @@ async function cleanupPhysicalSession(
   }
   if (
     authority?.finalDecision.state === 'absent' &&
-    isWorkerCancellationFinalCause(authority.closed.terminalCause) &&
-    authority.closed.deadline !== null &&
-    authority.closeClock < authority.closed.deadline &&
-    target.physicalEpoch === originalSession.originPhysicalEpoch
+    target.physicalEpoch === originalSession.originPhysicalEpoch &&
+    readRecovery(recovery, (sqlite) =>
+      hasOriginalCancellationWindow(
+        readNanoHostRecoveryLease(sqlite, retainedLease(coreDb, originalSession.attemptId)).attempt,
+        originalSession,
+        authority.closeClock
+      )
+    )
   ) {
     // The acknowledged close preserves cancellation eligibility. A final may have settled
     // while the Workspace post ran after that ACK, so read its exact decision before holding.
