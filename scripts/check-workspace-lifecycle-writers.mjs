@@ -184,7 +184,14 @@ function isRawBatchUse(node, checker) {
 /** Counts SQL inputs by their API declaration. Statement.run/get/all only bind values to SQL
  * already counted at prepare; the same methods on a database accept new SQL. */
 function sqlInput(call, checker) {
-  for (const { declaration } of checker.getTypeAtLocation(call.expression).getCallSignatures()) {
+  const callee = checker.getTypeAtLocation(call.expression);
+  let signatures = callee.getCallSignatures();
+  // An optional call can have a nullable callee type and still resolve to a SQLite declaration.
+  if (!signatures.length && checker.getNonNullableType(callee).getCallSignatures().length) {
+    const resolved = checker.getResolvedSignature(call);
+    if (resolved) signatures = [resolved];
+  }
+  for (const { declaration } of signatures) {
     const file = declaration?.getSourceFile().fileName ?? '';
     const name = declaration?.name?.getText();
     if (file.includes('/better-sqlite3/') && (name === 'prepare' || name === 'exec'))

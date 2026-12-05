@@ -3,9 +3,9 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
 import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bootstrap/lock.js';
+import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
 import {
   type DurableCommandRequestRead,
   inspectServerWorkReceipt,
@@ -50,7 +50,11 @@ import {
   listSchedulerExecutionAttemptsForTurn,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempt-records.js';
-import { getWorkerCheckpoint, type WorkerCheckpointRecord } from './worker-checkpoints.js';
+import {
+  classifyWorkerCheckpointDiagnostics,
+  getWorkerCheckpoint,
+  type WorkerCheckpointRecord,
+} from './worker-checkpoints.js';
 import { isTerminalWorkerTurnStage } from './worker-stage.js';
 
 /** Explicit checkpoint identity selected by the operator. */
@@ -698,7 +702,7 @@ function classifyShape(checkpoint: WorkerCheckpointRecord): Classification | nul
   if (checkpoint.iteration !== 0) {
     return { decision: 'refused', reason: 'missing-provenance' };
   }
-  const diagnostics = classifyDiagnostics(checkpoint.diagnosticsSummary);
+  const diagnostics = classifyWorkerCheckpointDiagnostics(checkpoint.diagnosticsSummary);
   if (diagnostics === 'unreadable') {
     return { decision: 'refused', reason: 'unreadable-history' };
   }
@@ -862,39 +866,11 @@ function leaseMatches(
   );
 }
 
-function listAdmissions(
-  coreDb: CoreDb,
-  checkpoint: WorkerCheckpointRecord
-):
-  | readonly {
-      readonly queueEntryId: string;
-      readonly requestId: string | null;
-      readonly status: string;
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly workspaceId: string;
-    }[]
-  | 'unreadable' {
+function listAdmissions(coreDb: CoreDb, checkpoint: WorkerCheckpointRecord) {
   try {
-    return coreDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion, queue_entry_id AS queueEntryId, request_id AS requestId, status,
-                workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId
-         FROM scheduler_admission_entries
-         WHERE turn_id = ? OR request_id = ?
-         ORDER BY queue_entry_id ASC`
-      )
-      .all(checkpoint.turnId, checkpoint.requestId)
-      .map((row) => readRetainedV1(row, () => row)) as {
-      readonly queueEntryId: string;
-      readonly requestId: string | null;
-      readonly status: string;
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly workspaceId: string;
-    }[];
+    return listSchedulerAdmissionLineage(coreDb, checkpoint);
   } catch {
-    return 'unreadable';
+    return 'unreadable' as const;
   }
 }
 
@@ -918,36 +894,6 @@ function readWorkspaceThreadOwner(
   } catch {
     return 'unreadable-history';
   }
-}
-
-function classifyDiagnostics(
-  diagnosticsSummary: string | null
-): 'none' | 'evidence' | 'unreadable' {
-  if (diagnosticsSummary === null || diagnosticsSummary.trim() === '') return 'none';
-  const looksStructured =
-    diagnosticsSummary.trim().startsWith('{') || diagnosticsSummary.trim().startsWith('[');
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(diagnosticsSummary);
-  } catch {
-    return looksStructured ? 'unreadable' : 'none';
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return 'unreadable';
-  }
-  const record = parsed as Record<string, unknown>;
-  if ('itemIds' in record && !Array.isArray(record.itemIds)) return 'unreadable';
-  if ('artifactIds' in record && !Array.isArray(record.artifactIds)) return 'unreadable';
-  if ('contextAssembly' in record) return 'evidence';
-  const itemIds = record.itemIds;
-  const artifactIds = record.artifactIds;
-  if (
-    (Array.isArray(itemIds) && itemIds.length > 0) ||
-    (Array.isArray(artifactIds) && artifactIds.length > 0)
-  ) {
-    return 'evidence';
-  }
-  return 'none';
 }
 
 function checkpointKey(identity: CancelledAdmissionCheckpointIdentity): string {
