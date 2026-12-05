@@ -1366,10 +1366,21 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
         let observe = async {
             match release {
                 W4Release::BeforeAllowance => {
-                    // Give the wired Stop a wide execution slice, then release at one-third of
-                    // the 90-second allowance while provisioning remains in flight.
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    proxy.release_hold();
+                    // The shipping Stop blocks while it joins Docker mutations. Run the release
+                    // timer on its own task so that join cannot delay the 30-second release.
+                    let held_create = Arc::clone(&proxy.release);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        let (lock, cvar) = &*held_create;
+                        *lock.lock().unwrap() = true;
+                        cvar.notify_all();
+                        eprintln!(
+                            "S0 W4-pre: released the held Create after {:?}",
+                            stop_started.elapsed()
+                        );
+                    })
+                    .await
+                    .expect("release the held W4 Create before the Stop allowance");
                     tokio::select! {
                         _ = result_observed.notified() => {}
                         _ = stop_finished.notified() => {}
@@ -1410,7 +1421,7 @@ fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
             observations_finished.notify_one();
             (sdk2, leaked_cids)
         };
-        let ((session, stop_elapsed), (sdk2, leaked_cids)) = tokio::join!(stop, observe);
+        let ((sdk2, leaked_cids), (session, stop_elapsed)) = tokio::join!(biased; observe, stop);
         let (outcome, _readiness, results, _) = session;
         // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
         if !leaked_cids.is_empty() && let Some(sdk2) = sdk2 {
