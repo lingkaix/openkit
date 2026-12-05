@@ -15,7 +15,12 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { bindWorkspaceSqlite, type CoreDb, openWorkspaceReadDb } from './db.js';
+import {
+  assertSelectedWorkspaceWritable,
+  bindWorkspaceSqlite,
+  type CoreDb,
+  openWorkspaceReadDb,
+} from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import {
   assertWorkspaceBackupCut,
@@ -93,6 +98,7 @@ export interface WorkspaceRecoverySelectedInput {
 }
 /** Reads native Workspace lifecycle without creating or recovering a missing database. */
 function source(dataRoot: string, workspaceId: string) {
+  assertSelectedWorkspaceWritable(dataRoot, workspaceId);
   const db = openRecoveryDatabase(workspaceDbPath(dataRoot, workspaceId));
   const row = db
     .prepare('SELECT revision, record_json FROM control_workspaces WHERE id=?')
@@ -499,9 +505,13 @@ export function readWorkspaceCaptureRecoveryAtCore(
 ) {
   if (resolve(core.dataRoot) !== resolve(input.dataRoot) || input.selection.kind !== 'capture')
     refuseRecovery('recovery-required');
-  if (!existsSync(join(core.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')))
-    refuseRecovery('recovery-required');
-  const db = openWorkspaceReadDb(core.dataRoot, input.workspaceId);
+  const db = (() => {
+    try {
+      return openWorkspaceReadDb(core.dataRoot, input.workspaceId);
+    } catch {
+      return refuseRecovery('recovery-required');
+    }
+  })();
   try {
     const row = readNativeProduct(
       nativeProductScope(core.dataRoot, { kind: 'workspace', workspaceId: input.workspaceId }),

@@ -54,6 +54,7 @@ import {
   materializeWorkspaceBackupInventory,
   publishCanonicalPath,
   publishDurableFile,
+  removePrivateTree,
   retireWorkspaceSnapshotBytes,
   syncCanonicalDirectory,
   syncCanonicalTree,
@@ -134,6 +135,7 @@ import {
   openExistingCoreDbWithIntegrityCheck,
   openServerOwnerReadConnection,
   openWorkspaceReadDb,
+  readWorkspaceLifecycleAtRoot,
   withStoppedServerOwnerReadConnection,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
@@ -1082,10 +1084,13 @@ function assertPortableLedger(db: Database.Database, scope: 'workspace' | 'app')
 /** Checks every captured database's actual schema/identity and saved app definitions, without upgrading it. */
 function databaseFormats(dataRoot: string, workspaceId: string, root: string) {
   const formats: WorkspaceBackupManifest['databaseFormats'] = [];
-  for (const path of files(root).filter((p) => p.endsWith('.sqlite'))) {
+  const selected = workspaceFileDbPath(root, workspaceId);
+  for (const file of files(root).filter((p) => p.endsWith('.sqlite'))) {
+    const physical = join(root, file);
+    const path = physical === selected ? 'db/workspace.sqlite' : file;
     const app = /^light-apps\/([^/]+)\/(data.sqlite|snapshots\/[^/]+.sqlite)$/.exec(path);
     if (path !== 'db/workspace.sqlite' && !app) refuse('unsupported-format');
-    const db = database(join(root, path));
+    const db = database(physical);
     try {
       assertPortableLedger(db, app ? 'app' : 'workspace');
       if (!app) {
@@ -1195,11 +1200,11 @@ function graph(
   requiredFeatures?: readonly string[]
 ) {
   const root = join(dataRoot, 'workspaces', workspaceId);
-  if (!existsSync(join(root, 'db/workspace.sqlite'))) refuse('incomplete-closure');
-  const db = database(join(root, 'db/workspace.sqlite'));
+  const path = workspaceFileDbPath(root, workspaceId);
+  const db = database(path);
   let capturedRevision: number;
   try {
-    const reader = openControlStoreProductReadHandle(join(root, 'db/workspace.sqlite'), {
+    const reader = openControlStoreProductReadHandle(path, {
       kind: 'workspace',
       workspaceId,
     });
@@ -1325,14 +1330,18 @@ function graph(
   }
 }
 
-/** Removes only empty sidecars made by private read-only inspection, after every handle has closed. */
+/** Removes only empty sidecars made by private inspection after its reader has closed. */
+function closePrivateDatabaseBytes(root: string, path: string): void {
+  const wal = `${join(root, path)}-wal`;
+  if (existsSync(wal) && lstatSync(wal).size !== 0) refuse('invalid-database');
+  rmSync(wal, { force: true });
+  rmSync(`${join(root, path)}-shm`, { force: true });
+}
+
+/** Closes the complete private cut before adding manifest and seal metadata. */
 function closePrivateBytes(root: string): void {
-  for (const path of files(root).filter((p) => p.endsWith('.sqlite'))) {
-    const wal = `${join(root, path)}-wal`;
-    if (existsSync(wal) && lstatSync(wal).size !== 0) refuse('invalid-database');
-    rmSync(wal, { force: true });
-    rmSync(`${join(root, path)}-shm`, { force: true });
-  }
+  for (const path of files(root).filter((p) => p.endsWith('.sqlite')))
+    closePrivateDatabaseBytes(root, path);
 }
 
 /** Recomputes parent inventory authority, in addition to the existing file-set and byte verifier. */
@@ -1749,6 +1758,37 @@ export async function createWorkspaceBackup(
   const captured = await runWorkspaceCapture(input);
   if (!captured) refuse('recovery-required');
   return captured;
+}
+
+interface ArchivedDeletionCut {
+  checkRetention(open: () => ReturnType<typeof bindWorkspaceSqlite>): void;
+  sealClosure(open: () => ReturnType<typeof bindWorkspaceSqlite>, manifestDigest: string): void;
+}
+
+/** Seals a portable final cut while an Archived generation has no admitted writer. */
+export function captureArchivedWorkspaceForDeletion(
+  input: Omit<WorkspaceBackupCreateInput, 'source' | 'purpose'> & {
+    dataRoot: string;
+    freeze: WorkspaceFrozenAdmission;
+    retention: ArchivedDeletionCut;
+  }
+): Promise<WorkspaceBackupCreateResult> {
+  const { dataRoot, workspaceId, freeze, retention } = input;
+  if (
+    !getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
+    readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archived'
+  )
+    refuse('workspace-unavailable');
+  return captureWorkspaceBackup(
+    {
+      ...input,
+      source: { kind: 'stopped-data-root', dataRoot },
+      purpose: 'backup',
+    },
+    undefined,
+    undefined,
+    retention
+  );
 }
 
 /** Trusted daily policy on the existing maintenance pass; application composition activates it separately. */
@@ -2410,7 +2450,8 @@ async function runWorkspaceCapture(
 async function captureWorkspaceBackup(
   input: CaptureInput,
   phase?: (phase: WorkspaceCapturePhase, path?: string, identity?: string) => number | undefined,
-  prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>
+  prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>,
+  archivedCut?: ArchivedDeletionCut
 ): Promise<WorkspaceBackupCreateResult> {
   let lock: DataRootLock | undefined;
   let staging: ReturnType<typeof privateRoot> | undefined;
@@ -2442,7 +2483,7 @@ async function captureWorkspaceBackup(
     );
     if (!existsSync(sourceRoot)) refuse('source-unavailable');
     realDirectory(sourceRoot);
-    if (input.source.kind === 'stopped-data-root') {
+    if (input.source.kind === 'stopped-data-root' && !archivedCut) {
       try {
         lock = acquireDataRootLock(sourceRoot, { bootId: randomUUID() });
       } catch (error) {
@@ -2476,6 +2517,8 @@ async function captureWorkspaceBackup(
         failure(error, 'source-unavailable');
       }
     }
+    if (lock && readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId)?.state !== 'active')
+      refuse('workspace-unavailable');
     const sourceWorkspace = join(sourceRoot, 'workspaces', input.workspaceId);
     const sourceDatabase = workspaceDbPath(sourceRoot, input.workspaceId);
     const sourceDatabaseEntry = relative(sourceWorkspace, sourceDatabase);
@@ -2483,11 +2526,11 @@ async function captureWorkspaceBackup(
     const output = resolve(input.bundleRoot);
     if (
       output === sourceRoot ||
-      (!live && output.startsWith(`${sourceRoot}${sep}`)) ||
+      (!live && !archivedCut && output.startsWith(`${sourceRoot}${sep}`)) ||
       sourceRoot.startsWith(`${output}${sep}`)
     )
       refuse('unsafe-path');
-    if (live) {
+    if (live || archivedCut) {
       if (
         output !== join(sourceRoot, 'server/backups/workspaces', input.workspaceId, input.backupId)
       )
@@ -2503,6 +2546,7 @@ async function captureWorkspaceBackup(
       } catch {
         refuse('candidate-conflict');
       }
+      if (archivedCut) refuse('candidate-conflict');
       if (previous.backupId !== input.backupId) refuse('candidate-conflict');
       if (
         previous.workspaceId !== input.workspaceId ||
@@ -2635,7 +2679,8 @@ async function captureWorkspaceBackup(
     ownedOutput = true;
     if (!live) syncCanonicalDirectory(dirname(output));
     staging ??= privateRoot(dirname(output), input.workspaceId);
-    if (!verifiedParent) {
+    if (archivedCut) startedAt = new Date().toISOString();
+    else if (!verifiedParent) {
       if (live) {
         const path = workspaceDbPath(sourceRoot, input.workspaceId);
         const identity = capturePinIdentity(path);
@@ -2688,6 +2733,17 @@ async function captureWorkspaceBackup(
           bytes: cutMetadata.get(path)!.bytes,
           sha256: `sha256:${path.split('/').at(-1)!}`,
           mode,
+        });
+        continue;
+      }
+      if (archivedCut && path === sourceDatabaseEntry) {
+        // W5 synced and closed this selected database. A raw read avoids creating
+        // derived WAL or SHM files when the retired source directory is read-only.
+        await copyFileForCut({
+          sourcePath: original,
+          destinationPath: destination,
+          mode,
+          maxBytes: 2_147_483_648,
         });
         continue;
       }
@@ -2748,6 +2804,13 @@ async function captureWorkspaceBackup(
       });
       if (copied.bytes !== entry.bytes) refuse('incomplete-closure');
     }
+    const openArchivedCut = () =>
+      bindWorkspaceSqlite(
+        database(join(staging!.workspaceRoot, 'db/workspace.sqlite')),
+        staging!.container,
+        input.workspaceId
+      );
+    archivedCut?.checkRetention(openArchivedCut);
     const facts = graph(staging.container, input.workspaceId);
     if (live) await validateCaptureHistory(staging.container, input.workspaceId, sourceRoot);
     for (const { markers } of facts.formats)
@@ -2947,6 +3010,10 @@ async function captureWorkspaceBackup(
         async () => undefined
       );
     }
+    if (archivedCut) {
+      archivedCut.sealClosure(openArchivedCut, manifestDigest);
+      closePrivateDatabaseBytes(staging.workspaceRoot, 'db/workspace.sqlite');
+    }
     reservation.assertAvailable();
     if (live) {
       await publishDurableFile({ destinationPath: join(output, 'manifest.json'), bytes: metadata });
@@ -2965,6 +3032,8 @@ async function captureWorkspaceBackup(
         // completion retains the seal for inspection; a proved active decision does not.
         captureFinished = finish !== 0;
         if (finish !== 1) refuse('recovery-required');
+      } else if (archivedCut) {
+        captureFinished = true;
       } else if (!verifiedParent) {
         const writer = captureDatabase(sourceRoot, input.workspaceId);
         try {
@@ -3020,8 +3089,10 @@ async function captureWorkspaceBackup(
       : { ...common, purpose: 'move', disposition: 'prepared' };
   } catch (error) {
     // An unfinished capture has no transferable marker. A lost finish ACK cannot erase a committed generation.
-    if (ownedOutput && !captureFinished)
-      rmSync(join(input.bundleRoot, 'seal.json'), { force: true });
+    if (ownedOutput && !captureFinished) {
+      if (archivedCut) await removePrivateTree(input.bundleRoot);
+      else rmSync(join(input.bundleRoot, 'seal.json'), { force: true });
+    }
     if (error instanceof OperationError) throw error;
     return failure(error, 'invalid-database');
   } finally {
@@ -3122,6 +3193,20 @@ export async function stageWorkspaceBackup(
   }
 }
 
+/** Revalidates the sanitized private image and inventories the bytes its final records reference. */
+export async function inventorySanitizedWorkspace(dataRoot: string, workspaceId: string) {
+  graph(dataRoot, workspaceId);
+  const root = join(dataRoot, 'workspaces', workspaceId);
+  const inventory = [];
+  for (const path of files(root)) {
+    inventory.push({
+      path,
+      ...(await copyStorageFile({ sourcePath: join(root, path), maxBytes: 2_147_483_648 })),
+    });
+  }
+  return inventory;
+}
+
 /** Proves an H1 cut still equals the stopped source before its first local MOVE ownership binding. */
 export function assertWorkspaceBackupCut(
   dataRoot: string,
@@ -3134,7 +3219,11 @@ export function assertWorkspaceBackupCut(
   const expected = manifest.inventory.filter(
     (entry) => !recurringPaths.some((path) => path === entry.path)
   );
-  if (!isDeepStrictEqual(files(root).sort(), expected.map((entry) => entry.path).sort()))
+  const selected = workspaceDbPath(dataRoot, manifest.workspaceId);
+  const sourceFiles = files(root).map((file) =>
+    join(root, file) === selected ? 'db/workspace.sqlite' : file
+  );
+  if (!isDeepStrictEqual(sourceFiles.sort(), expected.map((entry) => entry.path).sort()))
     refuse('request-conflict');
   const databaseDigest = (path: string) => {
     const db = database(path);
@@ -3166,7 +3255,7 @@ export function assertWorkspaceBackupCut(
     }
   };
   for (const entry of expected) {
-    const path = join(root, entry.path);
+    const path = entry.path === 'db/workspace.sqlite' ? selected : join(root, entry.path);
     if ((lstatSync(path).mode & 0o777) !== entry.mode) refuse('request-conflict');
     const currentDatabase =
       entry.path === 'db/workspace.sqlite' || /^light-apps\/[^/]+\/data.sqlite$/.test(entry.path);

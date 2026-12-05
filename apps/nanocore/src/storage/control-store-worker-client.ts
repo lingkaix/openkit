@@ -2964,6 +2964,8 @@ class ControlStoreWorkerClient {
     }
     try {
       const { binding, freeze } = recovery;
+      if (command.operation === 'goal' || command.operation === 'pending')
+        this.assertFrozenWorkspaceWriter(recovery);
       if (recovery.pin || command.operation === 'recovery-capture-pin') {
         if (
           !recovery.pin ||
@@ -10024,18 +10026,20 @@ class ControlStoreWorkerClient {
     if (disposable.length !== 0) syncCanonicalDirectory(dirname(binding.path));
   }
 
-  /** Checkpoints the selected Workspace under the archive freeze and leaves no writable handle. */
-  async checkpointWorkspaceForArchive(
+  /** Binds privileged archive operations to the exact closed generation. */
+  private bindWorkspaceArchive(
     dataRoot: string,
     workspaceId: string,
-    freeze: WorkspaceFrozenAdmission
-  ): Promise<void> {
+    freeze: WorkspaceFrozenAdmission,
+    authorize?: () => void
+  ): ControlRecoveryNativeCall {
     const assertCurrent = () => {
       if (
         !this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
         this.readWorkspaceWriterRegistry(dataRoot, workspaceId)?.lifecycle !== 'archiving'
       )
         throw new ControlStoreWorkerError('precondition', 'not-committed');
+      authorize?.();
     };
     assertCurrent();
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
@@ -10060,11 +10064,64 @@ class ControlStoreWorkerClient {
       assertCurrent,
     };
     this.bindWorkspaceRecovery(dataRoot, workspaceId, freeze, { canonical: binding });
-    const recovery = { freeze, binding };
+    return { freeze, binding };
+  }
+
+  /** Posts only existing kernel stop and denial tuples under the original W4 freeze. */
+  async closeWorkspaceArchiveChildren(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    authorize: () => void,
+    commands: readonly (
+      | { operation: 'goal'; input: ControlGoalInput }
+      | { operation: 'pending'; input: ControlPendingTransition }
+    )[]
+  ): Promise<void> {
+    if (!commands.length) return;
+    const recovery = this.bindWorkspaceArchive(dataRoot, workspaceId, freeze, authorize);
+    const { command } = recovery.binding;
+    if (!this.openings.has(command.database)) await this.open(command, recovery);
+    try {
+      for (const child of commands) {
+        if (
+          child.operation === 'goal'
+            ? !('command' in child.input) ||
+              child.input.command.operation !== 'goal.cancel' ||
+              child.input.command.arguments.workspaceId !== workspaceId
+            : !['deny', 'invalidate'].includes(child.input.input.action) ||
+              child.input.input.workspaceId !== workspaceId
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const result = await this.request(
+          { ...child, database: command.database },
+          undefined,
+          undefined,
+          false,
+          recovery
+        );
+        if (result.operation === 'goal' && result.result.refusal)
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+    } finally {
+      await this.close(command.database, recovery);
+    }
+  }
+
+  /** Checkpoints the selected Workspace under the archive freeze and leaves no writable handle. */
+  async checkpointWorkspaceForArchive(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission
+  ): Promise<void> {
+    const recovery = this.bindWorkspaceArchive(dataRoot, workspaceId, freeze);
+    const { binding } = recovery;
+    const { path, assertCurrent } = binding;
+    const { database } = binding.command;
     closeWorkspaceProductReadHandles(path);
     await drainMainScopeReadHandles([path]);
     closeWorkspaceProductReadHandles(path);
-    assertCurrent();
+    assertCurrent?.();
     this.workspaceRecoverySidecars(path);
     if (!this.openings.has(database)) await this.open(binding.command, recovery);
     try {
@@ -10078,7 +10135,7 @@ class ControlStoreWorkerClient {
     } finally {
       await this.close(database, recovery);
     }
-    assertCurrent();
+    assertCurrent?.();
     if (this.workspaceRecoverySidecars(path).checkpoint)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
   }

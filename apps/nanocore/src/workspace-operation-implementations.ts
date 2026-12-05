@@ -249,7 +249,13 @@ async function updateWorkspace(
 export function createWorkspaceOperationImplementations(
   dependencies: Pick<
     OperationInvocationDependencies,
-    'coreDb' | 'store' | 'inflightCommands' | 'runtimeConfigManager'
+    | 'coreDb'
+    | 'store'
+    | 'inflightCommands'
+    | 'runtimeConfigManager'
+    | 'diagnosticsServices'
+    | 'fileAdmission'
+    | 'turnExecutor'
   >
 ) {
   const workspaceDependencies = {
@@ -295,16 +301,36 @@ export function createWorkspaceOperationImplementations(
         publicOperationActor(context),
         administrator(context)
       ),
-    'workspace.archive': (input, context) =>
-      archiveWorkspace(
+    'workspace.archive': (input, context) => {
+      const release = dependencies.diagnosticsServices?.releaseIdentity;
+      return archiveWorkspace(
         {
           coreDb: dependencies.coreDb!,
           store: dependencies.store!,
           workspaceId: input.workspaceId,
+          ...(dependencies.turnExecutor
+            ? {
+                interruptTurn: (turnId: string) =>
+                  dependencies.turnExecutor!.interruptTurn(dependencies.store!, turnId, {
+                    requestId: null,
+                  }),
+              }
+            : {}),
+          deletion:
+            dependencies.fileAdmission && release?.sourceCommit
+              ? {
+                  admission: dependencies.fileAdmission,
+                  release: {
+                    version: release.releaseTag ?? 'source',
+                    buildId: release.sourceCommit,
+                  },
+                }
+              : undefined,
         },
         publicOperationActor(context),
         input.deleteAfter ?? false
-      ),
+      );
+    },
     'workspace.unarchive': (input, context) =>
       unarchiveWorkspace(
         {

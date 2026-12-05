@@ -24,7 +24,7 @@ import {
   type WorkspaceDb,
   withStoppedServerOwnerReadConnection,
 } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { loadServerThreadRecords } from '../storage/server-thread-records.js';
 import { readStagedServerWork } from '../storage/server-work-intents.js';
 import {
@@ -552,7 +552,7 @@ function openSelectedWorkspace(
     const root = join(dataRoot, 'workspaces', workspaceId);
     assertCanonicalDirectory(root);
     assertCanonicalDirectory(join(root, 'db'));
-    assertCanonicalRegularFile(join(root, 'db', 'workspace.sqlite'));
+    assertCanonicalRegularFile(workspaceDbPath(dataRoot, workspaceId));
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
     if (!readNativeProduct(scope, 'workspace', workspaceId)) return null;
   } catch {

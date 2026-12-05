@@ -474,21 +474,28 @@ export function userDbPath(root: string, userId: string): string {
  */
 export function workspaceDbPath(root: string, workspaceId: string): string {
   const workspaceRoot = resolveDataRootPath(root, 'workspaces', workspaceId);
-  const selected = readWorkspaceLifecycleAtRoot(root, workspaceId);
-  if (selected?.generation === null) throw new Error('Workspace has no published database.');
-  return workspaceGenerationPath(workspaceRoot, workspaceId, selected?.generation ?? 1);
+  return resolveWorkspaceDatabase(workspaceRoot, workspaceId, root);
 }
 
 /** Resolves a scoped reader's published generation or its portable image in an isolated tree. */
 export function workspaceFileDbPath(workspaceRoot: string, workspaceId: string): string {
   const dataRoot = dirname(dirname(workspaceRoot));
-  const selected =
-    workspaceRoot === join(dataRoot, 'workspaces', workspaceId)
-      ? readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)
-      : undefined;
+  const selectedRoot =
+    workspaceRoot === join(dataRoot, 'workspaces', workspaceId) ? dataRoot : undefined;
+  return resolveWorkspaceDatabase(workspaceRoot, workspaceId, selectedRoot, true);
+}
+
+/** Interprets a missing registry only for private provisioning or an isolated portable image. */
+function resolveWorkspaceDatabase(
+  workspaceRoot: string,
+  workspaceId: string,
+  dataRoot?: string,
+  portable = false
+): string {
+  const selected = dataRoot ? readWorkspaceLifecycleAtRoot(dataRoot, workspaceId) : undefined;
   if (selected?.generation === null) throw new Error('Workspace has no published database.');
-  if (selected) return workspaceGenerationPath(workspaceRoot, workspaceId, selected.generation);
-  return join(workspaceRoot, 'db', 'workspace.sqlite');
+  if (!selected && portable) return join(workspaceRoot, 'db', 'workspace.sqlite');
+  return workspaceGenerationPath(workspaceRoot, workspaceId, selected?.generation ?? 1);
 }
 
 /** Names a fresh generation inside the exact Workspace database directory. */

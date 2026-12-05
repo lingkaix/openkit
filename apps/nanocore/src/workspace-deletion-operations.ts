@@ -85,19 +85,35 @@ export function createWorkspaceDeletionOperationImplementations(
         );
       if (context.kind !== 'public')
         throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-      const cleaned = await deleteWorkspaceGeneration(
-        { coreDb: input.coreDb, store: input.store, workspaceId: value.workspaceId },
+      const release = input.diagnosticsServices?.releaseIdentity;
+      const deleted = await deleteWorkspaceGeneration(
+        {
+          coreDb: input.coreDb,
+          store: input.store,
+          workspaceId: value.workspaceId,
+          deletion:
+            input.fileAdmission && release?.sourceCommit
+              ? {
+                  admission: input.fileAdmission,
+                  release: {
+                    version: release.releaseTag ?? 'source',
+                    buildId: release.sourceCommit,
+                  },
+                }
+              : undefined,
+        },
         context.actor,
-        value.expectedRegistryRevision
+        value.expectedRegistryRevision,
+        value.requestId
       );
       return WorkspaceDeletionResponseSchema.parse({
         deletion: {
           workspaceId: value.workspaceId,
           requestId: value.requestId,
           status: 'deleted',
-          phase: cleaned ? 'cleaned' : 'deleted',
-          recoveryBackupId: null,
-          closureId: null,
+          phase: deleted.cleaned ? 'cleaned' : 'deleted',
+          recoveryBackupId: deleted.recoveryBackupId,
+          closureId: deleted.closureId,
           retainedStaging: false,
         },
       });
