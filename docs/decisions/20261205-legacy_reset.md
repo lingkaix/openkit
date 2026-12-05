@@ -5,7 +5,7 @@ date: "2026-12-05"
 level: L2
 decider: engineer
 ruling: ENG-LEGACY-OUT-1205
-discussion: "/home/simonx/AI/temp/backlog-20261015/evidence/v021/rc2-plan.md section 8 tail; decision-log row ENG-LEGACY-OUT-1205"
+discussion: "rc2-plan.md section 8 tail; decision-log row ENG-LEGACY-OUT-1205"
 supersedes: none
 ---
 # Legacy Documentation Reset
@@ -41,7 +41,7 @@ How does the repository stop workers from reading `docs/specs/`, `docs/changes/`
 - Old records are not authority; valid content moves successor first.
 - Reviewers check archived clauses for the area they touch until v0.2.0 final.
 - Root `AGENTS.md`: the term "decision record", H-1, the Contract layer row, DM-8, the family table Legacy archive row, the family table Decision records row, R-3, and TC-5.
-- `apps/web/AGENTS.md`: design authority is `DESIGN.md`.
+- `apps/web/AGENTS.md`: design authority is `DESIGN.md`; rules WEB-D1, WEB-D2, and WEB-D3 govern the exposed design-surface check, human frame sign-off, and human fidelity approval.
 - `skills/AGENTS.md`, `docs/core/AGENTS.md`, and `tests/support/host/AGENTS.md`: references to removed records are `legacy:` markers.
 - `scripts/validate-doc-model.mjs`, `scripts/lib/doc-fields.mjs`, `scripts/generate-doc-index.mjs`, story validation, retained-format and release-promotion readers, documentation indexes, and inbound textual references.
 

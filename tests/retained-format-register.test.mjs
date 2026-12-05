@@ -47,6 +47,28 @@ test('the retained-format register carries the complete SQLite authority table',
     'legacy:docs/specs/20261017-retained_format_register.md#sqlite-authority-families'
   );
   assert.equal(rows.length, 45, 'all SQLite Authority Families rows are present');
+  assert.deepEqual(register.ownerCodes, {
+    L: 'legacy:docs/specs/20260703-storage_layout_record_ownership.md',
+    E: 'legacy:docs/specs/20260703-schema_evolution_record_envelope.md',
+    G: 'legacy:docs/specs/20260703-knowledge_store_implementation.md',
+    B: 'legacy:docs/specs/20260704-workspace_backup_export_import.md',
+    D: 'legacy:docs/specs/20260921-work_data_retention_format.md',
+    I: 'legacy:docs/specs/20260628-nanocore_config_identity_contract.md',
+    V: 'legacy:docs/specs/20260910-persistent_worker_volumes.md',
+    F: 'legacy:docs/specs/20261017-evaluation_foundation.md',
+    X: 'legacy:docs/specs/20261019-durable_execution_and_control_store.md',
+  });
+  const serialized = JSON.stringify(register);
+  assert.equal(
+    serialized.includes('S/'),
+    false,
+    'archived specification citations use legacy markers'
+  );
+  assert.equal(
+    /\]\(20\d{6}-[^)]+\.md/u.test(serialized),
+    false,
+    'archived Markdown targets use legacy markers'
+  );
   for (const row of rows) {
     assert.deepEqual(Object.keys(row), [
       'family',
@@ -65,6 +87,29 @@ test('the retained-format register carries the complete SQLite authority table',
   }
 });
 
+/** Asserts the NanoHost physical-owner boundary for one migrated register shape. */
+function assertNanoHostBoundary(registerRows) {
+  const nanoHostRows = registerRows.filter((row) => nanoHostTables(row).length > 0);
+  for (const row of nanoHostRows) {
+    assert.match(row.versionMarkerOrIdentity, /J\(extensions\/nanohost\)/u, row.family);
+    assert.doesNotMatch(row.versionMarkerOrIdentity, /J\(core\)/u, row.family);
+    assert.match(
+      row.predecessorOwner,
+      /NanoHost|legacy:docs\/specs\/20260802-nanohost_runtime_and_transport|L;|V/u
+    );
+    for (const forbidden of ['Core physical owner', 'remain in Core', 'Core-owned']) {
+      assert.equal(
+        row.predecessorOwner.includes(forbidden),
+        false,
+        `${row.family} owner field names forbidden Core ownership: ${forbidden}`
+      );
+    }
+    assert.notEqual(row.readerBoundary.trim(), '');
+    assert.notEqual(row.gapOrLimit.trim(), '');
+  }
+  assertNoSecondNanoHostClaim(registerRows);
+}
+
 test('the retained-format register places every NanoHost baseline table in the NanoHost journal', () => {
   assert.equal(tables.length, 14);
   assert.deepEqual(
@@ -75,14 +120,15 @@ test('the retained-format register places every NanoHost baseline table in the N
   assert.equal(nanoHostRows.length, 3, 'the three distinct NanoHost authority rows are retained');
   const named = nanoHostRows.flatMap(nanoHostTables).sort();
   assert.deepEqual(named, tables, 'each NanoHost table is registered exactly once');
-  for (const row of nanoHostRows) {
-    assert.match(row.versionMarkerOrIdentity, /J\(extensions\/nanohost\)/u, row.family);
-    assert.doesNotMatch(row.versionMarkerOrIdentity, /J\(core\)/u, row.family);
-    assert.match(row.predecessorOwner, /NanoHost|S\/20260802-nanohost_runtime_and_transport|L;|V/u);
-    assert.notEqual(row.readerBoundary.trim(), '');
-    assert.notEqual(row.gapOrLimit.trim(), '');
-  }
-  assert.doesNotThrow(() => assertNoSecondNanoHostClaim(rows));
+  assert.doesNotThrow(() => assertNanoHostBoundary(rows));
+});
+
+test('a NanoHost row must not name a Core physical owner', () => {
+  const mutated = rows.map((row) => ({ ...row }));
+  const nanoHostRow = mutated.find((row) => nanoHostTables(row).length > 0);
+  assert.ok(nanoHostRow, 'fixture has a NanoHost row to mutate');
+  nanoHostRow.predecessorOwner = 'Core physical owner; L; V';
+  assert.throws(() => assertNanoHostBoundary(mutated), /Core physical owner/u);
 });
 
 test('a second database claiming a NanoHost table is rejected', () => {
