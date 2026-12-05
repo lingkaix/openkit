@@ -1032,7 +1032,12 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
     use crate::epoch_coordinator::RuntimeEffectKind;
     use crate::nanocore_session::{effect_kind_for_cursor, poll_effect_command};
     use bytes::Bytes;
-    for case in ["exact", "one-frame-excess", "split-frame-excess"] {
+    for case in [
+        "exact",
+        "missing-attachment-selectors",
+        "one-frame-excess",
+        "split-frame-excess",
+    ] {
         let fixture = Fixture::new();
         let material = synthetic();
         let supplied = material.clone();
@@ -1048,7 +1053,7 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
             let mut connection = h2::server::handshake(server_io).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
             assert!(request.uri().path().ends_with("/reference.import"));
-            let headers = http::Response::builder()
+            let mut headers = http::Response::builder()
                 .status(200)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", declared_length.to_string())
@@ -1062,6 +1067,14 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
                 .header("x-openkit-executable", "false")
                 .header("x-openkit-sha256", digest)
                 .header("x-openkit-byte-length", declared_length.to_string());
+            if case != "missing-attachment-selectors" {
+                headers = headers
+                    .header(
+                        "x-openkit-incarnation-id",
+                        "sbxi_00000000-0000-7000-8000-000000000001",
+                    )
+                    .header("x-openkit-attachment-generation", "1");
+            }
             let mut stream = respond
                 .send_response(headers.body(()).unwrap(), false)
                 .unwrap();
@@ -1074,7 +1087,7 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
                 );
             } else {
                 stream
-                    .send_data(Bytes::from(supplied), case == "exact")
+                    .send_data(Bytes::from(supplied), case != "split-frame-excess")
                     .unwrap();
                 if case == "split-frame-excess" {
                     assert!(
@@ -1120,6 +1133,18 @@ async fn credential_carrier_outer_import_refuses_excess_in_one_or_split_data_fra
             let mut actual = Vec::new();
             file.reader().unwrap().read_to_end(&mut actual).unwrap();
             assert!(actual == material, "outer verification changed material");
+        } else if case == "missing-attachment-selectors" {
+            let command = result
+                .expect("missing selectors must settle a correlated refusal")
+                .expect("missing selectors refusal lost its request");
+            assert_eq!(
+                command.admission_failure,
+                Some("reference.import incarnation selector invalid")
+            );
+            assert!(
+                command.file_data.is_none(),
+                "unbound body reached helper supply"
+            );
         } else if let Ok(command) = result {
             let command = command.expect("correlated refusal missing");
             assert!(command.admission_failure.is_some(), "excess body admitted");
