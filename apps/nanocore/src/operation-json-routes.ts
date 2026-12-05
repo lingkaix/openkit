@@ -43,6 +43,7 @@ import {
 import { parseOperationInput } from './operation-resolvers.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
+import { resumeDeletedWorkspaceReaping } from './storage/workspace-lifecycle.js';
 
 /** Operation framing selects JSON or conversation file bodies; native invocation owns complete parsing and admission. */
 export function registerOperationJsonRoutes(
@@ -51,7 +52,8 @@ export function registerOperationJsonRoutes(
     requestStore: (context: Context<{ Variables: AuthVariables }>) => FsStore;
   }
 ): void {
-  const { app, requestStore } = dependencies;
+  const { app, coreDb, requestStore } = dependencies;
+  let lifecycleRecovery: Promise<void> | undefined;
   for (const [id, declared] of Object.entries(OPERATION_DEFINITIONS)) {
     const definition: OperationDefinition = declared;
     if (definition.binding !== 'json') continue;
@@ -120,6 +122,8 @@ export function registerOperationJsonRoutes(
               ...(requestId === undefined ? {} : { publicRequestId: requestId }),
             };
         parseOperationInput(definition, input, entry);
+        if (coreDb) lifecycleRecovery ??= resumeDeletedWorkspaceReaping(coreDb);
+        await lifecycleRecovery;
         if (id === 'composer.transcribe' && typeof args.audio === 'string')
           decodeTranscriptionAudio(args.audio);
         let successStatus: 200 | 201 | 202 | 204 = definition.successStatus;

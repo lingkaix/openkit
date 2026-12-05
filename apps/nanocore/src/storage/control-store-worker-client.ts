@@ -369,6 +369,7 @@ import {
   openCoreReadDb,
   openServerOwnerReadConnection,
   openUserReadDb,
+  readWorkspaceLifecycle,
   serverStoragePath,
   type UserDb,
   type WorkspaceDb,
@@ -1665,6 +1666,10 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): (() => void) | null {
+    if (exclusion === 'ordinary') {
+      const current = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
+      if (current && current.lifecycle !== 'active') return null;
+    }
     return this.enterScope(this.workspaceMutations(dataRoot), workspaceId, exclusion);
   }
 
@@ -1764,7 +1769,10 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): boolean {
-    return this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, exclusion);
+    if (this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, exclusion)) return true;
+    if (exclusion !== 'ordinary') return false;
+    const current = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
+    return current !== null && current.lifecycle !== 'active';
   }
 
   private isScopeClosed(
@@ -6248,7 +6256,7 @@ class ControlStoreWorkerClient {
     try {
       const registry = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
       if (!registry && !registryRequired) return { owner, workspaceId, command, release };
-      if (registry?.status !== 'active')
+      if (registry?.status !== 'active' || registry.lifecycle !== 'active')
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
       const scope = nativeProductScope(dataRoot, productOwner);
@@ -6335,7 +6343,13 @@ class ControlStoreWorkerClient {
     if (!lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false })) return null;
     const reader = openCoreReadDb(dataRoot);
     try {
-      return getWorkspaceRegistryLifecycleFact(reader, workspaceId);
+      const registry = getWorkspaceRegistryLifecycleFact(reader, workspaceId);
+      return (
+        registry && {
+          ...registry,
+          lifecycle: readWorkspaceLifecycle(reader.sqlite, workspaceId)?.state,
+        }
+      );
     } finally {
       reader.sqlite.close();
     }
@@ -10010,6 +10024,65 @@ class ControlStoreWorkerClient {
     if (disposable.length !== 0) syncCanonicalDirectory(dirname(binding.path));
   }
 
+  /** Checkpoints the selected Workspace under the archive freeze and leaves no writable handle. */
+  async checkpointWorkspaceForArchive(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission
+  ): Promise<void> {
+    const assertCurrent = () => {
+      if (
+        !this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
+        this.readWorkspaceWriterRegistry(dataRoot, workspaceId)?.lifecycle !== 'archiving'
+      )
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+    };
+    assertCurrent();
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const path = scope.path;
+    const database = `workspace:${path}`;
+    const file = readPhysicalDatabaseIdentity(path);
+    if (!file.file.isFile() || file.file.nlink !== 1 || file.path !== path)
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    const binding: ControlRecoveryNativeBinding = {
+      command: {
+        database,
+        path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      },
+      sourceDataRoot: dataRoot,
+      path,
+      identity: file.identity,
+      assertCurrent,
+    };
+    this.bindWorkspaceRecovery(dataRoot, workspaceId, freeze, { canonical: binding });
+    const recovery = { freeze, binding };
+    closeWorkspaceProductReadHandles(path);
+    await drainMainScopeReadHandles([path]);
+    closeWorkspaceProductReadHandles(path);
+    assertCurrent();
+    this.workspaceRecoverySidecars(path);
+    if (!this.openings.has(database)) await this.open(binding.command, recovery);
+    try {
+      await this.request(
+        { operation: 'checkpoint', database, truncate: true },
+        undefined,
+        undefined,
+        false,
+        recovery
+      );
+    } finally {
+      await this.close(database, recovery);
+    }
+    assertCurrent();
+    if (this.workspaceRecoverySidecars(path).checkpoint)
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+
   /** Verifies exact SQLite sidecars and distinguishes retained WAL frames from empty files. */
   private workspaceRecoverySidecars(path: string): {
     readonly checkpoint: boolean;
@@ -10155,7 +10228,7 @@ class ControlStoreWorkerClient {
    */
   /** Joins existing Turn preparation and live original Worker operations on this same component. */
   drainWorkspacePreparations(dataRoot: string, workspaceId: string): Promise<void> | undefined {
-    const database = `workspace:${join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(dataRoot, workspaceId)}`;
     const path =
       this.openings.get(database)?.path ?? resolve(database.slice(database.indexOf(':') + 1));
     const owner = this.workspaceMutations(dataRoot);

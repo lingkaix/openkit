@@ -91,7 +91,6 @@ import {
   createVaultProviderCredentialResolver,
 } from './providers/vault-credential-resolver.js';
 import { closeRetrievalServices, getRetrievalService } from './retrieval-service.js';
-import { requireSchedulerExecutionAttempt } from './runtime/execution-attempt-records.js';
 import {
   classifyNanoHostAttemptsAfterRestart,
   type RunNanoHostAttemptRecoveryInput,
@@ -166,6 +165,10 @@ import {
   WORKSPACE_BACKUP_POLICY,
 } from './storage/workspace-backup.js';
 import { discardAbandonedWorkspaceStaging } from './storage/workspace-file-records.js';
+import {
+  reapDeletedWorkspace,
+  reconcileWorkspaceLifecycles,
+} from './storage/workspace-lifecycle.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { closeRevokedCredentialBindings } from './vault/vault-operation-implementations.js';
@@ -363,12 +366,20 @@ const bootResult = await runBootPhases({
         });
         applyMigrations(coreDb);
         coreMigrationsComplete = true;
+        for (const workspaceId of coreDb.sqlite
+          .prepare("SELECT workspace_id FROM workspace_registry WHERE lifecycle_state = 'deleted'")
+          .pluck()
+          .all() as string[]) {
+          await reapDeletedWorkspace({ coreDb, workspaceId });
+          // A retained or removed file behind a terminal state has no boot writer authority.
+          refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });
+        }
         restoreWorkspaceRetirementAdmission({ coreDb });
         restoreWorkspaceRecoveryAdmission(coreDb);
         // Only active server registry facts establish an expected Workspace; deletion may remove roots.
         for (const { workspaceId } of coreDb.sqlite
           .prepare(
-            "SELECT workspace_id AS workspaceId FROM workspace_registry WHERE status = 'active'"
+            "SELECT workspace_id AS workspaceId FROM workspace_registry WHERE status = 'active' AND active_db_generation IS NOT NULL AND lifecycle_state <> 'deleted'"
           )
           .all() as Array<{ workspaceId: string }>) {
           if (!existsSync(workspaceDbPath(dataRoot, workspaceId))) {
@@ -1015,6 +1026,7 @@ startTelemetry({
 });
 // Each startup Pending handoff reaches its first admission decision before either listener
 // binds: a shared writer failure stops Boot here, with neither the App nor NanoHost serving.
+await reconcileWorkspaceLifecycles(activeCoreDb, store);
 await store.startupPendingDeliveryDecisions();
 appServer = appTlsListen
   ? serve(
@@ -1114,6 +1126,9 @@ schedulerAttemptMaintenance = startSchedulerAttemptMaintenanceService({
       'Scheduler recovery maintenance was not initialized.'
     ),
     snapshots: async () => {
+      await reconcileWorkspaceLifecycles(activeCoreDb, store, (turnId) =>
+        turnExecutor.interruptTurn(store, turnId, { requestId: null })
+      );
       const release = releaseIdentity;
       // Unknown source identity cannot produce a verifiable generation.
       if (!release?.sourceCommit) return;

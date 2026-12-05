@@ -302,6 +302,7 @@ import {
   ensureWorkspaceLayout,
   resolveDataRootPath,
   workspaceDbPath,
+  workspaceGenerationPath,
 } from '../storage/fs-layout.js';
 import {
   pendingPlanStagePath,
@@ -1999,6 +2000,8 @@ export class FsStore {
       finalizeNativeWorkspace?.({ workspaceId, workspaceRoot: stagingRoot });
       const publishFiles = () => {
         writeWorkspaceFileRecords(stagingRoot, records);
+        closeWorkspaceProductReadHandles(scope.path);
+        publishCanonicalPath(scope.path, workspaceGenerationPath(stagingRoot, workspaceId, 1));
         publishCanonicalPath(stagingRoot, finalRoot);
       };
       if (fileWriteAdmission) withCanonicalFileWriteAdmission(fileWriteAdmission, publishFiles);
@@ -4917,7 +4920,10 @@ export class FsStore {
         owner.kind === 'workspace'
           ? join(this.dataRoot, 'workspaces', owner.workspaceId)
           : join(this.dataRoot, 'server');
-      const path = serverScope?.path ?? join(root, 'db', 'workspace.sqlite');
+      const path =
+        owner.kind === 'workspace'
+          ? workspaceDbPath(this.dataRoot, owner.workspaceId)
+          : serverScope!.path;
       let reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
       try {
         if (owner.kind === 'workspace') {
@@ -7985,7 +7991,7 @@ export class FsStore {
     if (!isScopeAdmitted(this.dataRoot!, 'workspace', workspaceId, this.suppliedScopeRefusals))
       throw unavailable();
     const root = join(this.dataRoot!, 'workspaces', workspaceId);
-    const path = join(root, 'db', 'workspace.sqlite');
+    const path = workspaceDbPath(this.dataRoot!, workspaceId);
     try {
       assertCanonicalDirectory(root);
       assertCanonicalDirectory(dirname(path));

@@ -50,7 +50,7 @@ import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
-const u1TargetWitness = it.fails;
+const u1TargetWitness = it;
 const fixtures: Array<{ coreDb: ReturnType<typeof createTestCoreDb>; dataRoot: string }> = [];
 
 async function request(

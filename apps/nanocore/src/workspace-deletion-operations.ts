@@ -1,67 +1,36 @@
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   RecoverDeletedWorkspaceResponseSchema,
   WorkspaceDeletionResponseSchema,
-  type WorkspaceDeletionState,
 } from '@openkit/app-api-schemas';
 import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
 import { listServerAuditEvents } from './audit-events.js';
 import type { Actor } from './auth/identity.js';
-import {
-  evaluateProductAuthorization,
-  hasWorkspaceDeletionRetryAuthority,
-  isCurrentDeploymentAdministrator,
-  isWorkspaceOperationAuthorized,
-} from './auth/operation-authorizer.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
+import { evaluateProductAuthorization } from './auth/operation-authorizer.js';
 import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { OperationImplementations } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
-import { isWorkspaceWorkerStorageProvedAbsent } from './runtime/worker-storage-binding-records.js';
-import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
-import {
-  getControlStoreWorkerClient,
-  type WorkspaceFrozenAdmission,
-} from './storage/control-store-worker-client.js';
+import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import { workspaceRecoveryCandidateDigest } from './storage/data-root-backup.js';
-import type { CoreDb, WorkspaceDb } from './storage/db.js';
-import { readDataRootLayoutMarker } from './storage/fs-layout.js';
+import type { CoreDb } from './storage/db.js';
 import {
-  createWorkspaceBackup,
-  readBlockers,
   readWorkspaceRecoveryBlockers,
   WORKSPACE_BACKUP_POLICY,
 } from './storage/workspace-backup.js';
+import { readWorkspaceSnapshotMetadata } from './storage/workspace-backup-bundle.js';
 import {
-  readWorkspaceSnapshotMetadata,
-  withVerifiedWorkspaceSnapshotSource,
-} from './storage/workspace-backup-bundle.js';
-import {
-  nativeProductScope,
   readNativeProduct,
   WorkspaceSystemRecordSchema,
 } from './storage/workspace-file-records.js';
+import { deleteWorkspaceGeneration } from './storage/workspace-lifecycle.js';
 import type { RecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
-  bindWorkspaceDeletionNativeOwner,
   bindWorkspaceRecoveryReadmissionNativeOwner,
   readRecoveryExecution,
   resumeWorkspaceRecoveryOwner,
@@ -71,24 +40,15 @@ import {
   admitWorkspaceBackupAtCore,
 } from './storage/workspace-restore.js';
 import {
-  createWorkspaceDeletionClosure,
   existingWorkspaceDeletionClosureRoot,
-  listWorkspaceDeletionHoldRecordIds,
   verifyWorkspaceDeletionClosure,
 } from './workspace-deletion-evidence.js';
 import {
-  createWorkspaceDeletionRequest,
-  isTerminalWorkspaceDeletionRequest,
-  listWorkspaceDeletionRequests,
   readWorkspaceDeletionRequest,
   type WorkspaceDeletionRequestRecord,
   workspaceDeletionStagingRelativePath,
-  writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import {
-  getWorkspaceRegistryLifecycleFact,
-  resolveWorkspaceMembershipRelation,
-} from './workspace-sharing.js';
+import { getWorkspaceRegistryLifecycleFact } from './workspace-sharing.js';
 
 const CORE_RECEIPT_OWNER = { coreId: 'server' } as const;
 
@@ -108,10 +68,7 @@ export function createWorkspaceDeletionOperationImplementations(
 ) {
   return {
     'workspace.delete': async (value, context) => {
-      const coreDb = input.coreDb;
-      const dataRoot = input.dataRoot;
-      const fileAdmission = input.fileAdmission;
-      if (!coreDb || !dataRoot || !fileAdmission)
+      if (!input.coreDb || !input.store)
         throw new OperationError(
           'workspace_deletion_unavailable',
           'Workspace deletion is unavailable.',
@@ -123,150 +80,27 @@ export function createWorkspaceDeletionOperationImplementations(
       )
         throw new OperationError(
           'invalid_request',
-          'Workspace deletion confirmation does not match the request path.',
+          'Workspace deletion confirmation does not match.',
           400
         );
       if (context.kind !== 'public')
         throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-      try {
-        const deletionInput = {
-          actorId: context.actor.userId,
-          actor: context.actor,
-          administratorEligible: isCurrentDeploymentAdministrator(coreDb, context.actor),
-          closeWorkspaceMcpSessions: input.closeWorkspaceMcpSessions!,
-          coreDb,
-          dataRoot,
-          fileAdmission,
-          repositoryWorkspaceDb: input.repositoryWorkspaceDb!,
-          request: {
-            confirmation: value.confirmation,
-            expectedRegistryRevision: value.expectedRegistryRevision,
-            requestId: value.requestId,
-          },
-          store: input.store!,
+      const cleaned = await deleteWorkspaceGeneration(
+        { coreDb: input.coreDb, store: input.store, workspaceId: value.workspaceId },
+        context.actor,
+        value.expectedRegistryRevision
+      );
+      return WorkspaceDeletionResponseSchema.parse({
+        deletion: {
           workspaceId: value.workspaceId,
-        };
-        const existing = selectDeletionRequest(deletionInput, false);
-        let freeze: WorkspaceFrozenAdmission | undefined;
-        if (!existing || !['blocked', 'cleaned'].includes(existing.phase)) {
-          let storageRefused = false;
-          const inspect = () => {
-            if (!workerStorageAbsenceProved(coreDb, value.workspaceId)) {
-              storageRefused = true;
-              return [
-                { kind: 'unavailable' as const, reason: 'unavailable' as const, actions: [] },
-              ];
-            }
-            if (existing?.phase === 'deleted') {
-              requireTerminalDeletionTruth(
-                { coreDb, store: input.store!, workspaceId: value.workspaceId },
-                existing
-              );
-              requireTerminalWorkspaceStorage(dataRoot, existing);
-              return [];
-            }
-            if (existing && !['requested', 'fenced'].includes(existing.phase)) {
-              requireDeletingRegistry(coreDb, existing);
-              if (!existsSync(join(dataRoot, 'workspaces', value.workspaceId))) {
-                requireExactStagedWorkspace(dataRoot, existing);
-                return [];
-              }
-              return readBlockers({
-                coreDb,
-                store: input.store!,
-                workspaceId: value.workspaceId,
-                operation: 'delete',
-              });
-            }
-            return readBlockers({
-              coreDb,
-              store: input.store!,
-              workspaceId: value.workspaceId,
-              operation: 'capture',
-              ...(existing ? { deletionRequest: existing } : {}),
-            });
-          };
-          const admitted =
-            existing &&
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(
-              dataRoot,
-              value.workspaceId,
-              'capture'
-            )
-              ? getControlStoreWorkerClient().tryResumeWorkspaceRecovery(
-                  dataRoot,
-                  value.workspaceId,
-                  {
-                    deletionRequestId: existing.requestId,
-                    revision: existing.expectedRegistryRevision,
-                  },
-                  inspect
-                )
-              : getControlStoreWorkerClient().tryFreezeWorkspace(
-                  dataRoot,
-                  value.workspaceId,
-                  inspect
-                );
-          if (admitted.status !== 'frozen') {
-            if (storageRefused) refuseWorkerStorageDeletion(deletionInput, existing);
-            throw new OperationError(
-              admitted.status === 'busy' ? 'workspace_frozen' : 'workspace_blocked',
-              'Workspace deletion is not admitted.',
-              409,
-              {
-                details: {
-                  workspaceId: value.workspaceId,
-                  operation: 'delete',
-                  retryable: admitted.status === 'busy',
-                  blockers:
-                    admitted.status === 'blocked'
-                      ? admitted.blockers
-                      : [
-                          {
-                            kind: 'publication',
-                            reason: 'frozen',
-                            reference: { workspaceId: value.workspaceId },
-                            actions: [],
-                          },
-                        ],
-                },
-              }
-            );
-          }
-          freeze = admitted;
-        }
-        try {
-          const result = await advanceWorkspaceDeletion({
-            ...deletionInput,
-            freezeOwner: freeze,
-            release: input.diagnosticsServices?.releaseIdentity,
-          });
-          context.observeSuccessStatus?.(result.status);
-          return result.body;
-        } finally {
-          if (
-            freeze &&
-            getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, value.workspaceId, freeze)
-          ) {
-            const retained = listWorkspaceDeletionRequests(dataRoot, value.workspaceId).find(
-              (r) => r.requestId === value.requestId
-            );
-            if (retained && retained.phase !== 'blocked')
-              getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(
-                dataRoot,
-                value.workspaceId,
-                {
-                  deletionRequestId: retained.requestId,
-                  revision: retained.expectedRegistryRevision,
-                }
-              );
-            freeze.release();
-          }
-        }
-      } catch (error) {
-        if (error instanceof OperationError) throw error;
-        throw recoveryRequired();
-      }
+          requestId: value.requestId,
+          status: 'deleted',
+          phase: cleaned ? 'cleaned' : 'deleted',
+          recoveryBackupId: null,
+          closureId: null,
+          retainedStaging: false,
+        },
+      });
     },
     'workspace.deleted-recover': async (value, context) => {
       const coreDb = input.coreDb;
@@ -551,517 +385,6 @@ async function recoverOriginalDeletedWorkspace(
 }
 
 /** Advances only the exact request-owned deletion phases; no ordinary Workspace content authority survives fencing. */
-async function advanceWorkspaceDeletion(input: {
-  actorId: string;
-  actor: Actor;
-  administratorEligible: boolean;
-  closeWorkspaceMcpSessions: (workspaceId: string) => Promise<void>;
-  coreDb: CoreDb;
-  dataRoot: string;
-  fileAdmission: FileStorageAdmission;
-  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
-  request: { confirmation: string; expectedRegistryRevision: number; requestId: string };
-  store: FsStore;
-  workspaceId: string;
-  freezeOwner?: WorkspaceFrozenAdmission | undefined;
-  release?:
-    | { readonly sourceCommit?: string | null; readonly releaseTag?: string | null }
-    | null
-    | undefined;
-}): Promise<{ body: ReturnType<typeof WorkspaceDeletionResponseSchema.parse>; status: 200 }> {
-  let request = selectDeletionRequest(input)!;
-  if (request.phase === 'blocked') {
-    requireActiveBlockedRegistry(input.coreDb, request);
-    return { body: deletionResponse(request), status: 200 };
-  }
-  if (request.phase === 'cleaned') {
-    requireTerminalWorkspaceStorage(input.dataRoot, request);
-    requireTerminalDeletionTruth(input, request);
-    await verifyDeletionArtifacts(input.dataRoot, request);
-    return { body: deletionResponse(request), status: 200 };
-  }
-  if (
-    !input.freezeOwner ||
-    !getControlStoreWorkerClient().ownsWorkspaceFreeze(
-      input.dataRoot,
-      input.workspaceId,
-      input.freezeOwner
-    )
-  )
-    throw recoveryRequired();
-  await input.closeWorkspaceMcpSessions(input.workspaceId);
-  const coreScope = nativeProductScope(input.dataRoot, { kind: 'server' });
-  const coreDatabase = `core:${coreScope.path}`;
-  const coreClient = getControlStoreWorkerClient();
-  await coreClient.open({
-    database: coreDatabase,
-    path: coreScope.path,
-    dataRoot: input.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: coreScope.owner,
-    contentMount: coreScope.contentMount,
-  });
-  if (
-    !getControlStoreWorkerClient().ownsWorkspaceFreeze(
-      input.dataRoot,
-      input.workspaceId,
-      input.freezeOwner
-    )
-  )
-    throw recoveryRequired();
-  // Cleanup can yield to revocation, so check authority before advancing the request.
-  if (request.phase === 'requested' || request.phase === 'fenced') {
-    const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-    const activeActor =
-      registry?.status === 'active' &&
-      registry.ownerUserId === request.originalOwnerUserId &&
-      registry.registryRevision === request.expectedRegistryRevision &&
-      isWorkspaceOperationAuthorized(input.coreDb, input.actor, input.workspaceId, {
-        mutating: true,
-        policyOperation: 'workspace.lifecycle',
-      });
-    const retryActor =
-      request.phase === 'fenced' &&
-      registry?.status === 'deleting' &&
-      registry.ownerUserId === request.originalOwnerUserId &&
-      registry.registryRevision === request.expectedRegistryRevision + 1 &&
-      hasWorkspaceDeletionRetryAuthority(input.coreDb, input.actor, input.workspaceId, {
-        dataRoot: input.dataRoot,
-        requestId: request.requestId,
-      });
-    if (!activeActor && !retryActor) throw recoveryRequired();
-  } else if (
-    !hasWorkspaceDeletionRetryAuthority(input.coreDb, input.actor, input.workspaceId, {
-      dataRoot: input.dataRoot,
-      requestId: request.requestId,
-    })
-  )
-    throw recoveryRequired();
-  if (!isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
-    if (['requested', 'fenced'].includes(request.phase)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
-      getControlStoreWorkerClient().reopenWorkspaceMutations(
-        input.dataRoot,
-        input.workspaceId,
-        'capture'
-      );
-      getControlStoreWorkerClient().reopenWorkspaceMutations(input.dataRoot, input.workspaceId);
-      return { body: deletionResponse(request), status: 200 };
-    }
-    throw recoveryRequired();
-  }
-  requireWorkerStorageAbsence(input, request);
-  if (request.phase === 'requested') {
-    request = persistDeletionPhase(input.dataRoot, request, { phase: 'fenced' });
-  }
-  if (request.phase === 'fenced') {
-    const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-    if (
-      registry?.status === 'deleting' &&
-      registry.ownerUserId === request.originalOwnerUserId &&
-      registry.registryRevision === request.expectedRegistryRevision + 1
-    ) {
-      await verifyRecoveryBackup(input.dataRoot, request);
-      request = persistDeletionPhase(input.dataRoot, request, { phase: 'deleting' });
-    }
-  }
-  if (request.phase === 'staged') {
-    requireExactStagedWorkspace(input.dataRoot, request);
-    const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-    if (
-      registry?.status === 'deleted' &&
-      registry.ownerUserId === request.originalOwnerUserId &&
-      registry.registryRevision === request.expectedRegistryRevision + 2
-    ) {
-      const terminal = requireTerminalDeletionTruth(input, request);
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'deleted',
-        terminalAuditEventId: terminal.auditEventId,
-        commandReceiptKey: terminal.commandReceiptKey,
-      });
-    }
-  }
-  if (request.phase === 'fenced') {
-    const holdRecordIds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
-    if (holdRecordIds.length > 0) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
-      getControlStoreWorkerClient().reopenWorkspaceMutations(
-        input.dataRoot,
-        input.workspaceId,
-        'capture'
-      );
-      getControlStoreWorkerClient().reopenWorkspaceMutations(input.dataRoot, input.workspaceId);
-      throw new OperationError(
-        'workspace_deletion_blocked',
-        'Workspace deletion is blocked by legal hold.',
-        409,
-        { details: { holdRecordIds } }
-      );
-    }
-  }
-  if (request.phase === 'fenced') {
-    const backupId = request.recoveryBackupId!;
-    const bundleRoot = join(
-      input.dataRoot,
-      'server/backups/workspaces',
-      input.workspaceId,
-      backupId
-    );
-    const currentAuthority = () => {
-      const row = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-      if (
-        !getControlStoreWorkerClient().ownsWorkspaceFreeze(
-          input.dataRoot,
-          input.workspaceId,
-          input.freezeOwner!
-        ) ||
-        row?.status !== 'active' ||
-        row.ownerUserId !== request.originalOwnerUserId ||
-        row.registryRevision !== request.expectedRegistryRevision ||
-        !isWorkspaceOperationAuthorized(input.coreDb, input.actor, input.workspaceId, {
-          mutating: true,
-          policyOperation: 'workspace.lifecycle',
-        })
-      )
-        throw recoveryRequired();
-    };
-    currentAuthority();
-    if (!input.release?.sourceCommit)
-      throw new OperationError(
-        'operation_storage_unavailable',
-        'The server build identity is unavailable.',
-        503
-      );
-    const verification = {
-      ...WORKSPACE_BACKUP_POLICY,
-      stagingParent: join(input.dataRoot, 'server/backups'),
-      admission: input.fileAdmission,
-      expectedRelease: {
-        version: input.release.releaseTag ?? 'source',
-        buildId: input.release.sourceCommit,
-      },
-    };
-    if (!existsSync(join(bundleRoot, 'seal.json'))) {
-      await createWorkspaceBackup({
-        ...verification,
-        bundleRoot,
-        workspaceId: input.workspaceId,
-        backupId,
-        purpose: 'backup',
-        expectedSourceDeploymentId: readDataRootLayoutMarker(input.dataRoot).deploymentId,
-        source: {
-          kind: 'live-workspace',
-          dataRoot: input.dataRoot,
-          coreDb: input.coreDb,
-          store: input.store,
-          freezeOwner: input.freezeOwner,
-          deletionRequest: request,
-          currentAuthority,
-        },
-      });
-    }
-    const verified = await withVerifiedWorkspaceSnapshotSource(
-      {
-        ...verification,
-        dataRoot: input.dataRoot,
-        source: { kind: 'local-snapshot', workspaceId: input.workspaceId, backupId },
-      },
-      async (bundle) => ({ manifest: bundle.manifest, manifestDigest: bundle.manifestDigest })
-    );
-    currentAuthority();
-    if (
-      request.recoveryBackupManifestDigest !== null &&
-      request.recoveryBackupManifestDigest !== verified.manifestDigest
-    )
-      throw recoveryRequired();
-    if (
-      verified.manifest.accounts.ownerId !== request.originalOwnerUserId ||
-      verified.manifest.sourceDeploymentId !==
-        readDataRootLayoutMarker(input.dataRoot).deploymentId ||
-      verified.manifest.purpose !== 'backup'
-    )
-      throw recoveryRequired();
-    const holds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
-    if (holds.length || !isCanonicalUserActive(input.coreDb, request.originalOwnerUserId)) {
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        recoveryBackupManifestDigest: null,
-      });
-      getControlStoreWorkerClient().reopenWorkspaceMutations(
-        input.dataRoot,
-        input.workspaceId,
-        'capture'
-      );
-      throw new OperationError(
-        'workspace_deletion_blocked',
-        'Workspace deletion is blocked.',
-        409,
-        { details: { holdRecordIds: holds } }
-      );
-    }
-    requireWorkerStorageAbsence(input, request);
-    // The final-cut pointer is durable before the active registry can change.
-    request = persistDeletionPhase(input.dataRoot, request, {
-      recoveryBackupManifestDigest: verified.manifestDigest,
-    });
-    await coreClient.workspaceDeletion(
-      coreDatabase,
-      {
-        stage: 'begin',
-        actor: input.actor,
-        workspaceId: input.workspaceId,
-        originalOwnerUserId: request.originalOwnerUserId,
-        expectedRegistryRevision: request.expectedRegistryRevision,
-      },
-      input.freezeOwner
-    );
-    request = persistDeletionPhase(input.dataRoot, request, {
-      phase: 'exported',
-      recoveryBackupId: backupId,
-      recoveryBackupManifestDigest: verified.manifestDigest,
-    });
-  }
-  if (['deleting', 'exported', 'closure-sealed', 'staged'].includes(request.phase))
-    requireDeletingRegistry(input.coreDb, request);
-  // A Core-fenced retry can only reuse the exact final-cut identity published before the CAS.
-  if (request.phase === 'deleting') {
-    await verifyRecoveryBackup(input.dataRoot, request);
-    request = persistDeletionPhase(input.dataRoot, request, { phase: 'exported' });
-  }
-  if (request.phase === 'exported') {
-    const verified = await verifyRecoveryBackup(input.dataRoot, request);
-    const closureId = deletionClosureId(request.requestId);
-    const closureRoot = join(
-      input.dataRoot,
-      'server',
-      'exports',
-      'workspace-closures',
-      input.workspaceId,
-      closureId
-    );
-    const closure = existsSync(closureRoot)
-      ? verifyWorkspaceDeletionClosure({
-          closureRoot: existingWorkspaceDeletionClosureRoot(
-            input.dataRoot,
-            input.workspaceId,
-            closureId
-          ),
-          workspaceId: input.workspaceId,
-          requestId: request.requestId,
-          originalOwnerUserId: request.originalOwnerUserId,
-          sourceRegistryRevision: request.expectedRegistryRevision + 1,
-          closureId,
-          recoveryBackupId: verified.manifest.backupId,
-          recoveryBackupManifestDigest: verified.manifestDigest,
-        })
-      : createWorkspaceDeletionClosure({
-          coreDb: input.coreDb,
-          dataRoot: input.dataRoot,
-          repositoryWorkspaceDb: input.repositoryWorkspaceDb,
-          workspaceId: input.workspaceId,
-          requestId: request.requestId,
-          originalOwnerUserId: request.originalOwnerUserId,
-          sourceRegistryRevision: request.expectedRegistryRevision + 1,
-          closureId,
-          cutoffTimestamp: new Date().toISOString(),
-          recoveryBackupId: verified.manifest.backupId,
-          recoveryBackupManifestDigest: verified.manifestDigest,
-        });
-    request = persistDeletionPhase(input.dataRoot, request, {
-      phase: 'closure-sealed',
-      closureId,
-      closureDigest: closure.manifestDigest,
-    });
-  }
-  if (request.phase === 'closure-sealed') {
-    await verifyDeletionArtifacts(input.dataRoot, request);
-    const stagingRelativePath = workspaceDeletionStagingRelativePath(
-      input.workspaceId,
-      request.requestId
-    );
-    const source = join(input.dataRoot, 'workspaces', input.workspaceId);
-    const target = join(input.dataRoot, stagingRelativePath);
-    const sourceExists = Boolean(lstatSync(source, { throwIfNoEntry: false }));
-    const targetExists = Boolean(lstatSync(target, { throwIfNoEntry: false }));
-    if (sourceExists === targetExists) {
-      throw recoveryRequired();
-    }
-    if (sourceExists) {
-      requireWorkspaceRootIdentity(source, input.workspaceId);
-      const client = getControlStoreWorkerClient();
-      const assertCurrent = () => {
-        if (
-          !client.ownsWorkspaceFreeze(input.dataRoot, input.workspaceId, input.freezeOwner!) ||
-          !hasWorkspaceDeletionRetryAuthority(input.coreDb, input.actor, input.workspaceId, {
-            dataRoot: input.dataRoot,
-            requestId: request.requestId,
-          })
-        )
-          throw recoveryRequired();
-        requireDeletingRegistry(input.coreDb, request);
-        requireWorkerStorageAbsence(input, request);
-      };
-      const native = bindWorkspaceDeletionNativeOwner(
-        input.coreDb,
-        request,
-        input.freezeOwner!,
-        assertCurrent
-      );
-      await client.closeWorkspaceForRecovery(native);
-      assertCurrent();
-      mkdirPrivate(dirname(target));
-      closeWorkspaceProductReadHandles(source);
-      renameSync(source, target);
-      fsyncDirectory(dirname(source));
-      fsyncDirectory(dirname(target));
-    } else {
-      requireWorkspaceRootIdentity(target, input.workspaceId);
-    }
-    request = persistDeletionPhase(input.dataRoot, request, {
-      phase: 'staged',
-      stagingRelativePath,
-    });
-  }
-  if (request.phase === 'staged') {
-    requireExactStagedWorkspace(input.dataRoot, request);
-    await verifyDeletionArtifacts(input.dataRoot, request);
-    requireWorkerStorageAbsence(input, request);
-    removeSupersededWorkspaceExports(input.dataRoot, request);
-    const terminal = await coreClient.workspaceDeletion(
-      coreDatabase,
-      {
-        stage: 'complete',
-        actor: input.actor,
-        workspaceId: input.workspaceId,
-        originalOwnerUserId: request.originalOwnerUserId,
-        expectedRegistryRevision: request.expectedRegistryRevision + 1,
-        initiatingUserId: request.initiatingUserId,
-        request: input.request,
-      },
-      input.freezeOwner
-    );
-    if (terminal.stage !== 'complete') throw recoveryRequired();
-    request = persistDeletionPhase(input.dataRoot, request, {
-      phase: 'deleted',
-      terminalAuditEventId: terminal.auditEventId,
-      commandReceiptKey: terminal.commandReceiptKey,
-    });
-  }
-  if (request.phase === 'deleted') {
-    const stagingRoot = requireTerminalWorkspaceStorage(input.dataRoot, request);
-    requireTerminalDeletionTruth(input, request);
-    await verifyDeletionArtifacts(input.dataRoot, request);
-    requireWorkerStorageAbsence(input, request);
-    input.store.evictWorkspace(input.workspaceId);
-    try {
-      if (existsSync(stagingRoot)) {
-        rmSync(stagingRoot, { recursive: true });
-        fsyncDirectory(dirname(stagingRoot));
-      }
-      request = persistDeletionPhase(input.dataRoot, request, {
-        phase: 'cleaned',
-        retainedStaging: false,
-        cleanedAt: new Date().toISOString(),
-      });
-    } catch {
-      request = persistDeletionPhase(input.dataRoot, request, { retainedStaging: true });
-    }
-  }
-  return { body: deletionResponse(request), status: 200 };
-}
-
-function selectDeletionRequest(
-  input: {
-    actorId: string;
-    administratorEligible: boolean;
-    coreDb: CoreDb;
-    dataRoot: string;
-    repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
-    request: { confirmation: string; expectedRegistryRevision: number; requestId: string };
-    workspaceId: string;
-    store: FsStore;
-  },
-  create = true
-): WorkspaceDeletionRequestRecord | undefined {
-  let records: WorkspaceDeletionRequestRecord[];
-  try {
-    records = listWorkspaceDeletionRequests(input.dataRoot, input.workspaceId);
-  } catch {
-    throw recoveryRequired();
-  }
-  const nonterminal = records.filter((record) => !isTerminalWorkspaceDeletionRequest(record));
-  if (nonterminal.length > 1) {
-    throw recoveryRequired();
-  }
-  const existing = records.find((record) => record.requestId === input.request.requestId);
-  if (existing) {
-    if (
-      (!input.administratorEligible && existing.initiatingUserId !== input.actorId) ||
-      existing.expectedRegistryRevision !== input.request.expectedRegistryRevision ||
-      existing.confirmation !== input.request.confirmation
-    ) {
-      throw new OperationError(
-        'idempotency_key_conflict',
-        'The requestId was already used for different command input.',
-        409
-      );
-    }
-    return existing;
-  }
-  if (nonterminal[0]) {
-    throw new OperationError(
-      'workspace_deletion_in_progress',
-      'Another deletion request already owns this Workspace.',
-      409,
-      { details: deletionState(nonterminal[0]) }
-    );
-  }
-  const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-  if (
-    !registry ||
-    registry.status !== 'active' ||
-    (!input.administratorEligible &&
-      !resolveWorkspaceMembershipRelation(input.coreDb, input.workspaceId, input.actorId)) ||
-    registry.registryRevision !== input.request.expectedRegistryRevision
-  ) {
-    throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-  }
-  if (input.store.getWorkspace(input.workspaceId).kind === 'personal')
-    throw new OperationError(
-      'personal_workspace_not_deletable',
-      'Personal Workspaces cannot be deleted.',
-      409
-    );
-  const holdRecordIds = deletionHoldRecordIds(input.repositoryWorkspaceDb, input.workspaceId);
-  if (holdRecordIds.length > 0) {
-    throw new OperationError(
-      'workspace_deletion_blocked',
-      'Workspace deletion is blocked by legal hold.',
-      409,
-      { details: { holdRecordIds } }
-    );
-  }
-  if (!create) return undefined;
-  return createWorkspaceDeletionRequest(input.dataRoot, {
-    confirmation: input.request.confirmation,
-    createdAt: new Date().toISOString(),
-    expectedRegistryRevision: input.request.expectedRegistryRevision,
-    originalOwnerUserId: registry.ownerUserId,
-    initiatingUserId: input.actorId,
-    requestId: input.request.requestId,
-    workspaceId: input.workspaceId,
-  });
-}
-
 async function verifyRecoveryBackup(dataRoot: string, request: WorkspaceDeletionRequestRecord) {
   if (!request.recoveryBackupId || !request.recoveryBackupManifestDigest) throw recoveryRequired();
   const verified = await readWorkspaceSnapshotMetadata({
@@ -1098,21 +421,6 @@ async function verifyDeletionArtifacts(dataRoot: string, request: WorkspaceDelet
   });
   if (closure.manifestDigest !== request.closureDigest) throw recoveryRequired();
   return verified;
-}
-
-function requireActiveBlockedRegistry(
-  coreDb: CoreDb,
-  request: WorkspaceDeletionRequestRecord
-): void {
-  const registry = getWorkspaceRegistryLifecycleFact(coreDb, request.workspaceId);
-  if (
-    !registry ||
-    registry.status !== 'active' ||
-    registry.ownerUserId !== request.originalOwnerUserId ||
-    registry.registryRevision !== request.expectedRegistryRevision
-  ) {
-    throw recoveryRequired();
-  }
 }
 
 function requireTerminalDeletionTruth(
@@ -1178,28 +486,12 @@ function requireTerminalDeletionTruth(
   return { auditEventId: auditEvents[0].id, commandReceiptKey: receipt.key };
 }
 
-function deletionClosureId(requestId: string): string {
-  return `wsclose_delete_${requestId}`;
-}
-
 function requireRequestOwnedStagingPath(request: WorkspaceDeletionRequestRecord): string {
   const expected = workspaceDeletionStagingRelativePath(request.workspaceId, request.requestId);
   if (request.stagingRelativePath !== expected) {
     throw recoveryRequired();
   }
   return expected;
-}
-
-function requireExactStagedWorkspace(
-  dataRoot: string,
-  request: WorkspaceDeletionRequestRecord
-): string {
-  const stagingRoot = join(dataRoot, requireRequestOwnedStagingPath(request));
-  if (lstatSync(join(dataRoot, 'workspaces', request.workspaceId), { throwIfNoEntry: false })) {
-    throw recoveryRequired();
-  }
-  requireWorkspaceRootIdentity(stagingRoot, request.workspaceId);
-  return stagingRoot;
 }
 
 function requireTerminalWorkspaceStorage(
@@ -1239,152 +531,6 @@ function requireWorkspaceRootIdentity(root: string, workspaceId: string): void {
   if (record.id !== workspaceId) {
     throw recoveryRequired();
   }
-}
-
-function removeSupersededWorkspaceExports(
-  dataRoot: string,
-  request: WorkspaceDeletionRequestRecord
-): void {
-  const root = join(dataRoot, 'server/exports/workspaces', request.workspaceId);
-  if (!existsSync(root)) return;
-  assertCanonicalDirectory(root);
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const path = join(root, entry.name);
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw recoveryRequired();
-    rmSync(path, { recursive: true });
-  }
-  fsyncDirectory(root);
-}
-
-function deletionHoldRecordIds(
-  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb,
-  workspaceId: string
-): string[] {
-  const workspaceDb = repositoryWorkspaceDb(workspaceId);
-  try {
-    return listWorkspaceDeletionHoldRecordIds(workspaceDb, workspaceId);
-  } finally {
-    workspaceDb.sqlite.close();
-  }
-}
-
-function requireDeletingRegistry(coreDb: CoreDb, request: WorkspaceDeletionRequestRecord): void {
-  const registry = getWorkspaceRegistryLifecycleFact(coreDb, request.workspaceId);
-  if (
-    !registry ||
-    registry.status !== 'deleting' ||
-    registry.ownerUserId !== request.originalOwnerUserId ||
-    registry.registryRevision !== request.expectedRegistryRevision + 1
-  ) {
-    throw recoveryRequired();
-  }
-}
-
-function persistDeletionPhase(
-  dataRoot: string,
-  request: WorkspaceDeletionRequestRecord,
-  update: Partial<WorkspaceDeletionRequestRecord>
-): WorkspaceDeletionRequestRecord {
-  return writeWorkspaceDeletionRequest(dataRoot, { ...request, ...update });
-}
-
-function deletionResponse(
-  request: WorkspaceDeletionRequestRecord
-): ReturnType<typeof WorkspaceDeletionResponseSchema.parse> {
-  return WorkspaceDeletionResponseSchema.parse({ deletion: deletionState(request) });
-}
-
-function deletionState(request: WorkspaceDeletionRequestRecord): WorkspaceDeletionState {
-  const status = ['requested', 'fenced', 'blocked'].includes(request.phase)
-    ? 'active'
-    : ['deleting', 'exported', 'closure-sealed', 'staged'].includes(request.phase)
-      ? 'deleting'
-      : 'deleted';
-  return {
-    workspaceId: request.workspaceId,
-    requestId: request.requestId,
-    status,
-    phase: request.phase,
-    recoveryBackupId: request.recoveryBackupId,
-    closureId: request.closureId,
-    retainedStaging: request.retainedStaging,
-  } as WorkspaceDeletionState;
-}
-
-function mkdirPrivate(path: string): void {
-  mkdirSync(path, { mode: 0o700, recursive: true });
-  chmodSync(path, 0o700);
-}
-
-function fsyncDirectory(path: string): void {
-  const descriptor = openSync(path, 'r');
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-/** Reads only the existing complete ledger; unreadable proof never authorizes deletion. */
-function workerStorageAbsenceProved(coreDb: CoreDb, workspaceId: string): boolean {
-  try {
-    const observed = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-      isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId)
-    );
-    return observed.state === 'ready' && observed.value;
-  } catch {
-    return false;
-  }
-}
-
-/** #817: keep an active Workspace usable; later phases retain only their existing exact retry authority. */
-function refuseWorkerStorageDeletion(
-  input: { coreDb: CoreDb; dataRoot: string; workspaceId: string },
-  request?: WorkspaceDeletionRequestRecord
-): never {
-  let newRequest = false;
-  if (request && ['requested', 'fenced'].includes(request.phase)) {
-    const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
-    if (
-      registry?.status === 'active' &&
-      registry.ownerUserId === request.originalOwnerUserId &&
-      registry.registryRevision === request.expectedRegistryRevision
-    ) {
-      persistDeletionPhase(input.dataRoot, request, {
-        phase: 'blocked',
-        // The existing blocked shape retains the backup ID, but cannot carry a final-cut digest.
-        recoveryBackupManifestDigest: null,
-      });
-      getControlStoreWorkerClient().reopenWorkspaceMutations(
-        input.dataRoot,
-        input.workspaceId,
-        'capture'
-      );
-      getControlStoreWorkerClient().reopenWorkspaceMutations(input.dataRoot, input.workspaceId);
-      newRequest = true;
-    }
-  }
-  throw new OperationError(
-    'recovery_required',
-    'Worker storage absence cannot be proved. Inspect with administration.cleanup-read; inspection does not clean storage and may withhold private storage. Repair a ledger-read fault before retrying. ' +
-      (!request || newRequest
-        ? 'worker-environment.purge is available only while the Workspace is active and its existing administrator, contributor and idle-storage checks pass. Other retained-target cleanup is unavailable until the after-v0.1.0 #817 lifecycle. '
-        : 'worker-environment.purge cannot clean a deleting or deleted Workspace. Retained-target cleanup has no supported exit in this phase until the after-v0.1.0 #817 lifecycle. Retry only when the admitted NanoHost ledger can prove absence. ') +
-      (newRequest
-        ? 'submit a new deletion request. The Workspace remains active.'
-        : 'retry this exact deletion request.'),
-    409
-  );
-}
-
-/** Absence proof is repeated under the existing freeze before each destructive boundary. */
-function requireWorkerStorageAbsence(
-  input: { coreDb: CoreDb; dataRoot: string; workspaceId: string },
-  request: WorkspaceDeletionRequestRecord
-): void {
-  if (!workerStorageAbsenceProved(input.coreDb, input.workspaceId))
-    refuseWorkerStorageDeletion(input, request);
 }
 
 function recoveryRequired(): OperationError {

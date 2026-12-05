@@ -387,11 +387,17 @@ CREATE TABLE "workspace_registry" (
   `workspace_id` text PRIMARY KEY NOT NULL,
   `owner_user_id` text NOT NULL,
   `status` text NOT NULL,
+  `lifecycle_state` text DEFAULT 'active' NOT NULL,
+  `active_db_generation` integer DEFAULT 1,
+  `delete_after` integer DEFAULT 0 NOT NULL,
   `revision` integer DEFAULT 1 NOT NULL,
   `created_at` text NOT NULL,
   `updated_at` text NOT NULL,
   FOREIGN KEY (`owner_user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE restrict,
   CONSTRAINT `workspace_registry_status_check` CHECK (`status` IN ('active', 'deleting', 'deleted', 'retired')),
+  CONSTRAINT `workspace_lifecycle_state_check` CHECK (`lifecycle_state` IN ('active', 'archiving', 'archived', 'restoring', 'deleted')),
+  CONSTRAINT `workspace_db_generation_check` CHECK (`active_db_generation` > 0 OR `lifecycle_state` IN ('restoring', 'deleted')),
+  CONSTRAINT `workspace_delete_after_check` CHECK (`delete_after` IN (0, 1)),
   CONSTRAINT `workspace_registry_revision_check` CHECK (typeof(`revision`) = 'integer' AND `revision` > 0)
 );
 --> statement-breakpoint

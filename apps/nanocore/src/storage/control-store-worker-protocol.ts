@@ -2036,7 +2036,8 @@ export type ControlWorkerCommand =
       | { readonly operation: 'evaluation-candidate'; readonly input: ControlEvaluationCandidate }
       | { readonly operation: 'review'; readonly input: ControlReviewCommandInput }
       | { readonly operation: 'terminal'; readonly input: ControlTerminalTransition }
-      | { readonly operation: 'checkpoint' | 'reclaim' | 'close' | 'recovery-seal' }
+      | { readonly operation: 'checkpoint'; readonly truncate?: true }
+      | { readonly operation: 'reclaim' | 'close' | 'recovery-seal' }
     ));
 
 /** Transient correlation header; the command receipt remains in the owning SQL tuple. */
@@ -4157,9 +4158,12 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
       value.statements.length > 0 &&
       value.statements.every(isSqlStatement)
     );
+  if (value.operation === 'checkpoint')
+    return value.truncate === undefined
+      ? exactFields(value, scoped)
+      : value.truncate === true && exactFields(value, [...scoped, 'truncate']);
   return (
-    (value.operation === 'checkpoint' ||
-      value.operation === 'reclaim' ||
+    (value.operation === 'reclaim' ||
       value.operation === 'close' ||
       value.operation === 'recovery-seal') &&
     exactFields(value, scoped)

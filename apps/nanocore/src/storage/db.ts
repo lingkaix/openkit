@@ -430,6 +430,39 @@ export function openCoreReadDb(dataRoot: string): CoreDb {
   return bindCoreSqlite(reader.sqlite, dataRoot);
 }
 
+/** Durable Workspace state owned by the Core Instance Manager. */
+export type WorkspaceLifecycleState = 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+
+/** Reads the selected generation and the current archive intent from the Deployment DB. */
+export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: string) {
+  return sqlite
+    .prepare(
+      `SELECT lifecycle_state AS state, active_db_generation AS generation,
+              delete_after AS deleteAfter, revision, owner_user_id AS ownerId
+       FROM workspace_registry WHERE workspace_id = ?`
+    )
+    .get(workspaceId) as
+    | {
+        state: WorkspaceLifecycleState;
+        generation: number | null;
+        deleteAfter: 0 | 1;
+        revision: number;
+        ownerId: string;
+      }
+    | undefined;
+}
+
+/** Selects the Workspace row through the same existing Core reader when present. */
+export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
+  if (!sqlitePathExists(coreDbPath(dataRoot))) return undefined;
+  const core = openCoreReadDb(dataRoot);
+  try {
+    return readWorkspaceLifecycle(core.sqlite, workspaceId);
+  } finally {
+    core.sqlite.close();
+  }
+}
+
 /**
  * Opens the boot or explicit setup Core writer; serving reads use openCoreReadDb.
  *

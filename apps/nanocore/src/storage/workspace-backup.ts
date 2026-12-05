@@ -18,9 +18,10 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
@@ -135,7 +136,7 @@ import {
   openWorkspaceReadDb,
   withStoppedServerOwnerReadConnection,
 } from './db.js';
-import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {
@@ -172,6 +173,7 @@ import {
   bindWorkspaceCapturePinOwner,
   captureRecoveryOrigin,
   listRecoveryExecutions,
+  openRecoveryDatabase,
   prepareRecoveryExecution,
   publishRecoveryProof,
   type RecoveryExecution,
@@ -489,10 +491,15 @@ function readWorkspaceBlockerFacts(
       selected?.proof.input.command === 'restore' && !existsSync(canonical)
         ? workspaceRecoveryPredecessorRoot(selected)
         : canonical;
-    const reader = getWorkspaceProductReadHandle(join(root, 'db/workspace.sqlite'), {
-      kind: 'workspace',
-      workspaceId,
-    });
+    const reader = getWorkspaceProductReadHandle(
+      root === canonical
+        ? workspaceDbPath(coreDb.dataRoot, workspaceId)
+        : join(root, 'db/workspace.sqlite'),
+      {
+        kind: 'workspace',
+        workspaceId,
+      }
+    );
     const db = reader.sqlite;
     const targetDb = bindWorkspaceSqlite(db, coreDb.dataRoot, workspaceId);
     const ids = (sql: string): string[] => db.prepare(sql).pluck().all(workspaceId) as string[];
@@ -1446,10 +1453,9 @@ function capturePinIdentity(path: string): string {
 
 /** Opens the existing capture-record owner without migrating or initializing authority. */
 function captureDatabase(dataRoot: string, workspaceId: string) {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite'), {
-    fileMustExist: true,
-  });
-  sqlite.pragma('synchronous = FULL');
+  const sqlite = openRecoveryDatabase(
+    workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
+  );
   sqlite.pragma('busy_timeout = 5');
   return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
 }
@@ -1562,10 +1568,10 @@ async function retainWorkspaceSnapshots(input: WorkspaceCaptureWorkerInput): Pro
   const { dataRoot, workspaceId } = input;
   const pool = realDirectory(join(dataRoot, 'server/backups/workspaces', workspaceId));
   const generations = await snapshotGenerations(dataRoot, workspaceId, input);
-  const reader = openControlStoreProductReadHandle(
-    join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite'),
-    { kind: 'workspace', workspaceId }
-  );
+  const reader = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
+    kind: 'workspace',
+    workspaceId,
+  });
   const automatic = new Set<string>();
   try {
     const db = bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
@@ -2028,7 +2034,7 @@ async function runWorkspaceCapture(
                     if (blockers.length) return blockers;
                     nativeCaptureClient = getControlStoreWorkerClient();
                     hold = nativeCaptureClient.tryPauseForWorkspaceCapture(
-                      `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
+                      `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`,
                       (claim) => {
                         captureHold = claim;
                       }
@@ -2168,7 +2174,7 @@ async function runWorkspaceCapture(
                 nativeCaptureClient.finishWorkspaceCapturePin(captureBinding, captureHold);
               }
               await nativeCaptureClient?.captureReadBarrier(
-                `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
+                `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`,
                 value.phase,
                 value.path
               );
@@ -2183,7 +2189,7 @@ async function runWorkspaceCapture(
                   // Automatic retention takes a second freeze in this same Worker request.
                   // End the completed generation only after ordinary read admission reopens.
                   await nativeCaptureClient?.finishCaptureReads(
-                    `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`
+                    `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`
                   );
                 }
               }
@@ -2320,7 +2326,7 @@ async function runWorkspaceCapture(
     await drained;
     try {
       await nativeCaptureClient?.finishCaptureReads(
-        `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`
+        `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`
       );
       resumeNative?.();
       if (input.purpose === 'move' && captureFreeze) {
@@ -2471,7 +2477,9 @@ async function captureWorkspaceBackup(
       }
     }
     const sourceWorkspace = join(sourceRoot, 'workspaces', input.workspaceId);
-    if (!existsSync(join(sourceWorkspace, 'db/workspace.sqlite'))) refuse('workspace-unavailable');
+    const sourceDatabase = workspaceDbPath(sourceRoot, input.workspaceId);
+    const sourceDatabaseEntry = relative(sourceWorkspace, sourceDatabase);
+    if (!(await stat(sourceDatabase).catch(() => null))?.isFile()) refuse('workspace-unavailable');
     const output = resolve(input.bundleRoot);
     if (
       output === sourceRoot ||
@@ -2596,7 +2604,17 @@ async function captureWorkspaceBackup(
       }
     }
     phase?.('enumeration');
-    const sourceFiles = files(sourceWorkspace, live ? cutMetadata : undefined);
+    const sourceFiles = files(sourceWorkspace, live ? cutMetadata : undefined).filter(
+      (file) =>
+        file === sourceDatabaseEntry ||
+        (file !== 'db/workspace.sqlite' && !/^db\/ws_.*\.gen_\d+\.sqlite$/.test(file))
+    );
+    if (live) {
+      for (const path of cutMetadata.keys()) {
+        if (/^db\/(?:workspace|ws_.*\.gen_\d+)\.sqlite$/.test(path) && path !== sourceDatabaseEntry)
+          cutMetadata.delete(path);
+      }
+    }
     const total = sourceFiles.reduce(
       (n, p) =>
         n +
@@ -2644,7 +2662,7 @@ async function captureWorkspaceBackup(
         }
         phase?.('pin-end');
       } else {
-        const sourceDb = database(join(sourceWorkspace, 'db/workspace.sqlite'));
+        const sourceDb = database(sourceDatabase);
         sourceDb.close();
         captureDb = captureDatabase(sourceRoot, input.workspaceId);
         startedAt = protectCapture(captureDb, input.workspaceId, input.backupId, {
@@ -2655,10 +2673,11 @@ async function captureWorkspaceBackup(
     phase?.('mutable-copy');
     for (const path of sourceFiles) {
       if (!live) reservation.assertAvailable();
-      const destination = join(staging.workspaceRoot, path);
+      const archiveEntry = path === sourceDatabaseEntry ? 'db/workspace.sqlite' : path;
+      const destination = join(staging.workspaceRoot, archiveEntry);
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
       const currentDatabase =
-        path === 'db/workspace.sqlite' || /^light-apps\/[^/]+\/data.sqlite$/.test(path);
+        path === sourceDatabaseEntry || /^light-apps\/[^/]+\/data.sqlite$/.test(path);
       const original = join(sourceWorkspace, path);
       const mode = cutMetadata.get(path)?.mode ?? lstatSync(original).mode & 0o777;
       if (live && /^evidence\/backend\/sha256\/[0-9a-f]{64}$/.test(path)) {
@@ -2700,7 +2719,10 @@ async function captureWorkspaceBackup(
         }
         renameSync(`${destination}.capture`, destination);
         chmodSync(destination, mode);
-        if (live) cutMetadata.set(path, { bytes: lstatSync(destination).size, mode });
+        if (live) {
+          cutMetadata.delete(path);
+          cutMetadata.set(archiveEntry, { bytes: lstatSync(destination).size, mode });
+        }
         phase?.('mutable-copy', original);
       }
     }
@@ -3325,7 +3347,7 @@ function workspaceSnapshotLocalSource(
       try {
         owned.currentAuthority();
         const reader = getWorkspaceProductReadHandle(
-          join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite'),
+          workspaceDbPath(owned.dataRoot, input.workspaceId),
           { kind: 'workspace', workspaceId: input.workspaceId }
         );
         const capture = inspectCapture(

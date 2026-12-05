@@ -32,6 +32,7 @@ import {
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from './storage/db.js';
+import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import { publishWorkspaceOwnerMembership } from './workspace-membership.js';
 import {
   readAuthorizedWorkspaceRelation,
@@ -293,6 +294,25 @@ export function createWorkspaceOperationImplementations(
         workspaceDependencies,
         publicOperationActor(context),
         administrator(context)
+      ),
+    'workspace.archive': (input, context) =>
+      archiveWorkspace(
+        {
+          coreDb: dependencies.coreDb!,
+          store: dependencies.store!,
+          workspaceId: input.workspaceId,
+        },
+        publicOperationActor(context),
+        input.deleteAfter ?? false
+      ),
+    'workspace.unarchive': (input, context) =>
+      unarchiveWorkspace(
+        {
+          coreDb: dependencies.coreDb!,
+          store: dependencies.store!,
+          workspaceId: input.workspaceId,
+        },
+        publicOperationActor(context)
       ),
     'workspace.dashboard': (input, context) =>
       readWorkspaceDashboard({
