@@ -308,14 +308,6 @@ export function createWorkspaceOperationImplementations(
           coreDb: dependencies.coreDb!,
           store: dependencies.store!,
           workspaceId: input.workspaceId,
-          ...(dependencies.turnExecutor
-            ? {
-                interruptTurn: (turnId: string) =>
-                  dependencies.turnExecutor!.interruptTurn(dependencies.store!, turnId, {
-                    requestId: null,
-                  }),
-              }
-            : {}),
           deletion:
             dependencies.fileAdmission && release?.sourceCommit
               ? {

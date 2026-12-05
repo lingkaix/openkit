@@ -5,6 +5,7 @@ import {
   type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
   type StopReason,
+  type Turn,
 } from '@openkit/protocol';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import {
@@ -21,8 +22,11 @@ import type { WorkspaceDb } from '../storage/db.js';
 import { recordWorkerCheckpointRuntimeEvidence } from './runtime-evidence.js';
 import {
   isTerminalWorkerTurnStage,
+  taskModeStateForStopReason,
+  turnStatusForCanonicalWorkerStopReason,
   WORKER_TURN_STAGES,
   type WorkerTurnStage,
+  workerTurnStageForStopReason,
 } from './worker-stage.js';
 
 const RetainedRetrievalTraceReferenceSchema = RetrievalTraceReferenceSchema.strip();
@@ -564,6 +568,31 @@ export function listExportableWorkerCheckpoints(
       )
       .all(workspaceId) as WorkerCheckpointRow[]
   ).map(mapWorkerCheckpointRow);
+}
+
+/** Tests a Task's terminal outcome against its exact Turn and any still-retained checkpoint. */
+export function hasTerminalTaskWorkerOutcome(
+  db: Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>,
+  turn: Pick<Turn, 'id' | 'threadId' | 'status'>,
+  reason: StopReason
+): boolean {
+  if (
+    turn.status !== turnStatusForCanonicalWorkerStopReason(reason) ||
+    taskModeStateForStopReason(reason) === 'blocked'
+  )
+    return false;
+
+  const retained = db.sqlite
+    .prepare(`${workerCheckpointSelectSql()} WHERE workspace_id = ? AND turn_id = ? LIMIT 2`)
+    .all(db.workspaceId, turn.id) as WorkerCheckpointRow[];
+  if (retained.length > 1) return false;
+  const [row] = retained;
+  return (
+    !row ||
+    (row.thread_id === turn.threadId &&
+      row.stage === workerTurnStageForStopReason(reason) &&
+      row.stop_reason === reason)
+  );
 }
 
 /**

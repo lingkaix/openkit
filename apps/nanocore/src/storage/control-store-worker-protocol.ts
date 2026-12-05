@@ -3344,10 +3344,11 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
     return (
       exactFields(value, [...scoped, 'input']) &&
       isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'sourceDataRoot']) &&
+      exactFields(value.input, ['workspaceId', 'sourceDataRoot'], ['reuseWorkspaceFiles']) &&
       WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
       typeof value.input.sourceDataRoot === 'string' &&
       isAbsolute(value.input.sourceDataRoot) &&
+      (value.input.reuseWorkspaceFiles === undefined || value.input.reuseWorkspaceFiles === true) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'recovery-move-out')

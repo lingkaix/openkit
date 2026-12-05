@@ -35,6 +35,37 @@ test('the Workspace write map rejects an unmapped schema-qualified writer', () =
   }
 });
 
+const qualifiedUpdate = 'UPDATE "main"."workspace_registry" SET lifecycle_state = lifecycle_state';
+for (const [form, literal] of [
+  ['template', `\`${qualifiedUpdate}\``],
+  ['single-quoted', `'${qualifiedUpdate}'`],
+  ['double-quoted', JSON.stringify(qualifiedUpdate)],
+  [
+    'escaped SQL tokens and identifiers',
+    String.raw`"\u0055PDATE \x22main\x22.\u0022workspace\x5fregistry\u0022 SET lifecycle\u005fstate = lifecycle_state"`,
+  ],
+  [
+    'escaped template',
+    '`UPDATE "main"."workspace\\u005fregistry" SET lifecycle_state = lifecycle_state`',
+  ],
+  [
+    'template with a string substitution',
+    `\`UPDATE "main"."workspace_\${"registry"}" SET lifecycle_state = lifecycle_state\``,
+  ],
+]) {
+  test(`the Workspace write map checks decoded SQL in a ${form} string`, () => {
+    assert.throws(
+      () =>
+        checkWorkspaceLifecycleWriters(contract, (path) =>
+          path.endsWith('/storage/fs-layout.ts')
+            ? `const unexpected = ${literal};\n`
+            : readFileSync(path, 'utf8')
+        ),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts:1/
+    );
+  });
+}
+
 const brokenTables = [
   ['missing trigger', (c) => delete c.transitions[0].trigger, /trigger/],
   [

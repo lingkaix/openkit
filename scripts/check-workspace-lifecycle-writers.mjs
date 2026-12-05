@@ -7,6 +7,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
+const unknownSubstitution = '\0';
 const identifier = /(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|[\w$]+)/.source;
 const separator = /(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*(?=\r?\n))/.source;
 const writeSql = new RegExp(
@@ -19,6 +20,18 @@ function workspaceWrite(statement) {
     const table = /^["'`[]/.test(name) ? name.slice(1, -1) : name;
     if (table.toLowerCase() === 'workspace_registry')
       return command.split(/\W/, 1)[0].toUpperCase();
+  }
+}
+
+/** Reads TypeScript's cooked SQL text without running a template substitution. */
+function decodedSql(node) {
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isTemplateExpression(node)) {
+    return node.templateSpans.reduce(
+      (text, { expression, literal }) =>
+        `${text}${decodedSql(expression) ?? unknownSubstitution}${literal.text}`,
+      node.head.text
+    );
   }
 }
 
@@ -50,14 +63,12 @@ export function checkWorkspaceLifecycleWriters(
   for (const path of sources(join(root, 'apps/nanocore/src'))) {
     const name = relative(root, path);
     const body = readSource(path);
-    if (!/workspace_registry|workspaceRegistry|commitWorkspaceLifecycle|const edges/i.test(body))
-      continue;
     const source = ts.createSourceFile(path, body, ts.ScriptTarget.Latest, true);
     const here = (node) =>
       `${name}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
     function inspect(node) {
       if (ts.isStringLiteralLike(node) || ts.isTemplateExpression(node)) {
-        const statement = node.getText(source);
+        const statement = decodedSql(node);
         const command = workspaceWrite(statement);
         if (command) {
           if (command === 'INSERT' || command === 'REPLACE') {
@@ -90,7 +101,7 @@ export function checkWorkspaceLifecycleWriters(
               name !== initializerPath ||
               !assignments ||
               !knownAccessFields.test(assignments) ||
-              assignments.includes('${')
+              assignments.includes(unknownSubstitution)
             )
               throw Error(`Unmapped Workspace registry SQL writer at ${here(node)}`);
           }

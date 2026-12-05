@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, open, readdir, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -26,6 +26,7 @@ import {
 import {
   prepareWorkspaceGoalStops,
   prepareWorkspacePendingStops,
+  readWorkspaceTaskCensus,
 } from './control-store-recovery.js';
 import {
   getControlStoreWorkerClient,
@@ -67,7 +68,6 @@ interface LifecycleOwner {
   coreDb: CoreDb;
   workspaceId: string;
   store?: FsStore;
-  interruptTurn?: (turnId: string) => Promise<void>;
   deletion?:
     | {
         admission: WorkspaceBackupCreateInput['admission'];
@@ -276,9 +276,9 @@ export function preflightWorkspaceGeneration(owner: LifecycleOwner): void {
   }
 }
 
-/** Applies W5 only on a proved quiescent Workspace and chains W8 for its original delete intent. */
-export function readWorkspaceDrainCensus(sqlite: WorkspaceDb['sqlite']): string[] {
-  return sqlite
+/** Reads the unsettled objects in the exact Workspace generation admitted by the caller. */
+export function readWorkspaceDrainCensus(db: WorkspaceDb): string[] {
+  const children = db.sqlite
     .prepare(`
     SELECT 'gate:' || request_id FROM pending_requests WHERE state = 'pending'
     UNION ALL
@@ -296,6 +296,7 @@ export function readWorkspaceDrainCensus(sqlite: WorkspaceDb['sqlite']): string[
   `)
     .pluck()
     .all() as string[];
+  return [...children, ...readWorkspaceTaskCensus(db)].sort();
 }
 
 /** Counts the original runtime claims without adopting an unqualified cleanup timestamp as stop proof. */
@@ -313,11 +314,32 @@ function readWorkspaceRuntimeCensus(
         .pluck()
         .all(workspaceId) as string[],
       liveSandboxes: sqlite
-        .prepare(
-          "SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ? AND (state <> 'cleaned' OR physical_cleaned_at IS NULL) ORDER BY attempt_id"
-        )
+        .prepare(`
+          WITH sandbox_owners AS (
+            SELECT sandbox.sandbox_runtime_id, session.workspace_id
+            FROM sandbox_runtime_records sandbox JOIN worker_backend_sessions session
+              ON session.sandbox_binding_ref = sandbox.sandbox_binding_ref
+              AND session.runtime_target_id = sandbox.runtime_target_id
+              AND session.origin_physical_epoch = sandbox.origin_physical_epoch
+            UNION
+            SELECT harness.sandbox_runtime_id, binding.workspace_id
+            FROM harness_instance_records harness JOIN agent_session_runtime_bindings binding
+              ON binding.harness_instance_id = harness.harness_instance_id
+          )
+          SELECT sandbox_runtime_id FROM sandbox_runtime_records sandbox
+          WHERE NOT EXISTS (
+            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
+          ) OR EXISTS (
+            SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
+              AND o.workspace_id = ?
+          )
+          UNION
+          SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ?
+            AND (state <> 'cleaned' OR physical_cleaned_at IS NULL)
+          ORDER BY 1
+        `)
         .pluck()
-        .all(workspaceId) as string[],
+        .all(workspaceId, workspaceId) as string[],
       volumes: sqlite
         .prepare(
           deleting
@@ -371,26 +393,13 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
   const runtime = readWorkspaceRuntimeCensus(owner, deleting);
   const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
   try {
-    const census = readWorkspaceDrainCensus(db.sqlite);
-    const turns = census.filter((row) => row.startsWith('turn:')).map((row) => row.slice(5));
+    const census = readWorkspaceDrainCensus(db);
+    // A Turn interrupt can leave its AgentSession and Sandbox resident. U1 has no exact
+    // stop command for those live objects. Let their owners settle before retrying W4.
     const unsupported = [
-      ...census.filter(
-        (row) => row.startsWith('agent:') && (!turns.length || !owner.interruptTurn)
-      ),
-      ...turns
-        .filter((id) => !owner.interruptTurn || !store.getTurnById(id).agentSessionId)
-        .map((id) => `turn:${id}`),
-      ...runtime.liveSandboxes
-        .filter(
-          (id) =>
-            !coreDb.sqlite
-              .prepare(
-                'SELECT 1 FROM scheduler_execution_attempts WHERE workspace_id = ? AND attempt_id = ?'
-              )
-              .get(workspaceId, id)
-        )
-        .map((id) => `sandbox:${id}`),
-      ...(deleting ? runtime.volumes.map((id) => `volume:${id}`) : []),
+      ...census.filter((row) => !row.startsWith('gate:') && !row.startsWith('goal:')),
+      ...runtime.liveSandboxes.map((id) => `sandbox:${id}`),
+      ...runtime.volumes.map((id) => `volume:${id}`),
     ];
     if (unsupported.length)
       throw new OperationError(
@@ -406,7 +415,7 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
       operation: 'pending' as const,
       input,
     }));
-    return { commands, turns };
+    return { commands, goals: planWorkspaceGoalStops(owner, actor, db) };
   } finally {
     db.sqlite.close();
   }
@@ -424,12 +433,13 @@ async function finishArchive(
     // U1 has no receiver proof tagged to this generation and frozen membership. A retired
     // incarnation therefore keeps W5 closed until such proof can be consumed.
     const runtime = readWorkspaceRuntimeCensus(owner, Boolean(fact.deleteAfter));
-    if (runtime.incarnations.length || runtime.volumes.length) return fact;
+    if (runtime.incarnations.length || runtime.liveSandboxes.length || runtime.volumes.length)
+      return fact;
     if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
       return fact;
     const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
-      if (readWorkspaceDrainCensus(db.sqlite).length) return fact;
+      if (readWorkspaceDrainCensus(db).length) return fact;
     } finally {
       db.sqlite.close();
     }
@@ -747,8 +757,7 @@ export async function runWorkspaceLifecycleExclusive<T>(
 /** Acknowledges W4 and completes an immediately quiescent archive under the same freeze. */
 export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, deleteAfter: boolean) {
   admitWorkspaceLifecycle(owner, actor);
-  let turns: string[] = [];
-  const response = await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+  return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
     let fact = current(owner);
     if (fact.state === 'archived' && fact.deleteAfter && deleteAfter) {
@@ -761,7 +770,6 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
     )
       throw workspaceLifecycleConflict('Workspace is ineligible for this archive command.');
     const planned = planArchiveChildCommands(owner, actor, deleteAfter);
-    turns = planned.turns;
     if (fact.state === 'active')
       fact = await commitWorkspaceLifecycle(owner, freeze, 'W4', fact, { actor, deleteAfter });
     const client = getControlStoreWorkerClient();
@@ -774,14 +782,16 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
       planned.commands
     );
     // Pending denial can advance Goal revisions. Read the current Goals after it commits.
-    const goals = (() => {
-      const reader = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
-      try {
-        return planWorkspaceGoalStops(owner, actor, reader);
-      } finally {
-        reader.sqlite.close();
-      }
-    })();
+    const goals = planned.commands.length
+      ? (() => {
+          const reader = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
+          try {
+            return planWorkspaceGoalStops(owner, actor, reader);
+          } finally {
+            reader.sqlite.close();
+          }
+        })()
+      : planned.goals;
     await client.closeWorkspaceArchiveChildren(
       owner.coreDb.dataRoot,
       owner.workspaceId,
@@ -794,13 +804,6 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
       throw workspaceLifecycleConflict('Workspace lifecycle changed.');
     return { workspaceId: owner.workspaceId, state: result.state };
   });
-  if (response.state === 'archiving' && owner.interruptTurn) {
-    for (const turnId of turns) {
-      if (current(owner).state !== 'archiving') break;
-      await owner.interruptTurn(turnId);
-    }
-  }
-  return response;
 }
 
 /** Reopens Archived or cancels a blocked archive after selecting the same readable generation. */
