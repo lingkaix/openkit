@@ -813,15 +813,15 @@ mod tests {
     fn admission_survives_restart_without_reexecution_or_retaining_input() {
         let fixture = Fixture::new();
         let epoch = EPOCH_1;
-        let mut store = fixture.open(&epoch).unwrap();
+        let mut store = fixture.open(epoch).unwrap();
         assert!(
-            fixture.open(&epoch).is_err(),
+            fixture.open(epoch).is_err(),
             "a second writer cannot open the store"
         );
         let input = Fixture::command();
         let key = create_request_id(&input).unwrap();
         assert!(matches!(
-            store.admit(&key, &epoch, &input),
+            store.admit(&key, epoch, &input),
             Ok(CreateAdmission::First)
         ));
         let bytes = fs::read(store.record_path(&key)).unwrap();
@@ -832,16 +832,16 @@ mod tests {
         );
         drop(store);
 
-        let mut reopened = fixture.open(&epoch).unwrap();
+        let mut reopened = fixture.open(epoch).unwrap();
         assert_eq!(
             reopened.report(std::slice::from_ref(&key))["reports"][0]["status"],
             "admitted"
         );
-        assert!(reopened.admit(&key, &epoch, &input).is_err());
+        assert!(reopened.admit(&key, epoch, &input).is_err());
         let successor = EPOCH_2;
         drop(reopened);
-        let mut new_epoch = fixture.open(&successor).unwrap();
-        assert!(new_epoch.admit(&key, &epoch, &input).is_err());
+        let mut new_epoch = fixture.open(successor).unwrap();
+        assert!(new_epoch.admit(&key, epoch, &input).is_err());
         assert_eq!(new_epoch.report(&[key])["reports"][0]["status"], "admitted");
     }
 
@@ -851,8 +851,8 @@ mod tests {
         let epoch = EPOCH_1;
         let input = Fixture::command();
         let key = create_request_id(&input).unwrap();
-        let mut store = fixture.open(&epoch).unwrap();
-        store.admit(&key, &epoch, &input).unwrap();
+        let mut store = fixture.open(epoch).unwrap();
+        store.admit(&key, epoch, &input).unwrap();
         let admitted_bytes = fs::metadata(store.record_path(&key)).unwrap().len();
         let paths: Vec<_> = (0..32)
             .map(|index| {
@@ -872,19 +872,19 @@ mod tests {
         assert!(fs::metadata(store.record_path(&key)).unwrap().len() <= admitted_bytes);
         drop(store);
 
-        let mut reopened = fixture.open(&epoch).unwrap();
+        let mut reopened = fixture.open(epoch).unwrap();
         assert!(
-            matches!(reopened.admit(&key, &epoch, &input), Ok(CreateAdmission::Replay(replay)) if replay == outcome)
+            matches!(reopened.admit(&key, epoch, &input), Ok(CreateAdmission::Replay(replay)) if replay == outcome)
         );
         let mut changed = input.clone();
         changed["environment"]["WITNESS"] = json!("different");
-        assert!(reopened.admit(&key, &epoch, &changed).is_err());
+        assert!(reopened.admit(&key, epoch, &changed).is_err());
         reopened.ack(&key).unwrap();
         assert_eq!(
             reopened.report(std::slice::from_ref(&key))["reports"][0]["status"],
             "retired"
         );
-        assert!(reopened.admit(&key, &epoch, &input).is_err());
+        assert!(reopened.admit(&key, epoch, &input).is_err());
         assert!(is_missing(&reopened.record_path(&key)).unwrap());
     }
 
@@ -902,9 +902,9 @@ mod tests {
             let epoch = EPOCH_1;
             let input = Fixture::command();
             let key = create_request_id(&input).unwrap();
-            let mut store = fixture.open(&epoch).unwrap();
+            let mut store = fixture.open(epoch).unwrap();
             store.record_readiness(1).unwrap();
-            store.admit(&key, &epoch, &input).unwrap();
+            store.admit(&key, epoch, &input).unwrap();
             let outcome = CreateOutcome::Created {
                 outcome_digest: format!("sha256:{}", "a".repeat(64)),
             };
@@ -955,7 +955,7 @@ mod tests {
                 continue;
             }
             for successor in [EPOCH_3, EPOCH_4] {
-                let reopened = fixture.open(&successor).expect(cut);
+                let reopened = fixture.open(successor).expect(cut);
                 assert_eq!(reopened.instance_id(), pin);
                 assert_eq!(reopened.identity.last_readiness_generation, 1);
                 assert_eq!(fs::read(reopened.record_path(&key)).unwrap(), receipt);
@@ -972,8 +972,8 @@ mod tests {
             let epoch = EPOCH_1;
             let input = Fixture::command();
             let key = create_request_id(&input).unwrap();
-            let mut store = fixture.open(&epoch).unwrap();
-            store.admit(&key, &epoch, &input).unwrap();
+            let mut store = fixture.open(epoch).unwrap();
+            store.admit(&key, epoch, &input).unwrap();
             let mut staged = store.read_record(&key).unwrap();
             let outcome = CreateOutcome::Created {
                 outcome_digest: format!("sha256:{}", "a".repeat(64)),
@@ -1017,13 +1017,13 @@ mod tests {
     fn retained_page_reaches_the_129th_key_without_retiring_any_other_key() {
         let fixture = Fixture::new();
         let epoch = EPOCH_1;
-        let mut store = fixture.open(&epoch).unwrap();
+        let mut store = fixture.open(epoch).unwrap();
         let mut keys = Vec::new();
         for index in 0..129 {
             let mut input = Fixture::command();
             input["leaseId"] = json!(format!("attempt-{index}"));
             let key = create_request_id(&input).unwrap();
-            store.admit(&key, &epoch, &input).unwrap();
+            store.admit(&key, epoch, &input).unwrap();
             keys.push(key);
         }
         keys.sort();
@@ -1046,7 +1046,7 @@ mod tests {
         let epoch = EPOCH_1;
         let input = Fixture::command();
         let key = create_request_id(&input).unwrap();
-        let store = fixture.open(&epoch).unwrap();
+        let store = fixture.open(epoch).unwrap();
         assert_eq!(
             store.report(std::slice::from_ref(&key))["reports"][0]["status"],
             "absent"
@@ -1061,6 +1061,6 @@ mod tests {
         assert_eq!(store.report(&[key])["reports"][0]["status"], "unknown");
         fs::remove_file(store.root.join(IDENTITY)).unwrap();
         drop(store);
-        assert!(fixture.open(&epoch).is_err());
+        assert!(fixture.open(epoch).is_err());
     }
 }
