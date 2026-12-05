@@ -1269,132 +1269,229 @@ fn w2_lab_physically_isolated_sibling_io_continues() {
     );
 }
 
-/// W4 physical witness: delay provisioning before any container appears, issue stop via shipping
-/// Host, verify wait-for-join, refusal of late lifecycle/rollback, all four container roles, and
-/// zero revival after Gateway restart under closed ingress.
-#[test]
-#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
-#[should_panic(
-    expected = "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped"
-)]
-fn w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival() {
-    run_in_s0_lab(
-        "w4_lab_delayed_provisioning_inflight_join_four_roles_and_no_revival",
-        true,
-        |lab| {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let proxy_sock = PathBuf::from("/run/s6-w4-delay-proxy.sock");
-                let proxy = DelayingDockerProxy::start(&proxy_sock, &lab.private_sock);
-                let db = lab.trial.join("coord-w4/gateway.db");
-                let (mut coordinator, _sources, _) = lab
-                    .start_stock_coordinator_using("coord-w4", 17672, &proxy_sock)
-                    .await;
+const W4_EPOCH_FAULT_CARRIAGE: &str = "nanohost outer session failure: disposition=terminal stage=result operation=sandbox.delete status=none\nnanohost outer session cause: kind=nanohost_epoch_member_failed message=\"nanohost epoch member failed\"";
 
-                // Hold the Docker create after the shipping admission gate takes it.
-                proxy.arm_hold("containers/create");
-                let create = create_command_for(
-                    &coordinator, VECTOR_SBXI, VECTOR_NH_NAME, 1, "storage-one", 2,
-                );
-                let request = LifecycleEffectRequest::new(
-                    create["requestId"].as_str().unwrap(),
-                    create["leaseId"].as_str().unwrap(),
-                    VECTOR_NH_NAME,
-                    LifecycleEffectKind::CreateSandbox,
-                );
-                let storage = crate::parse_storage_attachment(create.get("storage")).unwrap();
-                coordinator.reserve_incarnation(VECTOR_SBXI, &request, &storage).unwrap();
-                let mounts = coordinator.prepare_storage(VECTOR_NH_NAME, WORKER_IMAGE_ID, &storage)
-                    .expect("pending stock Create attachment");
-                let mut spec = s6_lab_spec(VECTOR_NH_NAME);
-                spec.name = None;
-                spec.image = Some(WORKER_IMAGE_ID.to_owned());
-                coordinator.fixture_begin_pending_s0_create(&request, spec, s6_lab_policy(), &mounts).await;
-                proxy.wait_hit(Duration::from_secs(30));
-                assert!(
-                    lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
-                    "delayed provisioning must have zero containers before release"
-                );
+#[derive(Clone, Copy)]
+enum W4Release {
+    BeforeAllowance,
+    PastAllowance,
+}
 
-                let delete_cmd = delete_command_for(&create);
-                let session_root = S6Root::new("w4-lab-delete");
-                let result_observed = Arc::new(tokio::sync::Notify::new());
-                let observations_finished = Arc::new(tokio::sync::Notify::new());
-                let posted = Arc::clone(&result_observed);
-                let finish = Arc::clone(&observations_finished);
-                // Keep the same Epoch owner alive until the delayed mutation and stock restart
-                // are observed on the closed Gateway socket.
-                let stop = async move {
-                    run_scripted_host_session_observing(
-                        &session_root,
-                        coordinator,
-                        vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
-                        1,
-                        Duration::from_secs(150),
-                        Some(Arc::new(move |_, _, _| {
-                            posted.notify_one();
-                            tokio::task::block_in_place(|| {
-                                let _ = tokio::runtime::Handle::current().block_on(
-                                    tokio::time::timeout(Duration::from_secs(45), finish.notified()),
-                                );
-                            });
-                        })),
-                    )
-                    .await
-                };
-                let observe = async {
-                    if tokio::time::timeout(Duration::from_secs(110), result_observed.notified())
-                        .await
-                        .is_err()
-                    {
-                        eprintln!("S0 W4: no wire Stop result before delayed Create release");
+/// Runs the shared W4 held-Create seam through the shipping admission, wire Stop, stock Gateway
+/// restart, and private Docker census.
+///
+/// Card B line 37: M8 retries or re-observes under the original allowance; at its bound, the
+/// existing Epoch failure owner closes admission and escalates.
+fn run_w4_delayed_create_case(lab: &mut S0LabEnv, release: W4Release) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let proxy_sock = PathBuf::from("/run/s6-w4-delay-proxy.sock");
+        let proxy = DelayingDockerProxy::start(&proxy_sock, &lab.private_sock);
+        let db = lab.trial.join("coord-w4/gateway.db");
+        let (mut coordinator, _sources, _) = lab
+            .start_stock_coordinator_using("coord-w4", 17672, &proxy_sock)
+            .await;
+
+        // Hold the Docker create after the shipping admission gate takes it.
+        proxy.arm_hold("containers/create");
+        let create = create_command_for(
+            &coordinator,
+            VECTOR_SBXI,
+            VECTOR_NH_NAME,
+            1,
+            "storage-one",
+            2,
+        );
+        let request = LifecycleEffectRequest::new(
+            create["requestId"].as_str().unwrap(),
+            create["leaseId"].as_str().unwrap(),
+            VECTOR_NH_NAME,
+            LifecycleEffectKind::CreateSandbox,
+        );
+        let storage = crate::parse_storage_attachment(create.get("storage")).unwrap();
+        coordinator
+            .reserve_incarnation(VECTOR_SBXI, &request, &storage)
+            .unwrap();
+        let mounts = coordinator
+            .prepare_storage(VECTOR_NH_NAME, WORKER_IMAGE_ID, &storage)
+            .expect("pending stock Create attachment");
+        let mut spec = s6_lab_spec(VECTOR_NH_NAME);
+        spec.name = None;
+        spec.image = Some(WORKER_IMAGE_ID.to_owned());
+        coordinator
+            .fixture_begin_pending_s0_create(&request, spec, s6_lab_policy(), &mounts)
+            .await;
+        proxy.wait_hit(Duration::from_secs(30));
+        assert!(
+            lab.docker_cids_for(VECTOR_NH_NAME).is_empty(),
+            "delayed provisioning must have zero containers before release"
+        );
+
+        let delete_cmd = delete_command_for(&create);
+        let session_root = S6Root::new("w4-lab-delete");
+        let result_observed = Arc::new(tokio::sync::Notify::new());
+        let observations_finished = Arc::new(tokio::sync::Notify::new());
+        let stop_finished = Arc::new(tokio::sync::Notify::new());
+        let posted = Arc::clone(&result_observed);
+        let finish = Arc::clone(&observations_finished);
+        let stop_done = Arc::clone(&stop_finished);
+        let stop_started = Instant::now();
+        // Keep the same Epoch owner alive until the delayed mutation and stock restart
+        // are observed on the closed Gateway socket.
+        let stop = async move {
+            let session = run_scripted_host_session_observing(
+                &session_root,
+                coordinator,
+                vec![("/api/nanohost/transport/effects/sandbox.delete", delete_cmd)],
+                1,
+                Duration::from_secs(150),
+                Some(Arc::new(move |_, _, _| {
+                    posted.notify_one();
+                    tokio::task::block_in_place(|| {
+                        let _ = tokio::runtime::Handle::current().block_on(
+                            tokio::time::timeout(Duration::from_secs(45), finish.notified()),
+                        );
+                    });
+                })),
+            )
+            .await;
+            let elapsed = stop_started.elapsed();
+            stop_done.notify_one();
+            (session, elapsed)
+        };
+        let observe = async {
+            match release {
+                W4Release::BeforeAllowance => {
+                    // Give the wired Stop a wide execution slice, then release at one-third of
+                    // the 90-second allowance while provisioning remains in flight.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    proxy.release_hold();
+                    tokio::select! {
+                        _ = result_observed.notified() => {}
+                        _ = stop_finished.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(95)) => {
+                            eprintln!("S0 W4-pre: no wire Stop result or Host exit after pre-allowance Create release");
+                        }
+                    }
+                }
+                W4Release::PastAllowance => {
+                    tokio::select! {
+                        _ = stop_finished.notified() => {}
+                        _ = result_observed.notified() => {
+                            eprintln!("S0 W4-bound: wire Stop result arrived before the held Create release");
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(125)) => {
+                            eprintln!("S0 W4-bound: Host did not end result carriage at the Stop allowance");
+                        }
                     }
                     proxy.release_hold();
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    lab.stop_named_child("coord-w4");
-                    lab.start_gateway(
-                        "gateway-w4-restarted",
-                        Path::new(STOCK_GATEWAY_DOCKER_SOCKET),
-                        &db,
-                        17672,
-                    );
-                    let sdk2 = lab.try_connect_sdk(17672).await;
-                    if sdk2.is_none() {
-                        eprintln!("S0 W4: stock Gateway restart did not reach readiness on the closed socket");
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
-                    observations_finished.notify_one();
-                    (sdk2, leaked_cids)
-                };
-                let ((outcome, _readiness, results, _), (sdk2, leaked_cids)) =
-                    tokio::join!(stop, observe);
-                let reported_deleted = outcome.is_ok()
-                    && results
-                        .first()
-                        .is_some_and(|(_, body)| {
-                            body.get("state").and_then(Value::as_str) == Some("deleted")
-                        });
-                // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
-                if !leaked_cids.is_empty() && let Some(sdk2) = sdk2 {
-                    let _ = sdk2
-                        .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
-                        .await;
                 }
-
-                // S6 W4 deciding check: shipping Host must wait for in-flight join, block late
-                // container creation under closed ingress, and never return Stopped while provisioning
-                // is held in flight or late containers appear/revive after Gateway restart!
-                assert!(
-                    outcome.is_ok() && !reported_deleted && leaked_cids.is_empty(),
-                    "S6 W4: Gateway-only Delete while provisioning is held in flight without Epoch socket gate must never yield Stopped (outcome={outcome:?}, results={results:?}, leaked_cids={leaked_cids:?})"
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            lab.stop_named_child("coord-w4");
+            lab.start_gateway(
+                "gateway-w4-restarted",
+                Path::new(STOCK_GATEWAY_DOCKER_SOCKET),
+                &db,
+                17672,
+            );
+            let sdk2 = lab.try_connect_sdk(17672).await;
+            if sdk2.is_none() {
+                eprintln!(
+                    "S0 W4: stock Gateway restart did not reach readiness on the closed socket"
                 );
-            });
-        },
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let leaked_cids = lab.docker_cids_for(VECTOR_NH_NAME);
+            observations_finished.notify_one();
+            (sdk2, leaked_cids)
+        };
+        let ((session, stop_elapsed), (sdk2, leaked_cids)) = tokio::join!(stop, observe);
+        let (outcome, _readiness, results, _) = session;
+        // Clean up any leaked container via SDK before asserting so lab teardown stays spotless.
+        if !leaked_cids.is_empty() && let Some(sdk2) = sdk2 {
+            let _ = sdk2
+                .delete_sandbox(VECTOR_NH_NAME, openshell_sdk::DeleteOptions::default())
+                .await;
+        }
+
+        match release {
+            W4Release::BeforeAllowance => {
+                assert!(
+                    outcome.is_ok(),
+                    "S6 W4-pre: shipping Host must complete the wire Stop after the pre-allowance Create release (outcome={outcome:?}, results={results:?})"
+                );
+                assert_eq!(
+                    results.len(),
+                    1,
+                    "S6 W4-pre: exactly one Stop result is required (results={results:?})"
+                );
+                let body = &results[0].1;
+                assert_eq!(
+                    body.get("state").and_then(Value::as_str),
+                    Some("deleted"),
+                    "S6 W4-pre: Stop must report deleted state (results={results:?})"
+                );
+                assert_eq!(
+                    body.get("proofKind").and_then(Value::as_str),
+                    Some("exact"),
+                    "S6 W4-pre: Stop must report Stopped(exact) (results={results:?})"
+                );
+                assert!(
+                    leaked_cids.is_empty(),
+                    "S6 W4-pre: exact Stop must leave zero leaked or revived containers after Gateway restart (leaked_cids={leaked_cids:?})"
+                );
+            }
+            W4Release::PastAllowance => {
+                assert!(
+                    stop_elapsed >= Duration::from_secs(90),
+                    "S6 W4-bound: the typed Epoch fault must not precede the 90-second Stop allowance (elapsed={stop_elapsed:?}, outcome={outcome:?})"
+                );
+                assert_eq!(
+                    outcome.as_ref().err().map(String::as_str),
+                    Some(W4_EPOCH_FAULT_CARRIAGE),
+                    "S6 W4-bound: past the original allowance the Host must end Stop result carriage with the typed Epoch fault (outcome={outcome:?}, results={results:?})"
+                );
+                assert!(
+                    results.is_empty(),
+                    "S6 W4-bound: the typed Epoch fault must publish zero Stop results (results={results:?})"
+                );
+                assert!(
+                    leaked_cids.is_empty(),
+                    "S6 W4-bound: closed ingress must leave zero leaked or revived containers after Gateway restart (leaked_cids={leaked_cids:?})"
+                );
+            }
+        }
+    });
+}
+
+/// W4-bound physical witness: hold the admitted Create past the original Stop allowance. The Host
+/// must end result carriage with the typed Epoch fault, publish zero Stop results, and leave zero
+/// leaked or revived containers after the stock Gateway restart.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+fn w4_bound_held_create_past_allowance_epoch_fault_no_revival() {
+    run_in_s0_lab(
+        "w4_bound_held_create_past_allowance_epoch_fault_no_revival",
+        true,
+        |lab| run_w4_delayed_create_case(lab, W4Release::PastAllowance),
+    );
+}
+
+/// W4-pre physical witness: release the admitted held Create before the original Stop allowance.
+/// The shipping Host must join it, report `Stopped(exact)`, and leave zero leaked or revived
+/// containers after the stock Gateway restart.
+#[test]
+#[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
+fn w4_pre_held_create_released_before_allowance_exact_stop_no_revival() {
+    run_in_s0_lab(
+        "w4_pre_held_create_released_before_allowance_exact_stop_no_revival",
+        true,
+        |lab| run_w4_delayed_create_case(lab, W4Release::BeforeAllowance),
     );
 }
 
