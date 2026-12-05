@@ -1372,6 +1372,21 @@ async fn submit_stop_before_fault(
     }
 }
 
+/// An unproved Stop cannot use the submission slot after the monitor starts its fence.
+async fn submit_live_stop(
+    submit: impl Future<Output = Result<(), OuterSessionFailure>>,
+    fenced: impl Future<Output = ()>,
+    epoch_fault: impl Future<Output = EpochFault>,
+) -> Result<(), OuterSessionFailure> {
+    tokio::pin!(epoch_fault);
+    tokio::select! {
+        biased;
+        () = fenced => Err(stop_epoch_result_failure(epoch_fault.await)),
+        fault = &mut epoch_fault => Err(stop_epoch_result_failure(fault)),
+        submitted = submit => submitted,
+    }
+}
+
 fn readiness_member_failure() -> OuterSessionFailure {
     OuterSessionFailure::terminal(
         OuterSessionStage::Readiness,
@@ -1663,11 +1678,11 @@ async fn run_sessions(
                                 if is_proved_stop_result(command, result) {
                                     submit_stop_before_fault(submit, coordinator.wait()).await
                                 } else if command.kind == RuntimeEffectKind::DeleteSandbox {
-                                    tokio::select! {
-                                        biased;
-                                        fault = coordinator.wait() => Err(stop_epoch_result_failure(fault)),
-                                        submitted = submit => submitted,
-                                    }
+                                    submit_live_stop(
+                                        submit,
+                                        coordinator.member_failure_signal().cancelled(),
+                                        coordinator.wait(),
+                                    ).await
                                 } else {
                                     tokio::select! {
                                         submitted = submit => submitted,
@@ -2270,6 +2285,26 @@ mod tests {
             assert!(failure.to_string().contains("operation=sandbox.delete"));
             assert!(pending.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn unproved_stop_does_not_submit_while_a_signaled_fence_finishes() {
+        let attempted = std::cell::Cell::new(false);
+        let result = super::submit_live_stop(
+            async {
+                attempted.set(true);
+                Ok(())
+            },
+            std::future::ready(()),
+            async {
+                tokio::task::yield_now().await;
+                super::EpochFault::DeleteOutcomeUncertain
+            },
+        )
+        .await;
+        let failure = result.expect_err("the monitor has already fenced the Epoch");
+        assert!(failure.to_string().contains("operation=sandbox.delete"));
+        assert!(!attempted.get(), "an unproved result may not start sending");
     }
 
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.

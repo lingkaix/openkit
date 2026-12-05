@@ -1998,6 +1998,12 @@ impl EpochMemberMonitor {
 
     /// Joins the existing fence before a completed local effect can publish its result.
     fn check_liveness(&mut self) -> Result<(), EpochFault> {
+        // The monitor publishes the fence before it can finish cleanup and send the fault.
+        if self.member_failure_signal.is_failed()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
+        }
         let fault = match self.member_failure.try_recv() {
             Ok(fault) => Some(fault),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2837,11 +2843,18 @@ impl EpochCoordinator {
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
         use crate::openshell_address::sandbox_name;
 
-        let pending = || LifecycleEffectOutput {
-            state: "stop-pending".to_owned(),
-            resource_summary: None,
+        let pending = |coordinator: &mut Self| {
+            coordinator
+                .check_member_liveness()
+                .map_err(StopIncarnationError::Epoch)?;
+            Ok(LifecycleEffectOutput {
+                state: "stop-pending".to_owned(),
+                resource_summary: None,
+            })
         };
 
+        self.check_member_liveness()
+            .map_err(StopIncarnationError::Epoch)?;
         if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
             return Err(StopIncarnationError::Refused);
         }
@@ -2859,7 +2872,7 @@ impl EpochCoordinator {
                     eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
                     Err(self.fence_unproved_stop())
                 }
-                Err(_) => Ok(pending()),
+                Err(_) => pending(self),
             };
         }
         let original = self
@@ -2891,7 +2904,7 @@ impl EpochCoordinator {
                     // Epoch without creating anything for the session to submit.
                     return Err(self.fence_unproved_stop());
                 }
-                return Ok(pending());
+                return pending(self);
             }
         };
         let bindings = self
