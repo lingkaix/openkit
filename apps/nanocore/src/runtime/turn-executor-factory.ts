@@ -52,7 +52,10 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
-import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
+import {
+  readNanoHostReadyBindingCleanup,
+  readRc2SandboxParticipantLaunch,
+} from '../runtime/nanohost-harness-records.js';
 import {
   requireSchedulerExecutionAttemptAdmissionContext,
   type SchedulerWorkerStorageChoice,
@@ -539,6 +542,8 @@ export interface ConfiguredWorkerLifecycleRuntime {
     command: NanoHostHarnessCommand,
     signal?: AbortSignal
   ) => Promise<NanoHostHarnessCommand | null>;
+  /** Rechecks the original launch principal at the final private transport handoff. */
+  readonly assertNanoHostHarnessLaunchAuthority: (command: NanoHostHarnessCommand) => void;
   /** Advances one exact live producer after its durable Harness result settles. */
   readonly acceptNanoHostHarnessResult: (
     result: NanoHostHarnessResult,
@@ -916,6 +921,8 @@ function createNanoHostWorkerLifecycleRuntime(
     prepareBackendCleanup: (identity) => backend.prepareCleanupRecovery(identity),
     acceptNanoHostHarnessCommand: (command, signal) =>
       backend.acceptHarnessCommand(command, signal),
+    assertNanoHostHarnessLaunchAuthority: (command) =>
+      backend.assertHarnessLaunchAuthority(command),
     acceptNanoHostHarnessResult: (result, settlement) =>
       backend.acceptHarnessResult(result, settlement),
     failNanoHostHarnessDelivery: (command, failure) =>
@@ -1768,9 +1775,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ? { ...journal.prepared.wireBody, runtimeEnvironment }
             : journal.prepared.wireBody,
     };
+    const { dbGeneration: priorGeneration, ...commandIdentity } = command;
     if (
-      !isDeepStrictEqual(journal.prepared.command, command) &&
-      !isDeepStrictEqual(expectedWire, command)
+      !isDeepStrictEqual(journal.prepared.command, commandIdentity) &&
+      !isDeepStrictEqual(expectedWire, commandIdentity)
     )
       throw new Error('NanoHost dispatched command conflicts with its exact prepared carriage.');
     // Core has already committed its redacted dispatch. Retain that fact even if proof fails.
@@ -1821,10 +1829,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       }
     };
+    let launchGeneration: number | undefined;
     await this.afterWorkerControlAcknowledgement(() => {
       requireCurrentInvocation();
       if (session && (command.operation === 'turn.start' || command.operation === 'session.open')) {
-        this.requireRc2ParticipantAdmission(session, true, command);
+        const generation = this.requireRc2ParticipantAdmission(session, true, command);
+        if (command.operation === 'session.open') {
+          launchGeneration = generation;
+          if (priorGeneration !== undefined && priorGeneration !== launchGeneration)
+            throw new Error('NanoHost repeated launch carriage changed its database generation.');
+        }
         this.workspaceCollectionIdentity(session, 'baseline');
         // Native journal admission can yield after resolution; current Vault authority still owns contact.
         assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
@@ -2025,9 +2039,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (command.operation === 'session.open' && session) {
       const runtimeEnvironment = nanoHostProcessEnvironment(session.runtimeCredentialValues!);
-      return Object.keys(runtimeEnvironment).length === 0
-        ? command
-        : { ...command, body: { ...command.body, runtimeEnvironment } };
+      return {
+        ...command,
+        dbGeneration: launchGeneration,
+        body:
+          Object.keys(runtimeEnvironment).length === 0
+            ? command.body
+            : { ...command.body, runtimeEnvironment },
+      };
     }
     return command;
   }
@@ -4927,12 +4946,31 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
   }
 
+  /** Reads current Core launch authority under the existing final carriage hold. */
+  public assertHarnessLaunchAuthority(command: NanoHostHarnessCommand): void {
+    const original = this.readNanoHost((owner) => readRc2SandboxParticipantLaunch(owner, command));
+    const workspace = original && readWorkspaceLifecycle(this.coreDb.sqlite, original.workspaceId);
+    const admission =
+      original && requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, original.attemptId);
+    if (
+      !original ||
+      !admission ||
+      admission.workspaceId !== original.workspaceId ||
+      responsibleUserIdForActor(admission.triggerActor) !== original.principalId ||
+      original.dbGeneration !== command.dbGeneration ||
+      workspace?.state !== 'active' ||
+      workspace.generation !== original.dbGeneration ||
+      !currentSchedulerAdmissionWorkspaceAuthority(this.coreDb, admission, 'runtime.launch', true)
+    )
+      throw new Error('NanoHost launch authority is no longer current.');
+  }
+
   /** Rechecks NanoHost's rc2 participant limit at the actual native handoff. */
   private requireRc2ParticipantAdmission(
     session: NanoHostBackendTurnSession,
     requireOwn: boolean,
     command?: NanoHostHarnessCommand
-  ): void {
+  ): number | undefined {
     const resident = this.retainedSandboxAgentSessions(
       session.sharedHarness.sandbox.sandboxBindingRef
     );
@@ -4963,6 +5001,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
       )
         throw new Error('NanoHost carriage requires the original rc2 participant claim.');
+      return workspace.generation;
     }
   }
 

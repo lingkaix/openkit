@@ -226,6 +226,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('operation.settle'),
+      requireLaunchGeneration: z.literal(true).optional(),
       sandboxIntegrationBindingRef: identity,
       result,
       timestamp,

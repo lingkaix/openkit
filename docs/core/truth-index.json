@@ -1478,8 +1478,8 @@
           "kind": "wire-schema",
           "symbol": "const WorkerShimObservationSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 627,
-          "lineEnd": 627
+          "lineStart": 629,
+          "lineEnd": 629
         }
       ],
       "tests": [
@@ -1679,8 +1679,8 @@
           "kind": "wire-schema",
           "symbol": "export const HarnessResultEnvelopeSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 430,
-          "lineEnd": 430
+          "lineStart": 431,
+          "lineEnd": 431
         }
       ],
       "tests": [
@@ -1709,8 +1709,8 @@
           "kind": "wire-schema",
           "symbol": "export const WorkerShimInventorySchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 652,
-          "lineEnd": 652
+          "lineStart": 654,
+          "lineEnd": 654
         }
       ],
       "tests": [
@@ -1980,8 +1980,8 @@
         {
           "label": "Worker protocol inventory codec",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 652,
-          "lineEnd": 652
+          "lineStart": 654,
+          "lineEnd": 654
         },
         {
           "label": "NanoCore record payload codec",

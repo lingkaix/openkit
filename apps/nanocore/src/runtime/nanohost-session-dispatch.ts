@@ -734,6 +734,8 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
         signal?: AbortSignal
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
     | undefined;
+  /** Synchronous final launch check inside the current carriage hold. */
+  readonly assertHarnessLaunchAuthority?: ((command: NanoHostHarnessCommand) => void) | undefined;
   /** Live runtime owner that advances the exact settled Harness operation. */
   readonly harnessResultSettled?:
     | ((
@@ -3459,6 +3461,11 @@ export function registerNanoHostSessionSemanticRoutes(
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
               return context.body(null, 204);
             if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
+            if (handed.operation === 'session.open' && input.nativeStorage?.state === 'ready') {
+              if (!input.assertHarnessLaunchAuthority)
+                throw effectTransportError(503, 'NanoHost launch authority is unavailable.');
+              input.assertHarnessLaunchAuthority(handed);
+            }
             const wire = JSON.stringify(handed);
             if (delivery && delivery.wire !== wire)
               throw new Error('NanoHost Harness repeated carriage changed its exact handed.');
@@ -3552,7 +3559,7 @@ export function registerNanoHostSessionSemanticRoutes(
           timestamp: completedAt,
         };
         const settlement = nativeHarness
-          ? await nativeHarness.settle(originalResult)
+          ? await nativeHarness.settle({ ...originalResult, requireLaunchGeneration: true })
           : await settleNanoHostHarnessOperation(input.coreDb, originalResult);
         if (!input.harnessResultSettled)
           throw new Error('NanoHost Harness native result consumer is unavailable.');

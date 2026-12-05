@@ -389,6 +389,7 @@ export type NanoHostHarnessOperation = (typeof NANO_HOST_HARNESS_OPERATIONS)[num
 
 /** One private Harness command returned only on the exact pull route. */
 export interface NanoHostHarnessCommand {
+  readonly dbGeneration?: number | undefined;
   readonly harnessInstanceId: string;
   readonly schemaVersion: 2;
   readonly operationId: string;
@@ -399,6 +400,7 @@ export interface NanoHostHarnessCommand {
 
 /** One exact private Harness operation result. */
 export interface NanoHostHarnessResult {
+  readonly dbGeneration?: number | undefined;
   readonly harnessInstanceId: string;
   readonly schemaVersion: 2;
   readonly operationId: string;
@@ -497,6 +499,7 @@ export interface DispatchNanoHostHarnessOperationInput {
 
 /** Input for settling one exact Harness result. */
 export interface SettleNanoHostHarnessOperationInput {
+  readonly requireLaunchGeneration?: true | undefined;
   readonly sandboxIntegrationBindingRef: string;
   readonly result: NanoHostHarnessResult;
   readonly timestamp: string;
@@ -1594,6 +1597,32 @@ export function hasRc2SandboxParticipantClaim(
   );
 }
 
+/** Reads the immutable original claim for this exact launch, never the current occupant. */
+export function readRc2SandboxParticipantLaunch(
+  owner: NanoHostHarnessDb,
+  command: Pick<NanoHostHarnessCommand, 'harnessInstanceId' | 'operationId' | 'sequence'>
+): {
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly attemptId: string;
+  readonly principalId: string;
+} | null {
+  const row = owner.sqlite
+    .prepare(`SELECT workspace_id AS workspaceId, db_generation AS dbGeneration,
+      attempt_id AS attemptId, principal_id AS principalId, schema_version AS schemaVersion
+    FROM sandbox_participants WHERE original_launch_ref = ? AND harness_instance_id = ? AND harness_sequence = ?`)
+    .get(command.operationId, command.harnessInstanceId, command.sequence) as
+    | {
+        workspaceId: string;
+        dbGeneration: number;
+        attemptId: string;
+        principalId: string;
+        schemaVersion: unknown;
+      }
+    | undefined;
+  return row ? readRetainedV1(row, () => row) : null;
+}
+
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */
 export function hasQueuedNanoHostHarnessOperation(
   owner: NanoHostHarnessDb,
@@ -1981,6 +2010,21 @@ export function settleNanoHostHarnessOperation(
       !harness.operation
     ) {
       throw new Error('NanoHost Harness result does not match the dispatched operation.');
+    }
+    if (harness.operation === 'session.open' && admittedOwner) {
+      const claim = readRc2SandboxParticipantLaunch(owner, input.result);
+      // The transport always requires the claim. Internal owner operations can also
+      // settle standalone Harness records that were never queued as rc2 launches.
+      if (input.requireLaunchGeneration || claim || input.result.dbGeneration !== undefined) {
+        const workspace = claim && readWorkspaceLifecycle(coreDb.sqlite, claim.workspaceId);
+        if (
+          !claim ||
+          input.result.dbGeneration !== claim.dbGeneration ||
+          workspace?.state !== 'active' ||
+          workspace.generation !== claim.dbGeneration
+        )
+          throw new Error('NanoHost launch result has no matching Workspace database generation.');
+      }
     }
     const closing = harness.operation === 'session.close';
     const command = closing ? requireHarnessCloseCommand(harness) : null;

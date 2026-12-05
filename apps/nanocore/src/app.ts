@@ -2688,6 +2688,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(configuredWorkerRuntime
       ? {
           harnessCommandDispatched: configuredWorkerRuntime.acceptNanoHostHarnessCommand,
+          assertHarnessLaunchAuthority:
+            configuredWorkerRuntime.assertNanoHostHarnessLaunchAuthority,
           harnessResultSettled: configuredWorkerRuntime.acceptNanoHostHarnessResult,
           harnessCommandDeliveryFailed: configuredWorkerRuntime.failNanoHostHarnessDelivery,
         }

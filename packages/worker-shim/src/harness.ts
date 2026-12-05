@@ -1805,6 +1805,9 @@ function result(
 ): HarnessResultEnvelope {
   return {
     body,
+    ...(command.operation === 'session.open' && command.dbGeneration !== undefined
+      ? { dbGeneration: command.dbGeneration }
+      : {}),
     disposition,
     harnessInstanceId: command.harnessInstanceId,
     operationId: command.operationId,

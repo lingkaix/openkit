@@ -778,6 +778,7 @@ export async function createNativeTaskAdmissionFixture(
               harnessInstanceId: command.harnessInstanceId,
               operationId: command.operationId,
               sequence: command.sequence,
+              ...(wire.dbGeneration === undefined ? {} : { dbGeneration: wire.dbGeneration }),
               disposition: refusal ? ('refused' as const) : ('succeeded' as const),
               body: refusal ? { reasonCode: refusal } : body,
             };

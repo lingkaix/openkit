@@ -274,6 +274,7 @@ export const HarnessQueuedCommandBodySchemas = {
 export const HarnessCommandEnvelopeSchema = z
   .object({
     body: z.record(z.string(), z.unknown()),
+    dbGeneration: z.number().int().positive().safe().optional(),
     harnessInstanceId: HarnessIdentitySchema,
     operation: HarnessOperationSchema,
     operationId: HarnessSha256HexSchema,
@@ -430,6 +431,7 @@ export const HarnessSuccessBodySchemas = {
 export const HarnessResultEnvelopeSchema = z
   .object({
     body: z.record(z.string(), z.unknown()),
+    dbGeneration: z.number().int().positive().safe().optional(),
     disposition: z.enum(['succeeded', 'refused', 'unknown']),
     harnessInstanceId: HarnessIdentitySchema,
     operationId: HarnessSha256HexSchema,
