@@ -1,5 +1,3 @@
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -67,6 +66,7 @@ import {
   replaceRecoveryJournalProof,
 } from '../test-support/recovery-journal.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -90,7 +90,13 @@ import {
   verifyDataRootBackupManifest,
   writeHotDataRootBackup,
 } from './data-root-backup.js';
-import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
+import {
+  openCoreDb,
+  openWorkspaceDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from './db.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -99,7 +105,11 @@ import {
 } from './fs-layout.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
-import { WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
+import {
+  createWorkspaceBackup,
+  WORKSPACE_BACKUP_DATABASE_FORMATS,
+  WORKSPACE_BACKUP_POLICY,
+} from './workspace-backup.js';
 import {
   parseWorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
@@ -2842,6 +2852,120 @@ describe('D0-2 same-deployment restore', () => {
     });
     expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(predecessor);
   });
+
+  it.each(['relative', 'absolute', 'unreadable NanoHost'] as const)(
+    'uses stopped runtime evidence for a pure cancelled checkpoint through the CLI: %s',
+    async (mode) => {
+      const f = await fixture();
+      const thread = await f.store.createThread(workspaceId, 'Cancelled before admission');
+      const identity = { workspaceId, threadId: thread.id, turnId: allocateEntityId('tu') };
+      const requestId = randomUUID();
+      const queueEntryId = `restore-maintenance-${requestId}`;
+      const core = openCoreDb(f.dataRoot);
+      const selectedDb = openWorkspaceDb(f.dataRoot, workspaceId);
+      try {
+        createSchedulerAdmissionEntry(core, {
+          ...identity,
+          backendId: 'nanohost',
+          queueEntryId,
+          requestId,
+          requestedAgentId: 'agent_codex_host',
+          triggerActor: { kind: 'user', id: f.ownerId },
+          inputRef: schedulerFixtureInput(
+            workspaceId,
+            identity.turnId,
+            'Cancelled before Turn publication.'
+          ),
+        });
+        cancelSchedulerAdmissionEntry(core, { queueEntryId, workspaceId });
+        await openTestNativeWorkspace(selectedDb);
+        await upsertWorkerCheckpoint(selectedDb, {
+          ...identity,
+          requestId,
+          requestInputHash: `sha256:${requestId}`,
+          stage: 'failed',
+          stopReason: 'error',
+          workerSessionId: null,
+          goalId: null,
+          taskId: null,
+          iteration: 0,
+          contextDigest: null,
+        });
+        expect(
+          await getControlStoreWorkerClient().provisionServerOwner(
+            f.dataRoot,
+            serverWorkStorageDescriptor
+          )
+        ).toEqual({
+          state: 'ready',
+          owner: 'server-work',
+        });
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        selectedDb.sqlite.close();
+        core.sqlite.close();
+      }
+      const stoppedProof = await cleanCancelledAdmissionTaskCheckpoints({
+        apply: false,
+        dataRoot: f.dataRoot,
+        backupRoot: join(f.root, 'dry-checkpoints'),
+        checkpoints: [identity],
+      });
+      expect(stoppedProof.rows).toMatchObject([
+        { ...identity, decision: 'removable', reason: 'cancelled-admission' },
+      ]);
+      expect(stoppedProof.removedCount).toBe(0);
+
+      const bundleRoot = join(f.root, 'capture-from-owner');
+      await createWorkspaceBackup({
+        ...WORKSPACE_BACKUP_POLICY,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        expectedSourceDeploymentId: f.manifest.sourceDeploymentId,
+        expectedRelease: f.manifest.release,
+        source: { kind: 'stopped-data-root', dataRoot: f.dataRoot },
+        stagingParent: f.root,
+        bundleRoot,
+        admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+      });
+      await archiveRestorePredecessor(f);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const checkpoints = rows(predecessor, 'worker_turn_checkpoints');
+      expect(checkpoints).toHaveLength(1);
+      expect(getControlStoreWorkerClient().readAdmittedNanoHost(f.dataRoot, () => true).state).toBe(
+        'unavailable'
+      );
+      const dataRoot = mode === 'relative' ? relative(process.cwd(), f.dataRoot) : f.dataRoot;
+      const argv = f.argv.map((value) =>
+        value === f.dataRoot ? dataRoot : value === f.bundleRoot ? bundleRoot : value
+      );
+      if (mode === 'unreadable NanoHost') {
+        renameSync(
+          serverStoragePath(f.dataRoot, 'nanohost'),
+          join(f.root, 'unavailable-nanohost.sqlite')
+        );
+        await refuses(f, 'safety-unproved', argv);
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+        expect(
+          rows(coreDbPath(f.dataRoot), 'workspace_registry').find(
+            (row) => row.workspace_id === workspaceId
+          )
+        ).toMatchObject({ lifecycle_state: 'archived' });
+        expect(rows(predecessor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+        return;
+      }
+      await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
+        command: 'restore',
+        disposition: 'restored',
+        workspaceId,
+      });
+      const successor = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(successor).not.toBe(predecessor);
+      expect(rows(successor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+    },
+    120_000
+  );
 
   it('WM 377: a verified bundle from another deployment refuses deployment-mismatch before replacement', async () => {
     const f = await fixture();

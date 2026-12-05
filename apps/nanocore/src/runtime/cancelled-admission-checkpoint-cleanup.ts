@@ -48,7 +48,7 @@ import {
   listLeasesForTurn,
   prepareNativeExecutionEvidence,
 } from './execution-attempt-checkpoint-proof.js';
-import { getWorkerCheckpoint, type WorkerCheckpointRecord } from './worker-checkpoints.js';
+import { getWorkerCheckpoint } from './worker-checkpoints.js';
 
 /** Explicit checkpoint identity selected by the operator. */
 export interface CancelledAdmissionCheckpointIdentity {
@@ -625,7 +625,7 @@ function classifyCheckpoint(input: {
     () => [...input.receipts, ...history.receipts],
     {
       turnConflict: classifyTurnAbsence(history.turns, checkpoint),
-      nativeEvidence: history.nativeEvidence.has(checkpoint.turnId),
+      readNativeEvidence: (turnId) => history.nativeEvidence.has(turnId),
     }
   );
   return proof.decision === 'removable' && input.history.missingPredecessor

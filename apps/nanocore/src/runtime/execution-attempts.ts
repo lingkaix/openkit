@@ -7,7 +7,11 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import * as records from './execution-attempt-records.js';
 
 export { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js';
-export { provesCancelledTaskBeforeAdmission } from './execution-attempt-checkpoint-proof.js';
+export {
+  prepareNativeExecutionEvidence,
+  provesCancelledTaskBeforeAdmission,
+  type ReadCheckpointNativeEvidence,
+} from './execution-attempt-checkpoint-proof.js';
 
 export {
   EXECUTION_ATTEMPT_BUDGET_MS,

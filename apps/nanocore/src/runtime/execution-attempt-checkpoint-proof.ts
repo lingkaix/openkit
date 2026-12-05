@@ -17,6 +17,12 @@ type ReadCheckpointReceipts = () => readonly {
   readonly requestId: string;
   readonly response: object;
 }[];
+/** Supplies exact Turn evidence from a validated NanoHost cut. Undefined means unproved. */
+export type ReadCheckpointNativeEvidence = (
+  turnId: string,
+  leases: readonly SchedulerExecutionAttemptRecord[]
+) => boolean | undefined;
+
 type Classification = {
   readonly decision: 'removable' | 'refused';
   readonly reason: string;
@@ -27,9 +33,16 @@ export function provesCancelledTaskBeforeAdmission(
   coreDb: CoreDb,
   workspaceDb: WorkspaceDb,
   checkpoint: WorkerCheckpointRecord,
-  readReceipts: ReadCheckpointReceipts
+  readReceipts: ReadCheckpointReceipts,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
 ): boolean {
-  const verdict = classifyCheckpointExecution(coreDb, workspaceDb, checkpoint, readReceipts);
+  const verdict = classifyCheckpointExecution(
+    coreDb,
+    workspaceDb,
+    checkpoint,
+    readReceipts,
+    readNativeEvidence ? { readNativeEvidence } : undefined
+  );
   return verdict.decision === 'removable' && verdict.reason === 'cancelled-admission';
 }
 
@@ -39,14 +52,14 @@ export function classifyCheckpointExecution(
   workspaceDb: WorkspaceDb,
   checkpoint: WorkerCheckpointRecord,
   readReceipts: ReadCheckpointReceipts,
-  stopped?: {
-    readonly turnConflict: string | undefined;
-    readonly nativeEvidence: boolean;
+  evidence?: {
+    readonly turnConflict?: string | undefined;
+    readonly readNativeEvidence: ReadCheckpointNativeEvidence;
   }
 ): Classification {
   const shape = classifyShape(checkpoint);
   if (shape) return shape;
-  if (stopped?.turnConflict) return { decision: 'refused', reason: stopped.turnConflict };
+  if (evidence?.turnConflict) return { decision: 'refused', reason: evidence.turnConflict };
   const leases = listLeasesForTurn(coreDb, checkpoint.turnId);
   if (leases === 'unreadable') {
     return { decision: 'refused', reason: 'unreadable-history' };
@@ -61,23 +74,24 @@ export function classifyCheckpointExecution(
     return { decision: 'refused', reason: 'missing-provenance' };
   }
   try {
-    const native = stopped
-      ? { state: 'ready' as const, value: stopped.nativeEvidence }
+    const native = evidence
+      ? { state: 'ready' as const, value: evidence.readNativeEvidence(checkpoint.turnId, leases) }
       : getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
           prepareNativeExecutionEvidence(sqlite)(checkpoint.turnId, leases)
         );
-    if (native.state !== 'ready') return { decision: 'refused', reason: 'unreadable-history' };
+    if (native.state !== 'ready' || native.value === undefined)
+      return { decision: 'refused', reason: 'unreadable-history' };
     if (native.value) return { decision: 'refused', reason: 'runtime-evidence' };
   } catch {
     return { decision: 'refused', reason: 'unreadable-history' };
   }
-  const evidence = classifyExecutionEvidence({
+  const workspaceEvidence = classifyExecutionEvidence({
     checkpoint,
     lease: leases[0],
     readReceipts,
     workspaceDb,
   });
-  if (evidence) return evidence;
+  if (workspaceEvidence) return workspaceEvidence;
   return classifyProof(coreDb, checkpoint, leases[0]);
 }
 

@@ -28,6 +28,7 @@ import {
 import {
   prepareWorkspaceGoalStops,
   prepareWorkspacePendingStops,
+  type ReadCheckpointNativeEvidence,
   readWorkspaceTaskCensus,
 } from './control-store-recovery.js';
 import {
@@ -331,7 +332,11 @@ export function preflightWorkspaceGeneration(owner: LifecycleOwner): void {
 }
 
 /** Reads the unsettled objects in the exact Workspace generation admitted by the caller. */
-export function readWorkspaceDrainCensus(db: WorkspaceDb, coreDb?: CoreDb): string[] {
+export function readWorkspaceDrainCensus(
+  db: WorkspaceDb,
+  coreDb?: CoreDb,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
+): string[] {
   const children = db.sqlite
     .prepare(`
     SELECT 'gate:' || request_id FROM pending_requests WHERE state = 'pending'
@@ -350,7 +355,7 @@ export function readWorkspaceDrainCensus(db: WorkspaceDb, coreDb?: CoreDb): stri
   `)
     .pluck()
     .all() as string[];
-  return [...children, ...readWorkspaceTaskCensus(db, coreDb)].sort();
+  return [...children, ...readWorkspaceTaskCensus(db, coreDb, readNativeEvidence)].sort();
 }
 
 /** Counts the original runtime claims without adopting an unqualified cleanup timestamp as stop proof. */

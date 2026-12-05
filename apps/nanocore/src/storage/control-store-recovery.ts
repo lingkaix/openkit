@@ -16,6 +16,7 @@ import {
   publishDurableFile,
 } from '@openkit/storage';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import type { DataRootLock } from '../bootstrap/lock.js';
 import { recoverRunningCapabilityCalls } from '../capability/usage-ledger.js';
 import {
   publishWorkspaceResourceCatalog,
@@ -23,7 +24,11 @@ import {
   resourceCatalogDocumentPath,
 } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { provesCancelledTaskBeforeAdmission } from '../runtime/execution-attempts.js';
+import {
+  prepareNativeExecutionEvidence,
+  provesCancelledTaskBeforeAdmission,
+  type ReadCheckpointNativeEvidence,
+} from '../runtime/execution-attempts.js';
 import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,
@@ -67,7 +72,12 @@ import {
   prepareControlTerminal,
   remapControlThreadOwners,
 } from './control-store-products.js';
-import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import {
+  bindWorkspaceSqlite,
+  type CoreDb,
+  type WorkspaceDb,
+  withStoppedServerOwnerReadConnection,
+} from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { prepareRetainedProductJson } from './immutable-content.js';
 import {
@@ -88,8 +98,25 @@ import {
   writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
+export type { ReadCheckpointNativeEvidence } from '../runtime/execution-attempts.js';
+
+/** Supplies the Scheduler evidence query from the locked original deployment. */
+export function withStoppedWorkspaceTaskEvidence<Value>(
+  dataRoot: string,
+  lock: DataRootLock,
+  read: (readNativeEvidence: ReadCheckpointNativeEvidence) => Value
+): Promise<Awaited<Value>> {
+  return withStoppedServerOwnerReadConnection(dataRoot, 'nanohost', lock, (sqlite) =>
+    read(prepareNativeExecutionEvidence(sqlite))
+  );
+}
+
 /** Lists Tasks whose current Thread outcome has not settled in the supplied Workspace cut. */
-export function readWorkspaceTaskCensus(db: WorkspaceDb, coreDb?: CoreDb): string[] {
+export function readWorkspaceTaskCensus(
+  db: WorkspaceDb,
+  coreDb?: CoreDb,
+  readNativeEvidence?: ReadCheckpointNativeEvidence
+): string[] {
   const { sqlite, workspaceId } = db;
   const scope = {
     ...nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId }),
@@ -123,8 +150,12 @@ export function readWorkspaceTaskCensus(db: WorkspaceDb, coreDb?: CoreDb): strin
     else if (
       threadId !== undefined ||
       coreDb === undefined ||
-      !provesCancelledTaskBeforeAdmission(coreDb, db, checkpoint, () =>
-        readCommandRequestRecordsFromSqlite(sqlite)
+      !provesCancelledTaskBeforeAdmission(
+        coreDb,
+        db,
+        checkpoint,
+        () => readCommandRequestRecordsFromSqlite(sqlite),
+        readNativeEvidence
       )
     )
       unresolved.add(`task:${checkpoint.threadId}`);
