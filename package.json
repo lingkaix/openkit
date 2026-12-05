@@ -54,7 +54,8 @@
     "app:run": "bash scripts/test-env.sh host bash scripts/docker/run-app.sh",
     "init": "bash scripts/test-env.sh host bash scripts/repo-init.sh",
     "clean": "turbo run clean && rm -rf node_modules .turbo",
-    "check:convergence": "node scripts/check-convergence-ratchet.mjs"
+    "check:convergence": "node scripts/check-convergence-ratchet.mjs",
+    "check:lifecycle-contract": "node scripts/check-lifecycle-contract.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
