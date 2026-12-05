@@ -258,9 +258,9 @@ pnpm add -D <dependency>
 - Update README.md when adding features
 - Update local `AGENTS.md` and `README.md` for affected apps/packages
 - Follow the document rules in root `AGENTS.md` (section DM) before adding documentation
-- Add a curated change record in `docs/changes/` only for material PR, standalone, or release-level context
-- Keep every durable rule complete in its owning governance, core, spec, or local-guide document; do not require a historical change record to interpret current behavior
-- Add or update a spec in `docs/specs/` for non-trivial work
+- Keep every durable rule complete in its owning governance, Core, structured-contract, or local-guide document; do not require historical evidence to interpret current behavior
+- Put a new contract in its structured home, a contract test, or a Story under `tests/stories/`; put a proposal or plan in a pending Story or an issue; do not add specification or change-record files
+- Keep run, review, and coordination evidence outside the repository except the append-only audit-record and release-notes evidence families
 - Add examples in docs/ directory
 - Add or update a cookbook in `docs/cookbooks/` when setup or operational guidance should become reusable
 - Keep API documentation in sync with code

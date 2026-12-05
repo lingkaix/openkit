@@ -11,3 +11,10 @@ Read `README.md` first. This file holds only the rules that apply under this pat
 - Interactive primitives wrap `react-aria-components`. Never reimplement focus, keyboard, or ARIA on a decorative `div`.
 - Server state uses TanStack Query over `@openkit/core-client`. UI-only state uses Zustand. Never duplicate server state into Zustand. Use the existing state and component tools; add no speculative layer.
 - A surface ahead of its kernel contract stays unpublished (`DESIGN.md` §11). Keep its internal review implementation out of public navigation and routing, and do not wire its actions as if live.
+
+
+| ID | Rule | Enforced-by | Traces to |
+|---|---|---|---|
+| WEB-D1 | Before automating Claude Design work, confirm the exposed design-surface verbs by running or inspecting `/design`; use only the confirmed surface and record it in the run notes. | judgment | D-P13, D-P14 |
+| WEB-D2 | A new or materially changed Claude Design frame receives human sign-off before implementation uses it as an oracle. Reference-backed work uses the accepted composition ledger instead. | judgment | D-P6, D-P14 |
+| WEB-D3 | A human approves each implemented surface at the fidelity gate before completion; frame-backed work compares against the finalized frame and reference-backed work against its recorded composition. | judgment | D-P13, D-P14 |

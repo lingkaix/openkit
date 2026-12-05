@@ -5,6 +5,8 @@ date: "2026-12-05"
 level: L2
 decider: engineer
 ruling: ENG-LEGACY-OUT-1205
+discussion: "/home/simonx/AI/temp/backlog-20261015/evidence/v021/rc2-plan.md section 8 tail; decision-log row ENG-LEGACY-OUT-1205"
+supersedes: none
 ---
 # Legacy Documentation Reset
 
@@ -30,8 +32,7 @@ How does the repository stop workers from reading `docs/specs/`, `docs/changes/`
 
 ## Premises
 
-- The archive preserves the complete pre-reset bytes.
-- A `legacy:<old path>` marker is a gap, and the gap count reaches zero at v0.2.0 final.
+- none registered
 
 ## Effects
 

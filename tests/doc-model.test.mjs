@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -193,6 +193,44 @@ describe('documentation model validator', () => {
     write(root, 'docs/manual/plain.md', '# Plain\n');
     write(root, 'docs/manual/orphan.zh.md', '---\nstatus: Accepted\n---\n# Orphan\n');
     assert.ok(validateDocModel(root).some((error) => error.includes('canonical')));
+  });
+
+  it('rejects a translated manual whose canonical sibling is a symlink', () => {
+    const root = fixture();
+    write(root, 'external.en.md', '---\nstatus: Accepted\n---\n# External\n');
+    rmSync(join(root, 'docs/manual/operating.en.md'));
+    symlinkSync(join(root, 'external.en.md'), join(root, 'docs/manual/operating.en.md'));
+    write(root, 'docs/manual/operating.zh.md', '---\nstatus: Accepted\n---\n# Operating\n');
+    assert.ok(
+      validateDocModel(root).some(
+        (error) => error.includes('docs/manual/operating.zh.md') && error.includes('canonical')
+      )
+    );
+  });
+
+  it('checks links in local rule files without an AGENTS exemption', () => {
+    const root = fixture();
+    write(root, 'docs/core/AGENTS.md', '# Core Rules\n\nSee `docs/core/missing-owner.md`.\n');
+    assert.ok(
+      validateDocModel(root).some(
+        (error) => error.startsWith('docs/core/AGENTS.md:') && error.includes('missing-owner.md')
+      )
+    );
+  });
+
+  it('resolves escaped source filenames and fragments in top-level guides', () => {
+    const root = fixture();
+    write(
+      root,
+      'apps/README.md',
+      '# Guide\n\n[Source](./source%20file.ts#entry)\n[Document](../docs/core/model.md#rules)\n'
+    );
+    let errors = validateDocModel(root);
+    assert.ok(errors.some((error) => error.includes('source') && error.includes('file.ts')));
+    write(root, 'apps/source file.ts', '// Source\n');
+    write(root, 'docs/core/model.md', '---\nstatus: Accepted\n---\n# Model\n\n## Rules\n\nRule.\n');
+    errors = validateDocModel(root);
+    assert.ok(!errors.some((error) => error.startsWith('apps/README.md:')), errors.join('\n'));
   });
 });
 

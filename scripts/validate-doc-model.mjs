@@ -172,9 +172,7 @@ export function validateDocModel(repoRoot, options = {}) {
     const guidePaths = /^(?:apps|packages|skills)\/(?:.*\/)?README\.md$/u.test(path);
     const links = resolveRepositoryDocLinks(repoRoot, path, content, guidePaths);
 
-    if (!path.endsWith('/AGENTS.md')) {
-      validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
-    }
+    validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
 
     const metadata = parseFrontmatter(content);
     const fieldErrors =

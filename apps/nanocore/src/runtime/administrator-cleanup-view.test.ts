@@ -136,11 +136,11 @@ const TABLES = [
   'worker_storage_bindings',
 ] as const;
 const OWNER_PATHS = [
-  'legacy:docs/specs/20260703-durable_scheduler_design.md',
-  'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'legacy:docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'legacy:docs/specs/20260910-persistent_worker_volumes.md',
+  'docs/specs/20260703-durable_scheduler_design.md',
+  'docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'docs/specs/20260910-persistent_worker_volumes.md',
 ];
 const PRIVATE = 'private-cleanup-canary';
 type NativeFixture = {

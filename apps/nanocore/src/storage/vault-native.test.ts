@@ -2888,7 +2888,7 @@ describe('retained Login quota metadata codec boundary', () => {
 
 // A completion receipt cannot be created from a User Login plan without native binding proof.
 // Owners: core/vault.md Injection Contract and Lifecycle And Failure Semantics;
-// specs/20260703-vault_secret_injection.md Harness Subscription Logins.
+// legacy:docs/specs/20260703-vault_secret_injection.md Harness Subscription Logins.
 describe('User Login native receipt proof', () => {
   it('refuses a canonical User Codex Login receipt without loginBinding at the native writer', async () => {
     const f = await nativeLoginShareFixture();

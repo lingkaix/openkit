@@ -9,7 +9,7 @@ This guide answers one cross-cutting question: where does an App API contract li
 
 This is a reference document (root `AGENTS.md` section DM). It owns no contract: not a payload shape, route behavior, or generated artifact. Where this guide disagrees with an owner linked below, the owner wins and this document is the defect.
 
-The premises about the scope of this layer, with their basis and revisit conditions, are in [the legacy reset decision record](decisions/20261205-legacy_reset.md#reasoning). No payload, route, client, gateway, workflow, compatibility, security, or process rule is authoritative here.
+The premises about the scope of this layer, with their basis and revisit conditions, are in the archived M1 judgments at `legacy:docs/decisions/20261205-rules_root_and_role_rows.md#app-api-judgments`. No payload, route, client, gateway, workflow, compatibility, security, or process rule is authoritative here.
 
 ## Does Not Own
 
@@ -18,13 +18,13 @@ This guide does not own the semantic contracts, executable route facts, package 
 ## Owner And Generated Projection Index
 
 - Stable concepts and protocol or communication semantics: `docs/core/core-concepts.md`, `docs/core/protocol.md`, `docs/core/communication.md`
-- Accepted implementation-facing contracts: the owning specification indexed under Specifications in `docs/INDEX.md`
+- Structured contracts and exact behavioral data: `docs/core/*.json`, the schema and protocol packages, contract tests, and Stories under `tests/stories/`
 - App API payload schemas: `packages/app-api-schemas/README.md`
 - NanoCore route registrations and behavior: `apps/nanocore/README.md`
 - Generated OpenAPI ownership and artifact workflow: `legacy:docs/specs/20260704-app_api_openapi_projection.md`, `apps/nanocore/openapi/README.md`
 - Typed Core Client projection: `packages/core-client/README.md`
 - Web consumer: `apps/web/README.md`
-- Change execution evidence: `docs/changes/`
+- Change execution evidence: evidence outside the repository, except append-only `docs/audits/` records and reviewed `release-notes/<tag>.md` inputs
 - Accepted channel design: [Remote MCP Interface](legacy:docs/specs/20261002-remote_mcp_interface.md) owns the user-facing agent endpoint over the same operations, not an App API consumer; [Agent Operator Skill](legacy:docs/specs/20260910-agent_operator_skill.md) owns the retained bundled administrator CLI as the administrator channel.
 
 ## Receiving Contract Owners

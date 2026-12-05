@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse as parseYaml } from 'yaml';
 import {
   applyStablePromotion,
   planStablePromotion,
@@ -20,9 +21,6 @@ import { createReleaseManifest } from '../scripts/release-record.mjs';
  * observation, so a refusal is attributable to the mutation.
  */
 
-const releasePromotion = JSON.parse(
-  readFileSync(new URL('../docs/core/release-promotion.json', import.meta.url), 'utf8')
-);
 const catalog = JSON.parse(
   readFileSync(new URL('../containers/images.json', import.meta.url), 'utf8')
 );
@@ -30,7 +28,33 @@ const releaseImageIds = catalog.images.filter((image) => image.release).map((ima
 const sha = 'a'.repeat(40);
 const otherSha = 'e'.repeat(40);
 const sourceRun = 7_100_042;
-const requiredJobs = releasePromotion.stablePromotion.requiredJobs;
+// Independent test oracle: enumerate display names from the workflow and release-image catalog,
+// not from the evidence fixture or the production module's computed array.
+const workflow = parseYaml(
+  readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+);
+const releaseImages = catalog.images.filter((image) => image.release === true);
+const appImages = releaseImages.filter((image) => image.kind === 'app');
+const workerImages = releaseImages.filter((image) => image.kind === 'worker');
+const publishName = (id) => workflow.jobs['publish-app-image'].name.replace('${{ matrix.id }}', id);
+const smokeName = (platform) =>
+  workflow.jobs['smoke-app-native'].name.replace('${{ matrix.platform }}', platform);
+const requiredJobs = [
+  ...appImages.map((image) => publishName(image.id)),
+  ...workerImages.map((image) => publishName(image.id)),
+  workflow.jobs['github-release'].name,
+  workflow.jobs['verify-release'].name,
+  ...appImages.flatMap((image) => image.platforms.map(smokeName)),
+];
+assert.deepEqual(requiredJobs, [
+  'Publish app image',
+  'Publish worker-common image',
+  'Publish worker-runtimes image',
+  'Publish GitHub Release',
+  'Verify published release',
+  'Smoke App native (linux/amd64)',
+  'Smoke App native (linux/arm64)',
+]);
 /** Every refusal in this module is prefixed with its owner name. */
 const refusal = /Release Management/u;
 const hex = (seed) => createHash('sha256').update(seed).digest('hex');
@@ -608,6 +632,14 @@ for (const [name, mutate] of [
     mutate(x);
     assert.throws(() => planStablePromotion(x), refusal);
   });
+
+for (const jobName of requiredJobs) {
+  test(`production stable plan refuses fixture missing required job ${jobName}`, () => {
+    const x = production();
+    x.source.jobs = x.source.jobs.filter((job) => job.name !== jobName);
+    assert.throws(() => planStablePromotion(x), refusal);
+  });
+}
 
 test('the bounded synthetic scratch rehearsal stays admitted without authorization', () => {
   const x = observation({

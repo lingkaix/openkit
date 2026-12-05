@@ -121,6 +121,27 @@ describe('story metadata parser', () => {
     );
   });
 
+  it('rejects an archived decision or change record as a contract', () => {
+    for (const contract of [
+      'legacy:docs/decisions/20261205-legacy_reset.md',
+      'legacy:docs/changes/202609092147350001-persistent_live_acceptance/plan.md',
+    ]) {
+      const story = parseStoryDocument(
+        validStory.replace(/^contracts: .+$/m, `contracts: ${contract}`),
+        'evidence-contract.story.md'
+      );
+      assert.throws(
+        () =>
+          validateStoryDocument(
+            story,
+            join(import.meta.dirname, '..'),
+            'evidence-contract.story.md'
+          ),
+        /canonical repository-relative owning document/
+      );
+    }
+  });
+
   it('accepts a body that uses only the normative sections', () => {
     const story = parseStoryDocument(validStory, 'valid.story.md');
 

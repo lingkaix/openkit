@@ -228,7 +228,7 @@ export function validateStoryDocument(story, repoRoot, sourceName) {
   const realRepoRoot = realpathSync(repoRoot);
 
   for (const contractPath of parseStoryContracts(story.metadata, sourceName)) {
-    if (/^legacy:docs\/(?:specs|changes|decisions)\/\S+\.md(?:#[^\s]+)?$/u.test(contractPath)) {
+    if (/^legacy:docs\/specs\/20\d{6}-[a-z0-9_]+\.md(?:#[^\s]+)?$/u.test(contractPath)) {
       continue;
     }
 

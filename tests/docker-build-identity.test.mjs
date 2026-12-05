@@ -164,7 +164,7 @@ function assertIdentity(argv, sourceCommit, releaseTag) {
 
 test('local image builds forward real Git or explicit candidate identity without changing test-env', async (t) => {
   const f = fixture(t);
-  // Worker image owner: 20260721-worker_execution_environment_images.md, immutable build identity.
+  // Worker image owner: legacy:docs/specs/20260721-worker_execution_environment_images.md, immutable build identity.
   for (const imageId of identityImageIds) {
     await t.test(`${imageId}: clean local source is known and untagged`, () => {
       assert.equal(f.git('status', '--porcelain'), '');

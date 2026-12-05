@@ -509,7 +509,7 @@ describe('internal direct User and Server Notebook publication', () => {
       'source:ks_00000000-0000-7000-8000-000000000001',
     ]);
     // The Source pointer/reference owners admit an empty Notebook, but not an unregistered identity.
-    // See 20261018-file_storage_and_knowledge_packages.md and 20260909-personal_memory_and_knowledge_learning.md.
+    // See legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md and legacy:docs/specs/20260909-personal_memory_and_knowledge_learning.md.
     await expect(
       publishScopedNotebook(f.user, {
         ...request,

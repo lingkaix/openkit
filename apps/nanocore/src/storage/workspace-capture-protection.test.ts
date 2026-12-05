@@ -17,7 +17,7 @@ import {
 } from './workspace-capture-protection.js';
 
 // DX5 T1–T6: lane-d-dx5-plan.md, with the coordinator's three-state/scope rulings.
-// Owner: 20261019-durable_execution_and_control_store.md, "Snapshot Cut And Capture Protection".
+// Owner: legacy:docs/specs/20261019-durable_execution_and_control_store.md, "Snapshot Cut And Capture Protection".
 // These checks cover retained lifecycle decisions, not snapshot closure or GC/Notebook exclusion.
 const workspaceId = testEntityId('ws', 'dx5-workspace');
 const otherWorkspaceId = testEntityId('ws', 'dx5-other-workspace');
