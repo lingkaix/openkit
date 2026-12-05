@@ -48,3 +48,5 @@ Audit admission depends on successful Core migrations, not on boot-start Audit s
 Real source-process retirement fixtures use the invocation-private, freshly compiled native Worker from global setup. The source entry, real native owner, exclusion assertions and original startup/shutdown bounds remain unchanged.
 
 Readiness uses the existing OperationError constructor directly from operation-error-core. Its scope refusal does not load the native Worker transport through error projection.
+
+Boot reaps terminal Workspace roots from the retained lifecycle row before scoped writable opens. Archived and restoring Workspace databases use the selected generation for read-only validation. Boot skips their ordinary writer migration and recovery. The Workspace owner resolves an interrupted restore against the intact predecessor.

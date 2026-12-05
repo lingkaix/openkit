@@ -249,7 +249,7 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    description: 'Delete the Workspace or resume the exact recorded deletion request.',
+    description: 'Delete an Archived Workspace or finish reaping its exact retired generation.',
     inputSchema: DeleteWorkspaceRequestSchema.safeExtend({ workspaceId: WorkspaceIdSchema }),
     outputSchema: WorkspaceDeletionResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],

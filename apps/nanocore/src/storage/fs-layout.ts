@@ -9,14 +9,12 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 import {
   isRegisteredRequiredFeature,
   parseRecordEnvelope,
   REQUIRED_FEATURE_REGISTRY,
   type RequiredFeatureId,
 } from '@openkit/config-schema';
-
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -30,11 +28,11 @@ import {
   readLayoutDirectory,
   syncCanonicalDirectory,
 } from '@openkit/storage';
-
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
+import { readWorkspaceLifecycleAtRoot } from './db.js';
 
 /** A supported foreign record owner violates the shared boundary, not only local record semantics. */
 export class WorkOwnershipViolationError extends Error {
@@ -475,7 +473,44 @@ export function userDbPath(root: string, userId: string): string {
  * @returns Absolute path to the workspace-owned SQLite file.
  */
 export function workspaceDbPath(root: string, workspaceId: string): string {
-  return join(resolveDataRootPath(root, 'workspaces', workspaceId, 'db'), 'workspace.sqlite');
+  const workspaceRoot = resolveDataRootPath(root, 'workspaces', workspaceId);
+  const selected = readWorkspaceLifecycleAtRoot(root, workspaceId);
+  if (selected?.generation === null) throw new Error('Workspace has no published database.');
+  return workspaceGenerationPath(workspaceRoot, workspaceId, selected?.generation ?? 1);
+}
+
+/** Resolves a scoped reader's published generation or its portable image in an isolated tree. */
+export function workspaceFileDbPath(workspaceRoot: string, workspaceId: string): string {
+  const dataRoot = dirname(dirname(workspaceRoot));
+  const selected =
+    workspaceRoot === join(dataRoot, 'workspaces', workspaceId)
+      ? readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)
+      : undefined;
+  if (selected?.generation === null) throw new Error('Workspace has no published database.');
+  if (selected) return workspaceGenerationPath(workspaceRoot, workspaceId, selected.generation);
+  return join(workspaceRoot, 'db', 'workspace.sqlite');
+}
+
+/** Names a fresh generation inside the exact Workspace database directory. */
+export function workspaceGenerationPath(
+  workspaceRoot: string,
+  workspaceId: string,
+  generation: number
+) {
+  if (!Number.isSafeInteger(generation) || generation < 1)
+    throw new Error('Workspace database generation is invalid.');
+  return join(workspaceRoot, 'db', `ws_${workspaceId}.gen_${generation}.sqlite`);
+}
+
+/** Identifies the exact unpublished restore stage outside serving Workspace discovery. */
+export function workspaceRestoreStagePath(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+) {
+  if (!isEntityId('ws', workspaceId) || !Number.isSafeInteger(generation) || generation < 1)
+    throw new Error('Workspace restore generation is invalid.');
+  return `${resolve(dataRoot)}.workspace-restore-${workspaceId}.${generation}`;
 }
 
 /**
@@ -606,6 +641,14 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
     ) {
       throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
     }
+
+    const generation = /(?:^|\/)ws_(ws_[^/]+)\.gen_([1-9]\d*)\.sqlite$/.exec(reportPath);
+    if (
+      generation &&
+      reportPath !==
+        `workspaces/${generation[1]}/db/ws_${generation[1]}.gen_${generation[2]}.sqlite`
+    )
+      throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
 
     if (
       path.endsWith(`${sep}workspace.sqlite`) &&

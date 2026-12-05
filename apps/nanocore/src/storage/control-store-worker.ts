@@ -5657,7 +5657,15 @@ function maintainDatabase(
             operation: 'close',
           });
       } else if (owner.poisoned) reply(failure(request.id, 'unavailable'));
-      else if (request.operation === 'checkpoint')
+      else if (request.operation === 'checkpoint') {
+        if (request.truncate) {
+          if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
+          const [result] = owner.sqlite.pragma('wal_checkpoint(TRUNCATE)') as [{ busy: number }];
+          if (result.busy) {
+            reply(failure(request.id, 'busy'));
+            return;
+          }
+        }
         reply({
           version: CONTROL_WORKER_VERSION,
           id: request.id,
@@ -5665,7 +5673,7 @@ function maintainDatabase(
           operation: 'checkpoint',
           pressure: owner.writer.checkpoint(),
         });
-      else
+      } else
         reply({
           version: CONTROL_WORKER_VERSION,
           id: request.id,

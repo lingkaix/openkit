@@ -869,13 +869,23 @@ export function insertInitialWorkspaceRegistry(
   now: string
 ): void {
   requireOuterTransaction(core);
-  core.sqlite
+  const inserted = core.sqlite
     .prepare(
-      `INSERT INTO workspace_registry (workspace_id,owner_user_id,status,revision,created_at,updated_at)
-       VALUES (?,?,'active',1,?,?)
+      `INSERT INTO workspace_registry
+       (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', 'restoring', NULL, 1, ?, ?)
        ON CONFLICT(workspace_id) DO NOTHING`
     )
     .run(workspaceId, ownerUserId, now, now);
+  if (!inserted.changes) return;
+  // The first owner tuple publishes the already durable staged Workspace and the W1 selector together.
+  const published = core.sqlite
+    .prepare(
+      `UPDATE workspace_registry SET lifecycle_state = 'active', active_db_generation = 1
+       WHERE workspace_id = ? AND owner_user_id = ? AND lifecycle_state = 'restoring' AND active_db_generation IS NULL`
+    )
+    .run(workspaceId, ownerUserId);
+  if (published.changes !== 1) throw new Error('Fresh Workspace publication was contradicted.');
 }
 
 /** Seeds initial membership on the original Core transaction without reviving an existing row. */
@@ -1236,7 +1246,7 @@ export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
     .prepare(
       `SELECT workspace_id
        FROM workspace_registry
-       WHERE status = 'active'
+       WHERE status = 'active' AND lifecycle_state <> 'deleted'
        ORDER BY workspace_id`
     )
     .all() as Array<{ workspace_id: string }>;
@@ -1263,6 +1273,7 @@ export function listActiveWorkspaceIdsForActor(coreDb: CoreDb, userId: string): 
          ON member.workspace_id = registry.workspace_id
         AND member.user_id = actor_user.id
        WHERE registry.status = 'active'
+         AND registry.lifecycle_state <> 'deleted'
          AND member.status = 'active'
        ORDER BY registry.workspace_id`
     )

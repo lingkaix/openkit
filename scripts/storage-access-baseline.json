@@ -23,8 +23,6 @@
     "apps/nanocore/src/auth/nanohost-transport-sink.ts\tfs:writeFileSync\tdfc7efe1baa08a59d86786e51154836ac3e8befd1bda00c7452229d4f7ebc7e0": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:unlinkSync\te1b0b731614d02c34f67fbd0ca5e07bf1b5d794fd9012f98c60cb9e01c1c6561": 1,
     "apps/nanocore/src/bootstrap/lock.ts\tfs:writeFileSync\tc54fd32f24d2187855922eb07b30b9cbe47c9d939fdec7770c630073788ca45e": 1,
-    "apps/nanocore/src/bootstrap/workspace-recovery.ts\tsqlite\t45e758a28ee073cb13955d0fc739892a81ac1b0a2f06580528f7fb2cebd9a252": 1,
-    "apps/nanocore/src/bootstrap/workspace-recovery.ts\tsqlite\t586462bf03f76adbcb152885147b745f702a18063ff66ff9c1a036e2732c1e9a": 1,
     "apps/nanocore/src/context/worker-context-package.ts\tfs:rmSync\t09fddd394e85c7c13a2a84382ed22cb9e316259f05e1a809e156208df2760c5b": 1,
     "apps/nanocore/src/evidence-bundles.ts\tfs:rmSync\td96250c2d2de79b745fc0dc811f7fd00321e6b83afa5c154bd5fd80a92ccaef1": 1,
     "apps/nanocore/src/generative-kernel/commands.ts\tfs:mkdirSync\t43cde3c3ff54ff6c6d09faedf23f810c85aa0025c869fd0115c6e47f9065ed68": 1,
@@ -123,7 +121,6 @@
     "apps/nanocore/src/storage/workspace-backup.ts\tfs:writeFileSync\t4a4316522c34db229332044ab3149421ead789c648873b4fda56618ee76c51b2": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\tfs:writeFileSync\t5e8ccea31ee3acb80bad572b068b184d0fb955261f362ecbfed4a88e0a5e0e31": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\tfs:writeSync\tc8e1653ddfa3a092bcf9538e86ce7173e8f203bf919d9d2777b5f85b838a6682": 1,
-    "apps/nanocore/src/storage/workspace-backup.ts\tsqlite\t0185aa2c369066ce7f4cd58ee5e269573e5cda8e2741801a1f3da26a9bd12583": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\tsqlite\t109d542f333a5b86b370e7054f484c8ccba77f2709061cb4cb7570233253a62b": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\tsqlite\t10b4d93d09b1d4c7b9eaeba5ff3c0171e500605e7778d1312e9afd3121aed3bc": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\tsqlite\t1f1893ae698eb84e5b8a74770f4d86134c50eba235af77bf0842744c247369e6": 1,
@@ -172,12 +169,6 @@
     "apps/nanocore/src/vault/vault-store-directory.ts\tfs:mkdirSync\t7034464652e872179195ed18cfa447f4c94818c99687093f68b57ac4a23d5995": 1,
     "apps/nanocore/src/vault/vault-store-directory.ts\tfs:mkdirSync\t8ce667fddf9d907e956e45c6d584ae84e9816f37b2688c24a71077ce870f5ec0": 1,
     "apps/nanocore/src/workspace-deletion-evidence.ts\tfs:rmSync\t8c9dceb21d6a3ad2bfcec031bb98ab6d4793337ba119a1cdb16d505862bbf903": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:chmodSync\ta90b888cae7b69e5eb3b42573817d43a4c7477d1bf4d760ce443db3c4ac0a23f": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:fsyncSync\ta3df01265fe128e3b8feaa4e3806ba7ded1673ad332b89ae4ec8566ec60325ea": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:mkdirSync\tb330275c8d287989d9c63c4dd0b527c906ecf813d717ae90cb64d05486a73f39": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:renameSync\t0256c878362679be7f95a8db3ee7b15d4daace762d882c6b92029425fbaf7574": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:rmSync\t6135a3ab61474a5319980b113cf52253ce8f2d10c1ba8511bd01cd85900abe01": 1,
-    "apps/nanocore/src/workspace-deletion-operations.ts\tfs:rmSync\ta1abe98e118b3cf50f610b62783e5e7079fca7e1a435487062ffd1ec525dc3c0": 1,
     "apps/nanocore/src/workspace-deletion-request.ts\tfs:chmodSync\ta90b888cae7b69e5eb3b42573817d43a4c7477d1bf4d760ce443db3c4ac0a23f": 1,
     "apps/nanocore/src/workspace-deletion-request.ts\tfs:chmodSync\tee55d6cc02f48cca8d70f1b0d1a3f129a2673f4b318743e6eee6c967f56c6749": 1,
     "apps/nanocore/src/workspace-deletion-request.ts\tfs:chmodSync\tf9bcc2a434e1ed68730ed6f600a15daebfef8f21cd09e3d63db0fc806a9237f8": 1,
@@ -289,7 +280,7 @@
   "moduleDomains": {
     "artifacts": {
       "exports": 29,
-      "crossDirectoryImports": 62
+      "crossDirectoryImports": 61
     },
     "artifact-zip-snapshots": {
       "exports": 10,

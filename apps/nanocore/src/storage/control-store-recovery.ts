@@ -172,7 +172,7 @@ export async function prepareControlRecoveryCleanup(
   if (db.workspaceId !== input.workspaceId || db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
   // Keep the complete original file/history census inside the admitted native owner.
-  loadWorkspace(root, db.workspaceId);
+  loadWorkspace(root, db.workspaceId, db.sqlite.name);
   const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
   const threads = (
     db.sqlite.prepare('SELECT id FROM control_threads').pluck().all() as string[]
@@ -438,7 +438,10 @@ export async function prepareControlRecoveryHistory(
 ): Promise<PreparedControlRecoveryHistory> {
   if (db.workspaceId !== workspaceId || db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
-  const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId }, root);
+  const scope = {
+    ...nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId }, root),
+    path: db.sqlite.name,
+  };
   const { owner, contentMount: mount } = scope;
   const now = new Date().toISOString();
   const openTurn = db.sqlite
