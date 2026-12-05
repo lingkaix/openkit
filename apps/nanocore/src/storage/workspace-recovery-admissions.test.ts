@@ -91,26 +91,32 @@ beforeAll(async () => {
   applyMigrations(core);
   const targetOwner = ensureLocalUser(core);
   core.sqlite.close();
-  const result = await runWorkspaceRecoveryCli(
-    [
-      'move-in',
-      '--data-root',
-      target,
-      '--bundle-root',
-      bundle,
-      '--request-id',
-      requestId,
-      '--target-owner-id',
-      targetOwner,
-      '--member-map',
-      `${owner}=${targetOwner}`,
-    ],
-    () => {},
-    { releaseIdentityPath }
-  );
-  expect(result.disposition).toBe('imported');
+  // Exercise the actual admission owner up to the retained prepared intent.
+  await expect(
+    runWorkspaceRecoveryCli(
+      [
+        'move-in',
+        '--data-root',
+        target,
+        '--bundle-root',
+        bundle,
+        '--request-id',
+        requestId,
+        '--target-owner-id',
+        targetOwner,
+        '--member-map',
+        `${owner}=${targetOwner}`,
+      ],
+      () => {},
+      { releaseIdentityPath }
+    )
+  ).rejects.toMatchObject({
+    code: 'recovery-required',
+    message: expect.stringContaining('openkit-restore workspace abandon'),
+  });
   core = openCoreDb(target);
   const admitted = readRecoveryExecution(core, requestId)!;
+  expect(admitted.state).toBe('prepared');
   original = structuredClone(admitted.proof);
 }, 120_000);
 

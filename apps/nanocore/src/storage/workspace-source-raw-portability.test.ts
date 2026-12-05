@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 // Workspace transfer consumes actual canonical Sources, Git and managed Storage originals.
 import { createHash, randomUUID } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
@@ -26,7 +26,7 @@ import { disposeTestStore } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { openCoreDb, openWorkspaceDb, openWorkspaceDbAtRoot } from './db.js';
+import { openCoreDb, openWorkspaceDb, openWorkspaceDbAtRoot, openWorkspaceReadDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import {
@@ -540,7 +540,18 @@ describe('Source export explicit workspace root', () => {
 
     // A trusted snapshot has no DATA_ROOT/workspaces/<id> ancestry requirement.
     const detachedRoot = join(snapshot.root, 'snapshots', 'selected-workspace');
-    cpSync(snapshot.workspaceRoot, detachedRoot, { recursive: true });
+    cpSync(snapshot.workspaceRoot, detachedRoot, {
+      recursive: true,
+      filter: (source) => source !== join(snapshot.workspaceRoot, 'db'),
+    });
+    // Snapshot the selected database into the portable member, including committed WAL rows.
+    mkdirSync(join(detachedRoot, 'db'));
+    const selectedDb = openWorkspaceReadDb(snapshot.dataRoot, snapshot.captured.workspace.id);
+    try {
+      await selectedDb.sqlite.backup(join(detachedRoot, 'db', 'workspace.sqlite'));
+    } finally {
+      selectedDb.sqlite.close();
+    }
     const detachedDb = openWorkspaceDbAtRoot({
       dataRoot: snapshot.dataRoot,
       workspaceId: snapshot.captured.workspace.id,
