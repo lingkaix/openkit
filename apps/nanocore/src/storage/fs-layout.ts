@@ -32,7 +32,6 @@ import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/
 import { BootConfigError } from '../config/mode.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import { writeFileAtomic } from './canonical-write-capacity.js';
-import { readWorkspaceLifecycleAtRoot } from './db.js';
 
 /** A supported foreign record owner violates the shared boundary, not only local record semantics. */
 export class WorkOwnershipViolationError extends Error {
@@ -485,6 +484,20 @@ export function workspaceFileDbPath(workspaceRoot: string, workspaceId: string):
   return resolveWorkspaceDatabase(workspaceRoot, workspaceId, selectedRoot, true);
 }
 
+type WorkspaceGenerationReader = (
+  dataRoot: string,
+  workspaceId: string
+) => { readonly generation: number | null } | undefined;
+
+let readSelectedWorkspaceGeneration: WorkspaceGenerationReader | undefined;
+
+/** Binds the Core reader during database owner initialization. This stores no Workspace facts. */
+export function bindWorkspaceGenerationReader(read: WorkspaceGenerationReader): void {
+  if (readSelectedWorkspaceGeneration && readSelectedWorkspaceGeneration !== read)
+    throw new Error('Workspace generation reader already has an owner.');
+  readSelectedWorkspaceGeneration = read;
+}
+
 /** Interprets a missing registry only for private provisioning or an isolated portable image. */
 function resolveWorkspaceDatabase(
   workspaceRoot: string,
@@ -492,7 +505,9 @@ function resolveWorkspaceDatabase(
   dataRoot?: string,
   portable = false
 ): string {
-  const selected = dataRoot ? readWorkspaceLifecycleAtRoot(dataRoot, workspaceId) : undefined;
+  if (dataRoot && !readSelectedWorkspaceGeneration)
+    throw new Error('Workspace generation reader is unavailable.');
+  const selected = dataRoot ? readSelectedWorkspaceGeneration!(dataRoot, workspaceId) : undefined;
   if (selected?.generation === null) throw new Error('Workspace has no published database.');
   if (!selected && portable) return join(workspaceRoot, 'db', 'workspace.sqlite');
   return workspaceGenerationPath(workspaceRoot, workspaceId, selected?.generation ?? 1);

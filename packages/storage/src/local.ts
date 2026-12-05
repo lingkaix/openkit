@@ -936,6 +936,32 @@ export async function removeDurableFile(input: {
   }
 }
 
+/** Removes one identified file or empty directory through its original, pinned parent. */
+export async function removeIdentifiedCanonicalEntry(
+  entry: { readonly path: string; readonly directory: boolean; readonly identity: string },
+  expectedParent: string
+): Promise<void> {
+  const parent = dirname(resolve(entry.path));
+  const directory = await confined(parent, '', true);
+  try {
+    const parentStat = await directory.stat({ bigint: true });
+    if (`${parentStat.dev}:${parentStat.ino}` !== expectedParent)
+      refuse({ status: 'unavailable', reason: 'changed' });
+    const target = join(await descriptorPath(directory), basename(entry.path));
+    const child = await lstat(target, { bigint: true });
+    if (
+      `${child.dev}:${child.ino}` !== entry.identity ||
+      (entry.directory ? !child.isDirectory() : !child.isFile() || child.nlink !== 1n)
+    )
+      refuse({ status: 'unavailable', reason: 'changed' });
+    await verifyBinding(parent, '', expectedParent, true);
+    if (entry.directory) await rmdir(target);
+    else await unlink(target);
+  } finally {
+    await directory.close();
+  }
+}
+
 /** Existing caller-held metadata for one already-verified regular file. */
 interface VerifiedFileProof {
   readonly expectedIdentity: string;
