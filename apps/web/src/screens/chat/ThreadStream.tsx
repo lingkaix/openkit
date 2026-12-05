@@ -1293,11 +1293,21 @@ export function ThreadStream({
     };
     const placeOnce = (node: HTMLElement) => {
       if (skipped) return;
-      node.scrollIntoView({ block: 'center' });
       node.focus();
+      node.scrollIntoView({ block: 'center' });
       const active = document.activeElement;
       if (active === node || (active instanceof Node && node.contains(active))) {
         located.current = focusKey;
+        let framesRemaining = 8;
+        const settlePlacement = () => {
+          if (stopped || skipped || !node.isConnected) return;
+          const box = node.getBoundingClientRect();
+          if (box.top >= 0 && box.bottom <= window.innerHeight) return;
+          node.scrollIntoView({ block: 'center' });
+          framesRemaining -= 1;
+          if (framesRemaining > 0) requestAnimationFrame(settlePlacement);
+        };
+        requestAnimationFrame(settlePlacement);
         return;
       }
       if (placementHeld(node)) hold(node);
