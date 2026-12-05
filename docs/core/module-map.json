@@ -218,6 +218,8 @@
         "apps/nanocore/src/storage/control-store-checkpoints.ts",
         "apps/nanocore/src/storage/control-store-admission*.ts",
         "apps/nanocore/src/storage/control-store-recovery.ts",
+        "apps/nanocore/src/storage/admin-recovery-codecs.ts",
+        "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
         "apps/nanocore/src/storage/control-store-worker.ts",
         "apps/nanocore/src/storage/control-store-worker-client.ts",
         "apps/nanocore/src/storage/recurring-*.ts",
@@ -297,6 +299,18 @@
           "kind": "function",
           "path": "apps/nanocore/src/storage/control-store-products.ts",
           "line": 1826
+        },
+        {
+          "name": "NanoHostWorkerRecoveryState",
+          "kind": "class",
+          "path": "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
+          "line": 42
+        },
+        {
+          "name": "AdminRecoveryError",
+          "kind": "class",
+          "path": "apps/nanocore/src/storage/admin-recovery-codecs.ts",
+          "line": 15
         }
       ]
     },

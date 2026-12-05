@@ -46,7 +46,7 @@ export const AgentSessionSchema = z.object({
   id: AgentSessionIdSchema,
   agentId: AgentIdSchema,
   workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema.nullable(),
+  threadId: ThreadIdSchema,
   status: AgentSessionStatusSchema,
   message: z.string().min(1).nullable(),
   sandboxSummary: AgentSandboxSummarySchema.nullable().default(null),

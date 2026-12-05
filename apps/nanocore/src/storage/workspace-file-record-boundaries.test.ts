@@ -15,7 +15,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { ItemSchema, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type AgentSession,
+  AgentSessionSchema,
+  allocateEntityId,
+  ItemSchema,
+  PROTOCOL_VERSION,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
@@ -27,11 +34,15 @@ import { createTestStore } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from '../test-support/workspace-notebook-corruption.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { ensureLayout, workspaceDbPath } from './fs-layout.js';
 import { publishImmutableProductJson } from './immutable-content.js';
 import { applyMigrations } from './migrate.js';
+import { StoredAgentSessionV1Schema } from './retained-work-metadata-v1.js';
 import { nativeProductScope, parseCanonicalWorkspaceHistory } from './workspace-file-records.js';
 
 /**
@@ -338,6 +349,124 @@ function nativeRows(
 }
 
 describe('workspace file-record write and load boundaries', () => {
+  it('#633 requires exact AgentSession Thread lineage at Native publication and snapshot restore', async () => {
+    const { dataRoot, first, second } = await createBoundaryFixture();
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    const timestamp = first.turn.startedAt ?? new Date().toISOString();
+    const sessionFacts = {
+      agentId: 'agent_codex_host',
+      workspaceId: first.workspace.id,
+      status: 'created' as const,
+      message: null,
+      sandboxSummary: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      configVersion: null,
+      environmentPackageSnapshotId: null,
+      policySnapshotId: null,
+      sessionCompatibilityKey: null,
+      stale: false,
+      workspaceRoots: [],
+    };
+    const valid = { ...sessionFacts, id: allocateEntityId('as'), threadId: first.thread.id };
+    const scope = nativeProductScope(dataRoot, {
+      kind: 'workspace',
+      workspaceId: first.workspace.id,
+    });
+    const client = getControlStoreWorkerClient();
+    const database = `workspace:${scope.path}`;
+    await client.open({
+      database,
+      path: scope.path,
+      dataRoot,
+      create: false,
+      initialize: 'workspace',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    const publish = (record: Record<string, unknown>) =>
+      client.products(database, {
+        products: [{ kind: 'agent-session', expectedRevision: 0, record: writeRetainedV1(record) }],
+        entries: [],
+      });
+    await publish(valid);
+    expect(AgentSessionSchema.parse(valid).threadId).toBe(first.thread.id);
+    expect(StoredAgentSessionV1Schema.parse(writeRetainedV1(valid)).threadId).toBe(first.thread.id);
+
+    const snapshot = {
+      workspace: first.workspace,
+      threads: [first.thread],
+      turns: [first.turn],
+      knowledge: [],
+      itemRevisions: [],
+      artifacts: [],
+      turnEvents: [],
+      notebookInitialization: {
+        requestId: randomUUID(),
+        producer: { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' },
+        instructionReference: 'fixture:workspace-import-agent-session',
+      },
+    };
+    const restoreRoot = join(dataRoot, 'restore-valid');
+    await createTestStore({ dataRoot: restoreRoot }).importWorkspaceSnapshot({
+      ...snapshot,
+      agentSessions: [valid],
+    });
+    const restored = new FsStore({ dataRoot: restoreRoot });
+    expect(restored.getAgentSession(valid.id).threadId).toBe(first.thread.id);
+    expect(restored.getTurnById(first.turn.id).agentSessionId ?? null).toBeNull();
+
+    for (const { label, binding, invalidShape } of [
+      { label: 'null', binding: { threadId: null }, invalidShape: true },
+      { label: 'omitted', binding: {}, invalidShape: true },
+      { label: 'unknown', binding: { threadId: allocateEntityId('th') }, invalidShape: false },
+      { label: 'foreign', binding: { threadId: second.thread.id }, invalidShape: false },
+    ]) {
+      const bad = { ...sessionFacts, id: allocateEntityId('as'), ...binding };
+      expect.soft(AgentSessionSchema.safeParse(bad).success, label).toBe(!invalidShape);
+      expect
+        .soft(StoredAgentSessionV1Schema.safeParse(writeRetainedV1(bad)).success, label)
+        .toBe(!invalidShape);
+      await expect
+        .soft(publish(bad), `${label}: Native publication`)
+        .rejects.toMatchObject({ commit: 'not-committed' });
+      expect
+        .soft(nativeRows(dataRoot, first.workspace.id, 'control_agent_sessions', bad.id), label)
+        .toBe('[]');
+      const refusedRoot = join(dataRoot, `restore-${label}`);
+      const restore = createTestStore({ dataRoot: refusedRoot }).importWorkspaceSnapshot({
+        ...snapshot,
+        agentSessions: [bad as AgentSession],
+      });
+      if (invalidShape)
+        await expect.soft(restore, label).rejects.toMatchObject({
+          issues: expect.arrayContaining([expect.objectContaining({ path: ['threadId'] })]),
+        });
+      else await expect.soft(restore, label).rejects.toThrow('has invalid lineage');
+      expect(existsSync(join(refusedRoot, 'workspaces', first.workspace.id))).toBe(false);
+    }
+    await shutdownControlStoreWorkerClient();
+    const sqlite = new Database(scope.path, { fileMustExist: true });
+    try {
+      // The installed baseline must refuse null independently of the Native record decoder.
+      const clearThread = sqlite.transaction(() => {
+        sqlite
+          .prepare('UPDATE control_agent_sessions SET thread_id = NULL WHERE id = ?')
+          .run(valid.id);
+        throw new Error('Null Thread reached the end of the rollback-only SQL probe.');
+      });
+      expect
+        .soft(clearThread)
+        .toThrowError(expect.objectContaining({ code: 'SQLITE_CONSTRAINT_NOTNULL' }));
+    } finally {
+      sqlite.close();
+    }
+    expect(new FsStore({ dataRoot }).getAgentSession(valid.id).threadId).toBe(first.thread.id);
+  });
+
   // Fresh navigation and body-only normalization belong to notebook-initialization.test.ts, under the Notebook owner's Content, Revisions And History section.
   it('preserves the authored Git index during Thread writes without adopting materialized bytes', async () => {
     const f = await createNotebookBoundaryFixture();

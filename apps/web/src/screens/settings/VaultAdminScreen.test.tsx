@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -152,9 +152,15 @@ describe('Vault backend administration', () => {
         vi.mocked(client.operations['vault.unlock']).mockRejectedValueOnce(
           new ApiCallError(403, KEY)
         );
+        vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
+          new ApiCallError(403, KEY)
+        );
         await unlock();
       } else {
         vi.mocked(client.operations['vault.lock']).mockRejectedValueOnce(
+          new ApiCallError(403, POISON)
+        );
+        vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
           new ApiCallError(403, POISON)
         );
         await userEvent.click(screen.getByRole('button', { name: 'Lock' }));
@@ -168,6 +174,7 @@ describe('Vault backend administration', () => {
       expect(screen.queryByLabelText('Master key (base64)')).not.toBeInTheDocument();
       expect(client.operations['vault.unlock']).toHaveBeenCalledTimes(action === 'unlock' ? 1 : 0);
       expect(client.operations['vault.lock']).toHaveBeenCalledTimes(action === 'lock' ? 1 : 0);
+      expect(client.operations['vault.status']).toHaveBeenCalledTimes(3);
       expectSafeCaches(queryClient);
     }
   );
@@ -339,7 +346,8 @@ it('keeps retained Vault status marked with the original fetch time after failur
   await screen.findByText('Vault is locked.');
   const first = container.querySelector('time')?.getAttribute('dateTime');
   expect(first).toBeTruthy();
-  expect(screen.getByText('Fresh')).toBeInTheDocument();
+  const page = container;
+  expect(within(page).getByText('Fresh')).toBeInTheDocument();
 
   status.mockRejectedValueOnce(new ApiCallError(500, 'private'));
   await userEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
@@ -347,13 +355,13 @@ it('keeps retained Vault status marked with the original fetch time after failur
     await screen.findByText("Couldn't refresh Vault backend status.", { exact: false })
   ).toBeInTheDocument();
   expect(screen.getByText('Vault is locked.')).toBeInTheDocument();
-  expect(screen.getByText('Retained')).toBeInTheDocument();
+  expect(within(page).getByText('Retained')).toBeInTheDocument();
   expect(container.querySelector('time')?.getAttribute('dateTime')).toBe(first);
 
   status.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
   await userEvent.click(screen.getAllByRole('button', { name: 'Try again' })[0]!);
   expect(await screen.findByText('Access denied')).toBeInTheDocument();
   expect(screen.queryByText('Vault is locked.')).not.toBeInTheDocument();
-  expect(screen.queryByText('Retained')).not.toBeInTheDocument();
-  expect(screen.queryByText('Fresh')).not.toBeInTheDocument();
+  expect(within(page).queryByText('Retained')).not.toBeInTheDocument();
+  expect(within(page).queryByText('Fresh')).not.toBeInTheDocument();
 });

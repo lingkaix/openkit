@@ -569,6 +569,9 @@ jobs:
         run: |
           printf 'nproc='; nproc
           awk '/^(MemTotal|MemAvailable):/ { print }' /proc/meminfo
+      - name: Check convergence ratchet
+        if: steps.reuse.outputs.reused != 'true' && matrix.id == 'static'
+        run: node scripts/check-convergence-ratchet.mjs
       - name: Run one complete shard as the unprivileged image user
         if: steps.reuse.outputs.reused != 'true'
         env:

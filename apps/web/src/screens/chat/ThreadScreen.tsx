@@ -15,9 +15,11 @@ import {
   InlineAlert,
   Skeleton,
   StatusLight,
+  submitCurrentComposerDraft,
   TextField,
   ToggleButton,
 } from '../../primitives';
+import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
@@ -49,6 +51,7 @@ import { OwnerRunError } from './timeline/owner-error';
 import { useTimelineSheets } from './timeline/PhoneChrome';
 import { selectAgentProfile } from './timeline/profiles';
 import { SendFailure, SendPending } from './timeline/SendState';
+import { ShortcutToggleButton } from './timeline/shortcut-controls';
 import type { LensName } from './timeline/types';
 import { timelineReadAvailable, useTimelineWindow } from './timeline/use-timeline-window';
 import {
@@ -250,6 +253,12 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           ],
         }
       : undefined;
+  const submissionFailureKind =
+    submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
+  const newTurnHeld = useSteerController()?.live != null;
+  // Holds the unknown request across the pending Check. The mutation itself is pending
+  // then, so its error class cannot keep the freeze. A later unknown error restores it.
+  const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
   const cancelledRequestId =
     submission?.status === 'error' &&
     submission.variables?.draft.targetRef === 'internal-role:assistant' &&
@@ -339,6 +348,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       ? 'work'
       : readStoredLens()
   );
+  function chooseLens(choice: LensName) {
+    setLens(choice);
+    writeStoredLens(choice);
+    if (phone && choice === 'full') {
+      const turnId = dashboard.data?.turns.at(-1)?.id;
+      if (turnId) sheets.open('steps', turnId);
+    }
+  }
   const renameButtonRef = useRef<HTMLButtonElement>(null);
 
   const title = thread.data?.name ?? thread.data?.preview ?? (mode === 'task' ? 'Task' : 'Chat');
@@ -394,9 +411,25 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
             : undefined;
 
   async function submitConversation(draft: ComposerDraft) {
-    const result = send.mutateAsync({ workspaceId: workspaceId ?? '', threadId, draft });
-    navigate(location.pathname, { replace: true, state: { submissionRequestId: draft.requestId } });
-    await result;
+    const original = submission?.variables?.draft;
+    const unknownRetry =
+      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
+    const exactDraft = unknownRetry && original ? original : draft;
+    if (unknownRetry) setExactRetryRequestId(exactDraft.requestId);
+    const result = send.mutateAsync({
+      workspaceId: workspaceId ?? '',
+      threadId,
+      draft: exactDraft,
+    });
+    navigate(location.pathname, {
+      replace: true,
+      state: { submissionRequestId: exactDraft.requestId },
+    });
+    try {
+      await result;
+    } finally {
+      if (unknownRetry) setExactRetryRequestId(null);
+    }
   }
 
   if (workspaces.isError && !openingShell) {
@@ -538,24 +571,19 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               ) : null}
               <ActionGroup aria-label={timelineCopy.lensName} size="sm">
                 {(['work', 'full'] as const).map((choice) => (
-                  <ToggleButton
+                  <ShortcutToggleButton
                     key={choice}
                     size="sm"
                     aria-label={
                       choice === 'work' ? timelineCopy.lensWorkName : timelineCopy.lensFullName
                     }
                     isSelected={lens === choice}
-                    onPress={() => {
-                      setLens(choice);
-                      writeStoredLens(choice);
-                      if (phone && choice === 'full') {
-                        const turnId = dashboard.data?.turns.at(-1)?.id;
-                        if (turnId) sheets.open('steps', turnId);
-                      }
-                    }}
+                    aria-keyshortcuts="Control+Shift+4"
+                    data-timeline-lens-choice={choice}
+                    onPress={() => chooseLens(choice)}
                   >
                     {choice === 'work' ? timelineCopy.lensWork : timelineCopy.lensFull}
-                  </ToggleButton>
+                  </ShortcutToggleButton>
                 ))}
               </ActionGroup>
             </div>
@@ -680,6 +708,17 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       { replace: true }
                     );
                   }}
+                  onJumpToCatchUp={() => {
+                    const target = timelineJump({
+                      pathname: location.pathname,
+                      search: location.search,
+                      jump: { kind: 'catch-up' },
+                    });
+                    navigate(
+                      { pathname: target.pathname, search: target.search },
+                      { replace: true }
+                    );
+                  }}
                   onJumpToItem={(itemId) => {
                     const target = timelineJump({
                       pathname: location.pathname,
@@ -694,6 +733,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   emptyTitle={mode === 'task' ? 'This task has no activity yet' : 'No messages yet'}
                   panelHost={panelHost}
                   lens={lens}
+                  onLensChange={chooseLens}
                   mode={mode}
                   stopPending={interruptState?.status === 'pending'}
                   onOpen={(href) =>
@@ -761,10 +801,18 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     error={submission.error}
                     threadVisibility={thread.data?.visibility}
                     requestId={submission.variables?.draft.requestId}
-                    onRetry={() => {
-                      const draft = submission.variables?.draft;
-                      if (draft) void submitConversation(draft);
-                    }}
+                    onRetry={
+                      submissionFailureKind === 'unknown'
+                        ? () => {
+                            const draft = submission.variables?.draft;
+                            if (draft) void submitConversation(draft);
+                          }
+                        : newTurnHeld
+                          ? undefined
+                          : () => {
+                              submitCurrentComposerDraft();
+                            }
+                    }
                     onEdit={() => {
                       document
                         .querySelector<HTMLTextAreaElement>('textarea[name="message"], textarea')
@@ -811,6 +859,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       ?.reasoningEffort
                   }
                   cancelledRequestId={cancelledRequestId}
+                  frozenRequestId={
+                    submissionFailureKind === 'unknown'
+                      ? submission?.variables?.draft.requestId
+                      : (exactRetryRequestId ?? undefined)
+                  }
                   completedRequestId={
                     submission?.status === 'success'
                       ? submission.variables?.draft.requestId

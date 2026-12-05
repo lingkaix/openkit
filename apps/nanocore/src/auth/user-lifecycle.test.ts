@@ -1,12 +1,18 @@
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 import { describe, expect, it } from 'vitest';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   createOpenKitAccessTokenRecord,
+  type InsertOpenKitAccessTokenRecordInput,
   revokeOpenKitAccessTokenRecord,
   rotateOpenKitAccessTokenRecord,
 } from './access-token-store.js';
@@ -22,6 +28,47 @@ function insertUser(coreDb: ReturnType<typeof openCoreDb>): void {
       ) VALUES ('usr_00000000-0000-745a-abae-746e1401d9c4', 'Target', 'target@example.com', false, NULL, ?, ?, 'human', NULL)`
     )
     .run(now, now);
+}
+
+/** Issues the fixture's run-bound records through the existing token owner off Main. */
+async function insertRunTokens(
+  root: string,
+  tokens: readonly InsertOpenKitAccessTokenRecordInput[]
+): Promise<void> {
+  const worker = new Worker(
+    `
+      const { parentPort, workerData } = require('node:worker_threads');
+      import(workerData.loader).then(async ({ register }) => {
+        register();
+        const { openCoreDb } = await import(workerData.dbUrl);
+        const { insertOpenKitAccessTokenRecord } = await import(workerData.storeUrl);
+        const db = openCoreDb(workerData.root);
+        try {
+          db.sqlite.transaction(() => {
+            for (const token of workerData.tokens) insertOpenKitAccessTokenRecord(db, token);
+          })();
+        } finally {
+          db.sqlite.close();
+        }
+        parentPort.postMessage(null);
+      }).catch((error) => { process.nextTick(() => { throw error; }); });
+    `,
+    {
+      eval: true,
+      workerData: {
+        loader: pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href,
+        dbUrl: new URL('../storage/db.ts', import.meta.url).href,
+        storeUrl: new URL('./access-token-store.ts', import.meta.url).href,
+        root,
+        tokens,
+      },
+    }
+  );
+  try {
+    await once(worker, 'message');
+  } finally {
+    await worker.terminate();
+  }
 }
 
 describe('canonical user lifecycle', () => {
@@ -189,20 +236,38 @@ describe('canonical user lifecycle', () => {
       applyMigrations(coreDb);
       insertUser(coreDb);
       const userId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
-      const runA = createOpenKitAccessTokenRecord(coreDb, {
+      const runToken = (run: 'a' | 'b'): InsertOpenKitAccessTokenRecordInput => ({
+        tokenId: testEntityId('tok', `w7-run-${run}`),
+        tokenHash: `sha256:${run.repeat(64)}`,
         expiresAt: '2099-01-01T00:00:00.000Z',
-        now: new Date('2026-10-20T00:00:00.000Z'),
+        issuedAt: '2026-10-20T00:00:00.000Z',
         ownerUserId: userId,
         scope: 'workspace',
-        workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
+        workspaceIds: [],
+        issuerRef: { kind: 'user', id: userId },
+        runSubject: {
+          kind: 'automation',
+          id: testEntityId('auto', `w7-run-${run}`),
+          responsibleUserId: userId,
+          grants: [],
+          lineage: {
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            threadId: testEntityId('th', `w7-run-${run}`),
+            turnId: testEntityId('tu', `w7-run-${run}`),
+            agentSessionId: testEntityId('as', `w7-run-${run}`),
+            packageSnapshotId: `snapshot_w7_${run}`,
+          },
+          attemptId: `attempt_w7_${run}`,
+          planId: `plan_w7_${run}`,
+          grantId: `grant_w7_${run}`,
+          referenceId: `reference_w7_${run}`,
+          materialVersion: 1,
+          receiptId: `receipt_w7_${run}`,
+        },
       });
-      const runB = createOpenKitAccessTokenRecord(coreDb, {
-        expiresAt: '2099-01-01T00:00:00.000Z',
-        now: new Date('2026-10-20T00:00:00.000Z'),
-        ownerUserId: userId,
-        scope: 'workspace',
-        workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
-      });
+      const runA = runToken('a');
+      const runB = runToken('b');
+      await insertRunTokens(root, [runA, runB]);
       const standalone = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2099-01-01T00:00:00.000Z',
         now: new Date('2026-10-20T00:00:00.000Z'),
@@ -210,14 +275,6 @@ describe('canonical user lifecycle', () => {
         scope: 'server-admin',
         workspaceIds: [],
       });
-      // Bind runA and runB to distinct run attempts using the real run_subject_json selector.
-      coreDb.sqlite
-        .prepare('UPDATE openkit_access_tokens SET run_subject_json = ? WHERE token_id = ?')
-        .run(JSON.stringify({ attemptId: 'attempt_w7_a' }), runA.tokenId);
-      coreDb.sqlite
-        .prepare('UPDATE openkit_access_tokens SET run_subject_json = ? WHERE token_id = ?')
-        .run(JSON.stringify({ attemptId: 'attempt_w7_b' }), runB.tokenId);
-
       coreDb.sqlite.transaction(() => revokeRunBoundAccessTokensInDb(coreDb, 'attempt_w7_a'))();
 
       const afterRunRevoke = coreDb.sqlite

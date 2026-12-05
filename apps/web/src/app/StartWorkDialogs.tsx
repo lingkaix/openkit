@@ -23,6 +23,8 @@ import {
   useCreateThread,
   useSendTurn,
 } from '../screens/chat/data';
+import { timelineCopy } from '../screens/chat/timeline/copy';
+import { classifySendFailure } from '../screens/chat/timeline/degraded';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -151,6 +153,10 @@ export function NewTaskDialog({
   const [sandboxKey, setSandboxKey] = useState('fresh');
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [submissionHold, setSubmissionHold] = useState<{
+    kind: 'unknown' | 'accepted';
+    draft: ConversationDraft;
+  } | null>(null);
   const [handoff, setHandoff] = useState<ConversationDraft | null>(null);
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
   if (boundWorkspace !== workspaceId) {
@@ -165,6 +171,7 @@ export function NewTaskDialog({
     setSandboxKey('fresh');
     setError(null);
     setPending(false);
+    setSubmissionHold(null);
     setHandoff(null);
     setOwnOpen(false);
     requestId.current = null;
@@ -223,6 +230,8 @@ export function NewTaskDialog({
     const origin = workspaceId;
     setPending(true);
     setError(null);
+    setSubmissionHold(null);
+    let phase: 'command' | 'route' = 'command';
     try {
       let threadId = createdThreadId;
       if (!threadId) {
@@ -237,12 +246,14 @@ export function NewTaskDialog({
       }
       const response = await send.mutateAsync({ workspaceId: origin, threadId, draft });
       if (!stillHere(origin)) return;
+      phase = 'route';
       const listed = await client.operations['conversation.navigation']({
         workspaceId: response.receivingWorkspaceId,
       });
       if (!stillHere(origin)) return;
       const item = listed.items.find((row) => row.thread.id === response.receivingThreadId);
       if (!item) {
+        setSubmissionHold({ kind: 'accepted', draft });
         setError('The server did not classify that thread.');
         return;
       }
@@ -255,16 +266,28 @@ export function NewTaskDialog({
       navigate(threadPath(response.receivingWorkspaceId, response.receivingThreadId), {
         state: threadRouteState(item.activity),
       });
-    } catch {
+    } catch (error) {
       if (!stillHere(origin)) return;
-      setError("Couldn't start that task. Try again.");
+      if (phase === 'route') {
+        setSubmissionHold({ kind: 'accepted', draft });
+        setError("The task started, but OpenKit couldn't open it. Try again.");
+        return;
+      }
+      const unknown = classifySendFailure(error) === 'unknown';
+      setSubmissionHold(unknown ? { kind: 'unknown', draft } : null);
+      setError(unknown ? timelineCopy.sendUnknown : "Couldn't start that task. Try again.");
     } finally {
       if (stillHere(origin)) setPending(false);
     }
   }
 
   function start() {
-    if (!selected || pending || handoff) return;
+    if (pending || handoff) return;
+    if (submissionHold) {
+      void submitAdmitted(submissionHold.draft);
+      return;
+    }
+    if (!selected) return;
     const draft: ConversationDraft = {
       ...(files.length ? { files: [...files] } : {}),
       input: brief,
@@ -300,6 +323,7 @@ export function NewTaskDialog({
     void submitAdmitted(admitted);
   }
 
+  const draftLocked = pending || submissionHold !== null;
   const sandboxItems = [
     { id: 'fresh', label: 'Fresh' },
     ...environments.items.map((item) => ({
@@ -325,6 +349,7 @@ export function NewTaskDialog({
             id="new-task-brief"
             value={brief}
             onChange={(event) => setBrief(event.target.value)}
+            disabled={draftLocked}
             className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
           />
         </label>
@@ -339,7 +364,7 @@ export function NewTaskDialog({
             setLogicalModelId(key == null ? '' : String(key));
             setEffort('');
           }}
-          isDisabled={!selected}
+          isDisabled={!selected || draftLocked}
         />
         {effortLevels.length ? (
           <Picker
@@ -349,6 +374,7 @@ export function NewTaskDialog({
             onSelectionChange={(key) =>
               setEffort(key == null ? '' : (String(key) as ReasoningEffort))
             }
+            isDisabled={draftLocked}
           />
         ) : null}
         <Picker
@@ -356,6 +382,7 @@ export function NewTaskDialog({
           items={sandboxItems}
           selectedKey={sandboxKey}
           onSelectionChange={(key) => setSandboxKey(key == null ? 'fresh' : String(key))}
+          isDisabled={draftLocked}
         />
         {shared ? (
           <p>
@@ -369,9 +396,10 @@ export function NewTaskDialog({
           multiple
           className="sr-only"
           aria-label="Task files"
+          disabled={draftLocked}
           onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
         />
-        <ActionButton isQuiet onPress={() => fileInput.current?.click()}>
+        <ActionButton isQuiet isDisabled={draftLocked} onPress={() => fileInput.current?.click()}>
           Attach files
         </ActionButton>
         <details>
@@ -381,6 +409,7 @@ export function NewTaskDialog({
               <ToggleButton
                 isQuiet
                 isSelected={selected?.targetRef === fallback.targetRef}
+                isDisabled={draftLocked}
                 onPress={() => chooseTarget(fallback)}
               >
                 New Task worker
@@ -391,7 +420,7 @@ export function NewTaskDialog({
                 key={worker.targetRef}
                 isQuiet
                 isSelected={selected?.targetRef === worker.targetRef}
-                isDisabled={worker.availability !== 'available'}
+                isDisabled={draftLocked || worker.availability !== 'available'}
                 onPress={() => chooseTarget(worker)}
               >
                 {worker.label}
@@ -399,12 +428,28 @@ export function NewTaskDialog({
             ))}
           </div>
         </details>
-        {error ? <InlineAlert message={error} onRetry={() => void start()} /> : null}
+        {error ? (
+          <InlineAlert
+            message={error}
+            onRetry={submissionHold?.kind === 'unknown' ? undefined : () => void start()}
+            action={
+              submissionHold?.kind === 'unknown' ? (
+                <Button variant="secondary" size="sm" onPress={() => void start()}>
+                  Check
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
         <DialogFooter>
           <Button
             onPress={() => void start()}
             isDisabled={
-              pending || handoff !== null || !selected || (!brief.trim() && files.length === 0)
+              pending ||
+              submissionHold !== null ||
+              handoff !== null ||
+              !selected ||
+              (!brief.trim() && files.length === 0)
             }
           >
             Start Task

@@ -14,7 +14,6 @@ import {
   Dialog,
   EmptyState,
   InlineAlert,
-  isObservedAccessDenied,
   Modal,
   ObservedState,
   Picker,
@@ -495,8 +494,8 @@ export function GuidedSubscriptionSetup({
       retry: false,
     },
     {
+      scope: { kind: 'server' },
       staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
-      externalError: isObservedAccessDenied(setup.error) ? setup.error : null,
     }
   );
   const login = loginObservation.kind === 'observed' ? loginObservation.data : null;
@@ -1362,7 +1361,6 @@ export function LocalSmallLlmCard({
   disconnected: boolean;
   onChanged: () => void;
 }) {
-  const [actionError, setActionError] = useState<Error | null>(null);
   const status = useObservedQuery(
     {
       queryKey: [...settingsKeys.aiInterface, 'local-ai'],
@@ -1370,14 +1368,13 @@ export function LocalSmallLlmCard({
       retry: false,
     },
     {
+      scope: { kind: 'server' },
       staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
-      externalError: isObservedAccessDenied(actionError) ? actionError : null,
     }
   );
   const [accepted, setAccepted] = useState(false);
   const [modelId, setModelId] = useState<string>(LLM_MODELS[0].id);
   const refresh = () => {
-    setActionError(null);
     onChanged();
     void status.refetch();
   };
@@ -1388,12 +1385,10 @@ export function LocalSmallLlmCard({
         acceptLicense: true,
         modelId,
       }),
-    onError: setActionError,
     onSuccess: refresh,
   });
   const disable = useMutation({
     mutationFn: () => client.operations['local-ai.disable']({ backendId: 'llama-cpp' }),
-    onError: setActionError,
     onSuccess: refresh,
   });
   const llm =
@@ -1408,7 +1403,6 @@ export function LocalSmallLlmCard({
         : null;
   const busy = enable.isPending || disable.isPending;
   const retryStatus = () => {
-    setActionError(null);
     enable.reset();
     disable.reset();
     void status.refetch();
@@ -1588,7 +1582,6 @@ export function LocalSpeechCard({
   disconnected: boolean;
   onChanged: () => void;
 }) {
-  const [actionError, setActionError] = useState<Error | null>(null);
   const status = useObservedQuery(
     {
       queryKey: [...settingsKeys.aiInterface, 'local-ai'],
@@ -1596,13 +1589,12 @@ export function LocalSpeechCard({
       retry: false,
     },
     {
+      scope: { kind: 'server' },
       staleAfterMs: PROVIDER_READINESS_STALE_AFTER_MS,
-      externalError: isObservedAccessDenied(actionError) ? actionError : null,
     }
   );
   const [accepted, setAccepted] = useState(false);
   const refresh = () => {
-    setActionError(null);
     onChanged();
     void status.refetch();
   };
@@ -1612,12 +1604,10 @@ export function LocalSpeechCard({
         backendId: 'sherpa-onnx-asr',
         acceptLicense: true,
       }),
-    onError: setActionError,
     onSuccess: refresh,
   });
   const disable = useMutation({
     mutationFn: () => client.operations['local-ai.disable']({ backendId: 'sherpa-onnx-asr' }),
-    onError: setActionError,
     onSuccess: refresh,
   });
   const speech =
@@ -1632,7 +1622,6 @@ export function LocalSpeechCard({
         : null;
   const busy = enable.isPending || disable.isPending;
   const retryStatus = () => {
-    setActionError(null);
     enable.reset();
     disable.reset();
     void status.refetch();

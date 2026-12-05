@@ -40,11 +40,6 @@ import {
   ControlAccessTokenLifecycleSchema,
 } from '../auth/access-token-lifecycle-codecs.js';
 import {
-  ADMIN_RECOVERY_REQUIRED,
-  type ControlAdminRecoveryInput,
-  ControlAdminRecoveryInputSchema,
-} from '../auth/admin-recovery-codecs.js';
-import {
   type ControlBetterAuthInput,
   ControlBetterAuthInputSchema,
   type ControlBetterAuthResult,
@@ -129,6 +124,11 @@ import {
   ControlAccessTokenVerificationResultSchema,
   ControlAccessTokenVerificationSchema,
 } from './access-token-verification-codecs.js';
+import {
+  ADMIN_RECOVERY_REQUIRED,
+  type ControlAdminRecoveryInput,
+  ControlAdminRecoveryInputSchema,
+} from './admin-recovery-codecs.js';
 import {
   type ControlAutomationScanner,
   type ControlAutomationScannerResult,

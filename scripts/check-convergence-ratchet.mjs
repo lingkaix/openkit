@@ -29,6 +29,11 @@ const checkers = [
     script: 'scripts/check-truth-index.mjs',
     countKeys: ['duplicates', 'stale', 'orphans', 'conceptsWithoutTest'],
   },
+  {
+    id: 'test-governance',
+    script: 'scripts/validate-test-governance.mjs',
+    countKeys: ['nanoCoreRawSqlWrites'],
+  },
 ];
 
 function main() {
@@ -47,7 +52,7 @@ function main() {
 
   let predecessor = null;
   if (args.predecessor) {
-    predecessor = readBaseline(args.predecessor, args.predecessor);
+    predecessor = readBaseline(args.predecessor, args.predecessor, 'predecessor');
     if (predecessor.errors.length > 0) {
       for (const error of predecessor.errors) console.error(`convergence ratchet: ${error}`);
       return 1;
@@ -123,22 +128,36 @@ function parseArgs(argv) {
   return args;
 }
 
-function readBaseline(baselinePath, label = baselineRelativePath) {
+function readBaseline(baselinePath, label = baselineRelativePath, mode = 'candidate') {
   let value;
   try {
     value = JSON.parse(readFileSync(baselinePath, 'utf8'));
   } catch (error) {
     return { errors: [`cannot read or parse ${label}: ${error.message}`] };
   }
-  return { value, errors: validateBaseline(value) };
+  return { value, errors: validateBaseline(value, mode) };
 }
 
+/**
+ * A count key the candidate has and the predecessor lacks is a first introduction.
+ * The predecessor stays valid without it, and that allowance must equal the measured
+ * count. A key the predecessor has must remain on the candidate and must not rise.
+ */
 function predecessorIncreases(candidate, predecessor) {
   const failures = [];
   for (const checker of checkers) {
-    const candidateCounts = candidate.checkers[checker.id].counts;
-    const predecessorCounts = predecessor.checkers[checker.id].counts;
+    const predecessorEntry = predecessor.checkers[checker.id];
+    if (!predecessorEntry) continue;
+    const candidateCounts = candidate.checkers[checker.id]?.counts ?? {};
+    const predecessorCounts = predecessorEntry.counts;
     for (const key of checker.countKeys) {
+      if (!Object.hasOwn(predecessorCounts, key)) continue;
+      if (!Object.hasOwn(candidateCounts, key)) {
+        failures.push(
+          `${checker.id}.${key} is present in the predecessor and missing from the candidate`
+        );
+        continue;
+      }
       if (candidateCounts[key] > predecessorCounts[key]) {
         failures.push(
           `${checker.id}.${key} baseline ${candidateCounts[key]} is above predecessor ${predecessorCounts[key]}`
@@ -149,7 +168,7 @@ function predecessorIncreases(candidate, predecessor) {
   return failures;
 }
 
-function validateBaseline(value) {
+function validateBaseline(value, mode = 'candidate') {
   const errors = [];
   if (!isPlainObject(value)) return ['baseline must be an object'];
   rejectUnknownKeys(value, new Set(['schemaVersion', 'kind', 'checkers']), 'baseline', errors);
@@ -164,7 +183,7 @@ function validateBaseline(value) {
 
   const expectedIds = new Set(checkers.map((checker) => checker.id));
   for (const checker of checkers) {
-    if (!Object.hasOwn(value.checkers, checker.id)) {
+    if (!Object.hasOwn(value.checkers, checker.id) && mode === 'candidate') {
       errors.push(`baseline.checkers.${checker.id} is missing`);
     }
   }
@@ -173,10 +192,11 @@ function validateBaseline(value) {
   }
 
   for (const checker of checkers) {
+    if (!Object.hasOwn(value.checkers, checker.id)) continue;
     const entry = value.checkers[checker.id];
     const label = `baseline.checkers.${checker.id}`;
     if (!isPlainObject(entry)) {
-      if (Object.hasOwn(value.checkers, checker.id)) errors.push(`${label} must be an object`);
+      errors.push(`${label} must be an object`);
       continue;
     }
     rejectUnknownKeys(entry, new Set(['checkerCommit', 'counts']), label, errors);
@@ -188,8 +208,9 @@ function validateBaseline(value) {
       continue;
     }
     for (const key of checker.countKeys) {
-      if (!Object.hasOwn(entry.counts, key)) errors.push(`${label}.counts.${key} is missing`);
-      else if (!isNonNegativeInteger(entry.counts[key])) {
+      if (!Object.hasOwn(entry.counts, key)) {
+        if (mode === 'candidate') errors.push(`${label}.counts.${key} is missing`);
+      } else if (!isNonNegativeInteger(entry.counts[key])) {
         errors.push(`${label}.counts.${key} must be a nonnegative integer`);
       }
     }

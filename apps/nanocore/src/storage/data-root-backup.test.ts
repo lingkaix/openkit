@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   accessSync,
@@ -866,6 +867,47 @@ describe('data-root backup manifest', () => {
         input: { backupRoot, dataRoot, stagingRoot },
       };
     }
+
+    function tryFlock(runtimeDir: string) {
+      const attempt = spawnSync(
+        'flock',
+        ['--exclusive', '--nonblock', '--conflict-exit-code', '75', runtimeDir, 'true'],
+        { encoding: 'utf8', env: { PATH: process.env.PATH } }
+      );
+      if (attempt.error) throw attempt.error;
+      expect(attempt.stderr).toBe('');
+      return attempt.status;
+    }
+
+    it('excludes a competing process from the published root before the first parent sync', async () => {
+      const { input, previousRoot, targetParent } = restorePublicationFixture();
+      const publishedMarker = join(input.dataRoot, 'server', 'layout.json');
+      const publishedRuntime = join(input.dataRoot, 'server', 'runtime');
+      let observed: { predecessor: number | null; published: number | null } | undefined;
+      observeSyncPublication((path) => {
+        if (
+          path === targetParent &&
+          existsSync(publishedMarker) &&
+          existsSync(previousRoot) &&
+          !observed
+        ) {
+          mkdirSync(publishedRuntime, { recursive: true });
+          observed = {
+            predecessor: tryFlock(join(previousRoot, 'server', 'runtime')),
+            published: tryFlock(publishedRuntime),
+          };
+        }
+        return false;
+      });
+
+      const summary = await runDataRootRestoreCli(
+        ['--backup-root', input.backupRoot, '--data-root', input.dataRoot],
+        () => {}
+      );
+
+      expect(summary.restored).toBe(true);
+      expect(observed).toEqual({ predecessor: 75, published: 75 });
+    });
 
     it('completes round three stopped restore under a search-only ancestor', async () => {
       const { input, targetParent, relativeFile } = restorePublicationFixture();

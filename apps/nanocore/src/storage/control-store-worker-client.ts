@@ -138,10 +138,6 @@ import {
   type ControlReviewCommandResult,
 } from '../artifact-review-codecs.js';
 import {
-  AdminRecoveryError,
-  type ControlAdminRecoveryInput,
-} from '../auth/admin-recovery-codecs.js';
-import {
   BetterAuthNativeError,
   type ControlBetterAuthInput,
   type ControlBetterAuthResult,
@@ -169,7 +165,6 @@ import {
   type ControlAppWire,
 } from '../generative-kernel/native-command-codecs.js';
 import type { ControlGenerativePresentation } from '../generative-ui/native-publication-codecs.js';
-
 import { NotebookError } from '../knowledge/notebook.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
@@ -240,6 +235,7 @@ import type {
   ControlAccessTokenVerification,
   ControlAccessTokenVerificationResult,
 } from './access-token-verification-codecs.js';
+import { AdminRecoveryError, type ControlAdminRecoveryInput } from './admin-recovery-codecs.js';
 import { lightAppDbPath } from './app-db.js';
 import {
   FileAdmissionError,

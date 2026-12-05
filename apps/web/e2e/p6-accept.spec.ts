@@ -532,6 +532,24 @@ test('P6 keyboard paging keeps focus and reaches Needs you', async ({ page }) =>
   expect(f.faults).toEqual([]);
 });
 
+test('P6 timeline shortcuts move focus and open keyboard help', async ({ page }) => {
+  const f = await open(page, { needs: true });
+  await expect(page.getByRole('region', { name: 'Needs you', exact: true })).toBeVisible();
+  await page.keyboard.press('Control+Shift+1');
+  await expect(page.locator(`#timeline-item-${f.questionId}`)).toBeFocused();
+  await page.keyboard.press('Control+Shift+2');
+  const latestEntry = page.locator('[data-timeline-entry]').last();
+  await expect(latestEntry).toBeFocused();
+  await page.keyboard.press('Control+Shift+5');
+  const help = page.getByRole('dialog', { name: 'Timeline shortcuts', exact: true });
+  await expect(help).toBeVisible();
+  await expect(help).toContainText('Next decision');
+  await expect(help).toContainText('Ctrl+Shift+1');
+  await page.keyboard.press('Escape');
+  await expect(help).toBeHidden();
+  expect(f.faults).toEqual([]);
+});
+
 for (const theme of ['light', 'dark']) {
   test(`P6 computed voices and typography in ${theme}`, async ({ page }) => {
     await page.addInitScript(

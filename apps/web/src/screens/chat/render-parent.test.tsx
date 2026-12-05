@@ -65,11 +65,11 @@ it('isolates the disabled parent observer by changing only its existing quiet op
     observer.threadId = threadId;
     observer.quiet = quiet;
     render(
-      <CoreClientProvider client={createCoreClient({ baseUrl: '' })}>
-        <QueryClientProvider client={cache}>
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider client={createCoreClient({ baseUrl: '' })}>
           <Parent />
-        </QueryClientProvider>
-      </CoreClientProvider>
+        </CoreClientProvider>
+      </QueryClientProvider>
     );
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 5));

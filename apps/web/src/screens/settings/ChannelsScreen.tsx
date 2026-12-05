@@ -8,7 +8,6 @@ import {
   Card,
   EmptyState,
   InlineAlert,
-  isObservedAccessDenied,
   ObservedState,
   Page,
   PageHeader,
@@ -82,7 +81,6 @@ export function ChannelsScreen() {
   const queries = useQueryClient();
   const { failed: disconnected } = useConnection();
   const [challenge, setChallenge] = useState<{ challenge: string; expiresAt: number } | null>(null);
-  const [actionError, setActionError] = useState<Error | null>(null);
   const status = useObservedQuery(
     {
       queryKey: channelKey,
@@ -90,13 +88,12 @@ export function ChannelsScreen() {
       retry: false,
     },
     {
+      scope: { kind: 'user' },
       staleAfterMs: 5 * 60_000,
-      externalError: isObservedAccessDenied(actionError) ? actionError : null,
     }
   );
   const deliveries = useNotificationDeliveries();
   const clearActionDenial = () => {
-    setActionError(null);
     pair.reset();
     revoke.reset();
   };
@@ -108,9 +105,7 @@ export function ChannelsScreen() {
   const pair = useMutation({
     mutationKey: [...accountChannelsKey, 'pair'],
     mutationFn: () => client.operations['channel.discord.pair']({}),
-    onError: setActionError,
     onSuccess: (next) => {
-      setActionError(null);
       setChallenge(next);
     },
   });
@@ -126,9 +121,7 @@ export function ChannelsScreen() {
       if (!binding) throw new Error('Current pairing is unavailable.');
       return client.operations['credential.revoke']({ kind: 'discord-pairing', id: binding.id });
     },
-    onError: setActionError,
     onSuccess: () => {
-      setActionError(null);
       void queries.invalidateQueries({ queryKey: ['settings', 'access-tokens'] });
       setChallenge(null);
       pair.reset();

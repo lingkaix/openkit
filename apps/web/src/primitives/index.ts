@@ -34,6 +34,7 @@ export {
   type ComposerWorkerEnvironmentCheck,
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
+  submitCurrentComposerDraft,
 } from './Composer';
 export {
   Dialog,
@@ -114,7 +115,10 @@ export { type QueuedToast, Toast, type ToastProps, ToastProvider, toastQueue } f
 export { Tooltip, withTitle } from './Tooltip';
 export { TurnSeparator, type TurnSeparatorProps } from './TurnSeparator';
 export {
+  markObservedOwnersUnverified,
+  type ObservedCommandScope,
   type ObservedQuery,
+  type ObservedScope,
   useObservedQueries,
   useObservedQuery,
 } from './useObservedQuery';

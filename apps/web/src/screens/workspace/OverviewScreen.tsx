@@ -1,4 +1,4 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError, createRequestId, type WorkspaceRecord } from '@openkit/core-client';
 import { useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
@@ -22,9 +22,10 @@ import {
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 import { plainApprovalEffect } from '../chat/approval-effect';
 import {
+  presentConversationNavigation,
   threadPath,
   threadRouteState,
-  useConversationNavigation,
+  type useConversationNavigation,
   useThreadDashboard,
   useThreadDashboards,
 } from '../chat/data';
@@ -40,12 +41,15 @@ import {
   inlineAttentionActionLabel,
   isStaleAttentionDecision,
   openHrefForRow,
-  useCurrentWorkspaceId,
+  sortByWaitingTime,
   useDecideAttention,
-  useHumanAttention,
-  useWorkspaceDashboard,
+  useMemberWorkspaces,
+  useWorkspaceOverviewReads,
+  useWorkspaces,
   type WorkspaceDashboard,
+  type WorkspaceOverviewObservation,
   waitingLabel,
+  withoutDeniedReadData,
 } from './data';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
@@ -67,24 +71,135 @@ const ACTIVITY_LABEL: Record<ConversationItem['activity'], string> = {
 };
 
 /**
- * Needs you (WP-6, board 07) — decisions and ongoing Tasks and Goals.
+ * Needs you (WP-6, board 07) — decisions and ongoing Tasks and Goals across every
+ * Workspace the signed-in user belongs to.
  *
  * Leads with Needs-you attention, then every ongoing Task and Goal from viewer
- * conversation navigation. Approvals Allow or Deny inline; Goal and Workspace
- * review stay inspect-first. Honors §9.13: skeleton, "You're all caught up",
- * error+retry, and stale counts / disabled actions when disconnected.
+ * conversation navigation. `attention.list`, `conversation.navigation`, and
+ * `workspace.dashboard` each read one Workspace. The screen observes those existing
+ * reads for every member Workspace and merges only their rows.
+ * Approvals Allow or Deny inline; Goal and Workspace review stay inspect-first. Honors
+ * §9.13: skeleton, "You're all caught up", error+retry, and stale counts / disabled
+ * actions when disconnected.
  */
 export function OverviewScreen() {
-  const workspaceId = useCurrentWorkspaceId();
-  const attention = useHumanAttention(workspaceId);
-  const navigation = useConversationNavigation(workspaceId);
-  const workspaceDashboard = useWorkspaceDashboard(workspaceId);
-  const audience = useThreadAudience([workspaceId]);
+  const workspaceDiscovery = useWorkspaces();
+  const workspaces = useMemberWorkspaces();
+  // The decision mutation and this page stay mounted while member Workspaces arrive
+  // or leave. The observers live beside the page; the queue is derived while rendering.
   const decide = useDecideAttention();
   const { failed: disconnected } = useConnection();
+  const memberWorkspaces = workspaces ?? [];
+  const observed = useWorkspaceOverviewReads(memberWorkspaces);
+  const observedById = new Map(observed.map((item) => [item.workspaceId, item] as const));
+  const reads = memberWorkspaces.flatMap((workspace) => {
+    const current = observedById.get(workspace.id);
+    return current ? [overviewRead(workspace, current)] : [];
+  });
+  const waitingForObservers = memberWorkspaces.length > 0 && observed.length === 0;
 
-  const attentionRows = attention.data ?? [];
-  const conversations = navigation.data ?? [];
+  return (
+    <OverviewBody
+      workspaces={memberWorkspaces}
+      reads={reads}
+      discoveryPending={(workspaces === null && !workspaceDiscovery.isError) || waitingForObservers}
+      discoveryError={workspaceDiscovery.isError}
+      retryDiscovery={() => void workspaceDiscovery.refetch()}
+      decide={decide}
+      disconnected={disconnected}
+    />
+  );
+}
+
+type WorkspaceOverviewRead = {
+  workspace: WorkspaceRecord;
+  attention: ReturnType<typeof withoutDeniedReadData<WorkspaceOverviewObservation['attention']>>;
+  navigation: ReturnType<
+    typeof presentConversationNavigation<WorkspaceOverviewObservation['navigation']>
+  >;
+  workspaceDashboard: ReturnType<
+    typeof withoutDeniedReadData<WorkspaceOverviewObservation['dashboard']>
+  >;
+};
+
+/** Projects one observer snapshot through the same denied-read wrappers as the hooks. */
+function overviewRead(
+  workspace: WorkspaceRecord,
+  current: WorkspaceOverviewObservation
+): WorkspaceOverviewRead {
+  const attention = withoutDeniedReadData(current.attention);
+  const navigationQuery = withoutDeniedReadData(presentConversationNavigation(current.navigation));
+  const navigation =
+    navigationQuery.isError && isDeniedRead(navigationQuery.error)
+      ? { ...navigationQuery, hasNextPage: false }
+      : navigationQuery;
+  const workspaceDashboard = withoutDeniedReadData(current.dashboard);
+  return { workspace, attention, navigation, workspaceDashboard };
+}
+
+/** Compares text in descending code-unit order for ISO instants and durable identifiers. */
+function compareDescendingText(left: string, right: string): number {
+  if (left === right) return 0;
+  return left > right ? -1 : 1;
+}
+
+/**
+ * Applies the navigation contract's active-first, newest-first order across Workspaces.
+ * Exact ties inside one Workspace keep the server read's order, which already owns the
+ * Thread-id tie-break; only a cross-Workspace tie needs a local deterministic tie-break.
+ */
+function compareConversationActivity(left: ConversationItem, right: ConversationItem): number {
+  const leftWorkspace = left.thread.owner.kind === 'workspace' ? left.thread.owner.workspaceId : '';
+  const rightWorkspace =
+    right.thread.owner.kind === 'workspace' ? right.thread.owner.workspaceId : '';
+  return (
+    Number(right.state !== 'idle') - Number(left.state !== 'idle') ||
+    compareDescendingText(left.lastActivityAt, right.lastActivityAt) ||
+    (leftWorkspace === rightWorkspace
+      ? 0
+      : compareDescendingText(left.thread.id, right.thread.id) ||
+        compareDescendingText(leftWorkspace, rightWorkspace))
+  );
+}
+
+/** Keeps the existing single-Workspace failure copy and names the owner when several are shown. */
+function readErrorMessage(message: string, workspaceName: string, severalWorkspaces: boolean) {
+  return severalWorkspaces ? `${message} in ${workspaceName}.` : `${message}.`;
+}
+
+/** Merges the per-Workspace read projections while preserving each read's own retry lifecycle. */
+function OverviewBody({
+  workspaces,
+  reads,
+  discoveryPending,
+  discoveryError,
+  retryDiscovery,
+  decide,
+  disconnected,
+}: {
+  workspaces: readonly WorkspaceRecord[];
+  reads: readonly WorkspaceOverviewRead[];
+  discoveryPending: boolean;
+  discoveryError: boolean;
+  retryDiscovery: () => void;
+  decide: ReturnType<typeof useDecideAttention>;
+  disconnected: boolean;
+}) {
+  const severalWorkspaces = workspaces.length > 1;
+  const showWelcome =
+    !discoveryPending &&
+    !discoveryError &&
+    !workspaces.some((workspace) => workspace.kind !== 'personal');
+  const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const attentionReadByWorkspace = new Map(
+    reads.map((read) => [read.workspace.id, read.attention] as const)
+  );
+  const attentionRows = sortByWaitingTime(reads.flatMap((read) => read.attention.data ?? []));
+  const conversations = reads
+    .flatMap((read) => read.navigation.data ?? [])
+    .toSorted(compareConversationActivity);
+  const audience = useThreadAudience(attentionRows.map((row) => row.workspaceId));
+
   const work = conversations.filter((item) => item.activity === 'task' || item.activity === 'goal');
   const ongoing = work.filter((item) => item.state === 'working' || item.state === 'needs-you');
   const dashboardRows = work.filter(
@@ -166,11 +281,41 @@ export function OverviewScreen() {
     (item) => item.state === 'needs-you' && !attentionThreadIds.has(item.thread.id)
   );
   const conversationByThread = new Map(conversations.map((item) => [item.thread.id, item]));
-  const recentCompletions = workspaceDashboard.data?.recentCompletions ?? [];
+  const recentCompletions = reads
+    .flatMap((read) =>
+      (read.workspaceDashboard.data?.recentCompletions ?? []).map((completion) => ({
+        workspaceId: read.workspace.id,
+        completion,
+      }))
+    )
+    .toSorted(
+      (left, right) =>
+        compareDescendingText(left.completion.completedAt, right.completion.completedAt) ||
+        compareDescendingText(left.completion.threadId, right.completion.threadId) ||
+        compareDescendingText(left.completion.turnId, right.completion.turnId)
+    );
   const needsYouCount = attentionRows.length + extraNeedsYou.length;
-  const caughtUp = attention.isSuccess && navigation.isSuccess && needsYouCount === 0;
+  const attentionLoading = discoveryPending || reads.some((read) => read.attention.isLoading);
+  const navigationLoading = discoveryPending || reads.some((read) => read.navigation.isLoading);
+  const workspaceDashboardLoading =
+    discoveryPending || reads.some((read) => read.workspaceDashboard.isLoading);
+  const attentionErrors = reads.filter((read) => read.attention.isError);
+  const navigationErrors = reads.filter((read) => read.navigation.isError);
+  const workspaceDashboardErrors = reads.filter((read) => read.workspaceDashboard.isError);
+  const caughtUp =
+    !discoveryPending &&
+    !discoveryError &&
+    reads.every((read) => read.attention.isSuccess) &&
+    reads.every((read) => read.navigation.isSuccess) &&
+    needsYouCount === 0;
+  const showAttentionSkeleton =
+    attentionLoading && attentionRows.length === 0 && extraNeedsYou.length === 0;
 
-  const currentDecision = decide.variables?.row.workspaceId === workspaceId;
+  const decisionWorkspaceId = decide.variables?.row.workspaceId ?? null;
+  const decisionRead = reads.find((read) => read.workspace.id === decisionWorkspaceId);
+  const currentDecision = Boolean(
+    decisionWorkspaceId && workspaces.some((workspace) => workspace.id === decisionWorkspaceId)
+  );
   const accessDenied =
     decide.error instanceof ApiCallError && decide.error.code === 'workspace_access_denied';
 
@@ -178,8 +323,8 @@ export function OverviewScreen() {
     if (!currentDecision) return;
     if (isStaleAttentionDecision(decide.error)) {
       decide.reset();
-      void attention.refetch();
-      void navigation.refetch();
+      void decisionRead?.attention.refetch();
+      void decisionRead?.navigation.refetch();
       return;
     }
     if (decide.variables) {
@@ -194,6 +339,14 @@ export function OverviewScreen() {
         subtitle="Ongoing Tasks and Goals, and anything that needs a decision."
         actions={
           <span className="flex items-center gap-2">
+            {showWelcome ? (
+              <Link
+                to="/first-run"
+                className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                Welcome
+              </Link>
+            ) : null}
             <CountBadge count={needsYouCount} label="need you" />
             {disconnected ? <StatusLight tone="notice">Counts may be stale</StatusLight> : null}
           </span>
@@ -210,38 +363,50 @@ export function OverviewScreen() {
           />
         ) : null}
 
-        {!workspaceId || attention.isLoading ? (
-          <Skeleton lines={4} />
-        ) : attention.isError ? (
+        {discoveryError ? (
+          <InlineAlert message="Couldn't load workspaces." onRetry={retryDiscovery} />
+        ) : null}
+        {showAttentionSkeleton ? <Skeleton lines={4} /> : null}
+        {attentionErrors.map((read) => (
           <InlineAlert
-            message="Couldn't load what needs you."
-            onRetry={() => void attention.refetch()}
+            key={read.workspace.id}
+            message={readErrorMessage(
+              "Couldn't load what needs you",
+              read.workspace.name,
+              severalWorkspaces
+            )}
+            onRetry={() => void read.attention.refetch()}
           />
-        ) : caughtUp ? (
+        ))}
+        {!showAttentionSkeleton && caughtUp ? (
           <EmptyState
             icon="home"
             title="You're all caught up"
             hint="When something needs a decision, it will show up here."
           />
-        ) : needsYouCount > 0 ? (
+        ) : null}
+        {needsYouCount > 0 ? (
           <Card className="p-0 px-4">
             {attentionRows.map((row) => (
               <AttentionListRow
-                key={row.id}
+                key={`${row.workspaceId}:${row.id}`}
                 row={row}
+                workspaceLabel={
+                  severalWorkspaces ? workspaceById.get(row.workspaceId)?.name : undefined
+                }
                 audience={audience}
                 conversation={
                   conversationByThread.get(
                     row.threadId ?? ('threadId' in row.source ? (row.source.threadId ?? '') : '')
                   ) ?? null
                 }
-                disabled={
+                disabled={Boolean(
                   disconnected ||
-                  (currentDecision &&
-                    (decide.isPending ||
-                      (decide.isError && decide.variables?.row.id === row.id))) ||
-                  attention.isFetching
-                }
+                    (currentDecision &&
+                      (decide.isPending ||
+                        (decide.isError && decide.variables?.row.id === row.id))) ||
+                    attentionReadByWorkspace.get(row.workspaceId)?.isFetching
+                )}
                 onDecide={(action) => decide.mutate({ row, action, requestId: createRequestId() })}
               />
             ))}
@@ -249,6 +414,11 @@ export function OverviewScreen() {
               <ConversationWorkRow
                 key={item.thread.id}
                 item={item}
+                workspaceLabel={
+                  severalWorkspaces && item.thread.owner.kind === 'workspace'
+                    ? workspaceById.get(item.thread.owner.workspaceId)?.name
+                    : undefined
+                }
                 read={readByThread.get(item.thread.id)}
               />
             ))}
@@ -256,17 +426,22 @@ export function OverviewScreen() {
         ) : null}
       </section>
 
-      {navigation.isLoading || navigation.isError || inProgress.length > 0 ? (
+      {navigationLoading || navigationErrors.length > 0 || inProgress.length > 0 ? (
         <section className="flex flex-col gap-2">
           <Eyebrow>In progress</Eyebrow>
-          {!workspaceId || navigation.isLoading ? (
-            <Skeleton lines={4} />
-          ) : navigation.isError ? (
+          {navigationLoading && inProgress.length === 0 ? <Skeleton lines={4} /> : null}
+          {navigationErrors.map((read) => (
             <InlineAlert
-              message="Couldn't load ongoing work."
-              onRetry={() => void navigation.refetch()}
+              key={read.workspace.id}
+              message={readErrorMessage(
+                "Couldn't load ongoing work",
+                read.workspace.name,
+                severalWorkspaces
+              )}
+              onRetry={() => void read.navigation.refetch()}
             />
-          ) : (
+          ))}
+          {inProgress.length > 0 ? (
             <>
               {statusReadUnavailable ? (
                 <InlineAlert message="Couldn't load task status." onRetry={retryStatusReads} />
@@ -276,43 +451,63 @@ export function OverviewScreen() {
                   <ConversationWorkRow
                     key={item.thread.id}
                     item={item}
+                    workspaceLabel={
+                      severalWorkspaces && item.thread.owner.kind === 'workspace'
+                        ? workspaceById.get(item.thread.owner.workspaceId)?.name
+                        : undefined
+                    }
                     read={readByThread.get(item.thread.id)}
                   />
                 ))}
               </Card>
             </>
-          )}
+          ) : null}
         </section>
       ) : null}
 
-      {!workspaceId ||
-      workspaceDashboard.isLoading ||
-      workspaceDashboard.isError ||
+      {workspaceDashboardLoading ||
+      workspaceDashboardErrors.length > 0 ||
       recentCompletions.length > 0 ? (
         <section className="flex flex-col gap-2">
           <Eyebrow>Finished recently</Eyebrow>
-          {!workspaceId || workspaceDashboard.isLoading ? (
+          {workspaceDashboardLoading && recentCompletions.length === 0 ? (
             <Skeleton lines={2} />
-          ) : workspaceDashboard.isError ? (
+          ) : null}
+          {workspaceDashboardErrors.map((read) => (
             <InlineAlert
-              message="Couldn't load finished work."
-              onRetry={() => void workspaceDashboard.refetch()}
+              key={read.workspace.id}
+              message={readErrorMessage(
+                "Couldn't load finished work",
+                read.workspace.name,
+                severalWorkspaces
+              )}
+              onRetry={() => void read.workspaceDashboard.refetch()}
             />
-          ) : (
+          ))}
+          {recentCompletions.length > 0 ? (
             <Card className="p-0 px-4">
-              {recentCompletions.map((completion) => (
+              {recentCompletions.map(({ workspaceId, completion }) => (
                 <CompletionRow
-                  key={`${completion.threadId}:${completion.turnId}`}
+                  key={`${workspaceId}:${completion.threadId}:${completion.turnId}`}
                   workspaceId={workspaceId}
+                  workspaceLabel={
+                    severalWorkspaces ? workspaceById.get(workspaceId)?.name : undefined
+                  }
                   completion={completion}
                   conversation={conversationByThread.get(completion.threadId) ?? null}
                 />
               ))}
             </Card>
-          )}
+          ) : null}
         </section>
       ) : null}
-      <ConversationLoadMore navigation={navigation} />
+      {reads.map((read) => (
+        <ConversationLoadMore
+          key={read.workspace.id}
+          navigation={read.navigation}
+          label={severalWorkspaces ? `Load more in ${read.workspace.name}` : undefined}
+        />
+      ))}
     </Page>
   );
 }
@@ -329,12 +524,14 @@ function attentionThread(row: AttentionRow): { threadId: string | null; turnId: 
 
 function AttentionListRow({
   row,
+  workspaceLabel,
   conversation,
   audience,
   disabled,
   onDecide,
 }: {
   row: AttentionRow;
+  workspaceLabel?: string;
   conversation: ConversationItem | null;
   audience: ReturnType<typeof useThreadAudience>;
   disabled: boolean;
@@ -374,6 +571,14 @@ function AttentionListRow({
     openHref &&
     (decidable.length === 0 || row.actions.some((action) => action.kind === 'open_thread'));
   const activity = conversation?.activity;
+  const detail = [
+    workspaceLabel,
+    conversation ? (conversation.thread.name ?? 'Untitled conversation') : null,
+    waitingLabel(row.createdAt),
+    row.summary,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ');
 
   return (
     <ListRow className="flex-wrap items-start sm:items-center">
@@ -386,11 +591,7 @@ function AttentionListRow({
           turnId={attentionThread(row).turnId}
           audience={audience.sourceFor(attentionThread(row).threadId)}
         />
-        <p className="mt-0.5 text-xs text-fg-muted">
-          {conversation ? `${conversation.thread.name ?? 'Untitled conversation'} · ` : ''}
-          {waitingLabel(row.createdAt)}
-          {row.summary ? ` · ${row.summary}` : ''}
-        </p>
+        <p className="mt-0.5 text-xs text-fg-muted">{detail}</p>
         {approval &&
           (plainEffect && !effectOversized ? (
             <section aria-label="Complete exact effect">
@@ -448,16 +649,20 @@ function AttentionListRow({
 /** Displays one completed Turn from the Workspace dashboard's bounded recent-completion projection. */
 function CompletionRow({
   workspaceId,
+  workspaceLabel,
   completion,
   conversation,
 }: {
   workspaceId: string;
+  workspaceLabel?: string;
   completion: WorkspaceCompletion;
   conversation: ConversationItem | null;
 }) {
   const href = threadPath(workspaceId, completion.threadId);
   const activity = conversation?.activity;
-  const detail = [completionLabel(completion.completedAt)];
+  const detail = workspaceLabel
+    ? [workspaceLabel, completionLabel(completion.completedAt)]
+    : [completionLabel(completion.completedAt)];
   if (completion.artifactCount > 0) {
     detail.push(`${completion.artifactCount} artifact${completion.artifactCount === 1 ? '' : 's'}`);
   }
@@ -490,9 +695,11 @@ function CompletionRow({
 /** Displays one current Task or Goal with its mode-specific destination. */
 function ConversationWorkRow({
   item,
+  workspaceLabel,
   read,
 }: {
   item: ConversationItem;
+  workspaceLabel?: string;
   read?: ThreadDashboardRead;
 }) {
   const threadWorkspaceId =
@@ -510,8 +717,9 @@ function ConversationWorkRow({
           {title}
         </h3>
         <p className="mt-0.5 text-xs text-fg-muted">
-          {ACTIVITY_LABEL[item.activity]} · {status.label}
-          {status.detail ? ` · ${status.detail}` : ''}
+          {[workspaceLabel, ACTIVITY_LABEL[item.activity], status.label, status.detail]
+            .filter((part): part is string => Boolean(part))
+            .join(' · ')}
         </p>
       </div>
       <StatusLight tone={status.tone}>{status.label}</StatusLight>

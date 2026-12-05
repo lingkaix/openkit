@@ -7,10 +7,9 @@ import { accountGeneration } from '../../account/generation';
 import { openHrefForRow } from '../../workspace/data';
 import { timelineCopy } from './copy';
 import {
+  activateNeedsYouRow,
   focusGoalCard,
-  focusTimelineItem,
   type NeedsYouRow,
-  needsYouActivation,
   needsYouSummary,
   orderNeedsYou,
   scopeNeedsYou,
@@ -104,19 +103,7 @@ export function NeedsYouBar({
 
   function activate(row: NeedsYouRow) {
     if (resolveAnchor?.(row)) return;
-    const action = needsYouActivation(row);
-    if (
-      action.type === 'anchor' &&
-      action.threadId === threadId &&
-      focusTimelineItem(action.itemId)
-    )
-      return;
-    if (action.type === 'anchor' && row.surfaceHref) {
-      const href = `${row.surfaceHref}${row.surfaceHref.includes('?') ? '&' : '?'}item=${encodeURIComponent(action.itemId)}`;
-      onOpen?.(href);
-      return;
-    }
-    if (action.type === 'surface') onOpen?.(action.href);
+    activateNeedsYouRow(row, { threadId, onOpen });
   }
 
   function rowButton(row: NeedsYouRow) {

@@ -14,6 +14,11 @@ import { dirname, isAbsolute } from 'node:path';
 import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import {
+  AdminRecoveryError,
+  recoveryAuditSummary,
+  recoveryRequired,
+} from '../storage/admin-recovery-codecs.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
@@ -23,13 +28,8 @@ import {
   hashOpenKitAccessTokenSecret,
   isOpenKitAccessTokenSecret,
 } from './access-token.js';
-import {
-  AdminRecoveryError,
-  recoveryAuditSummary,
-  recoveryRequired,
-} from './admin-recovery-codecs.js';
 
-export { AdminRecoveryError } from './admin-recovery-codecs.js';
+export { AdminRecoveryError } from '../storage/admin-recovery-codecs.js';
 
 import { isCanonicalUserActive } from './user-lifecycle.js';
 

@@ -1158,7 +1158,10 @@ export function useAepSnapshots(workspaceId: string | null, enabled = true) {
         ),
       enabled: enabled && Boolean(workspaceId),
     },
-    { staleAfterMs: 60_000 }
+    {
+      staleAfterMs: 60_000,
+      scope: workspaceId ? { kind: 'workspace', workspaceId } : [],
+    }
   );
 }
 
@@ -1183,7 +1186,10 @@ export function useAepSnapshotDetail(workspaceId: string | null, snapshotId: str
         ),
       enabled: Boolean(workspaceId && snapshotId),
     },
-    { staleAfterMs: 60_000 }
+    {
+      staleAfterMs: 60_000,
+      scope: workspaceId ? { kind: 'workspace', workspaceId } : [],
+    }
   );
 }
 

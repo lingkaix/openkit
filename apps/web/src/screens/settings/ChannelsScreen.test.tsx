@@ -322,7 +322,12 @@ describe('Discord settings observation freshness', () => {
   it('hides retained Discord status after pair denial', async () => {
     const user = userEvent.setup();
     const pair = vi.fn().mockRejectedValue(new ApiCallError(403, 'private pair denial'));
-    show(client({ 'channel.discord.pair': pair }));
+    const status = vi
+      .fn()
+      .mockResolvedValueOnce({ configured: true, sendingAvailable: true, binding: null })
+      .mockRejectedValueOnce(new ApiCallError(403, 'private pair denial'))
+      .mockResolvedValue({ configured: true, sendingAvailable: true, binding: null });
+    show(client({ 'channel.discord.pair': pair, 'channel.discord.status': status }));
     expect(
       await screen.findByText('Pairing permits attention links', { exact: false })
     ).toBeInTheDocument();

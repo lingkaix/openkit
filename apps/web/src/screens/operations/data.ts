@@ -229,7 +229,10 @@ export function useInterruptedWorkers(workspaceId: string | null) {
       retry: false,
       staleTime: 0,
     },
-    { staleAfterMs: 60_000 }
+    {
+      scope: { kind: 'workspace', workspaceId: workspaceId ?? undefined },
+      staleAfterMs: 60_000,
+    }
   );
 }
 
@@ -276,7 +279,10 @@ export function useSchedulerAdmissions(workspaceId: string | null) {
       retry: false,
       staleTime: 0,
     },
-    { staleAfterMs: 60_000 }
+    {
+      scope: { kind: 'workspace', workspaceId: workspaceId ?? undefined },
+      staleAfterMs: 60_000,
+    }
   );
 }
 

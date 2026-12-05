@@ -293,6 +293,24 @@ export function SignInScreen() {
                 }
               />
             ) : null}
+            {!bootstrapRequired ? (
+              <p className="text-sm text-fg-muted">
+                Setting up a new server?{' '}
+                <ActionButton
+                  type="button"
+                  isQuiet
+                  isDisabled={formBusy}
+                  onPress={() => {
+                    setMode('signUp');
+                    setBootstrapRequired(true);
+                    setPassword('');
+                    mutation.reset();
+                  }}
+                >
+                  Use bootstrap token
+                </ActionButton>
+              </p>
+            ) : null}
             <div className="flex items-center justify-between gap-3 pt-1">
               <ActionButton
                 type="button"
@@ -301,13 +319,15 @@ export function SignInScreen() {
                 onPress={() => {
                   setMode(signingUp ? 'signIn' : 'signUp');
                   setPassword('');
+                  setBootstrapToken('');
+                  setBootstrapRequired(false);
                   mutation.reset();
                 }}
               >
                 {signingUp ? 'Sign in' : 'Sign up'}
               </ActionButton>
               <Button type="submit" isDisabled={formBusy || (signingUp && consumeClosed)}>
-                {signingUp ? 'Sign up' : 'Sign in'}
+                {signingUp ? (bootstrapRequired ? 'Create owner' : 'Sign up') : 'Sign in'}
               </Button>
             </div>
           </form>

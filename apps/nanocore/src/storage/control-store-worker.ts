@@ -48,7 +48,6 @@ import {
   recordVerifiedOpenKitAccessTokenUse,
   setDefaultServerAdminTokenId,
 } from '../auth/access-token-store.js';
-import { ADMIN_RECOVERY_REQUIRED, AdminRecoveryError } from '../auth/admin-recovery-codecs.js';
 import { applyControlAdminRecovery } from '../auth/admin-recovery-native.js';
 import { BETTER_AUTH_REFUSALS, BetterAuthNativeError } from '../auth/better-auth-codecs.js';
 import { applyControlBetterAuth } from '../auth/better-auth-native.js';
@@ -174,6 +173,7 @@ import {
   prepareControlMaterialCommand,
   WorkspaceMaterialError,
 } from '../workspace-materials.js';
+import { ADMIN_RECOVERY_REQUIRED, AdminRecoveryError } from './admin-recovery-codecs.js';
 import {
   type AppDb,
   assertAppAuthority,

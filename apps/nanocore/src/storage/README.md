@@ -512,6 +512,8 @@ Export retains Worker Knowledge exclusions. Older revision-absent exclusions rem
 
 Core and Workspace each start with `0000_baseline`. The frozen Workspace baseline includes the current AgentSession index in journal entry 0. Fresh Workspace setup applies the same journal. See [Native Drizzle SQL](../../drizzle/README.md).
 
+An AgentSession requires a Thread in its own Workspace. The retained v1 decoder requires a non-null Thread ID. Native publication and snapshot restore validate Workspace lineage. The fresh Workspace baseline enforces `NOT NULL` with the existing Thread foreign key.
+
 Fresh Workspace creation prepares the original Notebook, immutable schema bytes, exact head and its two initial Audits inside the existing private staging owner before applying SQL. The complete Workspace journal, prepared authority and native ledger rows commit in Drizzle's original transaction. Raw schema-only setup creates no admitted Knowledge head and grants no serving authority. Published readers require the canonical SQL selection and never fall back to old files or Git refs. Physical layout movement and boot verification retain their existing close owners but no longer carry predecessor Knowledge files into SQL.
 
 At the v0.2.0 baseline, the portable Workspace journal count is 1. Missing or unsupported native identities refuse before capture or restore; App policy is unchanged. Capture and restore still verify the captured SQL-selected Git/schema/Proposal closure. The format reset authorizes no cleanup of actual runtime or evidence databases.

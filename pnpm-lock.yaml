@@ -262,6 +262,9 @@ importers:
       '@openkit/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      '@tanstack/query-core':
+        specifier: 5.107.1
+        version: 5.107.1
       '@tanstack/react-query':
         specifier: 5.107.1
         version: 5.107.1(@types/react@19.3.0)(react@19.3.1)

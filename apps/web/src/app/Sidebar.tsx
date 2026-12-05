@@ -13,10 +13,11 @@ import {
 import {
   type useConversationNavigation,
   useCurrentWorkspaceId,
+  useMemberWorkspaces,
   useWorkspaceSummaries,
   workspaceBelongsToCaller,
 } from '../screens/chat/data';
-import { useHumanAttention } from '../screens/workspace/data';
+import { useHumanAttentionCount } from '../screens/workspace/data';
 import { useWorkspaceStore } from '../screens/workspace-store';
 import { NewGoalDialog, NewTaskDialog } from './StartWorkDialogs';
 import { searchShortcutLabel, useSearchPalette, usesCommandKey } from './search/SearchPalette';
@@ -81,11 +82,14 @@ function NavSection({
 /** Continues the bounded conversation list when the server returned a cursor. */
 export function ConversationLoadMore({
   navigation,
+  label = 'Load more',
 }: {
   navigation: Pick<
     ReturnType<typeof useConversationNavigation>,
     'hasNextPage' | 'isFetchingNextPage' | 'fetchNextPage'
   >;
+  /** Visible label; a screen that lists several Workspaces names the one this page continues. */
+  label?: string;
 }) {
   if (!navigation.hasNextPage) return null;
   return (
@@ -95,7 +99,7 @@ export function ConversationLoadMore({
       isDisabled={navigation.isFetchingNextPage}
       onPress={() => void navigation.fetchNextPage()}
     >
-      Load more
+      {label}
     </ActionButton>
   );
 }
@@ -312,7 +316,11 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   const workspace =
     summaries.data?.find((candidate) => candidate.workspace.id === workspaceId)?.workspace ?? null;
   const inSettings = pathname === '/workspace' || pathname.startsWith('/settings');
-  const attention = useHumanAttention(inSettings ? null : workspaceId);
+  // Needs you spans every member Workspace, so its badge counts the same Workspaces.
+  const memberWorkspaces = useMemberWorkspaces();
+  const needsYouCount = useHumanAttentionCount(
+    inSettings ? [] : (memberWorkspaces ?? []).map((item) => item.id)
+  );
   const [start, setStart] = useState<StartRequest | null>(null);
   // A Workspace change drops an open New Task or New Goal, and its late result opens nothing.
   if (start && start.workspaceId !== workspaceId) setStart(null);
@@ -408,9 +416,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
               icon="home"
               label="Needs you"
               active={pathname === '/needs-you' || pathname.startsWith('/needs-you/')}
-              trailing={
-                <CountBadge count={attention.data?.length ?? 0} label="need you" tone="notice" />
-              }
+              trailing={<CountBadge count={needsYouCount} label="need you" tone="notice" />}
               onPress={() => go('/needs-you')}
             />
             <NavRow
