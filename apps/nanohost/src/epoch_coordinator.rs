@@ -3058,9 +3058,16 @@ impl EpochCoordinator {
         socket: &Path,
         gate: crate::docker_ingress::DockerIngress,
         cgroup_root: &Path,
+        daemon_namespace: Option<(u32, PathBuf)>,
     ) -> PathBuf {
+        let namespace_path = if let Some((pid, run_root)) = daemon_namespace {
+            self.run_root = run_root;
+            format!("/proc/{pid}/ns/mnt")
+        } else {
+            "/proc/self/ns/mnt".to_owned()
+        };
         let mount_namespace = Arc::new(
-            std::fs::File::open("/proc/self/ns/mnt")
+            std::fs::File::open(namespace_path)
                 .expect("S0 private mount namespace")
                 .into(),
         );
@@ -3162,13 +3169,24 @@ impl EpochCoordinator {
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     #[cfg(test)]
     pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) -> PathBuf {
+        self.fixture_invalidation_reports_with_members(root, root.join("fence-started"), Vec::new())
+    }
+
+    /// Transfers real S0 child handles to the shipping Epoch monitor.
+    #[cfg(test)]
+    pub(crate) fn fixture_invalidation_reports_with_members(
+        &mut self,
+        root: &Path,
+        fence_marker: PathBuf,
+        members: Vec<Child>,
+    ) -> PathBuf {
         let reports = root.join("reports");
         let evidence = EpochEvidenceWriter::new(reports.clone()).expect("fixture evidence root");
         self.monitor = EpochMemberMonitor::start_with_namespaces(
-            Vec::new(),
+            members,
             None,
             evidence,
-            root.join("fence-started"),
+            fence_marker,
             Arc::clone(&self.monitor.readiness),
             self.monitor.inspection.clone(),
         );
