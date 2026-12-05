@@ -572,6 +572,7 @@ export function TimelineScroll({
     scroller.addEventListener('wheel', release, { passive: true });
     scroller.addEventListener('touchstart', release, { passive: true });
     scroller.addEventListener('keydown', release);
+    scroller.addEventListener('focusin', release, true);
     return () => {
       cancelAnimationFrame(frameId);
       observer?.disconnect();
@@ -580,6 +581,7 @@ export function TimelineScroll({
       scroller.removeEventListener('wheel', release);
       scroller.removeEventListener('touchstart', release);
       scroller.removeEventListener('keydown', release);
+      scroller.removeEventListener('focusin', release, true);
       reapplyRestore.current = () => {};
       if (restoreLock.current) {
         scroller.removeAttribute('data-restore-lock');

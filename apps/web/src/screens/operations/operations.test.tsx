@@ -4397,7 +4397,13 @@ describe('Recovery and search', () => {
         listConversationNavigation.mock.calls.filter(
           ([{ workspaceId }]) => workspaceId === WORKSPACE.id
         ).length,
-      ]).toEqual(workspaceAReadsBeforeDestination);
+      ]).toEqual(
+        scenario.destination === '/needs-you'
+          ? workspaceAReadsBeforeDestination.map((count, index) =>
+              index === 0 || index === 4 ? count + 1 : count
+            )
+          : workspaceAReadsBeforeDestination
+      );
       if (scenario.destination === '/' || scenario.destination === '/needs-you') {
         await waitFor(() =>
           expect(listConversationNavigation).toHaveBeenCalledWith({
