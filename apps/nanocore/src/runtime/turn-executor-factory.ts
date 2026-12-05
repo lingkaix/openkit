@@ -3840,42 +3840,42 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (request.requestId !== original.deleteRequestId)
       throw new NanoHostCleanupFencePendingError();
     assertCurrent();
-    const readOriginalStorage = () => {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
-      const { create } =
-        readCreateReceiptSubject(
-          this.coreDb,
-          attempt,
-          (read) => this.readNanoHost(({ sqlite }) => read(sqlite)),
-          original
-        ) ?? {};
-      if (
-        !create ||
-        create.connectionGeneration > original.connectionGeneration ||
-        readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
-          'requested'
-      )
-        return;
-      const binding = this.readNanoHost((owner) =>
-        getWorkerStorageBinding(owner, { storageRef: create.storageRef })
-      );
-      if (
-        !binding ||
-        binding.workspaceId !== session.workspaceId ||
-        binding.deploymentId !== session.deploymentId ||
-        binding.runtimeTargetId !== session.runtimeTargetId ||
-        binding.currentSandboxBindingRef !== session.sandboxBindingRef ||
-        binding.attachmentGeneration !== create.generation ||
-        binding.scopeDigest !== workerStorageScopeDigest(session.workspaceId) ||
-        !['attached', 'unknown'].includes(binding.state)
-      )
-        return;
-      return {
-        storageRef: create.storageRef,
-        scopeDigest: binding.scopeDigest,
-        attachmentGeneration: create.generation,
-      };
-    };
+    const readOriginalStorage = () =>
+      this.readNanoHost((owner) => {
+        const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+        const { create } =
+          readCreateReceiptSubject(
+            this.coreDb,
+            attempt,
+            (read) => read(owner.sqlite),
+            original,
+            true
+          ) ?? {};
+        if (
+          !create ||
+          create.connectionGeneration > original.connectionGeneration ||
+          readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
+            'requested'
+        )
+          return;
+        const binding = getWorkerStorageBinding(owner, { storageRef: create.storageRef });
+        if (
+          !binding ||
+          binding.workspaceId !== session.workspaceId ||
+          binding.deploymentId !== session.deploymentId ||
+          binding.runtimeTargetId !== session.runtimeTargetId ||
+          binding.currentSandboxBindingRef !== session.sandboxBindingRef ||
+          binding.attachmentGeneration !== create.generation ||
+          binding.scopeDigest !== workerStorageScopeDigest(session.workspaceId) ||
+          !['attached', 'unknown'].includes(binding.state)
+        )
+          return;
+        return {
+          storageRef: create.storageRef,
+          scopeDigest: binding.scopeDigest,
+          attachmentGeneration: create.generation,
+        };
+      });
     const originalStorage = readOriginalStorage();
     const assertOriginalSelection = () => {
       assertCurrent();

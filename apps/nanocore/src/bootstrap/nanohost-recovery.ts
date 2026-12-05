@@ -837,7 +837,8 @@ export function bindBootNanoHostAttemptRecovery(
               coreDb,
               lease.attempt,
               (read) => read(sqlite),
-              target
+              target,
+              true
             );
             if (
               !original ||
@@ -1046,7 +1047,8 @@ export function bindBootNanoHostAttemptRecovery(
                 coreDb,
                 lease.attempt,
                 (read) => read(sqlite),
-                occurrence
+                occurrence,
+                true
               );
               if (
                 !original ||

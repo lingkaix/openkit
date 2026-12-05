@@ -5,7 +5,12 @@ import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from '../storage/db.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -27,6 +32,7 @@ import {
   createConsumptionFingerprint,
   readConsumption,
   readCreateOccurrence,
+  readCreateOrReservationOccurrence,
   readCreateSettlementDecision,
 } from './nanohost-create-journal.js';
 import type {
@@ -38,7 +44,10 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostOriginalPlacement,
+} from './worker-backend-session-records.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 import { endWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import {
@@ -112,7 +121,8 @@ export function readCreateReceiptSubject(
   coreDb: CoreDb,
   attempt: SchedulerExecutionAttemptRecord,
   readNative: NativeRead,
-  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string }
+  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
+  requireOriginalPlacement = false
 ) {
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
   try {
@@ -133,6 +143,23 @@ export function readCreateReceiptSubject(
       anchor.originPhysicalEpoch !== create.originPhysicalEpoch
     )
       return null;
+    if (requireOriginalPlacement) {
+      const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
+      const placement = readNative((sqlite) =>
+        readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
+      );
+      if (
+        generation == null ||
+        !placement ||
+        placement.attachment.kind !== 'attached' ||
+        placement.attachment.storageRef !== create.storageRef ||
+        placement.attachment.attachmentGeneration !== create.generation ||
+        placement.deploymentId !== target.deploymentId ||
+        readCreateOrReservationOccurrence(workspace, generation, attempt, placement).create
+          ?.requestId !== create.requestId
+      )
+        return null;
+    }
     const pkg = findNamedAgentEnvironmentPackageSnapshot(
       workspace,
       workspace.workspaceId,

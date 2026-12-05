@@ -13,7 +13,10 @@ import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-reques
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import {
   createS5LiveCoreFixture,
@@ -139,9 +142,10 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     }
   );
 
-  it.each([false, true])(
-    'Holds-89 A observes the unclaimed predecessor read-only (same Epoch: %s)',
-    async (sameEpoch) => {
+  it.each(['immediate predecessor', 'same Epoch', 'no immutable pin'] as const)(
+    'Holds-89 A observes the unclaimed predecessor read-only (%s)',
+    async (cut) => {
+      const sameEpoch = cut === 'same Epoch';
       const cleanups: Array<() => Promise<void>> = [];
       const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
       let pass: Promise<void> | undefined;
@@ -164,6 +168,17 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           attachmentGeneration: binding!.attachmentGeneration,
         };
         expect(binding?.state).toBe('attached');
+        if (cut === 'no immutable pin') {
+          // Remove only the U2 pin; leave the original Workspace Q and attachment intact.
+          mutateAdmittedTestNanoHost(live.coreDb, (sqlite) => {
+            expect(
+              sqlite
+                .prepare(`UPDATE worker_backend_sessions SET original_placement_json=NULL
+              WHERE attempt_id=? AND original_placement_json IS NOT NULL`)
+                .run(attempt.attemptId).changes
+            ).toBe(1);
+          });
+        }
         await live.crashCore();
         const cold = await live.openColdCore(register);
         await cold.boot();
@@ -193,6 +208,19 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
         const deadline = cold.readAttempt(attempt.attemptId).deadline;
         if (!deadline) throw new Error('The original submission has no retained deadline.');
         const afterDeadline = new Date(Date.parse(deadline) + 1).toISOString();
+        if (cut === 'no immutable pin') {
+          dispatch.mockRejectedValue(new Error('An unpinned Create reached observation.'));
+          await runNanoHostAttemptRecoveryMaintenance(cold.coreDb, {
+            ...cold.recovery,
+            now: () => afterDeadline,
+          }).catch(() => undefined);
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+          expect(proof().cleanupOccurrence).toBeUndefined();
+          expect(resultWait).not.toHaveBeenCalled();
+          expect(cold.readStorageBindings()[0]).toEqual(binding);
+          return;
+        }
         const raw = runNanoHostAttemptRecoveryMaintenance(cold.coreDb, {
           ...cold.recovery,
           now: () => afterDeadline,
