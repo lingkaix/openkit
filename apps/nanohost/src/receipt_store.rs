@@ -226,6 +226,7 @@ impl ReceiptStore {
             store.discard_uncommitted_identity()?;
             store.check_identity()?;
             store.discard_uncommitted_receipts()?;
+            store.finish_retired_unlinks()?;
             if store.identity.current_physical_epoch != epoch {
                 store.previous_epoch = Some(store.identity.current_physical_epoch.clone());
                 let mut next = store.identity.clone();
@@ -237,46 +238,10 @@ impl ReceiptStore {
         Ok(store)
     }
 
-    /// Recognizes an original from this authenticated receipt store after the startup barrier.
-    ///
-    /// Older Epochs remain eligible through the original retained Create receipt. Retired or
-    /// unrecognized scope remains pending. This read cannot issue or replay any command.
-    pub(crate) fn recognizes_stop_origin(&self, origin: &str, input: &Value) -> io::Result<bool> {
+    /// Reads the immediate predecessor from the pinned store's Epoch transition.
+    pub(crate) fn is_immediate_predecessor(&self, origin: &str) -> io::Result<bool> {
         self.check_identity()?;
-        let Some(scope) = stop_scope_digest(input) else {
-            return Ok(false);
-        };
-        let attempt_id = required_id(input, "leaseId")?;
-        let sandbox_id = required_id(input, "sandboxId")?;
-        if origin == self.identity.current_physical_epoch {
-            return Ok(false);
-        }
-        if self.previous_epoch.as_deref() == Some(origin) {
-            return Ok(true);
-        }
-        for entry in fs::read_dir(&self.root)?.take(4096) {
-            let name = entry?.file_name();
-            let Some(key) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".json"))
-                .filter(|key| hex_id(key))
-            else {
-                continue;
-            };
-            let receipt = self.read_record(key)?;
-            if receipt.origin_physical_epoch == origin
-                && receipt.sandbox_id == sandbox_id
-                && receipt.attempt_id == attempt_id
-                && receipt
-                    .extensions
-                    .get(STOP_SCOPE_DIGEST)
-                    .and_then(Value::as_str)
-                    == Some(scope.as_str())
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.previous_epoch.as_deref() == Some(origin))
     }
 
     /// Returns the store pin for authenticated readiness.
@@ -338,12 +303,6 @@ impl ReceiptStore {
                 Ok(CreateAdmission::Replay(outcome))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut record = record;
-                if let Some(digest) = stop_scope_digest(input) {
-                    record
-                        .extensions
-                        .insert(STOP_SCOPE_DIGEST.to_owned(), json!(digest));
-                }
                 self.write_record(&record)?;
                 Ok(CreateAdmission::First)
             }
@@ -354,6 +313,9 @@ impl ReceiptStore {
     /// Persists a proved outcome before the caller can publish it on any connection.
     pub(crate) fn settle(&self, request_id: &str, outcome: CreateOutcome) -> io::Result<()> {
         self.check_identity()?;
+        if self.identity.retired_in_current_epoch.contains(request_id) {
+            return Err(invalid());
+        }
         let mut record = self.read_record(request_id)?;
         if record.origin_physical_epoch != self.identity.current_physical_epoch
             || record.outcome.is_some()
@@ -377,8 +339,8 @@ impl ReceiptStore {
                     ("unknown", None)
                 };
                 if let Some(record) = &mut record {
-                    // The local Stop commitment adds no receipt wire field.
-                    record.extensions.remove(STOP_SCOPE_DIGEST);
+                    // Older Hosts wrote this local-only extension. It has no wire meaning.
+                    record.extensions.remove("stopScopeDigest");
                 }
                 json!({"requestId": key, "status": status, "record": record})
             })
@@ -414,6 +376,7 @@ impl ReceiptStore {
             let name = entry?.file_name();
             if let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".json"))
                 && hex_id(key)
+                && !self.identity.retired_in_current_epoch.contains(key)
             {
                 keys.push(key.to_owned());
             }
@@ -432,25 +395,38 @@ impl ReceiptStore {
             .collect())
     }
 
-    /// Retires a verified current-Epoch key before unlinking its receipt.
+    /// Retires a verified key before unlinking its receipt, including an older still-retained Q.
     pub(crate) fn ack(&mut self, key: &str) -> io::Result<()> {
         self.check_identity()?;
         if !hex_id(key) || !is_missing(&self.staging_path(key))? {
             return Err(invalid());
         }
-        let record = match self.read_record(key) {
-            Ok(record) => record,
+        match self.read_record(key) {
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
-        };
-        if record.origin_physical_epoch == self.identity.current_physical_epoch
-            && !self.identity.retired_in_current_epoch.contains(key)
-        {
+        }
+        if !self.identity.retired_in_current_epoch.contains(key) {
             let mut next = self.identity.clone();
             next.retired_in_current_epoch.insert(key.to_owned());
             self.write_identity(next)?;
         }
         fs::remove_file(self.record_path(key))?;
+        self.directory.sync_all()
+    }
+
+    /// Completes interrupted ACKs before a rollover can discard the committed retirement set.
+    fn finish_retired_unlinks(&self) -> io::Result<()> {
+        if self.identity.retired_in_current_epoch.is_empty() {
+            return Ok(());
+        }
+        for key in &self.identity.retired_in_current_epoch {
+            match fs::remove_file(self.record_path(key)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.directory.sync_all()
     }
 
@@ -488,9 +464,7 @@ impl ReceiptStore {
                 && added.next().is_some_and(|key| {
                     hex_id(key)
                         && is_missing(&self.staging_path(key)).is_ok_and(|missing| missing)
-                        && self.read_record(key).is_ok_and(|record| {
-                            record.origin_physical_epoch == committed.current_physical_epoch
-                        })
+                        && self.read_record(key).is_ok()
                 })
                 && added.next().is_none()
         };
@@ -621,21 +595,6 @@ impl ReceiptStore {
     }
 }
 
-const STOP_SCOPE_DIGEST: &str = "stopScopeDigest";
-
-/// Commits the full original and package-scoped backend binding in the receipt's local extensions.
-/// A receipt without this commitment cannot identify an older Stop original.
-fn stop_scope_digest(input: &Value) -> Option<String> {
-    let incarnation = input["incarnationId"].as_str()?;
-    let backend = input["backendSessionId"].as_str()?;
-    let package = input["packageSnapshotId"].as_str()?;
-    let name = input["sandboxId"].as_str()?;
-    (crate::openshell_address::incarnation_from_backend_binding(backend, package)
-        == Some(incarnation)
-        && crate::openshell_address::sandbox_name(incarnation).as_deref() == Ok(name))
-    .then(|| canonical_hash(&json!([incarnation, backend, package])))
-}
-
 /// Recreates Core's complete canonical command hash from the private carriage.
 pub(crate) fn create_request_id(input: &Value) -> Option<String> {
     let identity = |name| input.get(name)?.as_str();
@@ -705,7 +664,8 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
-fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+/// Reads a bounded receipt or historical Stop identifier carried by Core.
+pub(crate) fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
     value
         .get(name)
         .and_then(Value::as_str)
@@ -844,6 +804,68 @@ mod tests {
     }
 
     #[test]
+    fn committed_ack_does_not_resurrect_the_create_on_rollover() {
+        let fixture = Fixture::new();
+        let original = Fixture::command();
+        let q = create_request_id(&original).unwrap();
+        let mut first = fixture.open(EPOCH_1).unwrap();
+        assert!(matches!(
+            first.admit(&q, EPOCH_1, &original).unwrap(),
+            CreateAdmission::First
+        ));
+        first
+            .settle(
+                &q,
+                CreateOutcome::Created {
+                    outcome_digest: outcome_digest(&json!("original Create accepted")),
+                },
+            )
+            .unwrap();
+        // Cut ACK immediately after committing the retirement marker.
+        let mut retired = first.identity.clone();
+        retired.retired_in_current_epoch.insert(q.clone());
+        first.write_identity(retired).unwrap();
+        assert!(first.record_path(&q).is_file());
+        assert_eq!(
+            first.report(std::slice::from_ref(&q))["reports"][0]["status"],
+            "retired"
+        );
+        drop(first);
+
+        let rollover = fixture.open(EPOCH_2).unwrap();
+        assert_eq!(
+            rollover.report(std::slice::from_ref(&q))["reports"][0]["status"],
+            "absent"
+        );
+        assert!(rollover.retained_page(&mut None).unwrap().is_empty());
+        assert!(!rollover.record_path(&q).exists());
+        assert!(rollover.identity.retired_in_current_epoch.is_empty());
+        drop(rollover);
+        let successor = fixture.open(EPOCH_3).unwrap();
+        assert_eq!(successor.report(&[q])["reports"][0]["status"], "absent");
+    }
+
+    #[test]
+    fn ack_retires_an_older_received_q_before_clearing_on_rollover() {
+        let fixture = Fixture::new();
+        let original = Fixture::command();
+        let q = create_request_id(&original).unwrap();
+        let mut first = fixture.open(EPOCH_1).unwrap();
+        first.admit(&q, EPOCH_1, &original).unwrap();
+        drop(first);
+        let mut second = fixture.open(EPOCH_2).unwrap();
+        second.ack(&q).unwrap();
+        assert_eq!(second.lookup(&q).0, "retired");
+        assert!(!second.record_path(&q).exists());
+        drop(second);
+        let reopened = fixture.open(EPOCH_2).unwrap();
+        assert_eq!(reopened.lookup(&q).0, "retired");
+        drop(reopened);
+        let third = fixture.open(EPOCH_3).unwrap();
+        assert_eq!(third.lookup(&q).0, "absent");
+    }
+
+    #[test]
     fn admission_survives_restart_without_reexecution_or_retaining_input() {
         let fixture = Fixture::new();
         let epoch = EPOCH_1;
@@ -926,6 +948,7 @@ mod tests {
     fn interrupted_identity_writes_preserve_the_committed_pin_and_receipt() {
         for cut in [
             "retirement",
+            "older-retirement",
             "empty",
             "last-brace",
             "readiness",
@@ -943,13 +966,17 @@ mod tests {
                 outcome_digest: format!("sha256:{}", "a".repeat(64)),
             };
             store.settle(&key, outcome).unwrap();
+            if cut == "older-retirement" {
+                drop(store);
+                store = fixture.open(EPOCH_2).unwrap();
+            }
             let pin = store.instance_id().to_owned();
             let committed = fs::read(store.root.join(IDENTITY)).unwrap();
             let receipt = fs::read(store.record_path(&key)).unwrap();
             let staging = store.root.join(IDENTITY_STAGING);
             let mut next = store.identity.clone();
             match cut {
-                "retirement" | "empty" | "last-brace" => {
+                "retirement" | "older-retirement" | "empty" | "last-brace" => {
                     next.retired_in_current_epoch.insert(key.clone());
                 }
                 "readiness" => {

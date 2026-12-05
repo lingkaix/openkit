@@ -1963,6 +1963,81 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
     });
 }
 
+/// A terminal historical Stop re-proof emits no result on the authenticated connection.
+#[test]
+fn terminal_rejected_create_stop_has_no_wire_result() {
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("terminal-rejected-create-reproof");
+            let receipts = receipt_root(&root.0);
+            let run = root.run(1);
+            let mut coordinator = witness_coordinator(&receipts, &run);
+            let docker_reads = coordinator.fixture_empty_stop_daemon(&run);
+            let (client, gateway) = create_gateway_fixture("rejected-reproof-conflict").await;
+            coordinator.fixture_gateway(client);
+            let input = create_input(1, fixture_storage(&coordinator, 1));
+            let (q, create) = command(&input);
+            let stop = stop_command(&input);
+            let mut create_sent = false;
+            let mut stop_sent = false;
+            let mut peer = CorePeer::start(move |seen, previous| {
+                if seen.path == CREATE_POLL && !create_sent {
+                    create_sent = true;
+                    return Reply::Command {
+                        body: create.clone(),
+                        origin_epoch: Some(EPOCH.into()),
+                    };
+                }
+                if seen.path == STOP_POLL
+                    && !stop_sent
+                    && previous.iter().any(|entry| entry.path == CREATE_RESULT)
+                {
+                    stop_sent = true;
+                    return Reply::Command {
+                        body: stop.clone(),
+                        origin_epoch: Some(EPOCH.into()),
+                    };
+                }
+                Reply::Status(204)
+            })
+            .await;
+            let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+            let waited = host
+                .wait(&mut peer, Duration::from_secs(30), |seen| {
+                    seen.iter().any(|entry| entry.path == STOP_RESULT)
+                })
+                .await;
+            let seen = peer.seen();
+            assert_eq!(
+                results_for(&seen, &q)[0].body["storageEvidence"]["kind"],
+                "detached_available"
+            );
+            assert_eq!(
+                seen.iter()
+                    .filter(|entry| entry.path == STOP_RESULT)
+                    .count(),
+                0
+            );
+            assert!(
+                matches!(waited, Waited::HostEnded(_)),
+                "{}",
+                describe(&waited)
+            );
+            assert!(
+                describe(&waited).contains("operation=sandbox.delete"),
+                "{}",
+                describe(&waited)
+            );
+            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+            let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
+            assert_eq!(writer["state"], "available");
+            let calls = gateway.calls.lock().unwrap();
+            let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+            assert_eq!(methods, ["CreateSandbox", "ListSandboxes", "ListSandboxes"]);
+        })
+    });
+}
+
 /// W11 (e) and closure item 6, Section 3 Rules 1, 3 and 5: Core's ACK unlinks `<Q>.json`
 /// and retires Q in the current Epoch; a late lookup of Q reports `retired` (never a
 /// created or replayable outcome), and a late copy of Q on that Epoch is refused with

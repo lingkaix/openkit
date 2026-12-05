@@ -2537,7 +2537,7 @@ impl EpochCoordinator {
         self.predecessor_absence_qualified && !self.monitor.member_failure_signal.is_failed()
     }
 
-    /// Supplies the whole-domain startup outcome to the receipt-scope witness.
+    /// Supplies the whole-domain startup outcome to the historical Stop witness.
     #[cfg(test)]
     pub(crate) fn fixture_qualified_successor(&mut self, epoch: &str) {
         self.physical_epoch = epoch.to_owned();
@@ -2850,19 +2850,17 @@ impl EpochCoordinator {
             .ok_or(StopIncarnationError::Refused)?;
         if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            return Ok(match self.prove_stopped_incarnation(stopped, name) {
-                Ok(()) => LifecycleEffectOutput {
+            return match self.prove_stopped_incarnation(stopped, name) {
+                Ok(()) => Ok(LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
-                },
-                Err(stage) => {
-                    if stopped.native_id.is_none() {
-                        eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
-                        let _ = self.settle::<()>(Err(EpochFault::DeleteOutcomeUncertain));
-                    }
-                    pending()
+                }),
+                Err(stage) if stopped.native_id.is_none() => {
+                    eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
+                    Err(self.fence_unproved_stop())
                 }
-            });
+                Err(_) => Ok(pending()),
+            };
         }
         let original = self
             .incarnation_bindings_mut()
@@ -2891,9 +2889,7 @@ impl EpochCoordinator {
                 {
                     // A terminal cutoff is not a pending result. Fence the original
                     // Epoch without creating anything for the session to submit.
-                    let fault = EpochFault::DeleteOutcomeUncertain;
-                    let _ = self.settle::<()>(Err(fault.clone()));
-                    return Err(StopIncarnationError::Epoch(fault));
+                    return Err(self.fence_unproved_stop());
                 }
                 return Ok(pending());
             }
@@ -2908,6 +2904,13 @@ impl EpochCoordinator {
             state: "deleted".to_owned(),
             resource_summary,
         })
+    }
+
+    /// Enters the Delete failure owner without constructing a Stop result.
+    fn fence_unproved_stop(&mut self) -> StopIncarnationError {
+        let fault = EpochFault::DeleteOutcomeUncertain;
+        let _ = self.settle::<()>(Err(fault.clone()));
+        StopIncarnationError::Epoch(fault)
     }
 
     fn stop_original(

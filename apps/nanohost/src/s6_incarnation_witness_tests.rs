@@ -36,11 +36,14 @@ const SECOND_SBXI: &str = "sbxi_019af584-1234-7abc-8123-456789abcdee";
 const EPOCH_ONE: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
 
-/// W1/C: another E1 Create with the same short name cannot authorize A's release on E3.
+/// W1/C: E3 holds E1 even when its store has a colliding or apparently matching Create.
 #[tokio::test]
 async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     use crate::epoch_coordinator::RuntimeEffectKind;
-    use crate::receipt_store::{CreateAdmission, ReceiptStore, create_request_id};
+    use crate::receipt_store::{
+        CreateAdmission, CreateOutcome, ReceiptStore, StorageEvidence, create_request_id,
+        outcome_digest,
+    };
 
     const EPOCH_TWO: &str = "hepoch_019af584-9999-7abc-8123-456789abcdef";
     const EPOCH_THREE: &str = "hepoch_019af585-0000-7abc-8123-456789abcdef";
@@ -79,22 +82,48 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     let mut exact = original.clone();
     exact["storage"] = json!({"storageRef": "storage-A", "attachmentGeneration": 1});
     let exact_key = create_request_id(&exact).unwrap();
+    let mut same_scope = exact.clone();
+    same_scope["storage"]["attachmentGeneration"] = json!(2);
+    let alternate_key = create_request_id(&same_scope).unwrap();
+    assert_ne!(alternate_key, exact_key);
     let mut at_e1 = open_at(EPOCH_ONE);
-    assert!(matches!(
-        at_e1.admit(&key, EPOCH_ONE, &different).unwrap(),
-        CreateAdmission::First
-    ));
-    assert!(matches!(
-        at_e1.admit(&exact_key, EPOCH_ONE, &exact).unwrap(),
-        CreateAdmission::First
-    ));
+    let created = CreateOutcome::Created {
+        outcome_digest: outcome_digest(&json!("fixture Create")),
+    };
+    let refused = CreateOutcome::EffectFailed {
+        storage_evidence: StorageEvidence::NotTouched,
+        outcome_digest: outcome_digest(&json!("different writer generation")),
+    };
+    for (request_id, input, outcome) in [
+        (&key, &different, created.clone()),
+        (&exact_key, &exact, created),
+        (&alternate_key, &same_scope, refused),
+    ] {
+        assert!(matches!(
+            at_e1.admit(request_id, EPOCH_ONE, input).unwrap(),
+            CreateAdmission::First
+        ));
+        at_e1.settle(request_id, outcome).unwrap();
+    }
     drop(at_e1);
-    let exact_path = receipts.join(format!("{exact_key}.json"));
-    let exact_bytes = fs::read(&exact_path).unwrap();
+    let historic_receipt = |request_id: &str, input: &Value| {
+        let path = receipts.join(format!("{request_id}.json"));
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let commitment = canonical_effect_json(&json!([
+            input["incarnationId"],
+            input["backendSessionId"],
+            input["packageSnapshotId"],
+        ]));
+        record["extensions"]["stopScopeDigest"] =
+            json!(format!("{:x}", Sha256::digest(commitment)));
+        (path, record)
+    };
+    let (exact_path, exact_record) = historic_receipt(&exact_key, &exact);
+    let (alternate_path, alternate_record) = historic_receipt(&alternate_key, &same_scope);
     fs::remove_file(&exact_path).unwrap();
-    // Model the truncated-name collision while retaining the real B admission commitment.
-    let path = receipts.join(format!("{key}.json"));
-    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::remove_file(&alternate_path).unwrap();
+    // Model the truncated-name collision while retaining the historic B commitment.
+    let (path, mut record) = historic_receipt(&key, &different);
     record["sandboxId"] = original["sandboxId"].clone();
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     drop(open_at(EPOCH_TWO));
@@ -120,16 +149,37 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         observe(&make_stop(original.clone(), EPOCH_TWO))["proofKind"],
         "epoch-fenced"
     );
+    let mut unbound = original.clone();
+    unbound.as_object_mut().unwrap().remove("leaseId");
+    assert_eq!(
+        observe(&make_stop(unbound, EPOCH_TWO)),
+        json!({"state": "stop-pending"})
+    );
     assert_eq!(
         observe(&make_stop(original.clone(), EPOCH_ONE)),
         json!({"state": "stop-pending"})
     );
 
-    fs::write(&exact_path, &exact_bytes).unwrap();
-    fs::set_permissions(&exact_path, fs::Permissions::from_mode(0o600)).unwrap();
-    let exact_proof = observe(&make_stop(original.clone(), EPOCH_ONE));
-    assert_eq!(exact_proof["proofKind"], "epoch-fenced");
-    assert_eq!(exact_proof["incarnationId"], VECTOR_SBXI);
+    let restore = |path: &PathBuf, record: &Value| {
+        fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    restore(&alternate_path, &alternate_record);
+    assert_eq!(
+        at_e3.report(&[alternate_key])["reports"][0]["status"],
+        "settled"
+    );
+    assert_eq!(
+        observe(&make_stop(original.clone(), EPOCH_ONE)),
+        json!({"state": "stop-pending"}),
+        "a different Q with the same scope must not authorize the original Stop"
+    );
+    restore(&exact_path, &exact_record);
+    assert_eq!(
+        observe(&make_stop(original.clone(), EPOCH_ONE)),
+        json!({"state": "stop-pending"}),
+        "the wire has no original Q, even when there is an apparently matching receipt"
+    );
     let other_package = make_input(VECTOR_SBXI, "different-package-of-A", "attempt-A");
     assert_eq!(
         observe(&make_stop(other_package, EPOCH_ONE)),
@@ -138,7 +188,7 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     let report = at_e3.report(&[exact_key]);
     assert_eq!(report["reports"][0]["record"]["extensions"], json!({}));
 
-    let mut legacy: Value = serde_json::from_slice(&exact_bytes).unwrap();
+    let mut legacy = exact_record;
     legacy["extensions"] = json!({});
     fs::write(&exact_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(

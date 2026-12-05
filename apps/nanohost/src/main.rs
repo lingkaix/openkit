@@ -1054,11 +1054,11 @@ fn observe_prior_epoch_stop(
     let Some((origin, incarnation, name)) = scoped() else {
         return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
     };
+    // Historical Delete carries its own request ID. Only the immediate predecessor
+    // has physical proof without a correlation to the original Create request.
     if !coordinator.can_observe_predecessor_absence()
-        || !matches!(
-            receipt_store.recognizes_stop_origin(origin, &command.input),
-            Ok(true)
-        )
+        || receipt_store::required_id(&command.input, "leaseId").is_err()
+        || !matches!(receipt_store.is_immediate_predecessor(origin), Ok(true))
     {
         return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
     }
@@ -1298,7 +1298,14 @@ fn stop_epoch_result_failure(fault: EpochFault) -> OuterSessionFailure {
     )
 }
 
-/// Stages a completed Stop in the existing result slot before checking member liveness.
+/// Identifies a finished physical proof eligible for submission across an Epoch fault.
+fn is_proved_stop_result(command: &PolledEffectCommand, result: &ExecutedEffectResult) -> bool {
+    command.kind == RuntimeEffectKind::DeleteSandbox
+        && matches!(result, ExecutedEffectResult::Json(body) if body["state"] == "deleted"
+            && matches!(body["proofKind"].as_str(), Some("exact" | "epoch-fenced")))
+}
+
+/// Stages a proved Stop in the existing result slot before checking member liveness.
 ///
 /// A terminal Stop with no reply still ends carriage. Other effects retain the
 /// Harness export-before-fence checkpoint before result publication.
@@ -1312,9 +1319,7 @@ fn stage_stop_or_check_liveness(
         Ok(ExecutedEffectResult::StopEpochFault(fault)) => {
             return Err(stop_epoch_result_failure(fault));
         }
-        Ok(result @ ExecutedEffectResult::Json(_))
-            if command.kind == RuntimeEffectKind::DeleteSandbox =>
-        {
+        Ok(result) if is_proved_stop_result(&command, &result) => {
             *pending_result = Some((command, result));
             return Ok(None);
         }
@@ -1655,8 +1660,14 @@ async fn run_sessions(
                                         }
                                     }
                                 };
-                                if command.kind == RuntimeEffectKind::DeleteSandbox {
+                                if is_proved_stop_result(command, result) {
                                     submit_stop_before_fault(submit, coordinator.wait()).await
+                                } else if command.kind == RuntimeEffectKind::DeleteSandbox {
+                                    tokio::select! {
+                                        biased;
+                                        fault = coordinator.wait() => Err(stop_epoch_result_failure(fault)),
+                                        submitted = submit => submitted,
+                                    }
                                 } else {
                                     tokio::select! {
                                         submitted = submit => submitted,
@@ -2243,6 +2254,22 @@ mod tests {
         );
         assert!(pending.is_none());
         assert!(fault.take().is_none());
+
+        for unproved in [
+            serde_json::json!({"state": "stop-pending"}),
+            serde_json::json!({"failureCode": "effect_failed"}),
+        ] {
+            let Err(failure) = super::stage_stop_or_check_liveness(
+                command(),
+                Ok(super::ExecutedEffectResult::Json(unproved)),
+                &mut pending,
+                || Err(EpochFault::DeleteOutcomeUncertain),
+            ) else {
+                panic!("An unproved Stop must propagate the Epoch fault before staging");
+            };
+            assert!(failure.to_string().contains("operation=sandbox.delete"));
+            assert!(pending.is_none());
+        }
     }
 
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
