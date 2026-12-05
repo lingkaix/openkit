@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
@@ -53,12 +53,14 @@ import {
 import { requireHarnessLoginBinding } from './harness-login-authority.js';
 import type { HarnessLoginReplacementRead } from './harness-login-selection.js';
 import { bindNanoHostAttemptRouteTokenHashes } from './nanohost-attempt-records.js';
-import { nanoHostSandboxId } from './nanohost-capture-anchors.js';
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from './nanohost-compatibility.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import {
+  nanoHostBackendSessionId,
+  nanoHostIncarnationIdFromBackendSessionId,
+} from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -230,7 +232,7 @@ export function requireReleasedLoginPredecessor(
   // NEVER use the normalized snapshot for original physical compatibility.
   const oldKey = nanoHostSandboxCompatibilityKey(original.retainedSnapshot);
   const oldHarnessKey = nanoHostHarnessCompatibilityKey(original.retainedSnapshot);
-  const oldSandboxId = nanoHostSandboxId(oldKey);
+  const oldIncarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   if (oldKey === physical.sandboxKey || oldHarnessKey === physical.harnessKey) refuse();
   const attempts = z
     .array(z.object({ attemptId: z.string() }))
@@ -282,9 +284,7 @@ export function requireReleasedLoginPredecessor(
       pkg.scope.requestId !== admission.requestId ||
       !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
       domain.stagingDirectoryRef !== `server/runtime/worker-backend-sessions/${pkg.snapshotId}` ||
-      nanoHostSandboxIdFromBackendSessionId(domain.backendSessionId) !== oldSandboxId ||
-      domain.backendSessionId !==
-        `${oldSandboxId}-${createHash('sha256').update(pkg.snapshotId).digest('hex').slice(0, 16)}`
+      domain.backendSessionId !== nanoHostBackendSessionId(oldIncarnationId, pkg.snapshotId)
     )
       refuse();
     const image = pkg.runtime.image;
@@ -307,8 +307,8 @@ export function requireReleasedLoginPredecessor(
       !oldTarget.predecessorFenced ||
       !oldTarget.freshEmpty ||
       !oldTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(oldTarget.physicalEpoch) ||
-      !/^[0-9a-f]{64}$/.test(domain.originPhysicalEpoch)
+      !isEntityId('hepoch', oldTarget.physicalEpoch) ||
+      !isEntityId('hepoch', domain.originPhysicalEpoch)
     )
       refuse();
     if (
@@ -334,7 +334,8 @@ export function requireReleasedLoginPredecessor(
       if (
         neighbours.some(
           (value) =>
-            value.backendSessionId.startsWith(`${oldSandboxId}-`) &&
+            nanoHostIncarnationIdFromBackendSessionId(value.backendSessionId) ===
+              oldIncarnationId &&
             requireSchedulerExecutionAttempt(db, value.attemptId).phase !== 'closed'
         )
       )
@@ -604,7 +605,7 @@ export function createNanoHostHarnessRuntime(
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
-  if (!/^[0-9a-f]{64}$/.test(input.originPhysicalEpoch)) {
+  if (!isEntityId('hepoch', input.originPhysicalEpoch)) {
     throw new Error('NanoHost Sandbox physical Epoch origin is invalid.');
   }
   if (
@@ -2626,7 +2627,7 @@ export function readNanoHostRecoveredHarnessClose(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch)
+    !isEntityId('hepoch', target.physicalEpoch)
   )
     return null;
   const command = requireHarnessCloseCommand(harness);

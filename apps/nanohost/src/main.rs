@@ -6,6 +6,7 @@
 
 mod credential_carrier;
 mod credential_slots;
+mod docker_ingress;
 mod environment_provider;
 mod epoch_coordinator;
 #[cfg(not(test))]
@@ -17,10 +18,11 @@ mod image_store;
 mod image_store_cli;
 mod live_inspection;
 mod nanocore_session;
-#[allow(dead_code)] // Staged until the desired-set owner supplies admitted incarnation rows.
+#[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
 mod openshell_address;
 mod openshell_client;
 mod openshell_policy;
+mod sandbox_stop;
 // Static #604 Slice 4 is activated; delegated refresh remains dormant.
 #[allow(dead_code)]
 mod openshell_provider;
@@ -77,10 +79,14 @@ use sandbox_bridge::{
     RetainedExportResult,
 };
 
+/// The original attachment could not be selected. No resident received the body.
+const REFERENCE_IMPORT_BINDING_REFUSED: &str = "reference.import attachment binding refused";
+
 /// Identifies an import failure whose local owner permits typed settlement.
 fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> bool {
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
+            || error == REFERENCE_IMPORT_BINDING_REFUSED
             || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
 }
 
@@ -497,6 +503,16 @@ fn execute_create_command(
     };
     let parsed = (|| {
         let sandbox_id = required("sandboxId")?;
+        let incarnation_id = required("incarnationId")?;
+        if openshell_address::sandbox_name(incarnation_id).as_deref() != Ok(sandbox_id)
+            || openshell_address::incarnation_from_backend_binding(
+                required("backendSessionId")?,
+                required("packageSnapshotId")?,
+            ) != Some(incarnation_id)
+            || command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch())
+        {
+            return Err("sandbox Create scope invalid");
+        }
         let image_digest = required("imageDigest")?;
         let request = LifecycleEffectRequest::new(
             &command.request_id,
@@ -505,7 +521,6 @@ fn execute_create_command(
             LifecycleEffectKind::CreateSandbox,
         );
         let spec = SandboxSpec {
-            name: Some(sandbox_id.to_owned()),
             image: Some(image_digest.to_owned()),
             labels: HashMap::new(),
             environment: parse_sandbox_environment(input.get("environment"))?,
@@ -522,6 +537,7 @@ fn execute_create_command(
         }
         Ok((
             sandbox_id,
+            incarnation_id,
             image_digest,
             request,
             spec,
@@ -530,18 +546,26 @@ fn execute_create_command(
             storage,
         ))
     })();
-    let Ok((sandbox_id, image_digest, request, spec, credentials, policy, storage)) = parsed else {
+    let Ok((sandbox_id, incarnation_id, image_digest, request, spec, credentials, policy, storage)) =
+        parsed
+    else {
         return Ok(create_failure(StorageEvidence::NotTouched, None));
     };
-    if !coordinator.has_no_current_sandbox() {
-        return Err("sandbox Create availability unproved");
+    if coordinator
+        .reserve_incarnation(incarnation_id, &request, &storage)
+        .is_err()
+    {
+        return Ok(create_failure(StorageEvidence::NotTouched, None));
     }
     let mut mounts = match coordinator.prepare_storage(sandbox_id, image_digest, &storage) {
         Ok(mounts) => mounts,
         Err("persistent storage seed cleanup uncertain") => {
             return Err("persistent storage seed cleanup uncertain");
         }
-        Err(_) => return Ok(inspect_create_failure(coordinator, &storage)),
+        Err(_) => {
+            coordinator.retire_unmaterialized_incarnation(&request);
+            return Ok(inspect_create_failure(coordinator, &storage));
+        }
     };
     if coordinator
         .prepare_credentials(sandbox_id, image_digest, credentials, &mut mounts)
@@ -553,17 +577,10 @@ fn execute_create_command(
         {
             return Ok(create_failure(StorageEvidence::Unusable, None));
         }
+        coordinator.retire_unmaterialized_incarnation(&request);
         return Ok(inspect_create_failure(coordinator, &storage));
     }
-    match coordinator.execute_lifecycle_effect(&request, Some(spec), Some(policy), mounts, None) {
-        Ok(_) => {}
-        Err(environment_provider::LifecycleEffectError::CreateCleanupProved) => {
-            return Ok(inspect_create_failure(coordinator, &storage));
-        }
-        Err(environment_provider::LifecycleEffectError::Epoch(_)) => {
-            return Err("lifecycle effect failed");
-        }
-    }
+    coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?;
     let inspection =
         coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
     if inspection["state"] != "attached"
@@ -628,13 +645,61 @@ fn execute_effect_command(
             let outcome = execute_create_command(coordinator, command)?;
             Ok(ExecutedEffectResult::Create(outcome))
         }
-        RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
-            let sandbox_id = string("sandboxId")?;
-            let kind = if command.kind == RuntimeEffectKind::DeleteSandbox {
-                LifecycleEffectKind::DeleteSandbox
+        RuntimeEffectKind::DeleteSandbox => {
+            let incarnation = string("incarnationId")?;
+            let name = string("sandboxId")?;
+            let origin = command
+                .origin_physical_epoch
+                .as_deref()
+                .ok_or("Sandbox stop origin unavailable")?;
+            let backend = openshell_address::incarnation_from_backend_binding(
+                string("backendSessionId")?,
+                string("packageSnapshotId")?,
+            );
+            let result = if backend != Some(incarnation) {
+                serde_json::json!({"failureCode": "effect_failed"})
             } else {
-                LifecycleEffectKind::CloseBridge
+                match coordinator.stop_incarnation(incarnation, origin, name) {
+                    Ok(proof) if proof.state == "deleted" => {
+                        let mut result = serde_json::json!({
+                            "state": "deleted",
+                            "proofKind": "exact",
+                            "sandboxId": name,
+                            "incarnationId": incarnation,
+                            "originPhysicalEpoch": origin,
+                            "observingPhysicalEpoch": coordinator.physical_epoch(),
+                        });
+                        if let Some(summary) = proof.resource_summary {
+                            result["resourceSummary"] = summary;
+                        }
+                        result
+                    }
+                    Ok(_) => serde_json::json!({"state": "stop-pending"}),
+                    Err(_) => serde_json::json!({"failureCode": "effect_failed"}),
+                }
             };
+            Ok(ExecutedEffectResult::Json(result))
+        }
+        RuntimeEffectKind::CloseBridge => {
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
+            let sandbox_id = string("sandboxId")?;
+            if !coordinator.has_live_bridge()
+                || openshell_address::incarnation_from_backend_binding(
+                    string("backendSessionId")?,
+                    string("packageSnapshotId")?,
+                ) != Some(incarnation_id)
+                || !coordinator
+                    .prove_incarnation(incarnation_id, Some(generation))
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
+            {
+                return Ok(ExecutedEffectResult::Json(
+                    serde_json::json!({"failureCode": "effect_failed"}),
+                ));
+            }
+            let kind = LifecycleEffectKind::CloseBridge;
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 string("leaseId")?,
@@ -653,10 +718,26 @@ fn execute_effect_command(
         RuntimeEffectKind::OpenBridge => {
             let sandbox_integration_binding_ref =
                 string("sandboxIntegrationBindingRef")?.to_string();
-            let sandbox_id = coordinator
-                .current_sandbox_name()
-                .map_err(|_| "bridge.open has no current Sandbox")?
-                .to_string();
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
+            let reference = coordinator
+                .can_start_incarnation_bridge()
+                .then(|| {
+                    coordinator
+                        .prove_incarnation(incarnation_id, Some(generation))
+                        .ok()
+                })
+                .flatten();
+            let Some(sandbox) = reference else {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({
+                    "accepted": false,
+                    "integrationReady": false,
+                    "state": "binding-conflict",
+                })));
+            };
+            let sandbox_id = sandbox.name.clone();
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 &sandbox_integration_binding_ref,
@@ -807,10 +888,24 @@ fn execute_effect_command(
             if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
                 return Err("file.export terminal maximum invalid");
             }
+            let sandbox_id = string("sandboxId")?;
+            let incarnation = openshell_address::incarnation_from_backend_binding(
+                string("backendSessionId")?,
+                string("packageSnapshotId")?,
+            );
+            if !incarnation.is_some_and(|id| {
+                coordinator
+                    .prove_incarnation(id, None)
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
+            }) {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({
+                    "state": "refused", "reasonCode": "binding_conflict",
+                })));
+            }
             let request = FileEffectRequest {
                 artifact_submission: live,
                 request_id: command.request_id.clone(),
-                sandbox_id: string("sandboxId")?.to_string(),
+                sandbox_id: sandbox_id.to_owned(),
                 slot: string("slot")?.to_string(),
                 relative_path: PathBuf::from(string("relativePath")?),
                 sha256: String::new(),
@@ -845,9 +940,17 @@ fn execute_effect_command(
                 .file_data
                 .as_ref()
                 .ok_or("reference.import raw body missing")?;
+            let sandbox = coordinator
+                .prove_incarnation(
+                    &file_data.incarnation_id,
+                    Some(file_data.attachment_generation),
+                )
+                .map_err(|_| REFERENCE_IMPORT_BINDING_REFUSED)?
+                .clone();
             if let Some(metadata) = command.input.get("providerBinding") {
                 Ok(ExecutedEffectResult::Json(
                     coordinator.import_static_provider(
+                        &sandbox,
                         &command.request_id,
                         &file_data.relative_path,
                         &file_data.entry,
@@ -856,6 +959,7 @@ fn execute_effect_command(
                 ))
             } else {
                 let carriage = coordinator.import_reference(
+                    &sandbox,
                     &command.request_id,
                     &file_data.slot,
                     &file_data.relative_path,
@@ -915,6 +1019,42 @@ fn execute_effect_command(
     result
 }
 
+/// Answers an original-target question on a successor after the outside startup barrier.
+fn observe_prior_epoch_stop(
+    coordinator: &EpochCoordinator,
+    receipt_store: &ReceiptStore,
+    command: &PolledEffectCommand,
+) -> ExecutedEffectResult {
+    let scoped = || {
+        let name = command.input["sandboxId"].as_str()?;
+        let origin = command.origin_physical_epoch.as_deref()?;
+        let incarnation = command.input["incarnationId"].as_str()?;
+        (openshell_address::sandbox_name(incarnation).as_deref() == Ok(name)
+            && openshell_address::incarnation_from_backend_binding(
+                command.input["backendSessionId"].as_str()?,
+                command.input["packageSnapshotId"].as_str()?,
+            ) == Some(incarnation)
+            && origin != coordinator.physical_epoch())
+        .then_some((origin, incarnation, name))
+    };
+    let Some((origin, incarnation, name)) = scoped() else {
+        return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
+    };
+    if !coordinator.can_observe_predecessor_absence()
+        || !matches!(receipt_store.recognizes_stop_origin(origin, name), Ok(true))
+    {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    }
+    ExecutedEffectResult::Json(serde_json::json!({
+        "state": "deleted",
+        "proofKind": "epoch-fenced",
+        "sandboxId": name,
+        "incarnationId": incarnation,
+        "originPhysicalEpoch": origin,
+        "observingPhysicalEpoch": coordinator.physical_epoch(),
+    }))
+}
+
 /// Applies the existing reconnect retention rule to the actual pending-result slot.
 fn clear_pending_after_failure(
     pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
@@ -941,7 +1081,9 @@ fn prepare_epoch_rebuild(
     evidence: &mut EpochEvidenceWriter,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
-    let recovery = epoch_evidence::observe_recovery_at(state_root, marker)
+    sandbox_stop::require_prior_mounts_absent(state_root)?;
+    sandbox_stop::require_prior_mounts_absent(run_root)?;
+    let recovery = epoch_evidence::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
@@ -951,7 +1093,7 @@ fn prepare_epoch_rebuild(
     let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
     let prior_epochs = if expired {
-        Some(recovery.prior_epoch_names.join(","))
+        Some(recovery.prior_epoch_names())
     } else {
         recovery.absent_prior_epochs.clone()
     };
@@ -1478,29 +1620,6 @@ async fn run_sessions(
                         poll_receipts = cursor == nanocore_session::EFFECT_OPERATION_COUNT;
                         let command = match polled_command {
                             Ok(command) => command,
-                            Err(failure)
-                                if matches!(
-                                    failure.reason(),
-                                    "bridge.open command delivery unknown"
-                                        | "static Harness bridge command invalid"
-                                ) =>
-                            {
-                                if coordinator.discard_unknown_bridge_command().is_err() {
-                                    return Err(OuterSessionFailure::terminal(
-                                        OuterSessionStage::Poll,
-                                        OuterSessionOperation::OpenBridge,
-                                        None,
-                                        "bridge.open command cleanup uncertain",
-                                    ));
-                                }
-                                return Err(OuterSessionFailure::terminal(
-                                    OuterSessionStage::Poll,
-                                    OuterSessionOperation::OpenBridge,
-                                    None,
-                                    failure.reason(),
-                                )
-                                .with_reconnect_after(Some(generation)));
-                            }
                             Err(failure) => {
                                 return Err(failure.with_reconnect_after(Some(generation)));
                             }
@@ -1539,6 +1658,11 @@ async fn run_sessions(
                             let executed = match create_admission {
                                 Some(CreateAdmission::Replay(ref outcome)) => {
                                     Ok(ExecutedEffectResult::Create(outcome.clone()))
+                                }
+                                _ if command.kind == RuntimeEffectKind::DeleteSandbox
+                                    && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
+                                {
+                                    Ok(observe_prior_epoch_stop(coordinator, receipt_store, &command))
                                 }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };
@@ -1586,22 +1710,6 @@ async fn run_sessions(
                                     continue;
                                 }
                                 Ok(result) => result,
-                                Err("static Harness bridge command invalid") => {
-                                    if coordinator.discard_unknown_bridge_command().is_err() {
-                                        return Err(OuterSessionFailure::terminal(
-                                            OuterSessionStage::Execute,
-                                            OuterSessionOperation::OpenBridge,
-                                            None,
-                                            "bridge.open command cleanup uncertain",
-                                        ));
-                                    }
-                                    return Err(OuterSessionFailure::terminal(
-                                        OuterSessionStage::Execute,
-                                        OuterSessionOperation::OpenBridge,
-                                        None,
-                                        "bridge.open command delivery unknown",
-                                    ));
-                                }
                                 Err(_error)
                                     if is_definite_import_failure(&command, _error)
                                         || matches!(

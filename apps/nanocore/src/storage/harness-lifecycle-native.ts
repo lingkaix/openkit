@@ -1,14 +1,11 @@
-import { readRetainedV1 } from '@openkit/protocol';
+import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
   isSandboxReleaseRefusalFenced,
   sandboxReleaseRefusalExecutionId,
 } from '../runtime/core-journal-records.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
-import {
-  nanoHostSandboxId,
-  readNanoHostWorkspaceCaptureAnchors,
-} from '../runtime/nanohost-capture-anchors.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -290,7 +287,7 @@ function claimIdleSandboxDrain(
     target.ready !== 1 ||
     target.fresh !== 1 ||
     !target.epoch ||
-    !/^[0-9a-f]{64}$/.test(target.epoch) ||
+    !isEntityId('hepoch', target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
   )
     refuse();
@@ -301,7 +298,7 @@ function claimIdleSandboxDrain(
       { scope: input.incoming, snapshotId: input.incoming.packageSnapshotId },
       input.runtimeTargetId,
       input.originPhysicalEpoch,
-      nanoHostSandboxId(input.sandboxCompatibilityKey),
+      sandbox.id,
       owner
     ).length > 0
   )

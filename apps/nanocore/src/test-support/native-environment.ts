@@ -12,12 +12,6 @@ import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js
 import type { ResolveAgentEnvironmentPackageInput } from '../runtime/agent-environment.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
-  type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
-  getNanoHostRuntimeTarget,
-  type RecordNanoHostRuntimeTargetConnectionCloseInput,
-  type UpsertNanoHostRuntimeTargetInput,
-} from '../runtime/nanohost-runtime-target.js';
-import {
   admitWorkerImageEnvironment,
   insertWorkerImageSettlementInTransaction,
   readAdmittedWorkerImageEnvironment,
@@ -25,8 +19,7 @@ import {
   type WorkerImageSettlement,
   type WorkerImageSettlementIdentity,
 } from '../runtime/worker-image-settlements-records.js';
-import { type CoreDb, openCoreDb } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations, applyServerOwnerJournal } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
@@ -200,12 +193,12 @@ export async function recordTestNativeRuntimeTarget(
 ) {
   const { openAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
   const { value: storage } = await openAdmittedTestNanoHost(coreDb);
-  const existing = storage.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId));
+  const existing = storage.owner.readRuntimeTarget(targetId);
   if (existing.state !== 'ready') throw new Error(`NanoHost target read: ${existing.reason}`);
   if (existing.value) return existing.value;
   const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
     kind: 'allocate',
-    deploymentId: options.deploymentId ?? readDataRootLayoutMarker(coreDb.dataRoot).deploymentId,
+    deploymentId: options.deploymentId ?? readDataRootDeploymentId(coreDb.dataRoot),
     identityId: options.identityId ?? 'identity_local',
     observedAt: options.allocationAt ?? new Date().toISOString(),
     targetId,
@@ -222,7 +215,7 @@ export async function recordTestNativeRuntimeTarget(
     targetId,
     freshEmpty: true,
     observedAt: options.readyAt ?? new Date().toISOString(),
-    physicalEpoch: options.physicalEpoch ?? 'a'.repeat(64),
+    physicalEpoch: options.physicalEpoch ?? 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     receiptStoreId: 'b'.repeat(64),
     predecessorFenced: true,
     ready: true,
@@ -253,6 +246,12 @@ export async function transitionTestNativeRuntimeTarget(
   return result.value;
 }
 
+/** Fields the admitted RuntimeTarget owner accepts without the operation discriminant. */
+type RuntimeTargetFields<Kind extends ControlRuntimeTargetInput['kind']> = Omit<
+  Extract<ControlRuntimeTargetInput, { kind: Kind }>,
+  'kind'
+>;
+
 /**
  * Applies one retired Core runtime-target writer input to the admitted NanoHost owner of the same root.
  * Copies exactly the fields the retired allocate / ready / close writers posted, so fixtures that spread a
@@ -261,28 +260,28 @@ export async function transitionTestNativeRuntimeTarget(
 export async function transitionTestNativeRuntimeTargetFields(
   kind: 'allocate',
   coreDb: CoreDb,
-  input: AllocateNanoHostRuntimeTargetConnectionGenerationInput
+  input: RuntimeTargetFields<'allocate'>
 ): ReturnType<typeof transitionTestNativeRuntimeTarget>;
 export async function transitionTestNativeRuntimeTargetFields(
   kind: 'ready',
   coreDb: CoreDb,
-  input: UpsertNanoHostRuntimeTargetInput
+  input: RuntimeTargetFields<'ready'>
 ): ReturnType<typeof transitionTestNativeRuntimeTarget>;
 export async function transitionTestNativeRuntimeTargetFields(
   kind: 'close',
   coreDb: CoreDb,
-  input: RecordNanoHostRuntimeTargetConnectionCloseInput
+  input: RuntimeTargetFields<'close'>
 ): ReturnType<typeof transitionTestNativeRuntimeTarget>;
 export async function transitionTestNativeRuntimeTargetFields(
   kind: 'allocate' | 'ready' | 'close',
   coreDb: CoreDb,
   input:
-    | AllocateNanoHostRuntimeTargetConnectionGenerationInput
-    | UpsertNanoHostRuntimeTargetInput
-    | RecordNanoHostRuntimeTargetConnectionCloseInput
+    | RuntimeTargetFields<'allocate'>
+    | RuntimeTargetFields<'ready'>
+    | RuntimeTargetFields<'close'>
 ) {
   if (kind === 'allocate') {
-    const value = input as AllocateNanoHostRuntimeTargetConnectionGenerationInput;
+    const value = input as RuntimeTargetFields<'allocate'>;
     return transitionTestNativeRuntimeTarget(coreDb, {
       kind,
       targetId: value.targetId,
@@ -292,7 +291,7 @@ export async function transitionTestNativeRuntimeTargetFields(
     });
   }
   if (kind === 'ready') {
-    const value = input as UpsertNanoHostRuntimeTargetInput;
+    const value = input as RuntimeTargetFields<'ready'>;
     return transitionTestNativeRuntimeTarget(coreDb, {
       kind,
       targetId: value.targetId,
@@ -307,7 +306,7 @@ export async function transitionTestNativeRuntimeTargetFields(
       receiptStoreId: value.receiptStoreId ?? 'b'.repeat(64),
     });
   }
-  const value = input as RecordNanoHostRuntimeTargetConnectionCloseInput;
+  const value = input as RuntimeTargetFields<'close'>;
   return transitionTestNativeRuntimeTarget(coreDb, {
     kind,
     targetId: value.targetId,
@@ -334,9 +333,7 @@ export async function settleTestNativeImageResult(
   const { reopenAdmittedTestNanoHost } = await import('./admitted-nanohost.js');
   const { settlePreparedNanoHostImage } = await import('../app.js');
   const storage = await reopenAdmittedTestNanoHost(coreDb);
-  const current = storage.value.owner.read((sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, targetId)
-  );
+  const current = storage.value.owner.readRuntimeTarget(targetId);
   if (current.state !== 'ready' || !current.value?.physicalEpoch)
     throw new Error('NanoHost fixture image settlement requires a ready target.');
   const { deploymentId, identityId, connectionGeneration, physicalEpoch } = current.value;

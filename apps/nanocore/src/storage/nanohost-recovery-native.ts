@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, readRetainedV1 } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -699,7 +699,10 @@ export type CleanupOnlyNanoHostMutation =
   | { readonly kind: 'claim'; readonly occurrence: NanoHostCleanupOccurrence }
   | { readonly kind: 'failed' }
   | { readonly kind: 'create-failed' }
-  | { readonly kind: 'result'; readonly result: NanoHostClaimedCleanupResult }
+  | {
+      readonly kind: 'result';
+      readonly result: Extract<NanoHostClaimedCleanupResult, { kind: 'deleted' }>;
+    }
   | { readonly kind: 'image'; readonly decision: NonNullable<CleanupOnlyRecovery['imageDecision']> }
   | { readonly kind: 'finish' };
 
@@ -892,13 +895,6 @@ export function applyNanoHostCleanupOnlyMutation(
     });
   }
   const { result } = mutation;
-  const absent =
-    result.kind === 'fenced-absence' &&
-    result.originPhysicalEpoch === session.originPhysicalEpoch &&
-    target.physicalEpoch !== session.originPhysicalEpoch &&
-    (!proof?.occurrence ||
-      (target.identityId === proof.occurrence.identityId &&
-        target.connectionGeneration > proof.occurrence.connectionGeneration));
   const deleted =
     result.kind === 'deleted' &&
     proof?.occurrence &&
@@ -912,7 +908,7 @@ export function applyNanoHostCleanupOnlyMutation(
   if (
     !['cleanup-failed', 'cleanup-pending'].includes(session.state) ||
     proof?.physicalCleanup ||
-    (!absent && !deleted)
+    !deleted
   )
     throw new Error('Unused NanoHost claim has no original result.');
   if (session.state === 'cleanup-failed')
@@ -932,9 +928,7 @@ export function applyNanoHostCleanupOnlyMutation(
     occurrence: proof?.occurrence ?? null,
     ...(readyBindingProof ? { readyBindingProof } : {}),
     physicalCleanup: {
-      connectionGeneration: deleted
-        ? proof!.occurrence!.connectionGeneration
-        : target.connectionGeneration,
+      connectionGeneration: proof!.occurrence!.connectionGeneration,
       physicalEpoch: target.physicalEpoch,
       observedAt,
     },
@@ -1016,7 +1010,7 @@ export type NanoHostRecoveryMutation = {
       readonly cleanupOccurrence?: NanoHostCleanupOccurrence | undefined;
       readonly cleanupUnknownRequestId?: string | undefined;
       readonly cleanupResult?:
-        | NanoHostClaimedCleanupResult
+        | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>
         | NanoHostWorkspaceCleanupProof
         | z.output<typeof NanoHostHarnessCloseProofSchema>
         | undefined;
@@ -1254,7 +1248,7 @@ export function verifyNanoHostPreparationCleanupPlacement(
     target.freshEmpty &&
     target.predecessorFenced &&
     target.physicalEpoch !== null &&
-    /^[a-f0-9]{64}$/.test(target.physicalEpoch) &&
+    isEntityId('hepoch', target.physicalEpoch) &&
     includesCleanupPlacement(lease, session, receipt, target)
   );
 }
@@ -1278,7 +1272,7 @@ export function readNanoHostPhysicalCleanupReceipt(
     !target.freshEmpty ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.deploymentId !== session.deploymentId ||
     !isDeepStrictEqual(target, expectedTarget)
   )
@@ -1550,7 +1544,7 @@ export function applyNanoHostRecoveryMutation(
       !target.freshEmpty ||
       !target.predecessorFenced ||
       !target.physicalEpoch ||
-      !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+      !isEntityId('hepoch', target.physicalEpoch) ||
       target.deploymentId !== session.deploymentId ||
       attempt.phase === 'open' ||
       !includesOriginalCleanupGeneration(input.lease, session, {
@@ -1627,13 +1621,6 @@ export function applyNanoHostRecoveryMutation(
             target.physicalEpoch === session.originPhysicalEpoch &&
             result.observedAt === observedAt &&
             isDeepStrictEqual(cleanupReaders?.readIdleDelete?.(session), result);
-          break;
-        case 'fenced-absence':
-          proved =
-            sameTarget &&
-            result.originPhysicalEpoch === session.originPhysicalEpoch &&
-            target.physicalEpoch !== result.originPhysicalEpoch &&
-            (!proof.cleanupUnknownAt || target.observedAt > proof.cleanupUnknownAt);
           break;
         case 'harness-close':
           proved =

@@ -1,3 +1,4 @@
+import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 const id = z.string();
@@ -14,7 +15,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       predecessorFenced: z.boolean(),
       ready: z.boolean(),
       freshEmpty: z.boolean(),
-      physicalEpoch: z.string(),
+      physicalEpoch: NanoHostPhysicalEpochSchema,
       receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
     })
     .strict(),
@@ -41,7 +42,7 @@ export const ControlRuntimeTargetResultSchema = z
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),
-    physicalEpoch: z.string().nullable(),
+    physicalEpoch: NanoHostPhysicalEpochSchema.nullable(),
     receiptStoreId: z
       .string()
       .regex(/^[0-9a-f]{64}$/)

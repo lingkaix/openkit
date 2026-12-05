@@ -131,6 +131,41 @@ export const InvitationIdSchema = z.string().regex(entityIdPattern('inv'));
 /** Canonical dep entity identity at a boundary that names its kind. */
 export const DeploymentIdSchema = z.string().regex(entityIdPattern('dep'));
 
+/** Full authority-bearing identity of one NanoHost physical Epoch. */
+export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hepoch'));
+
+/** Full authority-bearing identity of one Sandbox incarnation. */
+export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
+
+/** Selects the original NanoHost Sandbox attachment for bridge and raw import carriage. */
+export const SandboxAttachmentSelectorSchema = z.strictObject({
+  incarnationId: SandboxIncarnationIdSchema,
+  attachmentGeneration: z.number().int().positive().safe(),
+});
+
+/** A physical stop receipt contains the observing and original Epochs or preserves the hold. */
+export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
+  z.strictObject({
+    requestId: z.string().regex(/^[0-9a-f]{64}$/),
+    state: z.literal('stop-pending'),
+  }),
+  z.strictObject({
+    requestId: z.string().regex(/^[0-9a-f]{64}$/),
+    state: z.literal('deleted'),
+    proofKind: z.enum(['exact', 'epoch-fenced']),
+    incarnationId: SandboxIncarnationIdSchema,
+    sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
+    originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+    observingPhysicalEpoch: NanoHostPhysicalEpochSchema,
+  }),
+]);
+
+/** Raw reference import projects the same selector as the JSON bridge commands. */
+export const REFERENCE_IMPORT_SELECTOR_HEADERS = {
+  incarnationId: 'x-openkit-incarnation-id',
+  attachmentGeneration: 'x-openkit-attachment-generation',
+} as const;
+
 /** Canonical ks entity identity at a boundary that names its kind. */
 export const KnowledgeSourceIdSchema = z.string().regex(entityIdPattern('ks'));
 

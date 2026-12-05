@@ -3,6 +3,7 @@ import {
   NanoHostRuntimeTargetStatusResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
+import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
@@ -517,7 +518,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     );
   }
   if (
-    (row.ready === 1 && (!row.physical_epoch || !/^[0-9a-f]{64}$/.test(row.physical_epoch))) ||
+    (row.ready === 1 && (!row.physical_epoch || !isEntityId('hepoch', row.physical_epoch))) ||
     (row.ready === 0 && row.physical_epoch !== null) ||
     (row.receipt_store_id !== null && !/^[0-9a-f]{64}$/.test(row.receipt_store_id))
   ) {
@@ -542,7 +543,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
 
 /** Validates one live physical Epoch witness and rejects the reserved cutover marker. */
 export function requireNanoHostPhysicalEpoch(value: string): string {
-  if (!/^[0-9a-f]{64}$/.test(value)) {
+  if (!isEntityId('hepoch', value)) {
     throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
   }
   return value;

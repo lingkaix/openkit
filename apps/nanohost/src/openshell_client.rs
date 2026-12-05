@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,14 +101,23 @@ fn classify_ready_observation(
 }
 
 /// Builds the sole NanoHost-generated Docker bind envelope for retained volumes.
+#[cfg(test)]
 pub(crate) fn storage_driver_config(mounts: &[StorageMount]) -> Result<Option<Struct>, EpochFault> {
+    storage_driver_config_for_projection(mounts, None)
+}
+
+fn storage_driver_config_for_projection(
+    mounts: &[StorageMount],
+    projection: Option<&Path>,
+) -> Result<Option<Struct>, EpochFault> {
     if mounts.is_empty() {
         return Ok(None);
     }
     let mut targets = std::collections::BTreeSet::new();
     let values = mounts
         .iter()
-        .map(|mount| {
+        .enumerate()
+        .map(|(index, mount)| {
             let source = mount
                 .source
                 .to_str()
@@ -123,6 +132,11 @@ pub(crate) fn storage_driver_config(mounts: &[StorageMount]) -> Result<Option<St
                         }
                 })
                 .ok_or(EpochFault::IdentityMismatch)?;
+            let projected = projection.map(|root| root.join(index.to_string()));
+            let source = match projected.as_deref() {
+                Some(path) => path.to_str().ok_or(EpochFault::IdentityMismatch)?,
+                None => source,
+            };
             if !mount.target.starts_with('/')
                 || mount.target.chars().any(char::is_control)
                 || !targets.insert(mount.target.as_str())
@@ -307,6 +321,11 @@ impl LifecycleEffectRequest {
         &self.request_id
     }
 
+    /// Returns the original attempt lineage admitted for this request.
+    pub(crate) fn attempt_lineage(&self) -> &str {
+        &self.authority_id
+    }
+
     /// Returns the exact sandbox identity.
     pub fn sandbox_id(&self) -> &str {
         &self.sandbox_id
@@ -436,6 +455,8 @@ pub struct NanoHostOpenShellClient {
     ready_timeout: Duration,
     #[cfg(test)]
     fixture_accepted_create: Option<mpsc::UnboundedSender<(String, String)>>,
+    #[cfg(test)]
+    fixture_create_dispatch: Option<mpsc::UnboundedSender<String>>,
 }
 
 #[allow(dead_code)]
@@ -504,6 +525,11 @@ pub(crate) async fn observed_release_identity(
 }
 
 impl NanoHostOpenShellClient {
+    /// Returns the Gateway endpoint already bound to this Epoch's SDK.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Describes the epoch-local Gateway connection before it becomes ready.
     pub fn new(endpoint: String, auth_path: PathBuf) -> Self {
         Self {
@@ -514,6 +540,8 @@ impl NanoHostOpenShellClient {
             ready_timeout: READY_POLL_TIMEOUT,
             #[cfg(test)]
             fixture_accepted_create: None,
+            #[cfg(test)]
+            fixture_create_dispatch: None,
         }
     }
 
@@ -901,7 +929,7 @@ impl NanoHostOpenShellClient {
         let request = Self::sandbox_create_request(
             spec,
             policy,
-            storage_mounts,
+            (storage_mounts, None),
             expected_name.clone(),
             "default",
         )?;
@@ -1003,11 +1031,11 @@ impl NanoHostOpenShellClient {
     fn sandbox_create_request(
         spec: SandboxSpec,
         policy: SandboxPolicy,
-        storage_mounts: &[StorageMount],
+        storage: (&[StorageMount], Option<&Path>),
         name: String,
         workspace: &str,
     ) -> Result<CreateSandboxRequest, EpochFault> {
-        let driver_config = storage_driver_config(storage_mounts)?;
+        let driver_config = storage_driver_config_for_projection(storage.0, storage.1)?;
         Ok(CreateSandboxRequest {
             spec: Some(RawSandboxSpec {
                 environment: spec.environment,
@@ -1896,9 +1924,30 @@ impl NanoHostOpenShellClient {
         &self,
         bound: &BoundAddress<'_, '_>,
         original_intent: &str,
-        mut spec: SandboxSpec,
+        spec: SandboxSpec,
         policy: SandboxPolicy,
         mounts: &[StorageMount],
+        deadline: tokio::time::Instant,
+    ) -> Result<SandboxRef, AddressError> {
+        self.create_projected_incarnation(
+            bound,
+            original_intent,
+            spec,
+            policy,
+            (mounts, None),
+            deadline,
+        )
+        .await
+    }
+
+    /// Sends the original Create with only the Epoch-owned daemon projections.
+    pub(crate) async fn create_projected_incarnation(
+        &self,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        mut spec: SandboxSpec,
+        policy: SandboxPolicy,
+        storage: (&[StorageMount], Option<&Path>),
         deadline: tokio::time::Instant,
     ) -> Result<SandboxRef, AddressError> {
         bound.create_labels(original_intent, &mut spec.labels)?;
@@ -1909,12 +1958,16 @@ impl NanoHostOpenShellClient {
         let request = Self::sandbox_create_request(
             spec,
             policy,
-            mounts,
+            storage,
             bound.name().to_owned(),
             bound.scope().workspace,
         )
         .map_err(|_| AddressError::Conflict)?;
         tokio::time::timeout_at(deadline, async {
+            #[cfg(test)]
+            if let Some(observer) = &self.fixture_create_dispatch {
+                let _ = observer.send(bound.name().to_owned());
+            }
             let accepted_id = match client.raw_grpc().create_sandbox(request).await {
                 Ok(response) => {
                     let meta = response
@@ -1925,14 +1978,16 @@ impl NanoHostOpenShellClient {
                     bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
                     meta.id
                 }
+                // The original receipt owns replay. A provider collision is never adoption.
                 Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                    self.inspect_incarnation(bound)
-                        .await?
-                        .ok_or(AddressError::Conflict)?
-                        .id
+                    return Err(AddressError::Conflict);
                 }
                 Err(_) => return Err(AddressError::Unknown),
             };
+            #[cfg(test)]
+            if let Some(accepted) = &self.fixture_accepted_create {
+                let _ = accepted.send((bound.name().to_owned(), accepted_id.clone()));
+            }
             loop {
                 let observed = self
                     .inspect_incarnation(bound)
@@ -2129,6 +2184,48 @@ impl NanoHostOpenShellClient {
     ) -> mpsc::UnboundedReceiver<(String, String)> {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.fixture_accepted_create = Some(sender);
+        receiver
+    }
+
+    /// Authenticates the stock provider's admitted identity before its delayed provisioning ends.
+    pub(crate) async fn fixture_dispatch_pending_create(
+        &self,
+        bound: &BoundAddress<'_, '_>,
+        original_intent: &str,
+        mut spec: SandboxSpec,
+        policy: SandboxPolicy,
+        mounts: &[StorageMount],
+        projection: &Path,
+    ) -> Result<String, AddressError> {
+        bound.create_labels(original_intent, &mut spec.labels)?;
+        let request = Self::sandbox_create_request(
+            spec,
+            policy,
+            (mounts, Some(projection)),
+            bound.name().to_owned(),
+            bound.scope().workspace,
+        )
+        .map_err(|_| AddressError::Conflict)?;
+        let response = self
+            .connected()
+            .map_err(|_| AddressError::Unknown)?
+            .raw_grpc()
+            .create_sandbox(request)
+            .await
+            .map_err(|_| AddressError::Unknown)?;
+        let meta = response
+            .into_inner()
+            .sandbox
+            .and_then(|sandbox| sandbox.metadata)
+            .ok_or(AddressError::Unknown)?;
+        bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
+        Ok(meta.id)
+    }
+
+    /// Observes real Create dispatches, including refused provider calls.
+    pub(crate) fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.fixture_create_dispatch = Some(sender);
         receiver
     }
 

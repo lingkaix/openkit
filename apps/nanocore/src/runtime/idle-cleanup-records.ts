@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { CoreDb } from '../storage/db.js';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 
 /** Reads current attempts for one original physical Sandbox, excluding only the exact unused admission. */
 export function nonClosedSandboxAttempts(
@@ -16,7 +16,7 @@ export function nonClosedSandboxAttempts(
   },
   runtimeTargetId: string,
   originPhysicalEpoch: string,
-  sandboxId: string,
+  incarnationId: string | undefined,
   owner: { readonly sqlite: Database.Database }
 ): Array<{ attemptId: string; deadline: string | null }> {
   const sessions = owner.sqlite
@@ -38,7 +38,11 @@ export function nonClosedSandboxAttempts(
     WHERE a.attempt_id=?
   `);
   return sessions
-    .filter((row) => nanoHostSandboxIdFromBackendSessionId(row.backendSessionId) === sandboxId)
+    .filter(
+      (row) =>
+        incarnationId === undefined ||
+        nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === incarnationId
+    )
     .flatMap(({ attemptId, agentSessionId }) => {
       const attempt = active.get(
         environmentPackage.scope.workspaceId,

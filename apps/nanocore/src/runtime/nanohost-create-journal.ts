@@ -1,3 +1,4 @@
+import { isEntityId } from '@openkit/protocol';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
@@ -62,7 +63,7 @@ export function readCreateOccurrence(
     !storageRef ||
     !identityId ||
     !originPhysicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(originPhysicalEpoch) ||
+    !isEntityId('hepoch', originPhysicalEpoch) ||
     !connectionGeneration ||
     !Number.isSafeInteger(Number(connectionGeneration)) ||
     !generation ||

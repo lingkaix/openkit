@@ -43,19 +43,19 @@
           "name": "createNanoHostEffectRequest",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "line": 19
+          "line": 20
         },
         {
           "name": "stableNanoHostEffectJson",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "line": 95
+          "line": 101
         },
         {
           "name": "nanoHostSandboxIdFromBackendSessionId",
           "kind": "function",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "line": 109
+          "line": 161
         },
         {
           "name": "openCoreDb",
@@ -539,7 +539,7 @@
           "name": "readRestartUnusedNanoHostPreparation",
           "kind": "function",
           "path": "apps/nanocore/src/storage/nanohost-recovery-native.ts",
-          "line": 163
+          "line": 147
         },
         {
           "name": "acquireDataRootLock",

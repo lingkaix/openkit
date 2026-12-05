@@ -23,6 +23,10 @@ M3 applies the exact admitted Thread and Turn revisions in `control-store-produc
 
 M7 keys fixed carriage by operation and original request ID and repeats live physical authority at first write. Native RuntimeTarget retirement retains the original target, generation and predecessor fence. The exact applied Core receipt precedes Native settlement. The old physical Epoch is terminal for Vault writer delegation. A distinct successor Epoch must establish its own readiness, and absence proof still requires the exact applied original receipt. M7 revokes the selected run's access tokens or the disabled user's access tokens through `access-token-store.ts` in the caller's existing Core transaction.
 
+O24 uses the canonical `sbxi_<uuidv7>` as its runtime ID. O18 retains the original incarnation in the per-package backend binding before Create contact. O35 keys the original Create from that binding and its payload. O31 projects the current canonical `hepoch_<uuidv7>`. O28 retains the exact attachment generation.
+
+An authenticated successor stop observation reports physical absence for the original O24 incarnation only. M7 verifies the applied O31 Epoch fence. O17, O18 and the affected O28 claim remain held for S5.
+
 ## Boundaries
 
 This file does not own object semantics, does not promote implementation details into the abstract core model, and does not authorize product-code changes. It does not replace the conceptual owners indexed by the core README. It excludes external test doubles and does not treat test-only writers as production writers. Citations are current-head evidence and can become stale when code moves; the checker detects missing paths and impossible line ranges but cannot prove semantic completeness.

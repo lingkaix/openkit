@@ -1,9 +1,10 @@
+import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Symmetric application bound below the native control-carriage ceiling. */
 export const CREATE_RECEIPT_REPORT_MAX_BYTES = 192 * 1024;
 
-/** A Host store id, physical Epoch, or request ID in first-party carriage. */
+/** A Host store id or request ID in first-party carriage. */
 export const NanoHostSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const identity = z.string().min(1).max(512);
@@ -55,7 +56,7 @@ const receipt = z.strictObject({
   attemptId: identity,
   identityId: identity,
   deploymentId: identity,
-  originPhysicalEpoch: NanoHostSha256Schema,
+  originPhysicalEpoch: NanoHostPhysicalEpochSchema,
   sandboxId: identity,
   storageRef: identity,
   attachmentGeneration: generation,
@@ -67,7 +68,7 @@ const receipt = z.strictObject({
 export const CreateReceiptReportSchema = z.strictObject({
   schemaVersion: z.literal(1),
   storeInstanceId: NanoHostSha256Schema,
-  currentPhysicalEpoch: NanoHostSha256Schema,
+  currentPhysicalEpoch: NanoHostPhysicalEpochSchema,
   lastReadinessGeneration: z.number().int().nonnegative().safe(),
   reports: z
     .array(

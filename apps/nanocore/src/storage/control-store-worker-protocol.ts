@@ -17,6 +17,7 @@ import {
   ItemSchema,
   KernelAuditEvidenceSchema,
   KnowledgeBaseIdSchema,
+  NanoHostPhysicalEpochSchema,
   PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
@@ -813,7 +814,7 @@ export interface ServerOwnerDescriptor<
 const nanoHostEpochPlacement = z.strictObject({
   deploymentId: z.string().min(1),
   runtimeTargetId: z.string().min(1),
-  physicalEpoch: z.string().regex(/^[a-f0-9]{64}$/u),
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   generation: z.string().regex(/^[1-9][0-9]*$/u),
 }) satisfies z.ZodType<NanoHostEpochPlacement>;
 
@@ -901,10 +902,6 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
           requestId: z.string().regex(/^[a-f0-9]{64}$/),
           observedAt: z.iso.datetime({ precision: 3 }),
         }),
-        z.strictObject({
-          kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
-        }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
       ])
@@ -981,10 +978,6 @@ const cleanupOnlyClassification = z.strictObject({
         z.strictObject({
           kind: z.literal('deleted'),
           requestId: z.string().regex(/^[a-f0-9]{64}$/),
-        }),
-        z.strictObject({
-          kind: z.literal('fenced-absence'),
-          originPhysicalEpoch: z.string().regex(/^[a-f0-9]{64}$/),
         }),
       ]),
     }),

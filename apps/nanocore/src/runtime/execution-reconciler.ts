@@ -1,5 +1,6 @@
 import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { isEntityId } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
@@ -17,10 +18,10 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import { commandInputHash } from './idempotent-command.js';
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
@@ -74,9 +75,7 @@ export function readConsumedIdleDelete(
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
     !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [
-      commandInputHash({ sandboxId, state: 'deleted' }),
-    ]) ||
+    !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]) ||
     !hasCoreIdleCleanupConsumption(db, original)
   )
     return null;
@@ -223,22 +222,9 @@ export class ExecutionReconciler {
       if (operation === 'sandbox.delete')
         deleted = readConsumedIdleDelete(db, session) ?? undefined;
     }
-    const currentTarget = nanoHost.readTarget(session.runtimeTargetId);
-    const target = currentTarget.state === 'ready' ? currentTarget.value : null;
-    const absent =
-      target?.deploymentId === session.deploymentId &&
-      target.predecessorFenced &&
-      target.ready &&
-      target.freshEmpty &&
-      target.physicalEpoch &&
-      /^[0-9a-f]{64}$/.test(target.physicalEpoch) &&
-      target.physicalEpoch !== session.originPhysicalEpoch;
-    if (residentBinding !== undefined && (deleted || absent)) {
+    if (residentBinding !== undefined && deleted) {
       const resident = nanoHost.readResident(residentBinding);
-      if (resident.state === 'ready' && resident.value === null)
-        return absent
-          ? { kind: 'fenced-absence', originPhysicalEpoch: session.originPhysicalEpoch }
-          : (deleted ?? null);
+      if (resident.state === 'ready' && resident.value === null) return deleted;
     }
     return null;
   }
@@ -339,15 +325,19 @@ export class ExecutionReconciler {
       !target.freshEmpty ||
       target.deploymentId !== session.deploymentId ||
       !target.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+      !isEntityId('hepoch', target.physicalEpoch)
     )
       throw new NanoHostCleanupFencePendingError();
     if (target.physicalEpoch !== session.originPhysicalEpoch)
-      return { ...selected, action: 'release' };
+      throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
-      if (operation === 'sandbox.delete') return { ...selected, action: 'release' };
+      if (operation === 'sandbox.delete') {
+        if (!isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]))
+          throw new NanoHostCleanupFencePendingError();
+        return { ...selected, action: 'release' };
+      }
       const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
         attemptId: session.attemptId,
         sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),

@@ -10,6 +10,7 @@ import {
   canonicalJsonText,
   compareCodeUnits,
   deriveEntityId,
+  isEntityId,
   type KernelAuditEvent,
   readRetainedV1,
 } from '@openkit/protocol';
@@ -88,6 +89,8 @@ import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
@@ -2361,7 +2364,7 @@ function provesCurrentVolumeAttachment(
        FROM sandbox_runtime_records s
        WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
          AND s.origin_physical_epoch = @epoch
-         AND ('nh-' || substr(s.sandbox_compatibility_key, 1, 16)) = @sandboxId
+         AND s.sandbox_runtime_id = @incarnationId
          AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
            SELECT 1 FROM harness_instance_records h
            JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
@@ -2379,7 +2382,7 @@ function provesCurrentVolumeAttachment(
         sandboxBindingRef,
         targetId: session.runtimeTargetId,
         epoch: session.originPhysicalEpoch,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+        incarnationId: nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId),
       }) !== undefined
   );
 }
@@ -4089,7 +4092,7 @@ export function reserveCoreIdleCleanupInDb(
     !target.freshEmpty ||
     target.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== input.originPhysicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(input.originPhysicalEpoch)
+    !isEntityId('hepoch', input.originPhysicalEpoch)
   )
     throw new CoreJournalRefusal(
       'Core idle cleanup has no exact closed resident provenance or current Epoch.'
@@ -4111,10 +4114,13 @@ export function reserveCoreIdleCleanupInDb(
   const resident = native
     .prepare(`SELECT sandbox_runtime_id AS id, drain_state AS drain FROM sandbox_runtime_records
       WHERE sandbox_binding_ref = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
-      AND ('nh-' || substr(sandbox_compatibility_key, 1, 16)) = ?`)
-    .get(input.sandboxBindingRef, target.targetId, input.originPhysicalEpoch, sandboxId) as
-    | { id: string; drain: string }
-    | undefined;
+      AND sandbox_runtime_id = ?`)
+    .get(
+      input.sandboxBindingRef,
+      target.targetId,
+      input.originPhysicalEpoch,
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)
+    ) as { id: string; drain: string } | undefined;
   const nativeRead = createNanoHostCoreReads({
     read: (query) => ({ state: 'ready', value: query(native) }),
   });
@@ -4130,7 +4136,7 @@ export function reserveCoreIdleCleanupInDb(
       { scope: input.package, snapshotId: input.package.snapshotId },
       target.targetId,
       input.originPhysicalEpoch,
-      sandboxId,
+      resident.id,
       nanoHost
     ).some((active) => !refusal || active.attemptId !== attempt.attemptId) ||
     (!refusal &&
@@ -4457,7 +4463,7 @@ function requireReleaseRefusalHandoff(
     !target.predecessorFenced ||
     target.deploymentId !== anchor.deploymentId ||
     !target.physicalEpoch ||
-    !/^[0-9a-f]{64}$/.test(target.physicalEpoch)
+    !isEntityId('hepoch', target.physicalEpoch)
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
@@ -4475,6 +4481,7 @@ function requireReleaseRefusalHandoff(
       original.carriage.bindingRef !== order.bindingRef ||
       original.control.attemptId !== attempt.attemptId ||
       !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
+      !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(anchor)]) ||
       !hasCoreIdleCleanupConsumption(db, original)
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
@@ -4900,7 +4907,7 @@ export function applyUndeliveredRefusalSuccessorInDb(
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     !target.physicalEpoch ||
-    !/^[a-f0-9]{64}$/.test(target.physicalEpoch) ||
+    !isEntityId('hepoch', target.physicalEpoch) ||
     target.physicalEpoch === session.originPhysicalEpoch
   )
     throw new ControlProductPreconditionError();

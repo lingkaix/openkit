@@ -365,7 +365,14 @@ export async function createNativeTaskAdmissionFixture(
             for (const binding of harness.values()) binding.state = 'closed';
         outside.integrationBindingRef = undefined;
         return request.kind === 'sandbox.delete'
-          ? { state: 'deleted', sandboxId: request.input.sandboxId }
+          ? {
+              state: 'deleted',
+              sandboxId: request.input.sandboxId,
+              incarnationId: request.input.incarnationId,
+              proofKind: 'exact',
+              originPhysicalEpoch: runtimeTarget.physicalEpoch,
+              observingPhysicalEpoch: runtimeTarget.physicalEpoch,
+            }
           : { state: 'closed' };
       }
       throw new Error(`Unexpected native Mode trial effect: ${request.kind}`);

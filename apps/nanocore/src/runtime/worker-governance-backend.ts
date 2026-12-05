@@ -339,7 +339,9 @@ export interface WorkerGovernanceMaterializationContext {
   /** Current exact canonical suppliers for disposable live originals; never serialized or retained. */
   contextPackageSources?: readonly WorkerContextPackageSourceFileInput[];
   /** Acknowledges durable Core execution lineage after all no-effect capacity refusals and before any incoming reservation or effect. */
-  beforeMaterialization?: () => void | Promise<void>;
+  beforeMaterialization?: (
+    identity?: WorkerGovernanceBackendSessionIdentity
+  ) => void | Promise<void>;
   /** Workspace data root used to read verified Skill snapshots for worker-supply imports. */
   dataRoot?: string;
   /** Untrusted reference-only Provider preparation; the backend validates its closed intent before effects. */

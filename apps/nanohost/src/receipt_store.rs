@@ -119,6 +119,7 @@ pub(crate) struct ReceiptStore {
     directory: File,
     _lock: File,
     identity: StoreIdentity,
+    previous_epoch: Option<String>,
 }
 
 impl ReceiptStore {
@@ -144,7 +145,7 @@ impl ReceiptStore {
         context: &CredentialSelectionContext,
         epoch: &str,
     ) -> io::Result<Self> {
-        if !hex_id(epoch) {
+        if !crate::nanocore_session::is_physical_epoch(epoch) {
             return Err(invalid());
         }
         match DirBuilder::new().mode(0o700).create(root) {
@@ -177,7 +178,9 @@ impl ReceiptStore {
                     && identity.identity_id == context.identity_id
                     && identity.deployment_id == context.deployment_id
                     && hex_id(&identity.store_instance_id)
-                    && hex_id(&identity.current_physical_epoch)
+                    && crate::nanocore_session::is_physical_epoch(
+                        &identity.current_physical_epoch,
+                    )
                     && identity
                         .retired_in_current_epoch
                         .iter()
@@ -215,6 +218,7 @@ impl ReceiptStore {
             directory,
             _lock: lock,
             identity,
+            previous_epoch: None,
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
@@ -223,6 +227,7 @@ impl ReceiptStore {
             store.check_identity()?;
             store.discard_uncommitted_receipts()?;
             if store.identity.current_physical_epoch != epoch {
+                store.previous_epoch = Some(store.identity.current_physical_epoch.clone());
                 let mut next = store.identity.clone();
                 next.current_physical_epoch = epoch.to_owned();
                 next.retired_in_current_epoch.clear();
@@ -230,6 +235,39 @@ impl ReceiptStore {
             }
         }
         Ok(store)
+    }
+
+    /// Recognizes an original from this authenticated receipt store after the startup barrier.
+    ///
+    /// Older Epochs remain eligible through the original retained Create receipt. Retired or
+    /// unrecognized scope remains pending. This read cannot issue or replay any command.
+    pub(crate) fn recognizes_stop_origin(
+        &self,
+        origin: &str,
+        sandbox_id: &str,
+    ) -> io::Result<bool> {
+        self.check_identity()?;
+        if origin == self.identity.current_physical_epoch {
+            return Ok(false);
+        }
+        if self.previous_epoch.as_deref() == Some(origin) {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(&self.root)?.take(4096) {
+            let name = entry?.file_name();
+            let Some(key) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|key| hex_id(key))
+            else {
+                continue;
+            };
+            let receipt = self.read_record(key)?;
+            if receipt.origin_physical_epoch == origin && receipt.sandbox_id == sandbox_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns the store pin for authenticated readiness.
@@ -411,7 +449,7 @@ impl ReceiptStore {
             || next.identity_id != committed.identity_id
             || next.deployment_id != committed.deployment_id
             || next.store_instance_id != committed.store_instance_id
-            || !hex_id(&next.current_physical_epoch)
+            || !crate::nanocore_session::is_physical_epoch(&next.current_physical_epoch)
         {
             return Err(invalid());
         }
@@ -503,7 +541,7 @@ impl ReceiptStore {
             || record.operation != "sandbox.create"
             || record.identity_id != self.identity.identity_id
             || record.deployment_id != self.identity.deployment_id
-            || !hex_id(&record.origin_physical_epoch)
+            || !crate::nanocore_session::is_physical_epoch(&record.origin_physical_epoch)
             || !valid_id(&record.attempt_id)
             || !valid_id(&record.sandbox_id)
             || !valid_id(&record.storage_ref)
@@ -721,6 +759,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const EPOCH_1: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
+    const EPOCH_2: &str = "hepoch_019af584-0001-7abc-8123-456789abcdef";
+    const EPOCH_3: &str = "hepoch_019af584-0002-7abc-8123-456789abcdef";
+    const EPOCH_4: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -769,7 +812,7 @@ mod tests {
     #[test]
     fn admission_survives_restart_without_reexecution_or_retaining_input() {
         let fixture = Fixture::new();
-        let epoch = "1".repeat(64);
+        let epoch = EPOCH_1;
         let mut store = fixture.open(&epoch).unwrap();
         assert!(
             fixture.open(&epoch).is_err(),
@@ -795,7 +838,7 @@ mod tests {
             "admitted"
         );
         assert!(reopened.admit(&key, &epoch, &input).is_err());
-        let successor = "2".repeat(64);
+        let successor = EPOCH_2;
         drop(reopened);
         let mut new_epoch = fixture.open(&successor).unwrap();
         assert!(new_epoch.admit(&key, &epoch, &input).is_err());
@@ -805,7 +848,7 @@ mod tests {
     #[test]
     fn compact_settlement_of_large_escaped_outcome_replays_exact_digest_then_retires() {
         let fixture = Fixture::new();
-        let epoch = "1".repeat(64);
+        let epoch = EPOCH_1;
         let input = Fixture::command();
         let key = create_request_id(&input).unwrap();
         let mut store = fixture.open(&epoch).unwrap();
@@ -856,7 +899,7 @@ mod tests {
             "conflicting-pin",
         ] {
             let fixture = Fixture::new();
-            let epoch = "1".repeat(64);
+            let epoch = EPOCH_1;
             let input = Fixture::command();
             let key = create_request_id(&input).unwrap();
             let mut store = fixture.open(&epoch).unwrap();
@@ -879,7 +922,7 @@ mod tests {
                     next.last_readiness_generation += 1;
                 }
                 "epoch-rollover" => {
-                    next.current_physical_epoch = "2".repeat(64);
+                    next.current_physical_epoch = EPOCH_2.to_owned();
                 }
                 _ => {
                     next.store_instance_id = "f".repeat(64);
@@ -903,7 +946,7 @@ mod tests {
             drop(store);
 
             if cut == "conflicting-pin" {
-                assert!(fixture.open(&"2".repeat(64)).is_err());
+                assert!(fixture.open(EPOCH_2).is_err());
                 assert_eq!(
                     fs::read(staging.parent().unwrap().join(IDENTITY)).unwrap(),
                     committed
@@ -911,7 +954,7 @@ mod tests {
                 assert!(staging.is_file());
                 continue;
             }
-            for successor in ["3".repeat(64), "4".repeat(64)] {
+            for successor in [EPOCH_3, EPOCH_4] {
                 let reopened = fixture.open(&successor).expect(cut);
                 assert_eq!(reopened.instance_id(), pin);
                 assert_eq!(reopened.identity.last_readiness_generation, 1);
@@ -926,7 +969,7 @@ mod tests {
     fn interrupted_receipt_writes_preserve_the_committed_outcome_and_inventory() {
         for completed in [false, true] {
             let fixture = Fixture::new();
-            let epoch = "1".repeat(64);
+            let epoch = EPOCH_1;
             let input = Fixture::command();
             let key = create_request_id(&input).unwrap();
             let mut store = fixture.open(&epoch).unwrap();
@@ -960,7 +1003,7 @@ mod tests {
             drop(file);
             drop(store);
 
-            let successor = fixture.open(&"2".repeat(64)).unwrap();
+            let successor = fixture.open(EPOCH_2).unwrap();
             assert_eq!(successor.retained_page(&mut None).unwrap(), inventory);
             assert_eq!(fs::read(successor.record_path(&key)).unwrap(), committed);
             assert_eq!(
@@ -973,7 +1016,7 @@ mod tests {
     #[test]
     fn retained_page_reaches_the_129th_key_without_retiring_any_other_key() {
         let fixture = Fixture::new();
-        let epoch = "1".repeat(64);
+        let epoch = EPOCH_1;
         let mut store = fixture.open(&epoch).unwrap();
         let mut keys = Vec::new();
         for index in 0..129 {
@@ -1000,7 +1043,7 @@ mod tests {
     #[test]
     fn staged_or_unreadable_receipt_and_lost_store_identity_fail_closed() {
         let fixture = Fixture::new();
-        let epoch = "1".repeat(64);
+        let epoch = EPOCH_1;
         let input = Fixture::command();
         let key = create_request_id(&input).unwrap();
         let store = fixture.open(&epoch).unwrap();
