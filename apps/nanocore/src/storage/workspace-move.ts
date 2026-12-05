@@ -304,7 +304,8 @@ export function inspectWorkspaceRecoveryAtCore(
             : 'quarantined',
     selection: input.selection,
     ...(current ? { currentRevision: current.revision } : {}),
-    nextAction: row.state === 'prepared' ? 'finish' : 'none',
+    nextAction:
+      row.state !== 'prepared' ? 'none' : input.selection.kind === 'capture' ? 'finish' : 'abandon',
   };
 }
 /** Offline inspection keeps its root lock and delegates retained Core report selection. */
@@ -316,11 +317,7 @@ export async function inspectWorkspaceRecovery(
       input.selection.kind === 'capture' ? input.selection.backupId : input.selection.requestId;
     const selected = readRecoveryExecution(core, id);
     if (!selected) return incompleteCapture(input, 'inspect');
-    if (input.selection.kind !== 'capture') {
-      const report = inspectWorkspaceRecoveryAtCore(core, input);
-      // Stopped recovery cannot publish a prepared legacy whole tree.
-      return selected.state === 'prepared' ? { ...report, nextAction: 'abandon' } : report;
-    }
+    if (input.selection.kind !== 'capture') return inspectWorkspaceRecoveryAtCore(core, input);
     const current = source(input.dataRoot, input.workspaceId);
     try {
       return inspectWorkspaceRecoveryAtCore(core, input, {
@@ -665,7 +662,7 @@ export async function finishWorkspaceCaptureAtCore(
   input: WorkspaceRecoverySelectedInput,
   freeze: WorkspaceFrozenAdmission
 ): Promise<WorkspaceRecoveryCliReport> {
-  const owner = sourceCaptureOwner(policy, input, freeze);
+  let owner = sourceCaptureOwner(policy, input, freeze);
   let facts = owner.current();
   if (facts.capture.state === 'abandoned' || facts.owned?.state === 'abandoned')
     refuseRecovery('request-conflict');
@@ -694,6 +691,8 @@ export async function finishWorkspaceCaptureAtCore(
       capture: verified.report,
       result: recoveryReport('capture', 'prepared', verified.report),
     });
+    // Native OPEN must use the binding for the proof that source preparation just committed.
+    owner = sourceCaptureOwner(policy, input, freeze);
     facts = owner.current();
   }
   if (

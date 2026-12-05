@@ -555,6 +555,14 @@ interface ControlWorkspaceDeletionCall {
   readonly path: string;
   readonly identity: string;
 }
+/** Binds one lifecycle write to its original Core opening and current Workspace authority. */
+interface ControlWorkspaceLifecycleCall {
+  readonly kind: 'workspace-lifecycle';
+  readonly opening: Opening;
+  readonly workspaceId: string;
+  readonly freeze: WorkspaceFrozenAdmission;
+  readonly assertCurrent: () => void;
+}
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
 /** The current live freeze, or the original stopped root-lock lifetime, bound to one exact Core selection. */
 interface ControlRecoveryTargetRegistrationCall {
@@ -613,7 +621,8 @@ type ControlFrozenNativeCall =
   | ControlRecoveryTargetRegistrationCall
   | ControlRecoveryTargetPreparationCall
   | ControlRecoveryNativeCall
-  | ControlWorkspaceDeletionCall;
+  | ControlWorkspaceDeletionCall
+  | ControlWorkspaceLifecycleCall;
 
 export { nativeUserDatabasePath };
 
@@ -2756,6 +2765,17 @@ class ControlStoreWorkerClient {
       opening ?? ('database' in command ? this.openings.get(command.database) : undefined);
     const dataRoot = command.operation === 'open' ? command.dataRoot : physical?.command.dataRoot;
     const admission = dataRoot ? this.workspaceMutations(dataRoot) : undefined;
+    if (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle') {
+      if (
+        command.operation !== 'write' ||
+        physical !== recovery.opening ||
+        !dataRoot ||
+        !this.ownsWorkspaceFreeze(dataRoot, recovery.workspaceId, recovery.freeze)
+      )
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      recovery.assertCurrent();
+      return;
+    }
     if (recovery === undefined) {
       if (command.operation === 'recovery-capture-pin')
         throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -3078,25 +3098,26 @@ class ControlStoreWorkerClient {
 
   /** Checks the original ACK and physical identity without changing the synchronous read API. */
   assertExistingAppReadReady(dataRoot: string, workspaceId: string, appId: string): void {
-    const opening = this.appReadOpening(dataRoot, workspaceId, appId);
+    const physicalRoot = realpathSync(dataRoot);
+    const opening = this.appReadOpening(physicalRoot, workspaceId, appId);
     if (!opening) return;
     const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
     this.assertAppReadIdentity(opening, workspaceId, appId, {
       ...readPhysicalDatabaseIdentity(path),
-      root: realpathSync(dataRoot),
+      root: physicalRoot,
       originalRoot: realpathSync(opening.command.dataRoot!),
     });
   }
 
   /** Noncreating state check shared by the synchronous primitive and async admission. */
   private appReadOpening(
-    dataRoot: string,
+    physicalRoot: string,
     workspaceId: string,
     appId: string
   ): Opening | undefined {
-    const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
+    const path = resolve(lightAppDbPath(physicalRoot, workspaceId, appId));
     const opening = this.openings.get(`app:${path}`);
-    const parent = this.openings.get(`workspace:${workspaceDbPath(dataRoot, workspaceId)}`);
+    const parent = this.openings.get(`workspace:${workspaceDbPath(physicalRoot, workspaceId)}`);
     if (opening?.retirement || parent?.retirement)
       throw new ControlStoreWorkerError('busy', 'not-committed');
     if (this.stopping && !this.closed) throw new ControlStoreWorkerError('busy', 'not-committed');
@@ -3136,21 +3157,21 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     appId: string
   ): Promise<void> {
-    const opening = this.appReadOpening(dataRoot, workspaceId, appId);
+    const physicalRoot = await realpath(dataRoot);
+    const opening = this.appReadOpening(physicalRoot, workspaceId, appId);
     if (!opening) return;
     const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
-    const [current, canonicalPath, root, originalRoot] = await Promise.all([
+    const [current, canonicalPath, originalRoot] = await Promise.all([
       stat(path),
       realpath(path),
-      realpath(dataRoot),
       realpath(opening.command.dataRoot!),
     ]);
-    if (this.appReadOpening(dataRoot, workspaceId, appId) !== opening)
+    if (this.appReadOpening(physicalRoot, workspaceId, appId) !== opening)
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     this.assertAppReadIdentity(opening, workspaceId, appId, {
       path: canonicalPath,
       identity: `${current.dev}:${current.ino}`,
-      root,
+      root: physicalRoot,
       originalRoot,
     });
   }
@@ -6418,7 +6439,11 @@ class ControlStoreWorkerClient {
       binding.assertCurrent?.();
       const owner = this.workspaceMutations(binding.sourceDataRoot);
       const state = this.workspaceGate(owner, workspaceId);
-      const scope = nativeProductScope(dataRoot, productOwner);
+      const scope = nativeProductScope(
+        dataRoot,
+        productOwner,
+        dataRoot === binding.sourceDataRoot ? undefined : join(dataRoot, 'workspaces', workspaceId)
+      );
       const physical = readPhysicalDatabaseIdentity(scope.path);
       if (
         !this.isWorkspaceRecoveryBinding(binding.sourceDataRoot, workspaceId, freeze, binding) ||
@@ -6589,17 +6614,35 @@ class ControlStoreWorkerClient {
     }
   }
 
+  /** Retains one exact Core opening and the lifecycle checks needed when the writer can post. */
+  bindWorkspaceLifecycleWrite(
+    database: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    assertCurrent: () => void
+  ): ControlWorkspaceLifecycleCall {
+    const opening = this.openings.get(database);
+    if (
+      opening?.command.productOwner?.kind !== 'server' ||
+      opening.command.initialize !== 'core' ||
+      opening.command.create !== false
+    )
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    return { kind: 'workspace-lifecycle', opening, workspaceId, freeze, assertCurrent };
+  }
+
   /**
-   * Submits a whole conditional transition and its original receipt, never a callback.
+   * Submits a whole conditional transition and its original receipt.
    *
    * @param database Already-admitted worker database key.
    * @param statements Bounded Core-owned SQL; immutable content is synchronized before submission.
+   * @param recovery Current local ownership required at the original post.
    * @returns Materialized results only after durable outer COMMIT.
    */
   async write(
     database: string,
     statements: readonly ControlSqlStatement[],
-    recovery?: ControlRecoveryNativeCall
+    recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall
   ): Promise<readonly ControlSqlResult[]> {
     // Existing producers keep their original context/credits; exact recovery keeps its frozen owner.
     if (recovery || this.operationContext.getStore()?.active)

@@ -7,8 +7,14 @@ import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/s
 import Database from 'better-sqlite3';
 
 import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { readWorkspaceLifecycle } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
-import { coreDbPath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  resolveDataRootPath,
+  userDbPath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 import { listAppliedNativeMigrationIds, type StorageMigrationScope } from './migrate.js';
 
 /**
@@ -103,14 +109,37 @@ export async function createStorageLayoutReport(
   const workspaces: StorageWorkspaceReport[] = [];
   for (const userId of listDirectories(join(dataRoot, 'users')))
     users.push(await createUserReport(dataRoot, userId, fileAdmission));
-  for (const workspaceId of listDirectories(join(dataRoot, 'workspaces'))) {
-    if (workspaceId !== '.staging')
-      workspaces.push(await createWorkspaceReport(dataRoot, workspaceId, fileAdmission));
+  const workspaceIds = listDirectories(join(dataRoot, 'workspaces')).filter(
+    (id) => id !== '.staging'
+  );
+  const generations = new Map<string, number>();
+  const serverDb = await createDatabaseReport(
+    dataRoot,
+    coreDbPath(dataRoot),
+    'core',
+    fileAdmission,
+    (db) => {
+      for (const id of workspaceIds) {
+        const selected = readWorkspaceLifecycle(db, id);
+        if (selected?.generation === null) throw new Error('Workspace has no published database.');
+        generations.set(id, selected?.generation ?? 1);
+      }
+    }
+  );
+  for (const workspaceId of workspaceIds) {
+    workspaces.push(
+      await createWorkspaceReport(
+        dataRoot,
+        workspaceId,
+        generations.get(workspaceId) ?? 1,
+        fileAdmission
+      )
+    );
   }
 
   return {
     dataRoot,
-    serverDb: await createDatabaseReport(dataRoot, coreDbPath(dataRoot), 'core', fileAdmission),
+    serverDb,
     users,
     workspaces,
     quarantineEntries: createQuarantineEntries(dataRoot, users, workspaces),
@@ -146,12 +175,14 @@ async function createUserReport(
  *
  * @param dataRoot Data root to inspect.
  * @param workspaceId Workspace directory name.
+ * @param generation Database generation selected by the private Core read.
  * @param fileAdmission Existing configured physical capacity owner.
  * @returns Workspace storage report.
  */
 async function createWorkspaceReport(
   dataRoot: string,
   workspaceId: string,
+  generation: number,
   fileAdmission: FileStorageAdmission
 ): Promise<StorageWorkspaceReport> {
   const indexesPath = join(dataRoot, 'workspaces', workspaceId, 'indexes');
@@ -160,7 +191,11 @@ async function createWorkspaceReport(
     workspaceId,
     workspaceDb: await createDatabaseReport(
       dataRoot,
-      workspaceDbPath(dataRoot, workspaceId),
+      workspaceGenerationPath(
+        resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        generation
+      ),
       'workspace',
       fileAdmission
     ),
@@ -175,13 +210,15 @@ async function createWorkspaceReport(
  * @param dbPath SQLite file path.
  * @param scope Native journal scope used to name exact matched applied ids.
  * @param fileAdmission Existing configured physical capacity owner.
+ * @param inspect Additional facts to read from the same verified private database.
  * @returns Database status and applied migration ids.
  */
 async function createDatabaseReport(
   dataRoot: string,
   dbPath: string,
   scope: StorageMigrationScope,
-  fileAdmission: FileStorageAdmission
+  fileAdmission: FileStorageAdmission,
+  inspect?: (db: Database.Database) => void
 ): Promise<StorageDatabaseReport> {
   const reportPath = toReportPath(dataRoot, dbPath);
   if (!existsSync(dbPath)) return { path: reportPath, exists: false, appliedMigrations: [] };
@@ -244,7 +281,7 @@ async function createDatabaseReport(
     result = {
       path: reportPath,
       exists: true,
-      appliedMigrations: readPrivateReportLedger(copy, scope),
+      appliedMigrations: readPrivateReportLedger(copy, scope, inspect),
     };
   } finally {
     if (scratch) await removePrivateTree(scratch);
@@ -273,11 +310,16 @@ async function createDatabaseReport(
   return result;
 }
 
-/** Reads the original ledger projection only on an already copied private database. */
-function readPrivateReportLedger(dbPath: string, scope: StorageMigrationScope): string[] {
+/** Reads the original ledger and requested registry facts from the verified private database. */
+function readPrivateReportLedger(
+  dbPath: string,
+  scope: StorageMigrationScope,
+  inspect?: (db: Database.Database) => void
+): string[] {
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
     db.pragma('query_only = ON');
+    inspect?.(db);
     return listAppliedNativeMigrationIds(db, scope);
   } finally {
     db.close();

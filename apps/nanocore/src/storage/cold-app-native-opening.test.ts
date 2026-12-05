@@ -55,7 +55,12 @@ import {
   isControlWorkerReply,
 } from './control-store-worker-protocol.js';
 import { openCoreDb } from './db.js';
-import { ensureUserLayout, readDataRootLayoutMarker, userDbPath } from './fs-layout.js';
+import {
+  ensureUserLayout,
+  readDataRootLayoutMarker,
+  userDbPath,
+  workspaceDbPath,
+} from './fs-layout.js';
 import {
   createWorkspaceBackup,
   stageWorkspaceBackup,
@@ -1362,7 +1367,10 @@ it('keeps a stopped Workspace fully capturable after a genuine App inspection Wo
       const bytes = Buffer.concat(chunks);
       expect(bytes.byteLength).toBe(file.bytes);
       expect(`sha256:${createHash('sha256').update(bytes).digest('hex')}`).toBe(file.sha256);
-      const path = join(readbackWorkspace, file.path);
+      const path =
+        file.path === 'db/workspace.sqlite'
+          ? workspaceDbPath(readbackRoot, f.context.workspaceId)
+          : join(readbackWorkspace, file.path);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, bytes);
     }

@@ -14,7 +14,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { isEntityId, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
+import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -378,7 +378,12 @@ import {
   applyControlExecutionAttempt,
   controlExecutionAttemptLanes,
 } from './execution-attempt-native.js';
-import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceFileDbPath,
+} from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
@@ -6025,14 +6030,18 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   } else if (dataRoot !== undefined) {
     if (!request.productOwner && !request.physicalScope)
       throw new ControlProductPreconditionError();
+    const workspaceId =
+      request.productOwner?.kind === 'workspace' ? request.productOwner.workspaceId : '';
+    // Only the isolated legacy recovery owner can open the verified portable member.
+    const recoveryId = /\.workspace-recovery-([^/]+)$/.exec(dataRoot)?.[1];
+    const privateRecovery = !request.create && RequestIdSchema.safeParse(recoveryId).success;
     const expected = request.physicalScope
       ? lightAppDbPath(dataRoot, request.physicalScope.workspaceId, request.physicalScope.appId)
       : request.productOwner!.kind === 'server'
         ? coreDbPath(dataRoot)
-        : workspaceDbPath(
-            dataRoot,
-            request.productOwner!.kind === 'workspace' ? request.productOwner!.workspaceId : ''
-          );
+        : privateRecovery
+          ? workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
+          : workspaceDbPath(dataRoot, workspaceId);
     if (
       (request.physicalScope
         ? resolve(expected)

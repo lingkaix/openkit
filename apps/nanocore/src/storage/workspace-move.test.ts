@@ -428,6 +428,7 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
   it('holds an exact mapped MOVE candidate without publishing the legacy whole tree', async () => {
     const f = await fixture();
     const output: string[] = [];
+    const source = inventoryRegularFiles(f.bundleRoot);
     const refuse = () => runCli(f.argv, (line) => output.push(line), f);
     await expect(refuse()).rejects.toMatchObject({
       code: 'recovery-required',
@@ -461,7 +462,10 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     } finally {
       core.sqlite.close();
     }
-    const db = new Database(join(candidate, 'db', 'workspace.sqlite'), {
+    // Inspect the exact sealed bytes without creating SQLite sidecars in the owned proof.
+    const observedPath = join(f.root, 'prepared-move-observation.sqlite');
+    writeFileSync(observedPath, readFileSync(join(candidate, 'db', 'workspace.sqlite')));
+    const db = new Database(observedPath, {
       readonly: true,
       fileMustExist: true,
     });
@@ -470,10 +474,17 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
         JSON.parse(
           String(db.prepare(`SELECT record_json FROM ${table} WHERE id = ?`).pluck().get(id))
         );
-      expect(content('control_workspaces', workspaceId)).toMatchObject({ id: workspaceId });
+      expect(content('control_workspaces', workspaceId)).toMatchObject({
+        id: workspaceId,
+        importedFrom: {
+          sourceWorkspaceId: workspaceId,
+          sourceDeploymentId: f.manifest.sourceDeploymentId,
+          manifestDigest: f.manifestDigest,
+        },
+      });
       expect(content('control_threads', f.mappedThread.id)).toMatchObject({
         visibility: 'private',
-        privateOwnerUserId: f.sourceMember,
+        privateOwnerUserId: f.targetMember,
       });
       expect(content('control_threads', f.unmappedThread.id)).toMatchObject({
         visibility: 'private',
@@ -482,10 +493,12 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     } finally {
       db.close();
     }
-    expect(readFileSync(join(candidate, 'config', 'workspace.jsonc'))).toEqual(
-      readFileSync(join(f.bundleRoot, 'config', 'workspace.jsonc'))
-    );
-    const source = inventoryRegularFiles(f.bundleRoot);
+    expect(
+      readDefaultKnowledgeBaseId({
+        dataRoot: dirname(dirname(candidate)),
+        scope: { kind: 'workspace', workspaceId },
+      })
+    ).toBe(f.knowledgeBaseId);
     const select = [
       '--data-root',
       f.dataRoot,
