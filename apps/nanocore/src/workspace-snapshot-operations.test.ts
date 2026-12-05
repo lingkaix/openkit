@@ -1947,6 +1947,90 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
+  it('refuses W1 when the administrator credential is revoked at the deferred Core post', async () => {
+    const f = await fixture();
+    const client = getControlStoreWorkerClient();
+    let restoring: Promise<Response> | undefined;
+    let resume: (() => void) | undefined;
+    try {
+      const backupId = allocateEntityId('wsbak');
+      const capture = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId,
+        purpose: 'backup',
+      });
+      expect(capture.status, await capture.clone().text()).toBe(200);
+      await archiveForRestore(f.app);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const bytes = readFileSync(predecessor);
+      const issued = accessTokens.createOpenKitAccessTokenRecord(f.coreDb, {
+        ownerUserId: f.ownerId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+      const server = createAppWithLocalIdentity({ ...f.appOptions, mode: 'server' });
+      const requestId = randomUUID();
+      const queued = Promise.withResolvers<() => void>();
+      const write = client.write.bind(client);
+      vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+        if (!args[1].some(({ parameters }) => parameters?.includes(requestId)))
+          return write(...args);
+        const release = await client.pauseForDataRootBackup(args[0]);
+        const pending = write(...args);
+        queued.resolve(release);
+        return pending;
+      });
+      const posts = vi.spyOn(Worker.prototype, 'postMessage');
+      const postedW1 = () =>
+        posts.mock.calls.some(
+          ([message]) =>
+            message.operation === 'write' &&
+            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
+              parameters?.includes(requestId)
+            )
+        );
+      restoring = server.request('/api/app/operations/workspace.backup-restore', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${issued.secret}`,
+          'x-openkit-request-id': requestId,
+        },
+        body: JSON.stringify({ workspaceId, backupId, requestId, acknowledgeLostSafety: false }),
+      });
+      resume = await Promise.race([
+        queued.promise,
+        restoring.then((response) => {
+          throw new Error(`Restore did not reach the deferred W1 post: ${response.status}`);
+        }),
+      ]);
+      expect(postedW1()).toBe(false);
+      expect(accessTokens.revokeOpenKitAccessTokenRecord(f.coreDb, issued.tokenId)?.status).toBe(
+        'revoked'
+      );
+      resume();
+      const response = await restoring;
+      expect([401, 403]).toContain(response.status);
+      ApiErrorSchema.parse(await response.json());
+      expect(postedW1()).toBe(false);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+      expect(readFileSync(predecessor)).toEqual(bytes);
+      expect(
+        readWorkspaceLifecycleReceipt(
+          { coreDb: f.coreDb, workspaceId },
+          'workspace.backup-restore',
+          requestId
+        )
+      ).toBeUndefined();
+    } finally {
+      resume?.();
+      if (restoring) await restoring;
+      vi.restoreAllMocks();
+      closeTestCoreDb(f.coreDb);
+    }
+  }, 120_000);
+
   it.each(['workspace.backup-capture', 'workspace.backup-verify', 'workspace.backup-download'])(
     'requires current administrator authentication for %s',
     async (operation) => {

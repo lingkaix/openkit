@@ -286,7 +286,7 @@
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.write": {
       "raw": 4,
       "opaque": 4,
-      "hash": "1472312277832fafb4206a4155428491acfb10e8ee20c386fc68dfd80073f553"
+      "hash": "8fda285b75cdeea411cab574b84e65201e190e5f316086e293c8c9a98067992f"
     },
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.writeFrozen": {
       "raw": 1,
@@ -452,7 +452,7 @@
     "apps/nanocore/src/storage/workspace-lifecycle.ts#commitWorkspaceLifecycle": {
       "raw": 1,
       "opaque": 1,
-      "hash": "bd2b12af64a244b7311ef90fe47723bd34bc9325bdc972bedf0bebcd51030541"
+      "hash": "33e53f4d7d478de85b017b1be81202cf4006820e0c2c33bbf7867628caf9e5a7"
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts#readWorkspaceRuntimeCensus": {
       "opaque": 1,

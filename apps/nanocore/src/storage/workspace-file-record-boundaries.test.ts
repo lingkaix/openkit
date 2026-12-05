@@ -537,6 +537,7 @@ describe('workspace file-record write and load boundaries', () => {
     const seedStore = createTestStore({ dataRoot });
     const workspace = await seedStore.createWorkspace('Legacy nested workspace');
     const canonicalRoot = join(dataRoot, 'workspaces', workspace.id);
+    const databaseName = basename(workspaceDbPath(dataRoot, workspace.id));
     const ownerNestedRoot = join(
       dataRoot,
       'users',
@@ -552,7 +553,7 @@ describe('workspace file-record write and load boundaries', () => {
     renameSync(canonicalRoot, ownerNestedRoot);
 
     expect(existsSync(canonicalRoot)).toBe(false);
-    expect(existsSync(join(ownerNestedRoot, 'db', 'workspace.sqlite'))).toBe(true);
+    expect(existsSync(join(ownerNestedRoot, 'db', databaseName))).toBe(true);
 
     expect(() => ensureLayout(dataRoot)).toThrow(/owner-nested Workspace tree/);
     expect(

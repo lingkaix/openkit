@@ -808,8 +808,7 @@ async function admitTarget(
       result,
     }
   );
-  // Verify the bundle and its explicit mapping, but do not open a private writer for deferred placement.
-  if (!owner.deletedRecovery) refuseWholeTreePlacement();
+  // Complete the proof on the private candidate. finishTarget still fences legacy placement.
   const owned = readRecoveryExecution(core, input.requestId)!;
   const map = mapping(core, input, owned.proof.manifest, owned.proof.capture.manifestDigest);
   const previousProofHash = commandInputHash(owned.proof);
@@ -1625,13 +1624,10 @@ async function restoreArchivedWorkspace(
       throw error;
     }
     preflightWorkspaceGeneration(owner);
-    const restoring = await commitWorkspaceLifecycle(
-      owner,
-      freeze,
-      'W7',
-      predecessor,
-      actor ? { actor } : {}
-    );
+    const restoring = await commitWorkspaceLifecycle(owner, freeze, 'W7', predecessor, {
+      ...(actor ? { actor } : {}),
+      currentAuthority: owned.currentAuthority,
+    });
     const deadline = performance.now() + 120_000;
     let stage: string | undefined;
     let linked = false;
@@ -1707,6 +1703,8 @@ async function restoreArchivedWorkspace(
       }
       const finalReader = openWorkspaceReadDb(stage, workspaceId);
       try {
+        if (finalReader.sqlite.pragma('integrity_check', { simple: true }) !== 'ok')
+          refuseRecovery('invalid-database');
         if (readWorkspaceDrainCensus(finalReader).length) refuseRecovery('safety-unproved');
       } finally {
         finalReader.sqlite.close();
@@ -1758,6 +1756,7 @@ async function restoreArchivedWorkspace(
       );
       await commitWorkspaceLifecycle(owner, freeze, 'W1', restoring, {
         ...(actor ? { actor } : {}),
+        currentAuthority: owned.currentAuthority,
         generation,
         receipt: {
           command: 'workspace.backup-restore',

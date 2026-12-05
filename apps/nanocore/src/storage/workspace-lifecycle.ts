@@ -180,6 +180,7 @@ export async function commitWorkspaceLifecycle(
   fact: Fact,
   options: {
     actor?: Actor;
+    currentAuthority?: () => void;
     generation?: number;
     deleteAfter?: boolean;
     receipt?: LifecycleReceipt;
@@ -218,59 +219,67 @@ export async function commitWorkspaceLifecycle(
   const deleteAfter =
     options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
   const now = new Date().toISOString();
-  await client.write(database, [
-    {
-      mode: 'run',
-      sql: `UPDATE workspace_registry
+  const posting = client.bindWorkspaceLifecycleWrite(database, workspaceId, freeze, () => {
+    options.currentAuthority?.();
+    if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
+  });
+  await client.write(
+    database,
+    [
+      {
+        mode: 'run',
+        sql: `UPDATE workspace_registry
           SET lifecycle_state = ?, active_db_generation = ?, delete_after = ?, revision = revision + 1, updated_at = ?
           WHERE workspace_id = ? AND lifecycle_state = ? AND revision = ?
             AND active_db_generation IS ? AND status = 'active'`,
-      parameters: [
-        to,
-        options.generation ?? fact.generation,
-        deleteAfter,
-        now,
-        workspaceId,
-        from,
-        fact.revision,
-        fact.generation,
-      ],
-      expectChanges: 1,
-    },
-    ...(options.receipt
-      ? [
-          {
-            mode: 'run' as const,
-            sql: `INSERT INTO idempotency_requests
+        parameters: [
+          to,
+          options.generation ?? fact.generation,
+          deleteAfter,
+          now,
+          workspaceId,
+          from,
+          fact.revision,
+          fact.generation,
+        ],
+        expectChanges: 1,
+      },
+      ...(options.receipt
+        ? [
+            {
+              mode: 'run' as const,
+              sql: `INSERT INTO idempotency_requests
             (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
             VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, NULL)`,
-            parameters: [
-              JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
-              options.receipt.command,
-              options.receipt.requestId,
-              JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
-              options.receipt.inputHash,
+              parameters: [
+                JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
+                options.receipt.command,
+                options.receipt.requestId,
+                JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+                options.receipt.inputHash,
+                workspaceId,
+                options.receipt.result,
+                now,
+              ],
+              expectChanges: 1,
+            },
+          ]
+        : []),
+      ...(edgeId === 'W8' && options.actor && options.receipt
+        ? [
+            ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
+            prepareWorkspaceDeletionTerminalAudit({
+              coreDb,
               workspaceId,
-              options.receipt.result,
-              now,
-            ],
-            expectChanges: 1,
-          },
-        ]
-      : []),
-    ...(edgeId === 'W8' && options.actor && options.receipt
-      ? [
-          ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
-          prepareWorkspaceDeletionTerminalAudit({
-            coreDb,
-            workspaceId,
-            requestId: options.receipt.requestId,
-            actorId: options.actor.userId,
-            revision: fact.revision + 1,
-          }),
-        ]
-      : []),
-  ]);
+              requestId: options.receipt.requestId,
+              actorId: options.actor.userId,
+              revision: fact.revision + 1,
+            }),
+          ]
+        : []),
+    ],
+    posting
+  );
   return current(owner);
 }
 

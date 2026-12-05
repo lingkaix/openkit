@@ -1700,13 +1700,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       await closeFixture(fixture);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const sqlite = new Database(evidenceOwner === 'Server' ? serverPath : workspacePath, {
         fileMustExist: true,
       });
@@ -2025,13 +2019,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       if (missingRoot) renameSync(missingRoot, retainedRoot);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const rows = (path: string, tables: readonly string[]) => {
         const db = new Database(path, { fileMustExist: true, readonly: true });
         try {

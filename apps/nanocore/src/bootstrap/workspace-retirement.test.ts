@@ -927,12 +927,13 @@ it('fences every published Main scope handle at the real index listener after ge
   const requestId = randomUUID();
   const manifestPath = join(observationRoot, 'manifest.json');
   const reportPath = join(observationRoot, 'report.json');
+  const workspacePath = workspaceDbPath(dataRoot, workspace.id);
   writeFileSync(
     manifestPath,
     JSON.stringify({
       schemaVersion: 1,
       corePath: coreDbPath(dataRoot),
-      workspacePath: workspaceDbPath(dataRoot, workspace.id),
+      workspacePath,
       requestId,
       reportPath,
     })
@@ -1044,7 +1045,7 @@ it('fences every published Main scope handle at the real index listener after ge
   // Inspect accepted normal close before cold readback can create derived SQLite sidecars.
   for (const [scope, database] of [
     ['Core', coreDbPath(dataRoot)],
-    ['Workspace', workspaceDbPath(dataRoot, workspace.id)],
+    ['Workspace', workspacePath],
   ]) {
     expect(existsSync(`${database}-wal`), `${scope} normal close leaves no WAL`).toBe(false);
     expect(existsSync(`${database}-shm`), `${scope} normal close leaves no SHM`).toBe(false);
@@ -1243,7 +1244,7 @@ it('fences every published Main scope handle at the real index listener after ge
   const pathForms: Record<string, RegExp> = {
     core: /^server\/db\/core\.sqlite$/,
     user: /^users\/[^/]+\/db\/user\.sqlite$/,
-    workspace: /^workspaces\/(?!\.staging\/)[^/]+\/db\/workspace\.sqlite$/,
+    workspace: /^workspaces\/(?!\.staging\/)[^/]+\/db\/ws_ws_[^/]+\.gen_[1-9][0-9]*\.sqlite$/,
     app: /^workspaces\/(?!\.staging\/)[^/]+\/light-apps\/[^/]+\/data\.sqlite$/,
   };
   expect(new Set(report.databases.map((entry) => entry.database)).size).toBe(

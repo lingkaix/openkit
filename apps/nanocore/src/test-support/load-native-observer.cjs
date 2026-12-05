@@ -1,11 +1,29 @@
 /* Test-only scalar native transaction observer. No SQL text, bindings, rows or product mutation. */
 'use strict';
 const { isMainThread, threadId, BroadcastChannel, parentPort } = require('node:worker_threads');
+const path = require('node:path');
+
+/** Identifies the Workspace attached to a portable or generation-selected SQLite handle. */
+function workspaceOwner(databasePath) {
+  if (typeof databasePath !== 'string') return undefined;
+  const directory = path.dirname(databasePath);
+  const root = path.dirname(directory);
+  const workspaceId = path.basename(root);
+  const file = path.basename(databasePath);
+  const generation = /^ws_(.+)\.gen_[1-9][0-9]*\.sqlite$/.exec(file);
+  if (
+    path.basename(directory) === 'db' &&
+    path.basename(path.dirname(root)) === 'workspaces' &&
+    (file === 'workspace.sqlite' || generation?.[1] === workspaceId)
+  )
+    return workspaceId;
+}
+
+module.exports = { workspaceOwner };
 if (process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR_OUTPUT_DIR)
   require('./load-open-observer.cjs');
 if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR_OUTPUT_DIR) {
-  const fs = require('node:fs'),
-    path = require('node:path');
+  const fs = require('node:fs');
   const req = require('node:module').createRequire(path.resolve(__dirname, '../../package.json'));
   const Database = req('better-sqlite3'),
     prototype = Database.prototype,
@@ -52,9 +70,7 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
     if (!enabled) return Reflect.apply(original, this, args);
     const details = observe(() => ({
       text: String(args[0] || '').trim(),
-      workspace:
-        typeof this.name === 'string' &&
-        /[\\/]workspaces[\\/].+[\\/]workspace\.sqlite$/.test(this.name),
+      workspace: workspaceOwner(this.name),
       start: hr(),
     }));
     if (!enabled || !details?.workspace) return Reflect.apply(original, this, args);
@@ -69,7 +85,7 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
         const end = hr();
         if (/^BEGIN IMMEDIATE\s*;?$/i.test(text) && ok) {
           transactions.set(this, {
-            workspaceId: path.basename(path.dirname(path.dirname(this.name))),
+            workspaceId: details.workspace,
             start,
             attempts: 0,
             released: 0,

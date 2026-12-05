@@ -316,29 +316,26 @@ async function fixture() {
   return { root, dataRoot, owner, input, capture, store };
 }
 
+const placementRefusal = {
+  code: 'recovery-required',
+  message: expect.stringContaining('openkit-restore workspace abandon'),
+};
+
 describe('Target admission original preparation boundaries', () => {
   it('prepares and publishes the complete candidate proof through native Core with query-only Main', async () => {
     const f = await fixture();
     const source = readFileSync(workspaceDbPath(f.dataRoot, f.input.workspaceId));
     const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
-    const stopped = new Error(
-      'Observe the original placement boundary without replacing the target.'
-    );
     let placementReached = false;
     f.owner.core.sqlite.pragma('query_only = ON');
-    const failure: unknown = await admitWorkspaceBackupAtCore(f.owner, f.input, {
-      atBoundary(point) {
-        if (point !== 'before-target-rename') return;
-        placementReached = true;
-        throw stopped;
-      },
-    }).then(
-      () => undefined,
-      (error: unknown) => error
-    );
-    // Preserve an unexpected producer exception and its actual owner stack.
-    if (failure !== stopped) throw failure ?? new Error('Preparation returned before observation.');
-    expect(placementReached).toBe(true);
+    await expect(
+      admitWorkspaceBackupAtCore(f.owner, f.input, {
+        atBoundary(point) {
+          if (point === 'before-target-rename') placementReached = true;
+        },
+      })
+    ).rejects.toMatchObject(placementRefusal);
+    expect(placementReached).toBe(false);
     const admission = readRecoveryExecution(f.owner.core, f.input.requestId)!;
     expect(admission).toMatchObject({ state: 'prepared', revision: 1 });
     expect(admission.proof.input).toEqual(f.input);
@@ -499,34 +496,24 @@ describe('Target admission original preparation boundaries', () => {
         await shutdownControlStoreWorkerClient();
         expect(inspectWorkspaceRecoveryAtCore(f.owner.core, selection(f))).toMatchObject({
           disposition: 'quarantined',
-          nextAction: 'finish',
+          nextAction: 'abandon',
         });
-        if (kind === 'prepare') {
-          await expect(finishWorkspaceRecoveryAtCore(f.owner, selection(f))).rejects.toMatchObject({
-            code: 'recovery-required',
-          });
+        const candidate = inventoryRegularFiles(committed.candidate_ref);
+        const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+        for (let retry = 0; retry < 2; retry++) {
+          await expect(finishWorkspaceRecoveryAtCore(f.owner, selection(f))).rejects.toMatchObject(
+            placementRefusal
+          );
           expect(readRecoveryExecution(f.owner.core, f.input.requestId)).toEqual(committed);
-          await expect(
-            abandonWorkspaceRecoveryAtCore(f.owner, selection(f))
-          ).resolves.toMatchObject({
-            disposition: 'abandoned',
-          });
-        } else {
-          await expect(finishWorkspaceRecoveryAtCore(f.owner, selection(f))).resolves.toMatchObject(
-            {
-              disposition: 'restored',
-            }
-          );
-          const terminal = readRecoveryExecution(f.owner.core, f.input.requestId)!;
-          const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
-          await expect(finishWorkspaceRecoveryAtCore(f.owner, selection(f))).resolves.toMatchObject(
-            {
-              disposition: 'restored',
-            }
-          );
-          expect(readRecoveryExecution(f.owner.core, f.input.requestId)).toEqual(terminal);
           expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(registry);
+          expect(inventoryRegularFiles(committed.candidate_ref)).toEqual(candidate);
+          expect(
+            inventoryRegularFiles(join(f.dataRoot, 'workspaces', f.input.workspaceId))
+          ).toEqual(canonical);
         }
+        await expect(abandonWorkspaceRecoveryAtCore(f.owner, selection(f))).resolves.toMatchObject({
+          disposition: 'abandoned',
+        });
       } finally {
         Atomics.store(gate, 1, 1);
         Atomics.notify(gate, 1);
@@ -543,21 +530,10 @@ describe('Target admission original preparation boundaries', () => {
     // missing DB is instead an invalid existing envelope and must refuse early.
     rmSync(join(f.dataRoot, 'workspaces', f.input.workspaceId), { recursive: true });
     const before = Date.now();
-    const stopped = new Error('Observe restricted proof before replacement.');
     f.owner.core.sqlite.pragma('query_only = ON');
-    const error = await admitWorkspaceBackupAtCore(
-      f.owner,
-      { ...f.input, acknowledgeLostSafety: true },
-      {
-        atBoundary(point) {
-          if (point === 'before-target-rename') throw stopped;
-        },
-      }
-    ).then(
-      () => undefined,
-      (failure: unknown) => failure
-    );
-    if (error !== stopped) throw error ?? new Error('Restricted preparation returned early.');
+    await expect(
+      admitWorkspaceBackupAtCore(f.owner, { ...f.input, acknowledgeLostSafety: true })
+    ).rejects.toMatchObject(placementRefusal);
     const owned = readRecoveryExecution(f.owner.core, f.input.requestId)!;
     expect(owned).toMatchObject({ state: 'prepared', revision: 1 });
     expect(owned.proof.input).toEqual({ ...f.input, acknowledgeLostSafety: true });
@@ -645,7 +621,7 @@ describe('Target admission original preparation boundaries', () => {
     );
     expect(inspectWorkspaceRecoveryAtCore(f.owner.core, selection(f))).toMatchObject({
       disposition: 'quarantined',
-      nextAction: 'finish',
+      nextAction: 'abandon',
     });
     // The original label is no authority to synthesize the missing digest or retry preparation.
     await expect(finishWorkspaceRecoveryAtCore(f.owner, selection(f))).rejects.toMatchObject({
@@ -1041,14 +1017,9 @@ describe('ORACLE S6 exact recovery authority', () => {
     'refuses a changed %s before boot recovery can reacquire its exclusion',
     async (field) => {
       const f = await fixture();
-      const stop = new Error('Oracle stops only after the genuine complete proof commits.');
-      await expect(
-        admitWorkspaceBackupAtCore(f.owner, f.input, {
-          atBoundary(point) {
-            if (point === 'before-target-rename') throw stop;
-          },
-        })
-      ).rejects.toBe(stop);
+      await expect(admitWorkspaceBackupAtCore(f.owner, f.input)).rejects.toMatchObject(
+        placementRefusal
+      );
       const original = readRecoveryExecution(f.owner.core, f.input.requestId)!;
       expect(original).toMatchObject({ state: 'prepared', revision: 1, purpose: 'backup' });
       // Boot recovery follows the prior live owner's end, not a second same-root gate.
@@ -1117,14 +1088,9 @@ describe('ORACLE S6 exact recovery authority', () => {
     'refuses a replacement %s inode at the same path without ending recovery',
     async (selected) => {
       const f = await fixture();
-      const stop = new Error('Oracle observes real prepared recovery before placement.');
-      await expect(
-        admitWorkspaceBackupAtCore(f.owner, f.input, {
-          atBoundary(point) {
-            if (point === 'before-target-rename') throw stop;
-          },
-        })
-      ).rejects.toBe(stop);
+      await expect(admitWorkspaceBackupAtCore(f.owner, f.input)).rejects.toMatchObject(
+        placementRefusal
+      );
       const original = readRecoveryExecution(f.owner.core, f.input.requestId)!;
       const bindings = bindWorkspaceRecoveryNativeOwner(
         f.owner.core,
@@ -1165,14 +1131,9 @@ describe('ORACLE S6 exact recovery authority', () => {
   );
   it('ORACLE S6 retains exact boot origin and refuses an unresolved blocker census', async () => {
     const f = await fixture();
-    const stop = new Error('Observe the original prepared proof before placement.');
-    await expect(
-      admitWorkspaceBackupAtCore(f.owner, f.input, {
-        atBoundary(point) {
-          if (point === 'before-target-rename') throw stop;
-        },
-      })
-    ).rejects.toBe(stop);
+    await expect(admitWorkspaceBackupAtCore(f.owner, f.input)).rejects.toMatchObject(
+      placementRefusal
+    );
     const original = readRecoveryExecution(f.owner.core, f.input.requestId)!;
     f.owner.native.freeze.release();
     expect(
@@ -1243,14 +1204,9 @@ describe('ORACLE S6 exact recovery authority', () => {
 
   it('ORACLE S6 commits original prepared recovery in the existing Core execution journal', async () => {
     const f = await fixture();
-    const stop = new Error('Observe the original complete proof before placement.');
-    await expect(
-      admitWorkspaceBackupAtCore(f.owner, f.input, {
-        atBoundary(point) {
-          if (point === 'before-target-rename') throw stop;
-        },
-      })
-    ).rejects.toBe(stop);
+    await expect(admitWorkspaceBackupAtCore(f.owner, f.input)).rejects.toMatchObject(
+      placementRefusal
+    );
     const original = readRecoveryExecution(f.owner.core, f.input.requestId)!;
     expect(original.proof.input).toEqual(f.input);
     expect(original.state).toBe('prepared');
