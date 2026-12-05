@@ -16,6 +16,10 @@ import {
   readWorkspaceResourceCatalog,
 } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import {
+  type ControlGoalCommandInput,
+  ControlGoalCommandInputSchema,
+} from '../runtime/goal-codecs.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   applyPendingCloseout,
@@ -25,6 +29,7 @@ import {
   readPendingRequest,
   renderPendingOutcomeItems,
 } from '../runtime/pending-requests.js';
+import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import {
   applyControlPendingTransition,
   type ControlPendingTransition,
@@ -413,6 +418,85 @@ export function applyControlRecoverySafety(
       .run(...Object.values(row));
   }
   return 'preserved';
+}
+
+/** Prepares the existing native Goal command for an archive or private recovery generation. */
+export function prepareWorkspaceGoalStops(
+  db: WorkspaceDb,
+  authorize: () => Pick<ControlGoalCommandInput, 'context' | 'administrator' | 'resourcePolicy'>
+) {
+  const goals = db.sqlite
+    .prepare(`
+      SELECT goal_id AS goalId, thread_id AS threadId,
+             json_extract(payload_json, '$.changeRevision') AS expectedRevision
+      FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
+        NOT IN ('accepted', 'cancelled') ORDER BY goal_id
+    `)
+    .all() as { goalId: string; threadId: string; expectedRevision: number }[];
+  if (!goals.length) return [];
+  const authority = authorize();
+  const { actor } = authority.context;
+  const { workspaceId } = db;
+  const operation = 'goal.cancel';
+  return goals.map((goal) => {
+    const requestId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const args = {
+      ...goal,
+      workspaceId,
+      requestId,
+      reason: 'Workspace lifecycle requires Goal cancellation.',
+    };
+    const scope = { workspaceId, threadId: goal.threadId, actorId: actor.userId };
+    return ControlGoalCommandInputSchema.parse({
+      command: { operation, arguments: args },
+      ...authority,
+      receipt: {
+        key: commandRequestKey(operation, requestId, scope),
+        command: operation,
+        requestId,
+        scope,
+        inputHash: commandInputHash(args),
+        responseKind: 'goal',
+        createdAt,
+        expiresAt: commandRequestExpiresAt(createdAt),
+      },
+      grantAdmission: null,
+      externalEvidence: [],
+      proposalTurnId: null,
+      pendingItem: null,
+    });
+  });
+}
+
+/** Prepares existing Pending commands from the frozen Workspace census. */
+export function prepareWorkspacePendingStops(
+  db: WorkspaceDb,
+  actor: ControlGoalCommandInput['context']['actor'],
+  pendingIds: readonly string[]
+): ControlPendingTransition[] {
+  return pendingIds.map((id) => {
+    const request = readPendingRequest(db.sqlite, id);
+    if (!request || request.workspaceId !== db.workspaceId)
+      throw new ControlProductPreconditionError();
+    const binding = {
+      workspaceId: db.workspaceId,
+      threadId: request.threadId,
+      requestId: request.requestId,
+      now: new Date().toISOString(),
+      actor: { kind: 'user' as const, id: actor.userId },
+      expected: [{ requestId: request.requestId, sourceHash: commandInputHash(request) }],
+    };
+    return {
+      input:
+        request.kind === 'approval'
+          ? { action: 'deny', ...binding, decisionContext: actor }
+          : { action: 'invalidate', ...binding, event: 'workspace.archive' },
+      entries: [],
+      products: [],
+      receipt: null,
+    };
+  });
 }
 
 /** One existing durable history unit; no phase or cursor survives acknowledgement. */

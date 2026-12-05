@@ -90,8 +90,7 @@ CREATE TABLE `idempotency_requests` (
   CHECK ((command_name = 'scheduler.external-trigger.admit' AND expires_at IS NULL)
     OR (command_name IN ('channel.inbound', 'relay-pairing-audit') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
     OR (command_name IN ('admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name = 'fence-vault-epoch' AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name IN ('workspace.backup-restore', 'workspace.lifecycle-delete') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
+    OR (command_name IN ('fence-vault-epoch', 'workspace.backup-restore', 'workspace.lifecycle-delete') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
     OR (command_name NOT IN ('scheduler.external-trigger.admit', 'channel.inbound', 'relay-pairing-audit', 'admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage', 'fence-vault-epoch', 'workspace.backup-restore', 'workspace.lifecycle-delete') AND expires_at IS NOT NULL))
 );
 --> statement-breakpoint
