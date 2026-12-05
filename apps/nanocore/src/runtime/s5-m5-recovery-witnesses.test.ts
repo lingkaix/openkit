@@ -9,6 +9,7 @@
  * Consumed cards: s6-invariants.md, s4p-invariants.md, s1-invariants.md, s3-ledger.md.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import {
@@ -18,6 +19,7 @@ import {
   S5_RECEIPT_STORE_ID,
   s5RedWitness,
 } from '../test-support/s5-closeout-fixture.js';
+import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
@@ -25,6 +27,51 @@ import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
 
 describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/R3, and M2 pin', () => {
+  it('reads the same original Create and carried leaves across cold Boot without writing', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      const live = await createS5LiveCoreFixture(
+        (cleanup) => cleanups.push(cleanup),
+        'boot-census'
+      );
+      const turnId = await live.startTask(REQ('100'), 'Observe original effect ingress');
+      await live.native.executionFor(turnId).launched.promise;
+      const [attempt] = live.readOpenAttempts();
+      expect(attempt?.turnId).toBe(turnId);
+      const read = (attemptRow: typeof attempt, dataRoot: string) => {
+        const workspace = openAdmittedWorkspaceReadDb(dataRoot, attemptRow!.workspaceId);
+        try {
+          const before = workspace.sqlite.prepare('SELECT total_changes() AS count').get();
+          const census = readOriginalNanoHostEffectCensus(workspace, attemptRow!);
+          expect(workspace.sqlite.prepare('SELECT total_changes() AS count').get()).toEqual(before);
+          expect(
+            census?.leaves.some(({ original }) => original.carriage.operation === 'sandbox.create')
+          ).toBe(true);
+          return {
+            q: census?.create.requestId,
+            generation: census?.create.generation,
+            operations: census?.leaves.map(({ original, consumption }) => ({
+              operation: original.carriage.operation,
+              requestId: original.carriage.requestId,
+              consumed: consumption?.control.operationId,
+            })),
+          };
+        } finally {
+          workspace.sqlite.close();
+        }
+      };
+      const original = read(attempt, live.coreDb.dataRoot);
+      expect(original.generation).toBe(1);
+      await live.crashCore();
+      const cold = await live.openColdCore((cleanup) => cleanups.push(cleanup));
+      await cold.boot();
+      expect(read(cold.readAttempt(attempt!.attemptId), cold.coreDb.dataRoot)).toEqual(original);
+      expect(cold.readStorageBindings()[0]?.state).toBe('attached');
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    }
+  }, 60_000);
+
   // ---------------------------------------------------------------------------
   // 1. Holds-89 Row A + Row A-negative (unclaimed launching + lost receiver)
   // ---------------------------------------------------------------------------

@@ -3713,8 +3713,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             result.proofKind !== 'exact'
           )
             throw new Error('NanoHost retained cleanup result contradicts the original request.');
+          const { resourceSummary: _diagnostic, ...physicalResult } = result;
+          const exactStop = SandboxPhysicalStopResultSchema.parse({
+            ...physicalResult,
+            requestId: occurrence.deleteRequestId,
+          });
+          if (exactStop.state !== 'deleted' || exactStop.proofKind !== 'exact')
+            throw new NanoHostCleanupFencePendingError();
+          const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
           await this.settleReopenedCreateCleanup(session, occurrence.deleteRequestId, result);
-          await accept({ kind: 'deleted', requestId: occurrence.deleteRequestId });
+          await accept({
+            kind: 'deleted',
+            requestId: occurrence.deleteRequestId,
+            ...(attempt.deadline === null ? {} : { exactStop }),
+          });
         },
       },
     ]);

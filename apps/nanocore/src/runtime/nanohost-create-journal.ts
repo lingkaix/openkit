@@ -88,6 +88,38 @@ export function readCreateOccurrence(
   };
 }
 
+/** Reads the original Create and its carried effect leaves without acquiring any write authority. */
+export function readOriginalNanoHostEffectCensus(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  return workspace.sqlite
+    .transaction(() => {
+      const create = readCreateOccurrence(workspace, attempt);
+      if (!create) return null;
+      const execution = create.original.ref.execution;
+      const rows = workspace.sqlite
+        .prepare(`SELECT step_id AS stepId
+      FROM control_execution_steps WHERE execution_id = ?
+        AND json_extract(control_json, '$.attemptId') = ?
+        AND json_extract(control_json, '$.kind') <> 'consume-receipt'
+        AND json_extract(invocation_json, '$.carriage.requestId') IS NOT NULL
+      ORDER BY ordinal`)
+        .all(execution.executionId, attempt.attemptId) as { stepId: string }[];
+      const leaves = rows.map(({ stepId }) => {
+        const ref = { execution, stepId };
+        const original = readExecutionJournalInvocation(workspace, ref);
+        const consumption = readConsumption(
+          workspace,
+          readRetainedExecutionJournalIntent(workspace, ref)
+        );
+        return { original, consumption };
+      });
+      return { create, leaves };
+    })
+    .deferred();
+}
+
 /** Reads at most one linked Create receipt consumption and rejects ambiguous ownership. */
 export function readConsumption(workspace: WorkspaceDb, original: ExecutionJournalIntent) {
   const rows = workspace.sqlite

@@ -61,7 +61,15 @@ export interface NanoHostCleanupCarriage {
 
 /** Definite proof returned by the configured cleanup producer. */
 export type NanoHostClaimedCleanupResult =
-  | { readonly kind: 'deleted'; readonly requestId: string }
+  | {
+      readonly kind: 'deleted';
+      readonly requestId: string;
+      /** Scoped S6 exact Stop at the original result-only boundary. */
+      readonly exactStop?: Extract<
+        z.output<typeof SandboxPhysicalStopResultSchema>,
+        { state: 'deleted' }
+      >;
+    }
   | { readonly kind: 'idle-deleted'; readonly requestId: string; readonly observedAt: string }
   | {
       readonly kind: 'epoch-fenced';
