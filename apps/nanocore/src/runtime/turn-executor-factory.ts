@@ -4953,7 +4953,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
-  /** Finds an idle replacement or a fenced predecessor resident proved absent in a fresh Epoch. */
+  /** Finds an idle replacement or a predecessor eligible for an absence observation. */
   private inspectIncompatibleIdleSandbox(
     environmentPackage: AgentEnvironmentPackagePreview,
     forceRetirement = false
@@ -5441,6 +5441,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const storageAtObservation = eviction.priorEpoch ? readRetainedStorage() : undefined;
     let cleanupProved = false;
     if (eviction.priorEpoch) {
+      // A pending capture still owns the original attachment and excludes retirement.
+      await this.assertWorkspaceCaptureSettled(eviction.sandboxBindingRef, true);
       const assertOriginal = () => {
         if (
           !isDeepStrictEqual(
