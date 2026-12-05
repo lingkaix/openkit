@@ -2287,10 +2287,11 @@ function applyNanoHostOwnerMutation(
       return { kind: mutation.kind, value };
     }
     case 'harness-turn-lifecycle':
-      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
-        kind: mutation.kind,
-        value: applyControlHarnessLifecycle({ sqlite }, mutation.input, { coreDb }),
-      }));
+      return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
+        const value = applyControlHarnessLifecycle({ sqlite }, mutation.input, { coreDb });
+        if (value === undefined) throw new ControlProductPreconditionError();
+        return { kind: mutation.kind, value };
+      });
     case 'sandbox-release-refusal-drain':
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
         applySandboxReleaseRefusalDrain({ sqlite }, coreDb, mutation.executionId);

@@ -1,3 +1,4 @@
+import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 
@@ -136,6 +137,14 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   z.object({ kind: z.literal('sandbox.restore-admission'), sandboxRuntimeId: identity }).strict(),
+  z.strictObject({
+    kind: z.literal('sandbox.seal-stopped-ingress'),
+    attemptId: identity,
+    fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    observingGeneration: z.number().int().positive().safe(),
+    stop: SandboxPhysicalStopResultSchema,
+    timestamp,
+  }),
   z.object({ kind: z.literal('sandbox.remove-for-harness'), harnessInstanceId: identity }).strict(),
   z.object({ kind: z.literal('sandbox.remove-by-binding'), sandboxBindingRef: identity }).strict(),
   z.object({ kind: z.literal('harness.drain'), harnessBindingRef: identity, timestamp }).strict(),

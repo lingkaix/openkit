@@ -1005,6 +1005,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
         | 'operation.settle'
         | 'session-binding.open'
         | 'runtime.create'
+        | 'sandbox.seal-stopped-ingress'
         | 'harness.claim-idle-capture-drain';
     }
   > =>
@@ -1013,6 +1014,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
     input.kind === 'operation.settle' ||
     input.kind === 'session-binding.open' ||
     input.kind === 'runtime.create' ||
+    input.kind === 'sandbox.seal-stopped-ingress' ||
     input.kind === 'harness.claim-idle-capture-drain'
 );
 

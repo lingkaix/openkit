@@ -748,7 +748,7 @@ export function bindBootNanoHostAttemptRecovery(
           workspace.sqlite.close();
         }
       };
-      const inspectFencedResult = (
+      const inspectFencedResult = async (
         observed: NanoHostClaimedCleanupResult,
         requestId: string,
         pinnedFence: string | null,
@@ -792,7 +792,15 @@ export function bindBootNanoHostAttemptRecovery(
         } finally {
           workspace.sqlite.close();
         }
-        // The Workspace census is read-only. It does not certify participant or ingress closure.
+        await owner.harnessLifecycle({
+          kind: 'sandbox.seal-stopped-ingress',
+          attemptId: current.attempt.attemptId,
+          fenceRef: current.attempt.fenceRef,
+          observingGeneration: observed.observer.connectionGeneration,
+          stop: observed.proof,
+          timestamp: now(),
+        });
+        // A sealed Harness is not proof of completed Workspace closure or covering release.
         return hold;
       };
       const close = occurrence ? null : inspectClose();
@@ -1087,6 +1095,14 @@ export function bindBootNanoHostAttemptRecovery(
               schedulerExecutionCorrelation(lease.attempt),
               fenceRef
             );
+            await owner.harnessLifecycle({
+              kind: 'sandbox.seal-stopped-ingress',
+              attemptId: lease.attempt.attemptId,
+              fenceRef,
+              observingGeneration: target.value.connectionGeneration,
+              stop: exact,
+              timestamp: now(),
+            });
             return; // Receipt delivery is not a physical cleanup or covering release.
           }
           const settled = await settleCleanup({

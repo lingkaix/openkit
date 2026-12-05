@@ -1364,7 +1364,7 @@ export function queueNanoHostHarnessOperation(
 
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
-    if (isHarnessReleaseRefusalFenced(coreDb, owner, input.harnessInstanceId))
+    if (isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId))
       throw new Error('NanoHost Harness is not accepting new work.');
     if (!['idle', 'settled'].includes(harness.operation_state)) {
       throw new Error('NanoHost Harness already has an unsettled operation.');
@@ -1594,6 +1594,105 @@ export function hasRc2SandboxParticipantClaim(
   );
 }
 
+/** The retained sole claim preserves the no-command gate after live rows disappear. */
+export function isRc2SandboxIngressSealed(
+  owner: NanoHostHarnessDb,
+  incarnationId: string
+): boolean {
+  return !!owner.sqlite
+    .prepare(`SELECT 1 FROM sandbox_participants
+    WHERE sandbox_incarnation=? AND state IN ('closing','disposed') LIMIT 1`)
+    .get(incarnationId);
+}
+
+/** Marks the exact sole claim closing; an expired queued inspection was never delivered. */
+export function sealRc2SandboxHarnessIngress(
+  owner: NanoHostHarnessDb,
+  input: {
+    incarnationId: string;
+    workspaceId: string;
+    dbGeneration: number;
+    creatorAttemptId: string;
+    agentSessionId: string;
+    threadId: string;
+    turnId: string;
+    placementRef: string;
+    storageRef: string;
+    generation: number;
+    workSlotRef: string;
+    timestamp: string;
+  }
+): void {
+  if (!owner.sqlite.inTransaction)
+    throw new Error('NanoHost ingress requires its Native write transaction.');
+  const claims = owner.sqlite
+    .prepare(`SELECT participant_id AS participantId, state,
+    schema_version AS schemaVersion, harness_instance_id AS harnessInstanceId
+    FROM sandbox_participants WHERE sandbox_incarnation=? AND state IN ('claimed','closing') LIMIT 2`)
+    .all(input.incarnationId) as {
+    participantId: string;
+    state: 'claimed' | 'closing';
+    schemaVersion: unknown;
+    harnessInstanceId: string;
+  }[];
+  const claim = claims[0];
+  if (
+    claims.length !== 1 ||
+    !claim ||
+    !readRetainedV1(claim, () => isEntityId('sp', claim.participantId))
+  )
+    throw new Error('NanoHost ingress has no durable sole participant.');
+  const match = owner.sqlite
+    .prepare(`SELECT 1 FROM sandbox_participants WHERE participant_id=?
+    AND workspace_id=? AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=?
+    AND attempt_id=? AND agent_session_id=? AND thread_id=? AND turn_id=?
+    AND original_placement_ref=? AND storage_ref=? AND attachment_generation=?
+    AND work_slot_ref=? AND role='worker'`)
+    .get(
+      claim.participantId,
+      input.workspaceId,
+      input.dbGeneration,
+      nanoHostSandboxId(input.incarnationId),
+      input.incarnationId,
+      input.creatorAttemptId,
+      input.agentSessionId,
+      input.threadId,
+      input.turnId,
+      input.placementRef,
+      input.storageRef,
+      input.generation,
+      input.workSlotRef
+    );
+  if (!match) throw new Error('NanoHost ingress sole participant has foreign lineage.');
+  if (claim.state === 'closing') return;
+  const queued = owner.sqlite
+    .prepare(`SELECT harness_instance_id AS harnessInstanceId
+    FROM harness_instance_records WHERE sandbox_runtime_id=? AND operation_state='queued'`)
+    .all(input.incarnationId) as { harnessInstanceId: string }[];
+  for (const { harnessInstanceId } of queued) {
+    const harness = requireHarness(owner, harnessInstanceId);
+    if (
+      harnessInstanceId === claim.harnessInstanceId &&
+      harness.operation === 'session.inspect' &&
+      harness.operation_id &&
+      harness.operation_sequence !== null
+    ) {
+      withdrawUndispatchedInspection(
+        owner,
+        harness,
+        harness.operation_id,
+        harness.operation_sequence,
+        input.timestamp
+      );
+    }
+  }
+  const changed = owner.sqlite
+    .prepare(`UPDATE sandbox_participants SET state='closing'
+    WHERE participant_id=? AND state='claimed'`)
+    .run(claim.participantId);
+  if (changed.changes !== 1) throw new Error('NanoHost original ingress changed before sealing.');
+}
+
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */
 export function hasQueuedNanoHostHarnessOperation(
   owner: NanoHostHarnessDb,
@@ -1626,6 +1725,8 @@ function selectNanoHostHarnessDispatch(
               s.sandbox_binding_ref AS bindingRef,
               (SELECT h.harness_instance_id FROM harness_instance_records h
                WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.operation_state = 'queued'
+               AND NOT EXISTS (SELECT 1 FROM sandbox_participants p
+                 WHERE p.sandbox_incarnation=s.sandbox_runtime_id AND p.state IN ('closing','disposed'))
                ORDER BY h.updated_at, h.harness_instance_id LIMIT 1) AS queuedHarnessId
        FROM sandbox_runtime_records s WHERE s.sandbox_integration_binding_ref = ?
          AND (? IS NULL OR s.sandbox_binding_ref = ?)`
@@ -3825,26 +3926,27 @@ function requireRouteToken(value: string): string {
   return value;
 }
 
-/** Reads the exact Native predecessor identity used by the Core fence. */
-export function isHarnessReleaseRefusalFenced(
+/** Refuses new Harness ingress on an original Native seal or a retained Core release refusal. */
+export function isNanoHostHarnessIngressClosed(
   core: CoreDb,
   owner: NanoHostHarnessDb,
   harnessInstanceId: string
 ): boolean {
   const row = owner.sqlite
-    .prepare(`SELECT s.runtime_target_id AS targetId,
+    .prepare(`SELECT s.runtime_target_id AS targetId, s.sandbox_runtime_id AS incarnationId,
     s.origin_physical_epoch AS physicalEpoch, s.sandbox_binding_ref AS bindingRef
     FROM sandbox_runtime_records s JOIN harness_instance_records h
       ON h.sandbox_runtime_id=s.sandbox_runtime_id WHERE h.harness_instance_id=?`)
     .get(harnessInstanceId) as
-    | { targetId: string; physicalEpoch: string; bindingRef: string }
+    | { targetId: string; physicalEpoch: string; bindingRef: string; incarnationId: string }
     | undefined;
   return (
     row !== undefined &&
-    isSandboxReleaseRefusalFenced(
-      core,
-      sandboxReleaseRefusalExecutionId(row.targetId, row.physicalEpoch, row.bindingRef)
-    )
+    (isRc2SandboxIngressSealed(owner, row.incarnationId) ||
+      isSandboxReleaseRefusalFenced(
+        core,
+        sandboxReleaseRefusalExecutionId(row.targetId, row.physicalEpoch, row.bindingRef)
+      ))
   );
 }
 

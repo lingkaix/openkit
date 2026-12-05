@@ -27,6 +27,7 @@ import {
 } from '../test-support/s5-closeout-fixture.js';
 import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
+import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
@@ -282,6 +283,28 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
         expect(resultWait).not.toHaveBeenCalled();
         expect(proof()).not.toHaveProperty('cleanupOccurrence');
         expect(proof()).not.toHaveProperty('physicalCleanup');
+        const journal = openAdmittedWorkspaceReadDb(cold.coreDb.dataRoot, attempt.workspaceId);
+        try {
+          const census = readOriginalNanoHostEffectCensus(
+            journal,
+            cold.readAttempt(attempt.attemptId)
+          );
+          expect(census).not.toBeNull();
+          expect(
+            census?.leaves.some(({ original }) =>
+              ['sandbox.delete', 'bridge.close'].includes(original.carriage.operation ?? '')
+            )
+          ).toBe(false);
+          const obligations = journal.sqlite
+            .prepare(`SELECT json_extract(control_json, '$.kind') AS kind
+            FROM control_execution_steps WHERE execution_id=? AND json_extract(control_json, '$.attemptId')=?
+            AND json_extract(control_json, '$.kind') IN ('inspect-cleanup','release')`)
+            .all(census!.create.original.ref.execution.executionId, attempt.attemptId);
+          expect(obligations).toContainEqual({ kind: 'release' });
+          expect(obligations).not.toContainEqual({ kind: 'inspect-cleanup' });
+        } finally {
+          journal.sqlite.close();
+        }
         const receipt = readAppliedNanoHostPhysicalEpochFence(
           cold.coreDb,
           {
@@ -298,6 +321,34 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           fenceRef: receipt!.receiptDigest,
         });
         expect(cold.readStorageBindings()[0]).toEqual(binding);
+        expect(
+          readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+            sqlite
+              .prepare(`SELECT state
+          FROM sandbox_participants WHERE attempt_id=?`)
+              .get(attempt.attemptId)
+          )
+        ).toEqual({ state: 'closing' });
+        const delayed = createNanoHostEffectRequest(
+          cold.readBackendSession(attempt.attemptId)!,
+          attempt.attemptId,
+          'bridge.close',
+          {
+            sandboxId: selected.sandboxId,
+            attachmentGeneration: originalStorage.attachmentGeneration,
+          }
+        );
+        await expect(
+          cold.dispatch.effect({
+            ...delayed,
+            beforeDelivery: () => () => {},
+            signal: AbortSignal.timeout(500),
+          })
+        ).rejects.toThrow('Original NanoHost incarnation no longer admits commands.');
+        expect(await cold.post('/api/nanohost/transport/effects/bridge.close', {})).toEqual({
+          status: 204,
+          body: '',
+        });
       } finally {
         for (const cleanup of cleanups.reverse()) await cleanup();
         await pass;

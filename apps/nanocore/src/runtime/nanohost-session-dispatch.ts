@@ -103,6 +103,7 @@ import {
   type NanoHostHarnessResultSettlement,
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
+import { isRc2SandboxIngressSealed } from './nanohost-harness-records.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
@@ -437,6 +438,31 @@ interface NanoHostPhysicalReadiness {
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
   readonly runtimeTarget: NanoHostReadinessRuntimeTarget;
+}
+
+/** Stops first command carriage, not an already issued result or a read-only Stop observation. */
+function assertOriginalEffectIngress(
+  readiness: NanoHostPhysicalReadiness,
+  operation: NanoHostEffectOperation,
+  requestId: string,
+  command: Readonly<Record<string, unknown>>
+): void {
+  const incarnationId = command.incarnationId;
+  if (
+    !isEntityId('sbxi', incarnationId) ||
+    !['sandbox.create', 'sandbox.delete', 'bridge.open', 'bridge.close'].includes(operation)
+  )
+    return;
+  const owner = readiness.runtimeTarget.nativeStorage?.owner;
+  if (!owner) return;
+  const read = owner.read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId));
+  if (read.state !== 'ready') throw new NanoHostEffectNotEnqueuedError(operation, requestId);
+  if (read.value)
+    throw new NanoHostEffectNotEnqueuedError(
+      operation,
+      requestId,
+      'Original NanoHost incarnation no longer admits commands.'
+    );
 }
 
 type NanoHostCleanupTarget = Pick<
@@ -1189,6 +1215,8 @@ export function createNanoHostSessionDispatch(
                   request.stopObservation.originalStorage
                 ),
               };
+          } else {
+            assertOriginalEffectIngress(readiness, operation, requestId, command);
           }
           let imageExecution: PendingNanoHostEffect['imageExecution'];
           if (operation === 'image.acquire' && request.imageSettlement) {
@@ -1802,6 +1830,7 @@ export function createNanoHostSessionDispatch(
             throw new Error('NanoHost recovery cleanup generation changed before delivery.');
           if (pending.stopObservation)
             requireStopObservation(pollingReadiness, pending.stopObservation);
+          else assertOriginalEffectIngress(pollingReadiness, operation, requestId, originalCommand);
           assertOwner?.();
         } catch (cause) {
           await removePendingEffectGroup(pendingEffects, operation, pending);
