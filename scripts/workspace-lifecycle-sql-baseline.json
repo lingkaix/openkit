@@ -452,7 +452,7 @@
     "apps/nanocore/src/storage/workspace-lifecycle.ts#commitWorkspaceLifecycle": {
       "raw": 1,
       "opaque": 1,
-      "hash": "48843fdc150f61e68edcd8cd3153ecfd89c16f0b188041cffc72a2048138960e"
+      "hash": "55e793f17dd10103ca580be2399ea0633548888fc05e9db2a587c1f46fbb406f"
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts#readWorkspaceRuntimeCensus": {
       "opaque": 1,
@@ -535,7 +535,7 @@
     "apps/nanocore/src/storage/control-store-knowledge-heads.ts#controlKnowledgeReviewStatement": "1f8282b14f95b042a9c96e7cae7a9c092957e9be6ae56877948f308c74615f14",
     "apps/nanocore/src/storage/control-store-product-records.ts#const:tables": "f490b220ab778a88c29d446374d1dcaa02bc67bb34fd2d3fc9b72a4eee3a5a84",
     "apps/nanocore/src/storage/control-store-products.ts#import:tables": "40af157d5d69978a37be08d5c2ef3f6bfd9aaf33f4bdf863f82a137c928a31ee",
-    "apps/nanocore/src/storage/control-store-recovery.ts#prepareControlRecoverySafety": "83cc8cc8109825da726afe6dbf2503ee3869cf2bfedcfbb95a30979670a941e6",
+    "apps/nanocore/src/storage/control-store-recovery.ts#prepareControlRecoverySafety": "1674dc58407e11a285a65f8f4e064df43038c295f122b24da8ba899f6ae65889",
     "apps/nanocore/src/storage/control-store-recovery.ts#readControlRecoverySafety": "a277b4b98ce7f8f68dfdd598cfa7d996144640f6092b054e798aa3b51a3766a2",
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.request": "9f648dc88cc6942ae2d91d026fb956dddb5e6969e0bbe565580280281fa38600",
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.startWorker": "bbd62ff3e574f2ec3796e5e29ca32e30e0995cc71b4a23815123a650711d76a1",

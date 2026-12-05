@@ -570,6 +570,37 @@ export function listExportableWorkerCheckpoints(
   ).map(mapWorkerCheckpointRow);
 }
 
+/** Distinguishes descriptive checkpoint notes from retained runtime evidence. */
+export function classifyWorkerCheckpointDiagnostics(
+  diagnosticsSummary: string | null
+): 'none' | 'evidence' | 'unreadable' {
+  if (diagnosticsSummary === null || diagnosticsSummary.trim() === '') return 'none';
+  const looksStructured =
+    diagnosticsSummary.trim().startsWith('{') || diagnosticsSummary.trim().startsWith('[');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(diagnosticsSummary);
+  } catch {
+    return looksStructured ? 'unreadable' : 'none';
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'unreadable';
+  }
+  const record = parsed as Record<string, unknown>;
+  if ('itemIds' in record && !Array.isArray(record.itemIds)) return 'unreadable';
+  if ('artifactIds' in record && !Array.isArray(record.artifactIds)) return 'unreadable';
+  if ('contextAssembly' in record) return 'evidence';
+  const itemIds = record.itemIds;
+  const artifactIds = record.artifactIds;
+  if (
+    (Array.isArray(itemIds) && itemIds.length > 0) ||
+    (Array.isArray(artifactIds) && artifactIds.length > 0)
+  ) {
+    return 'evidence';
+  }
+  return 'none';
+}
+
 /** Tests a Task's terminal outcome against its exact Turn and any still-retained checkpoint. */
 export function hasTerminalTaskWorkerOutcome(
   db: Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>,

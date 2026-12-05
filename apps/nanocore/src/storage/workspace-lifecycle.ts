@@ -31,6 +31,7 @@ import {
   readWorkspaceTaskCensus,
 } from './control-store-recovery.js';
 import {
+  ControlStoreWorkerError,
   getControlStoreWorkerClient,
   type WorkspaceFrozenAdmission,
 } from './control-store-worker-client.js';
@@ -246,6 +247,18 @@ export async function commitWorkspaceLifecycle(
   await client.write(
     database,
     [
+      ...(edgeId === 'W8'
+        ? [
+            {
+              mode: 'get' as const,
+              sql: `SELECT 1 FROM workspace_registry AS registry
+                    JOIN users AS owner ON owner.id = registry.owner_user_id
+                    WHERE registry.workspace_id = ? AND owner.id = ? AND owner.status = 'active'`,
+              parameters: [workspaceId, fact.ownerId],
+              expectRow: 'present' as const,
+            },
+          ]
+        : []),
       {
         mode: 'run',
         sql: `UPDATE workspace_registry
@@ -318,7 +331,7 @@ export function preflightWorkspaceGeneration(owner: LifecycleOwner): void {
 }
 
 /** Reads the unsettled objects in the exact Workspace generation admitted by the caller. */
-export function readWorkspaceDrainCensus(db: WorkspaceDb): string[] {
+export function readWorkspaceDrainCensus(db: WorkspaceDb, coreDb?: CoreDb): string[] {
   const children = db.sqlite
     .prepare(`
     SELECT 'gate:' || request_id FROM pending_requests WHERE state = 'pending'
@@ -337,7 +350,7 @@ export function readWorkspaceDrainCensus(db: WorkspaceDb): string[] {
   `)
     .pluck()
     .all() as string[];
-  return [...children, ...readWorkspaceTaskCensus(db)].sort();
+  return [...children, ...readWorkspaceTaskCensus(db, coreDb)].sort();
 }
 
 /** Counts the original runtime claims without adopting an unqualified cleanup timestamp as stop proof. */
@@ -448,7 +461,7 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
   const runtime = readWorkspaceRuntimeCensus(owner, deleting);
   const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
   try {
-    const census = readWorkspaceDrainCensus(db);
+    const census = readWorkspaceDrainCensus(db, coreDb);
     // A Turn interrupt can leave its AgentSession and Sandbox resident. U1 has no exact
     // stop command for those live objects. Let their owners settle before retrying W4.
     const unsupported = [
@@ -494,7 +507,7 @@ async function finishArchive(
       return fact;
     const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
-      if (readWorkspaceDrainCensus(db).length) return fact;
+      if (readWorkspaceDrainCensus(db, coreDb).length) return fact;
     } finally {
       db.sqlite.close();
     }
@@ -726,6 +739,19 @@ async function deleteArchived(
       inputHash: `sha256:${sha256CanonicalJson({ revision: fact.revision })}`,
       result: JSON.stringify(result),
     },
+  }).catch((error: unknown) => {
+    if (
+      error instanceof ControlStoreWorkerError &&
+      error.code === 'precondition' &&
+      error.commit === 'not-committed' &&
+      !isCanonicalUserActive(coreDb, fact.ownerId)
+    )
+      throw new OperationError(
+        'workspace_deletion_blocked',
+        'Workspace deletion requires its original owner to remain active.',
+        409
+      );
+    throw error;
   });
   return { deleted, ...result, cleaned: await reapDeletedWorkspace(owner) };
 }

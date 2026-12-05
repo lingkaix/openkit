@@ -1593,8 +1593,12 @@ async function restoreArchivedWorkspace(
           })
         ).manifest;
     if (manifest.sourceDeploymentId !== deploymentId) refuseRecovery('deployment-mismatch');
-    if (manifest.purpose !== 'backup' || manifest.accounts.ownerId !== predecessor.ownerId)
-      refuseRecovery('safety-unproved');
+    if (manifest.purpose !== 'backup') refuseRecovery('safety-unproved');
+    if (manifest.accounts.ownerId !== predecessor.ownerId)
+      throw new WorkspaceRecoveryError(
+        'safety-unproved',
+        'This backup belongs to a previous Workspace owner. Use workspace.unarchive to reopen the current Workspace, then capture a new backup under its current owner.'
+      );
     if (manifest.requiredFeatures.length)
       throw new WorkspaceRecoveryError(
         'safety-unproved',
@@ -1705,7 +1709,7 @@ async function restoreArchivedWorkspace(
       try {
         if (finalReader.sqlite.pragma('integrity_check', { simple: true }) !== 'ok')
           refuseRecovery('invalid-database');
-        if (readWorkspaceDrainCensus(finalReader).length) refuseRecovery('safety-unproved');
+        if (readWorkspaceDrainCensus(finalReader, coreDb).length) refuseRecovery('safety-unproved');
       } finally {
         finalReader.sqlite.close();
       }
