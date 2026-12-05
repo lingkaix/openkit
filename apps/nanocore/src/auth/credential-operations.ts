@@ -41,11 +41,11 @@ import {
 import { auditAuthenticationFromActor } from './audit-attribution.js';
 import { commitBetterAuthStage } from './better-auth-adapter.js';
 import { consumeServerBootstrapToken } from './bootstrap-token.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 /**
  * Builds the redacted requester suffix for one access-token lifecycle audit event.

@@ -50,6 +50,7 @@ import { prepareWorkspaceAuditEvent } from './audit-events.js';
 import { resolveSessionDeploymentAdminTokenId } from './auth/access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import { type Actor, getLocalUserId, isDeploymentAdminActor } from './auth/identity.js';
 import { isLoopbackHost } from './auth/loopback-host.js';
 // Actor type used by mode worker turn request credential threading
@@ -86,7 +87,6 @@ import {
   readCurrentWorkspacePolicy,
   requireAdministratorOperation,
 } from './auth/operation-authorizer.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import {
   createBootReadinessSnapshot,
   isScopeAdmitted,

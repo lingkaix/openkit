@@ -5,13 +5,13 @@ import {
   getOpenKitAccessTokenRecord,
   resolveSessionDeploymentAdminTokenId,
 } from '../auth/access-token-store.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { type Actor, getLocalUserId } from '../auth/identity.js';
 import {
   evaluateOwnedUserOperation,
   isUsablePresentedCredential,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import {
   getCommandRequestRecordFromDb,
   inspectServerWorkReceipt,

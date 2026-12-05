@@ -2,11 +2,11 @@ import type { CHANNEL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { OpenKitConfig } from '@openkit/config-schema';
 import { canonicalJsonText, RequestIdSchema, UserIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import type { CommunicationCredentials } from './auth/credential-operations.js';
 import { type Actor, getLocalUserId } from './auth/identity.js';
 import { currentWorkspaceAuthority } from './auth/operation-authorizer.js';
 import { isThreadIdVisible } from './auth/thread-visibility.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import type { DiscordPendingView } from './channels/discord-interaction.js';
 import {
   type CommunicationDiscordChannelOptions,

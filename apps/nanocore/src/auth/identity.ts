@@ -38,22 +38,6 @@ export type ThreadPolicyActor =
     };
 
 /**
- * Checks the single canonical user-status authority.
- *
- * @param coreDb Open Core database handles.
- * @param userId Canonical user id.
- * @returns True only when the canonical user exists and is active.
- */
-export function isCanonicalUserActive(coreDb: CoreDb, userId: string): boolean {
-  if (!isEntityId('usr', userId)) return false;
-  const row = coreDb.sqlite.prepare('SELECT status FROM users WHERE id = ?').get(userId) as
-    | { status: 'active' | 'disabled' }
-    | undefined;
-
-  return row?.status === 'active';
-}
-
-/**
  * Checks whether one actor may administer deployment-wide state.
  *
  * @param actor Authenticated or implicit request actor.

@@ -35,7 +35,7 @@ import {
   type OpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
 } from './access-token-store.js';
-import { isCanonicalUserActive } from './identity.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 
 const DECLARATION_ID = 'security_honey_inbound';
 

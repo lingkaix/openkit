@@ -19,23 +19,6 @@ export interface DisableCanonicalUserResult {
   user: DisabledCanonicalUser;
 }
 
-export { isCanonicalUserActive } from './identity.js';
-
-/** Records the original active user's selected successor inside the Core composition transaction. */
-export function setUserPersonalWorkspaceIdInDb(
-  core: CoreDb,
-  userId: string,
-  workspaceId: string
-): void {
-  if (!core.sqlite.inTransaction)
-    throw new Error('Personal Workspace identity requires a caller-owned Core transaction.');
-  const changed = core.sqlite
-    .prepare("UPDATE users SET personal_workspace_id=? WHERE id=? AND status='active'")
-    .run(workspaceId, userId);
-  if (changed.changes !== 1)
-    throw new Error('Personal Workspace requires an active canonical user.');
-}
-
 /**
  * Disables one canonical user inside the caller-owned Core transaction.
  *
