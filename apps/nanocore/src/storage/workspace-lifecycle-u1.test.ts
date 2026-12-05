@@ -31,7 +31,10 @@ import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
+  bindSchedulerExecutionAttemptSession,
   closeSchedulerExecutionAttemptWithFence,
+  createSchedulerExecutionAttempt,
+  finalizeSchedulerExecutionAttemptInput,
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
@@ -51,7 +54,10 @@ import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
+import {
+  retainPreparedTestNanoHostSubmission,
+  submitTestNanoHostWorkerLease,
+} from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
@@ -380,7 +386,7 @@ async function readGoal(
 
 async function retainIncarnationLease(
   f: Awaited<ReturnType<typeof fixture>>,
-  input: { suffix: string; bindingRef: string }
+  input: { suffix: string; bindingRef: string; submittedOnly?: true }
 ) {
   const thread = await f.store.createThread(workspaceId, `U1 drain ${input.suffix}`);
   const turn = await f.store.createTurn(workspaceId, thread.id, `Terminal input ${input.suffix}`, {
@@ -392,6 +398,7 @@ async function retainIncarnationLease(
     completedAt: new Date().toISOString(),
   });
   const timestamp = new Date().toISOString();
+  const now = () => timestamp;
   const entry = createSchedulerAdmissionEntry(f.coreDb, {
     backendId: 'nanohost',
     queueEntryId: `queue_u1_${input.suffix}`,
@@ -401,15 +408,38 @@ async function retainIncarnationLease(
     turnId: turn.id,
     inputRef: schedulerFixtureInput(workspaceId, turn.id, 'U1 drain fixture'),
     requestedAgentId: 'agent_codex_host',
-    now: () => timestamp,
+    now,
   });
+  const attemptId = testEntityId('attempt', `u1_lease_${input.suffix}`);
+  const agentSessionId = testEntityId('as', `u1_session_${input.suffix}`);
+  const packageSnapshotId = `package_u1_${input.suffix}`;
+  if (input.submittedOnly) {
+    // U1-F4-ORACLE exercises W5 with a submitted attempt and no live Native rows.
+    createSchedulerExecutionAttempt(f.coreDb, { entry, attemptId, preparationInput: {}, now });
+    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, agentSessionId, now });
+    finalizeSchedulerExecutionAttemptInput(f.coreDb, {
+      attemptId,
+      inputRef: packageSnapshotId,
+      bindingRef: input.bindingRef,
+      now,
+    });
+    retainPreparedTestNanoHostSubmission(f.coreDb, {
+      admission: entry,
+      attemptId,
+      targetId: `test-target-${turn.id}`,
+      generation: '1',
+      observedAt: timestamp,
+      exclusionRefs: [],
+    });
+    return { attempt: requireSchedulerExecutionAttempt(f.coreDb, attemptId), thread, turn };
+  }
   const attempt = submitTestNanoHostWorkerLease(
     f.coreDb,
     entry,
     input.bindingRef,
     {
-      agentSessionId: testEntityId('as', `u1_session_${input.suffix}`),
-      packageSnapshotId: `package_u1_${input.suffix}`,
+      agentSessionId,
+      packageSnapshotId,
       workerControlTokenHash: createHash('sha256').update(`${input.suffix}:control`).digest('hex'),
       workerInferenceTokenHash: createHash('sha256')
         .update(`${input.suffix}:inference`)
@@ -419,7 +449,7 @@ async function retainIncarnationLease(
         .digest('hex'),
     },
     {
-      attemptId: testEntityId('attempt', `u1_lease_${input.suffix}`),
+      attemptId,
       exclusionRefs: [],
     }
   );
@@ -1267,6 +1297,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
       await retainIncarnationLease(f, {
         suffix: 'unproved_member',
         bindingRef: 'sandbox_u1_unproved_incarnation',
+        submittedOnly: true,
       });
       await closeIncarnationLease(f, {
         suffix: 'closed_member',
