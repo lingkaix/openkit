@@ -3587,13 +3587,31 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
+  /** Selects bridge close only when the original attachment needed by its scoped command is known. */
+  private shouldCloseOriginalBridge(
+    identity: WorkerGovernanceBackendSessionIdentity,
+    session?: { readonly sharedHarness: { readonly sandbox: { readonly bridgeOpen: boolean } } }
+  ): boolean {
+    if (session) return session.sharedHarness.sandbox.bridgeOpen;
+    const durableSandbox = this.findDurableSandboxBinding(identity);
+    return (
+      !!durableSandbox &&
+      !!this.readNanoHost((owner) =>
+        getWorkerStorageBindingForSandbox(owner, {
+          sandboxBindingRef: durableSandbox.sandboxBindingRef,
+        })
+      )
+    );
+  }
+
   /** Selects the first fixed command. The queue compares this selection after preparation. */
   public firstClaimedCleanupOperation(
     identity: WorkerGovernanceBackendSessionIdentity
   ): 'bridge.close' | 'sandbox.delete' {
     if (this.livePartialMaterializations.has(identity.packageSnapshotId)) return 'sandbox.delete';
-    const session = this.sessions.get(identity.packageSnapshotId);
-    return !session || session.sharedHarness.sandbox.bridgeOpen ? 'bridge.close' : 'sandbox.delete';
+    return this.shouldCloseOriginalBridge(identity, this.sessions.get(identity.packageSnapshotId))
+      ? 'bridge.close'
+      : 'sandbox.delete';
   }
 
   /** Runs the original physical owner and returns its exact positive receipt evidence. */
@@ -4103,7 +4121,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const proof = await this.deleteSandbox(
               identity,
               cleanupInput,
-              !session || session.sharedHarness.sandbox.bridgeOpen,
+              this.shouldCloseOriginalBridge(identity, session),
               durableSandbox?.originPhysicalEpoch,
               recovery?.carriage,
               options?.resumeAbandonedCapture

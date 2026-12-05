@@ -92,7 +92,7 @@ async function expectHarnessPreparationRefusal(
   });
 }
 
-const physicalEpoch = 'e'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
 afterEach(shutdownControlStoreWorkerClient);
 
 describe('Workspace invocation deadline and exclusion controls', () => {

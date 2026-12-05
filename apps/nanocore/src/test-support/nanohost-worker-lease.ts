@@ -260,7 +260,7 @@ export function submitTestNanoHostWorkerLease(
 
   const deploymentId =
     readyTarget?.deploymentId ?? fixture.placementDeploymentId ?? 'test-worker-deployment';
-  const epoch = readyTarget?.physicalEpoch ?? 'a'.repeat(64);
+  const epoch = readyTarget?.physicalEpoch ?? 'hepoch_019af584-0000-7abc-8123-456789abcdef';
   const generation = readyTarget?.connectionGeneration ?? 1;
   // The production submit digests its exact placement (core-journal-native.ts first submission).
   const placement = {

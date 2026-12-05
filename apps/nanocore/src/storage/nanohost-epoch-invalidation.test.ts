@@ -616,8 +616,8 @@ describe('native no-Turn epoch fence', () => {
     const sqlite = new Database(databasePath);
     try {
       const deploymentId = 'dep-s4p-w7';
-      const oldEpoch = 'a'.repeat(64);
-      const nextEpoch = 'b'.repeat(64);
+      const oldEpoch = EPOCH_B;
+      const nextEpoch = EPOCH_E;
       try {
         migrate(drizzle(sqlite), {
           migrationsFolder: fileURLToPath(

@@ -2312,7 +2312,7 @@ describe('authoritative NanoHost session dispatch', () => {
     expect(
       (
         await post('/api/nanohost/transport/session/readiness', {
-          physicalEpoch: 'e'.repeat(64),
+          physicalEpoch: EPOCH_E,
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         })
       ).status
@@ -4892,7 +4892,7 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
     };
     const post = (path: string, body: unknown) => postOn(client, path, body);
-    const epoch = 'a'.repeat(64);
+    const epoch = EPOCH_A;
     expect(
       await post('/api/nanohost/transport/session/readiness', {
         physicalEpoch: epoch,
@@ -4929,6 +4929,8 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     try {
       const reqA = '1'.padStart(64, 'a');
       const reqB = '2'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-result-only-a');
+      const scopeB = fixtureIncarnation('w6-result-only-b');
       const consumedA: unknown[] = [];
       const consumedB: unknown[] = [];
       let settledA = false;
@@ -4966,16 +4968,15 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         });
 
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqA,
-          sandboxId: 'sandbox-subject-a',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
 
       expect(await waitA).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-subject-a', state: 'deleted' },
+        result: consumedDelete(scopeA, h.epoch),
       });
       expect(settledA).toBe(true);
       expect(settledB).toBe(false);
@@ -4983,16 +4984,15 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       expect(consumedB).toHaveLength(0);
 
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqB,
-          sandboxId: 'sandbox-subject-b',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
 
       expect(await waitB).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-subject-b', state: 'deleted' },
+        result: consumedDelete(scopeB, h.epoch),
       });
       expect(settledB).toBe(true);
       expect(consumedA).toHaveLength(1);
@@ -5009,6 +5009,8 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     try {
       const reqA = '3'.padStart(64, 'a');
       const reqB = '4'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-held-a');
+      const scopeB = fixtureIncarnation('w6-probe-b');
       const consumedA: unknown[] = [];
       const consumedB: unknown[] = [];
 
@@ -5024,11 +5026,10 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
           },
         },
       ]);
-      const replyA = h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-        requestId: reqA,
-        sandboxId: 'sandbox-held-a',
-        state: 'deleted',
-      });
+      const replyA = h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(scopeA, reqA, h.epoch)
+      );
       await enteredA.promise;
 
       const waitB = h.dispatch.expectResultOnly([
@@ -5042,15 +5043,14 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         },
       ]);
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqB,
-          sandboxId: 'sandbox-probe-b',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
       expect(await waitB).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-probe-b', state: 'deleted' },
+        result: consumedDelete(scopeB, h.epoch),
       });
       expect(consumedB).toHaveLength(1);
 
@@ -5058,7 +5058,7 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       expect(await replyA).toEqual({ status: 204, body: '' });
       expect(await waitA).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-held-a', state: 'deleted' },
+        result: consumedDelete(scopeA, h.epoch),
       });
       expect(consumedA).toHaveLength(1);
     } finally {
@@ -5072,6 +5072,10 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     try {
       const reqA = '5'.padStart(64, 'a');
       const reqB = '6'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-seq-a');
+      const scopeAForged = fixtureIncarnation('w6-seq-a-forged');
+      const scopeB = fixtureIncarnation('w6-seq-b');
+      const scopeGroup = fixtureIncarnation('w6-group-c');
       let consumerCallsA = 0;
       let consumerCallsB = 0;
 
@@ -5079,40 +5083,41 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       const effectA = h.dispatch.effect({
         kind: 'sandbox.delete',
         requestId: reqA,
-        input: { sandboxId: 'sandbox-seq-a' },
+        input: {
+          incarnationId: scopeA.incarnationId,
+          backendSessionId: scopeA.backendSessionId,
+          sandboxId: scopeA.sandboxId,
+        },
         consumeResult: async () => {
           consumerCallsA += 1;
         },
       });
       const pollA = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(pollA.status).toBe(200);
-      expect(JSON.parse(pollA.body)).toMatchObject({ requestId: reqA, sandboxId: 'sandbox-seq-a' });
+      expect(JSON.parse(pollA.body)).toMatchObject(scopedCommand(scopeA, reqA));
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqA,
-          sandboxId: 'sandbox-seq-a',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
-      expect(await effectA).toEqual({ sandboxId: 'sandbox-seq-a', state: 'deleted' });
+      expect(await effectA).toEqual(consumedDelete(scopeA, h.epoch));
       expect(consumerCallsA).toBe(1);
 
       // Exact duplicate ACK without re-consuming.
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqA,
-          sandboxId: 'sandbox-seq-a',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
       expect(consumerCallsA).toBe(1);
 
       // Changed duplicate for A is refused with 409.
-      const changedDupA = await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-        requestId: reqA,
-        sandboxId: 'sandbox-seq-a-forged',
-        state: 'deleted',
-      });
+      const changedDupA = await h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(scopeAForged, reqA, h.epoch)
+      );
       expect(changedDupA.status).toBe(409);
 
       // 2. Turnover to B: deliver late A result while B is pending; B must not cross-resolve and settles once on B's own result.
@@ -5121,7 +5126,11 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         .effect({
           kind: 'sandbox.delete',
           requestId: reqB,
-          input: { sandboxId: 'sandbox-seq-b' },
+          input: {
+            incarnationId: scopeB.incarnationId,
+            backendSessionId: scopeB.backendSessionId,
+            sandboxId: scopeB.sandboxId,
+          },
           consumeResult: async () => {
             consumerCallsB += 1;
           },
@@ -5132,15 +5141,11 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         });
       const pollB = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(pollB.status).toBe(200);
-      expect(JSON.parse(pollB.body)).toMatchObject({ requestId: reqB, sandboxId: 'sandbox-seq-b' });
+      expect(JSON.parse(pollB.body)).toMatchObject(scopedCommand(scopeB, reqB));
 
       const lateAWhileBPending = await h.post(
         '/api/nanohost/transport/effects/sandbox.delete/result',
-        {
-          requestId: reqA,
-          sandboxId: 'sandbox-seq-a',
-          state: 'deleted',
-        }
+        deleteProof(scopeA, reqA, h.epoch)
       );
       expect([204, 400, 409]).toContain(lateAWhileBPending.status);
       expect(settledB).toBe(false);
@@ -5148,13 +5153,12 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       expect(consumerCallsB).toBe(0);
 
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: reqB,
-          sandboxId: 'sandbox-seq-b',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
-      expect(await effectB).toEqual({ sandboxId: 'sandbox-seq-b', state: 'deleted' });
+      expect(await effectB).toEqual(consumedDelete(scopeB, h.epoch));
       expect(consumerCallsB).toBe(1);
 
       // 3. Result-only group cleanup: registering a cleanup group and settling one member clears its exact group
@@ -5166,15 +5170,14 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         { kind: 'bridge.close', requestId: groupCloseReq, originPhysicalEpoch: h.epoch },
       ]);
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: groupDelReq,
-          sandboxId: 'sandbox-group-c',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeGroup, groupDelReq, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
       expect(await groupWait).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-group-c', state: 'deleted' },
+        result: consumedDelete(scopeGroup, h.epoch),
       });
 
       const afterCleanupReq = '9'.padStart(64, 'd');
@@ -5200,6 +5203,9 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     try {
       // 1. Hold the first-write callback, revoke launch authority before releasing -> zero bytes sent + NanoHostEffectNotEnqueuedError.
       const revokedBeforeWriteId = '1'.padStart(64, 'e');
+      const revokedScope = fixtureIncarnation('w6-revoked-before-write');
+      const validScope = fixtureIncarnation('w6-valid-send');
+      const afterSendScope = fixtureIncarnation('w6-revoked-after-send');
       let launchAuthorized = true;
       const enteredWrite = Promise.withResolvers<void>();
       const releaseWrite = Promise.withResolvers<void>();
@@ -5207,7 +5213,11 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         .effect({
           kind: 'sandbox.delete',
           requestId: revokedBeforeWriteId,
-          input: { sandboxId: 'sandbox-revoked-before-write' },
+          input: {
+            incarnationId: revokedScope.incarnationId,
+            backendSessionId: revokedScope.backendSessionId,
+            sandboxId: revokedScope.sandboxId,
+          },
           beforeDelivery: async () => {
             enteredWrite.resolve();
             await releaseWrite.promise;
@@ -5240,27 +5250,27 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       const validCall = h.dispatch.effect({
         kind: 'sandbox.delete',
         requestId: validId,
-        input: { sandboxId: 'sandbox-valid-send' },
+        input: {
+          incarnationId: validScope.incarnationId,
+          backendSessionId: validScope.backendSessionId,
+          sandboxId: validScope.sandboxId,
+        },
         beforeDelivery: () => () => undefined,
       });
       const validPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(validPoll.status).toBe(200);
-      expect(JSON.parse(validPoll.body)).toMatchObject({
-        requestId: validId,
-        sandboxId: 'sandbox-valid-send',
-      });
+      expect(JSON.parse(validPoll.body)).toMatchObject(scopedCommand(validScope, validId));
       expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
         status: 204,
         body: '',
       });
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: validId,
-          sandboxId: 'sandbox-valid-send',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(validScope, validId, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
-      expect(await validCall).toEqual({ sandboxId: 'sandbox-valid-send', state: 'deleted' });
+      expect(await validCall).toEqual(consumedDelete(validScope, h.epoch));
 
       // 3. Revocation AFTER possible send retains unknown/inspection (never claims not-enqueued).
       const afterSendId = '3'.padStart(64, 'e');
@@ -5269,7 +5279,11 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         .effect({
           kind: 'sandbox.delete',
           requestId: afterSendId,
-          input: { sandboxId: 'sandbox-revoked-after-send' },
+          input: {
+            incarnationId: afterSendScope.incarnationId,
+            backendSessionId: afterSendScope.backendSessionId,
+            sandboxId: afterSendScope.sandboxId,
+          },
           signal: controller.signal,
           beforeDelivery: () => () => {
             controller.signal.throwIfAborted();
@@ -5288,15 +5302,14 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         { kind: 'sandbox.delete', requestId: afterSendId, originPhysicalEpoch: h.epoch },
       ]);
       expect(
-        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
-          requestId: afterSendId,
-          sandboxId: 'sandbox-revoked-after-send',
-          state: 'deleted',
-        })
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(afterSendScope, afterSendId, h.epoch)
+        )
       ).toEqual({ status: 204, body: '' });
       expect(await reconciled).toMatchObject({
         kind: 'sandbox.delete',
-        result: { sandboxId: 'sandbox-revoked-after-send', state: 'deleted' },
+        result: consumedDelete(afterSendScope, h.epoch),
       });
     } finally {
       await h.close();

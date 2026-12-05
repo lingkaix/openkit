@@ -97,7 +97,7 @@ it('replays the original committed abandonment while the next Host generation is
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: new Date().toISOString(),
     });
@@ -425,7 +425,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
       ready: true,
       freshEmpty: true,
       predecessorFenced: true,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       observedAt: new Date().toISOString(),
     });
