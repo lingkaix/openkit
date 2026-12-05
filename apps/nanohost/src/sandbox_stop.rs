@@ -275,6 +275,8 @@ pub(crate) struct StopContainers {
     name: String,
     native_id: String,
     cgroup_root: PathBuf,
+    #[cfg(test)]
+    fixture_cgroupfs: bool,
 }
 
 impl StopContainers {
@@ -284,6 +286,7 @@ impl StopContainers {
         name: &str,
         native_id: &str,
         admitted: BTreeSet<String>,
+        #[cfg(test)] fixture_cgroup_root: Option<&Path>,
     ) -> Result<Self, &'static str> {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -296,7 +299,14 @@ impl StopContainers {
             ids: admitted,
             name: name.to_owned(),
             native_id: native_id.to_owned(),
+            #[cfg(not(test))]
             cgroup_root: PathBuf::from(CGROUP_ROOT),
+            #[cfg(test)]
+            cgroup_root: fixture_cgroup_root
+                .unwrap_or(Path::new(CGROUP_ROOT))
+                .to_path_buf(),
+            #[cfg(test)]
+            fixture_cgroupfs: fixture_cgroup_root.is_some(),
         };
         let observed = this.inventory().await?;
         this.ids.extend(observed);
@@ -349,6 +359,22 @@ impl StopContainers {
                 if matches!(item.state.as_str(), "running" | "paused" | "restarting")
                     && cgroup_state(&self.group(&item.id)?)?.is_none()
                 {
+                    #[cfg(test)]
+                    if self.fixture_cgroupfs {
+                        let role = item
+                            .labels
+                            .as_ref()
+                            .and_then(|labels| labels.get("openshell.ai/isolation-role"));
+                        let groups: Vec<_> = fs::read_dir(&self.cgroup_root)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                            .collect();
+                        eprintln!(
+                            "S0 missing cgroup: id={} role={role:?} state={} groups={groups:?}",
+                            item.id, item.state
+                        );
+                    }
                     return Err("Live Sandbox container has no proved cgroup");
                 }
                 original.insert(item.id);
@@ -441,6 +467,10 @@ impl StopContainers {
     fn group(&self, id: &str) -> Result<PathBuf, &'static str> {
         if !container_id(id) || !self.cgroup_root.is_dir() {
             return Err("Sandbox cgroup scope unproved");
+        }
+        #[cfg(test)]
+        if self.fixture_cgroupfs {
+            return Ok(self.cgroup_root.join(id));
         }
         Ok(self.cgroup_root.join(format!("docker-{id}.scope")))
     }

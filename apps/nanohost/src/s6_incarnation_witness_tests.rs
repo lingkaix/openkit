@@ -158,6 +158,12 @@ pub(super) fn create_command_for(
     let backend_session_id = backend_session_id_for(incarnation_id, &package_snapshot_id);
     let obj = input.as_object_mut().unwrap();
     obj.remove("requestId");
+    if coordinator.has_s0_docker() {
+        obj.insert(
+            "imageDigest".into(),
+            json!(s6_physical_lab_tests::WORKER_IMAGE_ID),
+        );
+    }
     obj.insert("credentialBindings".into(), json!([]));
     obj.insert("incarnationId".into(), json!(incarnation_id));
     obj.insert("sandboxId".into(), json!(sandbox_id));
@@ -773,6 +779,28 @@ pub(super) async fn run_scripted_host_session_with_timeout(
     expected_results: usize,
     timeout: Duration,
 ) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
+    run_scripted_host_session_observing(
+        root,
+        coordinator,
+        commands,
+        expected_results,
+        timeout,
+        None,
+    )
+    .await
+}
+
+type ResultObserver = Arc<dyn Fn(&str, &Value, usize) + Send + Sync>;
+
+/// Exposes the settled physical result to the S0 harness before replying to the Host.
+pub(super) async fn run_scripted_host_session_observing(
+    root: &S6Root,
+    coordinator: EpochCoordinator,
+    commands: Vec<(&'static str, Value)>,
+    expected_results: usize,
+    timeout: Duration,
+    observe_result: Option<ResultObserver>,
+) -> (Result<(), String>, Vec<Value>, Vec<(String, Value)>, bool) {
     let queue = Arc::new(Mutex::new(VecDeque::from(commands)));
     let results = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let readiness_seen = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -798,6 +826,7 @@ pub(super) async fn run_scripted_host_session_with_timeout(
             let ready_conn = Arc::clone(&ready_peer_seen);
             let poll_conn = Arc::clone(&poll_peer_seen);
             let done_conn = Arc::clone(&done_peer);
+            let observer = observe_result.clone();
             tokio::spawn(async move {
                 let mut h2_builder = h2::server::Builder::new();
                 h2_builder
@@ -812,6 +841,7 @@ pub(super) async fn run_scripted_host_session_with_timeout(
                     let ready_req = Arc::clone(&ready_conn);
                     let poll_req = Arc::clone(&poll_conn);
                     let done_req = Arc::clone(&done_conn);
+                    let observer = observer.clone();
                     tokio::spawn(async move {
                         let path = req.uri().path().to_owned();
                         let mut body = req.into_body();
@@ -863,12 +893,19 @@ pub(super) async fn run_scripted_host_session_with_timeout(
                             );
                         } else if path.ends_with("/result") {
                             let payload: Value = serde_json::from_slice(&bytes).unwrap();
-                            r_req.lock().unwrap().push((path.clone(), payload));
+                            let count = {
+                                let mut captured = r_req.lock().unwrap();
+                                captured.push((path.clone(), payload.clone()));
+                                captured.len()
+                            };
+                            if let Some(observer) = observer {
+                                observer(&path, &payload, count);
+                            }
                             let _ = respond.send_response(
                                 http::Response::builder().status(204).body(()).unwrap(),
                                 true,
                             );
-                            if r_req.lock().unwrap().len() >= expected_results
+                            if count >= expected_results
                                 && let Some(tx) = done_req.lock().unwrap().take()
                             {
                                 let _ = tx.send(());
@@ -1428,6 +1465,52 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
     });
 }
 
+enum PhysicalOrderGateway {
+    Scripted(StockGatewayPeer),
+    Stock(tokio::sync::mpsc::UnboundedReceiver<String>),
+}
+
+impl PhysicalOrderGateway {
+    fn calls(&mut self) -> Vec<GatewayCallRecord> {
+        match self {
+            Self::Scripted(peer) => peer.calls.lock().unwrap().clone(),
+            Self::Stock(dispatches) => std::iter::from_fn(|| dispatches.try_recv().ok())
+                .map(|name| ("CreateSandbox".into(), name, HashMap::new()))
+                .collect(),
+        }
+    }
+}
+
+async fn physical_order_coordinator(
+    root: &S6Root,
+    lab: Option<&mut s6_physical_lab_tests::S0LabEnv>,
+    label: &str,
+) -> (EpochCoordinator, PhysicalOrderGateway, Duration) {
+    if let Some(lab) = lab {
+        let (mut coordinator, _, _) = lab.start_stock_coordinator(label, 17671).await;
+        let calls = coordinator.fixture_track_create_dispatch();
+        return (
+            coordinator,
+            PhysicalOrderGateway::Stock(calls),
+            Duration::from_secs(150),
+        );
+    }
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+    coordinator.fixture_invalidation_reports(&root.0);
+    coordinator.fixture_image_probe("/usr/bin/true".into());
+    coordinator.fixture_storage_layout = Some(stored_layout());
+    test_store(&root.0.join("volumes"))
+        .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
+        .unwrap();
+    let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
+    coordinator.fixture_gateway(sdk);
+    (
+        coordinator,
+        PhysicalOrderGateway::Scripted(gateway),
+        Duration::from_secs(5),
+    )
+}
+
 /// W3 Host witness: duplicate Create Q and mutated-input same-Q replay must produce at most one
 /// provider CreateSandbox with exact settlement or retained unknown (noting S3 Create receipt is
 /// not on base 824a8c5c6), and racing late Create/Open against stop must keep ingress closed.
@@ -1436,24 +1519,18 @@ fn w2_lifecycle_receiver_open_poll_close_and_lineage_guards() {
     expected = "S6 W3: late Create replay for a stopped original must invoke at most one provider CreateSandbox"
 )]
 fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
-    on_create_fixture_stack(|| {
-        tokio::runtime::Builder::new_multi_thread()
+    s6_physical_lab_tests::run_stock_witness(
+        "w3_create_receipt_resident_reservation_and_closed_ingress_race",
+        |lab| {
+            tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 let root = S6Root::new("w3-create-race");
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
-                coordinator.fixture_invalidation_reports(&root.0);
-                coordinator.fixture_image_probe("/usr/bin/true".into());
-                coordinator.fixture_storage_layout = Some(stored_layout());
-                test_store(&root.0.join("volumes"))
-                    .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
-                    .unwrap();
-
-                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
-                coordinator.fixture_gateway(sdk);
+                let (coordinator, mut gateway, timeout) =
+                    physical_order_coordinator(&root, lab, "coord-w3").await;
 
                 let create_a = create_command_for(
                     &coordinator,
@@ -1484,7 +1561,7 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                 });
                 late_create_after_stop["requestId"] = json!(late_req_id);
 
-                let (outcome, _readiness, results, _) = run_scripted_host_session(
+                let (outcome, _readiness, results, _) = run_scripted_host_session_with_timeout(
                     &root,
                     coordinator,
                     vec![
@@ -1499,16 +1576,12 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                         ),
                     ],
                     3,
+                    timeout,
                 )
                 .await;
 
-                let create_rpcs: Vec<_> = gateway
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .iter()
+                let create_rpcs: Vec<_> = gateway.calls().into_iter()
                     .filter(|(m, _, _)| m == "CreateSandbox")
-                    .cloned()
                     .collect();
                 // S6 W3: at most ONE provider CreateSandbox for the stopped original incarnation;
                 // closed ingress must persist after stop and refuse late Create replay!
@@ -1518,7 +1591,8 @@ fn w3_create_receipt_resident_reservation_and_closed_ingress_race() {
                     create_rpcs.len()
                 );
             });
-    });
+        },
+    );
 }
 
 /// W6 deterministic physical store witness: generation G vs G+1 fence, unreadable subject metadata
@@ -1620,24 +1694,18 @@ fn w6_physical_store_and_receiver_generation_and_identity_fences() {
 #[test]
 #[should_panic(expected = "S6 W10: same-Epoch stop must report proofKind='exact'")]
 fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
-    on_create_fixture_stack(|| {
-        tokio::runtime::Builder::new_multi_thread()
+    s6_physical_lab_tests::run_stock_witness(
+        "w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation",
+        |lab| {
+            tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 let root = S6Root::new("w10-serial");
-                let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
-                coordinator.fixture_invalidation_reports(&root.0);
-                coordinator.fixture_image_probe("/usr/bin/true".into());
-                coordinator.fixture_storage_layout = Some(stored_layout());
-                test_store(&root.0.join("volumes"))
-                    .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
-                    .unwrap();
-
-                let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig::default()).await;
-                coordinator.fixture_gateway(sdk);
+                let (coordinator, mut gateway, timeout) =
+                    physical_order_coordinator(&root, lab, "coord-w10").await;
                 let epoch_before = coordinator.physical_epoch().to_owned();
 
                 let address_a = v1_address_for(VECTOR_SBXI);
@@ -1663,7 +1731,7 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     3,
                 );
 
-                let (outcome, readiness, captured, _) = run_scripted_host_session(
+                let (outcome, readiness, captured, _) = run_scripted_host_session_with_timeout(
                     &root,
                     coordinator,
                     vec![
@@ -1672,6 +1740,7 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                         ("/api/nanohost/transport/effects/sandbox.create", create_b),
                     ],
                     3,
+                    timeout,
                 )
                 .await;
                 let stop_reply = captured.get(1).map(|(_, body)| body);
@@ -1701,7 +1770,7 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     "exact stop must not fence the Epoch"
                 );
                 assert_eq!(captured.len(), 3);
-                let gw_calls = gateway.calls.lock().unwrap().clone();
+                let gw_calls = gateway.calls();
                 assert!(
                     gw_calls
                         .iter()
@@ -1713,5 +1782,6 @@ fn w10_serial_same_epoch_stop_preserves_epoch_and_admits_fresh_incarnation() {
                     "S6 W10: physicalEpoch must be a canonical hepoch_ identifier, got {epoch_before}"
                 );
             });
-    });
+        },
+    );
 }
