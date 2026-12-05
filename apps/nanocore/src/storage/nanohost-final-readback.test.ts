@@ -2212,7 +2212,7 @@ describe('K8b accepted-final readback', () => {
       });
       try {
         vi.setSystemTime(Date.parse(clock));
-        expect(await pass()).toBeInstanceOf(AggregateError);
+        await expect(pass()).resolves.toBeUndefined();
         expect(posts).toBe(0);
         expect(boot.cleanup).not.toHaveBeenCalled();
         expect(fixture.session().state).toBe('launching');
