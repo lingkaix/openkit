@@ -320,7 +320,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     });
     h2 = resources.h2 = firstPeer.h2;
     ({ build: workerReleaseIdentity } = await publicOperation<{ build: unknown }>(
@@ -335,7 +335,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       workspaceId,
       threadId,
       requestId: smokeRequestId,
@@ -352,7 +352,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       ...sibling,
       requestId: randomUUID(),
       callFile,
@@ -388,7 +388,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       async pollDuringAdmission() {
         await waitForHeldWorkerAcknowledgement(fixtureRoot, 'restart-admit');
         const [samples, credentials, enrollment, diagnostics] = await Promise.all([
@@ -424,7 +424,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
       h2,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       workspaceId,
       threadId,
       requestId: randomUUID(),
@@ -621,6 +621,14 @@ async function runPublicWorkerMcpTurn(input: {
         requestId: command.requestId,
         sandboxId: command.sandboxId,
         state,
+        ...(operation === 'sandbox.delete'
+          ? {
+              proofKind: 'exact',
+              incarnationId: command.incarnationId,
+              originPhysicalEpoch: input.physicalEpoch,
+              observingPhysicalEpoch: input.physicalEpoch,
+            }
+          : {}),
       });
     }
   }

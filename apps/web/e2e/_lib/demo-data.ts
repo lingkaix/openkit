@@ -135,6 +135,12 @@ export async function readFixtureNanoHost<Value>(
   });
 }
 
+/** Gives each simulated scheduler boot a distinct canonical Epoch. */
+export function syntheticSchedulerEpoch(connectionGeneration: number): string {
+  const generation = connectionGeneration.toString(16).padStart(16, '0');
+  return `hepoch_00000000-${generation.slice(0, 4)}-7000-8000-${generation.slice(4)}`;
+}
+
 /**
  * Installs the synthetic self-check scheduler RuntimeTarget on the admitted fixture owner.
  * Call after Core startup, which invalidates the previous physical generation.
@@ -174,10 +180,7 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       freshEmpty: true,
       observedAt,
       // A restarted simulator represents a new empty process after the old Epoch is fenced.
-      physicalEpoch:
-        connectionGeneration === 1
-          ? 'a'.repeat(64)
-          : connectionGeneration.toString(16).padStart(64, '0'),
+      physicalEpoch: syntheticSchedulerEpoch(connectionGeneration),
       receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
       predecessorFenced: true,
       ready: true,
