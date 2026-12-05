@@ -9,7 +9,7 @@ This guide answers one cross-cutting question: where does an App API contract li
 
 This is a reference document (root `AGENTS.md` section DM). It owns no contract: not a payload shape, route behavior, or generated artifact. Where this guide disagrees with an owner linked below, the owner wins and this document is the defect.
 
-The premises about the scope of this layer, with their basis and revisit conditions, are in [the GOV-M1 decision record](legacy:docs/decisions/20261205-rules_root_and_role_rows.md#reason). No payload, route, client, gateway, workflow, compatibility, security, or process rule is authoritative here.
+The premises about the scope of this layer, with their basis and revisit conditions, are in [the legacy reset decision record](decisions/20261205-legacy_reset.md#reasoning). No payload, route, client, gateway, workflow, compatibility, security, or process rule is authoritative here.
 
 ## Does Not Own
 

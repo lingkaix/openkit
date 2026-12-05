@@ -7,7 +7,7 @@ This guide answers one cross-cutting question: which tools does this repository 
 
 ## Facts And Procedures
 
-Root `AGENTS.md` owns the binding rules that this section applies: TC-1 to TC-6 for default tooling, the provisioning boundary, dependencies, version mirrors, and check placement; V-8 and V-10 for container use and skips; Q-7 for the change rules of the structural check. This section records the facts, procedures, and exact lists that those rules name. The premises behind the defaults, with their basis and revisit conditions, are in [the GOV-M1 decision record](legacy:docs/decisions/20261205-rules_root_and_role_rows.md#reason).
+Root `AGENTS.md` owns the binding rules that this section applies: TC-1 to TC-6 for default tooling, the provisioning boundary, dependencies, version mirrors, and check placement; V-8 and V-10 for container use and skips; Q-7 for the change rules of the structural check. This section records the facts, procedures, and exact lists that those rules name. The premises behind the defaults, with their basis and revisit conditions, are in [the legacy reset decision record](decisions/20261205-legacy_reset.md#reasoning).
 
 ### Default Tooling
 

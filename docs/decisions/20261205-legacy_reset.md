@@ -39,8 +39,9 @@ How does the repository stop workers from reading `docs/specs/`, `docs/changes/`
 - `docs/decisions/` restarts with this record.
 - Old records are not authority; valid content moves successor first.
 - Reviewers check archived clauses for the area they touch until v0.2.0 final.
-- `AGENTS.md` Terms decision record, R-3, H-1, the Contract layer row, the Decision records row, the Legacy archive row, DM-8, and TC-5.
-- `apps/web/AGENTS.md:9`; `skills/AGENTS.md:7, 8, 12, 15, 17`; `docs/core/AGENTS.md:3, 12, 14`; `tests/support/host/AGENTS.md` HM-4 and HM-6.
+- Root `AGENTS.md`: the term "decision record", H-1, the Contract layer row, DM-8, the family table Legacy archive row, the family table Decision records row, R-3, and TC-5.
+- `apps/web/AGENTS.md`: design authority is `DESIGN.md`.
+- `skills/AGENTS.md`, `docs/core/AGENTS.md`, and `tests/support/host/AGENTS.md`: references to removed records are `legacy:` markers.
 - `scripts/validate-doc-model.mjs`, `scripts/lib/doc-fields.mjs`, `scripts/generate-doc-index.mjs`, story validation, retained-format and release-promotion readers, documentation indexes, and inbound textual references.
 
 ## Reasoning

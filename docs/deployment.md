@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Deployment Model
 
-This guide indexes where each deployment concern is owned. It owns no behavioral contract and no repository-operation decision. The premises about the deployment target and the initial sizing recommendation, with their basis and revisit conditions, are in [the GOV-M1 decision record](legacy:docs/decisions/20261205-rules_root_and_role_rows.md#reason); [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md) states the current recommendation.
+This guide indexes where each deployment concern is owned. It owns no behavioral contract and no repository-operation decision. The premises about the deployment target and the initial sizing recommendation, with their basis and revisit conditions, are in [the legacy reset decision record](decisions/20261205-legacy_reset.md#reasoning); [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md) states the current recommendation.
 
 ## Does Not Own
 
