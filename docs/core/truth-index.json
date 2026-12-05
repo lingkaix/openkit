@@ -2031,10 +2031,10 @@
       "summary": "Documentation lifecycle and terminal deletion rules are duplicated in the documentation model and Core README.",
       "places": [
         {
-          "label": "docs/documentation-model.md",
-          "path": "docs/documentation-model.md",
-          "lineStart": 63,
-          "lineEnd": 63
+          "label": "docs/specs/AGENTS.md",
+          "path": "docs/specs/AGENTS.md",
+          "lineStart": 8,
+          "lineEnd": 8
         },
         {
           "label": "docs/core/README.md",
@@ -2056,10 +2056,10 @@
           "lineEnd": 123
         },
         {
-          "label": "docs/documentation-model.md",
-          "path": "docs/documentation-model.md",
-          "lineStart": 125,
-          "lineEnd": 125
+          "label": "skills/AGENTS.md",
+          "path": "skills/AGENTS.md",
+          "lineStart": 18,
+          "lineEnd": 18
         },
         {
           "label": "docs/cookbooks/release.md",
@@ -2107,9 +2107,9 @@
       },
       "code": {
         "label": "current contradicting or fixing source",
-        "path": "docs/documentation-model.md",
-        "lineStart": 63,
-        "lineEnd": 63
+        "path": "docs/specs/AGENTS.md",
+        "lineStart": 9,
+        "lineEnd": 9
       },
       "unresolvedReason": "The compute-neutrality document still carries status Draft, but accepted runtime and scheduler owners cite its backend port and environment-provider contract as authoritative. Accepting or narrowing that contract is a governing design decision reserved to the engineer, so this lane cannot choose the owning side."
     },
@@ -2125,9 +2125,9 @@
       },
       "code": {
         "label": "current contradicting or fixing source",
-        "path": "docs/documentation-model.md",
-        "lineStart": 121,
-        "lineEnd": 121
+        "path": "docs/changes/README.md",
+        "lineStart": 36,
+        "lineEnd": 36
       },
       "unresolvedReason": "The governing closeout rule requires deletion of terminal change records after their findings and results move to owners or issues. Some cited records are explicitly retained by the DOC-FINAL closeout exception, while the later rc.10 through rc.12 release records need governed closeout disposition. Deleting those records is destructive and outside this lane, so the finding remains open."
     },

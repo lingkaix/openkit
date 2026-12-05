@@ -57,7 +57,7 @@ Round-2 documentation audit reviews identified 60 open questions, 4 held multi-o
 
 - Retaining duplicated field tables, closed protocol enums, digest definitions, and non-contract numbers across multiple documents.
 - Weakening accepted authorization, visibility, or data-continuity rules to match incomplete code instead of recording `Implementation Gaps` and `IMPL-FIX` issues.
-- Editing root `AGENTS.md` for gap-maintenance wording that `docs/documentation-model.md` and `T3` already enforce.
+- Editing root `AGENTS.md` for gap-maintenance wording that docs/documentation-model.md and `T3` already enforce.
 
 ## Revisit When
 
@@ -65,7 +65,7 @@ Revisit an individual question ruling when its linked `IMPL-FIX` or `FORMAT` iss
 
 ## Affected Owners
 
-- `docs/documentation-model.md`
-- `docs/writing.md`
-- `docs/change-execution.md`
+- docs/documentation-model.md
+- docs/writing.md
+- docs/change-execution.md
 - `docs/specs/20261021-protocol_identifiers_and_enums.md`

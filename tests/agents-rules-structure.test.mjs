@@ -15,7 +15,7 @@ import test from 'node:test';
 const ROW_HEADER = /^\| ID \| Rule \| Enforced-by \| Traces to \|$/u;
 const RULE_ID = /^(?:[A-Z]{1,2}-\d+[a-f]?)$/u;
 const LIST_RULE = /^- ([A-Z]{2}-\d+):/u;
-const CITED_ID = /\b(?:R|H|S|DA|W|Q|V|T|DM|K|P|CQ|BU|TA|WR|RV|CN|RS|RL|AU|CO)-\d+[a-f]?\b/gu;
+const CITED_ID = /\b(?:R|H|S|DA|W|Q|V|T|DM|K|TC|P|CQ|BU|TA|WR|RV|CN|RS|RL|AU|CO)-\d+[a-f]?\b/gu;
 const TRACE_TOKEN = /^(?:D-P(?:1[0-8]|[1-9])|WCW|RT-[1-7]|PREM|NG|FLOW|PV:\S.*)$/u;
 const ENFORCER = /\b(?:judgment|check:|to-build:)/u;
 const SAFETY_KERNEL = [

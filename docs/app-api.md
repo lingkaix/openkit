@@ -7,31 +7,9 @@ updated: 2026-07-29
 
 This guide answers one cross-cutting question: where does an App API contract live, and what may the App API layer decide for itself.
 
-This is a platform reference under `docs/documentation-model.md`. It owns no contract: not a payload shape, route behavior, or generated artifact. Where this guide disagrees with an owner linked below, the owner wins and this document is the defect.
+This is a reference document (root `AGENTS.md` section DM). It owns no contract: not a payload shape, route behavior, or generated artifact. Where this guide disagrees with an owner linked below, the owner wins and this document is the defect.
 
-## Judgments
-
-Calibrated premises about scope and priority for this layer, formed from how the product is built rather than derived from a contract. Per `docs/documentation-model.md` they are the only citable content here, they are not behavioral contracts, no implementation choice cites one as its sole authority, and any behavioral question resolves at the owning core document or specification.
-
-### The App API Is A Replaceable Product Projection, Not A Public API
-
-The App API exists to serve this repository's own Web UI and administrator CLI within one release, so it is optimized for reducing round trips and matching product workflows rather than for external stability.
-
-Rests on: every first-party consumer shipping in the same release as the server, per `docs/core/contract-evolution.md`; root `AGENTS.md` NONNEG-001, which places compatibility obligations on retained data rather than on release-coupled APIs; and no third-party integrator depending on these endpoints today.
-
-Overturned by: a consumer that ships on its own schedule — a published SDK, a customer integration, or a partner surface. At that point the release-coupled premise fails, and versioning and deprecation become contract questions for `docs/core/contract-evolution.md` rather than preferences stated here.
-
-### Core Stability Outranks App API Convenience
-
-When a product need could be met either by extending the Core protocol or by adding an App API projection over existing Core records, the projection is preferred, because Core semantics are the expensive thing to change and the App API is the cheap one.
-
-Rests on: Core being the shared model behind every deployment shape, and App API payloads being replaceable within a release.
-
-Overturned by: a product need that repeatedly forces projections to reconstruct state Core does not record. Recurring reconstruction is evidence that Core is missing a concept, and the answer is then a Core change rather than another projection.
-
-## Owns
-
-This guide owns no behavioral contract and no repository-operation decision. No payload, route, client, gateway, workflow, compatibility, security, or change-execution rule is authoritative here.
+The premises about the scope of this layer, with their basis and revisit conditions, are in [the GOV-M1 decision record](decisions/20261205-rules_root_and_role_rows.md#reason). No payload, route, client, gateway, workflow, compatibility, security, or process rule is authoritative here.
 
 ## Does Not Own
 
@@ -97,4 +75,4 @@ This guide does not own the semantic contracts, executable route facts, package 
 
 ### Source, Package, And Slice Generation Debt
 
-The Owner And Generated Projection Index is a hand-written projection of facts that live in document headers, package guides, schemas, route registrations, and generated artifacts. Owner: the Generated Projections rules in `docs/documentation-model.md`, with those linked sources remaining authoritative. Activation: when a generator slice is authorized, generate the derivable owner and executable-surface links with a `--check` drift gate rather than restoring route, package, or feature inventories here.
+The Owner And Generated Projection Index is a hand-written projection of facts that live in document headers, package guides, schemas, route registrations, and generated artifacts. Owner: the Generated family in root `AGENTS.md` section DM, with those linked sources remaining authoritative. Activation: when a generator slice is authorized, generate the derivable owner and executable-surface links with a `--check` drift gate rather than restoring route, package, or feature inventories here.

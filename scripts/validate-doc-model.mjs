@@ -5,30 +5,22 @@ import { fileURLToPath } from 'node:url';
 import { parseFrontmatter, validateFields } from './lib/doc-fields.mjs';
 import { validateSpecLifecycle } from './validate-spec-lifecycle.mjs';
 
-// Governance documents are a filename enumeration.
-const GOVERNANCE_FILES = new Set([
-  'docs/documentation-model.md',
-  'docs/change-execution.md',
-  'docs/verification-instruments.md',
-]);
-const INTENT_FILES = new Set([
-  'docs/product-vision.md',
-  'docs/engineering-doctrine.md',
-  'docs/change-execution-rationale.md',
-]);
+// Rule files that may own an audit record besides a specification: root
+// `AGENTS.md` (section DM, Evidence family) and the role contracts. Rules live
+// outside `docs/`, so no documentation type classifies them.
+const AUDIT_OWNER_RULE_FILES = new Set(['AGENTS.md']);
+// The two intent handles are the engineer's documents.
+const INTENT_FILES = new Set(['docs/product-vision.md', 'docs/engineering-doctrine.md']);
 // Platform references remain a filename enumeration because their members have
-// not clustered into a directory yet, and `docs/documentation-model.md` keeps
-// them at the documentation root for discoverability. Type Induction treats the
-// enumeration as a defect to retire, not a pattern to copy: every other
-// multi-member type below classifies by directory, so adding a document there
-// costs no validator edit.
+// not clustered into a directory yet, and root `AGENTS.md` section DM keeps
+// them at the documentation root for discoverability. The enumeration is a
+// defect to retire, not a pattern to copy: every other multi-member type below
+// classifies by directory, so adding a document there costs no validator edit.
 const PLATFORM_REFERENCE_FILES = new Set([
   'docs/deployment.md',
   'docs/app-api.md',
   'docs/toolchain.md',
   'docs/glossary.md',
-  'docs/writing.md',
-  'docs/agent-harnesses.md',
 ]);
 const SNAPSHOT_FILES = new Set([
   'docs/okf-spec-v0.1-snapshot.md',
@@ -86,7 +78,7 @@ const EXTERNAL_URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]+:/iu;
 /**
  * Classifies every Markdown document under `docs/` into the closed type set.
  *
- * The type system is owned by `docs/documentation-model.md`; this module is
+ * The type system is owned by root `AGENTS.md` section DM; this module is
  * its executable projection. Files that fit no type classify as `unknown`.
  *
  * @param {string} repoRoot Repository root.
@@ -131,9 +123,6 @@ function classifyPath(path) {
   }
   if (path === INDEX_FILE) {
     return 'index';
-  }
-  if (GOVERNANCE_FILES.has(path)) {
-    return 'governance';
   }
   if (INTENT_FILES.has(path)) {
     return 'intent';
@@ -218,7 +207,7 @@ export function validateDocModel(repoRoot, options = {}) {
 
   for (const { path, type } of classifyDocuments(repoRoot)) {
     if (type === 'unknown') {
-      errors.push(`${path}: unknown documentation type; docs/documentation-model.md owns the set.`);
+      errors.push(`${path}: unknown documentation type; root AGENTS.md section DM owns the set.`);
       continue;
     }
 
@@ -1145,13 +1134,11 @@ function validateAuditRecord(path, links, errors) {
 
   const hasOwnerLink = links.some((resolvedPath) => {
     const type = classifyPath(resolvedPath);
-    return type === 'spec' || GOVERNANCE_FILES.has(resolvedPath);
+    return type === 'spec' || type === 'role' || AUDIT_OWNER_RULE_FILES.has(resolvedPath);
   });
 
   if (!hasOwnerLink) {
-    errors.push(
-      `${path}: audit records must link their generating specification or governance owner.`
-    );
+    errors.push(`${path}: audit records must link their generating specification or rule owner.`);
   }
 }
 

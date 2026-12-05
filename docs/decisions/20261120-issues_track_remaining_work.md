@@ -23,5 +23,5 @@ Revisit the need for a separate document if issues can no longer communicate the
 
 ## Affected Owners
 
-- [Documentation Model](../documentation-model.md) defines the intent documents.
+- [Documentation Model](../../AGENTS.md#dm-documents) defines the intent documents.
 - [Web Product Surface Projection](../specs/20260628-web_product_surface_projection.md) defines how an unpublished operation identifies its remaining work.

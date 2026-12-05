@@ -1,79 +1,27 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { fieldSchemas, parseFrontmatter, validateFields } from '../scripts/lib/doc-fields.mjs';
 
-const repoRoot = resolve(import.meta.dirname, '..');
-
-// The per-type table in `docs/documentation-model.md` names its rows in prose while
-// the module keys them by documentation type. The mapping is enumerated so a new
-// table row cannot be silently absorbed into an existing schema.
-const SCHEMA_KEYS_BY_TABLE_ROW = new Map([
-  ['Specification, active', ['spec']],
-  ['Core model, active', ['core']],
-  ['Change record', ['change']],
-  ['Decision record', ['decision']],
-  [
-    'Governance; role contract; intent; platform reference; manual',
-    ['governance', 'role', 'intent', 'platform-reference', 'manual'],
-  ],
-  [
-    'Audit record, change-bundle evidence, cookbook, external snapshot, local guide',
-    ['audit', 'change-findings', 'cookbook', 'snapshot', 'local-guide'],
-  ],
-  ['Generated projection', ['index']],
-]);
-
-/**
- * Reads the Markdown tables of the Fields section as raw cells.
- *
- * @returns {{header: string[], rows: string[][]}[]} Tables in document order.
- */
-function readFieldContractTables() {
-  const content = readFileSync(join(repoRoot, 'docs/documentation-model.md'), 'utf8');
-  const section = content.split(/^### Fields\s*$/mu)[1].split(/^#{2,3} /mu)[0];
-  /** @type {{header: string[], rows: string[][]}[]} */
-  const tables = [];
-  /** @type {{header: string[], rows: string[][]}|null} */
-  let table = null;
-
-  for (const line of section.split('\n')) {
-    if (!line.startsWith('|')) {
-      table = null;
-      continue;
-    }
-
-    const cells = line
-      .split('|')
-      .slice(1, -1)
-      .map((cell) => cell.trim());
-
-    if (cells.every((cell) => /^-+$/u.test(cell))) {
-      continue;
-    }
-    if (table === null) {
-      table = { header: cells, rows: [] };
-      tables.push(table);
-      continue;
-    }
-
-    table.rows.push(cells);
-  }
-
-  return tables;
-}
-
-/**
- * Reads the backticked field names out of one table cell.
- *
- * @param {string} cell Table cell text.
- * @returns {string[]} Sorted field names, empty for `none`.
- */
-function documentedFieldNames(cell) {
-  return [...cell.matchAll(/`([a-z-]+)`/gu)].map((match) => match[1]).sort();
-}
+// The closed documentation type set (root `AGENTS.md` DM-9). A type added to or
+// removed from `scripts/lib/doc-fields.mjs` must change this list, root
+// `AGENTS.md` section DM, the validator, and the index generator in one change.
+const DOCUMENTATION_TYPES = [
+  'audit',
+  'change',
+  'change-findings',
+  'cookbook',
+  'core',
+  'decision',
+  'index',
+  'intent',
+  'local-guide',
+  'manual',
+  'platform-reference',
+  'role',
+  'snapshot',
+  'spec',
+];
 
 /**
  * Splits one schema's declared fields into required and optional names.
@@ -475,7 +423,7 @@ describe('documentation field validation', () => {
   });
 
   it('accepts YYYY-MM-DD across centuries while rejecting a malformed date', () => {
-    const errors = validateFields('governance', {
+    const errors = validateFields('role', {
       date: '2100-01-01',
       status: 'Accepted',
       updated: '2100-1-01',
@@ -493,67 +441,22 @@ describe('documentation field validation', () => {
   });
 });
 
-describe('field contract mirror', () => {
-  it('mirrors the vocabulary table in docs/documentation-model.md', () => {
-    const [vocabularyTable] = readFieldContractTables();
-    const documented = vocabularyTable.rows.flatMap((row) => documentedFieldNames(row[0])).sort();
-    const declared = [
-      ...new Set(Object.values(fieldSchemas).flatMap((schema) => Object.keys(schema.shape))),
-    ].sort();
-    const expected =
-      'spec-terminal' in fieldSchemas
-        ? [...documented, 'current-guidance', 'decision-evidence', 'status-changed'].sort()
-        : documented;
+describe('field contract type set', () => {
+  it('declares exactly the closed documentation type set', () => {
+    const transitional = 'spec-terminal' in fieldSchemas ? ['spec-terminal'] : [];
 
-    assert.equal(vocabularyTable.header[0], 'Field');
-    assert.deepEqual(declared, expected);
+    assert.deepEqual(
+      Object.keys(fieldSchemas).sort(),
+      [...DOCUMENTATION_TYPES, ...transitional].sort()
+    );
   });
 
-  it('mirrors the per-type required and optional tables in docs/documentation-model.md', () => {
-    const [, perTypeTable] = readFieldContractTables();
-    const covered = new Set();
-    const transitional = 'spec-terminal' in fieldSchemas;
-
-    assert.equal(perTypeTable.header[0], 'Type');
-
-    for (const [label, required, optional] of perTypeTable.rows) {
-      const schemaKeys = SCHEMA_KEYS_BY_TABLE_ROW.get(label);
-
-      assert.ok(schemaKeys, `documentation-model.md row "${label}" maps to no schema`);
-
-      for (const key of schemaKeys) {
-        covered.add(key);
-        const stagedOptional =
-          transitional && key === 'spec'
-            ? ['date', 'updated']
-            : transitional && key === 'core'
-              ? ['updated']
-              : [];
-        assert.deepEqual(
-          schemaFieldNames(fieldSchemas[key]),
-          {
-            optional: [...documentedFieldNames(optional), ...stagedOptional].sort(),
-            required: documentedFieldNames(required),
-          },
-          `${key} does not mirror documentation-model.md row "${label}"`
-        );
-      }
-    }
-
-    if (transitional) {
-      covered.add('spec-terminal');
-      assert.deepEqual(schemaFieldNames(fieldSchemas['spec-terminal']), {
-        optional: ['aspect', 'date', 'kind', 'updated'],
-        required: [
-          'current-guidance',
-          'decision-evidence',
-          'implementation',
-          'status',
-          'status-changed',
-        ],
+  it('keeps the shared accepted-status row for role, intent, platform reference, and manual', () => {
+    for (const key of ['role', 'intent', 'platform-reference', 'manual']) {
+      assert.deepEqual(schemaFieldNames(fieldSchemas[key]), {
+        optional: ['date', 'updated'],
+        required: ['status'],
       });
     }
-
-    assert.deepEqual([...covered].sort(), Object.keys(fieldSchemas).sort());
   });
 });

@@ -1,6 +1,6 @@
 # Decision Records
 
-This directory holds one file per durable decision: who decided, when, what, why, which alternatives were rejected, when to revisit it, and which owners it affects. The type, its fields, its authority, and its immutability rule are owned by the Decision Records section of `docs/documentation-model.md`; this guide covers only how to write and find records here.
+This directory holds one file per durable decision: who decided, when, what, why, which alternatives were rejected, when to revisit it, and which owners it affects. The type, its fields, its authority, and its immutability rule are owned by root `AGENTS.md` (P-12, P-13, and the Decision records family in section DM); this guide covers only how to write and find records here.
 
 ## When To Write One
 

@@ -11,7 +11,7 @@ Tests project accepted owners and hold no authority of their own. A production c
 
 A unit is a module's public interface, not a function or class. Pure logic keeps fine-grained unit tests; stateful owners such as storage, scheduling, durable execution, and recovery are tested at their module boundary with their real in-process store; doubles replace only effects the subject does not own. A test that a behavior-preserving refactor breaks is a test defect. A suite's value is measured by fault detection, not by line count or coverage. Checks constrain behavior by default and pin an exact byte, count, order, or wording only where an owner requires it. Outside owner-module tests, test setup reaches state through owners and shared test-support builders rather than raw SQL, private setters, or fabricated records; deliberate fault injection after valid setup stays allowed. New behavior is proven primarily at its public seam. A setup-only migration keeps the scenario, its preconditions and injected faults, the real subject, and the semantics of every assertion, expected value, bound, and test name, and needs no separate test author or review round; ordinary focused verification still applies. Reviewers ask of each production hunk whether it would have been made without the failing check, and landing reports state test and production lines changed, with a reason for a ratio above three to one.
 
-This record summarizes the engineer's instructions, given in Chinese and translated here, and the coordinator principles the engineer approved. The engineer approved these rules on 2026-10-22 and raised the root `AGENTS.md` word ceiling from 2100 to 2200 the same day, so that the governing clause is stated in full rather than by compressing unrelated clauses. The rules live in [Test Strategy](../specs/20260529-test_strategy.md) sections Test Authority And Lifecycle and L1 Package And App Unit Tests, `docs/change-execution.md`, the builder, test-author, and reviewer contracts, and root `AGENTS.md` [TEST-002] and [GOV-016].
+This record summarizes the engineer's instructions, given in Chinese and translated here, and the coordinator principles the engineer approved. The engineer approved these rules on 2026-10-22 and raised the root `AGENTS.md` word ceiling from 2100 to 2200 the same day, so that the governing clause is stated in full rather than by compressing unrelated clauses. The rules live in [Test Strategy](../specs/20260529-test_strategy.md) sections Test Authority And Lifecycle and L1 Package And App Unit Tests, docs/change-execution.md, the builder, test-author, and reviewer contracts, and root `AGENTS.md` [TEST-002] and [GOV-016].
 
 ## Reason
 
@@ -28,6 +28,6 @@ A retired test's recorded covering check later misses a regression its retired t
 ## Affected Owners
 
 - [Test Strategy](../specs/20260529-test_strategy.md).
-- `docs/change-execution.md`.
+- docs/change-execution.md.
 - `docs/roles/builder.md`, `docs/roles/test-author.md`, and `docs/roles/reviewer.md`.
 - Root `AGENTS.md` [AUTHORITY-002], [TEST-002], and [GOV-016].

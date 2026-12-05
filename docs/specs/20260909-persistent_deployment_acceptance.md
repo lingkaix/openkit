@@ -31,7 +31,8 @@ It does not create a test service, evaluation database, Agent runtime, scheduler
 - `docs/specs/20260703-audit_usage_evidence_records.md`
 - `docs/specs/20260829-release_management.md`
 - `docs/specs/20260909-deployment_host_requirements.md`
-- `docs/verification-instruments.md`
+- `docs/roles/test-author.md`
+- `tests/support/host/AGENTS.md`
 
 ## Summary
 

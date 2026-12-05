@@ -9,7 +9,7 @@ decider: Engineer
 
 The governing test of documentation as the single source of truth is this: after every implementation file is deleted, an agent can rebuild a system that meets the design and behavior expectations from the documents alone, possibly in another language, stack, or internal design. The engineering doctrine states the principle. A rebuild probe, which gives a fresh agent only the documents of one small, well-bounded subsystem and checks its result against existing black-box conformance tests, joins specification mutation as a documentation-governance instrument owned by the verification calibration program. The probe is not run as part of adopting it. Writing rules follow from the test: normative text does not depend on implementation identifiers or line citations, boundary conformance tests are part of the executable specification, specifications constrain boundaries and invariants rather than internal method unless an internal decision is load-bearing, and technology choices that are decisions state their reasons.
 
-2026-10-31 amendment: [Reserved Audit Question Rulings](20261031-reserved_audit_question_rulings.md) extends the rebuild inputs to the bounded contract artifacts owned by [Documentation Model](../documentation-model.md#admitted-rebuild-corpus). The rebuild criterion and its other conditions remain unchanged.
+2026-10-31 amendment: [Reserved Audit Question Rulings](20261031-reserved_audit_question_rulings.md) extends the rebuild inputs to the bounded contract artifacts owned by [Documentation Model](../../AGENTS.md#dm-documents). The rebuild criterion and its other conditions remain unchanged.
 
 ## Reason
 

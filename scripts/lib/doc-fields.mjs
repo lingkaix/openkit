@@ -4,12 +4,11 @@ import { z } from 'zod';
 /**
  * Documentation metadata field contract.
  *
- * This module is the executable projection of the Fields section of
- * `docs/documentation-model.md#fields`, which owns the vocabulary, the per-type
- * required and optional sets, and every canonical value set below. A field
- * present here and absent there is a defect in this module.
+ * This module owns the documentation metadata fields (root `AGENTS.md` DM-9):
+ * the vocabulary, the per-type required and optional sets, and every canonical
+ * value set below. `tests/doc-fields.test.mjs` decides its behavior.
  *
- * `docs/documentation-model.md#fields` also owns the three-layer
+ * The contract has a three-layer
  * design: YAML frontmatter as the syntax layer, a flat subset of strings and
  * string arrays as the schema layer, and loud validation as the parse layer.
  * This module is the single reader of documentation metadata in the repository,
@@ -71,7 +70,7 @@ const specKindValue = z.string().pipe(z.enum(SPEC_KIND_VALUES));
 const specStatusValue = z.string().pipe(z.enum(SPEC_STATUS_VALUES));
 const acceptedStatusValue = z.string().pipe(z.enum(['Accepted']));
 
-// Core model, governance, role contract, intent, platform reference, and manual documents share one row of
+// Core model, role contract, intent, platform reference, and manual documents share one row of
 // the per-type table, as do audit records, findings reports, cookbooks, external
 // snapshots, and local guides. Sharing the schema object keeps the rows from
 // drifting apart.
@@ -113,7 +112,6 @@ export const fieldSchemas = {
     'superseded-by': nonEmptyText.optional(),
     supersedes: nonEmptyText.optional(),
   }),
-  governance: acceptedStatusFields,
   'platform-reference': acceptedStatusFields,
   index: z.strictObject({}),
   intent: acceptedStatusFields,
@@ -326,7 +324,7 @@ export function validateFields(type, fields) {
 
   if (schema === undefined) {
     throw new TypeError(
-      `unknown documentation type "${type}"; docs/documentation-model.md owns the set.`
+      `unknown documentation type "${type}"; root AGENTS.md section DM owns the set.`
     );
   }
 
@@ -344,7 +342,7 @@ export function validateFields(type, fields) {
         messages.push(
           VOCABULARY.has(key)
             ? `field \`${key}\` is not permitted on a ${type} document.`
-            : `unknown field \`${key}\`; docs/documentation-model.md owns the closed vocabulary.`
+            : `unknown field \`${key}\`; scripts/lib/doc-fields.mjs owns the closed vocabulary.`
         );
       }
       continue;

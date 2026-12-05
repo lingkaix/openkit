@@ -16,7 +16,7 @@ These observations are non-authorizing evidence from the independent Claude Code
 - **Observation:** The Round 0 Auditor found no same-name temporary directory for the change bundle.
 - **Impact:** A future reader entering by plan identity could miss the raw evidence.
 - **Evidence:** `temp/quality-governance/evidence/round-00-audit.txt`, finding F1.
-- **Owner:** `docs/change-execution.md` and `docs/changes/README.md`.
+- **Owner:** docs/change-execution.md and `docs/changes/README.md`.
 - **Next action:** Opened from the Round 0 audit. Primary moved the evidence directory into `temp/changes/202609220000000001-engineering_quality_pilot/` and retained the previous work-package path as a relative symlink. Closed after inspecting both paths.
 - **Closing verdict:** The evidence now follows the plan identity without duplicating raw records or breaking existing work-package links.
 - **Closure evidence:** The same-name temporary directory and `temp/quality-governance/evidence` symlink resolve to the same files.

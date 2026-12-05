@@ -15,7 +15,7 @@ Owns the L6 story-acceptance contract, catalog, artifact schema under `tests/sto
 Does not own:
 
 - Product behavior, Core invariants, and feature contracts, or deterministic tests and real-provider opt-in rules across layers (`docs/specs/20260529-test_strategy.md` owns the L0-L6 strategy and deterministic proofs).
-- Material change coordination, repository-path writer ownership, actual-artifact acceptance, and independent-judgment selection (`docs/change-execution.md` owns them).
+- Material change coordination, repository-path writer ownership, actual-artifact acceptance, and independent-judgment selection (root `AGENTS.md` section P owns them).
 - General agent execution, browser automation infrastructure, process supervision, transport clients, credential management, evidence storage, or workflow recovery (their existing runtime and platform owners own them).
 - Release and qualification cadence (`docs/specs/20260829-release_management.md`), persistent-deployment acceptance (`docs/specs/20260909-persistent_deployment_acceptance.md`), and the product integrity check operation (`docs/specs/20261012-product_integrity_check.md`).
 - Product telemetry instrumentation (`docs/specs/20260731-operational_telemetry_standardization.md`) and the product runtime self-improvement and evaluation loop (`docs/specs/20260909-personal_memory_and_knowledge_learning.md#reflection-and-improvement`); this specification does not authorize a product Evaluation Harness.
@@ -142,7 +142,7 @@ This test is decidable at authoring time, which is the only cheap moment. A stor
 
 An L6 story body MUST NOT contain a fenced code block. Committed executable detail in story prose is the observable form of that feedback, and a story that appears to need it has failed admission.
 
-Admission is re-decided on every revision, not only at authoring. A story drifts past the line one compliant edit at a time, so the test applies to the story as revised rather than to the story as first admitted. A revision that would cross the line is refused and its proof redirected. If repeated revisions do not produce an admitted story or completed run, the primary agent reframes rather than repeating the method under `docs/change-execution.md`.
+Admission is re-decided on every revision, not only at authoring. A story drifts past the line one compliant edit at a time, so the test applies to the story as revised rather than to the story as first admitted. A revision that would cross the line is refused and its proof redirected. If repeated revisions do not produce an admitted story or completed run, the primary agent reframes rather than repeating the method under root `AGENTS.md` P-15.
 
 ### Execution Support
 
@@ -165,7 +165,7 @@ The word `script` does not describe anything in this model. A script is a fixed 
 
 Agent-first execution separates three roles with different context rules.
 
-The role that prepares and runs the execution is the **stage manager**. It is scoped to one story run and does not accept repository artifacts. It is distinct from the primary agent coordinating repository changes under `docs/change-execution.md`. The name states the constraint — a stage manager runs the show and never judges it.
+The role that prepares and runs the execution is the **stage manager**. It is scoped to one story run and does not accept repository artifacts. It is distinct from the primary agent coordinating repository changes under root `AGENTS.md` P-1. The name states the constraint — a stage manager runs the show and never judges it.
 
 The stage manager reads the full story, performs Setup, provisions the actor, captures the evidence named by the story, records the verdicts, writes Failure Triage Notes, and performs Cleanup. It is authoritative for `skipped`, `environment_failure`, and `tool_failure` and never issues a product verdict.
 
@@ -204,15 +204,15 @@ Accumulation is never owned by a transient execution document. The accumulating 
 
 ### Role Composition
 
-A story run may occur during material repository work, so this specification's run roles and `docs/change-execution.md` may apply at once. When they do, the following division is normative.
+A story run may occur during material repository work, so this specification's run roles and root `AGENTS.md` section P may apply at once. When they do, the following division is normative.
 
 The primary agent assigns one writer per repository path and accepts changed artifacts from their actual bytes and evidence. Run roles own one execution: preparation, the user-visible flow, adjudication, and cleanup. A finding about a repository artifact returns to the primary agent; a finding about a run returns to the stage manager.
 
-A review failure is not by itself authority to amend this specification. Amending an owning contract to accommodate one story requires user intent or an accepted owner; failed verification cannot authorize the contract change. A specification that names one story artifact as an exception has recorded a failed verification as permanent design authority, which inverts the precedence order in `docs/documentation-model.md`.
+A review failure is not by itself authority to amend this specification. Amending an owning contract to accommodate one story requires user intent or an accepted owner; failed verification cannot authorize the contract change. A specification that names one story artifact as an exception has recorded a failed verification as permanent design authority, which inverts the precedence order in root `AGENTS.md` H-1.
 
 #### Shared Identity
 
-One agent may coordinate the repository change and stage-manage its story run. That is permitted. The L6 separation below still applies, and acceptance of any changed repository artifact follows `docs/change-execution.md`: inspect the artifact itself, do not rely on a producer report, and add independent judgment when consequence, uncertainty, or producer bias makes it material.
+One agent may coordinate the repository change and stage-manage its story run. That is permitted. The L6 separation below still applies, and acceptance of any changed repository artifact follows root `AGENTS.md` P-29: inspect the artifact itself, do not rely on a producer report, and add independent judgment when consequence, uncertainty, or producer bias makes it material.
 
 When one agent holds both roles, all of the following apply:
 

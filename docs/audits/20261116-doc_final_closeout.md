@@ -1,6 +1,6 @@
 # DOC-FINAL Closeout
 
-Observation date: 2026-11-17. Generating owner: the evidence rule in [Documentation Model](../documentation-model.md#audit-records), which keeps this record as the DOC-FINAL final audit record. Decision: [DOC-FINAL Information Architecture](../decisions/20261116-doc_final_information_architecture.md).
+Observation date: 2026-11-17. Generating owner: the evidence rule in [Documentation Model](../../AGENTS.md#dm-documents), which keeps this record as the DOC-FINAL final audit record. Decision: [DOC-FINAL Information Architecture](../decisions/20261116-doc_final_information_architecture.md).
 
 ## Observed
 

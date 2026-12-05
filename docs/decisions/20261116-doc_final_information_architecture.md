@@ -21,7 +21,7 @@ The repository documentation corpus adopts a simplified information architecture
    - `G6`: The `aspect` field and generated aspect grouping in `docs/INDEX.md` replace the hand-maintained specification list in `docs/specs/README.md`.
    - `G7`: Decision record text is immutable after acceptance; a deleted link target may be repaired mechanically (repointed to the replacement or unlinked to plain text), with no historical backfill or consolidation.
    - `G8`: Document size is a signal, never a gate or validator cap (typical specification `15–60 KB`; specifications over `80 KB` after trimming, excluding registers, receive a duplication report).
-   - `G9`: `docs/documentation-model.md` is the single owner of document rules and absorbs the documentation field contract specification; `docs/writing.md` owns specification skeleton text rules and cross-corpus sweep rules.
+   - `G9`: docs/documentation-model.md is the single owner of document rules and absorbs the documentation field contract specification; docs/writing.md owns specification skeleton text rules and cross-corpus sweep rules.
    - `G10`: Every deferral or open design question becomes a GitHub issue; `Accepted` specifications have no `Open Questions` or `Deferred / Future Work` sections.
    - `G11`: Cross-reference rules reduce to three: Core does not link specifications; Core, specifications, and decision records do not link evidence; no link resolves to a deleted or missing path.
    - `G12`: Default doc-versus-code resolution adds omitted code-level contract facts to documents, aligns unbacked non-retained first-party wire/UI shapes with code, keeps decision- or Core-backed rules that code violates as `Implementation Gaps` with `IMPL-FIX` issues, escalates retained-data/security/authorization/scope differences to the decider, and leaves below-contract internals undocumented (`DOC-002`). Rewrites and merges use a verified criterion inventory (`implemented`, `gap`, `draft-only`), and tooling `T1`–`T4` enforces `aspect` grouping, enum/archive shrinkage, `Implementation Gaps` alignment, and guide/`Implementation` path existence.
@@ -44,9 +44,9 @@ Revisit if a sampled rebuild probe, verification calibration cycle, or repeated 
 
 ## Affected Owners
 
-- `docs/documentation-model.md`
-- `docs/writing.md`
-- `docs/change-execution.md`
+- docs/documentation-model.md
+- docs/writing.md
+- docs/change-execution.md
 - `docs/specs/README.md`
 - `docs/specs/AGENTS.md`
 - `docs/INDEX.md`

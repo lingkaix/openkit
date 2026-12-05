@@ -14,7 +14,7 @@ Owns the L0-L6 layer taxonomy and responsibility matrix, test authority and reti
 
 Does not own:
 
-- What makes a verdict believable: oracle classification, harness admission, the effect-domain and observation-channel rules, and the execution-environment rules including the container rule and the real-use host manifest belong to `docs/verification-instruments.md`.
+- What makes a verdict believable: oracle classification, harness admission, the effect-domain and observation-channel rules, and the execution-environment rules including the container rule belong to root `AGENTS.md` section V and `docs/roles/test-author.md`, and the real-use host manifest belongs to `tests/support/host/AGENTS.md`.
 - Individual test implementation files, package-specific test commands beyond the layer contract, browser UI design, or provider credentials (their owning packages and specifications own them).
 - Release management policy and exact-commit CI reuse mechanics (`docs/specs/20260829-release_management.md` owns them).
 - L6 story file content, execution, evidence packages, and defect-reduction mechanics (`docs/specs/20260529-l6_story_acceptance.md` owns them).
@@ -47,13 +47,13 @@ Smoke tests should be shallow, fast, and release-artifact-oriented.
 
 `docs/specs/20260529-l6_story_acceptance.md` owns L6 execution, evidence, and defect-reduction mechanics.
 
-The normal test gate must not require real OpenAI, ChatGPT subscription, Codex login, external network, or browser profile state. `docs/verification-instruments.md` owns the container rule, its one exception, and the platform-divergence rule that makes more than one execution environment affordable, together with the effect-domain rule that decides what it means when the lowest sufficient layer turns out to need an effect its subject does not own.
+The normal test gate must not require real OpenAI, ChatGPT subscription, Codex login, external network, or browser profile state. Root `AGENTS.md` V-8 and `docs/roles/test-author.md` own the container rule, its one exception, and the platform-divergence rule that makes more than one execution environment affordable, together with the effect-domain rule that decides what it means when the lowest sufficient layer turns out to need an effect its subject does not own.
 
 Opt-in tests may use real providers or real local host tools, but they must be explicitly named and skipped by default.
 
 ## Test Authority And Lifecycle
 
-A test is a projection of an accepted owner and holds no authority of its own. Its expected values are an oracle under `docs/verification-instruments.md`; an expected value read from the implementation instead of derived from an owner fails the Prior property there and confirms the artifact instead of testing it. A production change cites the owner clause it implements. A passing test afterwards is evidence, never the reason. When a failing test demands behavior that no owner requires, the test is the suspect, and the conflict goes to a test author instead of into production code.
+A test is a projection of an accepted owner and holds no authority of its own. Its expected values are an oracle under root `AGENTS.md` V-4 and `docs/roles/test-author.md`; an expected value read from the implementation instead of derived from an owner fails the Prior property there and confirms the artifact instead of testing it. A production change cites the owner clause it implements. A passing test afterwards is evidence, never the reason. When a failing test demands behavior that no owner requires, the test is the suspect, and the conflict goes to a test author instead of into production code.
 
 A check constrains either behavior or implementation. A behavior-constraining check fails only when an owner-required observable changes: a returned result, a persisted fact read through its owner, a public status, an event a consumer relies on, or a refusal. An implementation-constraining check also fails when a correct refactor changes something no owner names, such as internal call order, the exact number of queries or writes, private table or column layout, helper names, the order of an unordered result, diagnostic wording, or byte-exact output. Write behavior-constraining checks by default. Pin an exact byte, count, order, or wording only where an owner requires it, and name that clause beside the assertion. Where a return value cannot prove a responsibility such as recovery, a check may observe internals, and it asserts that responsibility rather than the mechanism that currently provides it.
 
@@ -65,7 +65,7 @@ A test is rewritten or retired, not preserved, when one of three conditions hold
 
 Test code is maintained cost. A landing report states the test and production lines it changed, and a ratio above three to one states its reason, such as a new public seam or a recovery matrix. The ratio informs review; it is neither a target nor a gate.
 
-After a refactor, each failing test is first classified as setup-only, when the test reaches the same scenario, preconditions, and injected faults through a seam that moved; a test defect, when it constrains implementation or contradicts an owner; or a product defect. `docs/change-execution.md` owns how each class is executed. A change that must modify an existing test brings that test under these rules; existing tests the change does not need stay with their tracked cleanup work. The decision and its reason are recorded in [a decision record](../decisions/20261022-test_authority_and_retirement.md).
+After a refactor, each failing test is first classified as setup-only, when the test reaches the same scenario, preconditions, and injected faults through a seam that moved; a test defect, when it constrains implementation or contradicts an owner; or a product defect. Root `AGENTS.md` V-5 and `docs/roles/test-author.md` own how each class is executed. A change that must modify an existing test brings that test under these rules; existing tests the change does not need stay with their tracked cleanup work. The decision and its reason are recorded in [a decision record](../decisions/20261022-test_authority_and_retirement.md).
 
 ## Test Taxonomy
 
@@ -161,7 +161,7 @@ Contract tests are the main guardrail against cross-package drift. L2 asks wheth
 - Shared schema and fixture conformance proves shape: both sides are checked against one schema or fixture.
 - Composition proves behavior: the real producer and the real consumer run together in process, with no double on either side of the crossing; a double may stand only further out, such as a fake runtime beyond a collector. The test injects faults at the crossing, such as a failure between two steps, a restart that reopens storage, duplicate delivery, reordering, and splitting, and asserts invariants of the crossing rather than single examples.
 
-Fixture conformance alone does not prove that two sides behave the same, because one author wrote the fixture from intent and both sides can agree with it while disagreeing with each other. When a change alters a representation that crosses different owners, such as encoding and serialization, chunking, identity and order, or a durability handoff, the primary regression for that crossing's invariants is a composition test, not one test on each side. Composition tests stay deterministic and in process and do not boot NanoCore, which keeps them at L2 and suitable for pull-request gates. `docs/change-execution.md` owns naming the seam and dispatching a test author who reads the owning contract of each side; the reason for this definition is recorded in [L2 Proves Boundary Behavior With Real Producers And Consumers](../decisions/20260923-l2_includes_composition_tests.md).
+Fixture conformance alone does not prove that two sides behave the same, because one author wrote the fixture from intent and both sides can agree with it while disagreeing with each other. When a change alters a representation that crosses different owners, such as encoding and serialization, chunking, identity and order, or a durability handoff, the primary regression for that crossing's invariants is a composition test, not one test on each side. Composition tests stay deterministic and in process and do not boot NanoCore, which keeps them at L2 and suitable for pull-request gates. Root `AGENTS.md` W-6 owns naming the seam and dispatching a test author who reads the owning contract of each side; the reason for this definition is recorded in [L2 Proves Boundary Behavior With Real Producers And Consumers](../decisions/20260923-l2_includes_composition_tests.md).
 
 Tests at a module's public seam protect its contract and observable consequences, observing internals only where a return value cannot prove a responsibility such as recovery; they do not freeze incidental helper order.
 
@@ -265,7 +265,7 @@ Network access should be disabled or mocked by default unless the test is explic
 
 Quota-consuming provider tests must include a clear environment variable gate and must not run in normal CI by accident.
 
-The test placement rule and its admitted exceptions, the platform-divergence rule, oracle classification, and harness admission are owned by `docs/verification-instruments.md`. A check chooses its layer under this specification and is believed under that one.
+The test placement rule and its admitted exceptions, the platform-divergence rule, oracle classification, and harness admission are owned by root `AGENTS.md` section V and `docs/roles/test-author.md`. A check chooses its layer under this specification and is believed under that one.
 
 ## CI And Release Gates
 

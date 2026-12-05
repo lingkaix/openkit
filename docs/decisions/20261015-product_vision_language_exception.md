@@ -28,4 +28,4 @@ Revisit only if the engineer changes the document-local exception or explicitly 
 ## Affected Owners
 
 - [Root LANG-001](../../AGENTS.md#non-negotiables)
-- [Documentation Model](../documentation-model.md#user-manuals)
+- [Documentation Model](../../AGENTS.md#dm-documents)

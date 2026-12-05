@@ -99,7 +99,7 @@ pnpm lint
 
 ### 3. Execute A Material Agent Change
 
-For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow [`docs/change-execution.md`](./docs/change-execution.md). Preserve append-only user Intent, keep a rewritable checkpoint, predict the observable change before a material action, and revise the method when evidence defeats its premise.
+For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow the process rules in [root `AGENTS.md`](./AGENTS.md) (section P). Preserve append-only user Intent, keep a rewritable checkpoint, predict the observable change before a material action, and revise the method when evidence defeats its premise.
 
 Compose independent roles in proportion to consequence, uncertainty, effect cost, and producer bias rather than following a fixed sequence. Before accepting work, inspect the actual diff, bytes, or named execution output; a producer report is not enough. Parallel dispatch must name write ownership, and the same repository path may have only one writer at a time.
 
@@ -257,7 +257,7 @@ pnpm add -D <dependency>
 
 - Update README.md when adding features
 - Update local `AGENTS.md` and `README.md` for affected apps/packages
-- Follow `docs/documentation-model.md` and `docs/change-execution.md` before adding documentation
+- Follow the document rules in root `AGENTS.md` (section DM) before adding documentation
 - Add a curated change record in `docs/changes/` only for material PR, standalone, or release-level context
 - Keep every durable rule complete in its owning governance, core, spec, or local-guide document; do not require a historical change record to interpret current behavior
 - Add or update a spec in `docs/specs/` for non-trivial work

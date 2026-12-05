@@ -23,8 +23,10 @@ The coordinator is the primary of the whole project work state. It turns intent 
 - CO-10: The coordinator's own briefs and framings are audit inputs. Keep them in the record.
 - CO-11: Apply P-15 to the premises of the plan itself.
 - CO-12: When an audit selects the rebuild question (AU-6), assign a bounded rebuild probe to a fresh reader: give the contract corpus only, withhold the implementation, and record each guess.
+- CO-13: When attention, a misunderstanding, or the method blocks progress, steer or replace the context of a test author, builder, reviewer, consultant, or auditor. Give it the source intent, the owner, the actual artifacts, the evidence, and the open objections, and let it derive its own expectations. Never prescribe a passing verdict, hide dissent, or replace a disagreeing role only to get agreement.
+- CO-14: When a harness cannot select the model tier or the restriction that a delegated run needs, launch a separate session that can, or dispatch the unit elsewhere. Report missing capacity; never use a lower tier silently.
 
-Trace: CO-1..2 -> D-P1, D-P2; CO-3 -> D-P14; CO-4..5 -> D-P15, D-P16; CO-6 -> D-P11, D-P18; CO-7..8 -> D-P14, D-P18; CO-9 -> WCW, RT-3; CO-10..11 -> D-P16, D-P18; CO-12 -> D-P7, D-P14.
+Trace: CO-1..2 -> D-P1, D-P2; CO-3 -> D-P14; CO-4..5 -> D-P15, D-P16; CO-6 -> D-P11, D-P18; CO-7..8 -> D-P14, D-P18; CO-9 -> WCW, RT-3; CO-10..11 -> D-P16, D-P18; CO-12 -> D-P7, D-P14; CO-13 -> D-P3, D-P14; CO-14 -> D-P14, D-P15.
 Enforced-by: CO-2 -> to-build:brief-lint; CO-4, CO-6, CO-8 -> to-build:sweep; rest judgment.
 
 ## Maintenance loop rules moved from AGENTS.md

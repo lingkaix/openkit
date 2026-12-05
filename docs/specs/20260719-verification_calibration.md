@@ -18,9 +18,9 @@ This specification owns repository verification calibration and task-external ex
 
 ### Does Not Own
 
-- The single-instrument discriminating-power record that admits one harness as an oracle; `docs/verification-instruments.md` Harness Admission owns it, and focused negative proof during work is not a calibration cycle.
+- The single-instrument discriminating-power record that admits one harness as an oracle; Harness Admission in `docs/roles/test-author.md` owns it, and focused negative proof during work is not a calibration cycle.
 - The L0-L6 test taxonomy and gate policy in `docs/specs/20260529-test_strategy.md`, and L6 story acceptance semantics, roles, and evidence packages in `docs/specs/20260529-l6_story_acceptance.md`.
-- Active execution, coordination, gates, role composition, and stop decisions in `docs/change-execution.md` (which calibration neither authorizes nor replaces), or change-record and temporary-pilot evidence forms in `docs/documentation-model.md` and `docs/change-execution.md`.
+- Active execution, coordination, gates, role composition, and stop decisions in root `AGENTS.md` section P (which calibration neither authorizes nor replaces), or change-record and temporary-pilot evidence forms, which the change-record directory's local rules and `scripts/validate-doc-model.mjs` own.
 - Product runtime behavior, the runtime self-improvement and evaluation loop in `docs/specs/20260909-personal_memory_and_knowledge_learning.md#reflection-and-improvement`, or product audit records in `docs/core/evidence.md`.
 - Mutation tooling internals, CI job definitions, and reviewer prompt content owned by implementation slices under separate change plans; within this specification, fault-injection calibration with its Goodhart guards and execution residue measurement remain distinct measurement methods.
 
@@ -48,7 +48,7 @@ This specification owns repository verification calibration and task-external ex
 
 - Layer 1 measures L1 and L2 test detection power by planting syntactic code mutations and counting survivors.
 - Cycles are sparse and audit-selected across changed code or strict-surface modules with no fixed execution cadence; a material change does not automatically trigger a mutation run.
-- Required safety regressions and deliberate harness failure under `docs/verification-instruments.md` remain applicable independently of calibration.
+- Required safety regressions and deliberate harness failure under `docs/roles/test-author.md` remain applicable independently of calibration.
 
 ### Layer 2: Seeded Defects
 
@@ -84,7 +84,7 @@ This specification owns repository verification calibration and task-external ex
 
 ### Documentation And Discovery Probes
 
-- A rebuild probe gives a fresh-context agent the bounded subsystem documents and [admitted contract artifacts](../documentation-model.md#admitted-rebuild-corpus) without implementation source, allowing implementation in another language.
+- A rebuild probe gives a fresh-context agent the bounded subsystem documents and [admitted contract artifacts](../../AGENTS.md#dm-documents) (DM-10) without implementation source, allowing implementation in another language.
 - The rebuild probe checks the resulting implementation with the subsystem's existing black-box conformance tests.
 - A discovery probe gives an independent agent an ordinary task for already implemented behavior with normal repository navigation and no target hint.
 - Prior exposure of the discovery agent to the answer invalidates any improvement proof.
@@ -108,7 +108,7 @@ This specification owns repository verification calibration and task-external ex
 
 ## Evidence
 
-- `docs/documentation-model.md` owns the audit-record document type, and calibration records obey `docs/audits/` rules.
+- Root `AGENTS.md` section DM owns the audit-record document type, and calibration records obey `docs/audits/` rules.
 - In layer 1, each sampled survivor is recorded as a detected gap, an evidence-backed equivalent, or unresolved, without forcing completion of unrelated production work.
 - Sampled layer-1 runs report per-module detection trends to the audit side.
 - Layer 2 reports a catch-rate matrix by defect class and reviewer configuration; blind classes drive reviewer prompt, context-discipline, or model-family corrections.
@@ -133,7 +133,7 @@ This specification owns repository verification calibration and task-external ex
 - Engineers decide any framework correction through a separate approved governance change; residue measurement creates no authority for a response.
 - No active execution event vocabulary, state file, workflow engine, dashboard, scheduler, live breaker, or role invocation is required solely for residue measurement.
 - Residue readings never return rates, advice, scores, gates, pauses, or redirection to active primary, build, test, review, or consultation work.
-- Do not revive the rejected active event-production controller or live stagnation breaker; active direction recovery stays with `docs/change-execution.md`.
+- Do not revive the rejected active event-production controller or live stagnation breaker; active direction recovery stays with root `AGENTS.md` P-14 and P-15.
 - Legacy committed state files and findings reports remain admissible under their producing framework; additional historical counts are labeled legacy and impose no new execution requirements.
 - New pilot corpora may use Git history, actual artifacts, append-only intent, rewritable checkpoints, raw transcripts, tool output, timing, and human decisions in uncommitted working space.
 - Every reading names the exact evidence used, never invents omitted history or events from narrative summaries, and reports missing data as unavailable rather than zero.

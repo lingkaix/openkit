@@ -37,7 +37,7 @@ The engineer explicitly changes the model-admission decision on 2026-09-10: mode
 - [L6](../../specs/20260529-l6_story_acceptance.md) owns open-ended Actor and independent verdict semantics.
 - Skill interface owns discovery and public operation projection.
 - [Operational telemetry](../../specs/20260731-operational_telemetry_standardization.md) and [boot diagnostics](../../specs/20260704-nanocore_bootstrap_readiness.md) retain optional signals and process observations.
-- [Verification instruments](../../verification-instruments.md) retains strict fixture qualification while admitting ordinary persistent product use.
+- [Verification instruments](../../../AGENTS.md#v-verification) retains strict fixture qualification while admitting ordinary persistent product use.
 
 ## Method And Decisions
 

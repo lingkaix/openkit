@@ -18,7 +18,6 @@ import { checkDocIndex, generateDocIndex, writeDocIndex } from '../scripts/gener
 import { classifyDocuments, validateDocModel } from '../scripts/validate-doc-model.mjs';
 
 const repoRoot = resolve(import.meta.dirname, '..');
-const changeExecutionPath = 'docs/change-execution.md';
 const legacyChangeTrackingPath = 'docs/change-tracking.md';
 
 const fixtureRoots = new Set();
@@ -42,9 +41,10 @@ function createFixture(root = mkdtempSync(join(tmpdir(), 'doc-model-'))) {
   mkdirSync(join(root, 'docs/cookbooks'), { recursive: true });
   mkdirSync(join(root, 'docs/manual'), { recursive: true });
 
+  writeFileSync(join(root, 'AGENTS.md'), '# Repository Agent Rules\n\nOwns the type system.\n');
   writeFileSync(
-    join(root, 'docs/documentation-model.md'),
-    '---\nstatus: Accepted\n---\n# Documentation Model\n\nOwns the type system.\n'
+    join(root, 'docs/engineering-doctrine.md'),
+    '---\nstatus: Accepted\n---\n# Engineering Doctrine\n\nOwns engineering intent.\n'
   );
   writeFileSync(
     join(root, 'docs/core/model.md'),
@@ -91,11 +91,11 @@ function writeChangePlan(root, id, content) {
 
 describe('documentation model validator', () => {
   it('retired the legacy change-tracking governance document', () => {
-    const governanceFiles = [changeExecutionPath, legacyChangeTrackingPath].filter((path) =>
+    const governanceFiles = [legacyChangeTrackingPath].filter((path) =>
       existsSync(join(repoRoot, path))
     );
 
-    assert.deepEqual(governanceFiles, [changeExecutionPath]);
+    assert.deepEqual(governanceFiles, []);
   });
 
   it('removes legacy change-tracking references from Markdown and documentation tooling', () => {
@@ -1091,9 +1091,10 @@ describe('documentation model validator', () => {
     );
   });
 
-  it('accepts only specification and governance owners for audit records', () => {
+  it('accepts only specification and rule-file owners for audit records', () => {
     const cases = [
-      { name: 'governance owner', target: '../documentation-model.md', accepted: true },
+      { name: 'root rule file owner', target: '../../AGENTS.md', accepted: true },
+      { name: 'role contract owner', target: '../roles/auditor.md', accepted: true },
       {
         name: 'active specification',
         target: '../specs/20260101-sample_design.md',
@@ -1107,6 +1108,11 @@ describe('documentation model validator', () => {
     for (const testCase of cases) {
       const root = createFixture();
       writeFileSync(join(root, 'docs/specs/README.md'), '# Specifications\n');
+      mkdirSync(join(root, 'docs/roles'), { recursive: true });
+      writeFileSync(
+        join(root, 'docs/roles/auditor.md'),
+        '---\nstatus: Accepted\n---\n# Auditor\n\nAudits the system.\n'
+      );
 
       const auditPath = 'docs/audits/20260103-owner_reading.md';
       writeFileSync(
@@ -1569,7 +1575,7 @@ describe('documentation index generator', () => {
     const root = createFixture();
     const index = generateDocIndex(root);
 
-    assert.match(index, /docs\/documentation-model\.md/);
+    assert.match(index, /docs\/engineering-doctrine\.md/);
     assert.match(index, /docs\/specs\/20260101-sample_design\.md/);
     assert.match(index, /docs\/audits\/20260102-sample_reading\.md/);
     assert.match(index, /docs\/cookbooks\/setup\.md/);
