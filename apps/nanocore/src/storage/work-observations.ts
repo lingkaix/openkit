@@ -35,6 +35,7 @@ import {
   ControlProductPreconditionError,
   getWorkspaceProductReadHandle,
 } from './control-store-product-records.js';
+import { writeControlTurnObservationPatch } from './control-store-products.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
@@ -1505,23 +1506,14 @@ function updateObservationManifest(
     ...(state.cutoff ? { observationCutoff: state.cutoff } : {}),
     ...(state.counter ? { observationCounter: state.counter } : {}),
   };
-  const patch = JSON.stringify(fields);
-  const changed = sqlite
-    .prepare(
-      `UPDATE control_turns SET
-       revision=revision+?, record_json=json_patch(record_json, ?)
-       WHERE id=? AND revision=?
-       AND length(CAST(json_patch(record_json, ?) AS BLOB)) <= ${65_536 + TURN_OBSERVATION_CONTROL_BYTES}`
-    )
-    .run(
-      features.size === (binding.turn.requiredFeatures?.length ?? 0) ? 0 : 1,
-      patch,
-      binding.turn.id,
-      binding.revision,
-      patch
-    );
-  if (changed.changes !== 1)
-    throw new Error('recovery_required: observation Turn revision conflict');
+  const changed = writeControlTurnObservationPatch(sqlite, {
+    turnId: binding.turn.id,
+    revision: binding.revision,
+    incrementRevision: features.size !== (binding.turn.requiredFeatures?.length ?? 0),
+    patch: JSON.stringify(fields),
+    maxBytes: 65_536 + TURN_OBSERVATION_CONTROL_BYTES,
+  });
+  if (!changed) throw new Error('recovery_required: observation Turn revision conflict');
 }
 
 function observationDigest(record: WorkObservationRecord): string {

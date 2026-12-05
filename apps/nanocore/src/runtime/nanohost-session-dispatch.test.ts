@@ -43,7 +43,10 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
@@ -1856,7 +1859,10 @@ describe('authoritative NanoHost session dispatch', () => {
       ).not.toBe(204);
       expect(await invalidBaseline.result).toBeInstanceOf(Error);
       const abandoned = await queue();
-      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(physicalConnection!);
+      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(
+        physicalConnection!,
+        abandoned.id
+      );
       oldDelivery.abandon();
       expect(await abandoned.result).toBeInstanceOf(Error);
       const independent = await queue();
@@ -1911,9 +1917,6 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe(204);
       expect(await additive.result).toEqual({ outcome: 'no_new_head', unstable: false });
       for (const malformed of [
-        () => 'null',
-        () => '[]',
-        () => Buffer.from([0xff]),
         (id: string) =>
           `{"requestId":"${id}","outcome":"no_new_head","unstable":false,"outco\\u006de":"credential_hit"}`,
         (id: string) =>
@@ -1923,15 +1926,6 @@ describe('authoritative NanoHost session dispatch', () => {
         (id: string) => JSON.stringify({ requestId: id, outcome: 'unknown' }),
         (id: string) =>
           JSON.stringify({ requestId: id, outcome: 'recovery_required', cause: 'unknown' }),
-        (_id: string) =>
-          JSON.stringify({ requestId: 'f'.repeat(64), outcome: 'no_new_head', unstable: false }),
-        (id: string) =>
-          JSON.stringify({
-            requestId: id,
-            outcome: 'no_new_head',
-            unstable: false,
-            future: 'x'.repeat(512 * 1024),
-          }),
       ]) {
         const queued = await queue();
         expect((await post(`${path}/result`, malformed(queued.id))).status).not.toBe(204);
@@ -1939,7 +1933,6 @@ describe('authoritative NanoHost session dispatch', () => {
         expect((await post(path, {})).status).toBe(204);
       }
       for (const changedHeaders of [
-        { 'x-openkit-request-id': 'f'.repeat(64) },
         { 'x-openkit-head': `${head.tree} ${head.manifest}` },
         { 'x-openkit-head': `${'a'.repeat(64)} ${head.manifest}` },
         { 'x-openkit-previous-head': `${'9'.repeat(40)} ${head.manifest}` },
@@ -1974,7 +1967,10 @@ describe('authoritative NanoHost session dispatch', () => {
       try {
         const phased = await queue();
         await vi.advanceTimersByTimeAsync(119000);
-        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          phased.id
+        );
         await vi.advanceTimersByTimeAsync(2000);
         expect(phasedDelivery.signal?.aborted).toBe(false);
         expect(
@@ -1997,14 +1993,17 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(await lost.result).toBeInstanceOf(Error);
         expect((await post(path, {})).status).toBe(204);
         const absolute = await queue();
-        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          absolute.id
+        );
         await vi.advanceTimersByTimeAsync(119000);
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, absolute.id);
         await vi.advanceTimersByTimeAsync(1000);
         expect(absoluteDelivery.signal?.aborted).toBe(true);
         expect(await absolute.result).toBeInstanceOf(Error);
         const interrupted = await queue();
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, interrupted.id);
         const cancel = vi.fn();
         let markReading!: () => void;
         const reading = new Promise<void>((resolve) => {
@@ -2101,6 +2100,249 @@ describe('authoritative NanoHost session dispatch', () => {
       client?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       coreDb.sqlite.close();
+    }
+  });
+
+  async function startCollectionIsolationHost() {
+    const nanoHost = openNanoHostTestOwner();
+    const root = mkdtempSync(join(tmpdir(), 'openkit-collection-w6-'));
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({
+      coreDb,
+      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+      sessionAuthority: authority,
+    });
+    const target = { deploymentId: 'collection-w6', identityId: 'collection-w6' };
+    await allocateDispatchTarget(nanoHost, {
+      ...target,
+      targetId: target.identityId,
+      observedAt: new Date().toISOString(),
+    });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: nanoHost.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let admitted = false;
+    const server = createHttp2Server((request, response) => {
+      if (!admitted) {
+        authority.admit({
+          connectionGeneration: 1,
+          identityId: target.identityId,
+          physicalConnection: readNanoHostPhysicalConnectionContext(request)!,
+        });
+        admitted = true;
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Missing collection isolation test address.');
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    const post = async (
+      routePath: string,
+      body: unknown,
+      extraHeaders: Record<string, string> = {}
+    ) => {
+      const stream = client.request({
+        ':method': 'POST',
+        ':path': routePath,
+        'content-type': 'application/json',
+        ...extraHeaders,
+      });
+      const headers = once(stream, 'response');
+      stream.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+      const [responseHeaders] = await headers;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    expect(
+      (
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: 'e'.repeat(64),
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ).status
+    ).toBe(204);
+    const path = '/api/nanohost/transport/effects/workspace.collect';
+    const head = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const captureInput = {
+      storageRef: 'wst_00000000-0000-75b8-8427-7b4778a52c54',
+      scopeDigest: `sha256:${'b'.repeat(64)}`,
+      attachmentGeneration: 1,
+      sandboxId: 'sandbox-collection',
+      workSlot: 'slot-collection',
+      collectionId: 'capture',
+      mode: 'capture',
+      acceptedBase: head,
+      previousHead: head,
+      checkValues: {
+        runtimeEnv: ['private-value'],
+        loopbackDigests: ['c'.repeat(64), 'd'.repeat(64)],
+      },
+    };
+    let serial = 0;
+    const queue = async () => {
+      const id = (++serial).toString(16).padStart(64, '0');
+      let settled = false;
+      const result = dispatch
+        .effect({ kind: 'workspace.collect' as never, requestId: id, input: captureInput })
+        .catch((error: unknown) => error)
+        .then((value) => {
+          settled = true;
+          return value;
+        });
+      const command = await post(path, {});
+      expect(command.status).toBe(200);
+      expect(JSON.parse(command.body).requestId).toBe(id);
+      return { id, result, isSettled: () => settled };
+    };
+    return {
+      path,
+      head,
+      post,
+      queue,
+      async close() {
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('S4P W6 — refuses workspace.collect reports with a foreign JSON requestId or foreign raw request header without abandoning B waiter or timer, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      // 1. Foreign JSON requestId is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitJson = await h.queue();
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: 'f'.repeat(64),
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitJson.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitJson.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitJson.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 2. Foreign raw x-openkit-request-id header is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitRaw = await h.queue();
+      const bytes = Buffer.from('candidate');
+      expect(
+        (
+          await h.post(`${h.path}/result`, bytes, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(bytes.length),
+            'x-openkit-request-id': 'f'.repeat(64),
+            'x-openkit-head': `${'3'.repeat(40)} ${'4'.repeat(40)}`,
+            'x-openkit-previous-head': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-accepted-base': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-unstable': 'false',
+            'x-openkit-byte-length': String(bytes.length),
+            'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitRaw.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitRaw.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitRaw.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 3. B's original timer stays intact after a foreign report and still expires at the collection deadline.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const timed = await h.queue();
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: 'f'.repeat(64),
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).not.toBe(204);
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(timed.isSettled()).toBe(false);
+        await vi.advanceTimersByTimeAsync(121_000);
+        expect(timed.isSettled()).toBe(true);
+        expect(await timed.result).toBeInstanceOf(Error);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('S4P W6 — refuses anonymous malformed or over-limit workspace.collect result bytes without abandoning B waiter, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      for (const anonymousOrOverLimit of [
+        () => 'null',
+        () => '[]',
+        () => Buffer.from([0xff]),
+        (id: string) =>
+          JSON.stringify({
+            requestId: id,
+            outcome: 'no_new_head',
+            unstable: false,
+            future: 'x'.repeat(512 * 1024),
+          }),
+      ]) {
+        const queued = await h.queue();
+        expect((await h.post(`${h.path}/result`, anonymousOrOverLimit(queued.id))).status).not.toBe(
+          204
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(queued.isSettled()).toBe(false);
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: queued.id,
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).toBe(204);
+        expect(await queued.result).toEqual({ outcome: 'no_new_head', unstable: false });
+        expect((await h.post(h.path, {})).status).toBe(204);
+      }
+    } finally {
+      await h.close();
     }
   });
 
@@ -2312,18 +2554,17 @@ describe('authoritative NanoHost session dispatch', () => {
     expect(effectHandler).not.toHaveBeenCalled();
   });
 
-  it.each(
-    (['success', 'effect_failed'] as const).flatMap((outcome) =>
-      (
-        [
-          'acknowledgement',
-          'consumer rejection',
-          'physical replacement',
-          'pending replacement',
-        ] as const
-      ).map((boundary) => ({ outcome, boundary }))
-    )
-  )('guards $outcome consumption across $boundary', async ({ outcome, boundary }) => {
+  async function runResultContinuationCase({
+    outcome,
+    boundary,
+  }: {
+    readonly outcome: 'success' | 'effect_failed';
+    readonly boundary:
+      | 'acknowledgement'
+      | 'consumer rejection'
+      | 'physical replacement'
+      | 'pending replacement';
+  }) {
     const root = mkdtempSync(join(tmpdir(), 'openkit-result-continuation-'));
     const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
@@ -2469,11 +2710,26 @@ describe('authoritative NanoHost session dispatch', () => {
       }
 
       let lateDelivery: Promise<void> | undefined;
+      let lateResultSettled = false;
       if (boundary === 'pending replacement') {
-        // Hold both exact deliveries at consumption, then let only the first retire the original.
+        // W6 once-only consumer commit: a second exact report joins the in-flight consumer
+        // without a second invocation and stays held until the first settlement completes.
         lateDelivery = dispatch.result(physical, 'sandbox.delete', result);
         deliveries.push(lateDelivery);
-        await entered[1]!.promise;
+        void lateDelivery.then(
+          () => {
+            lateResultSettled = true;
+          },
+          () => {
+            lateResultSettled = true;
+          }
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(consumerCalls).toBe(1);
+        expect(lateResultSettled).toBe(false);
+        expect(callerSettled).toBe(false);
+        expect(resultSettled).toBe(false);
       }
       release[0]!.resolve();
       if (boundary === 'consumer rejection') {
@@ -2494,6 +2750,10 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(callerSettled).toBe(false);
         release[1]!.resolve();
         await reconciliation;
+      } else if (lateDelivery) {
+        await expect(delivery).resolves.toBeUndefined();
+        await expect(lateDelivery).resolves.toBeUndefined();
+        expect(consumerCalls).toBe(1);
       } else {
         await delivery;
       }
@@ -2521,8 +2781,6 @@ describe('authoritative NanoHost session dispatch', () => {
             replacementSettled = true;
           }
         );
-        release[1]!.resolve();
-        await expect(lateDelivery).rejects.toMatchObject({ status: 409 });
         expect(replacementSettled).toBe(false);
         await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
           sandboxId: replacementSandbox,
@@ -2537,6 +2795,7 @@ describe('authoritative NanoHost session dispatch', () => {
           sandboxId: replacementSandbox,
           state: 'deleted',
         });
+        expect(consumerCalls).toBe(1);
       } else {
         const callsBeforeReplay = consumerCalls;
         if (outcome === 'effect_failed')
@@ -2560,6 +2819,24 @@ describe('authoritative NanoHost session dispatch', () => {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+
+  it.each(
+    (['success', 'effect_failed'] as const).flatMap((outcome) =>
+      (['acknowledgement', 'consumer rejection', 'physical replacement'] as const).map(
+        (boundary) => ({ outcome, boundary })
+      )
+    )
+  )('guards $outcome consumption across $boundary', async (scenario) => {
+    await runResultContinuationCase(scenario);
+  });
+
+  it('guards success consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'success', boundary: 'pending replacement' });
+  });
+
+  it('guards effect_failed consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'effect_failed', boundary: 'pending replacement' });
   });
 
   it('settles exact ordinary and import typed failures and preserves successor result fences', async () => {
@@ -4360,6 +4637,478 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
       await once(server, 'close');
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2', () => {
+  async function startW6Http2Host() {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w6-'));
+    const fixture = openNanoHostTestOwner();
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const target = { deploymentId: 's4p-w6', identityId: 's4p-w6', targetId: 's4p-w6' };
+    await fixture.transition({
+      kind: 'allocate',
+      ...target,
+      observedAt: new Date().toISOString(),
+    });
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: fixture.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let currentConnection: object | undefined;
+    let generation = 0;
+    const server = createHttp2Server((request, response) => {
+      const connection = readNanoHostPhysicalConnectionContext(request)!;
+      if (connection !== currentConnection) {
+        currentConnection = connection;
+        generation += 1;
+        authority.admit({
+          connectionGeneration: generation,
+          identityId: target.identityId,
+          physicalConnection: connection,
+        });
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+    const openClient = () => connectHttp2(`http://127.0.0.1:${address.port}`);
+    let client = openClient();
+    const postOn = async (conn: ReturnType<typeof connectHttp2>, path: string, body: unknown) => {
+      const stream = conn.request({
+        ':method': 'POST',
+        ':path': path,
+        'content-type': 'application/json',
+      });
+      const received = once(stream, 'response');
+      stream.end(JSON.stringify(body));
+      const [headers] = await received;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    const post = (path: string, body: unknown) => postOn(client, path, body);
+    const epoch = 'a'.repeat(64);
+    expect(
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: epoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })
+    ).toEqual({ status: 204, body: '' });
+    return {
+      root,
+      fixture,
+      coreDb,
+      target,
+      authority,
+      dispatch,
+      epoch,
+      post,
+      postOn,
+      openClient,
+      getClient: () => client,
+      setClient: (next: ReturnType<typeof connectHttp2>) => {
+        client = next;
+      },
+      async close() {
+        client.destroy();
+        server.close();
+        await once(server, 'close');
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '1'.padStart(64, 'a');
+      const reqB = '2'.padStart(64, 'b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+      let settledA = false;
+      let settledB = false;
+
+      const waitA = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqA,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedA.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledA = true;
+          return res;
+        });
+      const waitB = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqB,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedB.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-subject-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-subject-a', state: 'deleted' },
+      });
+      expect(settledA).toBe(true);
+      expect(settledB).toBe(false);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(0);
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-subject-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-subject-b', state: 'deleted' },
+      });
+      expect(settledB).toBe(true);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('holds A result/ACK at the port while probing selection for distinct-subject B of the same operation kind without cross-resolution', async () => {
+    const h = await startW6Http2Host();
+    const holdA = Promise.withResolvers<void>();
+    const enteredA = Promise.withResolvers<void>();
+    try {
+      const reqA = '3'.padStart(64, 'a');
+      const reqB = '4'.padStart(64, 'b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+
+      const waitA = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqA,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedA.push(result);
+            enteredA.resolve();
+            await holdA.promise;
+          },
+        },
+      ]);
+      const replyA = h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+        requestId: reqA,
+        sandboxId: 'sandbox-held-a',
+        state: 'deleted',
+      });
+      await enteredA.promise;
+
+      const waitB = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedB.push(result);
+          },
+        },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-probe-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-probe-b', state: 'deleted' },
+      });
+      expect(consumedB).toHaveLength(1);
+
+      holdA.resolve();
+      expect(await replyA).toEqual({ status: 204, body: '' });
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-held-a', state: 'deleted' },
+      });
+      expect(consumedA).toHaveLength(1);
+    } finally {
+      holdA.resolve();
+      await h.close();
+    }
+  });
+
+  it('isolates sequential turnover A to B against late A result, changed duplicate, conflicting duplicate and exact result-only group cleanup', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '5'.padStart(64, 'a');
+      const reqB = '6'.padStart(64, 'b');
+      let consumerCallsA = 0;
+      let consumerCallsB = 0;
+
+      // 1. Sequential A: dispatch, poll, settle once, replay exact duplicate (no extra commit), refuse changed duplicate.
+      const effectA = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: reqA,
+        input: { sandboxId: 'sandbox-seq-a' },
+        consumeResult: async () => {
+          consumerCallsA += 1;
+        },
+      });
+      const pollA = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollA.status).toBe(200);
+      expect(JSON.parse(pollA.body)).toMatchObject({ requestId: reqA, sandboxId: 'sandbox-seq-a' });
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectA).toEqual({ sandboxId: 'sandbox-seq-a', state: 'deleted' });
+      expect(consumerCallsA).toBe(1);
+
+      // Exact duplicate ACK without re-consuming.
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(consumerCallsA).toBe(1);
+
+      // Changed duplicate for A is refused with 409.
+      const changedDupA = await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+        requestId: reqA,
+        sandboxId: 'sandbox-seq-a-forged',
+        state: 'deleted',
+      });
+      expect(changedDupA.status).toBe(409);
+
+      // 2. Turnover to B: deliver late A result while B is pending; B must not cross-resolve and settles once on B's own result.
+      let settledB = false;
+      const effectB = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          input: { sandboxId: 'sandbox-seq-b' },
+          consumeResult: async () => {
+            consumerCallsB += 1;
+          },
+        })
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+      const pollB = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollB.status).toBe(200);
+      expect(JSON.parse(pollB.body)).toMatchObject({ requestId: reqB, sandboxId: 'sandbox-seq-b' });
+
+      const lateAWhileBPending = await h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        {
+          requestId: reqA,
+          sandboxId: 'sandbox-seq-a',
+          state: 'deleted',
+        }
+      );
+      expect([204, 400, 409]).toContain(lateAWhileBPending.status);
+      expect(settledB).toBe(false);
+      expect(consumerCallsA).toBe(1);
+      expect(consumerCallsB).toBe(0);
+
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: reqB,
+          sandboxId: 'sandbox-seq-b',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectB).toEqual({ sandboxId: 'sandbox-seq-b', state: 'deleted' });
+      expect(consumerCallsB).toBe(1);
+
+      // 3. Result-only group cleanup: registering a cleanup group and settling one member clears its exact group
+      // so a subsequent distinct expectation can register without collision.
+      const groupDelReq = '7'.padStart(64, 'c');
+      const groupCloseReq = '8'.padStart(64, 'c');
+      const groupWait = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: groupDelReq, originPhysicalEpoch: h.epoch },
+        { kind: 'bridge.close', requestId: groupCloseReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: groupDelReq,
+          sandboxId: 'sandbox-group-c',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await groupWait).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-group-c', state: 'deleted' },
+      });
+
+      const afterCleanupReq = '9'.padStart(64, 'd');
+      const afterCleanupWait = h.dispatch.expectResultOnly([
+        { kind: 'bridge.close', requestId: afterCleanupReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/bridge.close/result', {
+          requestId: afterCleanupReq,
+          bridgeSessionId: 'bridge-after-cleanup',
+          state: 'closed',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await afterCleanupWait).toMatchObject({ kind: 'bridge.close' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation', async () => {
+    const { NanoHostEffectNotEnqueuedError } = await import('./nanohost-session-dispatch.js');
+    const h = await startW6Http2Host();
+    try {
+      // 1. Hold the first-write callback, revoke launch authority before releasing -> zero bytes sent + NanoHostEffectNotEnqueuedError.
+      const revokedBeforeWriteId = '1'.padStart(64, 'e');
+      let launchAuthorized = true;
+      const enteredWrite = Promise.withResolvers<void>();
+      const releaseWrite = Promise.withResolvers<void>();
+      const revokedCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: revokedBeforeWriteId,
+          input: { sandboxId: 'sandbox-revoked-before-write' },
+          beforeDelivery: async () => {
+            enteredWrite.resolve();
+            await releaseWrite.promise;
+            return () => {
+              if (!launchAuthorized) {
+                throw new NanoHostEffectNotEnqueuedError(
+                  'Launch authority revoked before first wire write.'
+                );
+              }
+            };
+          },
+        })
+        .catch((error: unknown) => error);
+      const pollRevoked = h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      await enteredWrite.promise;
+      launchAuthorized = false;
+      releaseWrite.resolve();
+      const preWriteOutcome = await revokedCall;
+      expect(preWriteOutcome).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      const polledRevoked = await pollRevoked;
+      expect([204, 409]).toContain(polledRevoked.status);
+      expect(polledRevoked.body).not.toContain(revokedBeforeWriteId);
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+
+      // 2. Matching authority and deadline sends exactly once and settles cleanly.
+      const validId = '2'.padStart(64, 'e');
+      const validCall = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: validId,
+        input: { sandboxId: 'sandbox-valid-send' },
+        beforeDelivery: () => () => undefined,
+      });
+      const validPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(validPoll.status).toBe(200);
+      expect(JSON.parse(validPoll.body)).toMatchObject({
+        requestId: validId,
+        sandboxId: 'sandbox-valid-send',
+      });
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: validId,
+          sandboxId: 'sandbox-valid-send',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await validCall).toEqual({ sandboxId: 'sandbox-valid-send', state: 'deleted' });
+
+      // 3. Revocation AFTER possible send retains unknown/inspection (never claims not-enqueued).
+      const afterSendId = '3'.padStart(64, 'e');
+      const controller = new AbortController();
+      const afterSendCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: afterSendId,
+          input: { sandboxId: 'sandbox-revoked-after-send' },
+          signal: controller.signal,
+          beforeDelivery: () => () => {
+            controller.signal.throwIfAborted();
+          },
+        })
+        .catch((error: unknown) => error);
+      const afterSendPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(afterSendPoll.status).toBe(200);
+      controller.abort(new Error('Authority revoked after send'));
+      const afterSendOutcome = await afterSendCall;
+      expect(afterSendOutcome).toBeInstanceOf(Error);
+      expect(afterSendOutcome).not.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      expect((afterSendOutcome as Error).message).toContain('outcome requires inspection');
+      // Result-only reconciliation can still receive the actual post-send result without re-sending.
+      const reconciled = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: afterSendId, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          requestId: afterSendId,
+          sandboxId: 'sandbox-revoked-after-send',
+          state: 'deleted',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await reconciled).toMatchObject({
+        kind: 'sandbox.delete',
+        result: { sandboxId: 'sandbox-revoked-after-send', state: 'deleted' },
+      });
+    } finally {
+      await h.close();
     }
   });
 });

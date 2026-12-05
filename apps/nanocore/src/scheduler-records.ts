@@ -67,6 +67,24 @@ import {
   SchedulerCredentialRefSchema,
 } from './storage/control-store-admission-codecs.js';
 
+/** Compares the addressed admission state inside the attempt owner's existing Core transaction. */
+export function transitionClaimedSchedulerAdmission(
+  db: CoreDb,
+  queueEntryId: string,
+  transition: 'claim' | 'requeue'
+): boolean {
+  if (!db.sqlite.inTransaction)
+    throw new Error('Scheduler claim transition requires its Core transaction.');
+  const [prior, next] = transition === 'claim' ? ['queued', 'admitted'] : ['admitted', 'queued'];
+  return (
+    db.sqlite
+      .prepare(
+        'UPDATE scheduler_admission_entries SET status=? WHERE queue_entry_id=? AND status=?'
+      )
+      .run(next, queueEntryId, prior).changes === 1
+  );
+}
+
 /** Explicit retained-storage choice captured with one scheduler admission request. */
 export type SchedulerWorkerStorageChoice =
   | {

@@ -31,6 +31,12 @@
           "lineStart": 683,
           "lineEnd": 683,
           "name": "transfers ownership to an active member without changing either membership revision or removing the former owner"
+        },
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 952,
+          "lineEnd": 952,
+          "name": "S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched"
         }
       ]
     },
@@ -61,6 +67,12 @@
           "lineStart": 55,
           "lineEnd": 55,
           "name": "persists one owner-independent workspace tree without a user storage scope"
+        },
+        {
+          "path": "apps/nanocore/src/storage/workspace-reactivation.test.ts",
+          "lineStart": 1097,
+          "lineEnd": 1097,
+          "name": "S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture"
         }
       ]
     },
@@ -211,6 +223,12 @@
           "lineStart": 596,
           "lineEnd": 596,
           "name": "removes and leaves equal memberships with owner and revision safeguards"
+        },
+        {
+          "path": "apps/nanocore/src/workspace-sharing.test.ts",
+          "lineStart": 952,
+          "lineEnd": 952,
+          "name": "S4P W8 — arbitrates registration, restored member remap and owner transfer on exact Workspace revision while keeping sibling Workspace untouched"
         }
       ]
     },
@@ -267,6 +285,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/storage/work-observations.test.ts",
+          "lineStart": 1697,
+          "lineEnd": 1697,
+          "name": "S4P W4 — interleaves private observation append and terminal publication across two Threads and preserves required features, cutoff, revisions, event count and unaffected sibling across reopen"
+        },
+        {
           "path": "apps/nanocore/src/storage/control-store-terminal.test.ts",
           "lineStart": 751,
           "lineEnd": 751,
@@ -302,6 +326,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/storage/policy-bridge-entry.test.ts",
+          "lineStart": 1198,
+          "lineEnd": 1198,
+          "name": "S4P W4 — drives Login activate and remove with matching proof, same-family replay, changed affinity/revision and foreign scope refusal, exact departure time, unchanged sibling and zero material resolutions"
+        },
         {
           "path": "apps/nanocore/src/lib/store-native-products.test.ts",
           "lineStart": 164,
@@ -453,6 +483,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/storage/server-work-call.test.ts",
+          "lineStart": 309,
+          "lineEnd": 309,
+          "name": "S4P W8 — enforces single server contact CAS, inspect-original replay on duplicate contact, and prevents receipt recording from granting another contact while keeping sibling calls untouched"
+        },
+        {
           "path": "apps/nanocore/src/storage/kernel-server-work-receipts.test.ts",
           "lineStart": 24,
           "lineEnd": 24,
@@ -482,6 +518,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/scheduler-records.test.ts",
+          "lineStart": 1905,
+          "lineEnd": 1905,
+          "name": "S4P W5 — arbitrates cancel vs claim and requeue vs later pass with a single transition, typed loser and no partial journal"
+        },
         {
           "path": "apps/nanocore/src/scheduler-records.test.ts",
           "lineStart": 363,
@@ -556,14 +598,14 @@
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1266,
-          "lineEnd": 1266,
+          "lineStart": 1318,
+          "lineEnd": 1318,
           "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
         },
         {
           "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1805,
-          "lineEnd": 1805,
+          "lineStart": 1857,
+          "lineEnd": 1857,
           "name": "collects a cold conversation checkpoint only with its exact original admission Audit"
         },
         {
@@ -716,6 +758,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
+          "lineStart": 5139,
+          "lineEnd": 5139,
+          "name": "S4P W5 — isolates slot turnover A to B across reused provider address, stale drain/restore, env-check, Harness result and foreign storage participant"
+        },
         {
           "path": "apps/nanocore/src/runtime/nanohost-harness-records.test.ts",
           "lineStart": 1906,
@@ -1075,6 +1123,12 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/command-request-records.test.ts",
+          "lineStart": 741,
+          "lineEnd": 741,
+          "name": "S4P W8 — replays a born-terminal receipt while another admission runs, expires a different scoped key and preserves permanent joins"
+        },
+        {
+          "path": "apps/nanocore/src/storage/command-request-records.test.ts",
           "lineStart": 551,
           "lineEnd": 551,
           "name": "reads retained v1 and the owned receipt without a repair write"
@@ -1389,6 +1443,12 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/recurring-records.test.ts",
+          "lineStart": 412,
+          "lineEnd": 412,
+          "name": "S4P W8 — exercises recurring schedules, occurrences and expired ranges through original owners while leaving an adjacent Workspace untouched"
+        },
+        {
+          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
           "lineStart": 193,
           "lineEnd": 193,
           "name": "round-trips a complete fixed-interval schedule with its exact authored identity"
@@ -1487,8 +1547,8 @@
           "kind": "wire-schema",
           "symbol": "physicalEpoch: z.string().regex",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 815,
-          "lineEnd": 815
+          "lineStart": 816,
+          "lineEnd": 816
         }
       ],
       "tests": [
@@ -1523,6 +1583,12 @@
       ],
       "tests": [
         {
+          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
+          "lineStart": 5006,
+          "lineEnd": 5006,
+          "name": "enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation"
+        },
+        {
           "path": "apps/nanocore/src/runtime/nanohost-effect-first-carriage.test.ts",
           "lineStart": 354,
           "lineEnd": 354,
@@ -1552,6 +1618,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/nanohost-session-dispatch.test.ts",
+          "lineStart": 4736,
+          "lineEnd": 4736,
+          "name": "registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result"
+        },
         {
           "path": "apps/nanocore/src/runtime/nanohost-credential-effect-identity.test.ts",
           "lineStart": 10,
@@ -1697,11 +1769,17 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 836,
-          "lineEnd": 836
+          "lineStart": 837,
+          "lineEnd": 837
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 609,
+          "lineEnd": 609,
+          "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
+        },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
           "lineStart": 139,
@@ -1739,6 +1817,12 @@
         }
       ],
       "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 5041,
+          "lineEnd": 5041,
+          "name": "S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold"
+        },
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",

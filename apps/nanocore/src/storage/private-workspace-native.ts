@@ -13,11 +13,13 @@ import {
 /** Applies exactly one original Core stage inside the existing savepoint and covering FULL commit. */
 export function applyControlPrivateWorkspaceInDb(
   core: CoreDb,
-  raw: ControlPrivateWorkspaceInput
+  raw: ControlPrivateWorkspaceInput,
+  setPersonalWorkspaceId: (core: CoreDb, userId: string, workspaceId: string) => void
 ): string | null {
   assertControlProductWriter(core.sqlite);
   const input = ControlPrivateWorkspaceInputSchema.parse(raw);
-  if (input.action === 'reserve') return reservePersonalWorkspaceInDb(core, input.userId);
+  if (input.action === 'reserve')
+    return reservePersonalWorkspaceInDb(core, input.userId, setPersonalWorkspaceId);
   if (input.action === 'bind')
     bindPersonalWorkspaceInDb(
       core,

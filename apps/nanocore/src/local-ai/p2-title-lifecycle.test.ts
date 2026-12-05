@@ -20,12 +20,6 @@ import {
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import {
-  abortTitleOracleThreadUpdates,
-  closeTitleOracleWorkspace,
-  deleteTitleOracleThread,
-  openTitleOracleWorkspace,
-} from '../storage/p2-title-oracle-db.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
@@ -39,6 +33,12 @@ import {
   type TitleInstallation,
   titleCalls,
 } from '../test-support/p2-oracle-fixture.js';
+import {
+  abortTitleOracleThreadUpdates,
+  closeTitleOracleWorkspace,
+  deleteTitleOracleThread,
+  openTitleOracleWorkspace,
+} from '../test-support/p2-title-oracle-db.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
 
 const open: TitleInstallation[] = [];

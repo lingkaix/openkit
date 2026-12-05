@@ -9,6 +9,10 @@ import { assertControlProductWriter } from './control-store-products.js';
 import { bindCoreSqlite, type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
 import { coreDbPath, workspaceDbPath } from './fs-layout.js';
 import {
+  readWorkspaceMoveRecord,
+  writeWorkspaceMoveMarkerRevision,
+} from './workspace-file-records.js';
+import {
   type ControlRecoverySourceReactivationInput,
   ControlRecoverySourceReactivationInputSchema,
 } from './workspace-reactivation-codecs.js';
@@ -27,14 +31,9 @@ export function readWorkspaceReactivationSource(dataRoot: string, workspaceId: s
   if (!stat?.isFile() || stat.size === 0) refuseRecovery('workspace-unavailable');
   const db = openWorkspaceReadDb(dataRoot, workspaceId);
   try {
-    const row = db.sqlite
-      .prepare('SELECT revision, record_json FROM control_workspaces WHERE id=?')
-      .get(workspaceId) as { revision: number; record_json: string } | undefined;
-    if (!row) refuseRecovery('workspace-unavailable');
-    const record = JSON.parse(row.record_json) as {
-      movedOut?: { backupId: string; manifestDigest: string };
-    };
-    return { revision: row.revision, movedOut: record.movedOut };
+    const current = readWorkspaceMoveRecord(db.sqlite, workspaceId);
+    if (!current) refuseRecovery('workspace-unavailable');
+    return { revision: current.revision, movedOut: current.movedOut };
   } finally {
     db.sqlite.close();
   }
@@ -53,13 +52,19 @@ function selected(core: CoreDb, input: ControlRecoverySourceReactivationInput): 
   return owned;
 }
 
-/** Keeps the original stale-revision and wrong-capture refusal order at the actual Workspace effect. */
-function assertMovedOut(
+/** Requires the original MOVE marker and its first published revision before undoing it. */
+export function requireOriginalWorkspaceMoveMarker(
   current: ReturnType<typeof readWorkspaceReactivationSource>,
-  input: ControlRecoverySourceReactivationInput
+  expectedRevision: number,
+  owned: RecoveryExecution
 ): void {
-  if (current.revision !== input.expectedRevision) refuseRecovery('request-conflict');
-  if (current.movedOut?.backupId !== input.backupId) refuseRecovery('recovery-required');
+  if (current.revision !== expectedRevision) refuseRecovery('request-conflict');
+  if (
+    current.revision !== owned.proof.manifest.capturedRevision + 1 ||
+    current.movedOut?.backupId !== owned.backup_id ||
+    current.movedOut.manifestDigest !== owned.proof.capture.manifestDigest
+  )
+    refuseRecovery('recovery-required');
 }
 
 /** Applies one original stage in its own native savepoint and covering FULL commit, never across databases. */
@@ -74,25 +79,17 @@ export function applyControlRecoverySourceReactivation(
     if (db.scope !== 'workspace' || db.workspaceId !== input.workspaceId)
       throw new ControlProductPreconditionError();
     const reader = openControlStoreProductReadHandle(coreDbPath(db.dataRoot), { kind: 'server' });
+    let owned: RecoveryExecution;
     try {
-      if (selected(bindCoreSqlite(reader.sqlite, db.dataRoot), input).state !== 'abandoned')
-        refuseRecovery('recovery-required');
+      owned = selected(bindCoreSqlite(reader.sqlite, db.dataRoot), input);
+      if (owned.state !== 'abandoned') refuseRecovery('recovery-required');
     } finally {
       reader.close();
     }
-    const row = db.sqlite
-      .prepare('SELECT revision, record_json FROM control_workspaces WHERE id=?')
-      .get(input.workspaceId) as { revision: number; record_json: string } | undefined;
-    if (!row) refuseRecovery('workspace-unavailable');
-    const record = JSON.parse(row.record_json) as {
-      movedOut?: { backupId: string; manifestDigest: string };
-    };
-    assertMovedOut({ revision: row.revision, movedOut: record.movedOut }, input);
-    db.sqlite
-      .prepare(
-        "UPDATE control_workspaces SET revision=revision+1, record_json=json_remove(record_json, '$.movedOut') WHERE id=?"
-      )
-      .run(input.workspaceId);
+    const current = readWorkspaceMoveRecord(db.sqlite, input.workspaceId);
+    if (!current) refuseRecovery('workspace-unavailable');
+    requireOriginalWorkspaceMoveMarker(current, input.expectedRevision, owned);
+    writeWorkspaceMoveMarkerRevision(db.sqlite, input.workspaceId, input.expectedRevision, null);
     recordWorkspaceAuditEvent({
       workspaceDb: db,
       workspaceId: input.workspaceId,
@@ -107,7 +104,7 @@ export function applyControlRecoverySourceReactivation(
   const owned = selected(db, input);
   const current = readWorkspaceReactivationSource(db.dataRoot, input.workspaceId);
   if (input.stage === 'revoke') {
-    assertMovedOut(current, input);
+    requireOriginalWorkspaceMoveMarker(current, input.expectedRevision, owned);
     // A fresh explicit retry still revokes and increments, even when the earlier revocation committed.
     // This original finished->abandoned update must not use the first-terminal end helper.
     revokeRecoveryExecution(db, owned);
@@ -115,6 +112,7 @@ export function applyControlRecoverySourceReactivation(
   }
   if (
     owned.state !== 'abandoned' ||
+    input.expectedRevision !== owned.proof.manifest.capturedRevision + 1 ||
     current.movedOut ||
     current.revision !== input.expectedRevision + 1
   )

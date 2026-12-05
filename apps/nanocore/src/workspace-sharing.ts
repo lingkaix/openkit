@@ -861,6 +861,43 @@ export function recoverDeletedWorkspaceRegistry(input: {
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
+/** Seeds the exact first owner registry row after the caller proves its authority. */
+export function insertInitialWorkspaceRegistry(
+  core: CoreDb,
+  workspaceId: string,
+  ownerUserId: string,
+  now: string
+): void {
+  requireOuterTransaction(core);
+  core.sqlite
+    .prepare(
+      `INSERT INTO workspace_registry (workspace_id,owner_user_id,status,revision,created_at,updated_at)
+       VALUES (?,?,'active',1,?,?)
+       ON CONFLICT(workspace_id) DO NOTHING`
+    )
+    .run(workspaceId, ownerUserId, now, now);
+}
+
+/** Seeds initial membership on the original Core transaction without reviving an existing row. */
+export function insertInitialWorkspaceMember(
+  core: CoreDb,
+  workspaceId: string,
+  userId: string,
+  now: string,
+  source: 'owner' | 'move'
+): void {
+  requireOuterTransaction(core);
+  const existing = source === 'owner' ? 'ON CONFLICT(workspace_id,user_id) DO NOTHING' : '';
+  core.sqlite
+    .prepare(
+      `INSERT INTO workspace_members (
+        workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at
+      ) VALUES (?,?,'active',NULL,?,NULL,1,?,?)
+      ${existing}`
+    )
+    .run(workspaceId, userId, now, now, now);
+}
+
 /** Reads one Workspace registry row in any current lifecycle state. */
 export function getWorkspaceRegistryLifecycleFact(
   coreDb: CoreDb,
@@ -1178,6 +1215,14 @@ export function resolveWorkspaceMembershipRelation(
     return null;
   }
   return row.owner_user_id === userId ? 'owner' : 'member';
+}
+
+/** Lists registered Workspace IDs across all lifecycle states for physical writer admission. */
+export function listRegisteredWorkspaceIds(coreDb: CoreDb): string[] {
+  const rows = coreDb.sqlite
+    .prepare('SELECT workspace_id FROM workspace_registry ORDER BY workspace_id')
+    .all() as Array<{ workspace_id: string }>;
+  return rows.map((row) => row.workspace_id);
 }
 
 /**

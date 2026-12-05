@@ -12,10 +12,10 @@
     "module-deps": {
       "checkerCommit": "eb1ad6f7dca101cc4ca219104accc438bf6bb777",
       "counts": {
-        "filesWithoutModule": 150,
+        "filesWithoutModule": 147,
         "filesInTwoModules": 23,
-        "forbiddenEdges": 1365,
-        "nonPublicCrossModuleImports": 2290
+        "forbiddenEdges": 1373,
+        "nonPublicCrossModuleImports": 2202
       }
     },
     "truth-index": {

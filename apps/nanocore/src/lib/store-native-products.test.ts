@@ -1572,4 +1572,28 @@ describe('FsStore borrowed native owner binding', () => {
       db.sqlite.close();
     }
   });
+
+  it('S4P W8 — refuses staged workspace snapshot import against an existing live Workspace root without mutating live bytes', async () => {
+    const f = await workspaceFixture();
+    const liveWorkspace = f.store.getWorkspace(f.workspace.id);
+    const liveThreadBefore = f.store.getThread(f.workspace.id, f.thread.id);
+    const liveTurnBefore = f.store.getTurn(f.workspace.id, f.thread.id, f.turn.id);
+
+    await expect(
+      f.store.importWorkspaceSnapshot({
+        workspace: { ...liveWorkspace, name: 'Overwritten by staged import' },
+        threads: [],
+        turns: [],
+        knowledge: [],
+        itemRevisions: [],
+        artifacts: [],
+        agentSessions: [],
+        turnEvents: [],
+      })
+    ).rejects.toThrow();
+
+    expect(f.store.getWorkspace(f.workspace.id)).toEqual(liveWorkspace);
+    expect(f.store.getThread(f.workspace.id, f.thread.id)).toEqual(liveThreadBefore);
+    expect(f.store.getTurn(f.workspace.id, f.thread.id, f.turn.id)).toEqual(liveTurnBefore);
+  });
 });

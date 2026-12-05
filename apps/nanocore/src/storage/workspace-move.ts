@@ -34,7 +34,10 @@ import {
 } from './workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './workspace-file-records.js';
 import type { ControlRecoverySourceReactivationInput } from './workspace-reactivation-codecs.js';
-import { readWorkspaceReactivationSource } from './workspace-reactivation-native.js';
+import {
+  readWorkspaceReactivationSource,
+  requireOriginalWorkspaceMoveMarker,
+} from './workspace-reactivation-native.js';
 import type {
   WorkspaceRecoveryCliArgs,
   WorkspaceRecoveryCliReport,
@@ -355,10 +358,7 @@ export async function reactivateWorkspace(
       !current.movedOut &&
       current.revision === owned.proof.manifest.capturedRevision + 2 &&
       input.expectedRevision === current.revision - 1;
-    if (!replay) {
-      if (current.revision !== input.expectedRevision) refuseRecovery('request-conflict');
-      if (current.movedOut?.backupId !== input.backupId) refuseRecovery('recovery-required');
-    }
+    if (!replay) requireOriginalWorkspaceMoveMarker(current, input.expectedRevision, owned);
     const client = getControlStoreWorkerClient();
     const dataRoot = resolve(core.dataRoot);
     const scope = nativeProductScope(dataRoot, { kind: 'server' });
@@ -550,7 +550,13 @@ function sourceCaptureOwner(
     input.workspaceId,
     captureId
   );
-  const call = bindWorkspaceCaptureNativeOwner(policy.coreDb, input.workspaceId, captureId, freeze);
+  const call = bindWorkspaceCaptureNativeOwner(
+    policy.coreDb,
+    input.workspaceId,
+    captureId,
+    freeze,
+    policy.currentAuthority
+  );
   let proof = readRecoveryExecution(policy.coreDb, captureId);
   const current = () => {
     policy.currentAuthority();

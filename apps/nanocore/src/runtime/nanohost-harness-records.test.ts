@@ -5135,4 +5135,357 @@ describe('ORACLE S5 Harness consumption authority', () => {
       db.sqlite.close();
     }
   });
+
+  it('S4P W5 — isolates slot turnover A to B across reused provider address, stale drain/restore, env-check, Harness result and foreign storage participant', async () => {
+    const {
+      activateWorkerStorageAttachment,
+      admitWorkerStorageContributor,
+      createAndReserveWorkerStorageAttachment,
+      getWorkerStorageBinding,
+      releaseWorkerStorageAttachment,
+      reserveWorkerStorageAttachment,
+    } = await import('./worker-storage-bindings.js');
+    const { createSchedulerExecutionAttempt, requireSchedulerExecutionAttempt } = await import(
+      './execution-attempt-records.js'
+    );
+    const { ensureLocalUser } = await import('../test-support/local-user.js');
+    const { openWorkspaceDb } = await import('../storage/db.js');
+    const { applyScopedMigrations } = await import('../storage/migrate.js');
+
+    const db = await openOpeningBindingDb('openkit-s4p-w5-turnover-');
+    try {
+      const ownerUserId = ensureLocalUser(db);
+      const workspaceId = testEntityId('ws', 'workspace-1');
+      const wsDb = openWorkspaceDb(db.dataRoot, workspaceId);
+      applyScopedMigrations(wsDb);
+      wsDb.sqlite.close();
+      recordWorkspaceOwnerMembership({ coreDb: db, workspaceId, ownerUserId });
+
+      // Run A on slot 1: open session, capture A's operation identity, then retire A's Sandbox.
+      await queueNanoHostHarnessOperation(db, {
+        body: sessionOpenBody(),
+        harnessInstanceId: 'harness-1',
+        operation: 'session.open',
+        timestamp: now,
+      });
+      const commandA = (await dispatchNanoHostHarnessOperation(db, {
+        sandboxIntegrationBindingRef: 'integration-binding-1',
+      }))!;
+      const resultA = {
+        schemaVersion: 2 as const,
+        harnessInstanceId: commandA.harnessInstanceId,
+        operationId: commandA.operationId,
+        sequence: commandA.sequence,
+        disposition: 'succeeded' as const,
+        body: {
+          state: 'open' as const,
+          nativeHandleState: 'pending' as const,
+          nativeHandleDigest: null,
+          maxActiveTurns: 1,
+        },
+      };
+      expect(
+        await settleNanoHostHarnessOperation(db, {
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          result: resultA,
+          timestamp: now,
+        })
+      ).toBe('settled');
+
+      // Attach storage binding under A (generation 1), then release it cleanly before B reuses the slot.
+      const { currentAdmittedTestNanoHostOwner } = await import(
+        '../test-support/admitted-nanohost.js'
+      );
+      const nativeOwner = currentAdmittedTestNanoHostOwner(db)!;
+      const targetRead = nativeOwner.readRuntimeTarget('nanohost-a1');
+      if (targetRead.state !== 'ready' || !targetRead.value) {
+        throw new Error('Fixture target nanohost-a1 is unavailable.');
+      }
+      const turnA = testEntityId('tu', 's4p-w5-turn-a');
+      const entryA = createSchedulerAdmissionEntry(db, {
+        backendId: 'nanohost',
+        queueEntryId: 'queue_s4p_w5_a',
+        requestedAgentId: 'agent-codex',
+        threadId: testEntityId('th', 'thread-1'),
+        triggerActor: { kind: 'user', id: ownerUserId },
+        turnId: turnA,
+        inputRef: schedulerFixtureInput(workspaceId, turnA, 'Slot A'),
+        workspaceId,
+      });
+      const attemptA = createSchedulerExecutionAttempt(db, {
+        entry: entryA,
+        preparationInput: { admission: entryA },
+      });
+      const ownerA = {
+        attemptId: attemptA.attemptId,
+        target: targetRead.value,
+        read: nativeOwner.read,
+        write: nativeOwner.writeStorageAttachment,
+        authorizeContributor: () => true,
+        isCurrentAttempt: () =>
+          requireSchedulerExecutionAttempt(db, attemptA.attemptId).phase === 'open',
+      };
+      const layout = {
+        family: 'hf_publicFixture',
+        gid: 1000,
+        platform: { architecture: 'amd64' as const, os: 'linux' as const },
+        targets: [{ target: '/workspace' }, { target: '/sandbox' }],
+        uid: 1000,
+        version: '1',
+        workingDirectory: '/tmp/openkit-bootstrap',
+      };
+      const storageA = await createAndReserveWorkerStorageAttachment(
+        db,
+        {
+          agentSessionId: testEntityId('as', 'agent-session-1'),
+          authorizeContributor: () => true,
+          deploymentId: targetRead.value.deploymentId,
+          layout,
+          now,
+          purpose: 'work',
+          responsibleUserId: ownerUserId,
+          runtimeTargetId: targetRead.value.targetId,
+          threadId: testEntityId('th', 'thread-1'),
+          workspaceId,
+        },
+        ownerA
+      );
+      await activateWorkerStorageAttachment(
+        db,
+        {
+          attachmentGeneration: storageA.attachmentGeneration,
+          expectedRevision: storageA.revision,
+          sandboxBindingRef: 'sandbox-binding-1',
+          storageRef: storageA.storageRef,
+          targets: storageA.targets.map((target) => ({ ...target, initialized: true })),
+        },
+        ownerA
+      );
+      const releasedA = await releaseWorkerStorageAttachment(
+        db,
+        {
+          attachmentGeneration: storageA.attachmentGeneration,
+          cleanupProved: true,
+          expectedRevision: storageA.revision + 1,
+          sandboxBindingRef: 'sandbox-binding-1',
+          storageRef: storageA.storageRef,
+        },
+        nativeOwner.releaseIdleSandboxStorage
+      );
+      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(db), 'harness-1');
+
+      // Turnover to B: reuse the exact provider integration address ('integration-binding-1')
+      // with a new incarnation ('sandbox-runtime-2' / 'harness-2'), new session binding, and storage generation 2.
+      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(db), {
+        maxActiveTurns: 1,
+        adapterId: 'codex',
+        adapterVersion: '0.153.4',
+        harnessBindingRef: 'harness-binding-2',
+        harnessCompatibilityKey: 'd'.repeat(64),
+        harnessInstanceId: 'harness-2',
+        imageDigest: `sha256:${'f'.repeat(64)}`,
+        originPhysicalEpoch: physicalEpoch,
+        sandboxBindingRef: 'sandbox-binding-2',
+        sandboxCompatibilityKey: 'a'.repeat(64),
+        sandboxIntegrationBindingRef: 'integration-binding-1',
+        sandboxRuntimeId: 'sandbox-runtime-2',
+        runtimeTargetId: 'nanohost-a1',
+        timestamp: now,
+      });
+      const sessionB = testEntityId('as', 'agent-session-2');
+      const threadB = testEntityId('th', 'thread-2');
+      await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(db), {
+        agentSessionCompatibilityKey: 'b'.repeat(64),
+        agentSessionId: sessionB,
+        agentSessionRuntimeBindingId: 'agent-session-binding-2',
+        effectiveSetupGeneration: 2,
+        harnessInstanceId: 'harness-2',
+        threadId: threadB,
+        timestamp: now,
+        workspaceId,
+      });
+      const storageB = await reserveWorkerStorageAttachment(
+        db,
+        {
+          agentSessionId: sessionB,
+          authorizeContributor: () => true,
+          expectedRevision: releasedA.revision,
+          layout,
+          now,
+          purpose: 'work',
+          responsibleUserId: ownerUserId,
+          runtimeTargetId: targetRead.value.targetId,
+          storageRef: storageA.storageRef,
+          threadId: threadB,
+          workspaceId,
+        },
+        ownerA
+      );
+      await activateWorkerStorageAttachment(
+        db,
+        {
+          attachmentGeneration: storageB.attachmentGeneration,
+          expectedRevision: storageB.revision,
+          sandboxBindingRef: 'sandbox-binding-2',
+          storageRef: storageB.storageRef,
+          targets: storageB.targets.map((target) => ({ ...target, initialized: true })),
+        },
+        ownerA
+      );
+      const openBodyB = {
+        ...sessionOpenBody(),
+        agentSessionId: sessionB,
+        agentSessionRuntimeBindingId: 'agent-session-binding-2',
+        effectiveSetupGeneration: 2,
+        threadId: threadB,
+        workspaceId,
+      };
+      await queueNanoHostHarnessOperation(db, {
+        body: openBodyB,
+        harnessInstanceId: 'harness-2',
+        operation: 'session.open',
+        timestamp: now,
+      });
+      const commandB = (await dispatchNanoHostHarnessOperation(db, {
+        sandboxIntegrationBindingRef: 'integration-binding-1',
+      }))!;
+      expect(commandB.harnessInstanceId).toBe('harness-2');
+
+      const snapshotB = () =>
+        readAdmittedTestNanoHost(db, (sqlite) => ({
+          sandboxes: sqlite
+            .prepare('SELECT * FROM sandbox_runtime_records ORDER BY sandbox_runtime_id')
+            .all(),
+          harnesses: sqlite
+            .prepare('SELECT * FROM harness_instance_records ORDER BY harness_instance_id')
+            .all(),
+          bindings: sqlite
+            .prepare(
+              'SELECT * FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id'
+            )
+            .all(),
+          storage: getWorkerStorageBinding({ sqlite }, { storageRef: storageB.storageRef }),
+        }));
+      const beforeStale = snapshotB();
+
+      // 1. Stale drain/restore targeting A's retired Sandbox and Harness must refuse without touching B.
+      await expect(
+        drainNanoHostSandboxAdmission(await fixtureHarnessWriter(db), {
+          reason: 'stale-drain-a',
+          sandboxRuntimeId: 'sandbox-runtime-1',
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+      await expect(
+        drainNanoHostHarnessAdmission(await fixtureHarnessWriter(db), {
+          harnessInstanceId: 'harness-1',
+          reason: 'stale-drain-a',
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+      await expect(
+        nativeOwner.harnessLifecycle({
+          kind: 'sandbox.restore-admission',
+          sandboxRuntimeId: 'sandbox-runtime-1',
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+
+      // 2. Stale environment-check update targeting A's removed binding or wrong generation must refuse.
+      await expect(
+        nativeOwner.harnessLifecycle({
+          kind: 'session-binding.append-check-version',
+          agentSessionRuntimeBindingId: 'agent-session-binding-1',
+          checkVersion: 'chk_stale_a',
+          expectedVersionCount: 0,
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+      await expect(
+        nativeOwner.harnessLifecycle({
+          kind: 'session-binding.append-check-version',
+          agentSessionRuntimeBindingId: 'agent-session-binding-2',
+          checkVersion: 'chk_wrong_gen',
+          expectedVersionCount: 99,
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+
+      // 3. Stale Harness result from A on the reused integration address must refuse without touching B.
+      await expect(
+        settleNanoHostHarnessOperation(db, {
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          result: resultA,
+          timestamp: now,
+        })
+      ).rejects.toThrow();
+
+      // 4. Stale / foreign storage participant and stale release callback from A at the writer boundary must refuse.
+      await expect(
+        releaseWorkerStorageAttachment(
+          db,
+          {
+            attachmentGeneration: storageA.attachmentGeneration,
+            cleanupProved: true,
+            expectedRevision: storageB.revision + 1,
+            sandboxBindingRef: 'sandbox-binding-1',
+            storageRef: storageB.storageRef,
+          },
+          nativeOwner.releaseIdleSandboxStorage
+        )
+      ).rejects.toThrow();
+      await expect(
+        admitWorkerStorageContributor(
+          db,
+          {
+            authorizeContributor: () => true,
+            expectedRevision: storageA.revision,
+            layout,
+            purpose: 'work',
+            responsibleUserId: ownerUserId,
+            storageRef: storageB.storageRef,
+            threadId: testEntityId('th', 'foreign-thread'),
+            workspaceId,
+          },
+          ownerA
+        )
+      ).rejects.toThrow();
+
+      // B's occupancy, bytes, binding, lease and decision remain bit-for-bit unchanged.
+      expect(snapshotB()).toEqual(beforeStale);
+
+      // Matching result for B settles exactly once; exact replay returns 'replayed'.
+      const resultB = {
+        schemaVersion: 2 as const,
+        harnessInstanceId: commandB.harnessInstanceId,
+        operationId: commandB.operationId,
+        sequence: commandB.sequence,
+        disposition: 'succeeded' as const,
+        body: {
+          state: 'open' as const,
+          nativeHandleState: 'pending' as const,
+          nativeHandleDigest: null,
+          maxActiveTurns: 1,
+        },
+      };
+      expect(
+        await settleNanoHostHarnessOperation(db, {
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          result: resultB,
+          timestamp: now,
+        })
+      ).toBe('settled');
+      const afterSettleB = snapshotB();
+      expect(
+        await settleNanoHostHarnessOperation(db, {
+          sandboxIntegrationBindingRef: 'integration-binding-1',
+          result: resultB,
+          timestamp: now,
+        })
+      ).toBe('replayed');
+      expect(snapshotB()).toEqual(afterSettleB);
+    } finally {
+      db.sqlite.close();
+    }
+  });
 });

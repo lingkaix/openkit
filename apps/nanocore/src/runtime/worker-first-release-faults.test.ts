@@ -5038,6 +5038,166 @@ it.each(undeliveredRecoveryCuts.slice(1))(
   60_000
 );
 
+it('S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold', async () => {
+  // Part 1: stock S3 Create wire fixture — empty poll 204, dropped reply lookup, stale generation 409,
+  // changed immutable input 409, consumption before ACK, and idempotent re-ACK after GC interruption.
+  const f = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+  });
+  try {
+    expect(await f.post(s3Paths.receiptsPoll, { schemaVersion: 1, retained: [] })).toEqual({
+      status: 204,
+      body: '',
+    });
+
+    const command = await s3PollCreate(f.post);
+    expect(command.requestId).toMatch(/^[0-9a-f]{64}$/);
+    const created = s3CreatedOutcome(command);
+
+    // Drop live reply and reconnect on G2 with the same Epoch and receipt store.
+    await f.connectFreshEpoch(DIGEST);
+    const drained = await s3DrainReceipts(f.post, [
+      { requestId: command.requestId, attemptId: command.leaseId },
+    ]);
+    expect(drained.queries).toContain(command.requestId);
+    expect(drained.ackRequestIds).not.toContain(command.requestId);
+
+    // Stale readiness generation is refused (409).
+    const validRecord = s3Record(command, s3Host(f, DIGEST), created.outcome);
+    const staleGen = await f.post(
+      s3Paths.receiptsReport,
+      s3Report(
+        {
+          storeInstanceId: S3_STORE_ID,
+          currentPhysicalEpoch: DIGEST,
+          lastReadinessGeneration: 1,
+        },
+        [{ requestId: command.requestId, status: 'settled', record: validRecord }]
+      )
+    );
+    expect(staleGen.status).toBe(409);
+
+    // Changed immutable input on receipts/report is refused (409) without re-issuing Create.
+    const forgedRecord = {
+      ...validRecord,
+      sandboxId: 'sbx_forged_s4p_w7',
+      outcome: { kind: 'created', outcomeDigest: 'f'.repeat(64) },
+    };
+    const forgedReport = await f.post(
+      s3Paths.receiptsReport,
+      s3Report(
+        {
+          storeInstanceId: S3_STORE_ID,
+          currentPhysicalEpoch: DIGEST,
+          lastReadinessGeneration: f.connectionGeneration(),
+        },
+        [{ requestId: command.requestId, status: 'settled', record: forgedRecord }]
+      )
+    );
+    expect(forgedReport.status).toBe(409);
+    await s3ExpectNoCreate(f.post);
+
+    // Valid settled report settles locally (204); ACK is withheld until Turn closeout completes.
+    expect(
+      await f.post(
+        s3Paths.receiptsReport,
+        s3Report(
+          {
+            storeInstanceId: S3_STORE_ID,
+            currentPhysicalEpoch: DIGEST,
+            lastReadinessGeneration: f.connectionGeneration(),
+          },
+          [{ requestId: command.requestId, status: 'settled', record: validRecord }]
+        )
+      )
+    ).toEqual({ status: 204, body: '' });
+    const beforeClose = await s3DrainReceipts(f.post, [
+      { requestId: command.requestId, attemptId: command.leaseId },
+    ]);
+    expect(beforeClose.ackRequestIds).not.toContain(command.requestId);
+
+    // After Turn closeout, zero duplicate sandbox.create commands were emitted.
+    await s3CompleteTurn(f);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+  } finally {
+    await s3Close(f);
+  }
+
+  // Part 2: consumption + closeout before ACK and idempotent re-ACK across GC interruption.
+  const fAck = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+  });
+  let coldAck: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  try {
+    const command = await s3PollCreate(fAck.post);
+    const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+    // Before consumption and closeout, ACK is withheld.
+    expect((await s3DrainReceipts(fAck.post, retained)).ackRequestIds).not.toContain(
+      command.requestId
+    );
+    coldAck = await s3CompleteFailedCreate(fAck, command);
+    expect(
+      onNative(coldAck.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+    ).toBe('cleaned');
+    expect((await s3DrainReceipts(coldAck.post, retained)).ackRequestIds).toEqual([
+      command.requestId,
+    ]);
+    // Lost ACK / interrupted GC: re-advertising Q repeats the exact ACK idempotently.
+    expect((await s3DrainReceipts(coldAck.post, retained)).ackRequestIds).toEqual([
+      command.requestId,
+    ]);
+  } finally {
+    await coldAck?.close();
+    await s3Close(fAck);
+  }
+
+  // Part 2: Option A repeated-Boot hold keeps pre-grant reservation fenced without releasing until S5.
+  const { f: heldFixture, releaseParked } = await s3StartAtPreGrantCut('C1b', onTestFinished);
+  let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  try {
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const storageRef = (
+      onNative(heldFixture.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT storage_ref AS storageRef FROM worker_storage_bindings LIMIT 1')
+          .get()
+      ) as { storageRef: string }
+    ).storageRef;
+    cold1 = await s3ColdCore(heldFixture);
+    await cold1.boot();
+    expect(await cold1.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+    await cold1.maintenance();
+    await cold1.maintenance();
+    await s3ExpectNoCreate(cold1.post);
+    const held = s3PeekDurable(cold1.db.dataRoot, attemptId, storageRef);
+    expect(held.attempt).toMatchObject({ phase: 'closing', disposition: 'accepted' });
+    expect(held.attempt.fenceRef).not.toBeNull();
+    expect(held.backendState).not.toBe('cleaned');
+    expect(held.volumeState).toBe('reserved');
+    expect(held.workspaceReleased).toBe(false);
+    await cold1.close();
+    cold1 = undefined;
+
+    cold2 = await s3ColdCore(heldFixture);
+    await cold2.boot();
+    expect(await cold2.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+    await cold2.maintenance();
+    await cold2.maintenance();
+    await s3ExpectNoCreate(cold2.post);
+    expect(s3PeekDurable(cold2.db.dataRoot, attemptId, storageRef)).toEqual(held);
+  } finally {
+    releaseParked();
+    await cold1?.close();
+    await cold2?.close();
+    await s3Close(heldFixture);
+  }
+}, 120_000);
+
 it('dispatches the same running Turn after exact release', async () => {
   const marker = Buffer.from('retained predecessor work');
   let mountMarkers: ((request: NanoHostSessionEffectRequest) => Buffer | undefined) | undefined;

@@ -891,6 +891,68 @@ describe('E7 actual Administration entry classification', () => {
       }
     }
   );
+
+  it('S4P W4 — reruns S1 HP19 Boot sweep on an orphaned private Administration Turn, preserves sibling Thread, and accepts a fresh request on the same Administration Thread', async () => {
+    const { recoverWorkspaceAssistantTurns } = await import('../mode-entry-routes.js');
+    const f = await fixture();
+    const siblingThread = await f.store.createThread(
+      f.workspaceId,
+      'Unaffected sibling Thread',
+      undefined,
+      'conversation',
+      { visibility: 'private', privateOwnerUserId: f.actor.userId }
+    );
+    const orphan = await f.store.createTurn(
+      f.workspaceId,
+      f.thread.id,
+      'Orphaned administration check before crash.',
+      { kind: 'user', id: f.actor.userId },
+      null,
+      { agentId: 'assistant', status: 'running' }
+    );
+    await recoverWorkspaceAssistantTurns(f.store);
+
+    expect(f.store.getTurn(f.workspaceId, f.thread.id, orphan.id)).toMatchObject({
+      id: orphan.id,
+      status: 'interrupted',
+      error: { code: 'recovery_required' },
+    });
+    expect(
+      f.store.getTurnEvents(orphan.id).filter((event) => event.event === 'turn.completed')
+    ).toHaveLength(1);
+    expect(f.store.getThread(f.workspaceId, siblingThread.id).name).toBe(
+      'Unaffected sibling Thread'
+    );
+
+    // A fresh request on the same Administration Thread must now succeed cleanly.
+    const freshRequestId = randomUUID();
+    const [path, init] = operationRequest(
+      'administration.conversation-submit',
+      {},
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          requestId: freshRequestId,
+          threadId: f.thread.id,
+          input: 'Fresh administration request after HP19 recovery.',
+        }),
+      }
+    );
+    const pending = f.app.request(path, init);
+    try {
+      await admittedInference(f.entered.promise, pending);
+      f.release.resolve(answer('Fresh administration reply after HP19.'));
+      const response = await pending;
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as SubmitAdministrationConversationResponse;
+      expect(body.turn.id).not.toBe(orphan.id);
+      expect(body.turn.status).toBe('completed');
+    } finally {
+      f.release.resolve(answer());
+      await pending.catch(() => undefined);
+    }
+  });
 });
 
 // Append to existing administration-lifetime.test.ts; genuine N3 source and actual recorded model loop.

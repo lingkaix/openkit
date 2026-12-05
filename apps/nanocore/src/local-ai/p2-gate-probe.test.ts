@@ -8,12 +8,12 @@ import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { generateThreadTitle } from '../llm/title-generation.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { openTitleInstallation } from '../test-support/p2-oracle-fixture.js';
 import {
   closeTitleOracleWorkspace,
   titleOracleWorkspaceIsOpen,
-} from '../storage/p2-title-oracle-db.js';
-import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { openTitleInstallation } from '../test-support/p2-oracle-fixture.js';
+} from '../test-support/p2-title-oracle-db.js';
 import { createTestWorkspaceDb } from '../test-support/store.js';
 import { llmArtifacts } from './catalog.js';
 import { LOCAL_LLM_DEFAULT_MODEL_ID, LOCAL_SPEECH_MODEL_ID } from './profiles.js';

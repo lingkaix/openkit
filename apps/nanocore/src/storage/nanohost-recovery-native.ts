@@ -39,6 +39,8 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import {
   bindNanoHostWorkerRoutes,
+  compareAndSetWorkerBackendRecovery,
+  compareAndSetWorkerBackendUpdatedAt,
   getWorkerBackendSession,
   markWorkerBackendWorkspaceHandoffComplete,
   type NanoHostSubmissionPlacement,
@@ -1491,13 +1493,13 @@ export function initializeNanoHostRecoveryLease(
     state.heartbeatDeadline !== state.startupDeadline
   )
     throw new Error('NanoHost recovery initialization lacks its first granted placement.');
-  const json = canonicalJsonText(state);
-  const written = sqlite
-    .prepare(`UPDATE worker_backend_sessions SET worker_recovery_json = ?
-    WHERE attempt_id = ? AND worker_recovery_json IS NULL`)
-    .run(json, lease.grant.attemptId);
   if (
-    written.changes === 0 &&
+    !compareAndSetWorkerBackendRecovery(
+      { sqlite },
+      lease.grant.attemptId,
+      null,
+      canonicalJsonText(state)
+    ) &&
     !isDeepStrictEqual(readNanoHostRecoveryLease(sqlite, lease).proof, state)
   )
     throw new Error('NanoHost recovery initialization already advanced.');
@@ -1592,12 +1594,7 @@ export function applyNanoHostRecoveryMutation(
       if (observedAt < session.updatedAt)
         throw new Error('NanoHost unknown cleanup observation predates its original claim.');
       return sqlite.transaction(() => {
-        const updated = sqlite
-          .prepare(
-            'UPDATE worker_backend_sessions SET updated_at=? WHERE attempt_id=? AND state=? AND updated_at=?'
-          )
-          .run(observedAt, session.attemptId, session.state, session.updatedAt);
-        if (updated.changes !== 1)
+        if (!compareAndSetWorkerBackendUpdatedAt({ sqlite }, session, observedAt))
           throw new Error('NanoHost unknown cleanup claim changed before acknowledgement.');
         writeRecovery(sqlite, session, proof, { ...proof, cleanupUnknownAt: observedAt });
         return { ...session, updatedAt: observedAt };
@@ -1806,9 +1803,13 @@ function writeRecovery(
   expected: NanoHostWorkerRecoveryState,
   next: NanoHostWorkerRecoveryState
 ) {
-  const changed = sqlite
-    .prepare(`UPDATE worker_backend_sessions SET worker_recovery_json = ?
-    WHERE attempt_id = ? AND worker_recovery_json = ?`)
-    .run(canonicalJsonText(next), session.attemptId, canonicalJsonText(expected));
-  if (changed.changes !== 1) throw new Error('NanoHost recovery liveness changed.');
+  if (
+    !compareAndSetWorkerBackendRecovery(
+      { sqlite },
+      session.attemptId,
+      canonicalJsonText(expected),
+      canonicalJsonText(next)
+    )
+  )
+    throw new Error('NanoHost recovery liveness changed.');
 }

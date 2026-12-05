@@ -125,6 +125,7 @@ import {
   type CoreSchedulerQueueEntry,
   requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
+  transitionClaimedSchedulerAdmission,
 } from '../scheduler-records.js';
 import type {
   ExecutionGrant,
@@ -4602,11 +4603,7 @@ export function handoffSandboxReleaseRefusalInDb(
       routesRevoked: true,
     },
   });
-  const queued = db.sqlite
-    .prepare(`UPDATE scheduler_admission_entries SET status='queued'
-      WHERE queue_entry_id=? AND status='admitted'`)
-    .run(attempt.queueEntryId);
-  if (queued.changes !== 1)
+  if (!transitionClaimedSchedulerAdmission(db, attempt.queueEntryId, 'requeue'))
     throw new CoreJournalRefusal('Sandbox handoff lost its Core admission ownership.');
 }
 
