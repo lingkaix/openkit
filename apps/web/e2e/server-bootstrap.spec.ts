@@ -34,7 +34,7 @@ test('completes first-owner bootstrap from the sign-up screen before signing in'
         new URL(response.url()).pathname === '/api/app/operations/bootstrap.consume' &&
         response.request().method() === 'POST'
     );
-    await page.getByRole('button', { name: 'Sign up' }).last().click();
+    await page.getByRole('button', { name: 'Create owner' }).click();
     expect((await consumeResponse).status()).toBe(201);
 
     const sheet = page.getByRole('region', { name: 'One-time administrator token' });

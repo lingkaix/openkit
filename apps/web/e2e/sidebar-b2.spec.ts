@@ -95,7 +95,9 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
   if (!stack) throw new Error('stack not started');
   await page.setViewportSize({ width: 1280, height: 800 });
   const { goalReads, groupReads } = await prepare(page);
-  await page.goto(`${stack.webUrl}/needs-you`);
+  // Needs you composes conversation.navigation across member Workspaces; this shell route
+  // leaves the read count to the sidebar group whose lazy loading this test proves.
+  await page.goto(`${stack.webUrl}/artifacts`);
   const nav = page.getByRole('navigation', { name: 'Primary workspace navigation' });
   await expect(nav).toBeVisible();
   expect((await nav.boundingBox())?.width).toBe(240);
