@@ -366,7 +366,7 @@ async function createU2TransportFixture(initialCensus: Record<string, unknown> =
 
 describe('U2 participant identity and member/whole stop witnesses', () => {
   u2Red(
-    '[P1] N=2 original participant census evidence survives Host worker and Epoch replacement',
+    '[P1] N=2 original participant census evidence survives Host worker and Epoch replacement (#1053)',
     async () => {
       const fixture = await createU2TransportFixture();
       const census = participantCensus();
@@ -405,7 +405,7 @@ describe('U2 participant identity and member/whole stop witnesses', () => {
   );
 
   u2Red(
-    '[P2-J1/J2] N=2 member close fences only A while B retains I/O on the same attachment',
+    '[P2-J1/J2] N=2 member close fences only A while B retains I/O on the same attachment (#1053)',
     async () => {
       const fixture = await createU2TransportFixture();
       const launchA = participantCommand('A', 'launch', 1);
@@ -457,7 +457,7 @@ describe('U2 participant identity and member/whole stop witnesses', () => {
   );
 
   u2Red(
-    '[P2-J1/P3] a late or foreign launch or exec for closed member A is refused and changes nothing',
+    '[P2-J1/P3] a late or foreign launch or exec for closed member A is refused and changes nothing (#1053)',
     async () => {
       const fixture = await createU2TransportFixture();
       const closeA = participantCommand('A', 'close', 1, { closeRef: 'close-u2-a' });
@@ -484,42 +484,45 @@ describe('U2 participant identity and member/whole stop witnesses', () => {
     }
   );
 
-  u2Red('[P1/S7] an unassigned descendant escalates to whole-ingress quarantine', async () => {
-    const fixture = await createU2TransportFixture();
-    const census = participantCensus({
-      censuses: [
-        {
-          ...participantCensus().censuses[0],
-          unattributedActivity: [
-            {
-              physicalGroupId: 'pg-unassigned-child',
-              observedExec: '/bin/sh -c echo foreign',
-              parentPhysicalGroupId: 'pg-u2-a101',
-            },
-          ],
-        },
-      ],
-    });
-    const readiness = await fixture.replaceWorker(HEPOCH_ONE, census);
-    expect(
-      readiness.status,
-      `unassigned descendant must be reported as a census discrepancy, got ${readiness.status}`
-    ).toBeGreaterThanOrEqual(400);
+  u2Red(
+    '[P1/S7] an unassigned descendant escalates to whole-ingress quarantine (#1053)',
+    async () => {
+      const fixture = await createU2TransportFixture();
+      const census = participantCensus({
+        censuses: [
+          {
+            ...participantCensus().censuses[0],
+            unattributedActivity: [
+              {
+                physicalGroupId: 'pg-unassigned-child',
+                observedExec: '/bin/sh -c echo foreign',
+                parentPhysicalGroupId: 'pg-u2-a101',
+              },
+            ],
+          },
+        ],
+      });
+      const readiness = await fixture.replaceWorker(HEPOCH_ONE, census);
+      expect(
+        readiness.status,
+        `unassigned descendant must be reported as a census discrepancy, got ${readiness.status}`
+      ).toBeGreaterThanOrEqual(400);
 
-    const joinB = participantCommand('B', 'exec', 1);
-    expect(
-      () => fixture.queueParticipantEffect('participant.exec', joinB.input),
-      'member ingress must freeze while the whole incarnation is quarantined'
-    ).toThrow();
-    expect((await fixture.post(EXEC_PATH, {})).status).not.toBe(200);
-    const target = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
-      getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
-    );
-    expect(target?.physicalEpoch).toBe(HEPOCH_ONE);
-  });
+      const joinB = participantCommand('B', 'exec', 1);
+      expect(
+        () => fixture.queueParticipantEffect('participant.exec', joinB.input),
+        'member ingress must freeze while the whole incarnation is quarantined'
+      ).toThrow();
+      expect((await fixture.post(EXEC_PATH, {})).status).not.toBe(200);
+      const target = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, fixture.target.targetId)
+      );
+      expect(target?.physicalEpoch).toBe(HEPOCH_ONE);
+    }
+  );
 
   u2Red(
-    '[P3-B4] a participant ACK carrying a stale Workspace generation is refused and changes nothing',
+    '[P3-B4] a participant ACK carrying a stale Workspace generation is refused and changes nothing (#1053)',
     async () => {
       const fixture = await createU2TransportFixture();
       const launchA = participantCommand('A', 'launch', 1);
@@ -553,7 +556,7 @@ describe('U2 participant identity and member/whole stop witnesses', () => {
   );
 
   u2Red(
-    '[P2-S12/S13] exact whole census controls whole stop; count equality is not proof',
+    '[P2-S12/S13] exact whole census controls whole stop; count equality is not proof (#1053)',
     async () => {
       const fixture = await createU2TransportFixture();
       const censusInput = {

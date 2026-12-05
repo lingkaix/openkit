@@ -169,80 +169,150 @@ async function createU2Entry(
 }
 
 describe('U2 participant admission witnesses', () => {
+  it('queues a second selected-storage participant under the rc2 limit even when the format permits two', async () => {
+    const fixture = await createU2AdmissionFixture(2, 'u2-rc2-sole');
+    let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
+    try {
+      const firstEntry = await createU2Entry(fixture, 0, 'Keep the original participant live.');
+      const firstSessionId = testEntityId('as', 'u2-rc2-sole-a');
+      first = await fixture.native.admitTurn(firstEntry, {
+        attemptId: testEntityId('attempt', 'u2-rc2-sole-a'),
+        agentSessionId: firstSessionId,
+        candidateAgentSessionId: firstSessionId,
+      });
+      const retained = fixture.store.getAgentSession(firstSessionId).retainedStorage;
+      if (!retained) throw new Error('rc2 fixture requires the original attachment.');
+      const storage = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, retained)
+      );
+      if (!storage) throw new Error('rc2 fixture requires the original storage selection.');
+      expect(countAgentSessionRuntimeBindings(fixture.coreDb)).toBe(1);
+      const original = readSandboxParticipantObservation(fixture.coreDb).rows;
+      expect(original).toEqual([
+        expect.objectContaining({
+          agent_session_id: firstSessionId,
+          attempt_id: first.attempt.attemptId,
+          workspace_id: DEMO_WORKSPACE_ID,
+          db_generation: expect.any(Number),
+          original_launch_ref: expect.any(String),
+          original_placement_ref: `worker_backend_sessions:${first.attempt.attemptId}`,
+          volume_id: storage.storageRef,
+          volume_generation: storage.attachmentGeneration,
+          attachment_generation: storage.attachmentGeneration,
+        }),
+      ]);
+      const secondEntry = await createU2Entry(
+        fixture,
+        1,
+        'Wait for the single participant place.',
+        {
+          kind: 'selected',
+          storageRef: storage.storageRef,
+          expectedRevision: storage.revision,
+          purpose: 'work',
+          goalId: null,
+          taskId: null,
+        }
+      );
+      const effectCount = fixture.native.effects.length;
+      const result = await runSchedulerDispatchLoop({
+        coreDb: fixture.coreDb,
+        store: fixture.store,
+        turnExecutor: fixture.native.executor,
+        executionBackend: fixture.native.executor.executionBackend as WorkerGovernanceBackend,
+        agentManifests: fixture.configuration.agentManifests,
+        gatewayConfig: fixture.configuration.gatewayConfig,
+        providerRegistry: fixture.configuration.providerRegistry,
+        workspaceConfigs: fixture.configuration.workspaceConfigs,
+        workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
+        maxDispatches: 1,
+        createAttemptId: () => testEntityId('attempt', 'u2-rc2-sole-b'),
+        createAgentSessionId: () => testEntityId('as', 'u2-rc2-sole-b'),
+      });
+      expect(result.startedTurns).toEqual([]);
+      expect(result.terminalResult).toMatchObject({ status: 'queued' });
+      expect(fixture.store.getTurnById(secondEntry.turnId).status).toBe('pending');
+      expect(fixture.native.effects).toHaveLength(effectCount);
+      expect(countAgentSessionRuntimeBindings(fixture.coreDb)).toBe(1);
+      expect(readSandboxParticipantObservation(fixture.coreDb).rows).toEqual(original);
+    } finally {
+      await first?.cleanup();
+      await fixture.native.restore();
+      await shutdownControlStoreWorkerClient();
+      await disposeTestStore(fixture.coreDb.dataRoot, fixture.coreDb);
+    }
+  }, 30_000);
+
+  it('[P3/S4/PM5] N=1 second task queues behind the original participant place', async () => {
+    const fixture = await createU2AdmissionFixture(1, 'u2-n1');
+    const backend = fixture.native.executor.executionBackend as WorkerGovernanceBackend;
+    let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
+    try {
+      const firstEntry = await createU2Entry(fixture, 0, 'Hold the only participant place.');
+      first = await fixture.native.admitTurn(firstEntry, {
+        attemptId: testEntityId('attempt', 'u2-n1-0'),
+        agentSessionId: testEntityId('as', 'u2-n1-0'),
+        candidateAgentSessionId: testEntityId('as', 'u2-n1-0'),
+      });
+      const secondEntry = await createU2Entry(
+        fixture,
+        1,
+        'Queue behind the held participant place.'
+      );
+      const beforeEffects = fixture.native.effects.length;
+      const dispatch = runSchedulerDispatchLoop({
+        coreDb: fixture.coreDb,
+        store: fixture.store,
+        turnExecutor: fixture.native.executor,
+        executionBackend: backend,
+        agentManifests: fixture.configuration.agentManifests,
+        gatewayConfig: fixture.configuration.gatewayConfig,
+        providerRegistry: fixture.configuration.providerRegistry,
+        workspaceConfigs: fixture.configuration.workspaceConfigs,
+        workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
+        maxDispatches: 1,
+        createAttemptId: () => testEntityId('attempt', 'u2-n1-1'),
+        createAgentSessionId: () => testEntityId('as', 'u2-n1-1'),
+      });
+      const result = await dispatch;
+      expect(result.startedTurns).toEqual([]);
+      expect(fixture.native.effects).toHaveLength(beforeEffects);
+      expect(fixture.store.getTurnById(secondEntry.turnId).status).toBe('pending');
+      expect(
+        attempts.listSchedulerExecutionAttemptsForTurn(fixture.coreDb, {
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: fixture.threadIds[1]!,
+          turnId: secondEntry.turnId,
+        })
+      ).toEqual([]);
+
+      const participants = readSandboxParticipantObservation(fixture.coreDb);
+      expect(participants.tablePresent, 'P3 requires durable SandboxParticipant rows').toBe(true);
+      expect(participants.rows).toHaveLength(1);
+      expect(participants.rows[0]).toMatchObject({
+        participant_id: expect.stringMatching(/^sp_/),
+        physical_group_id: expect.any(String),
+        attachment_generation: expect.any(Number),
+      });
+
+      await first.complete();
+      const retry = await fixture.native.admitTurn(secondEntry, {
+        attemptId: testEntityId('attempt', 'u2-n1-1-retry'),
+        agentSessionId: testEntityId('as', 'u2-n1-1-retry'),
+        candidateAgentSessionId: testEntityId('as', 'u2-n1-1-retry'),
+      });
+      expect(retry.attempt.disposition).toBe('accepted');
+      await retry.cleanup();
+    } finally {
+      await first?.cleanup();
+      await fixture.native.restore();
+      await shutdownControlStoreWorkerClient();
+      await disposeTestStore(fixture.coreDb.dataRoot, fixture.coreDb);
+    }
+  }, 30_000);
+
   u2Red(
-    '[P3/S4/PM5] N=1 second task queues behind the original participant place',
-    async () => {
-      const fixture = await createU2AdmissionFixture(1, 'u2-n1');
-      const backend = fixture.native.executor.executionBackend as WorkerGovernanceBackend;
-      let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
-      try {
-        const firstEntry = await createU2Entry(fixture, 0, 'Hold the only participant place.');
-        first = await fixture.native.admitTurn(firstEntry, {
-          attemptId: testEntityId('attempt', 'u2-n1-0'),
-          agentSessionId: testEntityId('as', 'u2-n1-0'),
-          candidateAgentSessionId: testEntityId('as', 'u2-n1-0'),
-        });
-        const secondEntry = await createU2Entry(
-          fixture,
-          1,
-          'Queue behind the held participant place.'
-        );
-        const beforeEffects = fixture.native.effects.length;
-        const dispatch = runSchedulerDispatchLoop({
-          coreDb: fixture.coreDb,
-          store: fixture.store,
-          turnExecutor: fixture.native.executor,
-          executionBackend: backend,
-          agentManifests: fixture.configuration.agentManifests,
-          gatewayConfig: fixture.configuration.gatewayConfig,
-          providerRegistry: fixture.configuration.providerRegistry,
-          workspaceConfigs: fixture.configuration.workspaceConfigs,
-          workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
-          maxDispatches: 1,
-          createAttemptId: () => testEntityId('attempt', 'u2-n1-1'),
-          createAgentSessionId: () => testEntityId('as', 'u2-n1-1'),
-        });
-        const result = await dispatch;
-        expect(result.startedTurns).toEqual([]);
-        expect(fixture.native.effects).toHaveLength(beforeEffects);
-        expect(fixture.store.getTurnById(secondEntry.turnId).status).toBe('pending');
-        expect(
-          attempts.listSchedulerExecutionAttemptsForTurn(fixture.coreDb, {
-            workspaceId: DEMO_WORKSPACE_ID,
-            threadId: fixture.threadIds[1]!,
-            turnId: secondEntry.turnId,
-          })
-        ).toEqual([]);
-
-        const participants = readSandboxParticipantObservation(fixture.coreDb);
-        expect(participants.tablePresent, 'P3 requires durable SandboxParticipant rows').toBe(true);
-        expect(participants.rows).toHaveLength(1);
-        expect(participants.rows[0]).toMatchObject({
-          participant_id: expect.stringMatching(/^sp_/),
-          physical_group_id: expect.any(String),
-          attachment_generation: expect.any(Number),
-        });
-
-        await first.complete();
-        const retry = await fixture.native.admitTurn(secondEntry, {
-          attemptId: testEntityId('attempt', 'u2-n1-1-retry'),
-          agentSessionId: testEntityId('as', 'u2-n1-1-retry'),
-          candidateAgentSessionId: testEntityId('as', 'u2-n1-1-retry'),
-        });
-        expect(retry.attempt.disposition).toBe('accepted');
-        await retry.cleanup();
-      } finally {
-        await first?.cleanup();
-        await fixture.native.restore();
-        await shutdownControlStoreWorkerClient();
-        await disposeTestStore(fixture.coreDb.dataRoot, fixture.coreDb);
-      }
-    },
-    30_000
-  );
-
-  u2Red(
-    '[P3/S4/PM7] N=2 admits A and B as distinct participants on one physical attachment',
+    '[P3/S4/PM7] N=2 admits A and B as distinct participants on one physical attachment (#1053)',
     async () => {
       const fixture = await createU2AdmissionFixture(2, 'u2-n2');
       let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;

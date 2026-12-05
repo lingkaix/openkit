@@ -137,6 +137,9 @@ export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hep
 /** Full authority-bearing identity of one Sandbox incarnation. */
 export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
 
+/** Full identity of one original physical AgentSession occurrence in a Sandbox. */
+export const SandboxParticipantIdSchema = z.string().regex(entityIdPattern('sp'));
+
 /** Selects the original NanoHost Sandbox attachment for bridge and raw import carriage. */
 export const SandboxAttachmentSelectorSchema = z.strictObject({
   incarnationId: SandboxIncarnationIdSchema,

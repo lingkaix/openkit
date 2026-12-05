@@ -633,8 +633,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_records",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 169,
-          "lineEnd": 169
+          "lineStart": 208,
+          "lineEnd": 208
         }
       ],
       "tests": [
@@ -663,8 +663,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_rejected_evidence",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 184,
-          "lineEnd": 184
+          "lineStart": 223,
+          "lineEnd": 223
         }
       ],
       "tests": [
@@ -693,8 +693,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_sequence_fingerprints",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 200,
-          "lineEnd": 200
+          "lineStart": 239,
+          "lineEnd": 239
         }
       ],
       "tests": [
@@ -1826,8 +1826,8 @@
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 770,
-          "lineEnd": 770
+          "lineStart": 847,
+          "lineEnd": 847
         },
         {
           "name": "definite_create_failures_settle_with_verified_storage_evidence",

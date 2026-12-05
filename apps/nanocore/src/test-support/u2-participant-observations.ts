@@ -13,16 +13,18 @@ export interface SandboxParticipantObservation {
  * @returns Participant rows and whether the contract table exists.
  */
 export function readSandboxParticipantObservation(coreDb: CoreDb): SandboxParticipantObservation {
-  const table = coreDb.sqlite
-    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sandbox_participants'")
-    .get() as { name?: string } | undefined;
-  if (!table) return { rows: [], tablePresent: false };
-  return {
-    rows: coreDb.sqlite
-      .prepare('SELECT * FROM sandbox_participants ORDER BY participant_id')
-      .all() as Record<string, unknown>[],
-    tablePresent: true,
-  };
+  return readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const table = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sandbox_participants'")
+      .get();
+    if (!table) return { rows: [], tablePresent: false };
+    return {
+      rows: sqlite
+        .prepare('SELECT * FROM sandbox_participants ORDER BY participant_id')
+        .all() as Record<string, unknown>[],
+      tablePresent: true,
+    };
+  });
 }
 
 /**

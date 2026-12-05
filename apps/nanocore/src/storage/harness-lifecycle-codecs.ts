@@ -187,6 +187,14 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('operation.queue'),
+      participantClaim: z
+        .strictObject({
+          attemptId: identity,
+          agentId: identity,
+          packageSnapshotId: identity,
+          exposureDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+        })
+        .optional(),
       prepared: z.object({ command, wireBody: body }).strict(),
       body,
       harnessInstanceId: identity,

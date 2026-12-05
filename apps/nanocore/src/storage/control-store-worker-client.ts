@@ -4587,9 +4587,17 @@ class ControlStoreWorkerClient {
         return settled;
       };
       const harnessTurnLifecycle: AdmittedNanoHostHarnessTurnLifecycle = {
-        queue: async ({ prepared, body, harnessInstanceId, operation, timestamp }) => {
+        queue: async ({
+          prepared,
+          body,
+          harnessInstanceId,
+          operation,
+          timestamp,
+          participantClaim,
+        }) => {
           const result = await writeHarnessTurn({
             kind: 'operation.queue',
+            ...(participantClaim ? { participantClaim } : {}),
             prepared,
             body,
             harnessInstanceId,
