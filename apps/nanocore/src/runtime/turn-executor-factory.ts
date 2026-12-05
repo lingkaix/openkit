@@ -177,6 +177,7 @@ import {
   type NanoHostClaimedCleanupResult,
   type NanoHostCleanupCarriage,
   NanoHostCleanupFinalWon,
+  type NanoHostCleanupSelection,
   type NanoHostUndispatchedCleanupClaim,
 } from './nanohost-cleanup-continuation.js';
 import {
@@ -555,7 +556,7 @@ export interface ConfiguredWorkerLifecycleRuntime {
   /** Returns only definite deletion or scoped absence for an acknowledged recovery claim. */
   readonly cleanupClaimedBackendSession: (
     identity: WorkerGovernanceBackendSessionIdentity,
-    carriage: NanoHostCleanupCarriage
+    carriage: NanoHostCleanupSelection
   ) => Promise<NanoHostClaimedCleanupResult>;
   /** Selects the first fixed cleanup command from the existing local bridge state. */
   readonly firstClaimedCleanupOperation: (
@@ -3622,10 +3623,81 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Runs the original physical owner and returns its exact positive receipt evidence. */
   public async cleanupClaimedBackendSession(
     identity: WorkerGovernanceBackendSessionIdentity,
-    carriage: NanoHostCleanupCarriage
+    carriage: NanoHostCleanupSelection
   ): Promise<NanoHostClaimedCleanupResult> {
     const anchor = this.findDurableBackendSession(identity);
     if (!anchor) throw new Error('NanoHost recovery cleanup has no exact Native anchor.');
+    if ('predecessor' in carriage) {
+      const { predecessor, target } = carriage;
+      if (
+        target.physicalEpoch === anchor.originPhysicalEpoch ||
+        predecessor.physicalEpoch !== anchor.originPhysicalEpoch
+      )
+        throw new NanoHostCleanupFencePendingError();
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId);
+      if (attempt.phase !== 'closing') throw new NanoHostCleanupFencePendingError();
+      const requestId = createNanoHostEffectRequest(anchor, anchor.attemptId, 'sandbox.delete', {
+        attemptId: anchor.attemptId,
+        sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+      }).requestId!;
+      const peers = () =>
+        this.nonClosedSandboxAttempts(
+          { scope: attempt, snapshotId: anchor.packageSnapshotId },
+          anchor.runtimeTargetId,
+          anchor.originPhysicalEpoch,
+          nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)
+        ).filter((peer) => peer.attemptId !== anchor.attemptId);
+      const captureAnchors = () =>
+        this.readNanoHost((owner) =>
+          readNanoHostWorkspaceCaptureAnchors(owner, anchor.sandboxBindingRef)
+        );
+      const anchors = captureAnchors();
+      const snapshots = anchors.map((item) =>
+        observeWorkspaceCaptureWrites(this.coreDb.dataRoot, item)
+      );
+      try {
+        const pins = snapshots.map((snapshot) => snapshot.checkpoint());
+        const assertOriginal = () => {
+          carriage.assertCurrent();
+          if (
+            peers().length ||
+            !pins.every((current) => current()) ||
+            !isDeepStrictEqual(anchors, captureAnchors())
+          )
+            throw new NanoHostCleanupFencePendingError();
+        };
+        assertOriginal();
+        await this.assertWorkspaceCaptureSettled(anchor.sandboxBindingRef, 'verify-receipt');
+        const observed = await this.observeFencedSandboxStop(
+          anchor,
+          {
+            original: { ...predecessor, deleteRequestId: requestId },
+            observer: target,
+          },
+          assertOriginal
+        );
+        assertOriginal();
+        const receipt = readAppliedNanoHostPhysicalEpochFence(
+          this.coreDb,
+          {
+            deploymentId: predecessor.deploymentId,
+            runtimeTargetId: predecessor.targetId,
+            physicalEpoch: predecessor.physicalEpoch,
+            minimumGeneration: predecessor.connectionGeneration,
+          },
+          attempt.fenceRef
+        );
+        if (!receipt) throw new NanoHostCleanupFencePendingError();
+        await commitClosingSchedulerAttemptFence(
+          this.coreDb,
+          schedulerExecutionCorrelation(attempt),
+          receipt.receiptDigest
+        );
+        return observed;
+      } finally {
+        for (const snapshot of snapshots) snapshot.release();
+      }
+    }
     if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch) {
       if (!carriage.stopOccurrence) throw new NanoHostCleanupFencePendingError();
       const original = carriage.stopOccurrence;

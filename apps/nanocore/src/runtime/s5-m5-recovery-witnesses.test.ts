@@ -9,7 +9,10 @@
  * Consumed cards: s6-invariants.md, s4p-invariants.md, s1-invariants.md, s3-ledger.md.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
+import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import {
@@ -19,6 +22,7 @@ import {
   S5_RECEIPT_STORE_ID,
   s5RedWitness,
 } from '../test-support/s5-closeout-fixture.js';
+import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -133,6 +137,145 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
       expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
       expect(cold.store.getTurnById(turnId).status).toBe('interrupted');
     }
+  );
+
+  it.each([false, true])(
+    'Holds-89 A observes the unclaimed predecessor read-only (same Epoch: %s)',
+    async (sameEpoch) => {
+      const cleanups: Array<() => Promise<void>> = [];
+      const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
+      let pass: Promise<void> | undefined;
+      try {
+        const live = await createS5LiveCoreFixture(register, 'holds89-a-transient');
+        const turnId = await live.startTask(
+          REQ('199'),
+          'Retain the unclaimed original on cold Boot'
+        );
+        await live.native.executionFor(turnId).launched.promise;
+        const attempt = live.readOpenAttempts()[0]!;
+        const origin = readAdmittedTestNanoHost(
+          live.coreDb,
+          (db) => getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')!.physicalEpoch!
+        );
+        const [binding] = live.readStorageBindings();
+        const originalStorage = {
+          storageRef: binding!.storageRef,
+          scopeDigest: binding!.scopeDigest,
+          attachmentGeneration: binding!.attachmentGeneration,
+        };
+        expect(binding?.state).toBe('attached');
+        await live.crashCore();
+        const cold = await live.openColdCore(register);
+        await cold.boot();
+        const dispatch = vi.spyOn(cold.dispatch, 'effect');
+        const resultWait = vi.spyOn(cold.dispatch, 'expectResultOnly');
+        const proof = () => {
+          const lease = readRetainedNanoHostSubmission(cold.coreDb, attempt.attemptId)!.lease;
+          return readAdmittedTestNanoHost(
+            cold.coreDb,
+            (sqlite) => readNanoHostRecoveryLease(sqlite, lease).proof
+          );
+        };
+        const route = '/api/nanohost/transport/effects/sandbox.delete';
+        expect((await cold.connectAndReady(sameEpoch ? origin : S5_HEPOCH_E2)).status).toBe(204);
+        expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+        expect(proof().cleanupOccurrence).toBeUndefined();
+        if (sameEpoch) {
+          await cold.maintenance();
+          expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+          expect(proof().cleanupOccurrence).toBeUndefined();
+          expect(await cold.post(route, {})).toEqual({ status: 204, body: '' });
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(resultWait).not.toHaveBeenCalled();
+          expect(cold.readStorageBindings()[0]).toEqual(binding);
+          return;
+        }
+        const deadline = cold.readAttempt(attempt.attemptId).deadline;
+        if (!deadline) throw new Error('The original submission has no retained deadline.');
+        const afterDeadline = new Date(Date.parse(deadline) + 1).toISOString();
+        const raw = runNanoHostAttemptRecoveryMaintenance(cold.coreDb, {
+          ...cold.recovery,
+          now: () => afterDeadline,
+        });
+        pass = raw.catch(() => undefined);
+        await Promise.race([
+          vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1), { timeout: 3000 }),
+          raw.then(
+            () => {
+              const now = cold.readAttempt(attempt.attemptId);
+              const state = cold.readBackendSession(attempt.attemptId)?.state;
+              throw new Error(
+                `Recovery ended before observing the original (${now.phase}, ${now.terminalCause}, ${state}, ${now.backendId}).`
+              );
+            },
+            (error) => {
+              if (error instanceof AggregateError) throw error.errors[0];
+              throw error;
+            }
+          ),
+        ]);
+        expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+          kind: 'sandbox.delete',
+          stopObservation: {
+            original: { physicalEpoch: origin },
+            observer: { physicalEpoch: S5_HEPOCH_E2 },
+            originalStorage,
+          },
+        });
+        expect(dispatch.mock.calls[0]?.[0]).not.toHaveProperty('cleanupCarriage');
+        expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+        const poll = await cold.post(route, {});
+        expect(poll.status).toBe(200);
+        const selected = JSON.parse(poll.body);
+        expect(selected.originalStorage).toEqual(originalStorage);
+        const result = {
+          requestId: selected.requestId,
+          state: 'deleted',
+          proofKind: 'epoch-fenced',
+          sandboxId: selected.sandboxId,
+          incarnationId: selected.incarnationId,
+          originPhysicalEpoch: origin,
+          observingPhysicalEpoch: S5_HEPOCH_E2,
+        };
+        expect((await cold.post(`${route}/result`, result)).status).toBe(409);
+        expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+        expect(
+          await cold.post(`${route}/result`, {
+            ...result,
+            writerObservation: { ...originalStorage, state: 'detached' },
+          })
+        ).toEqual({ status: 204, body: '' });
+        await raw;
+        expect(await cold.post(route, {})).toEqual({ status: 204, body: '' });
+        expect(await cold.post('/api/nanohost/transport/effects/bridge.close', {})).toEqual({
+          status: 204,
+          body: '',
+        });
+        expect(resultWait).not.toHaveBeenCalled();
+        expect(proof()).not.toHaveProperty('cleanupOccurrence');
+        expect(proof()).not.toHaveProperty('physicalCleanup');
+        const receipt = readAppliedNanoHostPhysicalEpochFence(
+          cold.coreDb,
+          {
+            deploymentId: binding!.deploymentId,
+            runtimeTargetId: binding!.runtimeTargetId,
+            physicalEpoch: origin,
+            minimumGeneration: 1,
+          },
+          null
+        );
+        expect(receipt?.disposition).toBe('applied');
+        expect(cold.readAttempt(attempt.attemptId)).toMatchObject({
+          phase: 'closing',
+          fenceRef: receipt!.receiptDigest,
+        });
+        expect(cold.readStorageBindings()[0]).toEqual(binding);
+      } finally {
+        for (const cleanup of cleanups.reverse()) await cleanup();
+        await pass;
+      }
+    },
+    60_000
   );
 
   // ---------------------------------------------------------------------------

@@ -638,6 +638,36 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       // Revoke stale native authority before deferring to a live completion waiter. Its phase
       // observation wakes that owner; the guard prevents a second physical cleanup takeover.
       if (input.isTurnExecutionActive?.(attempt.turnId)) continue;
+      if (
+        recovery.settleClaimAbsence &&
+        finalDecision.state === 'absent' &&
+        !observation.proof.cleanupOccurrence &&
+        !observation.proof.physicalCleanup
+      ) {
+        const target = readRecovery(recovery, (sqlite) =>
+          getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
+        );
+        if (
+          target?.ready &&
+          target.predecessorFenced &&
+          target.freshEmpty &&
+          target.deploymentId === session.deploymentId &&
+          target.physicalEpoch &&
+          target.physicalEpoch !== session.originPhysicalEpoch
+        ) {
+          // Workspace takeover can wait for physical proof. This observation preserves its
+          // sources and does not enter the first-command or handoff continuation.
+          await recovery.settleClaimAbsence({
+            lease: retainedLease(coreDb, session.attemptId),
+            session,
+            proof: observation.proof,
+            target,
+            identity: toRestartBackendIdentity(session),
+            now,
+          });
+          continue;
+        }
+      }
       const workspace = openRecoveryWorkspace(coreDb, native);
       try {
         assertEnvironmentPackageMatchesSession(workspace.environmentPackage, session);
@@ -1265,14 +1295,17 @@ async function cleanupPhysicalSession(
               !hasCoreWorkerFinalIntake(coreDb, lease.grant.attemptId)))
         );
       });
-    const settled = ['cleanup-pending', 'cleanup-failed'].includes(originalSession.state)
-      ? await recovery.settleClaimAbsence?.(claim)
-      : await recovery.claimCleanup({
-          ...claim,
-          firstOperation: selectFirstOperation(identity),
-          finalDecision: authority?.finalDecision ?? null,
-          authorize,
-        });
+    // A distinct Epoch may observe the original, but it cannot claim predecessor commands.
+    const settled =
+      ['cleanup-pending', 'cleanup-failed'].includes(originalSession.state) ||
+      target.physicalEpoch !== originalSession.originPhysicalEpoch
+        ? await recovery.settleClaimAbsence?.(claim)
+        : await recovery.claimCleanup({
+            ...claim,
+            firstOperation: selectFirstOperation(identity),
+            finalDecision: authority?.finalDecision ?? null,
+            authorize,
+          });
     if (winner.final) {
       await recovery.reconcileFinal(lease, originalSession, winner.final);
       return null;
