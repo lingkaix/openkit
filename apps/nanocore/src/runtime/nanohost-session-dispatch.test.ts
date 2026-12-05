@@ -4833,17 +4833,18 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
 });
 
 describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2', () => {
-  async function startW6Http2Host() {
+  async function startW6Http2Host(initialGeneration = 1) {
     const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w6-'));
     const fixture = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
     applyMigrations(coreDb);
     const target = { deploymentId: 's4p-w6', identityId: 's4p-w6', targetId: 's4p-w6' };
-    await fixture.transition({
-      kind: 'allocate',
-      ...target,
-      observedAt: new Date().toISOString(),
-    });
+    for (let index = 0; index < initialGeneration; index++)
+      await fixture.transition({
+        kind: 'allocate',
+        ...target,
+        observedAt: new Date().toISOString(),
+      });
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
     const app = new Hono<{ Variables: AuthVariables }>();
@@ -4858,7 +4859,7 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     registerNanoHostSessionEffectRoutes({ app, dispatch });
     const listener = getRequestListener(app.fetch);
     let currentConnection: object | undefined;
-    let generation = 0;
+    let generation = initialGeneration - 1;
     const server = createHttp2Server((request, response) => {
       const connection = readNanoHostPhysicalConnectionContext(request)!;
       if (connection !== currentConnection) {
@@ -5192,6 +5193,114 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
         })
       ).toEqual({ status: 204, body: '' });
       expect(await afterCleanupWait).toMatchObject({ kind: 'bridge.close' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('carries only the pinned original storage selector and refuses false historical writer results', async () => {
+    const { sha256CanonicalJson } = await import('@openkit/protocol/digest');
+    const { vaultEpochFenceOccurrence } = await import('../storage/nanohost-epoch-invalidation.js');
+    const { storageReceipt, storageRequestId } = await import('../storage/storage-owner.js');
+    const h = await startW6Http2Host(2);
+    try {
+      const placement = {
+        deploymentId: h.target.deploymentId,
+        runtimeTargetId: h.target.targetId,
+        physicalEpoch: EPOCH_D,
+        generation: '1',
+      };
+      const occurrence = vaultEpochFenceOccurrence(placement);
+      const target = {
+        runtimeTargetId: placement.runtimeTargetId,
+        physicalEpoch: placement.physicalEpoch,
+        holderReceiptIds: [],
+      };
+      const intent = {
+        ...occurrence,
+        expectedGeneration: placement.generation,
+        requestId: storageRequestId(occurrence),
+        inputDigest: sha256CanonicalJson(target),
+        target,
+      };
+      const receipt = storageReceipt(intent, {
+        disposition: 'applied',
+        result: { fencedHolderReceiptIds: [] },
+      });
+      // This M7 fixture starts after the Core writer settled the historical fence; production verifies the real retained receipt.
+      h.coreDb.sqlite
+        .prepare(`INSERT INTO idempotency_requests
+        (schema_version, request_key, command_name, request_id, scope_json, input_hash,
+         response_kind, response_id, response_json, created_at, expires_at)
+        VALUES (1, ?, 'fence-vault-epoch', ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, ?, ?, NULL)`)
+        .run(
+          intent.requestId,
+          intent.requestId,
+          intent.inputDigest,
+          placement.runtimeTargetId,
+          JSON.stringify(receipt),
+          new Date().toISOString()
+        );
+      const scope = fixtureIncarnation('s5-pinned-original-storage');
+      const requestId = 'bd'.repeat(32);
+      const originalStorage = {
+        storageRef: 'test-original-storage',
+        scopeDigest: `sha256:${'a'.repeat(64)}`,
+        attachmentGeneration: 2,
+      };
+      const consume = vi.fn(async () => undefined);
+      const result = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId,
+        input: {
+          incarnationId: scope.incarnationId,
+          backendSessionId: scope.backendSessionId,
+          sandboxId: scope.sandboxId,
+        },
+        stopObservation: {
+          original: {
+            ...h.target,
+            physicalEpoch: EPOCH_D,
+            connectionGeneration: 1,
+            deleteRequestId: requestId,
+          },
+          observer: { ...h.target, physicalEpoch: h.epoch, connectionGeneration: 2 },
+          originalStorage,
+        },
+        beforeDelivery: () => () => undefined,
+        consumeResult: consume,
+      });
+      void result.catch(() => undefined);
+      const route = '/api/nanohost/transport/effects/sandbox.delete';
+      const observation = await h.post(route, {});
+      expect(observation.status).toBe(200);
+      expect(JSON.parse(observation.body)).toMatchObject({
+        ...scopedCommand(scope, requestId),
+        originalStorage,
+      });
+      const verdict = {
+        ...deleteProof(scope, requestId, h.epoch),
+        originPhysicalEpoch: EPOCH_D,
+        proofKind: 'epoch-fenced',
+      };
+      for (const metadata of [
+        verdict,
+        {
+          ...verdict,
+          writerObservation: { ...originalStorage, state: 'detached', attachmentGeneration: 3 },
+        },
+      ]) {
+        expect(await h.post(`${route}/result`, metadata)).toMatchObject({ status: 409 });
+        expect(consume).not.toHaveBeenCalled();
+      }
+      const writerObservation = { ...originalStorage, state: 'detached' };
+      expect(await h.post(`${route}/result`, { ...verdict, writerObservation })).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(await result).toMatchObject({ writerObservation });
+      expect(consume).toHaveBeenCalledTimes(1);
+      expect(await h.post(route, {})).toEqual({ status: 204, body: '' });
     } finally {
       await h.close();
     }

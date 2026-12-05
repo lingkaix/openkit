@@ -667,6 +667,9 @@ fn execute_effect_command(
             );
             let result = if backend != Some(incarnation) {
                 serde_json::json!({"failureCode": "effect_failed"})
+            } else if command.input.get("originalStorage").is_some() {
+                // A read-only selector never authorizes a same-Epoch stop.
+                serde_json::json!({"failureCode": "effect_failed"})
             } else {
                 match coordinator.stop_incarnation(incarnation, origin, name) {
                     Ok(proof) if proof.state == "deleted" => {
@@ -1080,6 +1083,23 @@ fn observe_prior_epoch_stop(
         }
         Err(_) => return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"})),
     }
+    let selector = || {
+        let fields = command.input.get("originalStorage")?.as_object()?;
+        let storage_ref = fields.get("storageRef")?.as_str()?;
+        let scope = fields.get("scopeDigest")?.as_str()?;
+        let generation = fields.get("attachmentGeneration")?.as_u64()?;
+        (fields.len() == 3
+            && (1..=9_007_199_254_740_991).contains(&generation)
+            && persistent_volume::validate_opaque_ref(storage_ref).is_ok()
+            && persistent_volume::validate_digest(scope).is_ok())
+        .then_some((storage_ref, scope, generation))
+    };
+    let Some((storage_ref, scope, generation)) = selector() else {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    };
+    if !coordinator.observes_detached_predecessor_writer(storage_ref, scope, generation) {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    }
     ExecutedEffectResult::Json(serde_json::json!({
         "state": "deleted",
         "proofKind": "epoch-fenced",
@@ -1087,6 +1107,7 @@ fn observe_prior_epoch_stop(
         "incarnationId": incarnation,
         "originPhysicalEpoch": origin,
         "observingPhysicalEpoch": coordinator.physical_epoch(),
+        "writerObservation": stopped_writer_projection(storage_ref, scope, generation),
     }))
 }
 

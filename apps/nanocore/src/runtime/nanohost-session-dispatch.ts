@@ -6,6 +6,7 @@ import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { Http2ServerResponse, constants as http2Constants } from 'node:http2';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import {
@@ -19,6 +20,7 @@ import {
   isEntityId,
   REFERENCE_IMPORT_SELECTOR_HEADERS,
   SandboxAttachmentSelectorSchema,
+  SandboxOriginalStorageSelectorSchema,
   SandboxPhysicalStopResultSchema,
 } from '@openkit/protocol';
 import {
@@ -328,6 +330,8 @@ export interface NanoHostSessionEffectRequest {
       readonly physicalEpoch: string;
     };
     readonly observer: NanoHostCleanupTarget;
+    /** Exact original reservation from the owning Core journal and Native binding. */
+    readonly originalStorage?: z.output<typeof SandboxOriginalStorageSelectorSchema>;
   };
   /** Private preparation lineage; never copied into a command body. */
   readonly imageSettlement?: WorkerImageSettlementIdentity;
@@ -1178,6 +1182,13 @@ export function createNanoHostSessionDispatch(
               request.stopObservation.original.physicalEpoch
             );
             requireStopObservation(readiness, request.stopObservation);
+            if (request.stopObservation.originalStorage !== undefined)
+              command = {
+                ...command,
+                originalStorage: SandboxOriginalStorageSelectorSchema.parse(
+                  request.stopObservation.originalStorage
+                ),
+              };
           }
           let imageExecution: PendingNanoHostEffect['imageExecution'];
           if (operation === 'image.acquire' && request.imageSettlement) {
@@ -2864,6 +2875,15 @@ async function settleNanoHostCorrelatedResult(
     )
       throw effectTransportError(409, 'NanoHost stop observation has a conflicting observer.');
     requireStopObservation(readiness, pending.stopObservation);
+    if (!isExactEffectFailure && resultBody.state !== 'stop-pending') {
+      const selected = pending.stopObservation.originalStorage;
+      const writer = resultBody.writerObservation;
+      if (!selected || !isDeepStrictEqual(writer, { ...selected, state: 'detached' }))
+        throw effectTransportError(
+          409,
+          'NanoHost Stop writer differs from its original reservation.'
+        );
+    }
   }
   if (pending.cleanupTarget) {
     const readiness = readyPhysicalConnections.get(physicalConnection);

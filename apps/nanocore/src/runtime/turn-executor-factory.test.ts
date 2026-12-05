@@ -1440,14 +1440,18 @@ async function observeFactoryPriorEpochStop(
     for await (const chunk of poll) chunks.push(Buffer.from(chunk));
     const command = JSON.parse(Buffer.concat(chunks).toString());
     expect(command).toMatchObject({ ...request.input, requestId: original.deleteRequestId });
+    expect(command.originalStorage).toEqual(observation.originalStorage);
     beforeReply?.();
-    const proof = startupPredecessorEpoch === original.physicalEpoch
-      ? {
-          ...stockExactStopProof(command, observer.physicalEpoch),
-          originPhysicalEpoch: original.physicalEpoch,
-          proofKind: 'epoch-fenced',
-        }
-      : { state: 'stop-pending', reasonCode: 'older-epoch-stop-unproved' };
+    const proof = startupPredecessorEpoch !== original.physicalEpoch
+      ? { state: 'stop-pending', reasonCode: 'older-epoch-stop-unproved' }
+      : observation.originalStorage
+        ? {
+            ...stockExactStopProof(command, observer.physicalEpoch),
+            originPhysicalEpoch: original.physicalEpoch,
+            proofKind: 'epoch-fenced',
+            writerObservation: { ...observation.originalStorage, state: 'detached' },
+          }
+        : { state: 'stop-pending' };
     expect((await postStockNanoHost(client, `${path}/result`, {
       requestId: original.deleteRequestId,
       ...proof,
@@ -22169,12 +22173,51 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         snapshotId: 'snapshot_capacity_guard_resident',
       });
       await authorizeNanoHostPackage(coreDb, residentPackage);
+      const fixtureAttemptId = testEntityId('attempt', `lease-fixture:${residentPackage.snapshotId}`);
+      bindNanoHostWorkerLineage(coreDb, residentPackage, {
+        attemptId: fixtureAttemptId,
+        sandboxBindingRef: 'sandbox-binding-capacity-guard',
+      });
       await anchorNanoHostMaterialization(coreDb, backend, residentPackage);
       const residentAttemptId = (
         coreDb.sqlite
           .prepare('SELECT attempt_id AS id FROM scheduler_execution_attempts WHERE input_ref=?')
           .get(residentPackage.snapshotId) as { id: string }
       ).id;
+      if (!older) {
+        const { nanoHostCreateReservationRef } = await import('./execution-journal.js');
+        const lease = attempts.requireSchedulerExecutionAttempt(coreDb, residentAttemptId);
+        const fixtureStore = new FsStore({ dataRoot: coreDb.dataRoot });
+        const packageSnapshotId = residentPackage.snapshotId;
+        const backendSessionId = nanoHostBackendSessionId(residentIncarnation, packageSnapshotId);
+        const create = createNanoHostEffectRequest({ packageSnapshotId, backendSessionId }, residentAttemptId,
+          'sandbox.create', {
+            incarnationId: residentIncarnation,
+            sandboxId: nanoHostSandboxId(residentIncarnation),
+            storage: {
+              storageRef: retainedStorage.storageRef,
+              scopeDigest: retainedStorage.scopeDigest,
+              attachmentGeneration: retainedStorage.attachmentGeneration,
+            },
+          });
+        const q = create.requestId!;
+        const ref = (state: 'prepared' | 'requested') =>
+          nanoHostCreateReservationRef(q, retainedStorage.attachmentGeneration, state);
+        const createIntent = await beginWorkerTurnJournalStep(fixtureStore,
+          { dataRoot: coreDb.dataRoot, workspaceId: lease.workspaceId }, lease.turnId, 'materialize',
+          { operation: 'sandbox.create', requestId: q, sequence: null, bindingRef: lease.bindingRef },
+          { attemptId: lease.attemptId, operationId: q, deadline: null,
+            additionalAuthorityRef: ref('prepared'),
+            target: { backendKind: 'nanohost', targetId: 'target_capacity_guard', allocationRef: lease.bindingRef },
+            inputRefs: [lease.turnId, packageSnapshotId, retainedStorage.storageRef,
+              String(retainedStorage.attachmentGeneration), 'identity_capacity_guard', '83', origin],
+          });
+        await fixtureStore.writeWorkspaceExecutionJournalIntent(lease.workspaceId, {
+          ...createIntent,
+          control: { ...createIntent.control, authorityRefs: createIntent.control.authorityRefs.map((value) =>
+            value === ref('prepared') ? ref('requested') : value) },
+        });
+      }
       // The resident anchor never launched a Native lease, so it closes without effects (the
       // retired operation-id submission record is refused by production).
       await closeFactoryAttempt(coreDb, residentAttemptId);

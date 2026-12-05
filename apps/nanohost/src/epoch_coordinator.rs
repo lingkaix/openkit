@@ -2549,6 +2549,20 @@ impl EpochCoordinator {
         self.predecessor_absence_qualified = true;
     }
 
+    /// Reads the existing Volume owner after the qualified predecessor barrier, without mutation.
+    pub(crate) fn observes_detached_predecessor_writer(
+        &self,
+        storage_ref: &str,
+        scope_digest: &str,
+        generation: u64,
+    ) -> bool {
+        self.can_observe_predecessor_absence()
+            && self
+                .persistent_volumes
+                .require_exact_detached_writer(storage_ref, scope_digest, generation)
+                .is_ok()
+    }
+
     /// Returns the epoch-retained outer route projection for successor rebinding.
     pub fn outer_route_projection(&self) -> OuterRouteProjection {
         self.route_projection.clone()

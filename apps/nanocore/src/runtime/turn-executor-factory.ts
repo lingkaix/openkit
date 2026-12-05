@@ -154,6 +154,7 @@ import {
   nanoHostCreateReservationRef,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
+  readNanoHostCreateReservationState,
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
 import { ExecutionReconciler, type IdleCleanupSelection } from './execution-reconciler.js';
@@ -3792,16 +3793,58 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (request.requestId !== original.deleteRequestId)
       throw new NanoHostCleanupFencePendingError();
     assertCurrent();
+    const readOriginalStorage = () => {
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+      const { create } =
+        readCreateReceiptSubject(
+          this.coreDb,
+          attempt,
+          (read) => this.readNanoHost(({ sqlite }) => read(sqlite)),
+          original
+        ) ?? {};
+      if (
+        !create ||
+        create.connectionGeneration > original.connectionGeneration ||
+        readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
+          'requested'
+      )
+        return;
+      const binding = this.readNanoHost((owner) =>
+        getWorkerStorageBinding(owner, { storageRef: create.storageRef })
+      );
+      if (
+        !binding ||
+        binding.workspaceId !== session.workspaceId ||
+        binding.deploymentId !== session.deploymentId ||
+        binding.runtimeTargetId !== session.runtimeTargetId ||
+        binding.currentSandboxBindingRef !== session.sandboxBindingRef ||
+        binding.attachmentGeneration !== create.generation ||
+        binding.scopeDigest !== workerStorageScopeDigest(session.workspaceId) ||
+        !['attached', 'unknown'].includes(binding.state)
+      )
+        return;
+      return {
+        storageRef: create.storageRef,
+        scopeDigest: binding.scopeDigest,
+        attachmentGeneration: create.generation,
+      };
+    };
+    const originalStorage = readOriginalStorage();
+    const assertOriginalSelection = () => {
+      assertCurrent();
+      if (!isDeepStrictEqual(readOriginalStorage(), originalStorage))
+        throw new NanoHostCleanupFencePendingError();
+    };
     const { resourceSummary: _diagnostic, ...result } = requireNanoHostResultObject(
       await this.sessionDispatch.effect({
         ...request,
-        stopObservation: observation,
-        beforeDelivery: () => assertCurrent,
-        consumeResult: async () => assertCurrent(),
+        stopObservation: { ...observation, ...(originalStorage ? { originalStorage } : {}) },
+        beforeDelivery: () => assertOriginalSelection,
+        consumeResult: async () => assertOriginalSelection(),
         signal: AbortSignal.timeout(15_000),
       })
     );
-    assertCurrent();
+    assertOriginalSelection();
     const proof = SandboxPhysicalStopResultSchema.parse({
       ...result,
       requestId: request.requestId,
@@ -3812,7 +3855,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       proof.incarnationId !== request.input.incarnationId ||
       proof.sandboxId !== request.input.sandboxId ||
       proof.originPhysicalEpoch !== original.physicalEpoch ||
-      proof.observingPhysicalEpoch !== observer.physicalEpoch
+      proof.observingPhysicalEpoch !== observer.physicalEpoch ||
+      !originalStorage ||
+      !isDeepStrictEqual(proof.writerObservation, { ...originalStorage, state: 'detached' })
     )
       throw new NanoHostCleanupFencePendingError();
     const { identityId, deploymentId, targetId, connectionGeneration } = observer;

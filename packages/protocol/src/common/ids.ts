@@ -143,9 +143,8 @@ export const SandboxAttachmentSelectorSchema = z.strictObject({
   attachmentGeneration: z.number().int().positive().safe(),
 });
 
-/** Observation of the original writer, independent of retained-byte condition. */
-export const SandboxStoppedWriterObservationSchema = z.strictObject({
-  state: z.literal('detached'),
+/** Selects the exact original storage reservation for read-only predecessor Stop. */
+export const SandboxOriginalStorageSelectorSchema = z.strictObject({
   storageRef: z
     .string()
     .min(1)
@@ -154,6 +153,11 @@ export const SandboxStoppedWriterObservationSchema = z.strictObject({
     .refine((ref) => ref.trim() === ref),
   scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   attachmentGeneration: z.number().int().positive().safe(),
+});
+
+/** Observation of the original writer, independent of retained-byte condition. */
+export const SandboxStoppedWriterObservationSchema = SandboxOriginalStorageSelectorSchema.extend({
+  state: z.literal('detached'),
 });
 
 /** A physical stop receipt contains the observing and original Epochs or preserves the hold. */

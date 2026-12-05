@@ -2302,6 +2302,7 @@ async fn poll_effect_command_once(
                 "backendSessionId",
                 "incarnationId",
                 "leaseId",
+                "originalStorage",
                 "packageSnapshotId",
                 "requestId",
                 "sandboxId",

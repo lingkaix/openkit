@@ -48,7 +48,8 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     const EPOCH_TWO: &str = "hepoch_019af584-9999-7abc-8123-456789abcdef";
     const EPOCH_THREE: &str = "hepoch_019af585-0000-7abc-8123-456789abcdef";
     let root = S6Root::new("older-stop-collision");
-    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    let (mut coordinator, worktree) =
+        EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
     coordinator.fixture_qualified_successor(EPOCH_THREE);
     let context = crate::credential_slots::CredentialSelectionContext {
         identity_id: "identity".into(),
@@ -145,9 +146,45 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         };
         proof
     };
+    let pending = json!({"state": "stop-pending"});
+    assert_eq!(observe(&make_stop(original.clone(), EPOCH_TWO)), pending);
+    let scope = coordinator.inspect_storage("storage-one", 1)["scopeDigest"].clone();
+    let scoped = |storage_ref: &str, scope: Value, generation: u64| {
+        let mut input = original.clone();
+        input["originalStorage"] = json!({"storageRef": storage_ref, "scopeDigest": scope,
+            "attachmentGeneration": generation});
+        input
+    };
+    let exact_selector = scoped("storage-one", scope.clone(), 1);
     assert_eq!(
-        observe(&make_stop(original.clone(), EPOCH_TWO))["proofKind"],
-        "epoch-fenced"
+        observe(&make_stop(exact_selector.clone(), EPOCH_TWO)),
+        pending
+    );
+    test_store(&root.0.join("volumes"))
+        .release_writer(&WriterAbsenceProof::fixture(None))
+        .unwrap();
+    fs::remove_dir_all(worktree.parent().unwrap().parent().unwrap()).unwrap();
+    assert_eq!(
+        coordinator.inspect_storage("storage-one", 1)["state"],
+        "incomplete"
+    );
+    for selector in [
+        scoped("foreign", scope.clone(), 1),
+        scoped("storage-one", scope.clone(), 2),
+        scoped(
+            "storage-one",
+            json!(format!("sha256:{}", "f".repeat(64))),
+            1,
+        ),
+    ] {
+        assert_eq!(observe(&make_stop(selector, EPOCH_TWO)), pending);
+    }
+    let proof = observe(&make_stop(exact_selector, EPOCH_TWO));
+    assert_eq!(proof["proofKind"], "epoch-fenced");
+    assert_eq!(
+        proof["writerObservation"],
+        json!({"state": "detached", "storageRef": "storage-one",
+        "scopeDigest": scope, "attachmentGeneration": 1})
     );
     let mut unbound = original.clone();
     unbound.as_object_mut().unwrap().remove("leaseId");
