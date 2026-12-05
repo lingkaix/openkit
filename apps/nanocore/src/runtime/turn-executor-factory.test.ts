@@ -3084,12 +3084,19 @@ describe('createConfiguredTurnExecutor', () => {
     const admitted = await admitIdleSupplyResident('continuity_key');
     const { coreDb, environmentPackage } = admitted;
     const sessionCompatibilityKey = sessionCompatibilityDigest(environmentPackage);
+    let startupPredecessorEpoch: string | null = null;
     try {
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
         env: {},
         workerControlGateway: new WorkerControlGateway(),
+        nanoHostSessionDispatch: createFactoryNanoHostDispatch([], {
+          observeStop(request) {
+            if (!startupPredecessorEpoch) throw new Error('Expected the original startup predecessor.');
+            return observeFactoryPriorEpochStop(coreDb, request, startupPredecessorEpoch);
+          },
+        }),
       });
       const backend = (
         runtime.turnExecutor as unknown as {
@@ -3180,6 +3187,7 @@ describe('createConfiguredTurnExecutor', () => {
       const originalTarget = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, 'target_continuity_key')
       )!;
+      startupPredecessorEpoch = originalTarget.physicalEpoch;
       await transitionTestNativeRuntimeTargetFields('close', coreDb, {
         targetId: originalTarget.targetId,
         closedGeneration: originalTarget.connectionGeneration,
