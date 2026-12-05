@@ -1098,8 +1098,8 @@
           "kind": "file-lock-owner",
           "symbol": "retainDataRootLock",
           "path": "apps/nanocore/src/bootstrap/lock.ts",
-          "lineStart": 35,
-          "lineEnd": 35
+          "lineStart": 46,
+          "lineEnd": 46
         }
       ],
       "tests": [
