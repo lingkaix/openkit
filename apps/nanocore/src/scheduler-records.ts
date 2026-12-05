@@ -623,6 +623,28 @@ export function requireSchedulerAdmissionEntry(
   return mapSchedulerAdmissionEntryRow(row);
 }
 
+/** Reads every retained admission that could claim either original Task identity. */
+export function listSchedulerAdmissionLineage(
+  coreDb: CoreDb,
+  input: { readonly turnId: string; readonly requestId: string }
+): Pick<
+  CoreSchedulerQueueEntry,
+  'queueEntryId' | 'requestId' | 'status' | 'threadId' | 'turnId' | 'workspaceId'
+>[] {
+  return coreDb.sqlite
+    .prepare(
+      `SELECT schema_version AS schemaVersion, queue_entry_id AS queueEntryId, request_id AS requestId, status,
+              workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId
+       FROM scheduler_admission_entries
+       WHERE turn_id = ? OR request_id = ?
+       ORDER BY queue_entry_id ASC`
+    )
+    .all(input.turnId, input.requestId)
+    .map((row) => readRetainedV1(row, () => row)) as ReturnType<
+    typeof listSchedulerAdmissionLineage
+  >;
+}
+
 /**
  * Returns the shared scheduler admission SELECT list.
  *

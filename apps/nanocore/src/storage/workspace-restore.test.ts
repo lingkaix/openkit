@@ -1,5 +1,3 @@
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -67,6 +66,7 @@ import {
   replaceRecoveryJournalProof,
 } from '../test-support/recovery-journal.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -90,7 +90,13 @@ import {
   verifyDataRootBackupManifest,
   writeHotDataRootBackup,
 } from './data-root-backup.js';
-import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from './db.js';
+import {
+  openCoreDb,
+  openWorkspaceDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from './db.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -99,14 +105,22 @@ import {
 } from './fs-layout.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
-import { WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
+import {
+  createWorkspaceBackup,
+  WORKSPACE_BACKUP_DATABASE_FORMATS,
+  WORKSPACE_BACKUP_POLICY,
+} from './workspace-backup.js';
 import {
   parseWorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './workspace-backup-bundle.js';
 import { abandonCapture, protectCapture } from './workspace-capture-protection.js';
 import { nativeProductScope, readNativeTurnHistory } from './workspace-file-records.js';
-import { archiveWorkspace } from './workspace-lifecycle.js';
+import {
+  archiveWorkspace,
+  deleteWorkspaceGeneration,
+  unarchiveWorkspace,
+} from './workspace-lifecycle.js';
 import { inspectWorkspaceRecoveryAtCore } from './workspace-move.js';
 import {
   runWorkspaceRecoveryCli,
@@ -2579,139 +2593,379 @@ describe('D0-2 same-deployment restore', () => {
         });
         expect(rows(siblingPath, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
         expect(existsSync(backupRoot)).toBe(false);
+        const coreDb = openCoreDb(f.dataRoot);
+        try {
+          await openAdmittedTestNanoHost(coreDb);
+          const owner = {
+            coreDb,
+            workspaceId: sibling.id,
+            store: f.store,
+            deletion: {
+              admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+              release: f.manifest.release,
+            },
+          };
+          const actor = { kind: 'user' as const, userId: f.ownerId };
+          const archived = await archiveWorkspace(owner, actor, false);
+          expect(archived.state).toBe('archived');
+          expect(rows(siblingPath, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
+          const result = await deleteWorkspaceGeneration(
+            owner,
+            actor,
+            readWorkspaceLifecycle(coreDb.sqlite, sibling.id)!.revision,
+            randomUUID()
+          );
+          expect(result.cleaned).toBe(true);
+          expect(readWorkspaceLifecycle(coreDb.sqlite, sibling.id)?.state).toBe('deleted');
+          expect(existsSync(siblingPath)).toBe(false);
+          const bundleRoot = join(
+            f.dataRoot,
+            'server/backups/workspaces',
+            sibling.id,
+            result.recoveryBackupId
+          );
+          await withVerifiedWorkspaceBackupBundle(
+            {
+              bundleRoot,
+              stagingParent: f.root,
+              admission: owner.deletion.admission,
+              expectedRelease: owner.deletion.release,
+              supportedDatabaseFormats: WORKSPACE_BACKUP_DATABASE_FORMATS,
+            },
+            async (backup) => {
+              expect(backup.manifestDigest).toBe(result.recoveryBackupManifestDigest);
+              const saved = join(f.root, 'retained-checkpoint.sqlite');
+              const bytes = [];
+              for await (const part of backup.readFile('db/workspace.sqlite')) bytes.push(part);
+              writeFileSync(saved, Buffer.concat(bytes));
+              expect(rows(saved, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
+            }
+          );
+        } finally {
+          coreDb.sqlite.close();
+        }
       }
     },
     120_000
   );
 
-  it('WM 377–381: current registry, membership, grants, restrictions, holds and expiry win over backup state', async () => {
-    const f = await fixture();
-    const core = openCoreDb(f.dataRoot);
-    revokeOpenKitAccessTokenRecord(core, f.credential.tokenId);
-    const currentOwner = allocateEntityId('usr');
-    const changedAt = new Date().toISOString();
-    core.sqlite.transaction(() => {
-      core.sqlite
-        .prepare(`INSERT INTO users
+  it.each(['old-owner', 'current-owner'] as const)(
+    'WM 377–381: current registry, membership, grants, restrictions, holds and expiry win over backup state (%s)',
+    async (backupOwner) => {
+      const f = await fixture();
+      const core = openCoreDb(f.dataRoot);
+      revokeOpenKitAccessTokenRecord(core, f.credential.tokenId);
+      const currentOwner = backupOwner === 'old-owner' ? allocateEntityId('usr') : f.ownerId;
+      const changedAt = new Date().toISOString();
+      if (backupOwner === 'old-owner')
+        core.sqlite.transaction(() => {
+          core.sqlite
+            .prepare(`INSERT INTO users
         (id, kind, display_name, email, email_verified, created_at, updated_at, status)
         VALUES (?, 'human', 'Current owner', ?, 0, ?, ?, 'active')`)
-        .run(currentOwner, `${currentOwner}@example.invalid`, Date.now(), Date.now());
-      core.sqlite
-        .prepare(`INSERT INTO workspace_members
+            .run(currentOwner, `${currentOwner}@example.invalid`, Date.now(), Date.now());
+          core.sqlite
+            .prepare(`INSERT INTO workspace_members
         (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at)
         VALUES (?,?,'active',NULL,?,NULL,1,?,?)`)
-        .run(workspaceId, currentOwner, changedAt, changedAt, changedAt);
-      core.sqlite
-        .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
+            .run(workspaceId, currentOwner, changedAt, changedAt, changedAt);
+          core.sqlite
+            .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
         WHERE workspace_id=?`)
-        .run(currentOwner, changedAt, workspaceId);
-      core.sqlite
-        .prepare(`UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1,
+            .run(currentOwner, changedAt, workspaceId);
+          core.sqlite
+            .prepare(`UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1,
         updated_at=? WHERE workspace_id=? AND user_id=?`)
-        .run(changedAt, changedAt, workspaceId, f.ownerId);
-    })();
-    core.sqlite.close();
-    const db = openWorkspaceDb(f.dataRoot, workspaceId);
-    try {
-      recordWorkspaceEvidenceBundle(db, {
-        id: 'evb_current_hold',
-        workspaceId,
-        threadId: null,
-        goalId: null,
-        turnId: null,
-        agentSessionId: null,
-        backendType: null,
-        sourceKind: 'legal-hold',
-        summary: 'Current hold',
-        rawEvidenceRefs: [],
-        redactedEvidenceRefs: [],
-        contentDigests: [],
-        retentionClass: 'legal-hold',
-        sensitivityClass: 'restricted',
-        importStatus: 'collected',
-        requiredFeatures: [],
-        createdAt: new Date().toISOString(),
-      });
-      expect(
-        compactWorkspaceEvidenceBundles({
-          workspaceDb: db,
+            .run(changedAt, changedAt, workspaceId, f.ownerId);
+        })();
+      core.sqlite.close();
+      const db = openWorkspaceDb(f.dataRoot, workspaceId);
+      try {
+        recordWorkspaceEvidenceBundle(db, {
+          id: 'evb_current_hold',
           workspaceId,
-          olderThan: '2021-01-01T00:00:00.000Z',
-        })
-      ).toEqual({ expiredCount: 1 });
-    } finally {
-      db.sqlite.close();
-    }
-    const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
-    const policy = managedThreadPolicy({
-      workspaceId,
-      threadId: DEMO_THREAD_ID,
-      userId: f.ownerId,
-    });
-    const priorConfig = WorkspaceConfigSchema.parse(
-      parseJsoncObject(readFileSync(configPath, 'utf8'))
-    );
-    const config = WorkspaceConfigSchema.parse({
-      ...priorConfig,
-      schemaVersion: 1,
-      requiredFeatures: [
-        ...new Set([...(priorConfig.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
-      ],
-      workspace: {
-        ...priorConfig.workspace,
-        name: 'Current restricted Workspace',
-        policy: { mediation: policy },
-      },
-    });
-    const configBytes = Buffer.from(
-      `// Current post-capture policy: 🌍\r\n${JSON.stringify(config, null, 2)}\r\n`,
-      'utf8'
-    );
-    writeFileSync(configPath, configBytes);
-    const capturedCatalog = readWorkspaceResourceCatalog(f.dataRoot, workspaceId);
-    const currentCatalog = {
-      ...capturedCatalog,
-      revision: capturedCatalog.revision + 1,
-      recoveryNote: 'Current post-capture catalog',
-      mcp: { ...capturedCatalog.mcp, recoveryNote: 'Retained current annotation' },
-    };
-    publishWorkspaceResourceCatalog({
-      dataRoot: f.dataRoot,
-      workspaceId,
-      expectedRevision: capturedCatalog.revision,
-      catalog: currentCatalog,
-    });
-    await archiveRestorePredecessor(f, currentOwner);
-    const selected = workspaceDbPath(f.dataRoot, workspaceId);
-    const predecessor = readFileSync(selected);
-    const current = Object.fromEntries(
-      ['workspace_registry', 'workspace_members', 'openkit_access_tokens'].map((table) => [
-        table,
-        rows(coreDbPath(f.dataRoot), table),
-      ])
-    );
-    const safety = rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles');
-    const output: string[] = [];
-    // The public CLI accepts a relative root with the same current-safety obligations.
+          threadId: null,
+          goalId: null,
+          turnId: null,
+          agentSessionId: null,
+          backendType: null,
+          sourceKind: 'legal-hold',
+          summary: 'Current hold',
+          rawEvidenceRefs: [],
+          redactedEvidenceRefs: [],
+          contentDigests: [],
+          retentionClass: 'legal-hold',
+          sensitivityClass: 'restricted',
+          importStatus: 'collected',
+          requiredFeatures: [],
+          createdAt: new Date().toISOString(),
+        });
+        expect(
+          compactWorkspaceEvidenceBundles({
+            workspaceDb: db,
+            workspaceId,
+            olderThan: '2021-01-01T00:00:00.000Z',
+          })
+        ).toEqual({ expiredCount: 1 });
+      } finally {
+        db.sqlite.close();
+      }
+      const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+      const policy = managedThreadPolicy({
+        workspaceId,
+        threadId: DEMO_THREAD_ID,
+        userId: f.ownerId,
+      });
+      const priorConfig = WorkspaceConfigSchema.parse(
+        parseJsoncObject(readFileSync(configPath, 'utf8'))
+      );
+      const config = WorkspaceConfigSchema.parse({
+        ...priorConfig,
+        schemaVersion: 1,
+        requiredFeatures: [
+          ...new Set([...(priorConfig.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
+        ],
+        workspace: {
+          ...priorConfig.workspace,
+          name: 'Current restricted Workspace',
+          policy: { mediation: policy },
+        },
+      });
+      const configBytes = Buffer.from(
+        `// Current post-capture policy: 🌍\r\n${JSON.stringify(config, null, 2)}\r\n`,
+        'utf8'
+      );
+      writeFileSync(configPath, configBytes);
+      const capturedCatalog = readWorkspaceResourceCatalog(f.dataRoot, workspaceId);
+      const currentCatalog = {
+        ...capturedCatalog,
+        revision: capturedCatalog.revision + 1,
+        recoveryNote: 'Current post-capture catalog',
+        mcp: { ...capturedCatalog.mcp, recoveryNote: 'Retained current annotation' },
+      };
+      publishWorkspaceResourceCatalog({
+        dataRoot: f.dataRoot,
+        workspaceId,
+        expectedRevision: capturedCatalog.revision,
+        catalog: currentCatalog,
+      });
+      const catalogPath = join(f.dataRoot, 'workspaces', workspaceId, 'catalog/catalog.json');
+      const catalogBytes = readFileSync(catalogPath);
+      await archiveRestorePredecessor(f, currentOwner);
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      const predecessor = readFileSync(selected);
+      const current = Object.fromEntries(
+        ['workspace_registry', 'workspace_members', 'openkit_access_tokens'].map((table) => [
+          table,
+          rows(coreDbPath(f.dataRoot), table),
+        ])
+      );
+      const safety = rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles');
+      const output: string[] = [];
+      if (backupOwner === 'old-owner') {
+        await expect(runCli(f.argv, (line) => output.push(line), f)).rejects.toMatchObject({
+          code: 'safety-unproved',
+          message: expect.stringContaining('workspace.unarchive'),
+        });
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+        expect(readFileSync(selected)).toEqual(predecessor);
+        for (const [table, expected] of Object.entries(current))
+          expect(rows(coreDbPath(f.dataRoot), table)).toEqual(expected);
+        expect(output).toEqual([]);
+      } else {
+        const original = current.workspace_registry as Record<string, unknown>[];
+        const report = await runCli(f.argv, (line) => output.push(line), f);
+        expect(report).toMatchObject({
+          command: 'restore',
+          disposition: 'restored',
+          workspaceId,
+          restrictedRecovery: false,
+          capture: {
+            backupId: f.manifest.backupId,
+            sourceDeploymentId: f.manifest.sourceDeploymentId,
+          },
+        });
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(selected);
+        const registryNow = rows(coreDbPath(f.dataRoot), 'workspace_registry') as Record<
+          string,
+          unknown
+        >[];
+        expect(registryNow).toEqual(
+          original.map((row) =>
+            row.workspace_id === workspaceId
+              ? {
+                  ...row,
+                  lifecycle_state: 'active',
+                  active_db_generation: 2,
+                  revision: Number(row.revision) + 2,
+                  updated_at: expect.any(String),
+                }
+              : row
+          )
+        );
+        for (const table of ['workspace_members', 'openkit_access_tokens'])
+          expect(rows(coreDbPath(f.dataRoot), table)).toEqual(current[table]);
+        expect(output.map((line) => JSON.parse(line))).toEqual([report]);
+      }
+      expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles')).toEqual(safety);
+      expect(readFileSync(configPath)).toEqual(configBytes);
+      expect(
+        WorkspaceConfigSchema.parse(parseJsoncObject(readFileSync(configPath, 'utf8'))).workspace
+          .policy?.mediation
+      ).toEqual(policy);
+      expect(readWorkspaceResourceCatalog(f.dataRoot, workspaceId)).toEqual(currentCatalog);
+      expect(readFileSync(catalogPath)).toEqual(catalogBytes);
+      expect(rows(coreDbPath(f.dataRoot), 'openkit_access_tokens')).toContainEqual(
+        expect.objectContaining({ token_id: f.credential.tokenId, status: 'revoked' })
+      );
+      expect(output.join('')).not.toContain(f.root);
+      if (backupOwner === 'old-owner') {
+        const coreDb = openCoreDb(f.dataRoot);
+        try {
+          await unarchiveWorkspace(
+            { coreDb, workspaceId, store: f.store },
+            { kind: 'user', userId: currentOwner }
+          );
+          expect(readWorkspaceLifecycle(coreDb.sqlite, workspaceId)).toMatchObject({
+            state: 'active',
+            ownerId: currentOwner,
+            generation: 1,
+          });
+        } finally {
+          coreDb.sqlite.close();
+        }
+      }
+    },
+    120_000
+  );
+
+  it('restores a verified Workspace from an Archived predecessor with a relative CLI data root', async () => {
+    const f = await fixture();
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
     const relativeRoot = relative(process.cwd(), f.dataRoot);
     const argv = f.argv.map((value) => (value === f.dataRoot ? relativeRoot : value));
-    await expect(runCli(argv, (line) => output.push(line), f)).rejects.toMatchObject({
-      code: 'safety-unproved',
+    await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
+      command: 'restore',
+      disposition: 'restored',
+      workspaceId,
     });
-    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
-    expect(readFileSync(selected)).toEqual(predecessor);
-    for (const [table, expected] of Object.entries(current))
-      expect(rows(coreDbPath(f.dataRoot), table)).toEqual(expected);
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles')).toEqual(safety);
-    expect(readFileSync(configPath)).toEqual(configBytes);
-    expect(
-      WorkspaceConfigSchema.parse(parseJsoncObject(readFileSync(configPath, 'utf8'))).workspace
-        .policy?.mediation
-    ).toEqual(policy);
-    expect(readWorkspaceResourceCatalog(f.dataRoot, workspaceId)).toEqual(currentCatalog);
-    expect(output).toEqual([]);
-    expect(output.join('')).not.toContain(f.root);
-  }, 120_000);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(predecessor);
+  });
+
+  it.each(['relative', 'absolute', 'unreadable NanoHost'] as const)(
+    'uses stopped runtime evidence for a pure cancelled checkpoint through the CLI: %s',
+    async (mode) => {
+      const f = await fixture();
+      const thread = await f.store.createThread(workspaceId, 'Cancelled before admission');
+      const identity = { workspaceId, threadId: thread.id, turnId: allocateEntityId('tu') };
+      const requestId = randomUUID();
+      const queueEntryId = `restore-maintenance-${requestId}`;
+      const core = openCoreDb(f.dataRoot);
+      const selectedDb = openWorkspaceDb(f.dataRoot, workspaceId);
+      try {
+        createSchedulerAdmissionEntry(core, {
+          ...identity,
+          backendId: 'nanohost',
+          queueEntryId,
+          requestId,
+          requestedAgentId: 'agent_codex_host',
+          triggerActor: { kind: 'user', id: f.ownerId },
+          inputRef: schedulerFixtureInput(
+            workspaceId,
+            identity.turnId,
+            'Cancelled before Turn publication.'
+          ),
+        });
+        cancelSchedulerAdmissionEntry(core, { queueEntryId, workspaceId });
+        await openTestNativeWorkspace(selectedDb);
+        await upsertWorkerCheckpoint(selectedDb, {
+          ...identity,
+          requestId,
+          requestInputHash: `sha256:${requestId}`,
+          stage: 'failed',
+          stopReason: 'error',
+          workerSessionId: null,
+          goalId: null,
+          taskId: null,
+          iteration: 0,
+          contextDigest: null,
+        });
+        expect(
+          await getControlStoreWorkerClient().provisionServerOwner(
+            f.dataRoot,
+            serverWorkStorageDescriptor
+          )
+        ).toEqual({
+          state: 'ready',
+          owner: 'server-work',
+        });
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        selectedDb.sqlite.close();
+        core.sqlite.close();
+      }
+      const stoppedProof = await cleanCancelledAdmissionTaskCheckpoints({
+        apply: false,
+        dataRoot: f.dataRoot,
+        backupRoot: join(f.root, 'dry-checkpoints'),
+        checkpoints: [identity],
+      });
+      expect(stoppedProof.rows).toMatchObject([
+        { ...identity, decision: 'removable', reason: 'cancelled-admission' },
+      ]);
+      expect(stoppedProof.removedCount).toBe(0);
+
+      const bundleRoot = join(f.root, 'capture-from-owner');
+      await createWorkspaceBackup({
+        ...WORKSPACE_BACKUP_POLICY,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        expectedSourceDeploymentId: f.manifest.sourceDeploymentId,
+        expectedRelease: f.manifest.release,
+        source: { kind: 'stopped-data-root', dataRoot: f.dataRoot },
+        stagingParent: f.root,
+        bundleRoot,
+        admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+      });
+      await archiveRestorePredecessor(f);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const checkpoints = rows(predecessor, 'worker_turn_checkpoints');
+      expect(checkpoints).toHaveLength(1);
+      expect(getControlStoreWorkerClient().readAdmittedNanoHost(f.dataRoot, () => true).state).toBe(
+        'unavailable'
+      );
+      const dataRoot = mode === 'relative' ? relative(process.cwd(), f.dataRoot) : f.dataRoot;
+      const argv = f.argv.map((value) =>
+        value === f.dataRoot ? dataRoot : value === f.bundleRoot ? bundleRoot : value
+      );
+      if (mode === 'unreadable NanoHost') {
+        renameSync(
+          serverStoragePath(f.dataRoot, 'nanohost'),
+          join(f.root, 'unavailable-nanohost.sqlite')
+        );
+        await refuses(f, 'safety-unproved', argv);
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+        expect(
+          rows(coreDbPath(f.dataRoot), 'workspace_registry').find(
+            (row) => row.workspace_id === workspaceId
+          )
+        ).toMatchObject({ lifecycle_state: 'archived' });
+        expect(rows(predecessor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+        return;
+      }
+      await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
+        command: 'restore',
+        disposition: 'restored',
+        workspaceId,
+      });
+      const successor = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(successor).not.toBe(predecessor);
+      expect(rows(successor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+    },
+    120_000
+  );
 
   it('WM 377: a verified bundle from another deployment refuses deployment-mismatch before replacement', async () => {
     const f = await fixture();

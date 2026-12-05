@@ -40,6 +40,10 @@ import {
   fileContentSchema,
 } from './control-store-product-records.js';
 import {
+  type ReadCheckpointNativeEvidence,
+  withStoppedWorkspaceTaskEvidence,
+} from './control-store-recovery.js';
+import {
   type ControlRecoveryNativeBinding,
   type ControlRecoveryNativeCall,
   getControlStoreWorkerClient,
@@ -668,15 +672,25 @@ export function openRecoveryDatabase(path: string): Database.Database {
     throw error;
   }
 }
+/** Reads Task evidence during an offline recovery while its root lock is still held. */
+export type ReadStoppedWorkspaceTaskEvidence = <Value>(
+  read: (readNativeEvidence: ReadCheckpointNativeEvidence) => Value
+) => Promise<Awaited<Value>>;
+
 /** Holds the existing root lock throughout one explicit offline decision; never composes a server. */
 export async function withRecoveryRoot<T>(
   dataRoot: string,
-  body: (core: CoreDb, fileAdmission: FileStorageAdmission) => Promise<T>
+  body: (
+    core: CoreDb,
+    fileAdmission: FileStorageAdmission,
+    readTaskEvidence: ReadStoppedWorkspaceTaskEvidence
+  ) => Promise<T>
 ): Promise<T> {
   let lock: ReturnType<typeof acquireDataRootLock> | undefined;
   let core: CoreDb | undefined;
   try {
-    lock = acquireDataRootLock(dataRoot, { bootId: randomUUID() });
+    const ownedLock = acquireDataRootLock(dataRoot, { bootId: randomUUID() });
+    lock = ownedLock;
     // Restore and MOVE replace live paths only after excluding the live server.
     closeWorkspaceProductReadHandles(dataRoot);
     const stat = lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false });
@@ -684,7 +698,9 @@ export async function withRecoveryRoot<T>(
     core = openExistingCoreDbWithIntegrityCheck(dataRoot);
     const fileAdmission = configuredFileStorageAdmission(dataRoot);
     getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
-    return await body(core, fileAdmission);
+    return await body(core, fileAdmission, (read) =>
+      withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, read)
+    );
   } catch (error) {
     if (error instanceof WorkspaceRecoveryError) throw error;
     if (error instanceof DataRootLockError) refuseRecovery('root-locked');

@@ -16,11 +16,17 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
+import {
+  publishWorkspaceResourceCatalog,
+  readWorkspaceResourceCatalog,
+} from '../catalog/resource-catalog.js';
+import { parseJsoncObject } from '../config/jsonc.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
 import { agentSessionCompatibilityKeyFromPackage } from '../runtime/aep-snapshot-ledger.js';
@@ -1745,6 +1751,13 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
       ownerId: baseTemplate.ownerId,
     };
     workspaceId = source.goodId;
+    const catalog = readWorkspaceResourceCatalog(sourceRoot, workspaceId);
+    publishWorkspaceResourceCatalog({
+      dataRoot: sourceRoot,
+      workspaceId,
+      expectedRevision: catalog.revision,
+      catalog,
+    });
     const sharedCommandRoot = mkdtempSync(join(tmpdir(), 'd0-target-crash-tpl-'));
     templateRoots.push(sharedCommandRoot);
     sharedBundleRoot = join(sharedCommandRoot, 'bundle');
@@ -1861,15 +1874,64 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
       expect(cold.core.members).toEqual([]);
       expect(cold.core.queued).toEqual([]);
       expect(cold.core.attempts).toEqual([]);
-      expect(JSON.parse(cold.workspace.authority.record_json)).toMatchObject({ id: workspaceId });
-      const candidate = bytes(cold.core.admission.candidate_ref);
-      expect(candidate).toEqual(
+      expect(JSON.parse(cold.workspace.authority.record_json)).toMatchObject({
+        id: workspaceId,
+        importedFrom: {
+          sourceWorkspaceId: workspaceId,
+          sourceDeploymentId: capture.capture!.sourceDeploymentId,
+          manifestDigest: capture.capture!.manifestDigest,
+        },
+      });
+      expect(cold.workspace.calls).toEqual([
+        expect.objectContaining({ call_id: source.callId, status: 'unknown' }),
+      ]);
+      expect(cold.workspace.pending).toEqual([]);
+
+      const candidateRoot = cold.core.admission.candidate_ref;
+      const candidate = bytes(candidateRoot);
+      // The private preparation owns these three members. Publication still has no effects.
+      const preparedMembers = [
+        '/catalog/catalog.json',
+        '/config/workspace.jsonc',
+        '/db/workspace.sqlite',
+      ];
+      const unmodifiedMembers = (files: Record<string, string>) =>
         Object.fromEntries(
-          Object.entries(sealedBytes).filter(
-            ([path]) => !['/manifest.json', '/seal.json'].includes(path)
-          )
-        )
+          Object.entries(files).filter(([path]) => !preparedMembers.includes(path))
+        );
+      const { '/manifest.json': _manifest, '/seal.json': _seal, ...sourceFiles } = sealedBytes;
+      expect(Object.keys(candidate).sort()).toEqual(Object.keys(sourceFiles).sort());
+      expect(unmodifiedMembers(candidate)).toEqual(unmodifiedMembers(sourceFiles));
+      const originalCatalog = JSON.parse(
+        readFileSync(join(bundleRoot, 'catalog/catalog.json'), 'utf8')
       );
+      expect(JSON.parse(readFileSync(join(candidateRoot, 'catalog/catalog.json'), 'utf8'))).toEqual(
+        {
+          ...originalCatalog,
+          revision: originalCatalog.revision + 1,
+        }
+      );
+      const originalConfig = parseJsoncObject(
+        readFileSync(join(bundleRoot, 'config/workspace.jsonc'), 'utf8')
+      ) as {
+        workspace: Record<string, unknown>;
+        requiredFeatures?: string[];
+      };
+      expect(
+        parseJsoncObject(readFileSync(join(candidateRoot, 'config/workspace.jsonc'), 'utf8'))
+      ).toEqual({
+        ...originalConfig,
+        requiredFeatures: [
+          ...new Set([
+            ...(originalConfig.requiredFeatures ?? []),
+            WORKSPACE_RESOURCE_POLICY_FEATURE,
+          ]),
+        ],
+        workspace: {
+          ...originalConfig.workspace,
+          policy: { mediation: { schemaVersion: 1, statements: [] } },
+        },
+      });
       expect(bytes(bundleRoot)).toEqual(sealedBytes);
 
       const starting = boot(targetRoot);
@@ -1896,6 +1958,7 @@ describe('D0 RED-3 target crash boundaries / WM 434–441', () => {
         expect.soft(callStatus(targetRoot, DEMO_WORKSPACE_ID, siblingCall)).toBe('unknown');
       }
       expect.soft(crashTargetState(targetRoot, workspaceId, requestId)).toEqual(cold);
+      expect(bytes(candidateRoot)).toEqual(candidate);
       expect.soft(bytes(bundleRoot)).toEqual(sealedBytes);
       expect
         .soft(crashSourceState({ ...source, badId: workspaceId }, backupId))

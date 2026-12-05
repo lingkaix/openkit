@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';
@@ -168,7 +168,7 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
     return value;
   };
   const workspace = () => entity('workspace-id', 'ws');
-  const scope = () => ({ dataRoot: text('data-root'), workspaceId: workspace() });
+  const scope = () => ({ dataRoot: resolve(text('data-root')), workspaceId: workspace() });
   const backup = () => entity('backup-id', 'wsbak');
   const request = () => {
     const value = text('request-id');

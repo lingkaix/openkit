@@ -13,6 +13,11 @@ import type { ExecutionBackendCorrelation } from './execution-backend.js';
 import { notifySchedulerCapacityRelease } from './scheduler-capacity-wake.js';
 
 export { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js';
+export {
+  prepareNativeExecutionEvidence,
+  provesCancelledTaskBeforeAdmission,
+  type ReadCheckpointNativeEvidence,
+} from './execution-attempt-checkpoint-proof.js';
 
 export {
   EXECUTION_ATTEMPT_BUDGET_MS,

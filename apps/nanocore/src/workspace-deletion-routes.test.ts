@@ -1428,20 +1428,10 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
     applyMigrations(coreDb);
     await openAdmittedTestNanoHost(coreDb);
     ensureLocalUser(coreDb);
-    const now = Date.now();
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO users (
-          id, display_name, email, email_verified, created_at, updated_at, kind, status, disabled_at
-        ) VALUES ('usr_00000000-0000-768a-8658-44c33d82c1f5', 'Admin', 'admin@example.com', false, ?, ?, 'human', 'active', NULL)`
-      )
-      .run(now, now);
-    const admin = createOpenKitAccessTokenRecord(coreDb, {
-      expiresAt: '2999-01-01T00:00:00.000Z',
-      ownerUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
-      scope: 'server-admin',
-      workspaceIds: [],
-    });
+    const admin = createDeletionRouteAdministrator(
+      coreDb,
+      'usr_00000000-0000-768a-8658-44c33d82c1f5'
+    );
     const store = new FsStore({ dataRoot });
     const workspace = await store.createWorkspace('Live disabled owner deletion fixture');
     const deletingWorkspace = await store.createWorkspace('Post-transition disabled owner fixture');
@@ -1825,6 +1815,62 @@ it.each(['before-closure', 'after-closure', 'replaced-database'] as const)(
     }
   }
 );
+
+it('refuses W8 when a distinct administrator disables the original owner after the final cut', async () => {
+  const f = await nativeDeletionRouteFixture();
+  const original = durableBytes.copyVerifiedFile;
+  const copy = vi.spyOn(durableBytes, 'copyVerifiedFile');
+  const reap = vi.spyOn(durableBytes, 'removeIdentifiedCanonicalEntry');
+  try {
+    const archived = await archiveDeletionFixture(f);
+    const admin = createDeletionRouteAdministrator(f.coreDb, allocateEntityId('usr'));
+    const app = createApp({
+      coreDb: f.coreDb,
+      dataRoot: f.dataRoot,
+      mode: 'server',
+      store: f.store,
+      releaseIdentity: deletionRouteReleaseIdentity(),
+      turnExecutor: new SimulatedTurnExecutor({ coreDb: f.coreDb }),
+    });
+    const selected = workspaceDbPath(f.dataRoot, f.workspace.id);
+    const root = join(f.dataRoot, 'workspaces', f.workspace.id);
+    const before = stagedDeletionBytes(root);
+    let disabled = false;
+    copy.mockImplementation(async (input) => {
+      const result = await original(input);
+      if (input.sourcePath === selected && !input.destinationPath && !disabled) {
+        expect(
+          readdirSync(join(f.dataRoot, 'server/exports/workspace-closures', f.workspace.id))
+        ).toHaveLength(1);
+        expect(
+          f.coreDb.sqlite.transaction(() => disableCanonicalUser(f.coreDb, f.actorId)).immediate()
+        ).toMatchObject({ changed: true });
+        expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(archived);
+        disabled = true;
+      }
+      return result;
+    });
+    const response = await invokeDeletionWithToken(f, app, admin.secret, archived.revision);
+    expect(disabled).toBe(true);
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'workspace_deletion_blocked' });
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspace.id)).toEqual(archived);
+    expect(deletionReceipts(f)).toEqual([]);
+    expect(
+      f.coreDb.sqlite
+        .prepare("SELECT 1 FROM audit_events WHERE request_id = ? AND action = 'workspace.delete'")
+        .all(f.requestId)
+    ).toEqual([]);
+    expect(stagedDeletionBytes(root)).toEqual(before);
+    expect(reap).not.toHaveBeenCalled();
+  } finally {
+    copy.mockRestore();
+    reap.mockRestore();
+    await shutdownControlStoreWorkerClient();
+    f.coreDb.sqlite.close();
+    rmSync(f.dataRoot, { recursive: true, force: true });
+  }
+}, 120_000);
 
 it('preserves private Thread ownership only in the sealed W8 backup', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-private-deletion-backup-'));
@@ -2450,6 +2496,24 @@ async function nativeDeletionRouteFixture(admitNanoHost = true) {
       )
     );
   return { dataRoot, coreDb, workspace, requestId, invoke, app, store, actorId };
+}
+
+/** Seeds the original independent administrator and creates its real server-admin token. */
+function createDeletionRouteAdministrator(coreDb: ReturnType<typeof openCoreDb>, adminId: string) {
+  const now = Date.now();
+  coreDb.sqlite
+    .prepare(
+      `INSERT INTO users (
+        id, display_name, email, email_verified, created_at, updated_at, kind, status, disabled_at
+      ) VALUES (?, 'Admin', 'admin@example.com', false, ?, ?, 'human', 'active', NULL)`
+    )
+    .run(adminId, now, now);
+  return createOpenKitAccessTokenRecord(coreDb, {
+    expiresAt: '2999-01-01T00:00:00.000Z',
+    ownerUserId: adminId,
+    scope: 'server-admin',
+    workspaceIds: [],
+  });
 }
 
 /** Submits the exact route request with the supplied current credential. */
