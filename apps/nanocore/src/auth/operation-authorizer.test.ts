@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,8 +44,9 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { deleteWorkspaceGeneration } from '../storage/workspace-lifecycle.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -55,10 +57,6 @@ import { workspaceMembershipDecisionFixture } from '../test-support/resource-pol
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
-import {
-  createWorkspaceDeletionRequest,
-  writeWorkspaceDeletionRequest,
-} from '../workspace-deletion-request.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
@@ -2436,68 +2434,67 @@ describe('central Workspace operation authorizer', () => {
   });
 
   it('requires exact workspace.delete truth even for a usable original-owner administrator and denies content', async () => {
-    const record = createWorkspaceDeletionRequest(fixture.dataRoot, {
-      workspaceId: fixture.workspace.id,
-      originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      expectedRegistryRevision: 2,
-      confirmation: `permanently-delete-workspace:${fixture.workspace.id}:2`,
-      requestId: 'cae8ee19-e909-42b4-8612-52f37638d568',
-      createdAt: new Date().toISOString(),
+    const workspaceId = fixture.foreignWorkspace.id;
+    const revision = await deleteFixtureThroughW8(workspaceId);
+    const terminalFacts = () => ({
+      registry: readWorkspaceLifecycle(fixture.coreDb.sqlite, workspaceId),
+      receipts: fixture.coreDb.sqlite
+        .prepare(
+          "SELECT * FROM idempotency_requests WHERE command_name = 'workspace.lifecycle-delete'"
+        )
+        .all(),
     });
-    writeWorkspaceDeletionRequest(fixture.dataRoot, { ...record, phase: 'blocked' });
-    markWorkspaceDeleting(fixture.workspace.id);
+    const before = terminalFacts();
+    expect(before.receipts).toHaveLength(1);
     presentServerAdmin('usr_00000000-0000-7000-8000-000000000001', 'token_admin_delete_retry');
 
-    const retry = await requestWorkspaceDeletion(fixture.workspace.id);
+    const retry = await requestWorkspaceDeletion(workspaceId, revision);
     const content = await fixture.app.request(
-      ...operationRequest('workspace.dashboard', { workspaceId: fixture.workspace.id })
+      ...operationRequest('workspace.dashboard', { workspaceId })
     );
 
     expect(retry.status, await retry.clone().text()).toBe(409);
-    await expect(retry.json()).resolves.toMatchObject({ code: 'recovery_required' });
+    await expect(retry.json()).resolves.toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('exact original workspace.delete request'),
+    });
     expect(fixture.deleteWorkspaceHandlerReads()).toBe(0);
+    expect(terminalFacts()).toEqual(before);
     expect(content.status).toBe(403);
     await expect(content.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
   });
 
   it('admits a current foreign administrator to workspace.delete truth checks while denying revoked and disabled authority', async () => {
-    const record = createWorkspaceDeletionRequest(fixture.dataRoot, {
-      workspaceId: fixture.workspace.id,
-      originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      expectedRegistryRevision: 2,
-      confirmation: `permanently-delete-workspace:${fixture.workspace.id}:2`,
-      requestId: 'cae8ee19-e909-42b4-8612-52f37638d568',
-      createdAt: new Date().toISOString(),
-    });
-    writeWorkspaceDeletionRequest(fixture.dataRoot, { ...record, phase: 'blocked' });
-    markWorkspaceDeleting(fixture.workspace.id);
+    const workspaceId = fixture.foreignWorkspace.id;
+    const revision = await deleteFixtureThroughW8(workspaceId);
     fixture.actorState.current = {
       kind: 'session',
       userId: 'usr_00000000-0000-7241-80d8-0d46cb74b40d',
     };
-    const ordinary = await requestWorkspaceDeletion(fixture.workspace.id);
+    const ordinary = await requestWorkspaceDeletion(workspaceId, revision);
     expect(ordinary.status).toBe(403);
     await expect(ordinary.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
     presentServerAdmin('usr_00000000-0000-7241-80d8-0d46cb74b40d', 'token_admin_delete_foreign');
-    const foreign = await requestWorkspaceDeletion(fixture.workspace.id);
+    const foreign = await requestWorkspaceDeletion(workspaceId, revision);
     presentServerAdmin('usr_00000000-0000-7000-8000-000000000001', 'token_admin_delete_revoked');
     revokeOpenKitAccessTokenRecord(fixture.coreDb, 'token_admin_delete_revoked');
-    const revoked = await requestWorkspaceDeletion(fixture.workspace.id);
+    const revoked = await requestWorkspaceDeletion(workspaceId, revision);
     presentServerAdmin('usr_00000000-0000-7000-8000-000000000001', 'token_admin_delete_disabled');
     fixture.coreDb.sqlite
       .prepare(
         `UPDATE users SET status = 'disabled' WHERE id = 'usr_00000000-0000-7000-8000-000000000001'`
       )
       .run();
-    const disabled = await requestWorkspaceDeletion(fixture.workspace.id);
+    const disabled = await requestWorkspaceDeletion(workspaceId, revision);
 
     expect(foreign.status).toBe(409);
     expect(revoked.status).toBe(403);
     expect(disabled.status).toBe(403);
     expect(fixture.deleteWorkspaceHandlerReads()).toBe(0);
-    await expect(foreign.json()).resolves.toMatchObject({ code: 'recovery_required' });
+    await expect(foreign.json()).resolves.toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('exact original workspace.delete request'),
+    });
     await expect(revoked.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
     await expect(disabled.json()).resolves.toMatchObject({ code: 'workspace_access_denied' });
   });
@@ -2536,29 +2533,43 @@ function submitAdministrationConversation(body: Record<string, unknown>): Promis
   );
 }
 
-/** Marks one existing registry row as deleting without changing its owner. */
-function markWorkspaceDeleting(workspaceId: string): void {
-  fixture.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_registry
-       SET status = 'deleting', revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ?`
-    )
-    .run(new Date().toISOString(), workspaceId);
+/** Commits a real terminal receipt, distinct from the unbound request in the authority probes. */
+async function deleteFixtureThroughW8(workspaceId: string): Promise<number> {
+  await openAdmittedTestNanoHost(fixture.coreDb);
+  const archived = await fixture.app.request(
+    ...operationRequest('workspace.archive', { workspaceId })
+  );
+  expect(archived.status, await archived.clone().text()).toBe(200);
+  expect(await archived.json()).toMatchObject({ state: 'archived' });
+  const { revision } = readWorkspaceLifecycle(fixture.coreDb.sqlite, workspaceId)!;
+  const deleted = await deleteWorkspaceGeneration(
+    {
+      coreDb: fixture.coreDb,
+      store: fixture.store,
+      workspaceId,
+      deletion: {
+        admission: new FileStorageAdmission(fixture.dataRoot, () => 1_000_000n),
+        release: { version: 'source', buildId: '1'.repeat(40) },
+      },
+    },
+    fixture.actorState.current,
+    revision,
+    randomUUID()
+  );
+  expect(deleted.cleaned).toBe(true);
+  return revision;
 }
 
-/** Posts an explicit canonical workspace.delete request without inventing missing deletion truth. */
-function requestWorkspaceDeletion(workspaceId: string): Promise<Response> {
+/** Posts an unbound terminal request through the real public authority path. */
+function requestWorkspaceDeletion(workspaceId: string, revision: number): Promise<Response> {
   return fixture.app.request(
     ...operationRequest(
       'workspace.delete',
-      { workspaceId: workspaceId },
+      { workspaceId },
       {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          confirmation: `permanently-delete-workspace:${workspaceId}:2`,
-          expectedRegistryRevision: 2,
+          confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+          expectedRegistryRevision: revision,
           requestId: 'cae8ee19-e909-42b4-8612-52f37638d568',
         }),
       }

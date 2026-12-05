@@ -108,6 +108,44 @@ CREATE TABLE `nanohost_transport_tokens` (
 	`last_used_source` text
 );
 --> statement-breakpoint
+CREATE TABLE `sandbox_participants` (
+	`workspace_id` text NOT NULL,
+	`db_generation` integer NOT NULL CHECK (`db_generation` > 0),
+	`sandbox_id` text NOT NULL,
+	`sandbox_incarnation` text NOT NULL,
+	`participant_id` text NOT NULL,
+	`agent_session_id` text NOT NULL,
+	`agent_id` text NOT NULL,
+	`thread_id` text NOT NULL,
+	`turn_id` text NOT NULL,
+	`run_occurrence_id` text NOT NULL,
+	`task_id` text,
+	`goal_id` text,
+	`principal_id` text NOT NULL,
+	`role` text NOT NULL,
+	`sharing_group` text NOT NULL,
+	`exposure_digest` text NOT NULL,
+	`exposure_version` text NOT NULL,
+	`physical_group_id` text NOT NULL,
+	`original_launch_ref` text NOT NULL UNIQUE,
+	`launch_spec_digest` text NOT NULL,
+	`original_placement_ref` text NOT NULL,
+	`attempt_id` text NOT NULL,
+	`volume_id` text,
+	`volume_generation` integer,
+	`storage_ref` text,
+	`attachment_generation` integer,
+	`work_slot_ref` text,
+	`agent_session_runtime_binding_id` text NOT NULL,
+	`harness_instance_id` text NOT NULL,
+	`harness_sequence` integer NOT NULL,
+	`state` text NOT NULL CHECK (`state` IN ('claimed', 'closing', 'disposed')),
+	`schema_version` integer NOT NULL,
+	PRIMARY KEY (`workspace_id`, `db_generation`, `sandbox_id`, `sandbox_incarnation`, `participant_id`),
+	CHECK ((`volume_id` IS NULL AND `volume_generation` IS NULL AND `storage_ref` IS NULL AND `attachment_generation` IS NULL AND `work_slot_ref` IS NULL) OR
+	       (`volume_id` IS NOT NULL AND `volume_generation` IS NOT NULL AND `storage_ref` IS NOT NULL AND `attachment_generation` IS NOT NULL AND `work_slot_ref` IS NOT NULL))
+);
+--> statement-breakpoint
 CREATE TABLE `sandbox_runtime_records` (
 	`sandbox_runtime_id` text PRIMARY KEY NOT NULL,
 	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE RESTRICT,
@@ -155,6 +193,7 @@ CREATE TABLE `worker_backend_sessions` (
 	`origin_physical_epoch` text NOT NULL,
 	`backend_lineage_json` text,
 	`sandbox_binding_ref` text,
+	`original_placement_json` text,
 	`worker_route_binding_json` text,
 	`worker_recovery_json` text,
 	`schema_version` integer DEFAULT 1 NOT NULL,

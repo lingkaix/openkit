@@ -50,7 +50,12 @@ import { requireSchedulerExecutionAttempt } from './runtime/execution-attempt-re
 import { readRecoveryOperationLineage } from './runtime/worker-recovery.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
+import {
+  type CoreDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './storage/db.js';
 import { readTurnOperationLineage } from './turn-operation-implementations.js';
 import { recheckCoreConfirmedLoginQuarantine } from './vault/codex-login-refresh.js';
 import {
@@ -520,7 +525,11 @@ export async function admitOperation(
         if (!authorized) throw denied();
       }
       // Scope diagnosis follows credential eligibility, before unreadable Thread history can mask it.
-      assertScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId);
+      const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+      if (lifecycle?.state === 'deleted' && definition.target.kind !== 'workspace-deletion')
+        throw denied();
+      if (lifecycle?.state !== 'deleted')
+        assertScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId);
       // Deletion close hides reads. A capture fence does not: the caller remains eligible.
       if (
         definition.target.kind !== 'workspace-deletion' &&
@@ -593,7 +602,9 @@ export async function admitOperation(
       if (
         definition.mutating &&
         definition.target.kind !== 'workspace-deletion' &&
-        definition.target.kind !== 'workspace-schema'
+        definition.target.kind !== 'workspace-schema' &&
+        definition !== OPERATION_DEFINITIONS['workspace.archive'] &&
+        definition !== OPERATION_DEFINITIONS['workspace.unarchive']
       )
         mutationWorkspaceId = workspaceId;
       break;
@@ -626,6 +637,9 @@ export async function admitOperation(
   if (mutationWorkspaceId) {
     const mutationRoot = coreDb?.dataRoot;
     if (!mutationRoot) throw denied();
+    const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, mutationWorkspaceId);
+    if (lifecycle && lifecycle.state !== 'active')
+      throw frozenWorkspace(mutationWorkspaceId, false);
     if (getControlStoreWorkerClient().isWorkspaceMutationClosed(mutationRoot, mutationWorkspaceId))
       throw frozenWorkspace(
         mutationWorkspaceId,

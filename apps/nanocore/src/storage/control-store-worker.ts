@@ -14,7 +14,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort } from 'node:worker_threads';
-import { isEntityId, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
+import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -148,7 +148,10 @@ import {
 } from '../runtime/runtime-evidence.js';
 import { ProjectWorkerBackendCleanupCommandSchema } from '../runtime/worker-backend-cleanup-codecs.js';
 import { projectWorkerBackendCleanupInDb } from '../runtime/worker-backend-cleanup-projection.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  pinNanoHostOriginalReservation,
+} from '../runtime/worker-backend-session-records.js';
 import {
   settleAdmittedWorkerImageInTransaction,
   WorkerImageSettlementConflict,
@@ -378,7 +381,12 @@ import {
   applyControlExecutionAttempt,
   controlExecutionAttemptLanes,
 } from './execution-attempt-native.js';
-import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceFileDbPath,
+} from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
@@ -512,6 +520,7 @@ import { ControlRecoveryTargetRegistrationRefusalSchema } from './workspace-reco
 import {
   applyControlRecoveryTargetPreparation,
   applyControlRecoveryTargetRegistration,
+  applyWorkspaceRestorePublicationInDb,
   prepareControlRecoveryTargetPreparation,
 } from './workspace-recovery-target-native.js';
 import {
@@ -2658,11 +2667,47 @@ function applyNanoHostOwnerMutation(
         );
       });
     }
-    case 'worker-storage-binding':
+    case 'worker-storage-binding': {
+      const reservation = mutation.reservation;
+      if (reservation) {
+        const { coreIdentity, ...original } = reservation;
+        return withNanoHostCore(owner, coreIdentity, (coreDb) => ({
+          kind: mutation.kind,
+          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, {
+            coreDb,
+            // The Native dispatcher joins the two owners without an M6-to-M4 dependency.
+            pinOriginalReservation(binding) {
+              if (!binding.currentAgentSessionId || !binding.currentThreadId)
+                throw new ControlProductPreconditionError();
+              try {
+                pinNanoHostOriginalReservation({ sqlite }, coreDb, {
+                  ...original,
+                  workspaceId: binding.workspaceId,
+                  agentSessionId: binding.currentAgentSessionId,
+                  threadId: binding.currentThreadId,
+                  runtimeTargetId: binding.runtimeTargetId,
+                  attachment: {
+                    kind: 'attached',
+                    volumeId: binding.storageRef,
+                    volumeGeneration: binding.attachmentGeneration,
+                    storageRef: binding.storageRef,
+                    attachmentGeneration: binding.attachmentGeneration,
+                  },
+                });
+              } catch (error) {
+                if (error instanceof BackendSessionRefusal)
+                  throw new WorkerStorageBindingError('revision_conflict', error.message);
+                throw error;
+              }
+            },
+          }),
+        }));
+      }
       return {
         kind: mutation.kind,
         value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
       };
+    }
     case 'worker-storage-purge':
       // The Scheduler census is rechecked on the pinned Core peer inside this deciding commit.
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => ({
@@ -5295,6 +5340,10 @@ function flush(owner: OwnedDatabase): void {
           } else if (request.operation === 'runtime-policy-publication') {
             throw new ControlProductPreconditionError(); // A publication barrier never joins an SQL batch.
           } else {
+            if (request.workspaceRestore) {
+              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+              applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);
+            }
             const results = apply(sqlite, request.statements);
             outcome = {
               version: CONTROL_WORKER_VERSION,
@@ -5657,7 +5706,15 @@ function maintainDatabase(
             operation: 'close',
           });
       } else if (owner.poisoned) reply(failure(request.id, 'unavailable'));
-      else if (request.operation === 'checkpoint')
+      else if (request.operation === 'checkpoint') {
+        if (request.truncate) {
+          if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
+          const [result] = owner.sqlite.pragma('wal_checkpoint(TRUNCATE)') as [{ busy: number }];
+          if (result.busy) {
+            reply(failure(request.id, 'busy'));
+            return;
+          }
+        }
         reply({
           version: CONTROL_WORKER_VERSION,
           id: request.id,
@@ -5665,7 +5722,7 @@ function maintainDatabase(
           operation: 'checkpoint',
           pressure: owner.writer.checkpoint(),
         });
-      else
+      } else
         reply({
           version: CONTROL_WORKER_VERSION,
           id: request.id,
@@ -6017,14 +6074,18 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   } else if (dataRoot !== undefined) {
     if (!request.productOwner && !request.physicalScope)
       throw new ControlProductPreconditionError();
+    const workspaceId =
+      request.productOwner?.kind === 'workspace' ? request.productOwner.workspaceId : '';
+    // Only the isolated legacy recovery owner can open the verified portable member.
+    const recoveryId = /\.workspace-recovery-([^/]+)$/.exec(dataRoot)?.[1];
+    const privateRecovery = !request.create && RequestIdSchema.safeParse(recoveryId).success;
     const expected = request.physicalScope
       ? lightAppDbPath(dataRoot, request.physicalScope.workspaceId, request.physicalScope.appId)
       : request.productOwner!.kind === 'server'
         ? coreDbPath(dataRoot)
-        : workspaceDbPath(
-            dataRoot,
-            request.productOwner!.kind === 'workspace' ? request.productOwner!.workspaceId : ''
-          );
+        : privateRecovery
+          ? workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
+          : workspaceDbPath(dataRoot, workspaceId);
     if (
       (request.physicalScope
         ? resolve(expected)

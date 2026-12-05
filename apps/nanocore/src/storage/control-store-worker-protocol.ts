@@ -1113,6 +1113,14 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('worker-storage-binding'),
     input: ControlWorkerStorageInputSchema.refine((input) => input.kind !== 'purge-pending'),
+    reservation: z
+      .strictObject({
+        attemptId: z.string().min(1),
+        coreIdentity: z.string().regex(/^\d+:\d+$/),
+        incarnationId: z.string().min(1),
+        sandboxId: z.string().min(1),
+      })
+      .optional(),
   }),
   z.strictObject({
     kind: z.literal('worker-storage-purge'),
@@ -1184,7 +1192,16 @@ export type NanoHostOwnerMutation =
       readonly kind: 'cleanup-only-classification';
       readonly input: z.infer<typeof cleanupOnlyClassification>;
     }
-  | { readonly kind: 'worker-storage-binding'; readonly input: NanoHostLocalWorkerStorageInput }
+  | {
+      readonly kind: 'worker-storage-binding';
+      readonly input: NanoHostLocalWorkerStorageInput;
+      readonly reservation?: {
+        readonly attemptId: string;
+        readonly coreIdentity: string;
+        readonly incarnationId: string;
+        readonly sandboxId: string;
+      };
+    }
   | {
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
@@ -1738,7 +1755,11 @@ export type ControlWorkerCommand =
           readonly input: ControlAppWire;
           readonly content: ArrayBuffer;
         }
-      | { readonly operation: 'write'; readonly statements: readonly ControlSqlStatement[] }
+      | {
+          readonly operation: 'write';
+          readonly statements: readonly ControlSqlStatement[];
+          readonly workspaceRestore?: ControlWorkspaceRestorePublication;
+        }
       | { readonly operation: 'recovery-history'; readonly workspaceId: string }
       | { readonly operation: 'recovery-cleanup'; readonly input: ControlRecoveryCleanupInput }
       | { readonly operation: 'recovery-capture'; readonly input: ControlRecoveryCaptureInput }
@@ -2029,7 +2050,8 @@ export type ControlWorkerCommand =
       | { readonly operation: 'evaluation-candidate'; readonly input: ControlEvaluationCandidate }
       | { readonly operation: 'review'; readonly input: ControlReviewCommandInput }
       | { readonly operation: 'terminal'; readonly input: ControlTerminalTransition }
-      | { readonly operation: 'checkpoint' | 'reclaim' | 'close' | 'recovery-seal' }
+      | { readonly operation: 'checkpoint'; readonly truncate?: true }
+      | { readonly operation: 'reclaim' | 'close' | 'recovery-seal' }
     ));
 
 /** Transient correlation header; the command receipt remains in the owning SQL tuple. */
@@ -3207,6 +3229,19 @@ function exactFields(
   );
 }
 
+/** Core-owned facts for the recurring, Scheduler and Audit portion of one W1 write. */
+export const ControlWorkspaceRestorePublicationSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  requestId: RequestIdSchema,
+  ownerId: UserIdSchema,
+  actorId: UserIdSchema.nullable(),
+  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  generation: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+export type ControlWorkspaceRestorePublication = z.infer<
+  typeof ControlWorkspaceRestorePublicationSchema
+>;
+
 /** Checks a trusted SQL step without permitting transaction control or shared mutable bindings. */
 function isSqlStatement(value: unknown): value is ControlSqlStatement {
   if (!isRecord(value) || typeof value.sql !== 'string' || !Array.isArray(value.parameters))
@@ -3336,10 +3371,11 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
     return (
       exactFields(value, [...scoped, 'input']) &&
       isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'sourceDataRoot']) &&
+      exactFields(value.input, ['workspaceId', 'sourceDataRoot'], ['reuseWorkspaceFiles']) &&
       WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
       typeof value.input.sourceDataRoot === 'string' &&
       isAbsolute(value.input.sourceDataRoot) &&
+      (value.input.reuseWorkspaceFiles === undefined || value.input.reuseWorkspaceFiles === true) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'recovery-move-out')
@@ -4145,14 +4181,20 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
   }
   if (value.operation === 'write')
     return (
-      exactFields(value, [...scoped, 'statements']) &&
+      (value.workspaceRestore === undefined
+        ? exactFields(value, [...scoped, 'statements'])
+        : exactFields(value, [...scoped, 'statements', 'workspaceRestore']) &&
+          ControlWorkspaceRestorePublicationSchema.safeParse(value.workspaceRestore).success) &&
       Array.isArray(value.statements) &&
       value.statements.length > 0 &&
       value.statements.every(isSqlStatement)
     );
+  if (value.operation === 'checkpoint')
+    return value.truncate === undefined
+      ? exactFields(value, scoped)
+      : value.truncate === true && exactFields(value, [...scoped, 'truncate']);
   return (
-    (value.operation === 'checkpoint' ||
-      value.operation === 'reclaim' ||
+    (value.operation === 'reclaim' ||
       value.operation === 'close' ||
       value.operation === 'recovery-seal') &&
     exactFields(value, scoped)

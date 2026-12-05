@@ -62,7 +62,7 @@ import {
 } from './data-root-backup.js';
 import { runDataRootRestoreCli } from './data-root-restore-cli.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 
 const timestamp = '2026-07-06T00:00:00.000Z';
@@ -561,7 +561,7 @@ describe('data-root backup manifest', () => {
     workspaceDb.sqlite.pragma('journal_mode = WAL');
     workspaceDb.sqlite.pragma('wal_autocheckpoint = 0');
     const configPath = join('workspaces', workspaceId, 'config', 'workspace.jsonc');
-    const databasePath = join('workspaces', workspaceId, 'db', 'workspace.sqlite');
+    const databasePath = relative(dataRoot, workspaceDbPath(dataRoot, workspaceId));
     let writerResumed = false;
     // One ordinary Core callback publishes both changes synchronously when capture releases it.
     const pendingWriter = new Promise<void>((resolve, reject) => {
@@ -773,10 +773,9 @@ describe('data-root backup manifest', () => {
     } finally {
       backupDb.close();
     }
-    const backupWorkspaceDb = new Database(
-      join(backupRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'),
-      { readonly: true }
-    );
+    const backupWorkspaceDb = new Database(workspaceDbPath(backupRoot, workspaceId), {
+      readonly: true,
+    });
     try {
       expect(
         backupWorkspaceDb.prepare('SELECT COUNT(*) FROM workspace_materials').pluck().get()

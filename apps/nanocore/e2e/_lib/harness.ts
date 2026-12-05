@@ -13,6 +13,19 @@ import {
   seedDemoWorkspaceDataRoot as seedSharedDemoWorkspaceDataRoot,
 } from '../../../../tests/support/demo-data.mjs';
 import { shutdownControlStoreWorkerClient } from '../../dist/storage/control-store-worker-client.js';
+import { readWorkspaceLifecycleAtRoot } from '../../dist/storage/db.js';
+import { workspaceGenerationPath } from '../../dist/storage/fs-layout.js';
+
+/** Identifies the published SQLite file before a stopped-server fixture injects a fault. */
+export function publishedWorkspaceDatabasePath(dataRoot: string, workspaceId: string): string {
+  const selected = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+  if (selected?.generation == null) throw new Error('Fixture has no published Workspace database.');
+  return workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    selected.generation
+  );
+}
 
 export interface NanoCoreHarness {
   baseUrl: string;

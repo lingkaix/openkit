@@ -45,6 +45,7 @@ import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from './db.js';
+import { workspaceDbPath } from './fs-layout.js';
 import {
   rebuildExistingWorkspaceDerivedIndexes,
   rebuildInvalidExistingWorkspaceDerivedIndexes,
@@ -279,13 +280,10 @@ describe('workspace derived index rebuild', () => {
     const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
     const threadId = 'th_00000000-0000-7000-8000-000000000001';
     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
-    const reader = openControlStoreProductReadHandle(
-      join(workspaceRoot, 'db', 'workspace.sqlite'),
-      {
-        kind: 'workspace',
-        workspaceId,
-      }
-    );
+    const reader = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
+      kind: 'workspace',
+      workspaceId,
+    });
     try {
       expect(reader.get('thread', threadId)).toMatchObject({
         revision: 1,

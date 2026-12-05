@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
@@ -36,6 +36,7 @@ import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { readControlKnowledgeHead } from './control-store-knowledge-heads.js';
 import { writeStorageJsonAtomically } from './data-root-backup.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
+import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 
 const durability = vi.hoisted(() => ({
@@ -203,6 +204,7 @@ async function expectLocalWorkspaceRefusal(dataRoot: string, workspaceId: string
   // Copy only after the actual native writer has closed and checkpointed both roots.
   await shutdownControlStoreWorkerClient();
   cpSync(dataRoot, restartRoot, { recursive: true, verbatimSymlinks: true });
+  const databaseEntry = join('db', basename(workspaceDbPath(restartRoot, workspaceId)));
 
   /** Preserves native SQL schema/raw values and all other bytes; only its regular WAL/SHM are bookkeeping. */
   function snapshot(root: string): Record<string, Buffer | string> {
@@ -217,7 +219,7 @@ async function expectLocalWorkspaceRefusal(dataRoot: string, workspaceId: string
           entries[key] = 'directory';
           visit(path, key);
         } else if (entry.isFile()) {
-          if (key === join('db', 'workspace.sqlite')) {
+          if (key === databaseEntry) {
             const sqlite = new Database(path, { readonly: true, fileMustExist: true });
             try {
               entries[key] = sqlite.transaction(() => {
@@ -246,10 +248,7 @@ async function expectLocalWorkspaceRefusal(dataRoot: string, workspaceId: string
             } finally {
               sqlite.close();
             }
-          } else if (
-            key !== join('db', 'workspace.sqlite-wal') &&
-            key !== join('db', 'workspace.sqlite-shm')
-          ) {
+          } else if (key !== `${databaseEntry}-wal` && key !== `${databaseEntry}-shm`) {
             entries[key] = readFileSync(path);
           }
         } else {

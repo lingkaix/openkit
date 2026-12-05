@@ -8,6 +8,7 @@ import {
   listWorkspaceDirectories,
   openBootVerifiedWorkspaceDb,
   openUserDb,
+  readWorkspaceLifecycleAtRoot,
 } from './db.js';
 import { ensureLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
@@ -62,6 +63,8 @@ function migrateUserDatabase(dataRoot: string, userId: string): void {
 
 /** Applies Workspace migrations and call-loss recovery after both authority checks. */
 async function migrateWorkspaceDatabase(dataRoot: string, workspaceId: string): Promise<void> {
+  const lifecycle = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+  if (lifecycle && lifecycle.state !== 'active') return;
   const workspaceDb = openBootVerifiedWorkspaceDb(dataRoot, workspaceId);
   try {
     applyScopedMigrations(workspaceDb);

@@ -302,6 +302,7 @@ import {
   ensureWorkspaceLayout,
   resolveDataRootPath,
   workspaceDbPath,
+  workspaceGenerationPath,
 } from '../storage/fs-layout.js';
 import {
   pendingPlanStagePath,
@@ -1999,6 +2000,8 @@ export class FsStore {
       finalizeNativeWorkspace?.({ workspaceId, workspaceRoot: stagingRoot });
       const publishFiles = () => {
         writeWorkspaceFileRecords(stagingRoot, records);
+        closeWorkspaceProductReadHandles(scope.path);
+        publishCanonicalPath(scope.path, workspaceGenerationPath(stagingRoot, workspaceId, 1));
         publishCanonicalPath(stagingRoot, finalRoot);
       };
       if (fileWriteAdmission) withCanonicalFileWriteAdmission(fileWriteAdmission, publishFiles);
@@ -4255,10 +4258,7 @@ export class FsStore {
       // A sealed Turn without its completion accepts only the exact next original completion.
       (sealed &&
         !priorEvent &&
-        readWorkspaceTurnEvents(
-          this.workspaceRootPath(workspaceId),
-          this.getTurn(workspaceId, threadId, turn.id)
-        ).length > 0) ||
+        readWorkspaceTurnEvents(scope, this.getTurn(workspaceId, threadId, turn.id)).length > 0) ||
       snapshot.items.some((item) => {
         const payload = supplied.get(item.id) ?? retained.get(item.id);
         return !payload || !terminalSnapshotItemMatches(payload, item);
@@ -4375,10 +4375,9 @@ export class FsStore {
       throw new Error('Pending service publication requires its original Core-local Turn.');
     // The publication names its Workspace and Thread; sibling Workspaces are never read.
     const priorEvent = existing
-      ? readWorkspaceTurnEvents(
-          this.workspaceRootPath(workspaceId),
-          this.getTurn(workspaceId, threadId, turn.id)
-        ).find((event) => event.data.type === 'turn-completed')
+      ? readWorkspaceTurnEvents(scope, this.getTurn(workspaceId, threadId, turn.id)).find(
+          (event) => event.data.type === 'turn-completed'
+        )
       : undefined;
     return { scope, existing, turn, priorEvent };
   }
@@ -4917,7 +4916,10 @@ export class FsStore {
         owner.kind === 'workspace'
           ? join(this.dataRoot, 'workspaces', owner.workspaceId)
           : join(this.dataRoot, 'server');
-      const path = serverScope?.path ?? join(root, 'db', 'workspace.sqlite');
+      const path =
+        owner.kind === 'workspace'
+          ? workspaceDbPath(this.dataRoot, owner.workspaceId)
+          : serverScope!.path;
       let reader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
       try {
         if (owner.kind === 'workspace') {
@@ -6857,7 +6859,7 @@ export class FsStore {
       : owner.kind === 'server'
         ? this.getServerTurnTranscript(turnId)
         : scope
-          ? readWorkspaceTurnEvents(this.workspaceRootPath(owner.workspaceId), before)
+          ? readWorkspaceTurnEvents(scope, before)
           : this.getTurnEventsForExport(turnId);
     const prior = events.find((event) => event.data.type === 'turn-completed');
     const precedingHistory: { data: unknown }[] = [...events];
@@ -7985,7 +7987,7 @@ export class FsStore {
     if (!isScopeAdmitted(this.dataRoot!, 'workspace', workspaceId, this.suppliedScopeRefusals))
       throw unavailable();
     const root = join(this.dataRoot!, 'workspaces', workspaceId);
-    const path = join(root, 'db', 'workspace.sqlite');
+    const path = workspaceDbPath(this.dataRoot!, workspaceId);
     try {
       assertCanonicalDirectory(root);
       assertCanonicalDirectory(dirname(path));
@@ -10182,7 +10184,7 @@ export class FsStore {
   public getTurnEventsForExport(turnId: string): SseEventEnvelope[] {
     const turn = this.getTurnById(turnId);
     return this.dataRoot
-      ? readWorkspaceTurnEvents(this.workspaceRootPath(workspaceIdForOwner(turn.owner)), turn)
+      ? readWorkspaceTurnEvents(this.nativeScope(turn.owner), turn)
       : [...this.turnStream(turnId).events];
   }
 }

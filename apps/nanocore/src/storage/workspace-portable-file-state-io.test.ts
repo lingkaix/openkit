@@ -85,7 +85,7 @@ function portableOwners(workspaceId: string) {
   } as const;
 }
 
-/** Opens one real Workspace, including db/workspace.sqlite, through the existing Store owner. */
+/** Opens a real Workspace and its selected database through the existing Store owner. */
 async function admittedWorkspace(prefix: string): Promise<{
   dataRoot: string;
   workspaceRoot: string;
@@ -170,17 +170,18 @@ async function publishPortablePages(input: {
   }
 }
 
-/** Copies the admitted SQL selection so a second root reads the same Notebook commit. */
+/** Copies the admitted SQL selection under the private portable member name. */
 function copyAdmittedAuthority(sourceRoot: string, targetRoot: string): void {
   const knowledgeBaseId = readAdmittedWorkspaceKnowledgeSelection(sourceRoot, basename(sourceRoot))
     .head.knowledgeBaseId;
   closeWorkspaceProductReadHandles(sourceRoot);
   const workspaceDb = openWorkspaceDb(dirname(dirname(sourceRoot)), basename(sourceRoot));
+  const selected = workspaceDb.sqlite.name;
   workspaceDb.sqlite.pragma('wal_checkpoint(TRUNCATE)');
   workspaceDb.sqlite.close();
-  for (const name of ['db', 'knowledge']) {
-    cpSync(join(sourceRoot, name), join(targetRoot, name), { recursive: true });
-  }
+  mkdirSync(join(targetRoot, 'db'), { recursive: true });
+  cpSync(selected, join(targetRoot, 'db', 'workspace.sqlite'));
+  cpSync(join(sourceRoot, 'knowledge'), join(targetRoot, 'knowledge'), { recursive: true });
   mkdirSync(join(targetRoot, 'config'), { recursive: true });
   writeFileSync(
     join(targetRoot, 'config', 'workspace.jsonc'),

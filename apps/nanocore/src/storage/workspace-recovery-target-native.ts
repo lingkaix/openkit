@@ -20,7 +20,8 @@ import { applyAutomationDefinitionInDb } from './automation-definition-native.js
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import type { CoreDb } from './db.js';
+import type { ControlWorkspaceRestorePublication } from './control-store-worker-protocol.js';
+import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { WorkspaceBackupManifest } from './workspace-backup-bundle.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
@@ -108,29 +109,12 @@ export function applyControlRecoveryTargetRegistration(
       insertInitialWorkspaceMember(core, workspaceId, userId, now, 'move');
     }
   } else {
-    const rows = core.sqlite
-      .prepare(
-        "SELECT id, revision FROM recurring_schedules WHERE workspace_id=? AND status='active'"
-      )
-      .all(workspaceId) as { id: string; revision: number }[];
-    for (const row of rows)
-      applyAutomationDefinitionInDb(
-        core,
-        owned.proof.manifest.accounts.ownerId,
-        {
-          action: 'update',
-          id: row.id,
-          input: { expectedRevision: row.revision, status: 'paused' },
-        },
-        new Date().toISOString()
-      );
-    const queued = core.sqlite
-      .prepare(
-        "SELECT queue_entry_id FROM scheduler_admission_entries WHERE workspace_id=? AND status IN ('queued','denied')"
-      )
-      .all(workspaceId) as { queue_entry_id: string }[];
-    for (const row of queued)
-      cancelSchedulerAdmissionEntry(core, { workspaceId, queueEntryId: row.queue_entry_id });
+    pauseWorkspaceRestoreScheduling(
+      core,
+      workspaceId,
+      owned.proof.manifest.accounts.ownerId,
+      new Date().toISOString()
+    );
   }
   if (value.deletedRecovery) {
     const { deletion, actorId } = value.deletedRecovery;
@@ -170,6 +154,69 @@ export function applyControlRecoveryTargetRegistration(
     refuseRecovery('recovery-required');
   finishRecoveryExecution(core, owned.admission_id, 'finished', report);
   return report;
+}
+
+/** Pauses the current recurring graph and cancels the exact pending admissions in the caller's Core transaction. */
+function pauseWorkspaceRestoreScheduling(
+  core: CoreDb,
+  workspaceId: string,
+  ownerId: string,
+  now: string
+): void {
+  const schedules = core.sqlite
+    .prepare(
+      "SELECT id, revision FROM recurring_schedules WHERE workspace_id=? AND status='active'"
+    )
+    .all(workspaceId) as { id: string; revision: number }[];
+  for (const row of schedules)
+    applyAutomationDefinitionInDb(
+      core,
+      ownerId,
+      { action: 'update', id: row.id, input: { expectedRevision: row.revision, status: 'paused' } },
+      now
+    );
+  const queued = core.sqlite
+    .prepare(
+      "SELECT queue_entry_id FROM scheduler_admission_entries WHERE workspace_id=? AND status IN ('queued','denied')"
+    )
+    .all(workspaceId) as { queue_entry_id: string }[];
+  for (const row of queued)
+    cancelSchedulerAdmissionEntry(core, { workspaceId, queueEntryId: row.queue_entry_id });
+}
+
+/** Applies the Core effects that share the W1 selector and original result transaction. */
+export function applyWorkspaceRestorePublicationInDb(
+  core: CoreDb,
+  input: ControlWorkspaceRestorePublication
+): void {
+  assertControlProductWriter(core.sqlite);
+  const current = readWorkspaceLifecycle(core.sqlite, input.workspaceId);
+  if (
+    !core.sqlite.inTransaction ||
+    current?.state !== 'restoring' ||
+    current.revision !== input.revision ||
+    current.generation !== input.generation ||
+    current.ownerId !== input.ownerId ||
+    current.deleteAfter !== 0
+  )
+    throw new ControlProductPreconditionError();
+  const now = new Date();
+  pauseWorkspaceRestoreScheduling(core, input.workspaceId, input.ownerId, now.toISOString());
+  recordServerAuditEvent({
+    action: 'workspace.restore',
+    actor: input.actorId
+      ? { kind: 'user', id: input.actorId }
+      : { kind: 'system', id: 'openkit-operator', responsibleUserId: null },
+    category: 'command',
+    coreDb: core,
+    outcome: 'succeeded',
+    requestId: input.requestId,
+    resource: `workspace:${input.workspaceId}`,
+    resourceRevision: input.revision + 1,
+    summary: 'Restored the Workspace from a verified backup.',
+    workspaceId: input.workspaceId,
+    now,
+  });
 }
 
 /** Rechecks current mapping before any unpublished target effect; no source account implies a grant. */

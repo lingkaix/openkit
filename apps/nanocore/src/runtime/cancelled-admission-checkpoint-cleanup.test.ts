@@ -35,6 +35,7 @@ import {
   serverStoragePath,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { readStagedServerWork } from '../storage/server-work-intents.js';
@@ -1428,7 +1429,7 @@ function corruptNativeMetadata(
   id: string,
   change: (raw: string) => string
 ): void {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -1458,10 +1459,9 @@ function nativeHistoryBytes(
 ): string | Buffer | null {
   if (kind === 'items-json' || kind === 'missing-items')
     return existsSync(record.itemsPath) ? readFileSync(record.itemsPath) : null;
-  const sqlite = new Database(
-    join(record.dataRoot, 'workspaces', record.workspaceId, 'db', 'workspace.sqlite'),
-    { readonly: true }
-  );
+  const sqlite = new Database(workspaceDbPath(record.dataRoot, record.workspaceId), {
+    readonly: true,
+  });
   try {
     const table = kind === 'thread-json' ? 'control_threads' : 'control_turns';
     return (
@@ -1476,7 +1476,7 @@ function nativeHistoryBytes(
 
 /** Reads exact retained Item descriptors and original bytes without a repair or prune path. */
 function nativeItemBytes(dataRoot: string, workspaceId: string, turnId: string) {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
   });
   try {
@@ -1700,13 +1700,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       await closeFixture(fixture);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const sqlite = new Database(evidenceOwner === 'Server' ? serverPath : workspacePath, {
         fileMustExist: true,
       });
@@ -2025,13 +2019,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       if (missingRoot) renameSync(missingRoot, retainedRoot);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const rows = (path: string, tables: readonly string[]) => {
         const db = new Database(path, { fileMustExist: true, readonly: true });
         try {

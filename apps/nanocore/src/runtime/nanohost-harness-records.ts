@@ -2,7 +2,14 @@ import { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { compareCodeUnits, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  compareCodeUnits,
+  isEntityId,
+  readRetainedV1,
+  responsibleUserIdForActor,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
@@ -20,7 +27,7 @@ import { TurnStartValidationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   applyNanoHostWorkerSubmission,
@@ -60,6 +67,7 @@ import {
 import {
   nanoHostBackendSessionId,
   nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
 } from './nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
@@ -67,6 +75,7 @@ import {
 } from './nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
+  readNanoHostOriginalPlacementForSandbox,
   readNanoHostWorkerLease,
 } from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
@@ -464,6 +473,14 @@ export interface PrepareNanoHostHarnessOperationInput {
 
 /** Input for queueing one fixed Harness operation. */
 export interface QueueNanoHostHarnessOperationInput {
+  readonly participantClaim?:
+    | {
+        readonly attemptId: string;
+        readonly agentId: string;
+        readonly packageSnapshotId: string;
+        readonly exposureDigest: string;
+      }
+    | undefined;
   readonly prepared: PreparedNanoHostHarnessOperation;
   readonly body: Readonly<Record<string, unknown>>;
   readonly harnessInstanceId: string;
@@ -1379,6 +1396,11 @@ export function queueNanoHostHarnessOperation(
         'NanoHost Harness prepared identity conflicts with current binding or sequence.'
       );
     }
+    if (input.participantClaim) {
+      if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)
+        throw new Error('Participant claim requires the original Native launch transaction.');
+      claimRc2SandboxParticipant(coreDb, owner, harness, command, input.participantClaim);
+    }
     const update = owner.sqlite
       .prepare(
         `UPDATE harness_instance_records
@@ -1403,6 +1425,173 @@ export function queueNanoHostHarnessOperation(
   } catch (error) {
     throw error;
   }
+}
+
+/** Retains the sole rc2 launch subject before publishing its original shim command. */
+function claimRc2SandboxParticipant(
+  coreDb: CoreDb,
+  owner: NanoHostHarnessDb,
+  harness: HarnessRow,
+  command: NanoHostHarnessCommand,
+  claim: NonNullable<QueueNanoHostHarnessOperationInput['participantClaim']>
+): void {
+  const attempt = requireSchedulerExecutionAttempt(coreDb, claim.attemptId);
+  const backend = getWorkerBackendSession(owner, attempt.attemptId);
+  const incarnationId = harness.sandbox_runtime_id;
+  const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
+  const bindingId = command.body.agentSessionRuntimeBindingId;
+  if (
+    !backend ||
+    !isEntityId('sbxi', incarnationId) ||
+    attempt.phase !== 'open' ||
+    !attempt.agentSessionId ||
+    attempt.agentSessionId !== command.body.agentSessionId ||
+    attempt.inputRef !== claim.packageSnapshotId ||
+    backend.packageSnapshotId !== claim.packageSnapshotId ||
+    backend.agentSessionId !== attempt.agentSessionId ||
+    backend.workspaceId !== attempt.workspaceId ||
+    backend.threadId !== attempt.threadId ||
+    backend.turnId !== attempt.turnId ||
+    nanoHostIncarnationIdFromBackendSessionId(backend.backendSessionId) !== incarnationId ||
+    workspace?.state !== 'active' ||
+    workspace.generation === null ||
+    typeof bindingId !== 'string'
+  )
+    throw new Error('Participant claim has no exact live launch authority.');
+  const residentBindings = owner.sqlite
+    .prepare(`SELECT b.agent_session_runtime_binding_id AS id
+    FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+      ON h.harness_instance_id = b.harness_instance_id
+    WHERE h.sandbox_runtime_id = ? LIMIT 2`)
+    .all(incarnationId) as { id: string }[];
+  if (residentBindings.length !== 1 || residentBindings[0]?.id !== bindingId)
+    throw new Error('Participant claim has no sole verified AgentSession binding.');
+  const placement = readNanoHostOriginalPlacementForSandbox(owner, {
+    workspaceId: attempt.workspaceId,
+    runtimeTargetId: backend.runtimeTargetId,
+    originPhysicalEpoch: backend.originPhysicalEpoch,
+    incarnationId,
+  });
+  const storage = getWorkerStorageBindingForSandbox(owner, {
+    sandboxBindingRef: backend.sandboxBindingRef,
+  });
+  const target = getNanoHostRuntimeTarget(owner, backend.runtimeTargetId);
+  const sandbox = owner.sqlite
+    .prepare(`SELECT sandbox_compatibility_key AS exposureKey
+    FROM sandbox_runtime_records WHERE sandbox_runtime_id = ? AND sandbox_binding_ref = ?
+    AND runtime_target_id = ? AND origin_physical_epoch = ?
+    AND lifecycle_state = 'open' AND drain_state = 'accepting' AND cleanup_state = 'clean'`)
+    .get(
+      incarnationId,
+      backend.sandboxBindingRef,
+      backend.runtimeTargetId,
+      backend.originPhysicalEpoch
+    ) as { exposureKey: string } | undefined;
+  if (
+    !placement ||
+    !target?.ready ||
+    target.physicalEpoch !== placement.originalEpoch ||
+    target.identityId !== placement.hostId ||
+    target.receiptStoreId !== placement.hostStoreId ||
+    !sandbox ||
+    claim.exposureDigest !== `sha256:${sandbox.exposureKey}` ||
+    placement.dbGeneration !== workspace.generation ||
+    placement.attachment.kind !== 'attached' ||
+    storage?.state !== 'attached' ||
+    storage.storageRef !== placement.attachment.storageRef ||
+    storage.attachmentGeneration !== placement.attachment.attachmentGeneration ||
+    !storage.currentWorkSlotRef
+  )
+    throw new Error('Participant claim has no original attached placement.');
+  if (
+    owner.sqlite
+      .prepare(`SELECT 1 FROM sandbox_participants WHERE workspace_id = ?
+    AND db_generation = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing') LIMIT 1`)
+      .get(attempt.workspaceId, workspace.generation, incarnationId)
+  )
+    throw new Error('NanoHost rc2 already has a charged participant.');
+
+  const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
+  const participantId = allocateEntityId('sp');
+  // Locator only. No process group or guest-supplied PID is accepted as an observation.
+  const locator = `pg-${sha256CanonicalJson([placement.originalEpoch, incarnationId, participantId])}`;
+  owner.sqlite
+    .prepare(`INSERT INTO sandbox_participants (
+      workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id,
+      task_id, goal_id, principal_id, role, sharing_group, exposure_digest, exposure_version,
+      physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+      attempt_id, volume_id, volume_generation, storage_ref, attachment_generation, work_slot_ref,
+      agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'worker', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?)`)
+    .run(
+      attempt.workspaceId,
+      workspace.generation,
+      nanoHostSandboxId(incarnationId),
+      incarnationId,
+      participantId,
+      attempt.agentSessionId,
+      claim.agentId,
+      attempt.threadId,
+      attempt.turnId,
+      attempt.attemptId,
+      admission.workerStorageChoice?.taskId ?? null,
+      admission.workerStorageChoice?.goalId ?? null,
+      responsibleUserIdForActor(admission.triggerActor),
+      bindingId,
+      claim.exposureDigest,
+      backend.packageSnapshotId,
+      locator,
+      command.operationId,
+      sha256CanonicalJson(command.body),
+      placement.originalPlacementRef,
+      attempt.attemptId,
+      placement.attachment.volumeId,
+      placement.attachment.volumeGeneration,
+      placement.attachment.storageRef,
+      placement.attachment.attachmentGeneration,
+      storage.currentWorkSlotRef,
+      bindingId,
+      harness.harness_instance_id,
+      command.sequence,
+      writeRetainedV1({}).schemaVersion
+    );
+}
+
+/** Reads the charged original for an exact rc2 launch or same-participant Turn. */
+export function hasRc2SandboxParticipantClaim(
+  owner: NanoHostHarnessDb,
+  subject: {
+    workspaceId: string;
+    dbGeneration: number;
+    incarnationId: string;
+    agentSessionId: string;
+    bindingId: string;
+    harnessInstanceId: string;
+    originalLaunchRef?: string;
+  }
+): boolean {
+  const rows = owner.sqlite
+    .prepare(`SELECT participant_id AS participantId, schema_version AS schemaVersion
+        FROM sandbox_participants WHERE workspace_id = ? AND db_generation = ?
+        AND sandbox_id = ? AND sandbox_incarnation = ? AND agent_session_id = ?
+        AND agent_session_runtime_binding_id = ? AND harness_instance_id = ? AND state = 'claimed'
+        AND (? IS NULL OR original_launch_ref = ?) LIMIT 2`)
+    .all(
+      subject.workspaceId,
+      subject.dbGeneration,
+      nanoHostSandboxId(subject.incarnationId),
+      subject.incarnationId,
+      subject.agentSessionId,
+      subject.bindingId,
+      subject.harnessInstanceId,
+      subject.originalLaunchRef ?? null,
+      subject.originalLaunchRef ?? null
+    ) as { participantId: string; schemaVersion: unknown }[];
+  const row = rows[0];
+  return (
+    rows.length === 1 && !!row && readRetainedV1(row, () => isEntityId('sp', row.participantId))
+  );
 }
 
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */

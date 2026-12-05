@@ -58,12 +58,16 @@
     if (relative === 'server/db/core.sqlite') return { scope: 'core', physical, relative };
     if (/^users\/[^/]+\/db\/user\.sqlite$/.test(relative))
       return { scope: 'user', physical, relative };
-    if (/^workspaces\/(?!\.staging\/)[^/]+\/db\/workspace\.sqlite$/.test(relative))
+    if (
+      /^workspaces\/(?!\.staging\/)([^/]+)\/db\/(?:workspace|ws_\1\.gen_[1-9][0-9]*)\.sqlite$/.test(
+        relative
+      )
+    )
       return { scope: 'workspace', physical, relative };
     if (/^workspaces\/(?!\.staging\/)[^/]+\/light-apps\/[^/]+\/data\.sqlite$/.test(relative))
       return { scope: 'app', physical, relative };
     const staged =
-      /^workspaces\/\.staging\/([^/]+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/db\/workspace\.sqlite$/.exec(
+      /^workspaces\/\.staging\/([^/]+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/db\/(?:workspace|ws_\1\.gen_[1-9][0-9]*)\.sqlite$/.exec(
         relative
       );
     if (staged && !fs.existsSync(path.join(physicalRoot, 'workspaces', staged[1])))

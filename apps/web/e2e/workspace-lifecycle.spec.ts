@@ -5,8 +5,10 @@ const DEMO_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
 const PERSONAL_WORKSPACE_ID = 'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28';
 const DEMO_WORKSPACE_NAME = 'Demo Workspace';
 
-/** Live delete-then-recover journey through the selected Workspace General settings surface. */
-test('deletes then recovers a non-personal Workspace', async ({ page }, testInfo) => {
+/** Retains the confirmation and refusal through the existing Workspace settings action. */
+test('refuses direct deletion of an Active Workspace after exact confirmation', async ({
+  page,
+}) => {
   test.setTimeout(120_000);
   let stack: IsolatedWebStack | null = null;
   try {
@@ -44,42 +46,17 @@ test('deletes then recovers a non-personal Workspace', async ({ page }, testInfo
         response.request().method() === 'POST'
     );
     await confirm.click();
-    const deletion = await (await deleteResponse).json();
-    expect(deletion.deletion.workspaceId).toBe(DEMO_WORKSPACE_ID);
-    expect(deletion.deletion.status).toBe('deleted');
-    await expect(page.getByText('Workspace deleted')).toBeVisible();
-
-    const recoverRequest = page.waitForRequest(
-      (request) =>
-        new URL(request.url()).pathname === '/api/app/operations/workspace.deleted-recover' &&
-        request.method() === 'POST'
-    );
-    const recoverResponse = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === '/api/app/operations/workspace.deleted-recover' &&
-        response.request().method() === 'POST'
-    );
-    await page.getByRole('button', { name: 'Recover Workspace' }).click();
-    const recoveryWireRequest = await recoverRequest;
-    expect(recoveryWireRequest.postDataJSON()).toMatchObject({
-      workspaceId: DEMO_WORKSPACE_ID,
-      deletionRequestId: deletion.deletion.requestId,
+    const response = await deleteResponse;
+    expect(response.status()).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      message: expect.stringContaining('workspace.archive'),
     });
-    expect(recoveryWireRequest.headers()['x-openkit-request-id']).toMatch(/^[0-9a-f-]{36}$/);
-    const recovery = await (await recoverResponse).json();
-    expect(recovery).toMatchObject({
-      disposition: 'restored',
-      workspaceId: DEMO_WORKSPACE_ID,
-      nextAction: 'none',
-    });
-    await expect(page.getByText('Workspace recovered')).toBeVisible();
-    await page.screenshot({
-      path: process.env.ISSUE160_SCREENSHOT ?? testInfo.outputPath('workspace-recovered.png'),
-    });
-
-    await page.getByRole('button', { name: 'Done' }).click();
+    await expect(
+      dialog.getByText('Deletion conflicts with the current Workspace state.')
+    ).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(displayName).toHaveValue(DEMO_WORKSPACE_NAME);
-    await expect(page.getByRole('button', { name: 'Delete Workspace' })).toBeVisible();
   } finally {
     await stack?.stop();
   }
