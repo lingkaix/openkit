@@ -1389,10 +1389,10 @@ pub struct EpochCoordinator {
     bridge: Option<OpenSandboxBridge>,
     route_projection: OuterRouteProjection,
     current_sandbox: Option<SandboxRef>,
-    admitted_incarnation: Option<SandboxIncarnation>,
-    stopped_incarnations: BTreeMap<String, SandboxIncarnation>,
     docker_ingress: Option<crate::docker_ingress::DockerIngress>,
     source_projection: Option<crate::sandbox_stop::SourceProjection>,
+    #[cfg(test)]
+    fixture_incarnation_bindings: EpochIncarnationBindings,
     #[cfg(test)]
     fixture_stop_cgroup_root: Option<PathBuf>,
     worker_bootstrap_monitor: Option<WorkerBootstrapMonitor>,
@@ -1409,6 +1409,14 @@ pub struct EpochCoordinator {
     /// Substitutes immutable Docker image observations while retaining real attachment operations.
     #[cfg(test)]
     pub(crate) fixture_storage_layout: Option<crate::persistent_volume::ImageStorageLayout>,
+}
+
+/// Exact lifecycle bindings retained by the live Docker ingress until Epoch teardown.
+/// The coordinator writes them. Stop observations borrow a snapshot of the original binding.
+#[derive(Default)]
+pub(crate) struct EpochIncarnationBindings {
+    admitted: Option<SandboxIncarnation>,
+    stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
 /// One Epoch-local original reservation, held even when the provider reply is lost.
@@ -2447,10 +2455,10 @@ impl EpochCoordinator {
             bridge: None,
             route_projection: OuterRouteProjection::new(),
             current_sandbox: None,
-            admitted_incarnation: None,
-            stopped_incarnations: BTreeMap::new(),
             docker_ingress: Some(docker_ingress),
             source_projection: Some(source_projection),
+            #[cfg(test)]
+            fixture_incarnation_bindings: EpochIncarnationBindings::default(),
             #[cfg(test)]
             fixture_stop_cgroup_root: None,
             worker_bootstrap_monitor: None,
@@ -2512,6 +2520,31 @@ impl EpochCoordinator {
         self.route_projection.clone()
     }
 
+    fn incarnation_bindings(&self) -> Option<&EpochIncarnationBindings> {
+        match &self.docker_ingress {
+            Some(ingress) => Some(&ingress.incarnation_bindings),
+            #[cfg(test)]
+            None => Some(&self.fixture_incarnation_bindings),
+            #[cfg(not(test))]
+            None => None,
+        }
+    }
+
+    fn incarnation_bindings_mut(&mut self) -> Option<&mut EpochIncarnationBindings> {
+        match &mut self.docker_ingress {
+            Some(ingress) => Some(&mut ingress.incarnation_bindings),
+            #[cfg(test)]
+            None => Some(&mut self.fixture_incarnation_bindings),
+            #[cfg(not(test))]
+            None => None,
+        }
+    }
+
+    fn admitted_incarnation(&self) -> Option<&SandboxIncarnation> {
+        self.incarnation_bindings()
+            .and_then(|bindings| bindings.admitted.as_ref())
+    }
+
     /// Reserves the original incarnation before the first attachment or provider effect.
     pub(crate) fn reserve_incarnation(
         &mut self,
@@ -2521,9 +2554,10 @@ impl EpochCoordinator {
     ) -> Result<(), crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
-        if self.admitted_incarnation.is_some()
+        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
+        if bindings.admitted.is_some()
             || self.current_sandbox.is_some()
-            || self.stopped_incarnations.contains_key(id)
+            || bindings.stopped.contains_key(id)
         {
             return Err(AddressError::Conflict);
         }
@@ -2541,7 +2575,9 @@ impl EpochCoordinator {
         if address.name() != request.sandbox_id() {
             return Err(AddressError::Conflict);
         }
-        self.admitted_incarnation = Some(SandboxIncarnation {
+        self.incarnation_bindings_mut()
+            .ok_or(AddressError::Unknown)?
+            .admitted = Some(SandboxIncarnation {
             id: id.to_owned(),
             original_request: request.request_id().to_owned(),
             attempt: request.attempt_lineage().to_owned(),
@@ -2555,15 +2591,13 @@ impl EpochCoordinator {
     /// Unwinds only the original admission after a definite no-Sandbox result.
     pub(crate) fn retire_unmaterialized_incarnation(&mut self, request: &LifecycleEffectRequest) {
         if self.current_sandbox.is_none()
-            && self
-                .admitted_incarnation
-                .as_ref()
-                .is_some_and(|incarnation| {
-                    incarnation.original_request == request.request_id()
-                        && incarnation.attempt == request.attempt_lineage()
-                })
+            && let Some(bindings) = self.incarnation_bindings_mut()
+            && bindings.admitted.as_ref().is_some_and(|incarnation| {
+                incarnation.original_request == request.request_id()
+                    && incarnation.attempt == request.attempt_lineage()
+            })
         {
-            self.admitted_incarnation = None;
+            bindings.admitted = None;
         }
     }
 
@@ -2602,9 +2636,9 @@ impl EpochCoordinator {
     ) -> Result<(), &'static str> {
         use crate::openshell_address::BoundAddress;
 
-        let Some(incarnation) = self.admitted_incarnation.as_ref() else {
-            return Err("sandbox Create has no original reservation");
-        };
+        let incarnation = self
+            .admitted_incarnation()
+            .ok_or("sandbox Create has no original reservation")?;
         if incarnation.original_request != request.request_id()
             || incarnation.attempt != request.attempt_lineage()
             || incarnation.native_id.is_some()
@@ -2627,6 +2661,9 @@ impl EpochCoordinator {
             carrier.record_projection(path.clone(), first);
         }
         let result = {
+            let incarnation = self
+                .admitted_incarnation()
+                .ok_or("sandbox Create lost its original reservation")?;
             let scope = self.incarnation_scope();
             let mut rows = [self.incarnation_row(incarnation)];
             let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
@@ -2644,8 +2681,8 @@ impl EpochCoordinator {
             })
         };
         let sandbox = result.map_err(|_| "sandbox Create provider result unproved")?;
-        self.admitted_incarnation
-            .as_mut()
+        self.incarnation_bindings_mut()
+            .and_then(|bindings| bindings.admitted.as_mut())
             .ok_or("sandbox Create lost its original reservation")?
             .native_id = Some(sandbox.id.clone());
         let credential_mismatch = self.credential_carrier.as_ref().is_some_and(|carrier| {
@@ -2677,7 +2714,9 @@ impl EpochCoordinator {
         use crate::openshell_address::{AddressError, BoundAddress};
 
         let incarnation = self
-            .admitted_incarnation
+            .incarnation_bindings()
+            .ok_or(AddressError::Unknown)?
+            .admitted
             .as_ref()
             .ok_or(AddressError::Conflict)?;
         let sandbox = self
@@ -2728,10 +2767,10 @@ impl EpochCoordinator {
         if origin != self.physical_epoch || sandbox_name(id).as_deref() != Ok(name) {
             return Err(AddressError::Conflict);
         }
-        if let Some(stopped) = self.stopped_incarnations.get(id) {
+        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
+        if let Some(stopped) = bindings.stopped.get(id) {
             // A historical retry is inspection only, even if a successor now occupies the slot.
-            let original = stopped.clone();
-            return Ok(if self.prove_stopped_incarnation(&original, name).is_ok() {
+            return Ok(if self.prove_stopped_incarnation(stopped, name).is_ok() {
                 LifecycleEffectOutput {
                     state: "deleted".to_owned(),
                     resource_summary: None,
@@ -2741,7 +2780,9 @@ impl EpochCoordinator {
             });
         }
         let original = self
-            .admitted_incarnation
+            .incarnation_bindings_mut()
+            .ok_or(AddressError::Unknown)?
+            .admitted
             .as_mut()
             .filter(|entry| entry.id == id)
             .ok_or(AddressError::Conflict)?;
@@ -2767,9 +2808,12 @@ impl EpochCoordinator {
                 return Ok(pending());
             }
         };
+        let bindings = self
+            .incarnation_bindings_mut()
+            .ok_or(AddressError::Unknown)?;
+        bindings.admitted = None;
+        bindings.stopped.insert(id.to_owned(), original);
         self.current_sandbox = None;
-        self.admitted_incarnation = None;
-        self.stopped_incarnations.insert(id.to_owned(), original);
         Ok(LifecycleEffectOutput {
             state: "deleted".to_owned(),
             resource_summary,
@@ -2991,10 +3035,9 @@ impl EpochCoordinator {
                 bridge: None,
                 route_projection: OuterRouteProjection::new(),
                 current_sandbox: None,
-                admitted_incarnation: None,
-                stopped_incarnations: BTreeMap::new(),
                 docker_ingress: None,
                 source_projection: None,
+                fixture_incarnation_bindings: EpochIncarnationBindings::default(),
                 fixture_stop_cgroup_root: None,
                 worker_bootstrap_monitor: None,
                 collection_scan_root: root.join("scans"),
@@ -3071,10 +3114,7 @@ impl EpochCoordinator {
             .admit(name)
             .expect("S0 original Docker gate");
         let native = {
-            let original = self
-                .admitted_incarnation
-                .as_ref()
-                .expect("S0 Create reservation");
+            let original = self.admitted_incarnation().expect("S0 Create reservation");
             let scope = self.incarnation_scope();
             let mut rows = [self.incarnation_row(original)];
             let bound = BoundAddress::from_rows(scope, &mut rows, &original.id).unwrap();
@@ -3090,7 +3130,10 @@ impl EpochCoordinator {
                 .await
                 .expect("stock Create is admitted before the Docker hold releases")
         };
-        self.admitted_incarnation.as_mut().unwrap().native_id = Some(native);
+        self.incarnation_bindings_mut()
+            .and_then(|bindings| bindings.admitted.as_mut())
+            .expect("S0 Create reservation")
+            .native_id = Some(native);
     }
 
     /// Transfers only the unchanged physical Epoch owners to an empty simulated stop worker.
@@ -3157,8 +3200,7 @@ impl EpochCoordinator {
         command: &crate::workspace_collect::CollectCommand,
     ) -> Result<(), &'static str> {
         let incarnation = self
-            .admitted_incarnation
-            .as_ref()
+            .admitted_incarnation()
             .ok_or("collection Sandbox unproved")?;
         if command.storage_ref != incarnation.storage.storage_ref
             || command.scope_digest != incarnation.storage.scope_digest
@@ -3481,7 +3523,10 @@ impl EpochCoordinator {
         deletion_timeout: Duration,
     ) -> Result<(), EpochFault> {
         // Canonical residents require qualified stop. Gateway-only deletion cannot release them.
-        if self.admitted_incarnation.is_some() {
+        if self
+            .incarnation_bindings()
+            .is_none_or(|bindings| bindings.admitted.is_some())
+        {
             return Err(EpochFault::DeleteOutcomeUncertain);
         }
         self.begin_sandbox_deletion(name)?;
@@ -3827,7 +3872,7 @@ impl EpochCoordinator {
 
     /// Applies the normal stop owner only to the bound resident the file operation reached.
     fn stop_after_file_failure(&mut self, sandbox: &SandboxRef) -> bool {
-        let Some(original) = self.admitted_incarnation.as_ref().filter(|original| {
+        let Some(original) = self.admitted_incarnation().filter(|original| {
             original.native_id.as_deref() == Some(sandbox.id.as_str())
                 && crate::openshell_address::sandbox_name(&original.id).as_deref()
                     == Ok(sandbox.name.as_str())
@@ -4241,8 +4286,7 @@ impl EpochCoordinator {
     /// Waits for the monitor's terminal member event without owning child handles.
     pub async fn wait(&self) -> EpochFault {
         if let Some(deadline) = self
-            .admitted_incarnation
-            .as_ref()
+            .admitted_incarnation()
             .and_then(|original| original.stop_deadline)
         {
             tokio::select! {
