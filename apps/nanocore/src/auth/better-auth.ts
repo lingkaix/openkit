@@ -13,8 +13,8 @@ import type { OpenKitConfig } from '../config/openkit-config.js';
 import { type CoreDb, getCoreDb } from '../storage/db.js';
 import { commitBetterAuthStage, nativeBetterAuthAdapter } from './better-auth-adapter.js';
 import { isServerBootstrapComplete } from './bootstrap-token.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import { createSignInLimiter, SIGN_IN_SOURCE_HEADER, signInSource } from './sign-in-limiter.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-characters';
 

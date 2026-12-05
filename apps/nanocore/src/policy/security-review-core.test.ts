@@ -18,10 +18,10 @@ import {
   resolveSessionDeploymentAdminTokenId,
 } from '../auth/access-token-store.js';
 import { createBetterAuth } from '../auth/better-auth.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { replaceWorkspaceEffectiveMcpCatalog } from '../catalog/resource-catalog.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';

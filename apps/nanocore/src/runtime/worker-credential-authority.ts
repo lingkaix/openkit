@@ -3,6 +3,7 @@ import type {
   AgentEnvironmentPackage,
 } from '@openkit/config-schema';
 import { responsibleUserIdForActor } from '@openkit/protocol';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
@@ -10,7 +11,6 @@ import {
   type WorkspaceAuthorityEvaluation,
   type WorkspaceAuthorityOptions,
 } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { CoreDb } from '../storage/db.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';

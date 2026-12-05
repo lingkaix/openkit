@@ -16,8 +16,8 @@ import {
   revokeOpenKitAccessTokenRecord,
   rotateOpenKitAccessTokenRecord,
 } from './access-token-store.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import { evaluateProductAuthorization } from './operation-authorizer.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 /** Repeats current Core authority, then applies the original canonical tuple in its native savepoint. */
 export function applyControlAccessTokenLifecycle(

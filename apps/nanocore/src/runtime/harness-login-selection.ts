@@ -5,8 +5,8 @@ import type {
 } from '@openkit/config-schema';
 import { responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { currentScheduledTurnWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { listProducts, readProduct } from '../storage/control-store-product-records.js';

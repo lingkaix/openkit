@@ -12,6 +12,8 @@ Operation admission awaits administrator-bearer personal Workspace provisioning 
 
 This directory owns NanoCore authentication middleware, Better Auth browser sessions, actor resolution, server access-token authentication, bootstrap credential flow, and request-scope authorization helpers.
 
+`canonical-user-records.ts` reads canonical User activity and records the selected personal Workspace in the existing Core transaction. Authentication, Workspace, and runtime callers use those record operations directly.
+
 `listOwnedServerAdminTokenRecords` exposes the existing redacted owner-filtered facts to the native fixed alarm grant. It supplies no verified credential or live administration authority; alarm recipients repeat current User and own Token lifecycle checks independently of the lost enabling delegation.
 
 ## Boundaries

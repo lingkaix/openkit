@@ -53,13 +53,16 @@ import { BETTER_AUTH_REFUSALS, BetterAuthNativeError } from '../auth/better-auth
 import { applyControlBetterAuth } from '../auth/better-auth-native.js';
 import { applyControlBootstrapEnsure } from '../auth/bootstrap-ensure-native.js';
 import { applyControlBootstrapConsume } from '../auth/bootstrap-token.js';
+import {
+  isCanonicalUserActive,
+  setUserPersonalWorkspaceIdInDb,
+} from '../auth/canonical-user-records.js';
 import { applyControlLocalIdentity } from '../auth/identity.js';
 import { isNanoHostTransportAdminRefusal } from '../auth/nanohost-transport-codecs.js';
 import {
   applyControlNanoHostTransport,
   applyNanoHostTransportMutation,
 } from '../auth/nanohost-transport-native.js';
-import { isCanonicalUserActive, setUserPersonalWorkspaceIdInDb } from '../auth/user-lifecycle.js';
 import { assertWritable, mapAppSqliteError } from '../generative-kernel/app-model.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {

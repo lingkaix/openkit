@@ -9,7 +9,6 @@ import {
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { revokeRunBoundAccessTokensInDb } from '../auth/access-token-store.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
   type CoreSchedulerQueueEntry,
@@ -18,6 +17,7 @@ import {
   schedulerAdmissionInputHash,
   transitionClaimedSchedulerAdmission,
 } from '../scheduler-records.js';
+import { revokeRunBoundAccessTokensInDb } from '../storage/access-token-revocation-records.js';
 import type { ExecutionGrant } from '../storage/control-kernel-port.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';

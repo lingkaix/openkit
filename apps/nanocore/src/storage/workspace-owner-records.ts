@@ -1,5 +1,5 @@
 import { allocateEntityId, deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import {
   insertInitialWorkspaceMember,
   insertInitialWorkspaceRegistry,

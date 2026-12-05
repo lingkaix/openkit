@@ -115,34 +115,6 @@ export function insertSkippedControlTurn(
     .run(turn.id, JSON.stringify(record), turn.threadId, turn.status);
 }
 
-/** Persists only the current Turn's private observation patch under its original byte and revision bounds. */
-export function writeControlTurnObservationPatch(
-  sqlite: Database.Database,
-  input: {
-    turnId: string;
-    revision: number;
-    incrementRevision: boolean;
-    patch: string;
-    maxBytes: number;
-  }
-): boolean {
-  return (
-    sqlite
-      .prepare(
-        `UPDATE control_turns SET revision=revision+?, record_json=json_patch(record_json, ?)
-       WHERE id=? AND revision=? AND length(CAST(json_patch(record_json, ?) AS BLOB)) <= ?`
-      )
-      .run(
-        Number(input.incrementRevision),
-        input.patch,
-        input.turnId,
-        input.revision,
-        input.patch,
-        input.maxBytes
-      ).changes === 1
-  );
-}
-
 /** Projects the Vault owner's proved affinity change onto the current exact Workspace Thread revision. */
 export function writeControlThreadLoginProjection(
   db: WorkspaceDb,

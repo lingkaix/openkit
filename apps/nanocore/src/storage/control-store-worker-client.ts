@@ -105,7 +105,7 @@ export { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -370,6 +370,7 @@ import {
   openServerOwnerReadConnection,
   openUserReadDb,
   readWorkspaceLifecycle,
+  readWorkspaceLifecycleAtRoot,
   serverStoragePath,
   type UserDb,
   type WorkspaceDb,
@@ -954,6 +955,12 @@ const communicationHeld = {
   reason: 'recovery-required',
 } as const;
 
+/** Treats only a missing entry as absent. Other metadata failures leave ownership unknown. */
+function absentOnEnoent(error: unknown): undefined {
+  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+  throw error;
+}
+
 /** The file's canonical location and identity are checked against its acknowledged opening. */
 function readPhysicalDatabaseIdentity(path: string) {
   const current = statSync(path);
@@ -1077,8 +1084,8 @@ interface Pending {
   posted: boolean;
   /** The original admitted scope ACK gates posting after finite request admission. */
   ready: boolean;
-  /** Deduplicates the async physical recheck within this same admitted capture-read slot. */
-  captureReadChecking?: boolean;
+  /** Deduplicates async ownership checks within this same admitted request slot. */
+  checkingPost?: { obsolete: boolean };
   /** Binary input and echoed range content remain admitted until reply or known disposal. */
   readonly materialBytes: number;
   readonly inputBytes: number;
@@ -1667,8 +1674,8 @@ class ControlStoreWorkerClient {
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): (() => void) | null {
     if (exclusion === 'ordinary') {
-      const current = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
-      if (current && current.lifecycle !== 'active') return null;
+      const current = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+      if (current && current.state !== 'active') return null;
     }
     return this.enterScope(this.workspaceMutations(dataRoot), workspaceId, exclusion);
   }
@@ -1771,8 +1778,8 @@ class ControlStoreWorkerClient {
   ): boolean {
     if (this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, exclusion)) return true;
     if (exclusion !== 'ordinary') return false;
-    const current = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
-    return current !== null && current.lifecycle !== 'active';
+    const current = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+    return current !== undefined && current.state !== 'active';
   }
 
   private isScopeClosed(
@@ -3994,7 +4001,7 @@ class ControlStoreWorkerClient {
             productOwner: scope.owner,
             contentMount: scope.contentMount,
           };
-          lease = this.admitWorkspaceWriter(command, true);
+          lease = await this.admitWorkspaceWriter(command, true);
           return await this.runOperation(
             async () => {
               const physical = readPhysicalDatabaseIdentity(scope.path);
@@ -6226,12 +6233,12 @@ class ControlStoreWorkerClient {
    * Takes ordinary admission and checks registered Workspace authority under it.
    * Low-level provisioning can precede registration. Attempt-addressed work requires it.
    */
-  private admitWorkspaceWriter(
+  private async admitWorkspaceWriter(
     command: Omit<OpenCommand, 'operation'>,
     registryRequired = false,
     borrowed?: WorkspaceWriterLease,
     recovery?: ControlFrozenNativeCall
-  ): WorkspaceWriterLease | undefined {
+  ): Promise<WorkspaceWriterLease | undefined> {
     const { dataRoot, productOwner } = command;
     if (!dataRoot || productOwner?.kind !== 'workspace') return;
     const { workspaceId } = productOwner;
@@ -6241,6 +6248,7 @@ class ControlStoreWorkerClient {
     if (recovery) {
       if (borrowed || !('binding' in recovery))
         throw new ControlStoreWorkerError('precondition', 'not-committed');
+      if (!recovery.binding.assertCurrent) await this.checkUnregisteredFrozenWriter(recovery);
       this.assertFrozenWorkspaceWriter(recovery);
       return;
     }
@@ -6256,7 +6264,7 @@ class ControlStoreWorkerClient {
     const release = this.enterScope(owner, workspaceId, 'ordinary');
     if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
     try {
-      const registry = this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
+      const registry = await this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
       if (!registry && !registryRequired) return { owner, workspaceId, command, release };
       if (registry?.status !== 'active' || registry.lifecycle !== 'active')
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -6280,14 +6288,17 @@ class ControlStoreWorkerClient {
   }
 
   /** Selects a private physical destination or refuses an unscoped registered or ambiguous file. */
-  private admitUnscopedWriter(path: string): UnscopedOpenFile {
+  private async admitUnscopedWriter(path: string): Promise<UnscopedOpenFile> {
     let binding: UnscopedOpenFile;
     let parent: BigIntStats;
     try {
-      const directory = realpathSync(dirname(path));
-      parent = lstatSync(directory, { bigint: true });
+      const directory = await realpath(dirname(path));
       const canonical = join(directory, basename(path));
-      const leaf = lstatSync(canonical, { throwIfNoEntry: false });
+      const [selectedParent, leaf] = await Promise.all([
+        lstat(directory, { bigint: true }),
+        lstat(canonical).catch(absentOnEnoent),
+      ]);
+      parent = selectedParent;
       if (!parent.isDirectory() || (leaf && (!leaf.isFile() || leaf.nlink !== 1)))
         throw new Error('Physical database identity is ambiguous.');
       binding = {
@@ -6299,7 +6310,7 @@ class ControlStoreWorkerClient {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
     try {
-      if (!this.isRegisteredWorkspaceDatabaseDirectory(dirname(binding.path), parent))
+      if (!(await this.isRegisteredWorkspaceDatabaseDirectory(dirname(binding.path), parent)))
         return binding;
     } catch {
       // An unreadable registry cannot authorize this unscoped open.
@@ -6308,41 +6319,52 @@ class ControlStoreWorkerClient {
   }
 
   /** Checks the selected directory against every retained Workspace registration in its Data Root. */
-  private isRegisteredWorkspaceDatabaseDirectory(directory: string, parent: BigIntStats): boolean {
-    // The canonical layout fixes the depth of a Workspace database directory. Verify the
-    // Workspace collection by identity before consulting the registry for that root.
+  private async isRegisteredWorkspaceDatabaseDirectory(
+    directory: string,
+    parent: BigIntStats
+  ): Promise<boolean> {
+    // Verify the collection by identity before consulting its registry.
     const workspaces = dirname(dirname(directory));
     const dataRoot = dirname(workspaces);
-    const collection = statSync(resolveDataRootPath(dataRoot, 'workspaces'), {
+    const collection = await stat(resolveDataRootPath(dataRoot, 'workspaces'), {
       bigint: true,
-      throwIfNoEntry: false,
-    });
+    }).catch(absentOnEnoent);
     if (!collection?.isDirectory()) return false;
-    const ancestor = statSync(workspaces, { bigint: true });
+    const ancestor = await stat(workspaces, { bigint: true });
     if (ancestor.dev !== collection.dev || ancestor.ino !== collection.ino) return false;
-    if (!lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false })) return false;
+    if (!(await lstat(coreDbPath(dataRoot)).catch(absentOnEnoent))) return false;
 
+    const workspaceIds = this.readRegisteredWorkspaceIds(dataRoot);
+    for (const workspaceId of workspaceIds) {
+      const registered = await stat(dirname(workspaceDbPath(dataRoot, workspaceId)), {
+        bigint: true,
+      }).catch(absentOnEnoent);
+      if (
+        registered?.isDirectory() &&
+        registered.dev === parent.dev &&
+        registered.ino === parent.ino
+      )
+        return true;
+    }
+    // A registration added during the asynchronous census has no checked directory.
+    if (!isDeepStrictEqual(workspaceIds, this.readRegisteredWorkspaceIds(dataRoot)))
+      throw new Error('Workspace registry changed during writer admission.');
+    return false;
+  }
+
+  /** Lists the registrations without retaining a Core reader across filesystem waits. */
+  private readRegisteredWorkspaceIds(dataRoot: string): string[] {
     const reader = openCoreReadDb(dataRoot);
     try {
-      return listRegisteredWorkspaceIds(reader).some((workspaceId) => {
-        const registered = statSync(dirname(workspaceDbPath(dataRoot, workspaceId)), {
-          bigint: true,
-          throwIfNoEntry: false,
-        });
-        return (
-          registered?.isDirectory() === true &&
-          registered.dev === parent.dev &&
-          registered.ino === parent.ino
-        );
-      });
+      return listRegisteredWorkspaceIds(reader);
     } finally {
       reader.sqlite.close();
     }
   }
 
   /** Reads the lifecycle row from the exact root while the caller holds its admission. */
-  private readWorkspaceWriterRegistry(dataRoot: string, workspaceId: string) {
-    if (!lstatSync(coreDbPath(dataRoot), { throwIfNoEntry: false })) return null;
+  private async readWorkspaceWriterRegistry(dataRoot: string, workspaceId: string) {
+    if (!(await lstat(coreDbPath(dataRoot)).catch(absentOnEnoent))) return null;
     const reader = openCoreReadDb(dataRoot);
     try {
       const registry = getWorkspaceRegistryLifecycleFact(reader, workspaceId);
@@ -6357,15 +6379,30 @@ class ControlStoreWorkerClient {
     }
   }
 
+  /** An unregistered recovery binding has no lifecycle callback and cannot cover registered data. */
+  private async checkUnregisteredFrozenWriter({
+    binding,
+  }: ControlRecoveryNativeCall): Promise<void> {
+    const { dataRoot, productOwner } = binding.command;
+    try {
+      if (
+        !dataRoot ||
+        productOwner?.kind !== 'workspace' ||
+        (await this.readWorkspaceWriterRegistry(dataRoot, productOwner.workspaceId))
+      )
+        throw new Error('Registered Workspace lifecycle authority is required.');
+    } catch {
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+  }
+
   /** Requires the original current freeze and pinned file for a lifecycle writer or close. */
   private assertFrozenWorkspaceWriter({ freeze, binding }: ControlRecoveryNativeCall): void {
     try {
       const { dataRoot, productOwner, database, path } = binding.command;
       if (!dataRoot || productOwner?.kind !== 'workspace') throw new Error('Invalid binding.');
       const { workspaceId } = productOwner;
-      if (binding.assertCurrent) binding.assertCurrent();
-      else if (this.readWorkspaceWriterRegistry(dataRoot, workspaceId))
-        throw new Error('Registered Workspace lifecycle authority is required.');
+      binding.assertCurrent?.();
       const owner = this.workspaceMutations(binding.sourceDataRoot);
       const state = this.workspaceGate(owner, workspaceId);
       const scope = nativeProductScope(dataRoot, productOwner);
@@ -6412,6 +6449,13 @@ class ControlStoreWorkerClient {
       : undefined;
     this.assertAccepting();
     this.assertFrozenCall({ ...command, operation: 'open' }, recovery);
+    let unscopedFile: UnscopedOpenFile | undefined;
+    if (command.dataRoot === undefined && !this.openings.has(command.database)) {
+      unscopedFile = await this.admitUnscopedWriter(command.path);
+      this.assertAccepting();
+      this.assertFrozenCall({ ...command, operation: 'open' }, recovery);
+    }
+    // Another request can reserve this key while metadata is being read.
     const existing = this.openings.get(command.database);
     if (existing) {
       if (command.migrateServerOwner) throw new ServerOwnerAdmissionError('recovery-required');
@@ -6454,67 +6498,81 @@ class ControlStoreWorkerClient {
       this.assertFrozenCall({ ...command, operation: 'open' }, recovery);
       return;
     }
-    const lease = this.admitWorkspaceWriter(command, false, workspaceLease, recovery);
-    try {
-      await this.openColdWriter(command, serverFile, recovery);
-    } finally {
-      lease?.release();
-    }
+    await this.openColdWriter(command, serverFile, recovery, unscopedFile, workspaceLease);
   }
 
-  /** Reserves and posts the admitted cold writer, keeping its identity through acknowledgement. */
+  /** Reserves the opening before yielding so dependent requests keep its original acknowledgement. */
   private async openColdWriter(
     command: Omit<OpenCommand, 'operation'>,
     serverFile: Stats | undefined,
-    recovery: ControlFrozenNativeCall | undefined
+    recovery: ControlFrozenNativeCall | undefined,
+    unscopedFile: UnscopedOpenFile | undefined,
+    workspaceLease: WorkspaceWriterLease | undefined
   ): Promise<void> {
     const binding = structuredClone(command);
-    const unscopedFile =
-      binding.dataRoot === undefined ? this.admitUnscopedWriter(binding.path) : undefined;
-    const physical = this.reserveOpening(binding, serverFile, unscopedFile);
-    this.assertParentOpenAdmission(binding, physical.path);
-    const submit = () =>
-      this.request(
-        { ...binding, operation: 'open', ...(unscopedFile ? { unscopedFile } : {}) },
-        undefined,
-        physical.host,
-        false,
-        recovery
-      );
-    const opening: Opening = {
-      command: binding,
-      ...physical,
-      acknowledged: false,
-      openingRequestId: undefined,
-      policyReads: new Set(),
-      promise: (binding.migrateServerOwner
-        ? drainMainScopeReadHandles([physical.path]).then(submit)
-        : submit()
-      ).then((reply) => {
-        try {
-          const current = statSync(physical.path);
-          const identity = `${current.dev}:${current.ino}`;
-          if (opening.identity !== undefined && opening.identity !== identity)
-            throw new Error('Physical database changed.');
-          opening.identity = identity;
-          opening.openingRequestId = reply.id;
-          opening.acknowledged = true;
-        } catch {
-          this.fail(physical.host);
-          throw new ControlStoreWorkerError('unavailable', 'unknown');
-        }
-      }),
-    };
-    this.openings.set(command.database, opening);
+    const admission =
+      command.productOwner?.kind === 'workspace'
+        ? this.admitWorkspaceWriter(command, false, workspaceLease, recovery)
+        : undefined;
     try {
-      await opening.promise;
-    } catch (error) {
-      // An unknown migration may still own the file. Hold its deployment lock through actual exit.
-      if (binding.migrateServerOwner && physical.host.failed) await physical.host.exited.promise;
-      // Unknown channel results retain their physical reservation until explicit shutdown.
-      if (!physical.host.failed && this.openings.get(command.database) === opening)
-        this.openings.delete(command.database);
-      throw error;
+      const physical = this.reserveOpening(binding, serverFile, unscopedFile);
+      this.assertParentOpenAdmission(binding, physical.path);
+      const submit = () =>
+        this.request(
+          { ...binding, operation: 'open', ...(unscopedFile ? { unscopedFile } : {}) },
+          undefined,
+          physical.host,
+          false,
+          recovery
+        );
+      const post = () =>
+        binding.migrateServerOwner
+          ? drainMainScopeReadHandles([physical.path]).then(submit)
+          : submit();
+      const pending = admission
+        ? admission.then(() => {
+            this.assertAccepting();
+            this.assertFrozenCall({ ...binding, operation: 'open' }, recovery);
+            this.assertParentOpenAdmission(binding, physical.path);
+            if (this.databaseHolds.get(command.database)?.rawCapture)
+              throw new ControlStoreWorkerError('busy', 'not-committed');
+            return post();
+          })
+        : post();
+      const opening: Opening = {
+        command: binding,
+        ...physical,
+        acknowledged: false,
+        openingRequestId: undefined,
+        policyReads: new Set(),
+        promise: pending.then((reply) => {
+          try {
+            const current = statSync(physical.path);
+            const identity = `${current.dev}:${current.ino}`;
+            if (opening.identity !== undefined && opening.identity !== identity)
+              throw new Error('Physical database changed.');
+            opening.identity = identity;
+            opening.openingRequestId = reply.id;
+            opening.acknowledged = true;
+          } catch {
+            this.fail(physical.host);
+            throw new ControlStoreWorkerError('unavailable', 'unknown');
+          }
+        }),
+      };
+      this.openings.set(command.database, opening);
+      try {
+        await opening.promise;
+      } catch (error) {
+        // An unknown migration may still own the file. Hold its deployment lock through actual exit.
+        if (binding.migrateServerOwner && physical.host.failed) await physical.host.exited.promise;
+        // Unknown channel results retain their physical reservation until explicit shutdown.
+        if (!physical.host.failed && this.openings.get(command.database) === opening)
+          this.openings.delete(command.database);
+        throw error;
+      }
+    } finally {
+      if (admission) (await admission)?.release();
     }
   }
 
@@ -6635,7 +6693,11 @@ class ControlStoreWorkerClient {
     )
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     if (!this.openings.has(command.database)) {
-      this.admitWorkspaceWriter(command, true, undefined, recovery);
+      await this.admitWorkspaceWriter(command, true, undefined, recovery);
+      if (hold.rawCapture) throw new ControlStoreWorkerError('busy', 'not-committed');
+      if (this.databaseHolds.get(command.database) !== hold || this.openings.has(command.database))
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      this.assertFrozenWorkspaceWriter(recovery);
       hold.rawCapture = recovery;
       return 'capture-worker';
     }
@@ -7561,7 +7623,7 @@ class ControlStoreWorkerClient {
       productOwner: scope.owner,
       contentMount: scope.contentMount,
     };
-    const lease = this.admitWorkspaceWriter(command, true);
+    const lease = await this.admitWorkspaceWriter(command, true);
     try {
       await this.admitOpen(command, lease);
       return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
@@ -9992,6 +10054,7 @@ class ControlStoreWorkerClient {
   async closeWorkspaceForRecovery(recovery: ControlRecoveryNativeCall): Promise<void> {
     const { binding } = recovery;
     const { database, productOwner, dataRoot } = binding.command;
+    if (!binding.assertCurrent) await this.checkUnregisteredFrozenWriter(recovery);
     this.assertFrozenWorkspaceWriter(recovery);
     if (this.openings.has(database)) {
       await this.close(database, recovery);
@@ -10011,14 +10074,17 @@ class ControlStoreWorkerClient {
       closeWorkspaceProductReadHandles(binding.path);
       await drainMainScopeReadHandles([binding.path]);
       closeWorkspaceProductReadHandles(binding.path);
+      const { checkpoint } = await this.workspaceRecoverySidecars(binding.path);
+      if (!binding.assertCurrent) await this.checkUnregisteredFrozenWriter(recovery);
       this.assertFrozenWorkspaceWriter(recovery);
-      if (this.workspaceRecoverySidecars(binding.path).checkpoint) {
+      if (checkpoint) {
         await this.open(binding.command, recovery);
         await this.close(database, recovery);
       }
     }
+    const { checkpoint, disposable } = await this.workspaceRecoverySidecars(binding.path);
+    if (!binding.assertCurrent) await this.checkUnregisteredFrozenWriter(recovery);
     this.assertFrozenWorkspaceWriter(recovery);
-    const { checkpoint, disposable } = this.workspaceRecoverySidecars(binding.path);
     if (checkpoint) throw new ControlStoreWorkerError('precondition', 'not-committed');
     // A drained query-only census can leave an empty WAL and its derived SHM.
     // They carry no database bytes and are outside the original sealed inventory.
@@ -10036,7 +10102,7 @@ class ControlStoreWorkerClient {
     const assertCurrent = () => {
       if (
         !this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
-        this.readWorkspaceWriterRegistry(dataRoot, workspaceId)?.lifecycle !== 'archiving'
+        readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archiving'
       )
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       authorize?.();
@@ -10123,7 +10189,7 @@ class ControlStoreWorkerClient {
     await drainMainScopeReadHandles([path]);
     closeWorkspaceProductReadHandles(path);
     assertCurrent?.();
-    this.workspaceRecoverySidecars(path);
+    await this.workspaceRecoverySidecars(path);
     if (!this.openings.has(database)) await this.open(binding.command, recovery);
     try {
       await this.request(
@@ -10137,20 +10203,20 @@ class ControlStoreWorkerClient {
       await this.close(database, recovery);
     }
     assertCurrent?.();
-    if (this.workspaceRecoverySidecars(path).checkpoint)
+    if ((await this.workspaceRecoverySidecars(path)).checkpoint)
       throw new ControlStoreWorkerError('precondition', 'not-committed');
   }
 
   /** Verifies exact SQLite sidecars and distinguishes retained WAL frames from empty files. */
-  private workspaceRecoverySidecars(path: string): {
+  private async workspaceRecoverySidecars(path: string): Promise<{
     readonly checkpoint: boolean;
     readonly disposable: readonly string[];
-  } {
+  }> {
     const disposable: string[] = [];
     let checkpoint = false;
     for (const suffix of ['-wal', '-shm', '-journal']) {
       const file = path + suffix;
-      const metadata = lstatSync(file, { throwIfNoEntry: false });
+      const metadata = await lstat(file).catch(absentOnEnoent);
       if (!metadata) continue;
       if (
         !metadata.isFile() ||
@@ -10439,6 +10505,15 @@ class ControlStoreWorkerClient {
     hold.released = released;
     if (database === undefined) this.backupHold = hold;
     else this.databaseHolds.set(database, hold);
+    // Filesystem results from before this hold cannot authorize posting after it.
+    for (const entry of this.pending.values()) {
+      if (
+        entry.checkingPost &&
+        (database === undefined ||
+          ('database' in entry.command && entry.command.database === database))
+      )
+        entry.checkingPost.obsolete = true;
+    }
     const resume = () => {
       if (database === undefined) this.backupHold = undefined;
       else if (hold.released === released) this.databaseHolds.delete(database);
@@ -10952,44 +11027,71 @@ class ControlStoreWorkerClient {
 
   /** Async physical checks stay in the original finite request slot and precede native posting. */
   private post(entry: Pending): void {
-    const recovery = entry.recovery;
-    if (!recovery || !('kind' in recovery) || recovery.kind !== 'capture-read') {
+    const { command, recovery } = entry;
+    const captureRead = recovery && 'kind' in recovery && recovery.kind === 'capture-read';
+    const unscoped = command.operation === 'open' && command.unscopedFile;
+    const unregistered =
+      recovery &&
+      'binding' in recovery &&
+      !recovery.binding.assertCurrent &&
+      (command.operation === 'open' || command.operation === 'recovery-capture-pin');
+    if (!captureRead && !unscoped && !unregistered) {
       this.postChecked(entry);
       return;
     }
-    if (entry.posted || entry.captureReadChecking) return;
-    entry.captureReadChecking = true;
+    if (
+      entry.checkingPost ||
+      this.pending.get(entry.request.id) !== entry ||
+      !this.postingAllowed(entry)
+    )
+      return;
+    const check = { obsolete: false };
+    entry.checkingPost = check;
+    const finish = (error?: ControlStoreWorkerError) => {
+      delete entry.checkingPost;
+      if (this.pending.get(entry.request.id) !== entry) return;
+      if (check.obsolete) this.post(entry);
+      else if (error) this.complete(entry.request.id, undefined, error);
+      else this.postChecked(entry);
+    };
     void (async () => {
-      const command = entry.command;
-      if (command.operation !== 'open' || !command.dataRoot)
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-      const [current, path, root] = await Promise.all([
-        stat(recovery.path),
-        realpath(command.path),
-        realpath(command.dataRoot),
-      ]);
-      if (
-        path !== recovery.path ||
-        root !== recovery.capture.dataRoot ||
-        `${current.dev}:${current.ino}` !== recovery.identity
-      )
-        throw new ControlStoreWorkerError('busy', 'not-committed');
-    })().then(
-      () => {
-        entry.captureReadChecking = false;
-        if (this.pending.get(entry.request.id) === entry) this.postChecked(entry);
-      },
-      (error: unknown) => {
-        entry.captureReadChecking = false;
-        if (this.pending.get(entry.request.id) === entry)
-          this.complete(
-            entry.request.id,
-            undefined,
-            error instanceof ControlStoreWorkerError
-              ? error
-              : new ControlStoreWorkerError('precondition', 'not-committed')
-          );
+      if (unscoped && !isDeepStrictEqual(await this.admitUnscopedWriter(command.path), unscoped))
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      if (unregistered) await this.checkUnregisteredFrozenWriter(recovery);
+      if (captureRead) {
+        if (command.operation !== 'open' || !command.dataRoot)
+          throw new ControlStoreWorkerError('busy', 'not-committed');
+        const [current, path, root] = await Promise.all([
+          stat(recovery.path),
+          realpath(command.path),
+          realpath(command.dataRoot),
+        ]);
+        if (
+          path !== recovery.path ||
+          root !== recovery.capture.dataRoot ||
+          `${current.dev}:${current.ino}` !== recovery.identity
+        )
+          throw new ControlStoreWorkerError('busy', 'not-committed');
       }
+    })().then(
+      () => finish(),
+      (error: unknown) =>
+        finish(
+          error instanceof ControlStoreWorkerError
+            ? error
+            : new ControlStoreWorkerError('precondition', 'not-committed')
+        )
+    );
+  }
+
+  /** A held request starts or finishes validation only when it can post under its current hold. */
+  private postingAllowed({ posted, ready, command, recovery }: Pending): boolean {
+    if (posted || !ready || this.backupHold) return false;
+    if (!('database' in command) || !this.databaseHolds.has(command.database)) return true;
+    return (
+      !!recovery &&
+      (('kind' in recovery && recovery.kind === 'capture-read') ||
+        ('binding' in recovery && this.isWorkspaceCapturePinPost(command, recovery)))
     );
   }
 
@@ -11018,12 +11120,6 @@ class ControlStoreWorkerClient {
       this.assertFrozenCall(entry.command, entry.recovery, opening, entry);
       if (entry.command.operation === 'open' && entry.recovery && 'binding' in entry.recovery)
         this.assertFrozenWorkspaceWriter(entry.recovery);
-      if (
-        entry.command.operation === 'open' &&
-        entry.command.unscopedFile &&
-        !isDeepStrictEqual(this.admitUnscopedWriter(entry.command.path), entry.command.unscopedFile)
-      )
-        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     } catch (error) {
       const members = entry.cohort?.frame.requests.map(
         (request) => this.pending.get(request.id)!
@@ -11036,20 +11132,7 @@ class ControlStoreWorkerClient {
         );
       return;
     }
-    if (
-      entry.posted ||
-      !entry.ready ||
-      this.backupHold ||
-      ('database' in entry.command &&
-        this.databaseHolds.has(entry.command.database) &&
-        !(
-          entry.recovery &&
-          (('kind' in entry.recovery && entry.recovery.kind === 'capture-read') ||
-            ('binding' in entry.recovery &&
-              this.isWorkspaceCapturePinPost(entry.command, entry.recovery)))
-        ))
-    )
-      return;
+    if (!this.postingAllowed(entry)) return;
     const members = entry.cohort?.frame.requests.map(
       (request) => this.pending.get(request.id)!
     ) ?? [entry];

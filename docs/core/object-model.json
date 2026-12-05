@@ -776,9 +776,9 @@
               "module": "M3",
               "operation": "work-observation metadata patch",
               "citation": {
-                "path": "apps/nanocore/src/storage/control-store-products.ts",
-                "lineStart": 119,
-                "lineEnd": 143
+                "path": "apps/nanocore/src/storage/control-store-product-records.ts",
+                "lineStart": 185,
+                "lineEnd": 210
               }
             }
           ],

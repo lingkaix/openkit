@@ -18,7 +18,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { lstat, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -1459,9 +1459,9 @@ async function validateCaptureHistory(
 }
 
 /** Reads the same canonical physical identity on both sides of the pin rendezvous. */
-function capturePinIdentity(path: string): string {
-  const file = lstatSync(path);
-  if (!file.isFile() || file.nlink !== 1 || realpathSync(path) !== path)
+async function capturePinIdentity(path: string): Promise<string> {
+  const file = await lstat(path);
+  if (!file.isFile() || file.nlink !== 1 || (await realpath(path)) !== path)
     refuse('recovery-required');
   return `${file.dev}:${file.ino}`;
 }
@@ -2707,10 +2707,10 @@ async function captureWorkspaceBackup(
     else if (!verifiedParent) {
       if (live) {
         const path = workspaceDbPath(sourceRoot, input.workspaceId);
-        const identity = capturePinIdentity(path);
+        const identity = await capturePinIdentity(path);
         const pinOwner = phase?.('pin', undefined, identity);
         if (pinOwner === 0) {
-          if (capturePinIdentity(path) !== identity) refuse('recovery-required');
+          if ((await capturePinIdentity(path)) !== identity) refuse('recovery-required');
           const writer = captureDatabase(sourceRoot, input.workspaceId);
           try {
             protectCapture(writer, input.workspaceId, input.backupId, {

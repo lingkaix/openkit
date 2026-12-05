@@ -16,7 +16,8 @@ import {
   revokeOpenKitAccessTokenRecord,
   rotateOpenKitAccessTokenRecord,
 } from './access-token-store.js';
-import { disableCanonicalUser, isCanonicalUserActive } from './user-lifecycle.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
+import { disableCanonicalUser } from './user-lifecycle.js';
 
 /** Inserts one active canonical user for lifecycle tests. */
 function insertUser(coreDb: ReturnType<typeof openCoreDb>): void {
@@ -229,7 +230,9 @@ describe('canonical user lifecycle', () => {
   });
 
   it('S4P W7 — revoking one run-bound access token leaves another run token for the same user active while user disable revokes the entire authorized set', async () => {
-    const { revokeRunBoundAccessTokensInDb } = await import('./access-token-store.js');
+    const { revokeRunBoundAccessTokensInDb } = await import(
+      '../storage/access-token-revocation-records.js'
+    );
     const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w7-run-token-'));
     const coreDb = openCoreDb(root);
     try {

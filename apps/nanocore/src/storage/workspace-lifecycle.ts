@@ -9,9 +9,10 @@ import {
   syncCanonicalDirectory,
 } from '@openkit/storage';
 import { z } from 'zod';
-import { type Actor, isCanonicalUserActive } from '../auth/identity.js';
+import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
+  isCanonicalUserActive,
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';

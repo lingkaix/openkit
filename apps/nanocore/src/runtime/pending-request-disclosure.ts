@@ -1,12 +1,12 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
 import { canonicalJsonText } from '@openkit/protocol';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { readMemoryForgetIntent } from '../knowledge/memory-forget.js';
 import { readMemorySuppressions } from '../knowledge/memory-maintenance.js';
 import type { FsStore } from '../lib/store.js';

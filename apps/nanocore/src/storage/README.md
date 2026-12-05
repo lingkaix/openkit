@@ -1,12 +1,14 @@
 # Storage
 
-The M3 product writer persists born-terminal Turns, private observation revisions, Thread Login projections and private MOVE remaps within their admitted Workspace transactions. The Native dispatcher binds the Workspace deletion coordinator to the M5 trigger receipt and M3 recurring-record writers in the original Core transaction. The receipt writer removes the original trigger joins before the recurring schedules are removed.
+The M3 product writer persists born-terminal Turns, private observation revisions, Thread Login projections and private MOVE remaps within their admitted Workspace transactions. The product record layer applies the private observation patch with its original Turn revision and byte limit. The Native dispatcher binds the Workspace deletion coordinator to the M5 trigger receipt and M3 recurring-record writers in the original Core transaction. The receipt writer removes the original trigger joins before the recurring schedules are removed.
 
 A cold writable serving Workspace open passes the shared `admitWorkspaceWriter` gate. The ordinary authority counts admission and verifies the active Core registry and exact physical file through native acknowledgement. Attempt-addressed operations require registration and retain admission through their owner call. Lifecycle authority proves the exact original recovery freeze, drained ordinary admission and bound physical file before opening. A retiring lifecycle closes an existing writer and opens a cold writer only when retained WAL needs checkpointing. Pre-registration staging and stopped or Boot opens under the exclusive root lock keep their original owners. Historical cleanup reads through the existing query-only path.
 
 An unscoped cold open compares the device and inode of its resolved parent with the database directories of registered Workspaces. A matching parent refuses every leaf, including a missing file. The gate also refuses symbolic links, nonregular files, and files with multiple hard links. The client verifies the selected parent and file again before posting. The native worker checks the same physical identity before it opens SQLite. Private creation can proceed under an unchanged unregistered parent.
 
 Workspace product metadata, MOVE marker publication and source reactivation share the Workspace revision writer. Reactivation checks the original backup identifier, captured manifest digest and the marker's captured revision before revoking the seal and again in the product transaction. The private restore candidate has its own staging boundary.
+
+`access-token-revocation-records.ts` revokes the original attempt’s run-bound Tokens in the same Core transaction that closes ordinary attempt admission or records definite no-effect closeout.
 
 The active Worker completion reader waits while Core closes the original attempt under its pinned Native observation. It checks the Native opening before returning pending and leaves the completion query for the next poll after the reservation clears. The existing waiter then reads the durable close cause. Ordinary reads and writers remain excluded while Core holds the reservation.
 

@@ -12,9 +12,10 @@ import {
 } from '../auth/access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { createBetterAuth } from '../auth/better-auth.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
-import { disableCanonicalUser, isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { createOperationInvocation } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
