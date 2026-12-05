@@ -1,6 +1,7 @@
 import {
   type MaterializedWorkspaceRoot,
   requireCredentialFreeHttpsGitLocator,
+  type WorkerSandboxAccess,
   type WorkspaceDataSource,
   type WorkspaceDataSourceCatalog,
 } from '@openkit/config-schema';
@@ -16,6 +17,31 @@ export function publicWorkspaceRepositoryUrl(value: string): string | undefined 
   const [, owner, repository] = match;
   if (!repository || repository === '.' || repository === '..') return;
   return `https://github.com/${owner!.toLowerCase()}/${repository.toLowerCase()}.git`;
+}
+
+/** Proves the stock or repository-specific Git read pair for the Worker image Git binary. */
+export function admitsWorkspaceRepositoryGitRead(
+  grants: WorkerSandboxAccess['network'],
+  repository: string
+): boolean {
+  const { hostname, pathname } = new URL(repository);
+  return grants.some(
+    (grant) =>
+      grant.host.trim().replace(/\.+$/, '').toLowerCase() === hostname &&
+      grant.port === 443 &&
+      grant.protocol === 'rest' &&
+      grant.binaries.includes('/usr/bin/git') &&
+      (grant.access === 'read-write' ||
+        (grant.rules?.some(
+          ({ method, path }) =>
+            method === 'GET' && (path === '/**/info/refs*' || path === `${pathname}/info/refs*`)
+        ) &&
+          grant.rules.some(
+            ({ method, path }) =>
+              method === 'POST' &&
+              (path === '/**/git-upload-pack' || path === `${pathname}/git-upload-pack`)
+          )))
+  );
 }
 
 /** Only the explicit Workspace attachment can act as the generic Agent's default. */

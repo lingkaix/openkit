@@ -323,7 +323,7 @@
           "name": "publicWorkspaceRepositoryUrl",
           "kind": "function",
           "path": "apps/nanocore/src/workspace/repository-source.ts",
-          "line": 12
+          "line": 13
         }
       ]
     },
@@ -1033,6 +1033,18 @@
       "ownedObjects": [],
       "publicEntryPoints": [
         {
+          "name": "resolveAgentSandboxNetwork",
+          "kind": "function",
+          "path": "apps/nanocore/src/agents/setup-resolver.ts",
+          "line": 371
+        },
+        {
+          "name": "selectAgent",
+          "kind": "function",
+          "path": "apps/nanocore/src/agents/selector.ts",
+          "line": 42
+        },
+        {
           "name": "redactInternalAgentText",
           "kind": "function",
           "path": "apps/nanocore/src/internal-agents/redaction.ts",
@@ -1084,6 +1096,12 @@
       "pathGlobs": ["apps/nanocore/src/config/**/*.ts", "apps/nanocore/src/context/**/*.ts"],
       "ownedObjects": [],
       "publicEntryPoints": [
+        {
+          "name": "resolveDefaultAgentId",
+          "kind": "function",
+          "path": "apps/nanocore/src/config/runtime-config.ts",
+          "line": 1603
+        },
         {
           "name": "canonicalJson",
           "kind": "function",

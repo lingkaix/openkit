@@ -9,8 +9,15 @@ import {
   requireCredentialFreeHttpsGitLocator,
 } from '@openkit/config-schema';
 import { applyEdits, modify } from 'jsonc-parser';
+import { selectAgent } from '../agents/selector.js';
+import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import {
+  findWorkspaceConfig,
+  type RuntimeConfigSnapshot,
+  resolveDefaultAgentId,
+} from '../config/runtime-config.js';
 import {
   type RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
@@ -29,6 +36,7 @@ import {
 import { assertWorkspaceSourcePolicy } from '../runtime/workspace-source-admission.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
+  admitsWorkspaceRepositoryGitRead,
   publicWorkspaceRepositoryUrl,
   requireWorkspaceRepositoryLocator,
   WORKSPACE_REPOSITORY_EXTENSION,
@@ -170,17 +178,22 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
 
         const requireAttachmentPolicy = () => {
           if (existing) return;
+          const snapshot = services.manager.current();
           try {
-            assertWorkspaceSourcePolicy(services.manager.current(), workspaceId);
+            assertWorkspaceSourcePolicy(snapshot, workspaceId);
           } catch (error) {
             if (!(error instanceof TurnStartValidationError)) throw error;
-            throw new OperationError(
-              'workspace_repository_policy_blocked',
-              'Workspace source Policy does not permit this attachment. Ask an operator to review the source Policy.',
-              409,
-              { cause: error }
-            );
+            throw repositoryPolicyRefusal(error);
           }
+          if (
+            !hasGenericWorkerGitRead(
+              snapshot,
+              workspaceId,
+              publicOperationActor(context).userId,
+              repository
+            )
+          )
+            throw repositoryPolicyRefusal();
         };
         requireAttachmentPolicy();
         const commit = await resolveRepositoryCommit(repository, branch);
@@ -259,6 +272,45 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
   } satisfies FamilyImplementations<typeof WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS>;
 
   return { read, operations };
+}
+
+/** Uses the normal Worker selection. With no default, only one eligible generic Agent is unambiguous. */
+function hasGenericWorkerGitRead(
+  snapshot: RuntimeConfigSnapshot,
+  workspaceId: string,
+  userId: string,
+  repository: string
+): boolean {
+  const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, userId);
+  const genericAgents = snapshot.agentManifests.filter(
+    (agent) => agent.readiness?.status !== 'disabled' && !agent.workspace?.inputs?.length
+  );
+  const selected = selectAgent(
+    {
+      defaultAgentId:
+        defaultAgentId ?? (genericAgents.length === 1 ? (genericAgents[0]?.id ?? null) : null),
+    },
+    {},
+    genericAgents
+  );
+  if (!('id' in selected)) return false;
+  const binding = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.agents.find(
+    (agent) => agent.agentId === selected.id
+  );
+  return admitsWorkspaceRepositoryGitRead(
+    resolveAgentSandboxNetwork(selected.sandbox, binding?.sandbox),
+    repository
+  );
+}
+
+/** Keeps unproved source and network Policy behind the same bounded response. */
+function repositoryPolicyRefusal(cause?: TurnStartValidationError): OperationError {
+  return new OperationError(
+    'workspace_repository_policy_blocked',
+    'Repository access is blocked by Policy. Ask an operator to check source Policy and the generic Worker’s Git read grant.',
+    409,
+    { cause }
+  );
 }
 
 /** An edited or unavailable attachment must go through the operator configuration path. */

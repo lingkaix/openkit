@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { WorkerSandboxAccess } from '@openkit/config-schema';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -16,6 +18,20 @@ const { resolveRepositoryCommit } = vi.hoisted(() => ({
 vi.mock('./repository-ref.js', () => ({ resolveRepositoryCommit }));
 
 const REPOSITORY_URL = 'https://github.com/example/project.git';
+const GENERIC_AGENT = 'agent_generic';
+const gitReadGrant = {
+  id: 'github-git-read',
+  host: 'github.com',
+  port: 443,
+  protocol: 'rest',
+  scope: 'session',
+  binaries: ['/usr/bin/git'],
+  purpose: 'Read public GitHub repositories.',
+  rules: [
+    { method: 'GET', path: '/**/info/refs*' },
+    { method: 'POST', path: '/**/git-upload-pack' },
+  ],
+} satisfies WorkerSandboxAccess['network'][number];
 const PIN = 'a'.repeat(40);
 const NEXT_PIN = 'b'.repeat(40);
 const fixtures: Awaited<ReturnType<typeof fixture>>[] = [];
@@ -26,10 +42,23 @@ afterEach(async () => {
 });
 
 /** Exercises the mounted JSON operation with real Workspace, catalog, publication and Audit owners. */
-async function fixture() {
+async function fixture(network: WorkerSandboxAccess['network'] = [gitReadGrant]) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-repository-'));
   const coreDb = createTestCoreDb(dataRoot);
   const store = createTestStore({ dataRoot });
+  const agentsPath = join(dataRoot, 'config', 'agents');
+  mkdirSync(agentsPath, { recursive: true });
+  const manifest = createTestAgentSetup({ agentId: GENERIC_AGENT, network }).manifest;
+  manifest.runtime.binaries = [
+    ...(manifest.runtime.binaries ?? []),
+    { id: 'git', path: '/usr/bin/git' },
+    { id: 'curl', path: '/usr/bin/curl' },
+  ];
+  writeFileSync(join(agentsPath, `${GENERIC_AGENT}.agent.jsonc`), JSON.stringify(manifest));
+  writeFileSync(
+    join(dataRoot, 'config', 'server.jsonc'),
+    JSON.stringify({ schemaVersion: 1, defaults: { defaultAgentId: GENERIC_AGENT } })
+  );
   const manager = createRuntimeConfigManager({ dataRoot });
   const app = createApp({ coreDb, dataRoot, runtimeConfigManager: manager, store });
   const request = (operation: string, input: Record<string, unknown>) =>
@@ -210,6 +239,7 @@ async function installSourcePolicy(f: Awaited<ReturnType<typeof fixture>>) {
     join(f.dataRoot, 'config', 'server.jsonc'),
     JSON.stringify({
       schemaVersion: 1,
+      defaults: { defaultAgentId: GENERIC_AGENT },
       policy: {
         mediation: {
           schemaVersion: 1,
@@ -242,9 +272,8 @@ async function installSourcePolicy(f: Awaited<ReturnType<typeof fixture>>) {
       },
     })
   );
-  expect(await f.manager.reload({ dryRun: false, mode: 'safe' })).toMatchObject({
-    status: 'applied',
-  });
+  const reloaded = await f.manager.reload({ dryRun: false, mode: 'safe' });
+  expect(reloaded.status, JSON.stringify(reloaded)).toBe('applied');
 }
 
 it.each(['before lookup', 'while resolving'] as const)(
@@ -270,3 +299,79 @@ it.each(['before lookup', 'while resolving'] as const)(
     expect(f.manager.current().workspaceDataSourceCatalogs).toEqual([]);
   }
 );
+
+it.each([
+  ['no grant', []],
+  ['another host', [{ ...gitReadGrant, host: 'git.example.test' }]],
+  ['another binary', [{ ...gitReadGrant, binaries: ['/usr/bin/curl'] }]],
+  ['missing POST', [{ ...gitReadGrant, rules: gitReadGrant.rules.slice(0, 1) }]],
+  [
+    'another repository',
+    [
+      {
+        ...gitReadGrant,
+        rules: [
+          { method: 'GET', path: '/example/other.git/info/refs*' },
+          { method: 'POST', path: '/example/other.git/git-upload-pack' },
+        ],
+      },
+    ],
+  ],
+] satisfies [string, WorkerSandboxAccess['network']][])(
+  'PM1 refuses a first attachment with %s before Git resolution',
+  async (_case, network) => {
+    const f = await fixture(network);
+    expect(
+      f.manager.current().agentManifests.find((agent) => agent.id === GENERIC_AGENT)
+    ).toMatchObject({ sandbox: { network } });
+    const refused = await f.call('workspace.repository-supply', {
+      url: REPOSITORY_URL,
+      expectedRevision: null,
+    });
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: 'workspace_repository_policy_blocked' });
+    expect(resolveRepositoryCommit).not.toHaveBeenCalled();
+    expect(existsSync(f.filePath)).toBe(false);
+  }
+);
+
+it('checks the effective Git-read grant again when a Workspace override loads during Git resolution', async () => {
+  const f = await fixture([
+    {
+      ...gitReadGrant,
+      rules: [
+        { method: 'GET', path: '/example/project.git/info/refs*' },
+        { method: 'POST', path: '/example/project.git/git-upload-pack' },
+      ],
+    },
+  ]);
+  resolveRepositoryCommit.mockImplementationOnce(async () => {
+    const workspaceFile = join(
+      f.dataRoot,
+      'workspaces',
+      f.workspaceId,
+      'config',
+      'workspace.jsonc'
+    );
+    const config = JSON.parse(readFileSync(workspaceFile, 'utf8'));
+    config.workspace.agents = [
+      {
+        agentId: GENERIC_AGENT,
+        sandbox: { network: [{ ...gitReadGrant, rules: gitReadGrant.rules.slice(0, 1) }] },
+      },
+    ];
+    writeFileSync(workspaceFile, JSON.stringify(config));
+    const reloaded = await f.manager.reload({ dryRun: false, mode: 'safe' });
+    expect(reloaded.status, JSON.stringify(reloaded)).toBe('applied');
+    return PIN;
+  });
+
+  const refused = await f.call('workspace.repository-supply', {
+    url: REPOSITORY_URL,
+    expectedRevision: null,
+  });
+  expect(refused.status, await refused.clone().text()).toBe(409);
+  expect(await refused.json()).toMatchObject({ code: 'workspace_repository_policy_blocked' });
+  expect(resolveRepositoryCommit).toHaveBeenCalledTimes(1);
+  expect(existsSync(f.filePath)).toBe(false);
+});

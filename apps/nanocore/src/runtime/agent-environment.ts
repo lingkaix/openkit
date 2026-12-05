@@ -1213,14 +1213,15 @@ function workspaceInputSource(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>
 ): Record<string, unknown> {
   const sourceRef = input.workspaceSourceRefs?.[root.id];
-  const attached = isSuppliedWorkspaceRepositoryRoot(root);
-  const recovery = attached ? WORKSPACE_REPOSITORY_RECOVERY : undefined;
-  const remediation =
-    recovery ??
+  const authored = input.agentSetup.manifest.workspace?.inputs?.find(
+    (entry) => entry.id === root.id
+  );
+  const attached = !authored && isSuppliedWorkspaceRepositoryRoot(root);
+  const retrySource =
     'Reload source configuration and submit a new request, or remove this source input.';
   if (!sourceRef || !input.workspaceDataSourceCatalog) {
     throw blockedWorkspaceSource(
-      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. ${remediation}`
+      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. ${retrySource}`
     );
   }
   const workspaceId = workspaceIdForOwner(input.turn.owner);
@@ -1229,21 +1230,20 @@ function workspaceInputSource(
     current = input.readRuntimeConfig?.();
   } catch {
     throw blockedWorkspaceSource(
-      `Current workspace source authority is unavailable. ${remediation}`
+      `Current workspace source authority is unavailable. ${retrySource}`
     );
   }
-  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb, recovery);
-  const currentCatalog = current.workspaceDataSourceCatalogs?.find(
+  const currentCatalog = current?.workspaceDataSourceCatalogs?.find(
     (entry) => entry.workspaceId === workspaceId
   )?.catalog;
+  const recovery =
+    attached && workspaceRepositorySource(currentCatalog)
+      ? WORKSPACE_REPOSITORY_RECOVERY
+      : undefined;
+  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb, recovery);
   if (!currentCatalog) {
-    throw blockedWorkspaceSource(
-      'Current workspace source catalog is unavailable. Reload source configuration and submit a new request, or remove this source input.'
-    );
+    throw blockedWorkspaceSource(`Current workspace source catalog is unavailable. ${retrySource}`);
   }
-  const authored = input.agentSetup.manifest.workspace?.inputs?.find(
-    (entry) => entry.id === root.id
-  );
   if (authored && (authored.sourceRef !== sourceRef || authored.access !== root.access)) {
     throw blockedWorkspaceSource(
       'Workspace source selection changed before dispatch. Refresh the selected source and submit a new request.'
@@ -1261,7 +1261,6 @@ function workspaceInputSource(
     const live = resolveWorkspaceDataSourceReference({ ...request, catalog: currentCatalog });
     locator = requireCredentialFreeHttpsGitLocator(resolved.locator);
     if (
-      !authored &&
       attached &&
       (workspaceRepositorySource(input.workspaceDataSourceCatalog)?.id !== sourceRef ||
         workspaceRepositoryRootId(resolved.catalogEntryDigest) !== root.id)

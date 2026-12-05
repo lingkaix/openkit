@@ -71,7 +71,7 @@ export function assertWorkspaceSourcePolicy(
     )
   ) {
     throw blockedWorkspaceSource(
-      `Current workspace source Policy intersection cannot be proved. ${recovery ?? `Remove a configured Agent input before retrying. ${WORKSPACE_REPOSITORY_RECOVERY}`}`
+      `Current workspace source Policy intersection cannot be proved. ${recovery ?? 'Remove this source input and retry the remaining work, or ask an administrator for a supported source configuration.'}`
     );
   }
 }

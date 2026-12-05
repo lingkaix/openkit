@@ -119,7 +119,7 @@ function repositorySupplyError(error: unknown): string {
       case 'config_file_saved_audit_unknown':
         return 'The repository was saved. Ask an operator to check its audit before applying it.';
       case 'workspace_repository_policy_blocked':
-        return 'Workspace source Policy does not permit this attachment. Ask an operator to review the source Policy.';
+        return 'Repository access is blocked by Policy. Ask an operator to check source Policy and the generic Worker’s Git read grant.';
       case 'workspace_repository_unavailable':
         return 'This workspace’s source configuration requires an operator.';
       case 'workspace_access_denied':

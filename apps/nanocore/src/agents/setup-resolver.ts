@@ -362,9 +362,17 @@ function composeManifest(
       ...(backend ? { backend } : {}),
       credentialDeclarations,
       filesystem: mergeById(baseSandbox?.filesystem ?? [], workspaceSandbox?.filesystem ?? []),
-      network: mergeById(baseSandbox?.network ?? [], workspaceSandbox?.network ?? []),
+      network: resolveAgentSandboxNetwork(baseSandbox, workspaceSandbox),
     },
   };
+}
+
+/** Applies the same Workspace grant overrides for setup and Git-read preflight. */
+export function resolveAgentSandboxNetwork(
+  agentSandbox: AgentManifest['sandbox'],
+  workspaceSandbox: WorkspaceConfig['workspace']['agents'][number]['sandbox']
+) {
+  return mergeById(agentSandbox?.network ?? [], workspaceSandbox?.network ?? []);
 }
 
 function resolveCredentialDeclarations(
