@@ -1689,7 +1689,7 @@ fn open_process_entry(process: &File, entry: &std::ffi::CStr) -> Option<File> {
 }
 
 /// Reads only a bounded kernel cgroup membership projection, with no retained path text.
-fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
+pub(crate) fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     open_process_entry(process, c"cgroup")?
         .take(8193)
