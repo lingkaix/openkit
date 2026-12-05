@@ -6,6 +6,7 @@ import type { WorkerSandboxAccess } from '@openkit/config-schema';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
@@ -202,6 +203,41 @@ it('L0 refuses a closed or foreign Workspace before resolving the branch', async
   }
   expect(resolveRepositoryCommit).not.toHaveBeenCalled();
   expect(existsSync(f.filePath)).toBe(false);
+});
+
+it('refuses attachment and refresh in Archived and admits attachment after unarchive', async () => {
+  const f = await fixture();
+  await openAdmittedTestNanoHost(f.coreDb);
+  const archive = async () => {
+    const response = await f.call('workspace.archive');
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ state: 'archived' });
+  };
+  const supply = (expectedRevision: string | null) =>
+    f.call('workspace.repository-supply', { url: REPOSITORY_URL, expectedRevision });
+
+  await archive();
+  const refusedAttachment = await supply(null);
+  expect(refusedAttachment.status).toBe(409);
+  expect(await refusedAttachment.json()).toMatchObject({ code: 'workspace_frozen' });
+  expect(resolveRepositoryCommit).not.toHaveBeenCalled();
+  expect(existsSync(f.filePath)).toBe(false);
+
+  const unarchived = await f.call('workspace.unarchive');
+  expect(unarchived.status, await unarchived.clone().text()).toBe(200);
+  expect(await unarchived.json()).toMatchObject({ state: 'active' });
+  resolveRepositoryCommit.mockResolvedValueOnce(PIN);
+  const attached = await supply(null);
+  expect(attached.status, await attached.clone().text()).toBe(200);
+  const { revision } = await attached.json();
+  const catalog = readFileSync(f.filePath, 'utf8');
+
+  await archive();
+  const refusedRefresh = await supply(revision);
+  expect(refusedRefresh.status).toBe(409);
+  expect(await refusedRefresh.json()).toMatchObject({ code: 'workspace_frozen' });
+  expect(resolveRepositoryCommit).toHaveBeenCalledTimes(1);
+  expect(readFileSync(f.filePath, 'utf8')).toBe(catalog);
 });
 
 it('uses the exact catalog revision when two Workspace requests resolve at the same time', async () => {
