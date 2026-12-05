@@ -562,6 +562,9 @@ interface ControlWorkspaceLifecycleCall {
   readonly workspaceId: string;
   readonly freeze: WorkspaceFrozenAdmission;
   readonly assertCurrent: () => void;
+  readonly workspaceRestore:
+    | import('./control-store-worker-protocol.js').ControlWorkspaceRestorePublication
+    | undefined;
 }
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
 /** The current live freeze, or the original stopped root-lock lifetime, bound to one exact Core selection. */
@@ -2768,6 +2771,7 @@ class ControlStoreWorkerClient {
     if (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle') {
       if (
         command.operation !== 'write' ||
+        !isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore) ||
         physical !== recovery.opening ||
         !dataRoot ||
         !this.ownsWorkspaceFreeze(dataRoot, recovery.workspaceId, recovery.freeze)
@@ -6619,7 +6623,8 @@ class ControlStoreWorkerClient {
     database: string,
     workspaceId: string,
     freeze: WorkspaceFrozenAdmission,
-    assertCurrent: () => void
+    assertCurrent: () => void,
+    workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore']
   ): ControlWorkspaceLifecycleCall {
     const opening = this.openings.get(database);
     if (
@@ -6628,7 +6633,14 @@ class ControlStoreWorkerClient {
       opening.command.create !== false
     )
       throw new ControlStoreWorkerError('precondition', 'not-committed');
-    return { kind: 'workspace-lifecycle', opening, workspaceId, freeze, assertCurrent };
+    return {
+      kind: 'workspace-lifecycle',
+      opening,
+      workspaceId,
+      freeze,
+      assertCurrent,
+      workspaceRestore,
+    };
   }
 
   /**
@@ -6671,8 +6683,17 @@ class ControlStoreWorkerClient {
     statements: readonly ControlSqlStatement[],
     recovery?: ControlFrozenNativeCall
   ): Promise<readonly ControlSqlResult[]> {
+    const workspaceRestore =
+      recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
+        ? recovery.workspaceRestore
+        : undefined;
     const reply = await this.request(
-      { operation: 'write', database, statements },
+      {
+        operation: 'write',
+        database,
+        statements,
+        ...(workspaceRestore ? { workspaceRestore } : {}),
+      },
       undefined,
       undefined,
       false,

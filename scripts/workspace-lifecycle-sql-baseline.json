@@ -290,7 +290,7 @@
     },
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.writeFrozen": {
       "raw": 1,
-      "hash": "92759d3b5cf75a656370b1c53a3d04ae6371c91f6d8b319d2a6a1e097dae50a4"
+      "hash": "fed095b12f817106cbc442935f7ad7082af23a5e0de9e228c0a7a77b8bf413b1"
     },
     "apps/nanocore/src/storage/control-store-worker.ts#apply": {
       "opaque": 1,
@@ -299,7 +299,7 @@
     "apps/nanocore/src/storage/control-store-worker.ts#flush": {
       "raw": 3,
       "opaque": 4,
-      "hash": "8dea3a61ffaab97e0fba63661e221457b6412c202d51520ed60711f880232d5b"
+      "hash": "977191e01dbc07a74a241f326f419e7714357341bfa5d0f9d00dc6deabe7a4bf"
     },
     "apps/nanocore/src/storage/core-journal-native.ts#hasSurvivingNanoHostFinalEvidence": {
       "opaque": 1,
@@ -452,7 +452,7 @@
     "apps/nanocore/src/storage/workspace-lifecycle.ts#commitWorkspaceLifecycle": {
       "raw": 1,
       "opaque": 1,
-      "hash": "33e53f4d7d478de85b017b1be81202cf4006820e0c2c33bbf7867628caf9e5a7"
+      "hash": "48843fdc150f61e68edcd8cd3153ecfd89c16f0b188041cffc72a2048138960e"
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts#readWorkspaceRuntimeCensus": {
       "opaque": 1,
@@ -548,7 +548,7 @@
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyFrame": "a35bcd27a6e706efa0cf9b2c324cea0cd5350626d683f1cf5eae5a8a228ca96f",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyReturn": "3a7dfbd09c4005de6fb8dd1767971ce391a6059669af56d6850f8d713b8e63ed",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyWorkspaceFrame": "ed854252ddc442f39562a1c3f72ab42c095187b796a2a3e34dd45dedf538f49d",
-    "apps/nanocore/src/storage/control-store-worker-protocol.ts#isControlWorkerRequest": "d7ce87c1f7b475b3abc9a4fa9de62d71bb3bf168609175ab8f6c3cc91df2996c",
+    "apps/nanocore/src/storage/control-store-worker-protocol.ts#isControlWorkerRequest": "dd7669e078e14e1f2a40df49546c4fe15a0db3b51e939708d65493e56148b3c5",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#isSqlStatement": "3e4f000a882ff4e6939b858fd312d01d393b375bf8b25be6f9bfbf5899703c8d",
     "apps/nanocore/src/storage/control-store-worker.ts#const:port": "89a787ec7b6c907e5bef3e3913a1dbeed95997b252c97651a0c89365607969fa",
     "apps/nanocore/src/storage/control-store-worker.ts#import:isControlWorkerRequest": "e0c94e10c90660f6485e7ec276bb906118a0361c268e45ab5210e0d53b689c40",

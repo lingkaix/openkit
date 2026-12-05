@@ -1745,7 +1745,11 @@ export type ControlWorkerCommand =
           readonly input: ControlAppWire;
           readonly content: ArrayBuffer;
         }
-      | { readonly operation: 'write'; readonly statements: readonly ControlSqlStatement[] }
+      | {
+          readonly operation: 'write';
+          readonly statements: readonly ControlSqlStatement[];
+          readonly workspaceRestore?: ControlWorkspaceRestorePublication;
+        }
       | { readonly operation: 'recovery-history'; readonly workspaceId: string }
       | { readonly operation: 'recovery-cleanup'; readonly input: ControlRecoveryCleanupInput }
       | { readonly operation: 'recovery-capture'; readonly input: ControlRecoveryCaptureInput }
@@ -3215,6 +3219,19 @@ function exactFields(
   );
 }
 
+/** Core-owned facts for the recurring, Scheduler and Audit portion of one W1 write. */
+export const ControlWorkspaceRestorePublicationSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  requestId: RequestIdSchema,
+  ownerId: UserIdSchema,
+  actorId: UserIdSchema.nullable(),
+  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  generation: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+export type ControlWorkspaceRestorePublication = z.infer<
+  typeof ControlWorkspaceRestorePublicationSchema
+>;
+
 /** Checks a trusted SQL step without permitting transaction control or shared mutable bindings. */
 function isSqlStatement(value: unknown): value is ControlSqlStatement {
   if (!isRecord(value) || typeof value.sql !== 'string' || !Array.isArray(value.parameters))
@@ -4154,7 +4171,10 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
   }
   if (value.operation === 'write')
     return (
-      exactFields(value, [...scoped, 'statements']) &&
+      (value.workspaceRestore === undefined
+        ? exactFields(value, [...scoped, 'statements'])
+        : exactFields(value, [...scoped, 'statements', 'workspaceRestore']) &&
+          ControlWorkspaceRestorePublicationSchema.safeParse(value.workspaceRestore).success) &&
       Array.isArray(value.statements) &&
       value.statements.length > 0 &&
       value.statements.every(isSqlStatement)
