@@ -1090,27 +1090,15 @@ fn w1_real_core_producer_to_host_decoder_and_guarded_provider() {
                 )
                 .unwrap();
                 let slot_paths = crate::credential_slots::SlotPairPaths {
-                    slot_a_secret: root.0.join("w1-token-a"),
-                    slot_a_companion: root.0.join("w1-token-a-meta"),
-                    slot_b_secret: root.0.join("w1-token-b"),
-                    slot_b_companion: root.0.join("w1-token-b-meta"),
+                    slot_a_secret: core_dir.join("w1-token-a"),
+                    slot_a_companion: core_dir.join("w1-token-a-meta"),
+                    slot_b_secret: core_dir.join("w1-token-b"),
+                    slot_b_companion: core_dir.join("w1-token-b-meta"),
                 };
                 let selection_context = crate::CredentialSelectionContext {
                     identity_id: startup["identityId"].as_str().unwrap().to_owned(),
                     deployment_id: startup["deploymentId"].as_str().unwrap().to_owned(),
                 };
-                crate::credential_slots::write_credential_slot(
-                    &slot_paths,
-                    crate::credential_slots::CredentialSlot::A,
-                    &crate::credential_slots::SlotWriteMaterial {
-                        token_id: "w1-cross-token".into(),
-                        issuance_generation: 1,
-                        identity_id: selection_context.identity_id.clone(),
-                        deployment_id: selection_context.deployment_id.clone(),
-                        secret: startup["secret"].as_str().unwrap().to_owned(),
-                    },
-                )
-                .unwrap();
                 let inputs = crate::NanoHostSessionInputs {
                     rebuild_marker: root.0.join("fence-started"),
                     transport,
