@@ -35,7 +35,11 @@ import type {
   ExecutionJournalSpan,
 } from '../runtime/execution-step-journal.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   drainNanoHostSandboxAdmission,
@@ -383,7 +387,7 @@ describe('Core execution candidate discovery', () => {
           },
         });
       });
-      const originPhysicalEpoch = 'e'.repeat(64);
+      const originPhysicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
       const imageDigest = `sha256:${'a'.repeat(64)}`;
       const target = {
         targetId: 'pending-selection-target',
@@ -447,11 +451,12 @@ describe('Core execution candidate discovery', () => {
         { ...target, coreDb: db, nativeStorage }
       );
       const sandboxCompatibilityKey = 'b'.repeat(64);
-      const sandboxId = `nh-${sandboxCompatibilityKey.slice(0, 16)}`;
+      const incarnationId = testEntityId('sbxi', 'discovery');
+      const sandboxId = nanoHostSandboxId(incarnationId);
       const identity = {
         agentSessionId,
         backendKind: 'openshell' as const,
-        backendSessionId: `${sandboxId}-${'c'.repeat(16)}`,
+        backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
         deploymentId: target.deploymentId,
         packageSnapshotId,
         runtimeTargetId: target.targetId,
@@ -489,7 +494,7 @@ describe('Core execution candidate discovery', () => {
             sandboxBindingRef,
             sandboxCompatibilityKey,
             sandboxIntegrationBindingRef: 'integration-binding:pending-selection',
-            sandboxRuntimeId: 'sandbox:pending-selection',
+            sandboxRuntimeId: incarnationId,
             timestamp: createdAt,
           });
           // The fixture begins with an original backend session emitted by materialization.
@@ -561,6 +566,10 @@ describe('Core execution candidate discovery', () => {
         };
         const pending = dispatch.effect({
           ...request,
+          input:
+            operation === 'bridge.close'
+              ? { ...request.input, attachmentGeneration: 1 }
+              : request.input,
           async beforeDelivery() {
             controlStoreFor(db.sqlite).write(() => {
               expect(requireSchedulerExecutionAttempt(db, attemptId)).toEqual(attempt);

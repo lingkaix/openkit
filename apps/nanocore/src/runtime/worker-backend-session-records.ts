@@ -1,6 +1,6 @@
 /** Native backend-session records and Core attempt-bound operations. */
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -25,6 +25,37 @@ export { BackendSessionRefusal };
 
 /** Admitted SQLite connection that holds the native session records. */
 type WorkerBackendSessionDb = { readonly sqlite: Database.Database };
+
+/** Sets or advances liveness only from the exact retained recovery bytes on the original attempt. */
+export function compareAndSetWorkerBackendRecovery(
+  owner: WorkerBackendSessionDb,
+  attemptId: string,
+  expected: string | null,
+  next: string
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(
+        'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=? AND worker_recovery_json IS ?'
+      )
+      .run(next, attemptId, expected).changes === 1
+  );
+}
+
+/** Advances a selected cleanup claim clock only while lifecycle and prior clock still match. */
+export function compareAndSetWorkerBackendUpdatedAt(
+  owner: WorkerBackendSessionDb,
+  expected: Pick<WorkerBackendSessionRecord, 'attemptId' | 'state' | 'updatedAt'>,
+  updatedAt: string
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(
+        'UPDATE worker_backend_sessions SET updated_at=? WHERE attempt_id=? AND state=? AND updated_at=?'
+      )
+      .run(updatedAt, expected.attemptId, expected.state, expected.updatedAt).changes === 1
+  );
+}
 
 /** Authored reference lineage retained by a durable backend anchor. */
 export interface WorkerBackendReferenceLineage {
@@ -311,7 +342,7 @@ export function recordWorkerBackendSessionMaterializing(
       runtimeTarget.ready !== 1 ||
       runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
-      !/^[0-9a-f]{64}$/.test(runtimeTarget.physicalEpoch)
+      !isEntityId('hepoch', runtimeTarget.physicalEpoch)
     ) {
       throw new BackendSessionRefusal(
         'Worker backend materialization requires current physical Epoch authority.'

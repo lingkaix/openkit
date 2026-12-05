@@ -17,7 +17,7 @@ import { createAdministrationNanoHostRuntimeTargetTool } from './nanohost-runtim
 
 const identityId = 'integration_nanohost_primary';
 const deploymentId = testEntityId('dep', 'deploy_primary');
-const physicalEpoch = 'a'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 function toolFor(
   coreDb: ReturnType<typeof openCoreDb> | undefined,

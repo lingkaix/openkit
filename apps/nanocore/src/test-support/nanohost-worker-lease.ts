@@ -14,6 +14,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
+import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -260,7 +261,7 @@ export function submitTestNanoHostWorkerLease(
 
   const deploymentId =
     readyTarget?.deploymentId ?? fixture.placementDeploymentId ?? 'test-worker-deployment';
-  const epoch = readyTarget?.physicalEpoch ?? 'a'.repeat(64);
+  const epoch = readyTarget?.physicalEpoch ?? 'hepoch_019af584-0000-7abc-8123-456789abcdef';
   const generation = readyTarget?.connectionGeneration ?? 1;
   // The production submit digests its exact placement (core-journal-native.ts first submission).
   const placement = {
@@ -330,7 +331,7 @@ export function submitTestNanoHostWorkerLease(
             agentSessionId,
             inputRef,
             deploymentId,
-            `fixture-backend-${attemptId}`,
+            nanoHostBackendSessionId(testEntityId('sbxi', attemptId), inputRef),
             `fixture-staging-${attemptId}`,
             createdAt,
             createdAt,
@@ -398,7 +399,7 @@ export function seedTestPreSubmitNativeWorkerEvidence(
         attempt.agentSessionId,
         attempt.inputRef,
         target.deploymentId,
-        `fixture-backend-${attemptId}`,
+        nanoHostBackendSessionId(testEntityId('sbxi', attemptId), attempt.inputRef!),
         `fixture-staging-${attemptId}`,
         attempt.createdAt,
         attempt.createdAt,

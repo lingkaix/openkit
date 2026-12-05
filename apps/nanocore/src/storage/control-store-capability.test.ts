@@ -98,6 +98,7 @@ function fixture() {
   roots.push(root);
   const workspaceId = allocateEntityId('ws');
   const db = openWorkspaceDb(root, workspaceId);
+  const database = `workspace:${db.sqlite.name}`;
   databases.push(db);
   applyScopedMigrations(db);
   // Establish the real initiator and Workspace ownership before Main becomes query-only.
@@ -120,7 +121,7 @@ function fixture() {
     }
   ) {
     const writer = await open();
-    const call = await writer.capability(workspaceId, {
+    const call = await writer.capability(database, {
       kind: 'admit',
       workspaceId,
       now: new Date().toISOString(),
@@ -146,7 +147,7 @@ function fixture() {
     db.sqlite.pragma('query_only = ON');
     client = getControlStoreWorkerClient();
     await client.open({
-      database: workspaceId,
+      database,
       path: db.sqlite.name,
       create: false,
       initialize: 'workspace',
@@ -156,7 +157,7 @@ function fixture() {
     return client;
   }
 
-  return { root, db, workspaceId, actor, inference, open };
+  return { root, database, db, workspaceId, actor, inference, open };
 }
 
 type Inference = Awaited<ReturnType<ReturnType<typeof fixture>['inference']>>;
@@ -186,7 +187,7 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
     const f = fixture();
     const inference = await f.inference();
     const writer = await f.open();
-    await writer.capability(f.workspaceId, {
+    await writer.capability(f.database, {
       kind: 'raw-observe',
       ...inference.scope,
       callId: inference.callId,
@@ -196,7 +197,7 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
     Atomics.store(gate, 0, 1);
     let outcome: PromiseSettledResult<unknown> | undefined;
     const settling = writer
-      .capability(f.workspaceId, {
+      .capability(f.database, {
         kind: 'raw-settle',
         ...inference.scope,
         callId: inference.callId,
@@ -244,7 +245,7 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
     const writer = await f.open();
     const command = { kind: 'raw-observe' as const, ...inference.scope, callId: inference.callId };
     await expect(
-      writer.capability(f.workspaceId, {
+      writer.capability(f.database, {
         ...command,
         positions: [position(inference, 'text', 0, 2)],
       })
@@ -258,7 +259,7 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
 
     // Raw-Output Accounting owns the aggregate; DX owns committed visibility after native ACK.
     await expect(
-      writer.capability(f.workspaceId, {
+      writer.capability(f.database, {
         ...command,
         positions: [
           position(inference, 'text', 2, 11),
@@ -286,25 +287,25 @@ describe('dormant native CapabilityCall raw observation boundary', () => {
 
     // DX savepoints and accepted plan item 26 require local rollback and Turn-scoped failure isolation.
     const results = await Promise.allSettled([
-      writer.capability(f.workspaceId, {
+      writer.capability(f.database, {
         kind: 'raw-observe',
         ...failed.scope,
         callId: failed.callId,
         positions: [position(failed, 'text', 0, 7), position(failed, 'tool-arguments', 1, 5)],
       }),
-      writer.capability(f.workspaceId, {
+      writer.capability(f.database, {
         kind: 'raw-observe',
         ...successor.scope,
         callId: successor.callId,
         positions: [position(successor, 'text', 0, 11)],
       }),
-      writer.capability(f.workspaceId, {
+      writer.capability(f.database, {
         kind: 'raw-observe',
         ...sibling.scope,
         callId: sibling.callId,
         positions: [position(sibling, 'text', 0, 3)],
       }),
-      writer.capability(other.workspaceId, {
+      writer.capability(other.database, {
         kind: 'raw-observe',
         ...otherInference.scope,
         callId: otherInference.callId,
@@ -342,7 +343,7 @@ it('retains an exact binary Knowledge answer after reopen and refuses a corrupte
   const f = fixture();
   const writer = await f.open();
   const admit = async () => {
-    const call = await writer.capability(f.workspaceId, {
+    const call = await writer.capability(f.database, {
       kind: 'admit',
       workspaceId: f.workspaceId,
       now: new Date().toISOString(),
@@ -375,7 +376,7 @@ it('retains an exact binary Knowledge answer after reopen and refuses a corrupte
   const before = tuple();
   const finish = (call: typeof accepted) => {
     const now = new Date().toISOString();
-    return writer.capability(f.workspaceId, {
+    return writer.capability(f.database, {
       kind: 'usage-finish',
       workspaceId: f.workspaceId,
       call,
@@ -480,7 +481,7 @@ it('commits a final no-contact refusal tuple and rolls it back on an actual nati
     BEGIN SELECT RAISE(ABORT, 'sec2a native finish refusal'); END
   `);
   const writer = await f.open();
-  const admitted = await writer.capability(f.workspaceId, {
+  const admitted = await writer.capability(f.database, {
     kind: 'admit',
     workspaceId: f.workspaceId,
     callId,
@@ -510,7 +511,7 @@ it('commits a final no-contact refusal tuple and rolls it back on an actual nati
   const decision = preparedDecision('deny', refusalId);
   const finish = async () =>
     writer.capability(
-      f.workspaceId,
+      f.database,
       ControlCapabilityCommandInputSchema.parse({
         kind: 'usage-finish',
         workspaceId: f.workspaceId,
@@ -525,7 +526,7 @@ it('commits a final no-contact refusal tuple and rolls it back on an actual nati
   expect(tuple()).toEqual(before);
 
   // The definite refusal permits a fresh submission. Exclude native writes during fault removal.
-  await writer.close(f.workspaceId);
+  await writer.close(f.database);
   f.db.sqlite.pragma('query_only = OFF');
   f.db.sqlite.exec('DROP TRIGGER sec2a_refuse_native_finish');
   // A second cut detects a separately committed Call when the decision is recorded later.
@@ -541,7 +542,7 @@ it('commits a final no-contact refusal tuple and rolls it back on an actual nati
   await expect(finish()).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });
   expect(tuple()).toEqual(before);
 
-  await writer.close(f.workspaceId);
+  await writer.close(f.database);
   f.db.sqlite.pragma('query_only = OFF');
   f.db.sqlite.exec('DROP TRIGGER sec2a_refuse_native_decision_audit');
   f.db.sqlite.pragma('query_only = ON');

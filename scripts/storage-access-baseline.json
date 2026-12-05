@@ -308,7 +308,7 @@
       "crossDirectoryImports": 20
     },
     "worker-runtime": {
-      "exports": 83,
+      "exports": 82,
       "crossDirectoryImports": 12
     }
   }

@@ -92,6 +92,8 @@ const RECEIPTS_REPORT_MAX: usize = 192 * 1024;
 const SLOT_HEADER: &str = "x-openkit-slot";
 const RELATIVE_PATH_HEADER: &str = "x-openkit-relative-path";
 const ENTRY_KIND_HEADER: &str = "x-openkit-entry-kind";
+const IMPORT_INCARNATION_HEADER: &str = "x-openkit-incarnation-id";
+const IMPORT_ATTACHMENT_GENERATION_HEADER: &str = "x-openkit-attachment-generation";
 const EXECUTABLE_HEADER: &str = "x-openkit-executable";
 const SHA256_HEADER: &str = "x-openkit-sha256";
 const BYTE_LENGTH_HEADER: &str = "x-openkit-byte-length";
@@ -452,6 +454,10 @@ pub struct PolledEffectCommand {
 
 /// Complete canonical metadata and verified content from one raw import response.
 pub struct RawImportEntry {
+    /// Canonical identity of the original Sandbox incarnation.
+    pub incarnation_id: String,
+    /// Original attachment generation of this incarnation.
+    pub attachment_generation: u64,
     /// Exact declared package slot.
     pub slot: String,
     /// Decoded normalized UTF-8 path relative to the declared slot.
@@ -1448,11 +1454,8 @@ impl std::fmt::Display for OuterSessionFailure {
 }
 
 /// Returns whether one physical Epoch witness has the exact closed wire grammar.
-fn is_physical_epoch(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+pub(crate) fn is_physical_epoch(value: &str) -> bool {
+    crate::runtime_identity::canonical_v7(value, "hepoch_")
 }
 
 /// Classifies a TLS processing failure before H2 erases its typed I/O source.
@@ -2287,6 +2290,7 @@ async fn poll_effect_command_once(
                 "credentialBindings",
                 "environment",
                 "imageDigest",
+                "incarnationId",
                 "leaseId",
                 "packageSnapshotId",
                 "policyIntent",
@@ -2294,14 +2298,26 @@ async fn poll_effect_command_once(
                 "sandboxId",
                 "storage",
             ],
-            RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => &[
+            RuntimeEffectKind::DeleteSandbox => &[
                 "backendSessionId",
+                "incarnationId",
+                "leaseId",
+                "packageSnapshotId",
+                "requestId",
+                "sandboxId",
+            ],
+            RuntimeEffectKind::CloseBridge => &[
+                "attachmentGeneration",
+                "backendSessionId",
+                "incarnationId",
                 "leaseId",
                 "packageSnapshotId",
                 "requestId",
                 "sandboxId",
             ],
             RuntimeEffectKind::OpenBridge => &[
+                "attachmentGeneration",
+                "incarnationId",
                 "requestId",
                 "sandboxBindingRef",
                 "sandboxIntegrationBindingRef",
@@ -2358,7 +2374,7 @@ async fn poll_effect_command_once(
             return Err(terminal("effect command contains forbidden field"));
         }
         if kind == RuntimeEffectKind::OpenBridge
-            && (object.len() != 3
+            && (object.len() != 5
                 || !object
                     .get("sandboxBindingRef")
                     .and_then(serde_json::Value::as_str)
@@ -2376,18 +2392,21 @@ async fn poll_effect_command_once(
         }
     }
     let mut input = input;
+    if matches!(
+        kind,
+        RuntimeEffectKind::CreateSandbox | RuntimeEffectKind::DeleteSandbox
+    ) && origin_physical_epoch
+        .as_deref()
+        .is_none_or(|epoch| !is_physical_epoch(epoch))
+    {
+        return Err(OuterSessionFailure::terminal(
+            OuterSessionStage::Poll,
+            operation,
+            Some(StatusCode::CONFLICT.as_u16()),
+            "Sandbox effect origin Epoch invalid",
+        ));
+    }
     if kind == RuntimeEffectKind::CreateSandbox {
-        if origin_physical_epoch
-            .as_deref()
-            .is_none_or(|epoch| !is_physical_epoch(epoch))
-        {
-            return Err(OuterSessionFailure::terminal(
-                OuterSessionStage::Poll,
-                operation,
-                Some(StatusCode::CONFLICT.as_u16()),
-                "sandbox Create origin Epoch invalid",
-            ));
-        }
         input
             .as_object_mut()
             .expect("verified Create body")
@@ -2635,6 +2654,20 @@ async fn poll_reference_import(
     let mut provider_binding = None;
     let admitted = async {
         let headers = response.headers();
+        let incarnation_id = required_header(headers, IMPORT_INCARNATION_HEADER)
+            .ok()
+            .filter(|value| crate::runtime_identity::canonical_v7(value, "sbxi_"))
+            .ok_or_else(|| terminal("reference.import incarnation selector invalid"))?
+            .to_owned();
+        let generation = required_header(headers, IMPORT_ATTACHMENT_GENERATION_HEADER)
+            .map_err(|_| terminal("reference.import attachment generation invalid"))?;
+        let attachment_generation = generation
+            .parse::<u64>()
+            .ok()
+            .filter(|value| {
+                (1..=9_007_199_254_740_991).contains(value) && value.to_string() == generation
+            })
+            .ok_or_else(|| terminal("reference.import attachment generation invalid"))?;
         if required_header(headers, "content-type").map_err(terminal)? != FILE_CONTENT_TYPE {
             return Err(terminal("reference.import content type invalid"));
         }
@@ -2789,6 +2822,8 @@ async fn poll_reference_import(
             _ => return Err(terminal("reference.import entry kind invalid")),
         };
         Ok(RawImportEntry {
+            incarnation_id,
+            attachment_generation,
             slot,
             relative_path,
             entry,
@@ -3671,6 +3706,8 @@ mod tests {
         PER_STREAM_RECEIVE_WINDOW_BYTES, WORKER_CONTROL_IN_FLIGHT_BYTES,
     };
 
+    const TEST_IMPORT_INCARNATION: &str = "sbxi_018f1234-5678-7abc-8123-456789abcdef";
+
     /// Provider metadata framing must not become credential bytes or implicit native authority.
     #[tokio::test]
     async fn provider_import_prefix_preserves_sealed_material_and_rejects_unknown_authority() {
@@ -3724,6 +3761,8 @@ mod tests {
                     .header("content-type", FILE_CONTENT_TYPE)
                     .header("content-length", body_length.to_string())
                     .header(REQUEST_ID_HEADER, "a".repeat(64))
+                    .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                    .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                     .header(SLOT_HEADER, "runtime-credential")
                     .header(RELATIVE_PATH_HEADER, "provider/plan/receipt")
                     .header(ENTRY_KIND_HEADER, "file")
@@ -3864,7 +3903,10 @@ mod tests {
                     let (_, mut respond) = connection.accept().await.unwrap().unwrap();
                     let mut headers = Response::builder()
                         .status(200)
-                        .header(ORIGIN_EPOCH_HEADER, "a".repeat(64))
+                        .header(
+                            ORIGIN_EPOCH_HEADER,
+                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
+                        )
                         .header(
                             "content-type",
                             if raw_import {
@@ -3877,6 +3919,17 @@ mod tests {
                         headers = headers
                             .header("content-length", body.len().to_string())
                             .header(REQUEST_ID_HEADER, command["requestId"].as_str().unwrap())
+                            .header(
+                                IMPORT_INCARNATION_HEADER,
+                                command["incarnationId"].as_str().unwrap(),
+                            )
+                            .header(
+                                IMPORT_ATTACHMENT_GENERATION_HEADER,
+                                command["attachmentGeneration"]
+                                    .as_u64()
+                                    .unwrap()
+                                    .to_string(),
+                            )
                             .header(SLOT_HEADER, command["slot"].as_str().unwrap())
                             .header(
                                 RELATIVE_PATH_HEADER,
@@ -4683,6 +4736,8 @@ mod tests {
                         if kind == "file" { body.len() } else { 0 }.to_string(),
                     )
                     .header(REQUEST_ID_HEADER, "a".repeat(64))
+                    .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                    .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                     .header(SLOT_HEADER, slot)
                     .header(
                         RELATIVE_PATH_HEADER,
@@ -5763,6 +5818,8 @@ mod tests {
                             .header("content-type", FILE_CONTENT_TYPE)
                             .header("content-length", "0")
                             .header(REQUEST_ID_HEADER, expected_request_id.as_str())
+                            .header(IMPORT_INCARNATION_HEADER, TEST_IMPORT_INCARNATION)
+                            .header(IMPORT_ATTACHMENT_GENERATION_HEADER, "1")
                             .header(SLOT_HEADER, "worker-supply")
                             .header(RELATIVE_PATH_HEADER, "session/supply/empty");
                         if case == "missing-header" {
@@ -6027,8 +6084,7 @@ mod tests {
 
     const TEST_RECEIPT_STORE_ID: &str =
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const TEST_PHYSICAL_EPOCH: &str =
-        "1111111111111111111111111111111111111111111111111111111111111111";
+    const TEST_PHYSICAL_EPOCH: &str = "hepoch_019af584-1111-7abc-8123-456789abcdef";
 
     fn scripted_outer_server(
         generation: u64,
@@ -8450,15 +8506,18 @@ mod tests {
                 .is_err()
         );
     }
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn h1_r3_real_poll_dispatch_collector_and_sender() {
+        use crate::epoch_coordinator::EpochCoordinator;
+
         let root = std::env::temp_dir().join(format!("openkit-h1-dispatch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (mut coordinator, worktree) =
-            crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root);
+            EpochCoordinator::admitted_collection_fixture(&root).await;
         std::fs::write(worktree.join("a"), b"base").unwrap();
         let mut input: serde_json::Value =
             serde_json::from_slice(&collect_command_body(false)).unwrap();
+        input["sandboxId"] = serde_json::json!(EpochCoordinator::COLLECTION_FIXTURE_NAME);
         input["mode"] = serde_json::json!("baseline");
         input["acceptedBase"] = serde_json::Value::Null;
         input["previousHead"] = serde_json::Value::Null;

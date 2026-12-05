@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -3898,3 +3899,154 @@ it('resumes exact deleted request after repairing a read fault over owner-proved
     rmSync(f.dataRoot, { recursive: true, force: true });
   }
 });
+
+it.each([false, true])(
+  'S4P FIX-2 resumes the original cold closure-sealed deletion (uncheckpointed WAL=%s)',
+  async (retainedWal) => {
+    const f = await nativeDeletionRouteFixture();
+    const write = deletionRequestOwner.writeWorkspaceDeletionRequest;
+    const phaseWrite = vi.spyOn(deletionRequestOwner, 'writeWorkspaceDeletionRequest');
+    let posts: ReturnType<typeof vi.spyOn<typeof Worker.prototype, 'postMessage'>> | undefined;
+    try {
+      phaseWrite.mockImplementation((root, record) => {
+        const saved = write(root, record);
+        if (saved.phase === 'closure-sealed') throw new Error('Stop after durable closure seal.');
+        return saved;
+      });
+      expect((await f.invoke()).status).toBe(409);
+      phaseWrite.mockRestore();
+      const retained = readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId);
+      expect(retained.phase).toBe('closure-sealed');
+      await shutdownControlStoreWorkerClient();
+      await reopenAdmittedTestNanoHost(f.coreDb);
+      const path = join(f.dataRoot, 'workspaces', f.workspace.id, 'db/workspace.sqlite');
+      if (retainedWal) {
+        // Stop a disposable SQLite process without running connection teardown, leaving real WAL frames.
+        execFileSync(process.execPath, [
+          '-e',
+          `
+        const db = new (require('better-sqlite3'))(process.argv[1], {fileMustExist: true});
+        db.pragma('journal_mode = WAL');
+        db.pragma('wal_autocheckpoint = 0');
+        db.pragma('user_version = 37');
+        process.reallyExit(0);
+      `,
+          path,
+        ]);
+        expect(lstatSync(`${path}-wal`).size).toBeGreaterThan(32);
+      }
+      const restarted = createApp({
+        coreDb: f.coreDb,
+        dataRoot: f.dataRoot,
+        store: new FsStore({ dataRoot: f.dataRoot }),
+        mode: 'local',
+      });
+      const opens: { closed: boolean; registry: unknown; phase: string }[] = [];
+      const originalPost = Worker.prototype.postMessage;
+      posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        ...args: Parameters<Worker['postMessage']>
+      ) {
+        const [message] = args;
+        if (message?.operation === 'open' && message.path === path) {
+          opens.push({
+            closed: getControlStoreWorkerClient().isWorkspaceMutationClosed(
+              f.dataRoot,
+              f.workspace.id
+            ),
+            registry: f.coreDb.sqlite
+              .prepare('SELECT status FROM workspace_registry WHERE workspace_id=?')
+              .pluck()
+              .get(f.workspace.id),
+            phase: readWorkspaceDeletionRequest(f.dataRoot, f.workspace.id, f.requestId).phase,
+          });
+        }
+        return originalPost.apply(this, args);
+      });
+      const response = await restarted.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: f.workspace.id },
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              requestId: f.requestId,
+              confirmation: retained.confirmation,
+              expectedRegistryRevision: retained.expectedRegistryRevision,
+            }),
+          }
+        )
+      );
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ deletion: { phase: 'cleaned' } });
+      expect(opens).toEqual(
+        retainedWal ? [{ closed: true, registry: 'deleting', phase: 'closure-sealed' }] : []
+      );
+    } finally {
+      posts?.mockRestore();
+      phaseWrite.mockRestore();
+      await shutdownControlStoreWorkerClient();
+      f.coreDb.sqlite.close();
+      rmSync(f.dataRoot, { recursive: true, force: true });
+    }
+  },
+  120_000
+);
+
+it('S4P FIX-2 readmits an exact deleted recovery without reopening its clean canonical writer', async () => {
+  const f = await nativeDeletionRouteFixture();
+  const reload = vi.spyOn(f.store, 'reloadRecoveredWorkspace');
+  const posts = vi.spyOn(Worker.prototype, 'postMessage');
+  try {
+    const deleted = await f.invoke();
+    expect(deleted.status, await deleted.clone().text()).toBe(200);
+    const requestId = randomUUID();
+    const recover = () =>
+      f.app.request(
+        ...operationRequest(
+          'workspace.deleted-recover',
+          { workspaceId: f.workspace.id },
+          {
+            body: JSON.stringify({ deletionRequestId: f.requestId, requestId }),
+          }
+        )
+      );
+    reload.mockImplementationOnce(() => {
+      throw new Error('Stop after deleting recovery is finished, before serving readmission.');
+    });
+    const interrupted = await recover();
+    expect(interrupted.status, await interrupted.clone().text()).toBe(200);
+    expect(await interrupted.json()).toMatchObject({ disposition: 'pending' });
+    expect(readRecoveryExecution(f.coreDb, requestId)?.state).toBe('finished');
+    await shutdownControlStoreWorkerClient();
+    await reopenAdmittedTestNanoHost(f.coreDb);
+    posts.mockClear();
+    const client = getControlStoreWorkerClient();
+    const close = vi.spyOn(client, 'closeWorkspaceForRecovery');
+    const response = await recover();
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({
+      disposition: 'restored',
+      selection: { kind: 'admission', requestId },
+    });
+    const path = join(f.dataRoot, 'workspaces', f.workspace.id, 'db/workspace.sqlite');
+    expect(close.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          freeze: expect.objectContaining({ status: 'frozen' }),
+          binding: expect.objectContaining({ path, assertCurrent: expect.any(Function) }),
+        }),
+      ],
+    ]);
+    expect(
+      posts.mock.calls.filter(([message]) => message?.operation === 'open' && message.path === path)
+    ).toHaveLength(0);
+  } finally {
+    posts.mockRestore();
+    reload.mockRestore();
+    await shutdownControlStoreWorkerClient();
+    f.coreDb.sqlite.close();
+    rmSync(f.dataRoot, { recursive: true, force: true });
+  }
+}, 120_000);

@@ -53,13 +53,16 @@ import { BETTER_AUTH_REFUSALS, BetterAuthNativeError } from '../auth/better-auth
 import { applyControlBetterAuth } from '../auth/better-auth-native.js';
 import { applyControlBootstrapEnsure } from '../auth/bootstrap-ensure-native.js';
 import { applyControlBootstrapConsume } from '../auth/bootstrap-token.js';
+import {
+  isCanonicalUserActive,
+  setUserPersonalWorkspaceIdInDb,
+} from '../auth/canonical-user-records.js';
 import { applyControlLocalIdentity } from '../auth/identity.js';
 import { isNanoHostTransportAdminRefusal } from '../auth/nanohost-transport-codecs.js';
 import {
   applyControlNanoHostTransport,
   applyNanoHostTransportMutation,
 } from '../auth/nanohost-transport-native.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { assertWritable, mapAppSqliteError } from '../generative-kernel/app-model.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
@@ -183,10 +186,12 @@ import {
 } from './app-db.js';
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
+  deleteWorkspaceTriggerReceipts,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
+  recordWorkspaceDeletionReceiptInDb,
 } from './command-request-records.js';
 import { inspectPendingDecision } from './communication-inbound.js';
 import { readChannelInboundProof } from './communication-inbound-native.js';
@@ -274,6 +279,7 @@ import {
 } from './control-store-products.js';
 import {
   applyControlRecoveryCapture,
+  applyControlRecoveryCapturePin,
   applyControlRecoveryCleanup,
   applyControlRecoveryHistory,
   applyControlRecoveryMoveOut,
@@ -319,6 +325,7 @@ import {
   readControlSchemaApplicationInput,
   type ServerOwnerDescriptor,
   type ServerWorkKernelReply,
+  type UnscopedOpenFile,
 } from './control-store-worker-protocol.js';
 import { applyRepairWorkerCommand } from './control-store-worker-repair.js';
 import {
@@ -419,6 +426,7 @@ import {
 } from './nanohost-worker-binding.js';
 import { PrivateWorkspaceMessageSchema } from './private-workspace-codecs.js';
 import { applyControlPrivateWorkspaceInDb } from './private-workspace-native.js';
+import { deleteWorkspaceRecurringChildren } from './recurring-records.js';
 import {
   applyResolvedAgentSetupInDb,
   type PreparedResolvedAgentSetup,
@@ -535,6 +543,7 @@ type WriteCommand = Extract<
       | 'write'
       | 'recovery-cleanup'
       | 'recovery-capture'
+      | 'recovery-capture-pin'
       | 'recovery-move-out'
       | 'recovery-history'
       | 'recovery-safety'
@@ -3036,6 +3045,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'write':
     case 'recovery-cleanup':
     case 'recovery-capture':
+    case 'recovery-capture-pin':
     case 'recovery-move-out':
     case 'recovery-history':
     case 'recovery-safety':
@@ -4770,7 +4780,11 @@ function flush(owner: OwnedDatabase): void {
             };
           } else if (request.operation === 'private-workspace') {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlPrivateWorkspaceInDb(owner.scopeDb, request.input);
+            const result = applyControlPrivateWorkspaceInDb(
+              owner.scopeDb,
+              request.input,
+              setUserPersonalWorkspaceIdInDb
+            );
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
@@ -4790,7 +4804,11 @@ function flush(owner: OwnedDatabase): void {
             };
           } else if (request.operation === 'workspace-deletion') {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input);
+            const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input, {
+              deleteTriggerReceipts: deleteWorkspaceTriggerReceipts,
+              deleteRecurringChildren: deleteWorkspaceRecurringChildren,
+              recordReceipt: recordWorkspaceDeletionReceiptInDb,
+            });
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
@@ -4891,14 +4909,19 @@ function flush(owner: OwnedDatabase): void {
               status: 'ok',
               operation: 'recovery-move-out',
             };
-          } else if (request.operation === 'recovery-capture') {
+          } else if (
+            request.operation === 'recovery-capture' ||
+            request.operation === 'recovery-capture-pin'
+          ) {
             if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            applyControlRecoveryCapture(owner.scopeDb, request.input);
+            if (request.operation === 'recovery-capture-pin')
+              applyControlRecoveryCapturePin(owner.scopeDb, request.input);
+            else applyControlRecoveryCapture(owner.scopeDb, request.input);
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
               status: 'ok',
-              operation: 'recovery-capture',
+              operation: request.operation,
             };
           } else if (request.operation === 'recovery-cleanup') {
             if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
@@ -5933,6 +5956,25 @@ async function preserveServerOwnerBeforeMigration(
   }
 }
 
+/** Rechecks the client's exact unscoped OPEN selection before using it for SQLite. */
+function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boolean {
+  try {
+    const directory = realpathSync(dirname(path));
+    if (join(directory, basename(path)) !== binding.path) return false;
+    const parent = lstatSync(directory, { bigint: true });
+    const leaf = lstatSync(binding.path, { throwIfNoEntry: false });
+    return (
+      parent.isDirectory() &&
+      `${parent.dev}:${parent.ino}` === binding.parent &&
+      (leaf
+        ? leaf.isFile() && leaf.nlink === 1 && `${leaf.dev}:${leaf.ino}` === binding.leaf
+        : binding.leaf === null)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function openDatabase(request: OpenRequest): Promise<void> {
   if (databases.has(request.database)) {
     reply(failure(request.id, 'invalid-request'));
@@ -5952,6 +5994,10 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   let contentMount = request.contentMount;
   const dataRoot = request.dataRoot === undefined ? undefined : realpathSync(request.dataRoot);
   const split = request.serverOwner;
+  if (request.unscopedFile && !isUnscopedOpenFileCurrent(request.path, request.unscopedFile)) {
+    reply(failure(request.id, 'invalid-request'));
+    return;
+  }
   if (split?.owner === 'server-work') {
     contentMount = {
       root: join(dataRoot!, 'server', 'evidence', 'backend'),
@@ -5961,9 +6007,10 @@ async function openDatabase(request: OpenRequest): Promise<void> {
   }
   const path = split
     ? serverStoragePath(dataRoot!, split.owner)
-    : request.create && !existsSync(request.path)
-      ? join(realpathSync(dirname(request.path)), basename(request.path))
-      : realpathSync(request.path);
+    : (request.unscopedFile?.path ??
+      (request.create && !existsSync(request.path)
+        ? join(realpathSync(dirname(request.path)), basename(request.path))
+        : realpathSync(request.path)));
   if (split) {
     if (path !== request.path || request.database !== `server-owner:${path}`)
       throw new ServerOwnerAdmissionError('unsupported');
@@ -6504,6 +6551,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
       value.operation === 'write' ||
       value.operation === 'recovery-cleanup' ||
       value.operation === 'recovery-capture' ||
+      value.operation === 'recovery-capture-pin' ||
       value.operation === 'recovery-move-out' ||
       value.operation === 'recovery-history' ||
       value.operation === 'recovery-safety' ||
@@ -6622,6 +6670,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
             value.operation === 'app-kernel' ||
             value.operation === 'recovery-cleanup' ||
             value.operation === 'recovery-capture' ||
+            value.operation === 'recovery-capture-pin' ||
             value.operation === 'recovery-move-out' ||
             value.operation === 'recovery-history' ||
             value.operation === 'recovery-safety' ||

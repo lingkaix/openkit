@@ -25,11 +25,11 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
 import { agentSessionCompatibilityKeyFromPackage } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
 } from '../runtime/nanohost-compatibility.js';
+import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   deriveNanoHostAgentSessionCompatibilityKey,
@@ -81,6 +81,7 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { recoveryJournalFact } from '../test-support/recovery-journal.js';
@@ -1002,7 +1003,7 @@ describe('D0-3 actual next-boot admission', () => {
           { observedAt: now, placementDeploymentId: deploymentId }
         ));
         const runtimeTargetId = 'test-target-' + pkg.scope.turnId;
-        const originPhysicalEpoch = 'a'.repeat(64);
+        const originPhysicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
         const sandboxBindingRef = 'original-boot-binding';
         const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(pkg);
         const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(pkg);
@@ -1019,7 +1020,7 @@ describe('D0-3 actual next-boot admission', () => {
           runtimeTargetId,
           originPhysicalEpoch,
           harnessBindingRef: 'original-boot-harness-binding',
-          sandboxRuntimeId: 'original-boot-sandbox',
+          sandboxRuntimeId: testEntityId('sbxi', 'original-boot-sandbox'),
           sandboxIntegrationBindingRef: 'original-boot-integration',
           imageDigest: 'sha256:' + 'f'.repeat(64),
           timestamp: now,
@@ -1085,9 +1086,10 @@ describe('D0-3 actual next-boot admission', () => {
               'UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?, backend_lineage_json=?, worker_recovery_json=? WHERE attempt_id=?'
             )
             .run(
-              nanoHostSandboxId(sandboxCompatibilityKey) +
-                '-' +
-                createHash('sha256').update(pkg.snapshotId).digest('hex').slice(0, 16),
+              nanoHostBackendSessionId(
+                testEntityId('sbxi', 'original-boot-sandbox'),
+                pkg.snapshotId
+              ),
               'server/runtime/worker-backend-sessions/' + pkg.snapshotId,
               JSON.stringify({ imageRef }),
               canonicalJsonText({
@@ -1129,7 +1131,7 @@ describe('D0-3 actual next-boot admission', () => {
                 .prepare(`UPDATE nanohost_runtime_targets SET
                 physical_epoch=?, connection_generation=connection_generation+1,
                 ready=1, fresh_empty=1, predecessor_fenced=0`)
-                .run('b'.repeat(64));
+                .run(testEntityId('hepoch', 'unfenced-boot-successor'));
               fixtureWriter
                 .prepare(
                   'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?'

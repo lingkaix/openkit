@@ -86,6 +86,7 @@ import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import {
+  prepareNanoHostCleanupOccurrence,
   readNanoHostPhysicalCleanupReceipt,
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
@@ -176,7 +177,11 @@ import type {
   ExecutionJournalSpan,
 } from './execution-step-journal.js';
 import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
@@ -1506,7 +1511,10 @@ describe('persisted execution journal contracts', () => {
       })
     ).toThrow('Original Workspace release step conflicts.');
     expect(
-      decide({ ...input, target: { ...input.target, physicalEpoch: 'f'.repeat(64) } })
+      decide({
+        ...input,
+        target: { ...input.target, physicalEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef' },
+      })
     ).toEqual({ state: 'unknown' });
     expect(readExecutionJournalRoot(f.db, grant.execution)).toEqual(root);
     expect(() => place()).toThrow('Execution placement has an unresolved writer.');
@@ -1587,14 +1595,14 @@ describe('persisted execution journal contracts', () => {
       });
       const { lease } = readRetainedNanoHostSubmission(f.db, attempt.attemptId)!;
       const { grant } = lease;
-      // The original lease precedes this authenticated fresh Epoch. Its absence is a real
-      // receipt input to the current Native writer, independently of the Core release fixture.
+      // The original lease precedes this connection in the original physical Epoch.
+      // Native verifies the exact Stop independently of the Core release fixture.
       mutateAdmittedTestNanoHost(f.db, (sqlite) =>
         sqlite
           .prepare(`UPDATE nanohost_runtime_targets
-          SET connection_generation=connection_generation+1, physical_epoch=?
+          SET connection_generation=connection_generation+1
           WHERE target_id=?`)
-          .run('f'.repeat(64), `test-target-${turnId}`)
+          .run(`test-target-${turnId}`)
       );
       const target = readAdmittedTestNanoHost(f.db, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, `test-target-${turnId}`)
@@ -1608,16 +1616,19 @@ describe('persisted execution journal contracts', () => {
           const { session, proof } = readAdmittedTestNanoHost(f.db, (sqlite) =>
             readNanoHostRecoveryLease(sqlite, lease)
           );
+          const occurrence = prepareNanoHostCleanupOccurrence(session, target, 'sandbox.delete');
           const ack = await native.owner.classifyRecovery({
             ...stage,
-            ...(stage.kind === 'transition' && stage.toState === 'physical-cleaned'
-              ? {
-                  cleanupResult: {
-                    kind: 'fenced-absence' as const,
-                    originPhysicalEpoch: session.originPhysicalEpoch,
-                  },
-                }
-              : {}),
+            ...(stage.kind !== 'transition'
+              ? {}
+              : stage.toState === 'cleanup-pending'
+                ? { cleanupOccurrence: occurrence }
+                : {
+                    cleanupResult: {
+                      kind: 'deleted' as const,
+                      requestId: occurrence.deleteRequestId,
+                    },
+                  }),
             lease,
             expectedSession: session,
             expectedRecovery: proof,
@@ -1816,7 +1827,7 @@ describe('persisted execution journal contracts', () => {
       runtimeTargetId: 'first-submit-target',
       identityId: 'first-submit-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       connectionGeneration: 1,
     };
     const target = {
@@ -2029,7 +2040,10 @@ describe('persisted execution journal contracts', () => {
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(dispatch).not.toHaveBeenCalled();
     expect(() =>
-      submit({ ...input, placement: { ...placement, physicalEpoch: 'b'.repeat(64) } })
+      submit({
+        ...input,
+        placement: { ...placement, physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef' },
+      })
     ).toThrow('Execution grant conflicts with its original operation.');
     expect(history()).toEqual(retained);
   });
@@ -2045,7 +2059,11 @@ describe('persisted execution journal contracts', () => {
         identityId: 'fixture-selected-target',
         deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       };
-      const target = { ...identity, connectionGeneration: 1, physicalEpoch: 'c'.repeat(64) };
+      const target = {
+        ...identity,
+        connectionGeneration: 1,
+        physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
+      };
       const admit = async (selectedTarget: typeof target) => {
         const observedAt = new Date().toISOString();
         await expect(
@@ -2638,13 +2656,14 @@ describe('persisted execution journal contracts', () => {
     );
     const { attemptId, createdAt } = attempt;
     const sandboxKey = '8'.repeat(64);
-    const sandboxId = `nh-${sandboxKey.slice(0, 16)}`;
+    const incarnationId = testEntityId('sbxi', 'idle-reservation');
+    const sandboxId = nanoHostSandboxId(incarnationId);
     const target = getNanoHostRuntimeTarget(native, `test-target-${turnId}`)!;
     const originPhysicalEpoch = target.physicalEpoch!;
     const identity = {
       agentSessionId,
       backendKind: 'openshell' as const,
-      backendSessionId: `${sandboxId}-${'9'.repeat(16)}`,
+      backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
       deploymentId: target.deploymentId,
       packageSnapshotId,
       runtimeTargetId: target.targetId,
@@ -2661,9 +2680,10 @@ describe('persisted execution journal contracts', () => {
         sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
         max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state,
         drain_state, cleanup_state, created_at, updated_at
-      ) VALUES ('idle-sandbox', ?, ?, ?, 'idle-integration', ?, 'image', 'local',
+      ) VALUES (?, ?, ?, ?, 'idle-integration', ?, 'image', 'local',
         2, 2, 1, 'open', 'ready', 'draining', 'clean', ?, ?)`)
         .run(
+          incarnationId,
           target.targetId,
           originPhysicalEpoch,
           sandboxBindingRef,
@@ -2677,9 +2697,9 @@ describe('persisted execution journal contracts', () => {
         runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
         max_open_sessions, max_active_turns, open_session_count, active_turn_count, lifecycle_state,
         drain_state, next_sequence, operation_state, created_at, updated_at
-      ) VALUES ('idle-harness', 'idle-sandbox', 'idle-harness-binding', 'compat', 'local',
+      ) VALUES ('idle-harness', ?, 'idle-harness-binding', 'compat', 'local',
         'adapter', 'version', 1, '[]', 2, 1, 0, 0, 'open', 'draining', 1, 'idle', ?, ?)`)
-        .run(createdAt, createdAt);
+        .run(incarnationId, createdAt, createdAt);
     });
     const closing = markSchedulerExecutionAttemptClosing(f.db, {
       attemptId,
@@ -2796,11 +2816,21 @@ describe('persisted execution journal contracts', () => {
           settleCoreIdleJournal(f.db, intent, 'completed', digest, executionJournalProcessWitness())
         )
         .immediate();
-    return { f, native, effect, reserve, settle, target, sandboxBindingRef, originPhysicalEpoch };
+    return {
+      f,
+      native,
+      effect,
+      reserve,
+      settle,
+      target,
+      sandboxBindingRef,
+      originPhysicalEpoch,
+      incarnationId,
+    };
   }
 
   it('reserves the exact draining Core idle scope only with admitted vacant Native placement', () => {
-    const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch } =
+    const { f, native, effect, reserve, sandboxBindingRef, originPhysicalEpoch, incarnationId } =
       idleCleanupFixture();
     const bridge = effect('bridge.close');
     expect(() => reserve(bridge.input, false)).toThrow(
@@ -2819,7 +2849,7 @@ describe('persisted execution journal contracts', () => {
         .prepare(
           'UPDATE sandbox_runtime_records SET sandbox_binding_ref = ?, origin_physical_epoch = ?'
         )
-        .run(sandboxBindingRef, 'b'.repeat(64))
+        .run(sandboxBindingRef, 'hepoch_019af584-0001-7abc-8123-456789abcdef')
     );
     expect(() => reserve(bridge.input)).toThrow(
       'Core idle cleanup resident is stale or has live work.'
@@ -2887,7 +2917,7 @@ describe('persisted execution journal contracts', () => {
             ...bridge.input.identity,
             agentSessionId: siblingSession,
             packageSnapshotId: 'sibling-package',
-            backendSessionId: `${bridge.input.sandboxId}-${'1'.repeat(16)}`,
+            backendSessionId: nanoHostBackendSessionId(incarnationId, 'sibling-package'),
             stagingDirectoryRef: 'sibling-staging',
           },
         },
@@ -2900,7 +2930,10 @@ describe('persisted execution journal contracts', () => {
     native.setup((sqlite) =>
       sqlite
         .prepare('UPDATE worker_backend_sessions SET backend_session_id=? WHERE attempt_id=?')
-        .run(`nh-${'2'.repeat(16)}-${'1'.repeat(16)}`, sibling.attemptId)
+        .run(
+          nanoHostBackendSessionId(testEntityId('sbxi', 'other-idle-resident'), 'sibling-package'),
+          sibling.attemptId
+        )
     );
 
     reserve(bridge.input);
@@ -3089,7 +3122,7 @@ describe('persisted execution journal contracts', () => {
       identityId: 'materialization-identity',
       deploymentId: readDataRootLayoutMarker(f.root).deploymentId,
       connectionGeneration: 1,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     };
     const { connectionGeneration: _generation, physicalEpoch: _epoch, ...targetIdentity } = target;
     await native.transition({ ...targetIdentity, kind: 'allocate', observedAt: startedAt });
@@ -3285,7 +3318,7 @@ describe('persisted execution journal contracts', () => {
         targetId: 'original-orphan-target',
         identityId: 'original-orphan-identity',
         deploymentId: 'fixture-deployment',
-        physicalEpoch: 'b'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         connectionGeneration: 1,
       },
       observationHash: `sha256:${'d'.repeat(64)}`,

@@ -369,7 +369,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         observedAt: '2026-08-15T01:02:03.000Z',
       });
 
@@ -402,7 +402,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         observedAt: '2026-08-15T01:02:03.000Z',
       });
 
@@ -2171,7 +2171,7 @@ describe('definition-derived deployment administration cutover', () => {
         predecessorFenced: true,
         ready: true,
         freshEmpty: true,
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         observedAt: '2026-10-03T00:00:01.000Z',
       });
       const successor = await allocateFixtureTarget(f.coreDb, {
@@ -2225,7 +2225,7 @@ describe('definition-derived deployment administration cutover', () => {
     async (loss) => {
       const f = await administrationFixture();
       try {
-        const physicalEpoch = '0123456789abcdef'.repeat(4);
+        const physicalEpoch = 'hepoch_01234567-89ab-7def-8123-456789abcdef';
         insertActiveNanoHostIdentity(f.coreDb, f.config.identityId, f.config.deploymentId);
         const transport = await createNanoHostTransportTokenRecord(
           nativeFixtures.get(f.coreDb)!.storage.value,
@@ -2393,7 +2393,7 @@ describe('definition-derived deployment administration cutover', () => {
   it('refuses caller-selected RuntimeTarget input and non-administrator reads without exposing a stored Epoch', async () => {
     const f = await administrationFixture();
     try {
-      const physicalEpoch = 'fedcba9876543210'.repeat(4);
+      const physicalEpoch = 'hepoch_fedcba98-7654-7210-8fed-cba987654321';
       const identity = {
         targetId: f.config.identityId,
         identityId: f.config.identityId,

@@ -277,7 +277,7 @@ import {
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
 import {
-  stockCreateReceipt,
+  stockCreateReceipt, stockExactStopProof, TEST_NANOHOST_PHYSICAL_EPOCH,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
@@ -328,7 +328,11 @@ import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
-import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostInitialImageRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -2676,8 +2680,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+                attachmentPhysicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
               })
             : scenario === 'retained-aep'
               ? new snapshotLedger.AgentEnvironmentSnapshotReadError(
@@ -2778,8 +2782,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 proofAgentSessionId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
-                originPhysicalEpoch: 'a'.repeat(64),
-                attachmentPhysicalEpoch: 'b'.repeat(64),
+                originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+                attachmentPhysicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
               }
             : {}),
           errorClass:
@@ -6620,7 +6624,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
         attachmentGeneration: 1,
       };
       const backend = new FakeWorkerGovernanceBackend({
-        sandboxName: 'nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',
+        sandboxName: nanoHostBackendSessionId(
+          testEntityId('sbxi', 'attachment-before-open'),
+          'attachment-before-open'
+        ),
       });
       const materialize = backend.materialize.bind(backend);
       backend.materialize = async (...args) => ({
@@ -9386,9 +9393,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
     coreDb.sqlite.close();
   }, 60_000);
 
-  it.each([false, true])(
-    'persists primary HTTP facts with unknown teardown: %s',
-    async (cleanupFails) => {
+  it.each([
+    { cleanupError: null, cleanupMessage: null },
+    { cleanupError: new Error('teardown failed'), cleanupMessage: 'teardown failed' },
+    {
+      cleanupError: new ControlStoreWorkerError('busy', 'not-committed'),
+      cleanupMessage: 'Control database writer operation failed (busy, commit not-committed).',
+    },
+    {
+      cleanupError: new SyntaxError('Private cleanup record bytes'),
+      cleanupMessage: 'The record could not be processed.',
+    },
+  ])(
+    'persists primary HTTP facts with cleanup diagnostic $cleanupMessage',
+    async ({ cleanupError, cleanupMessage }) => {
       const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-primary-fetch-failure-')));
       applyMigrations(coreDb);
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -9425,7 +9443,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
         await attempts.acceptSchedulerExecutionObservation(coreDb, await backend.inspect(input));
         throw primaryError;
       });
-      backend.failTeardown = cleanupFails;
+      if (cleanupError) {
+        vi.spyOn(backend, 'cleanupSession').mockImplementationOnce(async () => {
+          backend.calls.push('cleanupSession');
+          throw cleanupError;
+        });
+      }
       const executor = await createAdmittedModeledWorkerExecutor({
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
@@ -9451,8 +9474,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           }
         );
         await expect(execution).rejects.toThrow(
-          cleanupFails
-            ? 'Worker execution failed and the first backend cleanup attempt failed'
+          cleanupError
+            ? 'The first backend cleanup attempt failed.'
             : 'Repository access returned HTTP 403'
         );
         expect(store.getTurnById(turn.id)).toMatchObject({
@@ -9470,16 +9493,20 @@ describe('WorkerGovernanceTurnExecutor', () => {
           ])
         );
         expect(backend.calls.filter((call) => call === 'cleanupSession')).toHaveLength(1);
-        if (cleanupFails) {
+        if (cleanupError) {
           await expect(execution).rejects.toMatchObject({
-            errors: [primaryError, expect.objectContaining({ message: 'teardown failed' })],
+            cause: primaryError,
+            errors: [primaryError, cleanupError],
           });
           const originalTurn = structuredClone(store.getTurnById(turn.id));
           const originalSession = structuredClone(
             store.getAgentSession(testEntityId('as', 'as_fetch_failure'))
           );
           const originalEvents = structuredClone(store.getTurnEvents(turn.id));
-          expect(originalTurn.error).toMatchObject({ code: 'worker_governance_turn_failed' });
+          expect(originalTurn.error).toMatchObject({
+            code: 'worker_governance_turn_failed',
+            message: `Worker execution failed. ${primaryError.message} The first backend cleanup attempt failed. ${cleanupMessage}`,
+          });
           expect(originalSession.message).toBe(originalTurn.error?.message);
           const attemptId = testEntityId('attempt', `lease_${turn.id}`);
           const submitted = readRetainedNanoHostSubmission(coreDb, attemptId);
@@ -9504,7 +9531,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
               getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${turn.id}`))
             )?.state
           ).toBe('cleanup-failed');
-          backend.failTeardown = false;
           const reloaded = await createDemoStore({ dataRoot: coreDb.dataRoot });
           const recovery = {
             executionBackend: backend,
@@ -9573,9 +9599,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 data: expect.objectContaining({ stopReason: 'error' }),
               }),
             ])
-          );
-          expect(originalTurn.error?.message).toBe(
-            `Worker execution failed and the first backend cleanup attempt failed: ${primaryError.message}`
           );
         }
       } finally {
@@ -14286,8 +14309,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 throw new Error('materialize failed after external effect');
               }
               case 'bridge.close':
-              case 'sandbox.delete':
+              case 'sandbox.delete': {
                 expect(request.input.sandboxId).toBe(externalSandbox);
+                const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
+                if (!physicalEpoch) throw new Error('Cleanup requires its original physical Epoch.');
                 if (heldProducer) {
                   if (!producerConnection)
                     throw new Error('Cleanup producer readiness is required.');
@@ -14301,11 +14326,23 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     const holderId = createHash('sha256')
                       .update(`${request.requestId}:slot-holder`)
                       .digest('hex');
+                    const holderIncarnation = testEntityId('sbxi', 'cleanup-slot-holder');
+                    const holderSandbox = nanoHostSandboxId(holderIncarnation);
+                    const holderInput = {
+                      backendSessionId: nanoHostBackendSessionId(
+                        holderIncarnation,
+                        'cleanup-slot-holder'
+                      ),
+                      incarnationId: holderIncarnation,
+                      sandboxId: holderSandbox,
+                    };
                     const holderConsumed = vi.fn(async () => {});
                     const holder = heldProducer.effect({
                       kind: 'sandbox.delete',
                       requestId: holderId,
-                      input: { sandboxId: 'other-slot-holder' },
+                      input: holderInput,
+                      signal: request.signal,
+                      deliveryDeadlineUnixMs: request.deliveryDeadlineUnixMs,
                       beforeDelivery: () => () => {},
                       consumeResult: holderConsumed,
                     });
@@ -14315,7 +14352,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     );
                     expect(holderCommand).toMatchObject({
                       requestId: holderId,
-                      sandboxId: 'other-slot-holder',
+                      sandboxId: holderSandbox,
                     });
                     const first = heldProducer.effect(originalRequest);
                     await expect(first).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
@@ -14342,8 +14379,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                     try {
                       await heldProducer.result(producerConnection, 'sandbox.delete', {
                         requestId: holderId,
-                        sandboxId: 'other-slot-holder',
-                        state: 'deleted',
+                        ...stockExactStopProof(holderInput, physicalEpoch),
                       });
                     } catch (error) {
                       // A failed original receipt ACK must leave the slot occupied, not admit a successor.
@@ -14360,7 +14396,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                       throw error;
                     }
                     await expect(holder).resolves.toMatchObject({
-                      sandboxId: 'other-slot-holder',
+                      sandboxId: holderSandbox,
                       state: 'deleted',
                     });
                     expect(holderConsumed).toHaveBeenCalledOnce();
@@ -14376,7 +14412,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   const result =
                     request.kind === 'bridge.close'
                       ? { state: 'closed' }
-                      : { sandboxId: request.input.sandboxId, state: 'deleted' };
+                      : stockExactStopProof(command!, physicalEpoch);
                   await heldProducer.result(producerConnection, request.kind, {
                     ...result,
                     requestId: request.requestId,
@@ -14393,7 +14429,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 if (request.kind === 'bridge.close') return { state: 'closed' };
                 if (failTeardown) throw new Error('original cleanup failed');
                 externalSandbox = null;
-                return { sandboxId: request.input.sandboxId, state: 'deleted' };
+                return stockExactStopProof(request.input, physicalEpoch);
+              }
               default:
                 throw new Error(`Unexpected PRE effect ${request.kind}.`);
             }
@@ -14457,12 +14494,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
           triggerActor: turn.triggerActor,
           workspaceRoots: [],
         });
-        await start.catch(() => undefined);
+        const failure = await start.catch((error: unknown) => error);
         let attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, attemptId)
-          )
+          ),
+          failure instanceof AggregateError ? failure.errors.map(String).join('\n') : String(failure)
         ).toMatchObject({
           state: expectedState,
         });
@@ -14491,7 +14529,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
           'image.acquire',
           'image.inspect',
           'sandbox.create',
-          'bridge.close',
           'sandbox.delete',
         ]);
         expect(cleanup.every(({ requestId }) => requestId !== create.requestId)).toBe(true);
@@ -14501,9 +14538,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostCleanupOnly(sqlite, attempt)
         );
-        expect(original?.proof?.occurrence?.deleteRequestId).toBe(cleanup[1]?.requestId);
+        expect(original?.proof?.occurrence?.deleteRequestId).toBe(cleanup[0]?.requestId);
         if (provesNeverEnqueued) {
-          expect(producerRefusals).toEqual([cleanup[1]?.requestId]);
+          expect(producerRefusals).toEqual([cleanup[0]?.requestId]);
           expect(original?.proof?.physicalCleanup?.observedAt).toBe(
             original?.session.physicalCleanedAt
           );
@@ -18534,7 +18571,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
               },
             };
           case 'sandbox.create':
-            return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
+            return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
           case 'bridge.open':
             return { accepted: true, integrationReady: true, state: 'open' };
           case 'reference.import':
@@ -18564,7 +18601,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
               });
             return request.kind === 'bridge.close'
               ? { state: 'closed' }
-              : { state: 'deleted', sandboxId: request.input.sandboxId };
+              : stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
           default:
             throw new Error(`Unexpected Native pre-submission effect ${request.kind}.`);
         }

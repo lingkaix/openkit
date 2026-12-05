@@ -505,6 +505,58 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
     f.assertNoEffects();
   });
 
+  it('S4P W5 — reruns S1 HP16 unused Worker preparation anchor recovery, preserves handoff and clears checkpoint separately with zero Host effects', async () => {
+    const { hasWorkerCheckpointNeverSubmittedProof } = await import('./worker-recovery.js');
+    const f = await stoppedAnchoredWorker('anchor-ack');
+    expect(f.backendSession()).toMatchObject({
+      attemptId: f.attemptId,
+      turnId: f.turnId,
+      agentSessionId: f.originalAttempt.agentSessionId,
+      state: 'materializing',
+      workspaceHandoffState: 'pending',
+      physicalCleanedAt: null,
+    });
+
+    let checkpointRetainedAfterLocalRetirement = false;
+    let s1ProofAfterLocalRetirement = false;
+    const boot = f.buildProductionRecovery();
+    await expect(
+      boot.runBootAndMaintenance({
+        beforeCheckpoint: async () => {
+          expect(f.backendSession()).toMatchObject({
+            attemptId: f.attemptId,
+            state: 'cleaned',
+            workspaceHandoffState: 'pending',
+          });
+          const pendingCheckpoint = f.checkpoint();
+          checkpointRetainedAfterLocalRetirement = pendingCheckpoint !== null;
+          s1ProofAfterLocalRetirement =
+            pendingCheckpoint !== null &&
+            hasWorkerCheckpointNeverSubmittedProof(
+              f.coreDb,
+              f.store,
+              f.workspaceDb,
+              pendingCheckpoint
+            );
+        },
+      })
+    ).resolves.toBe('complete');
+
+    expect(checkpointRetainedAfterLocalRetirement).toBe(true);
+    expect(s1ProofAfterLocalRetirement).toBe(true);
+    expect(f.backendSession()).toMatchObject({
+      attemptId: f.attemptId,
+      state: 'cleaned',
+      workspaceHandoffState: 'pending',
+    });
+    expect(f.rawBackendRow()).toMatchObject({
+      worker_recovery_json: null,
+      worker_route_binding_json: null,
+    });
+    expect(f.checkpoint()).toBeNull();
+    f.assertZeroHostEffects(boot.backendSpies);
+  }, 120_000);
+
   it.each([
     'unknown-materialize',
     'missing-release',

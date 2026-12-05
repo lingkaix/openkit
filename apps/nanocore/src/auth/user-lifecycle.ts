@@ -1,5 +1,5 @@
-import { isEntityId } from '@openkit/protocol';
 import type { CoreDb } from '../storage/db.js';
+import { revokeUserAccessTokensInDb } from './access-token-store.js';
 
 /** Disabled canonical-user projection returned by the lifecycle mutation. */
 export interface DisabledCanonicalUser {
@@ -17,22 +17,6 @@ export interface DisableCanonicalUserResult {
   changed: boolean;
   /** Current disabled user projection. */
   user: DisabledCanonicalUser;
-}
-
-/**
- * Checks the single canonical user-status authority.
- *
- * @param coreDb Open Core database handles.
- * @param userId Canonical user id.
- * @returns True only when the canonical user exists and is active.
- */
-export function isCanonicalUserActive(coreDb: CoreDb, userId: string): boolean {
-  if (!isEntityId('usr', userId)) return false;
-  const row = coreDb.sqlite.prepare('SELECT status FROM users WHERE id = ?').get(userId) as
-    | { status: 'active' | 'disabled' }
-    | undefined;
-
-  return row?.status === 'active';
 }
 
 /**
@@ -87,13 +71,7 @@ export function disableCanonicalUser(
   }
 
   coreDb.sqlite.prepare('DELETE FROM session WHERE user_id = ?').run(userId);
-  coreDb.sqlite
-    .prepare(
-      `UPDATE openkit_access_tokens
-       SET status = 'revoked', revoked_at = ?
-       WHERE owner_user_id = ? AND status IN ('active', 'rotated')`
-    )
-    .run(disabledAt, userId);
+  revokeUserAccessTokensInDb(coreDb, userId, disabledAt);
 
   return {
     changed,

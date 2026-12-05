@@ -221,7 +221,7 @@ describe('Vault credential writer native transitions', () => {
       };
       const allocated = await transition({ kind: 'allocate', ...configured });
       expect(allocated).toMatchObject({ connectionGeneration: 1, ready: false });
-      const physicalEpoch = 'a'.repeat(64);
+      const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
       const target = await transition({
         kind: 'ready',
         ...configured,

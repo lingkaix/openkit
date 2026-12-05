@@ -31,7 +31,7 @@ use tokio::net::TcpListener;
 
 use crate::epoch_coordinator::EpochCoordinator;
 use crate::openshell_client::tests::{
-    CreateGatewayFixture, create_gateway_fixture, on_create_fixture_stack,
+    CreateGatewayFixture, create_gateway_fixture_for, on_create_fixture_stack,
 };
 use crate::persistent_volume::tests::{stored_layout, test_store};
 
@@ -41,6 +41,12 @@ const RECEIPTS_POLL: &str = "/api/nanohost/transport/receipts/poll";
 const RECEIPTS_REPORT: &str = "/api/nanohost/transport/receipts/report";
 const CREATE_POLL: &str = "/api/nanohost/transport/effects/sandbox.create";
 const CREATE_RESULT: &str = "/api/nanohost/transport/effects/sandbox.create/result";
+const STOP_POLL: &str = "/api/nanohost/transport/effects/sandbox.delete";
+const STOP_RESULT: &str = "/api/nanohost/transport/effects/sandbox.delete/result";
+// The stock Core command fixture maps this original incarnation to this provider name.
+const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
+const SANDBOX: &str = "nh-asjzlhxwhcrey2dr";
+const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
 const ORIGIN_EPOCH_HEADER: &str = "x-openkit-origin-physical-epoch";
 /// Section 3: each receipt file is at most 16 KiB.
 const RECEIPT_MAX_BYTES: u64 = 16 * 1024;
@@ -70,11 +76,18 @@ fn receipt_root(test_root: &Path) -> PathBuf {
 /// distinct `root` paths; the physical Epoch of every run is the fixture Epoch.
 fn witness_coordinator(receipts: &Path, root: &Path) -> EpochCoordinator {
     let _ = receipts;
-    let (mut coordinator, _) = EpochCoordinator::collection_fixture(root);
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture_for(root, SANDBOX);
     coordinator.fixture_invalidation_reports(root);
     coordinator.fixture_image_probe("/usr/bin/true".into());
     coordinator.fixture_storage_layout = Some(stored_layout());
     coordinator
+}
+
+/// Binds the stock Gateway peer to the same original name and labels as the Core fixture.
+async fn create_gateway_fixture(
+    case: &'static str,
+) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
+    create_gateway_fixture_for(case, SANDBOX, Some((INCARNATION, EPOCH))).await
 }
 
 /// Starts the production outer-session loop for one witness Host run.
@@ -192,7 +205,8 @@ fn create_input(attempt: u64, storage: Value) -> Value {
         .clone();
     let object = input.as_object_mut().unwrap();
     object.remove("requestId");
-    object.insert("sandboxId".into(), json!("sandbox-one"));
+    assert_eq!(object["incarnationId"], INCARNATION);
+    assert_eq!(object["sandboxId"], SANDBOX);
     object.insert(
         "leaseId".into(),
         json!(format!("attempt_00000000-0000-7000-8000-{attempt:012}")),
@@ -209,7 +223,30 @@ fn command(input: &Value) -> (String, Value) {
     (q, body)
 }
 
-/// Storage of the fixture association (`storage-one`, attached to `sandbox-one` at G=1).
+/// Builds the exact Stop for the original Create identity.
+fn stop_command(input: &Value) -> Value {
+    let mut stop = json!({
+        "backendSessionId": input["backendSessionId"],
+        "incarnationId": input["incarnationId"],
+        "leaseId": input["leaseId"],
+        "packageSnapshotId": input["packageSnapshotId"],
+        "sandboxId": input["sandboxId"],
+    });
+    let hash = Sha256::digest(
+        canonical_json(&json!({
+            "backendSessionId": stop["backendSessionId"],
+            "input": stop,
+            "leaseId": stop["leaseId"],
+            "operation": "sandbox.delete",
+            "packageSnapshotId": stop["packageSnapshotId"],
+        }))
+        .as_bytes(),
+    );
+    stop["requestId"] = json!(format!("{hash:x}"));
+    stop
+}
+
+/// Storage of the fixture association (`storage-one`, attached to the original Sandbox at G=1).
 fn fixture_storage(coordinator: &EpochCoordinator, generation: u64) -> Value {
     json!({
         "storageRef": "storage-one",
@@ -1162,7 +1199,7 @@ fn lost_create_poll_response_reconnects_and_looks_up_q_before_effects() {
                         "{case}: an intact same-Epoch store proves non-admission"
                     );
                     assert_eq!(&report["storeInstanceId"], store_id);
-                    assert_eq!(report["currentPhysicalEpoch"], json!(run_epoch()));
+                    assert_eq!(report["currentPhysicalEpoch"], json!(EPOCH));
                     assert_eq!(
                         report["lastReadinessGeneration"],
                         json!(successor + 1),
@@ -1184,11 +1221,6 @@ fn lost_create_poll_response_reconnects_and_looks_up_q_before_effects() {
             })
         },
     );
-}
-
-/// The fixture physical Epoch of every witness run.
-fn run_epoch() -> String {
-    "a".repeat(64)
 }
 
 /// W5 and closure item 4: every definite Create failure at a Rust producer site settles
@@ -1238,6 +1270,10 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                     };
                     let (client, gateway) = create_gateway_fixture(gateway_case).await;
                     let mut coordinator = witness_coordinator(&receipts, &run);
+                    if gateway_case == "invalid-argument" {
+                        coordinator.fixture_empty_stop_daemon(&run);
+                        coordinator.fixture_image_probe("/usr/bin/true".into());
+                    }
                     coordinator.fixture_gateway(client);
                     let epoch = coordinator.physical_epoch().to_string();
                     let mut commands = VecDeque::new();
@@ -1288,7 +1324,18 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                             );
                             let mut storage = fixture_storage(&coordinator, 2);
                             storage["targets"][0]["volumeRef"] = json!("storage-one-moved-volume");
-                            command(&create_input(2, storage))
+                            let mut input = create_input(2, storage);
+                            let replacement = "sbxi_00000000-0000-7000-8000-000000000002";
+                            let (_, suffix) = input["backendSessionId"]
+                                .as_str()
+                                .unwrap()
+                                .rsplit_once('-')
+                                .unwrap();
+                            input["backendSessionId"] = json!(format!("{replacement}-{suffix}"));
+                            input["incarnationId"] = json!(replacement);
+                            input["sandboxId"] =
+                                json!(crate::openshell_address::sandbox_name(replacement).unwrap());
+                            command(&input)
                         }
                         "conflicting-attachment" => {
                             command(&create_input(1, fixture_storage(&coordinator, 2)))
@@ -1411,8 +1458,20 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                     };
                     assert!(
                         matches!(waited, Waited::Met),
-                        "{case}: a definite failure must settle and keep the Epoch: {}",
-                        describe(&waited)
+                        "{case}: a definite failure must settle and keep the Epoch: {}. Gateway calls: {:?}. Writer: {}. Receipt outcome: {}",
+                        describe(&waited),
+                        gateway
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(method, _)| method)
+                            .collect::<Vec<_>>(),
+                        test_store(&volumes).inspect("storage-one", 1)["state"],
+                        std::fs::read(receipts.join(format!("{q}.json")))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                            .map_or(Value::Null, |receipt| receipt["outcome"].clone())
                     );
                     let result = result.unwrap();
                     assert_eq!(result["failureCode"], "effect_failed", "{case}");
@@ -1536,6 +1595,10 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
                         })
                         .await;
                     let mut coordinator = witness_coordinator(&receipts, &first);
+                    if case != "unproved-provider-fault" {
+                        coordinator.fixture_empty_stop_daemon(&first);
+                        coordinator.fixture_image_probe("/usr/bin/true".into());
+                    }
                     coordinator.fixture_gateway(client);
                     let epoch = coordinator.physical_epoch().to_string();
                     let (q, body) = command(&create_input(1, fixture_storage(&coordinator, 1)));
@@ -1672,6 +1735,309 @@ fn crash_cuts_reopen_as_admitted_or_unknown_and_never_replay() {
     );
 }
 
+/// A proved error reply permits listing. Only the original can enter the exact stop owner.
+#[test]
+fn create_error_reply_recovers_only_after_qualified_listing() {
+    for_each_case(
+        &["rejected-present", "rejected-foreign", "create-reply-lost"],
+        |case| {
+            witness(move || {
+                Box::pin(async move {
+                    let root = WitnessRoot::new(case);
+                    let receipts = receipt_root(&root.0);
+                    let run = root.run(1);
+                    let mut coordinator = witness_coordinator(&receipts, &run);
+                    let docker_reads = coordinator.fixture_empty_stop_daemon(&run);
+                    coordinator.fixture_image_probe("/usr/bin/true".into());
+                    let (client, gateway) = create_gateway_fixture(case).await;
+                    coordinator.fixture_gateway(client);
+                    let (q, body) = command(&create_input(1, fixture_storage(&coordinator, 1)));
+                    let mut delivered = false;
+                    let mut peer = CorePeer::start(move |seen, _| {
+                        if seen.path == CREATE_POLL && !delivered {
+                            delivered = true;
+                            return Reply::Command {
+                                body: body.clone(),
+                                origin_epoch: Some(EPOCH.to_owned()),
+                            };
+                        }
+                        Reply::Status(204)
+                    })
+                    .await;
+                    let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+                    let waited = host
+                        .wait(&mut peer, Duration::from_secs(20), |seen| {
+                            !results_for(seen, &q).is_empty()
+                        })
+                        .await;
+                    let seen = peer.seen();
+                    let calls = gateway.calls.lock().unwrap();
+                    let methods: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
+                    let stored: Value = serde_json::from_slice(
+                        &std::fs::read(receipts.join(format!("{q}.json"))).unwrap(),
+                    )
+                    .unwrap();
+                    let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
+                    let reads = docker_reads.load(std::sync::atomic::Ordering::Relaxed);
+                    if case == "rejected-present" {
+                        assert_eq!(methods, ["CreateSandbox", "ListSandboxes"]);
+                        assert!(matches!(waited, Waited::Met), "{}", describe(&waited));
+                        assert!(
+                            reads >= 2,
+                            "the exact stop owner must verify the daemon census"
+                        );
+                        assert_eq!(
+                            results_for(&seen, &q)[0].body["storageEvidence"]["kind"],
+                            "detached_available"
+                        );
+                        assert_eq!(writer["state"], "available");
+                        assert_eq!(writer["attachment"], Value::Null);
+                        assert!(!stored["outcome"].is_null());
+                    } else {
+                        if case == "rejected-foreign" {
+                            assert_eq!(methods, ["CreateSandbox", "ListSandboxes"]);
+                            assert!(
+                                describe(&waited).contains(
+                                    "Sandbox Create rejection listing identity conflicts"
+                                )
+                            );
+                        } else {
+                            assert_eq!(methods, ["CreateSandbox"]);
+                        }
+                        assert!(matches!(waited, Waited::HostEnded(_)));
+                        assert!(results_for(&seen, &q).is_empty());
+                        assert_eq!(reads, 0);
+                        assert_eq!(writer["state"], "attached");
+                        assert_eq!(stored["outcome"], Value::Null);
+                    }
+                })
+            })
+        },
+    );
+}
+
+/// A conflicting or missing provider label at the mapped name keeps Create unsettled.
+#[test]
+fn rejected_create_with_colliding_provider_name_keeps_writer_and_receipt() {
+    for_each_case(
+        &["rejected-conflicting-name", "rejected-missing-label"],
+        |case| {
+            witness(move || {
+                Box::pin(async move {
+                    let root = WitnessRoot::new(case);
+                    let receipts = receipt_root(&root.0);
+                    let run = root.run(1);
+                    let mut coordinator = witness_coordinator(&receipts, &run);
+                    let docker_reads = coordinator.fixture_empty_stop_daemon(&run);
+                    let (client, gateway) = create_gateway_fixture(case).await;
+                    coordinator.fixture_gateway(client);
+                    let (q, body) = command(&create_input(1, fixture_storage(&coordinator, 1)));
+                    let mut delivered = false;
+                    let mut peer = CorePeer::start(move |seen, _| {
+                        if seen.path == CREATE_POLL && !delivered {
+                            delivered = true;
+                            return Reply::Command {
+                                body: body.clone(),
+                                origin_epoch: Some(EPOCH.to_owned()),
+                            };
+                        }
+                        Reply::Status(204)
+                    })
+                    .await;
+                    let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+                    let waited = host
+                        .wait(&mut peer, Duration::from_secs(20), |seen| {
+                            !results_for(seen, &q).is_empty()
+                        })
+                        .await;
+                    let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
+                    let receipt: Value = serde_json::from_slice(
+                        &std::fs::read(receipts.join(format!("{q}.json"))).unwrap(),
+                    )
+                    .unwrap();
+                    let calls = gateway.calls.lock().unwrap();
+                    let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+                    assert_eq!(methods, ["CreateSandbox", "ListSandboxes"]);
+                    assert_eq!(docker_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+                    assert_eq!(writer["state"], "attached");
+                    assert_eq!(receipt["outcome"], Value::Null);
+                    assert!(results_for(&peer.seen(), &q).is_empty());
+                    assert!(matches!(waited, Waited::HostEnded(_)));
+                    assert!(
+                        describe(&waited)
+                            .contains("Sandbox Create rejection listing identity conflicts")
+                    );
+                })
+            })
+        },
+    );
+}
+
+/// Same-Epoch Stop reproduces the physical result after an acknowledged Stop and reconnect.
+#[test]
+fn rejected_create_reproves_the_same_stop_across_reconnect() {
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("rejected-create-reproof");
+            let receipts = receipt_root(&root.0);
+            let run = root.run(1);
+            let mut coordinator = witness_coordinator(&receipts, &run);
+            let docker_reads = coordinator.fixture_empty_stop_daemon(&run);
+            let (client, gateway) = create_gateway_fixture("invalid-argument").await;
+            coordinator.fixture_gateway(client);
+            let input = create_input(1, fixture_storage(&coordinator, 1));
+            let (q, create) = command(&input);
+            let stop = stop_command(&input);
+            let mut create_sent = false;
+            let mut stop_sent = [false; 2];
+            let mut peer = CorePeer::start(move |seen, previous| {
+                if seen.path == CREATE_POLL && !create_sent {
+                    create_sent = true;
+                    return Reply::Command {
+                        body: create.clone(),
+                        origin_epoch: Some(EPOCH.into()),
+                    };
+                }
+                if seen.path == STOP_POLL
+                    && seen.connection < stop_sent.len()
+                    && previous.iter().any(|entry| entry.path == CREATE_RESULT)
+                {
+                    if !stop_sent[seen.connection] {
+                        stop_sent[seen.connection] = true;
+                        return Reply::Command {
+                            body: stop.clone(),
+                            origin_epoch: Some(EPOCH.into()),
+                        };
+                    }
+                    if seen.connection == 0 {
+                        return Reply::Close;
+                    }
+                }
+                Reply::Status(204)
+            })
+            .await;
+            let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+            let waited = host
+                .wait(&mut peer, Duration::from_secs(30), |seen| {
+                    seen.iter()
+                        .filter(|entry| entry.path == STOP_RESULT)
+                        .count()
+                        == 2
+                })
+                .await;
+            assert!(matches!(waited, Waited::Met), "{}", describe(&waited));
+            let seen = peer.seen();
+            assert_eq!(
+                results_for(&seen, &q)[0].body["storageEvidence"]["kind"],
+                "detached_available"
+            );
+            let replies: Vec<_> = seen
+                .iter()
+                .filter(|entry| entry.path == STOP_RESULT)
+                .collect();
+            assert_eq!(replies[0].connection, 0);
+            assert_eq!(replies[1].connection, 1);
+            assert_eq!(replies[0].body, replies[1].body);
+            assert_eq!(replies[1].body["state"], "deleted");
+            assert_eq!(replies[1].body["proofKind"], "exact");
+            assert_eq!(replies[1].body["sandboxId"], SANDBOX);
+            assert_eq!(replies[1].body["incarnationId"], INCARNATION);
+            assert_eq!(replies[1].body["originPhysicalEpoch"], EPOCH);
+            assert_eq!(replies[1].body["observingPhysicalEpoch"], EPOCH);
+            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+            let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
+            assert_eq!(writer["state"], "available");
+            assert_eq!(writer["attachment"], Value::Null);
+            let calls = gateway.calls.lock().unwrap();
+            let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+            assert_eq!(
+                methods,
+                [
+                    "CreateSandbox",
+                    "ListSandboxes",
+                    "ListSandboxes",
+                    "ListSandboxes"
+                ]
+            );
+        })
+    });
+}
+
+/// A terminal historical Stop re-proof emits no result on the authenticated connection.
+#[test]
+fn terminal_rejected_create_stop_has_no_wire_result() {
+    witness(|| {
+        Box::pin(async {
+            let root = WitnessRoot::new("terminal-rejected-create-reproof");
+            let receipts = receipt_root(&root.0);
+            let run = root.run(1);
+            let mut coordinator = witness_coordinator(&receipts, &run);
+            let docker_reads = coordinator.fixture_empty_stop_daemon(&run);
+            let (client, gateway) = create_gateway_fixture("rejected-reproof-conflict").await;
+            coordinator.fixture_gateway(client);
+            let input = create_input(1, fixture_storage(&coordinator, 1));
+            let (q, create) = command(&input);
+            let stop = stop_command(&input);
+            let mut create_sent = false;
+            let mut stop_sent = false;
+            let mut peer = CorePeer::start(move |seen, previous| {
+                if seen.path == CREATE_POLL && !create_sent {
+                    create_sent = true;
+                    return Reply::Command {
+                        body: create.clone(),
+                        origin_epoch: Some(EPOCH.into()),
+                    };
+                }
+                if seen.path == STOP_POLL
+                    && !stop_sent
+                    && previous.iter().any(|entry| entry.path == CREATE_RESULT)
+                {
+                    stop_sent = true;
+                    return Reply::Command {
+                        body: stop.clone(),
+                        origin_epoch: Some(EPOCH.into()),
+                    };
+                }
+                Reply::Status(204)
+            })
+            .await;
+            let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+            let waited = host
+                .wait(&mut peer, Duration::from_secs(30), |seen| {
+                    seen.iter().any(|entry| entry.path == STOP_RESULT)
+                })
+                .await;
+            let seen = peer.seen();
+            assert_eq!(
+                results_for(&seen, &q)[0].body["storageEvidence"]["kind"],
+                "detached_available"
+            );
+            assert_eq!(
+                seen.iter()
+                    .filter(|entry| entry.path == STOP_RESULT)
+                    .count(),
+                0
+            );
+            assert!(
+                matches!(waited, Waited::HostEnded(_)),
+                "{}",
+                describe(&waited)
+            );
+            assert!(
+                describe(&waited).contains("operation=sandbox.delete"),
+                "{}",
+                describe(&waited)
+            );
+            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+            let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
+            assert_eq!(writer["state"], "available");
+            let calls = gateway.calls.lock().unwrap();
+            let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+            assert_eq!(methods, ["CreateSandbox", "ListSandboxes", "ListSandboxes"]);
+        })
+    });
+}
+
 /// W11 (e) and closure item 6, Section 3 Rules 1, 3 and 5: Core's ACK unlinks `<Q>.json`
 /// and retires Q in the current Epoch; a late lookup of Q reports `retired` (never a
 /// created or replayable outcome), and a late copy of Q on that Epoch is refused with
@@ -1685,6 +2051,8 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             let run = root.run(1);
             let (client, gateway) = create_gateway_fixture("invalid-argument").await;
             let mut coordinator = witness_coordinator(&receipts, &run);
+            coordinator.fixture_empty_stop_daemon(&run);
+            coordinator.fixture_image_probe("/usr/bin/true".into());
             coordinator.fixture_gateway(client);
             let epoch = coordinator.physical_epoch().to_string();
             let input = create_input(1, fixture_storage(&coordinator, 1));
@@ -1787,7 +2155,7 @@ fn acked_q_is_retired_and_a_late_copy_never_reaches_the_provider() {
             let (client2, gateway2) = create_gateway_fixture("foreign-delete-completed").await;
             let mut coordinator2 = witness_coordinator(&receipts, &second);
             coordinator2.fixture_gateway(client2);
-            let prior_origin_epoch = "b".repeat(64);
+            let prior_origin_epoch = "hepoch_019af584-0001-7abc-8123-456789abcdef".to_owned();
             let late_delivered = shared(false);
             let mut peer2 = CorePeer::start({
                 let late_delivered = late_delivered.clone();

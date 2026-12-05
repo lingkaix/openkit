@@ -10,8 +10,8 @@ import {
   type ControlBetterAuthResult,
 } from './better-auth-codecs.js';
 import { isServerBootstrapComplete } from './bootstrap-token.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import { evaluateProductAuthorization } from './operation-authorizer.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 /** Applies one configured SDK stage in the existing native Core savepoint, without async callbacks. */
 export function applyControlBetterAuth(

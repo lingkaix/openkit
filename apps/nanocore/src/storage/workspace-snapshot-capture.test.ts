@@ -1698,7 +1698,7 @@ describe('C-a additional owner families', () => {
         connectionGeneration: 1,
         freshEmpty: true,
         observedAt: now(),
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
@@ -3837,19 +3837,23 @@ describe('C-a independent sealed generations', () => {
     const f = await fixture();
     const input = { ...f.input(), purpose: 'move' as const };
     let calls = 0;
-    const pin = captureRecordBoundary(input.backupId, 'pin', 'lost-ack', (message) => {
-      expect(message.captureId).toBe(input.backupId);
+    const client = getControlStoreWorkerClient();
+    const originalPin = client.pinWorkspaceCapture.bind(client);
+    const pin = vi.spyOn(client, 'pinWorkspaceCapture').mockImplementation(async (...args) => {
+      const owner = await originalPin(...args);
+      const [, message] = args;
+      if (message.captureId !== input.backupId) return owner;
+      expect(owner).toBe('native');
       expect(message.workspaceId).toBe(workspaceId);
       calls += 1;
-      expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        true
-      );
-      const db = openWorkspaceDb(f.dataRoot, workspaceId);
+      expect(client.isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(true);
+      const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
       try {
         expect(inspectCapture(db, workspaceId, input.backupId)?.state).toBe('active');
       } finally {
         db.sqlite.close();
       }
+      throw new Error('Injected lost acknowledgement after capture pin COMMIT.');
     });
     try {
       await expect(createWorkspaceBackup(input)).rejects.toThrow();
@@ -4631,14 +4635,13 @@ describe('C-a independent sealed generations', () => {
       .mockImplementation((...args) => {
         const result = tryFreeze(...args);
         if (result.status !== 'frozen') return result;
-        return {
-          ...result,
-          release: () => {
-            result.release();
-            released = true;
-            writeFileSync(authored, 'A live source change after the cut.');
-          },
-        };
+        const release = result.release.bind(result);
+        vi.spyOn(result, 'release').mockImplementation(() => {
+          release();
+          released = true;
+          writeFileSync(authored, 'A live source change after the cut.');
+        });
+        return result;
       });
     let captured: Awaited<ReturnType<typeof createWorkspaceBackup>>;
     try {

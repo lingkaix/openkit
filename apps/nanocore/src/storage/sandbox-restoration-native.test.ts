@@ -6,6 +6,10 @@ import { afterEach, expect, it } from 'vitest';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from '../runtime/execution-attempts.js';
 import {
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from '../runtime/nanohost-effect-identity.js';
+import {
   claimNanoHostIdleCaptureDrain,
   claimNanoHostIdleSandboxDrain,
   createNanoHostHarnessRuntime,
@@ -41,8 +45,8 @@ import { nativeProductScope } from './workspace-file-records.js';
 const roots: string[] = [];
 const handles: (CoreDb | WorkspaceDb)[] = [];
 const timestamp = '2098-08-21T00:00:00.000Z';
-const physicalEpoch = 'e'.repeat(64);
-const sandboxRuntimeId = 'restore-sandbox';
+const physicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
+const sandboxRuntimeId = testEntityId('sbxi', 'restore-sandbox');
 const sandboxBindingRef = 'restore-sandbox-binding';
 const compatibility = 'a'.repeat(64);
 
@@ -111,9 +115,8 @@ async function fixture(capture = false, drain = true, idle = false) {
     sessionCompatibilityKey: 'b'.repeat(64),
     now: () => timestamp,
   });
-  // This is the existing Factory backend identity encoding; the real anchor owner checks its lineage.
-  const sandboxId = `nh-${compatibility.slice(0, 16)}`;
-  const backendSessionId = `${sandboxId}-${createHash('sha256').update(packageSnapshotId).digest('hex').slice(0, 16)}`;
+  const sandboxId = nanoHostSandboxId(sandboxRuntimeId);
+  const backendSessionId = nanoHostBackendSessionId(sandboxRuntimeId, packageSnapshotId);
   const anchor = await recordWorkerBackendSessionMaterializing(db, {
     identity: {
       agentSessionId,

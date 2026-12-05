@@ -16,6 +16,7 @@ import {
   resolveSessionDeploymentAdminTokenId,
 } from '../auth/access-token-store.js';
 import { createBetterAuth } from '../auth/better-auth.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
@@ -26,7 +27,6 @@ import {
   listNanoHostTransportTokenRecords,
 } from '../auth/nanohost-transport-token-store.js';
 import { evaluateProductAuthorization } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
@@ -578,7 +578,7 @@ it('closes native NanoHost effect delivery after real Token verification and phy
     mayCarryWork: true,
   });
   expect(authority.authoritativeGeneration(config.identityId)).toBe(1);
-  const physicalEpoch = randomBytes(32).toString('hex');
+  const physicalEpoch = allocateEntityId('hepoch');
   expect(
     (
       await post('/api/nanohost/transport/session/readiness', {

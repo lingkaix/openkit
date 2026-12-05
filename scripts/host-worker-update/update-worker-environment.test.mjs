@@ -20,8 +20,8 @@ const children = {
   'linux/arm64': `sha256:${'d'.repeat(64)}`,
 };
 const revision = `sha256:${'e'.repeat(64)}`;
-const previousPhysicalEpoch = '1'.repeat(64);
-const currentPhysicalEpoch = '2'.repeat(64);
+const previousPhysicalEpoch = 'hepoch_019af584-1111-7abc-8123-456789abcdef';
+const currentPhysicalEpoch = 'hepoch_019af584-2222-7abc-8123-456789abcdef';
 const replacementReference = 'preceding-nanohost-stage';
 const tag = 'v0.1.0-rc.8';
 const deployment = {
@@ -578,7 +578,7 @@ for (const [name, change] of [
   [
     'changed host',
     (f) => {
-      f.host.physicalEpoch = '9'.repeat(64);
+      f.host.physicalEpoch = 'hepoch_019af584-9999-7abc-8123-456789abcdef';
     },
   ],
   [
@@ -717,7 +717,7 @@ for (const [name, change] of [
   [
     'physical Epoch',
     (host) => {
-      host.physicalEpoch = '9'.repeat(64);
+      host.physicalEpoch = 'hepoch_019af584-9999-7abc-8123-456789abcdef';
     },
   ],
   [
@@ -973,7 +973,7 @@ for (const [name, change] of [
   [
     'another observed successor Epoch',
     (_f, record) => {
-      record.after.physicalEpoch = '7'.repeat(64);
+      record.after.physicalEpoch = 'hepoch_019af584-7777-7abc-8123-456789abcdef';
     },
   ],
   [
@@ -997,7 +997,7 @@ for (const [name, change] of [
   [
     'stale asserted predecessor',
     (f) => {
-      f.p.previousPhysicalEpoch = '4'.repeat(64);
+      f.p.previousPhysicalEpoch = 'hepoch_019af584-4444-7abc-8123-456789abcdef';
     },
   ],
 ]) {

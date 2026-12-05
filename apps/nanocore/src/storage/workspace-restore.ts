@@ -782,13 +782,15 @@ async function abandonSelectedTarget(
   if (owner.native && owned.state === 'prepared' && !owned.proof.candidateDigest) {
     // A digest is published only after native seal/close. Partial preparation can instead
     // leave a real writer open: freeze alone cannot authorize retiring that database.
-    const bindings = bindWorkspaceRecoveryNativeOwner(core, owned, owner.native.freeze);
+    const bindings = bindWorkspaceRecoveryNativeOwner(core, owned, owner.native.freeze, {
+      ...(owner.deletedRecovery ? { deletion: owner.deletedRecovery.deletion } : {}),
+      authorize: () => assertTargetRecoveryOwner(owner, core.dataRoot, input.workspaceId),
+    });
     const client = getControlStoreWorkerClient();
     for (const binding of [bindings.canonical, bindings.candidate]) {
       if (!binding) continue;
-      await client.open(binding.binding.command, binding);
       assertTargetRecoveryOwner(owner, core.dataRoot, input.workspaceId);
-      await client.close(binding.binding.command.database, binding);
+      await client.closeWorkspaceForRecovery(binding);
       assertTargetRecoveryOwner(owner, core.dataRoot, input.workspaceId);
     }
     if (!isDeepStrictEqual(readRecoveryExecution(core, owned.admission_id), owned))
@@ -862,7 +864,12 @@ async function bindTargetCandidate(
   const live = admitted.native;
   const client = getControlStoreWorkerClient();
   client.setFileStorageAdmission(dataRoot, admitted.fileAdmission.forPath(root));
-  const native = live ? bindWorkspaceRecoveryNativeOwner(core, owned, live.freeze) : undefined;
+  const native = live
+    ? bindWorkspaceRecoveryNativeOwner(core, owned, live.freeze, {
+        ...(admitted.deletedRecovery ? { deletion: admitted.deletedRecovery.deletion } : {}),
+        authorize: () => assertTargetRecoveryOwner(admitted, core.dataRoot, workspaceId),
+      })
+    : undefined;
   const {
     owner,
     path,
@@ -874,8 +881,7 @@ async function bindTargetCandidate(
   try {
     // The admitted lifecycle owns this private candidate through native close.
     if (native?.canonical) {
-      await client.open(native.canonical.binding.command, native.canonical);
-      await client.close(native.canonical.binding.command.database, native.canonical);
+      await client.closeWorkspaceForRecovery(native.canonical);
       assertTargetRecoveryOwner(admitted, core.dataRoot, workspaceId);
     }
     mkdirSync(mount.root, { recursive: true, mode: 0o700 });

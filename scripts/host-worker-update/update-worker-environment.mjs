@@ -8,6 +8,7 @@ import {
   PrepareWorkerEnvironmentResponseSchema,
   WorkerEnvironmentPrepareInputSchema,
 } from '@openkit/app-api-schemas';
+import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import { validateReleaseManifest } from '../release-record.mjs';
 import { canonical, noSecrets, once, save } from '../release-safety.mjs';
 import {
@@ -215,7 +216,7 @@ export async function updateWorkerEnvironment(target, params, evidenceDir, io) {
     );
     const selection = releaseSelection(p);
     requireFact(
-      /^[a-f0-9]{64}$/.test(p.previousPhysicalEpoch ?? '') &&
+      NanoHostPhysicalEpochSchema.safeParse(p.previousPhysicalEpoch).success &&
         typeof p.nanoHostReplacementReference === 'string' &&
         p.nanoHostReplacementReference.length > 0 &&
         p.nanoHostReplacementReference.length <= 128 &&

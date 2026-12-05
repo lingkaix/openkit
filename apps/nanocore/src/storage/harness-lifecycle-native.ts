@@ -1,14 +1,11 @@
-import { readRetainedV1 } from '@openkit/protocol';
+import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
   isSandboxReleaseRefusalFenced,
   sandboxReleaseRefusalExecutionId,
 } from '../runtime/core-journal-records.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
-import {
-  nanoHostSandboxId,
-  readNanoHostWorkspaceCaptureAnchors,
-} from '../runtime/nanohost-capture-anchors.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -249,30 +246,7 @@ function restoreSandboxAdmission(
       reader?.sqlite.close();
     }
   }
-  const restored = owner.sqlite
-    .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'accepting'
-    WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'ready'
-      AND cleanup_state = 'clean' AND NOT EXISTS (
-        SELECT 1 FROM harness_instance_records WHERE sandbox_runtime_id = ?
-          AND (lifecycle_state <> 'open' OR operation_state IN ('queued', 'dispatched', 'unknown')
-            OR (?=1 AND (active_turn_count<>0 OR drain_state<>'draining')))
-      ) AND (?=0 OR NOT EXISTS (
-        SELECT 1 FROM agent_session_runtime_bindings b
-        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-        WHERE h.sandbox_runtime_id=? AND (b.current_attempt_id IS NOT NULL OR b.current_turn_id IS NOT NULL)
-      ))`)
-    .run(
-      sandboxRuntimeId,
-      sandboxRuntimeId,
-      Number(!!authority),
-      Number(!!authority),
-      sandboxRuntimeId
-    );
-  if (restored.changes === 1)
-    owner.sqlite
-      .prepare(`UPDATE harness_instance_records
-    SET drain_state = 'accepting' WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open'`)
-      .run(sandboxRuntimeId);
+  records.restoreIdleSandboxDrainRecords(owner, sandboxRuntimeId, authority !== undefined);
 }
 
 /** Rechecks current physical residency, occupancy and exact handed-off bindings before the original reversible two-table claim. */
@@ -313,7 +287,7 @@ function claimIdleSandboxDrain(
     target.ready !== 1 ||
     target.fresh !== 1 ||
     !target.epoch ||
-    !/^[0-9a-f]{64}$/.test(target.epoch) ||
+    !isEntityId('hepoch', target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
   )
     refuse();
@@ -324,7 +298,7 @@ function claimIdleSandboxDrain(
       { scope: input.incoming, snapshotId: input.incoming.packageSnapshotId },
       input.runtimeTargetId,
       input.originPhysicalEpoch,
-      nanoHostSandboxId(input.sandboxCompatibilityKey),
+      sandbox.id,
       owner
     ).length > 0
   )
@@ -436,19 +410,15 @@ function claimIdleSandboxDrain(
       .get(input.replacementStorage.storageRef, input.replacementStorage.revision)
   )
     refuse();
-  const absent = Number(input.physicalAbsent);
-  const sandboxUpdate = owner.sqlite
-    .prepare(`UPDATE sandbox_runtime_records SET drain_state='draining',updated_at=?
-    WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready' AND drain_state='accepting' AND cleanup_state='clean'))`)
-    .run(input.timestamp, input.sandboxRuntimeId, absent);
-  const harnessUpdate = owner.sqlite
-    .prepare(`UPDATE harness_instance_records SET drain_state='draining',updated_at=?
-    WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (operation_state IN ('idle','settled') OR ?=1)
-    AND (?=1 OR (lifecycle_state='open' AND drain_state='accepting') OR (lifecycle_state='failed' AND drain_state='draining'
-    AND operation='session.close' AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
-    AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'))`)
-    .run(input.timestamp, input.sandboxRuntimeId, absent, absent);
-  if (sandboxUpdate.changes !== 1 || (!input.physicalAbsent && harnessUpdate.changes < 1)) refuse();
+  if (
+    !records.claimIdleSandboxDrainRecords(
+      owner,
+      input.sandboxRuntimeId,
+      input.timestamp,
+      input.physicalAbsent
+    )
+  )
+    refuse();
 }
 
 /** Retains the original Workspace-first, Core-second idle capture drain with its current healthy physical binding checks. */
@@ -471,26 +441,8 @@ function claimIdleCaptureDrain(
       .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id=? AND phase='closed'
       AND agent_session_id=? AND workspace_id=? AND thread_id=?`)
       .get(input.attemptId, input.agentSessionId, binding.workspaceId, binding.threadId);
-  const changed = closed
-    ? owner.sqlite
-        .prepare(`UPDATE harness_instance_records SET drain_state='draining'
-    WHERE harness_binding_ref=? AND harness_instance_id=? AND lifecycle_state='open' AND operation_state IN ('idle','settled')
-    AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
-      WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-      AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?
-      AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL)
-    AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
-        .run(
-          input.harnessBindingRef,
-          input.harnessInstanceId,
-          input.agentSessionRuntimeBindingId,
-          input.agentSessionId,
-          input.sandboxBindingRef,
-          input.originPhysicalEpoch
-        )
-    : undefined;
-  if (changed?.changes !== 1) throw new Error('Idle capture drain ownership changed.');
+  if (!closed || !records.claimIdleCaptureDrainRecord(owner, input))
+    throw new Error('Idle capture drain ownership changed.');
 }
 
 /** Retains the two original environment-lineage stages, exact current value and original binding identities inside the native deciding section. */
@@ -528,15 +480,6 @@ function publishRuntimeCheckVersion(
     versions.push(input.version);
     next = JSON.stringify(versions);
   }
-  const changed = owner.sqlite
-    .prepare(`UPDATE agent_session_runtime_bindings SET runtime_env_check_versions_json=?
-    WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=? AND runtime_env_check_versions_json IS ?`)
-    .run(
-      next,
-      input.agentSessionRuntimeBindingId,
-      input.harnessInstanceId,
-      input.agentSessionId,
-      input.expectedVersionsJson
-    );
-  if (changed.changes !== 1) throw new Error('Credential replacement lineage changed.');
+  if (!records.writeHarnessEnvCheckVersions(owner, input, next))
+    throw new Error('Credential replacement lineage changed.');
 }

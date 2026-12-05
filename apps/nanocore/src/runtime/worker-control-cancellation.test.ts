@@ -14,7 +14,10 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { NanoHostWorkerRecoveryState } from '../storage/nanohost-recovery-codecs.js';
-import { readNanoHostPhysicalCleanupReceipt } from '../storage/nanohost-recovery-native.js';
+import {
+  readNanoHostPhysicalCleanupReceipt,
+  readNanoHostRecoveryLease,
+} from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { resolveAdmittedNanoHostFinalBinding } from '../storage/nanohost-worker-binding.js';
@@ -166,14 +169,9 @@ async function createFixture() {
     // The launched placement carries this package's image lineage, as Native materialization writes it.
     sqlite
       .prepare(
-        'UPDATE worker_backend_sessions SET deployment_id = ?, backend_lineage_json = ?, backend_session_id = ? WHERE attempt_id = ?'
+        'UPDATE worker_backend_sessions SET deployment_id = ?, backend_lineage_json = ? WHERE attempt_id = ?'
       )
-      .run(
-        deploymentId,
-        JSON.stringify({ imageRef: image.ref }),
-        'nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb',
-        ATTEMPT_ID
-      );
+      .run(deploymentId, JSON.stringify({ imageRef: image.ref }), ATTEMPT_ID);
   });
   const lineage: WorkerControlLineage = {
     agentSessionId: environmentPackage.scope.agentSessionId,
@@ -214,11 +212,8 @@ async function createFixture() {
       await runSchedulerRestartRecovery(coreDb, input);
       await classifyNanoHostAttemptsAfterRestart(coreDb, input);
     },
-    /**
-     * The NanoHost reconnect after the restart: a new connection generation reports the same target
-     * fenced, ready and fresh-empty with a new physical Epoch, which recovery requires before cleanup.
-     */
-    async reconnectFreshTarget(physicalEpoch = 'b'.repeat(64)) {
+    /** Reports readiness from the chosen physical Epoch after the control connection restarts. */
+    async reconnectFreshTarget(physicalEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef') {
       const { runtimeTargetId } = launchedBackend(this as Fixture);
       const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
         getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId)
@@ -348,10 +343,27 @@ function bootRecovery(fixture: Fixture, ports: ReturnType<typeof recoveryPorts>)
     },
   });
   const atContact: string[] = [];
-  const physical = vi.fn<typeof runtime.cleanupClaimedBackendSession>((identity, carriage) => {
-    atContact.push(launchedBackend(fixture).state);
-    return runtime.cleanupClaimedBackendSession(identity, carriage);
-  });
+  const physical = vi.fn<typeof runtime.cleanupClaimedBackendSession>(
+    async (identity, carriage) => {
+      atContact.push(launchedBackend(fixture).state);
+      const lease = readRetainedNanoHostSubmission(fixture.coreDb, ATTEMPT_ID)!.lease;
+      const { session, proof } = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
+        readNanoHostRecoveryLease(sqlite, lease)
+      );
+      const occurrence = proof.cleanupOccurrence;
+      if (
+        !occurrence ||
+        identity.backendSessionId !== session.backendSessionId ||
+        occurrence.physicalEpoch !== session.originPhysicalEpoch
+      )
+        throw new Error('The fixture has no exact original Stop claim.');
+      carriage.assertCurrent();
+      if (occurrence.firstOperation === 'bridge.close')
+        carriage.admit({ kind: 'bridge.close', requestId: occurrence.firstRequestId });
+      carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
+      return { kind: 'deleted', requestId: occurrence.deleteRequestId };
+    }
+  );
   const recovery = bindBootNanoHostAttemptRecovery(
     owner,
     { coreDb: fixture.coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus },
@@ -1117,7 +1129,7 @@ describe('Core cancellation-only final admission', () => {
             )
             .run(value, backend.attemptId)
         );
-      setOriginEpoch('b'.repeat(64));
+      setOriginEpoch('hepoch_019af584-0001-7abc-8123-456789abcdef');
       expect(resolve()).toEqual(rejected);
       setOriginEpoch(backend.originPhysicalEpoch);
       expect(resolve()).toEqual(accepted);
@@ -1168,7 +1180,7 @@ describe('Core cancellation-only final admission', () => {
         await expectAsyncRefusal(fixture, () =>
           fixture.gateway.recordFinalStatus(finalInput(fixture))
         );
-        await fixture.reconnectFreshTarget();
+        await fixture.reconnectFreshTarget(backend.originPhysicalEpoch);
         const boot = bootRecovery(fixture, ports);
         await expectFirstCleanup(fixture, boot, backend);
         expect(ports.cleanupBackendSession).not.toHaveBeenCalled();
@@ -1244,7 +1256,7 @@ describe('Core cancellation-only final admission', () => {
         await expectAsyncRefusal(fixture, () =>
           fixture.gateway.recordFinalStatus(finalInput(fixture))
         );
-        await fixture.reconnectFreshTarget();
+        await fixture.reconnectFreshTarget(backend.originPhysicalEpoch);
         const boot = bootRecovery(fixture, ports);
         if (contradiction === 'cleanup-pending' || contradiction === 'fenced') {
           expect(await maintenanceFailures(fixture, boot.input)).toEqual([

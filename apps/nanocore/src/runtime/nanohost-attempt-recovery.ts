@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
+import { isEntityId, isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import type { BootNanoHostRecovery } from '../bootstrap/nanohost-recovery.js';
@@ -76,7 +76,6 @@ import {
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
 } from './worker-backend-session-records.js';
-import { isWorkerCancellationFinalCause } from './worker-control-final-receipt.js';
 import {
   type AcceptedWorkerFinalStatus,
   getWorkerControlAcceptedFinalStatus,
@@ -685,7 +684,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             !target.ready ||
             !target.freshEmpty ||
             !target.physicalEpoch ||
-            !/^[0-9a-f]{64}$/.test(target.physicalEpoch) ||
+            !isEntityId('hepoch', target.physicalEpoch) ||
             target.physicalEpoch === session.originPhysicalEpoch
           )
             continue;
@@ -1204,10 +1203,14 @@ async function cleanupPhysicalSession(
   }
   if (
     authority?.finalDecision.state === 'absent' &&
-    isWorkerCancellationFinalCause(authority.closed.terminalCause) &&
-    authority.closed.deadline !== null &&
-    authority.closeClock < authority.closed.deadline &&
-    target.physicalEpoch === originalSession.originPhysicalEpoch
+    target.physicalEpoch === originalSession.originPhysicalEpoch &&
+    readRecovery(recovery, (sqlite) =>
+      hasOriginalCancellationWindow(
+        readNanoHostRecoveryLease(sqlite, retainedLease(coreDb, originalSession.attemptId)).attempt,
+        originalSession,
+        authority.closeClock
+      )
+    )
   ) {
     // The acknowledged close preserves cancellation eligibility. A final may have settled
     // while the Workspace post ran after that ACK, so read its exact decision before holding.

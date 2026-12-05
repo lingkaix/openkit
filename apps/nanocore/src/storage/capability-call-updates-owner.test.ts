@@ -34,6 +34,7 @@ function fixture() {
   const workspaceId = allocateEntityId('ws');
   const itemId = allocateEntityId('it');
   let db = openWorkspaceDb(root, workspaceId);
+  const database = `workspace:${db.sqlite.name}`;
   databases.push(db);
   applyScopedMigrations(db);
   const coreDb = createTestCoreDb(root);
@@ -50,7 +51,7 @@ function fixture() {
   async function open() {
     db.sqlite.pragma('query_only = ON');
     await writer.open({
-      database: workspaceId,
+      database,
       path: db.sqlite.name,
       create: false,
       initialize: 'workspace',
@@ -61,7 +62,7 @@ function fixture() {
 
   async function admit() {
     await open();
-    const call = await writer.capability(workspaceId, {
+    const call = await writer.capability(database, {
       kind: 'admit',
       workspaceId,
       now: new Date().toISOString(),
@@ -78,7 +79,7 @@ function fixture() {
     if (!call || typeof call !== 'object' || !('context' in call))
       throw new Error('Native admission did not return its original Call.');
     // Keep nonempty Usage in both terminal witnesses, rather than only checking an empty table.
-    await writer.capability(workspaceId, {
+    await writer.capability(database, {
       kind: 'usage-finish',
       workspaceId,
       call,
@@ -99,7 +100,7 @@ function fixture() {
   }
 
   async function reopen() {
-    await writer.close(workspaceId);
+    await writer.close(database);
     db.sqlite.close();
     db = openWorkspaceDb(root, workspaceId);
     databases.push(db);
@@ -107,6 +108,7 @@ function fixture() {
   }
 
   return {
+    database,
     get db() {
       return db;
     },
@@ -130,7 +132,7 @@ describe('CapabilityCall update public native owner', { concurrent: false }, () 
       summary: 'cache attribution retained',
     };
     await expect(
-      f.writer.capability(f.workspaceId, {
+      f.writer.capability(f.database, {
         kind: 'attribution',
         workspaceId: f.workspaceId,
         callId: call.id,
@@ -156,7 +158,7 @@ describe('CapabilityCall update public native owner', { concurrent: false }, () 
     expect(before.usage).toHaveLength(1);
     const now = new Date().toISOString();
     await expect(
-      f.writer.capability(f.workspaceId, {
+      f.writer.capability(f.database, {
         kind: 'finish',
         workspaceId: f.workspaceId,
         callId: call.id,
@@ -192,7 +194,7 @@ describe('CapabilityCall update public native owner', { concurrent: false }, () 
     expect(before.audit.length).toBeGreaterThan(0);
 
     // Exclude the native writer for fixture mutation; ABORT refuses actual terminal SQL.
-    await f.writer.close(f.workspaceId);
+    await f.writer.close(f.database);
     f.db.sqlite.pragma('query_only = OFF');
     f.db.sqlite.exec(`
       CREATE TRIGGER refuse_call_update_terminal
@@ -204,7 +206,7 @@ describe('CapabilityCall update public native owner', { concurrent: false }, () 
     await f.open();
     try {
       await expect(
-        f.writer.capability(f.workspaceId, {
+        f.writer.capability(f.database, {
           kind: 'finish',
           workspaceId: f.workspaceId,
           callId: call.id,
@@ -216,7 +218,7 @@ describe('CapabilityCall update public native owner', { concurrent: false }, () 
       await f.reopen();
       expect(f.tuple()).toEqual(before);
     } finally {
-      await f.writer.close(f.workspaceId);
+      await f.writer.close(f.database);
       f.db.sqlite.pragma('query_only = OFF');
       f.db.sqlite.exec('DROP TRIGGER refuse_call_update_terminal');
       f.db.sqlite.pragma('query_only = ON');

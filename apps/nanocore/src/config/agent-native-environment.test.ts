@@ -206,7 +206,7 @@ describe('Agent public native environment administration', () => {
         .prepare(
           `INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count) VALUES ('target-native', 'identity-native', 'deployment-native', 1, 1, 1, 1, ?, ?, 1)`
         )
-        .run('a'.repeat(64), now)
+        .run('hepoch_019af584-0000-7abc-8123-456789abcdef', now)
     );
     f.native.setup((sqlite) =>
       createNanoHostHarnessRuntime(
@@ -221,7 +221,7 @@ describe('Agent public native environment administration', () => {
           sandboxBindingRef: 'sandbox-binding-native',
           sandboxIntegrationBindingRef: 'integration-native',
           sandboxCompatibilityKey: 'b'.repeat(64),
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           imageDigest,
           runtimeTargetId: 'target-native',
           timestamp: now,
@@ -346,7 +346,9 @@ describe('Agent public native environment administration', () => {
       matchesDesired: false,
     });
     f.native.setup((sqlite) =>
-      sqlite.prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?').run('a'.repeat(64))
+      sqlite
+        .prepare('UPDATE nanohost_runtime_targets SET physical_epoch = ?')
+        .run('hepoch_019af584-0000-7abc-8123-456789abcdef')
     );
     f.native.setup((sqlite) =>
       sqlite.prepare("UPDATE agent_session_runtime_bindings SET cleanup_state = 'unknown'").run()

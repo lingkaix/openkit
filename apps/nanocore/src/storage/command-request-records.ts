@@ -18,6 +18,7 @@ import { KernelCommandError } from '../generative-kernel/errors.js';
 import type {
   CommandRequestName,
   CommandRequestRecord,
+  CommandRequestResponse,
   CommandRequestResponseKind,
   CommandRequestScope,
 } from '../lib/store.js';
@@ -30,7 +31,6 @@ import {
   normalizeCommandRequestResponse,
   parseCommandScope,
   parseStoredCommandScope,
-  prepareControlCommandRequestStatement,
   readCommandResponseMetadata,
 } from './command-request-codecs.js';
 import type {
@@ -40,7 +40,6 @@ import type {
   PairingAuditIntent,
   PairingAuditReceipt,
 } from './communication-port.js';
-import { pruneControlAdmissionReceipts } from './control-store-admission.js';
 import {
   ChannelInboundEnvelopeSchema,
   ChannelInboundKeySchema,
@@ -50,11 +49,14 @@ import {
   ServerWorkKernelIntentSchema,
   ServerWorkKernelRefusalSchema,
 } from './control-store-admission-codecs.js';
+import { commandInputHash } from './control-store-input.js';
+import type { ControlProductOwner } from './control-store-product-records.js';
 import {
+  assertControlProductWriter,
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
-import { assertControlProductWriter } from './control-store-products.js';
+import type { ControlSqlStatement } from './control-store-worker-protocol.js';
 import {
   bindCoreSqlite,
   bindWorkspaceSqlite,
@@ -73,6 +75,7 @@ import {
   NanoHostEpochInvalidationSchema,
   type VaultEpochPlacement,
 } from './vault-native-codecs.js';
+import type { ControlWorkspaceDeletionInput } from './workspace-deletion-codecs.js';
 
 /** Raw SQLite row for one command idempotency request. */
 type CommandRequestRow = {
@@ -116,7 +119,7 @@ function commandRequestSelect(db: CommandRequestDb): string {
   return db.scope === 'app' ? APP_COMMAND_REQUEST_SELECT : COMMAND_REQUEST_SELECT;
 }
 
-export { normalizeCommandRequestResponse, prepareControlCommandRequestStatement };
+export { normalizeCommandRequestResponse };
 
 /**
  * Stores an App command only on its actual native worker connection.
@@ -1211,4 +1214,120 @@ export function commandRequestKey(
  */
 export function commandRequestExpiresAt(createdAt: string): string {
   return new Date(new Date(createdAt).getTime() + COMMAND_REQUEST_RETENTION_MS).toISOString();
+}
+
+/** Prepares one original Workspace receipt for its complete native tuple. */
+export function prepareControlCommandRequestStatement(
+  workspaceId: string,
+  record: CommandRequestRecord
+): Extract<ControlSqlStatement, { mode: 'run' }> {
+  WorkspaceIdSchema.parse(workspaceId);
+  const owner = commandRequestOwner(parseStoredCommandScope(record.scope));
+  if (owner.scope !== 'workspace' || owner.workspaceId !== workspaceId)
+    throw new Error('Native command receipt requires its exact Workspace owner.');
+  const values = commandRequestValues(record);
+  const columns = Object.keys(values);
+  return {
+    mode: 'run',
+    sql: `INSERT INTO idempotency_requests (${columns.join(', ')})
+          VALUES (${columns.map(() => '?').join(', ')})`,
+    parameters: Object.values(values),
+    expectChanges: 1,
+  };
+}
+
+/** The native database owner prunes ordinary expired commands; permanent event joins and other physical owners remain untouched. */
+export function pruneControlAdmissionReceipts(
+  sqlite: Database.Database,
+  owner: ControlProductOwner | { readonly kind: 'user'; readonly userId: string },
+  referenceTime: string
+): void {
+  assertControlProductWriter(sqlite);
+  z.string().datetime().parse(referenceTime);
+  if (owner.kind === 'user') {
+    sqlite
+      .prepare(
+        `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND json_extract(scope_json,'$.userId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND json_extract(scope_json,'$.workspaceId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
+      )
+      .run(referenceTime, owner.userId);
+    return;
+  }
+  const scope =
+    owner.kind === 'server'
+      ? "json_extract(scope_json,'$.coreId')='server' AND json_extract(scope_json,'$.workspaceId') IS NULL"
+      : "json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL";
+  sqlite
+    .prepare(
+      `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`
+    )
+    .run(referenceTime, ...(owner.kind === 'workspace' ? [owner.workspaceId] : []));
+}
+
+/** Inserts the deciding native admission receipt after its product tuple has been verified. */
+export function insertNativeAdmissionReceipt(
+  sqlite: Database.Database,
+  receipt: {
+    key: string;
+    command: CommandRequestName;
+    requestId: string;
+    scope: CommandRequestScope;
+    inputHash: string;
+    createdAt: string;
+    expiresAt: string | null;
+  },
+  response: CommandRequestResponse
+): void {
+  assertControlProductWriter(sqlite);
+  sqlite
+    .prepare(
+      'INSERT INTO idempotency_requests (schema_version,request_key,command_name,request_id,scope_json,input_hash,response_kind,response_id,response_json,created_at,expires_at) VALUES (1,?,?,?,?,?,?,?,?,?,?)'
+    )
+    .run(
+      receipt.key,
+      receipt.command,
+      receipt.requestId,
+      JSON.stringify(receipt.scope),
+      receipt.inputHash,
+      response.kind,
+      response.id,
+      response.conversationMetadata === undefined
+        ? null
+        : JSON.stringify(response.conversationMetadata),
+      receipt.createdAt,
+      receipt.expiresAt
+    );
+}
+
+/** Removes only permanent trigger joins whose schedules are in the proved Workspace deletion. */
+export function deleteWorkspaceTriggerReceipts(db: CoreDb, workspaceId: string): void {
+  assertControlProductWriter(db.sqlite);
+  db.sqlite
+    .prepare(`DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
+        AND json_extract(scope_json,'$.scheduleId') IN (SELECT id FROM recurring_schedules WHERE workspace_id = ?)`)
+    .run(workspaceId);
+}
+
+/** Records the original Workspace deletion receipt alongside the owning Core lifecycle write. */
+export function recordWorkspaceDeletionReceiptInDb(
+  db: CoreDb,
+  input: Extract<ControlWorkspaceDeletionInput, { stage: 'complete' }>
+): string {
+  const createdAt = new Date().toISOString();
+  const scope = {
+    coreId: 'server',
+    actorId: input.actor.userId,
+    targetWorkspaceId: input.workspaceId,
+  };
+  const key = commandRequestKey('workspace.delete', input.request.requestId, scope);
+  recordControlCommandRequestRecordInDb(db, {
+    key,
+    command: 'workspace.delete',
+    requestId: input.request.requestId,
+    scope,
+    inputHash: commandInputHash(input.request),
+    response: { kind: 'workspace_deletion', id: input.request.requestId },
+    createdAt,
+    expiresAt: commandRequestExpiresAt(createdAt),
+  });
+  return key;
 }

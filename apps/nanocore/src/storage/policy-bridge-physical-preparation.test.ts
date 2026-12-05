@@ -492,7 +492,7 @@ async function fixture() {
     targetId: 'policy-bridge',
     observedAt: timestamp,
   });
-  const physicalEpoch = 'e'.repeat(64);
+  const physicalEpoch = 'hepoch_019af584-eeee-7abc-8123-456789abcdef';
   const ready = await transitionTestNativeRuntimeTargetFields('ready', core, {
     ...target,
     ready: true,

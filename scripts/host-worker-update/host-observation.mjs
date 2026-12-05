@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { NanoHostRuntimeTargetStatusResponseSchema } from '@openkit/app-api-schemas';
+import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import { parseTree } from 'jsonc-parser';
 import { z } from 'zod';
 import { canonical } from '../release-safety.mjs';
@@ -38,7 +39,7 @@ const inspectionSchema = z.object({
   nonce: digest,
   outcome: z.literal('observed'),
   machineIdentityDigest: digest,
-  physicalEpoch: digest,
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   identityId: z.string().min(1),
   deploymentId: z.string().min(1),
   connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -66,7 +67,7 @@ const archiveSchema = archiveIdentitySchema.extend({
 });
 const observedHost = z.object({
   machineIdentityDigest: digest,
-  physicalEpoch: digest,
+  physicalEpoch: NanoHostPhysicalEpochSchema,
   archiveAttribution: archiveSchema,
   inspection: inspectionSchema,
   runtimeTargetBefore: StoredRuntimeTargetSchema,

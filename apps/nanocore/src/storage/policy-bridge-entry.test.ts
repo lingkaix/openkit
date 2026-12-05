@@ -545,7 +545,7 @@ async function fixture() {
     targetId: 'policy-bridge',
     observedAt: timestamp,
   });
-  const physicalEpoch = 'e'.repeat(64);
+  const physicalEpoch = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
   const ready = await transitionTestNativeRuntimeTargetFields('ready', core, {
     ...target,
     ready: true,
@@ -786,6 +786,11 @@ async function fixture() {
     root,
     client,
     core,
+    store,
+    nanoHost,
+    harnessInstanceId,
+    integrationRef,
+    userId,
     workspace,
     workspaceId,
     record,
@@ -1189,4 +1194,239 @@ describe('Policy reservation through the real two-host activation entry', () => 
     expect(results).toContain('committed');
     expect(f.login()).toMatchObject({ referenceId: f.record.referenceId });
   });
+
+  it('S4P W4 — drives Login activate and remove with matching proof, same-family replay, changed affinity/revision and foreign scope refusal, exact departure time, unchanged sibling and zero material resolutions', async () => {
+    const f = await fixture();
+    const owner = { kind: 'workspace' as const, workspaceId: f.workspaceId };
+    const siblingThread = await f.store.createThread(f.workspaceId, 'Unaffected sibling Thread');
+    const siblingBefore = readProduct(f.workspace.sqlite, owner, 'thread', siblingThread.id)!;
+    const useCount = () =>
+      f.workspace.sqlite.prepare('SELECT count(*) FROM vault_use_records').pluck().get() as number;
+    const usesBefore = useCount();
+
+    // 1. Activate with matching proof.
+    const beforeActivate = readProduct(
+      f.workspace.sqlite,
+      owner,
+      'thread',
+      f.record.context.threadId
+    )!;
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-activate', f.record)
+    ).resolves.toBeNull();
+    const afterActivate = readProduct(
+      f.workspace.sqlite,
+      owner,
+      'thread',
+      f.record.context.threadId
+    )!;
+    expect(afterActivate.revision).toBe(beforeActivate.revision + 1);
+    expect(afterActivate.record.login).toEqual({
+      referenceId: f.record.referenceId,
+      lastLeftAt: {},
+    });
+    expect(useCount()).toBe(usesBefore);
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', siblingThread.id)).toEqual(
+      siblingBefore
+    );
+
+    // 2. Same-family replay keeps the original revision and departure map with zero material resolutions.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-activate', {
+        ...f.record,
+        expectedReferenceId: f.record.referenceId,
+      })
+    ).resolves.toBeNull();
+    const afterReplay = readProduct(
+      f.workspace.sqlite,
+      owner,
+      'thread',
+      f.record.context.threadId
+    )!;
+    expect(afterReplay).toEqual(afterActivate);
+    expect(useCount()).toBe(usesBefore);
+
+    // 3. Changed expected affinity refuses without mutation.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-activate', {
+        ...f.record,
+        expectedReferenceId: null,
+      })
+    ).rejects.toMatchObject({ commit: 'not-committed' });
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', f.record.context.threadId)).toEqual(
+      afterActivate
+    );
+
+    // 4. Foreign Thread scope refuses without mutating either Thread.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-activate', {
+        ...f.record,
+        context: { ...f.record.context, threadId: siblingThread.id },
+        expectedReferenceId: null,
+      })
+    ).rejects.toMatchObject({ commit: 'not-committed' });
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', siblingThread.id)).toEqual(
+      siblingBefore
+    );
+
+    // 5. Produce a genuine consumed session.close receipt on the same Harness and drive thread-login-remove.
+    const {
+      prepareNanoHostHarnessOperation: prepareOp,
+      queueNanoHostHarnessOperation: queueOp,
+      settleNanoHostHarnessOperation: settleOp,
+    } = await import('../runtime/nanohost-harness.js');
+    const { acknowledgeTestExternalWorkspaceConsumer } = await import(
+      '../test-support/nanohost-harness.js'
+    );
+    const closeAt = new Date().toISOString();
+    const closeDeadline = new Date(Date.parse(closeAt) + 60_000).toISOString();
+    // Settle and consume the in-flight turn.start so session.close can be queued and dispatched on the exact same Harness.
+    const inFlight = readAdmittedTestNanoHost(
+      f.core,
+      (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT harness_binding_ref AS harnessBindingRef, operation_id AS operationId, operation_sequence AS sequence FROM harness_instance_records WHERE harness_instance_id = ?'
+          )
+          .get(f.harnessInstanceId) as {
+          harnessBindingRef: string;
+          operationId: string;
+          sequence: number;
+        }
+    );
+    await settleOp(
+      f.core,
+      {
+        sandboxIntegrationBindingRef: f.integrationRef,
+        result: {
+          schemaVersion: 2,
+          harnessInstanceId: f.harnessInstanceId,
+          operationId: inFlight.operationId,
+          sequence: inFlight.sequence,
+          disposition: 'succeeded',
+          body: {
+            state: 'started',
+            nativeHandleState: 'ready',
+            nativeHandleDigest: 'c'.repeat(64),
+          },
+        },
+        timestamp: closeAt,
+      },
+      f.nanoHost.harnessTurnLifecycle
+    );
+    await acknowledgeTestExternalWorkspaceConsumer(f.core, {
+      harnessInstanceId: f.harnessInstanceId,
+      harnessBindingRef: inFlight.harnessBindingRef,
+      workspaceId: f.workspaceId,
+      turnId: f.record.context.turnId,
+      timestamp: closeAt,
+    });
+    const closeBody = {
+      agentSessionId: f.record.context.agentSessionId,
+      agentSessionRuntimeBindingId: f.record.context.agentSessionRuntimeBindingId,
+    };
+    const closePrepared = prepareOp(f.core, {
+      body: closeBody,
+      harnessInstanceId: f.harnessInstanceId,
+      operation: 'session.close',
+      timestamp: closeAt,
+    });
+    await queueOp(
+      f.core,
+      {
+        body: closeBody,
+        prepared: closePrepared,
+        harnessInstanceId: f.harnessInstanceId,
+        operation: 'session.close',
+        timestamp: closeAt,
+      },
+      f.nanoHost.harnessTurnLifecycle
+    );
+    const closeDispatched = await f.nanoHost.harnessTurnLifecycle.dispatch({
+      sandboxIntegrationBindingRef: f.integrationRef,
+      now: () => closeAt,
+    });
+    expect(closeDispatched?.operation).toBe('session.close');
+    await settleOp(
+      f.core,
+      {
+        sandboxIntegrationBindingRef: f.integrationRef,
+        result: {
+          schemaVersion: 2,
+          harnessInstanceId: f.harnessInstanceId,
+          operationId: closeDispatched!.operationId,
+          sequence: closeDispatched!.sequence,
+          disposition: 'succeeded',
+          body: { state: 'closed', privateState: 'absent', childState: 'absent' },
+        },
+        timestamp: closeAt,
+      },
+      f.nanoHost.harnessTurnLifecycle
+    );
+    await acknowledgeTestExternalWorkspaceConsumer(f.core, {
+      harnessInstanceId: f.harnessInstanceId,
+      harnessBindingRef: inFlight.harnessBindingRef,
+      workspaceId: f.workspaceId,
+      turnId: f.record.context.turnId,
+      timestamp: closeAt,
+    });
+
+    const removeInput = {
+      workspaceId: f.workspaceId,
+      threadId: f.record.context.threadId,
+      agentSessionId: f.record.context.agentSessionId,
+      agentSessionRuntimeBindingId: f.record.context.agentSessionRuntimeBindingId,
+      harnessInstanceId: f.harnessInstanceId,
+      runtimeTargetId: f.record.context.runtimeTargetId,
+      physicalEpoch: f.record.context.physicalEpoch,
+      connectionGeneration: f.record.context.connectionGeneration,
+      deadline: closeDeadline,
+      operationId: closeDispatched!.operationId,
+      sequence: closeDispatched!.sequence,
+      completedAt: closeAt,
+      expectedReferenceId: f.record.referenceId,
+    };
+
+    // Wrong expected affinity refuses removal without changing the Thread.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-remove', {
+        ...removeInput,
+        expectedReferenceId: allocateEntityId('vault'),
+      })
+    ).rejects.toMatchObject({ commit: 'not-committed' });
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', f.record.context.threadId)).toEqual(
+      afterActivate
+    );
+
+    // Matching removal clears affinity, records exact departure time, leaves sibling untouched, zero material resolutions.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-remove', removeInput)
+    ).resolves.toBeNull();
+    const afterRemove = readProduct(
+      f.workspace.sqlite,
+      owner,
+      'thread',
+      f.record.context.threadId
+    )!;
+    expect(afterRemove.revision).toBe(afterActivate.revision + 1);
+    expect(afterRemove.record.login).toEqual({
+      referenceId: null,
+      lastLeftAt: { [f.record.referenceId]: closeAt },
+    });
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', siblingThread.id)).toEqual(
+      siblingBefore
+    );
+    expect(useCount()).toBe(usesBefore);
+
+    // Clearing an already-cleared matching affinity (expectedReferenceId: null) is harmless.
+    await expect(
+      f.client.vault(f.workspace, 'thread-login-remove', {
+        ...removeInput,
+        expectedReferenceId: null,
+      })
+    ).resolves.toBeNull();
+    expect(readProduct(f.workspace.sqlite, owner, 'thread', f.record.context.threadId)).toEqual(
+      afterRemove
+    );
+  }, 60_000);
 });

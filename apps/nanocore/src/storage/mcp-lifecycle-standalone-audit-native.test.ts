@@ -1189,7 +1189,7 @@ it('refuses a real cached healthy Worker Tool call after current authority chang
   const { admitTestNativeEnvironmentForRoot } = await import(
     '../test-support/native-environment.js'
   );
-  const { isCanonicalUserActive } = await import('../auth/user-lifecycle.js');
+  const { isCanonicalUserActive } = await import('../auth/canonical-user-records.js');
   const { TurnStartValidationError } = await import('../operation-error.js');
   const { acceptedWorkerFinalCloseoutHold } = await import('../runtime/worker-turn-failure.js');
   const { listArtifactReviews } = await import('../artifact-reviews.js');

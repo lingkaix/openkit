@@ -1,5 +1,5 @@
-import { openWorkspaceDb, type WorkspaceDb } from './db.js';
-import { applyScopedMigrations } from './migrate.js';
+import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
+import { applyScopedMigrations } from '../storage/migrate.js';
 
 /** Opens one workspace database for a title oracle. The caller closes it. */
 export function openTitleOracleWorkspace(

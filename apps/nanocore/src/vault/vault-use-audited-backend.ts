@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { assertCurrentWorkerCredentialAuthority } from '../runtime/worker-credential-authority.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';

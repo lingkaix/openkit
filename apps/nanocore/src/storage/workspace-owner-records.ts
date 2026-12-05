@@ -1,5 +1,9 @@
 import { allocateEntityId, deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
-import { isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
+import {
+  insertInitialWorkspaceMember,
+  insertInitialWorkspaceRegistry,
+} from '../workspace-sharing.js';
 import type { CoreDb } from './db.js';
 
 /** Raised when owner provisioning encounters retained removal rather than first-use absence. */
@@ -38,7 +42,11 @@ export function resolvePersonalWorkspaceIdInDb(
 }
 
 /** Reserves the original successor before physical publication, on the deciding Core connection. */
-export function reservePersonalWorkspaceInDb(core: CoreDb, userId: string): string {
+export function reservePersonalWorkspaceInDb(
+  core: CoreDb,
+  userId: string,
+  setPersonalWorkspaceId: (core: CoreDb, userId: string, workspaceId: string) => void
+): string {
   return core.sqlite
     .transaction(() => {
       if (!isCanonicalUserActive(core, userId))
@@ -59,9 +67,7 @@ export function reservePersonalWorkspaceInDb(core: CoreDb, userId: string): stri
         throw new Error('Personal Workspace requires active owner membership.');
       if (registry?.status === 'retired') {
         const successor = allocateEntityId('ws');
-        core.sqlite
-          .prepare('UPDATE users SET personal_workspace_id = ? WHERE id = ?')
-          .run(successor, userId);
+        setPersonalWorkspaceId(core, userId, successor);
         return successor;
       }
       if (registry && registry.status !== 'active')
@@ -119,38 +125,14 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       if (existing && existing.status !== 'active')
         throw new Error('Workspace owner requires an active registry.');
 
-      input.coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_registry (
-          workspace_id,
-          owner_user_id,
-          status,
-          revision,
-          created_at,
-          updated_at
-        )
-         VALUES (?, ?, 'active', 1, ?, ?)
-         ON CONFLICT(workspace_id) DO NOTHING`
-        )
-        .run(input.workspaceId, input.ownerUserId, now, now);
-
-      input.coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_members (
-          workspace_id,
-          user_id,
-          status,
-          invitation_id,
-          joined_at,
-          removed_at,
-          revision,
-          created_at,
-          updated_at
-        )
-         VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)
-         ON CONFLICT(workspace_id, user_id) DO NOTHING`
-        )
-        .run(input.workspaceId, input.ownerUserId, now, now, now);
+      insertInitialWorkspaceRegistry(input.coreDb, input.workspaceId, input.ownerUserId, now);
+      insertInitialWorkspaceMember(
+        input.coreDb,
+        input.workspaceId,
+        input.ownerUserId,
+        now,
+        'owner'
+      );
 
       const ownerMembership = input.coreDb.sqlite
         .prepare(

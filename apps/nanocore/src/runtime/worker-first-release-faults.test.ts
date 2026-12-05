@@ -97,6 +97,7 @@ import {
 import { bindCreateReceiptRecovery } from './nanohost-create-settlement.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import * as harnessRecords from './nanohost-harness.js';
@@ -172,6 +173,45 @@ afterEach(async () => {
 
 const NOW = '2026-10-05T00:00:00.000Z';
 const DIGEST = 'a'.repeat(64);
+const PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+const SUCCESSOR_PHYSICAL_EPOCH = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
+const W12_PHYSICAL_EPOCH = 'hepoch_019af584-0005-7abc-8123-456789abcdef';
+
+/** Forms the scoped physical stop proof that the S6 transport accepts for one polled Delete. */
+function exactDeleteResult(
+  command: {
+    readonly requestId: string;
+    readonly sandboxId: string;
+    readonly incarnationId: string;
+  },
+  physicalEpoch = PHYSICAL_EPOCH
+) {
+  return {
+    requestId: command.requestId,
+    state: 'deleted',
+    proofKind: 'exact',
+    incarnationId: command.incarnationId,
+    sandboxId: command.sandboxId,
+    originPhysicalEpoch: physicalEpoch,
+    observingPhysicalEpoch: physicalEpoch,
+  } as const;
+}
+
+/** Forms the fixture double's physical stop proof, including a successor Epoch observation when pinned. */
+function fixtureDeleteResult(request: NanoHostSessionEffectRequest) {
+  const command = {
+    requestId: request.requestId!,
+    sandboxId: String(request.input.sandboxId),
+    incarnationId: String(request.input.incarnationId),
+  };
+  const observation = request.stopObservation;
+  if (!observation) return exactDeleteResult(command);
+  return {
+    ...exactDeleteResult(command, observation.original.physicalEpoch),
+    proofKind: 'epoch-fenced',
+    observingPhysicalEpoch: observation.observer.physicalEpoch,
+  } as const;
+}
 
 /** Reuses the factory tests' fixed-effect double; native work and host effects are outside this crossing. */
 const faultStorageLayout = {
@@ -201,6 +241,11 @@ function operationDouble(
   return {
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
+      if (
+        request.cleanupCarriage &&
+        (request.kind === 'bridge.close' || request.kind === 'sandbox.delete')
+      )
+        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId! });
       effects.push(request);
       if (beforeEffect) await beforeEffect(request.kind, request);
       switch (request.kind) {
@@ -224,7 +269,7 @@ function operationDouble(
             storageLayout: faultStorageLayout,
           };
         case 'sandbox.create':
-          return stockCreateReceipt(request.input, DIGEST).consumer;
+          return stockCreateReceipt(request.input, PHYSICAL_EPOCH).consumer;
         case 'bridge.open':
           return { accepted: true, integrationReady: true, state: 'open' };
         case 'reference.import':
@@ -254,8 +299,10 @@ function operationDouble(
         }
         case 'bridge.close':
           return { state: 'closed', sandboxId: request.input.sandboxId };
-        case 'sandbox.delete':
-          return { state: 'deleted', sandboxId: request.input.sandboxId };
+        case 'sandbox.delete': {
+          const { requestId: _requestId, ...result } = fixtureDeleteResult(request);
+          return result;
+        }
         default:
           throw new Error(`Unexpected fault fixture effect: ${request.kind}`);
       }
@@ -623,7 +670,7 @@ async function faultFixture({
   };
   expect(
     await post('/api/nanohost/transport/session/readiness', {
-      physicalEpoch: DIGEST,
+      physicalEpoch: PHYSICAL_EPOCH,
       receiptStoreId: receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
     })
   ).toEqual({ status: 204, body: '' });
@@ -936,7 +983,7 @@ async function faultFixture({
       expect(readTarget().ready).toBe(false);
     },
     /** Replaces the physical connection; S3 witnesses pass the same Epoch for an `E3` reconnect. */
-    connectFreshEpoch: async (physicalEpoch = 'f'.repeat(64)) => {
+    connectFreshEpoch: async (physicalEpoch = 'hepoch_019af584-0003-7abc-8123-456789abcdef') => {
       if (!physical) throw new Error('Missing original Worker connection.');
       const closed = once(client, 'close');
       client.destroy();
@@ -2401,7 +2448,7 @@ describe('first-release worker faults (real Core crossings)', () => {
 
         // A physical receipt cannot replace the original Workspace handoff proof.
         await vi.advanceTimersByTimeAsync(1);
-        await f.connectFreshEpoch();
+        await f.connectFreshEpoch(PHYSICAL_EPOCH);
         const { workerBackendTeardownEvidenceId } = await import('./runtime-evidence.js');
         const { ControlNanoHostPreparationReleaseInputSchema } = await import(
           '../storage/core-journal-codecs.js'
@@ -2507,7 +2554,9 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(reopenRelease(originalRequest)).toEqual(committed);
         expect(readReceipt()).toEqual(receipt);
         expect(releaseCount()).toBe(1);
-        expect(f.effects.map((effect) => effect.kind)).not.toContain('sandbox.delete');
+        const deleteEffects = f.effects.filter((effect) => effect.kind === 'sandbox.delete');
+        expect(deleteEffects).toHaveLength(1);
+        expect(deleteEffects[0]?.stopObservation).toBeUndefined();
         expect(
           f.store.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
         ).toHaveLength(1);
@@ -3156,7 +3205,7 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
       environment_class, max_open_sessions, max_harnesses, max_active_turns,
       lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
       FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?`)
-        .run('c'.repeat(64), binding)
+        .run(SUCCESSOR_PHYSICAL_EPOCH, binding)
     );
     expect((await f.post(releaseRefusalPoll, mismatchedBuild, undefined, null)).status).toBe(409);
     for (const proof of [null, `${binding}, ${binding}`]) {
@@ -3427,7 +3476,7 @@ async function bootRefusalFixture() {
     targetId: 'refusal-boot-host',
     deploymentId: 'refusal-deployment',
     identityId: 'refusal-boot-host',
-    physicalEpoch: DIGEST,
+    physicalEpoch: PHYSICAL_EPOCH,
     connectionGeneration: 1,
   };
   await transitionTestNativeRuntimeTargetFields('allocate', coreDb, { ...target, observedAt: NOW });
@@ -3446,7 +3495,7 @@ async function bootRefusalFixture() {
       harnessCompatibilityKey: createHash('sha256').update(harness).digest('hex'),
       harnessInstanceId: `harness-${harness}`,
       imageDigest: `sha256:${DIGEST}`,
-      originPhysicalEpoch: DIGEST,
+      originPhysicalEpoch: PHYSICAL_EPOCH,
       runtimeTargetId: target.targetId,
       sandboxBindingRef: `sandbox-binding-${key}`,
       sandboxCompatibilityKey: DIGEST,
@@ -3745,7 +3794,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         harnessCompatibilityKey: DIGEST,
         harnessInstanceId: 'harness-refusal-successor',
         imageDigest: `sha256:${DIGEST}`,
-        originPhysicalEpoch: DIGEST,
+        originPhysicalEpoch: PHYSICAL_EPOCH,
         runtimeTargetId: targetId,
         sandboxBindingRef: successor,
         sandboxCompatibilityKey: DIGEST,
@@ -4651,7 +4700,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
 
     // The 409 ends the original Host epoch. Model the supervised fresh-empty epoch
     // after the provider has removed the old Sandbox, without inventing a Delete receipt.
-    await connectEpoch('c'.repeat(64), async () => {
+    await connectEpoch(SUCCESSOR_PHYSICAL_EPOCH, async () => {
       if (cut !== 'before Native FULL') return;
       await expect(
         nanoHostStorage.value.owner.recoverUndeliveredSuccessor(attempt, 'teardown')
@@ -5038,6 +5087,166 @@ it.each(undeliveredRecoveryCuts.slice(1))(
   60_000
 );
 
+it('S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold', async () => {
+  // Part 1: stock S3 Create wire fixture — empty poll 204, dropped reply lookup, stale generation 409,
+  // changed immutable input 409, consumption before ACK, and idempotent re-ACK after GC interruption.
+  const f = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+  });
+  try {
+    expect(await f.post(s3Paths.receiptsPoll, { schemaVersion: 1, retained: [] })).toEqual({
+      status: 204,
+      body: '',
+    });
+
+    const command = await s3PollCreate(f.post);
+    expect(command.requestId).toMatch(/^[0-9a-f]{64}$/);
+    const created = s3CreatedOutcome(command);
+
+    // Drop live reply and reconnect on G2 with the same Epoch and receipt store.
+    await f.connectFreshEpoch(PHYSICAL_EPOCH);
+    const drained = await s3DrainReceipts(f.post, [
+      { requestId: command.requestId, attemptId: command.leaseId },
+    ]);
+    expect(drained.queries).toContain(command.requestId);
+    expect(drained.ackRequestIds).not.toContain(command.requestId);
+
+    // Stale readiness generation is refused (409).
+    const validRecord = s3Record(command, s3Host(f, PHYSICAL_EPOCH), created.outcome);
+    const staleGen = await f.post(
+      s3Paths.receiptsReport,
+      s3Report(
+        {
+          storeInstanceId: S3_STORE_ID,
+          currentPhysicalEpoch: PHYSICAL_EPOCH,
+          lastReadinessGeneration: 1,
+        },
+        [{ requestId: command.requestId, status: 'settled', record: validRecord }]
+      )
+    );
+    expect(staleGen.status).toBe(409);
+
+    // Changed immutable input on receipts/report is refused (409) without re-issuing Create.
+    const forgedRecord = {
+      ...validRecord,
+      sandboxId: 'sbx_forged_s4p_w7',
+      outcome: { kind: 'created', outcomeDigest: 'f'.repeat(64) },
+    };
+    const forgedReport = await f.post(
+      s3Paths.receiptsReport,
+      s3Report(
+        {
+          storeInstanceId: S3_STORE_ID,
+          currentPhysicalEpoch: PHYSICAL_EPOCH,
+          lastReadinessGeneration: f.connectionGeneration(),
+        },
+        [{ requestId: command.requestId, status: 'settled', record: forgedRecord }]
+      )
+    );
+    expect(forgedReport.status).toBe(409);
+    await s3ExpectNoCreate(f.post);
+
+    // Valid settled report settles locally (204); ACK is withheld until Turn closeout completes.
+    expect(
+      await f.post(
+        s3Paths.receiptsReport,
+        s3Report(
+          {
+            storeInstanceId: S3_STORE_ID,
+            currentPhysicalEpoch: PHYSICAL_EPOCH,
+            lastReadinessGeneration: f.connectionGeneration(),
+          },
+          [{ requestId: command.requestId, status: 'settled', record: validRecord }]
+        )
+      )
+    ).toEqual({ status: 204, body: '' });
+    const beforeClose = await s3DrainReceipts(f.post, [
+      { requestId: command.requestId, attemptId: command.leaseId },
+    ]);
+    expect(beforeClose.ackRequestIds).not.toContain(command.requestId);
+
+    // After Turn closeout, zero duplicate sandbox.create commands were emitted.
+    await s3CompleteTurn(f);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+  } finally {
+    await s3Close(f);
+  }
+
+  // Part 2: consumption + closeout before ACK and idempotent re-ACK across GC interruption.
+  const fAck = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+  });
+  let coldAck: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  try {
+    const command = await s3PollCreate(fAck.post);
+    const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
+    // Before consumption and closeout, ACK is withheld.
+    expect((await s3DrainReceipts(fAck.post, retained)).ackRequestIds).not.toContain(
+      command.requestId
+    );
+    coldAck = await s3CompleteFailedCreate(fAck, command);
+    expect(
+      onNative(coldAck.db, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
+    ).toBe('cleaned');
+    expect((await s3DrainReceipts(coldAck.post, retained)).ackRequestIds).toEqual([
+      command.requestId,
+    ]);
+    // Lost ACK / interrupted GC: re-advertising Q repeats the exact ACK idempotently.
+    expect((await s3DrainReceipts(coldAck.post, retained)).ackRequestIds).toEqual([
+      command.requestId,
+    ]);
+  } finally {
+    await coldAck?.close();
+    await s3Close(fAck);
+  }
+
+  // Part 2: Option A repeated-Boot hold keeps pre-grant reservation fenced without releasing until S5.
+  const { f: heldFixture, releaseParked } = await s3StartAtPreGrantCut('C1b', onTestFinished);
+  let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
+  try {
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const storageRef = (
+      onNative(heldFixture.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT storage_ref AS storageRef FROM worker_storage_bindings LIMIT 1')
+          .get()
+      ) as { storageRef: string }
+    ).storageRef;
+    cold1 = await s3ColdCore(heldFixture);
+    await cold1.boot();
+    expect(await cold1.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+    await cold1.maintenance();
+    await cold1.maintenance();
+    await s3ExpectNoCreate(cold1.post);
+    const held = s3PeekDurable(cold1.db.dataRoot, attemptId, storageRef);
+    expect(held.attempt).toMatchObject({ phase: 'closing', disposition: 'accepted' });
+    expect(held.attempt.fenceRef).not.toBeNull();
+    expect(held.backendState).not.toBe('cleaned');
+    expect(held.volumeState).toBe('reserved');
+    expect(held.workspaceReleased).toBe(false);
+    await cold1.close();
+    cold1 = undefined;
+
+    cold2 = await s3ColdCore(heldFixture);
+    await cold2.boot();
+    expect(await cold2.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+    await cold2.maintenance();
+    await cold2.maintenance();
+    await s3ExpectNoCreate(cold2.post);
+    expect(s3PeekDurable(cold2.db.dataRoot, attemptId, storageRef)).toEqual(held);
+  } finally {
+    releaseParked();
+    await cold1?.close();
+    await cold2?.close();
+    await s3Close(heldFixture);
+  }
+}, 120_000);
+
 it('dispatches the same running Turn after exact release', async () => {
   const marker = Buffer.from('retained predecessor work');
   let mountMarkers: ((request: NanoHostSessionEffectRequest) => Buffer | undefined) | undefined;
@@ -5321,7 +5530,7 @@ const S3_STORE_ID = 'e'.repeat(64);
 /** A different store under the same enrolled Host identity (design W4 case b). */
 const S3_REPLACED_STORE_ID = 'd'.repeat(64);
 /** A successor physical Epoch after a Host restart (`E2 != E1`). */
-const S3_SUCCESSOR_EPOCH = 'c'.repeat(64);
+const S3_SUCCESSOR_EPOCH = 'hepoch_019af584-0004-7abc-8123-456789abcdef';
 const s3Paths = {
   createPoll: '/api/nanohost/transport/effects/sandbox.create',
   createResult: '/api/nanohost/transport/effects/sandbox.create/result',
@@ -5336,6 +5545,7 @@ type S3Post = (path: string, body: unknown) => Promise<{ status?: number; body: 
 /** The fields of a polled `sandbox.create` command that the Host peer needs. */
 interface S3CreateCommand {
   readonly requestId: string;
+  readonly backendSessionId: string;
   readonly sandboxId: string;
   readonly leaseId: string;
   readonly storage: {
@@ -5385,7 +5595,7 @@ async function s3WaitCreateQueued(effects: readonly NanoHostSessionEffectRequest
  * compact this encoding inside M8/M9; adapt only this projection, never a witness assertion.
  */
 function s3CreatedOutcome(command: S3CreateCommand) {
-  const receipt = stockCreateReceipt(command, DIGEST);
+  const receipt = stockCreateReceipt(command, PHYSICAL_EPOCH);
   return {
     live: { requestId: command.requestId, ...receipt.live },
     outcome: receipt.disposition,
@@ -5425,7 +5635,7 @@ async function s3CompleteFailedCreate(
   const cold = await s3ColdCore(f);
   try {
     await cold.boot();
-    expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+    expect(await cold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
     await cold.maintenanceRaw();
     expect(requireSchedulerExecutionAttempt(cold.db, command.leaseId).phase).toBe('closed');
     expect(cold.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('failed');
@@ -5665,7 +5875,7 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
       return { status: result.status };
     },
   };
-  const { identityId, deploymentId } = s3Host(f, DIGEST);
+  const { identityId, deploymentId } = s3Host(f, PHYSICAL_EPOCH);
   const target = { deploymentId, identityId, targetId: identityId };
   const app = new Hono<{ Variables: AuthVariables }>();
   registerNanoHostSessionEffectRoutes({ app, dispatch });
@@ -6274,6 +6484,60 @@ function s3S5Witness(
 }
 
 describe('S3 Create receipt witnesses: live wire delivery', () => {
+  s3Witness.each([false, true])(
+    'keeps a live Create deliverable when the Host polls receipts before enqueue (reconnect: %s)',
+    async (reconnect) => {
+      const preparing = Promise.withResolvers<string>();
+      const enqueue = Promise.withResolvers<void>();
+      const f = await faultFixture({
+        wireCreate: true,
+        receiptStoreId: S3_STORE_ID,
+        useLayoutDeploymentId: true,
+        async beforeEffect(operation, request) {
+          if (operation !== 'sandbox.create') return;
+          expect(request.requestId).toBeDefined();
+          preparing.resolve(request.requestId!);
+          await enqueue.promise;
+        },
+      });
+      try {
+        const requestId = await preparing.promise;
+        if (reconnect) await f.connectFreshEpoch(PHYSICAL_EPOCH);
+        const receiptPoll = await f.post(s3Paths.receiptsPoll, { schemaVersion: 1, retained: [] });
+        enqueue.resolve();
+        if (receiptPoll.status === 200) {
+          expect(JSON.parse(receiptPoll.body).queries).toEqual([requestId]);
+          expect(
+            await f.post(
+              s3Paths.receiptsReport,
+              s3Report(
+                {
+                  storeInstanceId: S3_STORE_ID,
+                  currentPhysicalEpoch: PHYSICAL_EPOCH,
+                  lastReadinessGeneration: f.connectionGeneration(),
+                },
+                [{ requestId, status: 'absent', record: null }]
+              )
+            )
+          ).toEqual({ status: 204, body: '' });
+        }
+        const command = await s3PollCreate(f.post);
+        expect(command.requestId).toBe(requestId);
+        expect(receiptPoll).toEqual({ status: 204, body: '' });
+        expect(await f.post(s3Paths.createResult, s3CreatedOutcome(command).live)).toEqual({
+          status: 204,
+          body: '',
+        });
+        await s3CompleteTurn(f);
+        await s3ExpectNoCreate(f.post);
+      } finally {
+        enqueue.resolve();
+        await s3Close(f);
+      }
+    },
+    60_000
+  );
+
   s3Witness(
     'does not recover an acknowledged Create while its live producer prepares Bridge Open',
     async () => {
@@ -6365,7 +6629,7 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
             await bridgeReceived.promise;
           }
           // `E3`: same Host process and Epoch, new authoritative connection.
-          await f.connectFreshEpoch(DIGEST);
+          await f.connectFreshEpoch(PHYSICAL_EPOCH);
           const drained = await s3DrainReceipts(f.post, [
             { requestId: command.requestId, attemptId: command.leaseId },
           ]);
@@ -6375,14 +6639,14 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
             const report = s3Report(
               {
                 storeInstanceId: S3_STORE_ID,
-                currentPhysicalEpoch: DIGEST,
+                currentPhysicalEpoch: PHYSICAL_EPOCH,
                 lastReadinessGeneration: f.connectionGeneration(),
               },
               [
                 {
                   requestId: command.requestId,
                   status: 'settled',
-                  record: s3Record(command, s3Host(f, DIGEST), created.outcome),
+                  record: s3Record(command, s3Host(f, PHYSICAL_EPOCH), created.outcome),
                 },
               ]
             );
@@ -6430,7 +6694,7 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
           const storageRef = (queued.input.storage as { storageRef: string }).storageRef;
           const readVolume = () =>
             onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }));
-          await f.connectFreshEpoch(DIGEST);
+          await f.connectFreshEpoch(PHYSICAL_EPOCH);
           const drained = await s3DrainReceipts(f.post, []);
           if (delivery === 'possibly delivered') {
             expect(drained.queries).toContain(queued.requestId);
@@ -6442,7 +6706,7 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
                 s3Report(
                   {
                     storeInstanceId: S3_STORE_ID,
-                    currentPhysicalEpoch: DIGEST,
+                    currentPhysicalEpoch: PHYSICAL_EPOCH,
                     lastReadinessGeneration: f.connectionGeneration(),
                   },
                   [{ requestId: queued.requestId, status: 'absent', record: null }]
@@ -6494,7 +6758,9 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
           const storageRef = (queued.input.storage as { storageRef: string }).storageRef;
           const readVolume = () =>
             onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }));
-          const currentEpoch = skew.startsWith('successor Epoch') ? S3_SUCCESSOR_EPOCH : DIGEST;
+          const currentEpoch = skew.startsWith('successor Epoch')
+            ? S3_SUCCESSOR_EPOCH
+            : PHYSICAL_EPOCH;
           await f.connectFreshEpoch(currentEpoch);
           const drained = await s3DrainReceipts(f.post, []);
           if (
@@ -6542,7 +6808,7 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
         expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).operationId).toBe(
           queued.requestId
         );
-        await f.connectFreshEpoch(DIGEST);
+        await f.connectFreshEpoch(PHYSICAL_EPOCH);
         const admission = requireSchedulerExecutionAttemptAdmissionContext(f.coreDb, attemptId);
         const authority = () =>
           currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true);
@@ -6586,14 +6852,14 @@ describe('S3 Create receipt witnesses: Core restart', () => {
       if (coreState === 'reopened') {
         cold = await s3ColdCore(f);
         await cold.boot();
-        expect((await cold.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await cold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
       } else {
-        await f.connectFreshEpoch(DIGEST);
+        await f.connectFreshEpoch(PHYSICAL_EPOCH);
       }
       const post = cold?.post ?? f.post;
       const pin = {
         storeInstanceId: S3_STORE_ID,
-        currentPhysicalEpoch: DIGEST,
+        currentPhysicalEpoch: PHYSICAL_EPOCH,
         lastReadinessGeneration: cold?.generation() ?? f.connectionGeneration(),
       };
       const retained = [{ requestId: q.requestId, attemptId: q.leaseId }];
@@ -6622,7 +6888,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         {
           requestId: q.requestId,
           status: 'settled',
-          record: s3Record(q, s3Host(f, DIGEST), failure.outcome),
+          record: s3Record(q, s3Host(f, PHYSICAL_EPOCH), failure.outcome),
         },
       ]);
       expect(await post(s3Paths.receiptsReport, report)).toEqual({ status: 204, body: '' });
@@ -6686,7 +6952,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           cold = await s3ColdCore(f);
           const core = cold;
           await core.boot();
-          expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect(await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
           // The Host holds no receipt for Q: it lost Q, or retired the key (closure 6) while Core
           // holds no consumption evidence for it.
           const drained = await s3DrainReceipts(core.post, []);
@@ -6696,7 +6965,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
             s3Report(
               {
                 storeInstanceId: S3_STORE_ID,
-                currentPhysicalEpoch: DIGEST,
+                currentPhysicalEpoch: PHYSICAL_EPOCH,
                 lastReadinessGeneration: core.generation(),
               },
               [{ requestId: queued.requestId, status: lookup, record: null }]
@@ -6745,7 +7014,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         const core = cold;
         await core.boot();
         // Design section 4: readiness is 409 when the attested store differs from the pinned one.
-        const refused = await core.connect(DIGEST, S3_REPLACED_STORE_ID);
+        const refused = await core.connect(PHYSICAL_EPOCH, S3_REPLACED_STORE_ID);
         expect(refused.status, refused.body).toBe(409);
         await core.maintenance();
         await core.maintenance();
@@ -6795,7 +7064,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
             onNative(core.db, (owner) => getWorkerBackendSession(owner, command.leaseId));
           await core.boot();
           // The Host settled `created` in the origin Epoch while Core was down, then reconnects.
-          const current = epoch === 'origin' ? DIGEST : S3_SUCCESSOR_EPOCH;
+          const current = epoch === 'origin' ? PHYSICAL_EPOCH : S3_SUCCESSOR_EPOCH;
           expect(await core.connect(current, S3_STORE_ID)).toEqual({ status: 204, body: '' });
           const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
           const drained = await s3DrainReceipts(core.post, retained);
@@ -6814,7 +7083,11 @@ describe('S3 Create receipt witnesses: Core restart', () => {
                   {
                     requestId: command.requestId,
                     status: 'settled',
-                    record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                    record: s3Record(
+                      command,
+                      s3Host(f, PHYSICAL_EPOCH),
+                      s3CreatedOutcome(command).outcome
+                    ),
                   },
                 ]
               )
@@ -6849,11 +7122,16 @@ describe('S3 Create receipt witnesses: Core restart', () => {
                 expect(deletion.sandboxId).toBe(command.sandboxId);
                 deletes += 1;
                 expect(
-                  await core.post(s3Paths.deleteResult, {
-                    requestId: deletion.requestId,
-                    sandboxId: deletion.sandboxId,
-                    state: 'deleted',
-                  })
+                  await core.post(
+                    s3Paths.deleteResult,
+                    exactDeleteResult({
+                      requestId: deletion.requestId,
+                      sandboxId: deletion.sandboxId,
+                      incarnationId: nanoHostIncarnationIdFromBackendSessionId(
+                        command.backendSessionId
+                      ),
+                    })
+                  )
                 ).toEqual({ status: 204, body: '' });
               } else {
                 expect(polled.status, polled.body).toBe(204);
@@ -6998,7 +7276,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           }
 
           await core.boot();
-          expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect(await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
           if (variant === 'positive') await core.maintenanceRaw();
           else await core.maintenance();
 
@@ -7056,7 +7337,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         cold = await s3ColdCore(f);
         const core = cold;
         await core.boot();
-        expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         expect((await s3DrainReceipts(core.post, [])).queries).toEqual([]);
         await core.maintenanceRaw();
 
@@ -7114,7 +7395,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         cold = await s3ColdCore(f);
         const core = cold;
         await core.boot();
-        expect(await core.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
         const initialDrain = await s3DrainReceipts(core.post, retained);
         expect(initialDrain.queries).not.toContain(command.requestId);
@@ -7147,11 +7428,16 @@ describe('S3 Create receipt witnesses: Core restart', () => {
             expect(deletion.sandboxId).toBe(command.sandboxId);
             deletes += 1;
             expect(
-              await core.post(s3Paths.deleteResult, {
-                requestId: deletion.requestId,
-                sandboxId: deletion.sandboxId,
-                state: 'deleted',
-              })
+              await core.post(
+                s3Paths.deleteResult,
+                exactDeleteResult({
+                  requestId: deletion.requestId,
+                  sandboxId: deletion.sandboxId,
+                  incarnationId: nanoHostIncarnationIdFromBackendSessionId(
+                    command.backendSessionId
+                  ),
+                })
+              )
             ).toEqual({ status: 204, body: '' });
           } else {
             await s3Sleep(20);
@@ -7459,7 +7745,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           );
         core = await s3ColdCore(f);
         await core.boot();
-        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
         expect(
           await s3RunMaintenanceToCut(
             core,
@@ -7475,7 +7761,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await core.close();
         core = await s3ColdCore(f);
         await core.boot();
-        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
         await core.maintenance();
         await core.boot();
         await core.maintenance();
@@ -7527,7 +7813,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           ).toBe(1);
         });
         await core.boot();
-        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
         expect(
           await s3RunMaintenanceToCut(
             core,
@@ -7542,7 +7828,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         await core.close();
         core = await s3ColdCore(f);
         await core.boot();
-        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
         await core.maintenance();
         await core.boot();
         await core.maintenance();
@@ -7615,7 +7901,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         expect(readBindingCount(f.coreDb)).toBe(0);
         core = await s3ColdCore(f);
         await core.boot();
-        expect((await core.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+        expect((await core.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
         await core.maintenance();
         await core.boot();
         await core.maintenance();
@@ -7661,7 +7947,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         // Cut 1: kill Core right after the O28 Volume release commits at G.
         cold1 = await s3ColdCore(f);
         await cold1.boot();
-        expect(await cold1.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await cold1.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         await s3RunMaintenanceToCut(
           cold1,
           (request) =>
@@ -7685,7 +7971,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         // Cut 2: kill Core right after the O35 failed-step commit, before O18 session retirement.
         cold2 = await s3ColdCore(f);
         await cold2.boot();
-        expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await cold2.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         await s3RunMaintenanceToCut(
           cold2,
           (request) => request.operation === 'journal' && request.input?.kind === 'settle',
@@ -7723,7 +8009,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           cold2 = undefined;
           cold3 = await s3ColdCore(f);
           await cold3.boot();
-          expect((await cold3.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+          expect((await cold3.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
           await cold3.maintenance();
           await cold3.maintenance();
           expect(requireSchedulerExecutionAttempt(cold3.db, attemptId).phase).toBe('closing');
@@ -7751,7 +8037,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         // Boot 3: repeated Boot + maintenance closes cleanly with one release total and G + 1 untouched.
         cold3 = await s3ColdCore(f);
         await cold3.boot();
-        expect(await cold3.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await cold3.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         await cold3.maintenance();
         await cold3.boot();
         await cold3.maintenance();
@@ -7810,7 +8096,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
 
           cold1 = await s3ColdCore(f);
           await cold1.boot();
-          expect(await cold1.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect(await cold1.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
           expect((await s3DrainReceipts(cold1.post, retained)).queries).toContain(
             command.requestId
           );
@@ -7820,14 +8109,18 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               s3Report(
                 {
                   storeInstanceId: S3_STORE_ID,
-                  currentPhysicalEpoch: DIGEST,
+                  currentPhysicalEpoch: PHYSICAL_EPOCH,
                   lastReadinessGeneration: cold1.generation(),
                 },
                 [
                   {
                     requestId: command.requestId,
                     status: 'settled',
-                    record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                    record: s3Record(
+                      command,
+                      s3Host(f, PHYSICAL_EPOCH),
+                      s3CreatedOutcome(command).outcome
+                    ),
                   },
                 ]
               )
@@ -7852,7 +8145,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
 
             cold2 = await s3ColdCore(f);
             await cold2.boot();
-            expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            expect(await cold2.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+              status: 204,
+              body: '',
+            });
             await cold2.maintenance();
             await cold2.maintenance();
 
@@ -7901,14 +8197,22 @@ describe('S3 Create receipt witnesses: Core restart', () => {
 
             cold2 = await s3ColdCore(f);
             await cold2.boot();
-            expect(await cold2.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            expect(await cold2.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+              status: 204,
+              body: '',
+            });
             // The Host sends an already executed non-Create result before the first effect poll.
             expect(
-              await cold2.post(s3Paths.deleteResult, {
-                requestId: deletion!.requestId,
-                sandboxId: deletion!.sandboxId,
-                state: 'deleted',
-              })
+              await cold2.post(
+                s3Paths.deleteResult,
+                exactDeleteResult({
+                  requestId: deletion!.requestId,
+                  sandboxId: deletion!.sandboxId,
+                  incarnationId: nanoHostIncarnationIdFromBackendSessionId(
+                    command.backendSessionId
+                  ),
+                })
+              )
             ).toEqual({ status: 204, body: '' });
             expect(await cold2.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
             if (deleteCut === 'after release before ACK') {
@@ -7928,7 +8232,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               cold2 = undefined;
               cold2 = await s3ColdCore(f);
               await cold2.boot();
-              expect((await cold2.connect(DIGEST, S3_STORE_ID)).status).toBe(204);
+              expect((await cold2.connect(PHYSICAL_EPOCH, S3_STORE_ID)).status).toBe(204);
               await cold2.maintenance();
               await cold2.maintenance();
               expect(
@@ -8020,7 +8324,11 @@ describe('S3 Create receipt witnesses: Core restart', () => {
                 {
                   requestId: command.requestId,
                   status: 'settled',
-                  record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                  record: s3Record(
+                    command,
+                    s3Host(f, PHYSICAL_EPOCH),
+                    s3CreatedOutcome(command).outcome
+                  ),
                 },
               ]
             )
@@ -8159,7 +8467,11 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               {
                 requestId: command.requestId,
                 status: 'settled',
-                record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                record: s3Record(
+                  command,
+                  s3Host(f, PHYSICAL_EPOCH),
+                  s3CreatedOutcome(command).outcome
+                ),
               },
             ]
           )
@@ -8277,7 +8589,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
         const failedRecord = s3Record(
           command,
-          s3Host(f, DIGEST),
+          s3Host(f, PHYSICAL_EPOCH),
           s3FailureOutcome('not_touched').outcome
         );
         const driveOnce = async (core: Awaited<ReturnType<typeof s3ColdCore>>) => {
@@ -8288,7 +8600,7 @@ describe('S3 Create receipt witnesses: Core restart', () => {
               s3Report(
                 {
                   storeInstanceId: S3_STORE_ID,
-                  currentPhysicalEpoch: DIGEST,
+                  currentPhysicalEpoch: PHYSICAL_EPOCH,
                   lastReadinessGeneration: core.generation(),
                 },
                 [{ requestId: command.requestId, status: 'settled', record: failedRecord }]
@@ -8312,7 +8624,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           // Cut BEFORE the next commit boundary.
           activeCold = await s3ColdCore(f);
           await activeCold.boot();
-          expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect(await activeCold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
           await s3RunActionToCut(() => driveOnce(activeCold!), { mode: 'before-first-write' });
           expect(reached(s3PeekDurable(activeCold.db.dataRoot, command.leaseId, storageRef))).toBe(
             false
@@ -8323,7 +8638,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
           // Cut right AFTER the commit boundary (before the JS caller receives the worker ACK).
           activeCold = await s3ColdCore(f);
           await activeCold.boot();
-          expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+          expect(await activeCold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+            status: 204,
+            body: '',
+          });
           await s3RunActionToCut(() => driveOnce(activeCold!), {
             mode: 'after-predicate',
             predicate: () =>
@@ -8349,7 +8667,10 @@ describe('S3 Create receipt witnesses: Core restart', () => {
         // Competing maintenance runs after restart preserve one consumption and G + 1 untouched.
         activeCold = await s3ColdCore(f);
         await activeCold.boot();
-        expect(await activeCold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await activeCold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+          status: 204,
+          body: '',
+        });
         await Promise.all([activeCold.maintenance(), activeCold.maintenance()]);
 
         const createStep = await s3ReadCreateStep(activeCold.db.dataRoot);
@@ -8558,7 +8879,11 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
                 {
                   requestId: command.requestId,
                   status: 'settled',
-                  record: s3Record(command, s3Host(f, DIGEST), s3CreatedOutcome(command).outcome),
+                  record: s3Record(
+                    command,
+                    s3Host(f, PHYSICAL_EPOCH),
+                    s3CreatedOutcome(command).outcome
+                  ),
                 },
               ]
             )
@@ -8780,7 +9105,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         renameSync(workspaceRoot, heldRoot);
         moved = true;
         cold = await s3ColdCore(f);
-        expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+        expect(await cold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({ status: 204, body: '' });
         const unavailablePoll = await cold.post(s3Paths.receiptsPoll, {
           schemaVersion: 1,
           retained,
@@ -8823,13 +9148,13 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         ).toEqual({ status: 204, body: '' });
         await expect(f.running).rejects.toThrow();
 
-        await f.connectFreshEpoch(DIGEST);
+        await f.connectFreshEpoch(PHYSICAL_EPOCH);
         const report = await f.post(
           s3Paths.receiptsReport,
           s3Report(
             {
               storeInstanceId: S3_STORE_ID,
-              currentPhysicalEpoch: DIGEST,
+              currentPhysicalEpoch: PHYSICAL_EPOCH,
               lastReadinessGeneration: f.connectionGeneration(),
             },
             [{ requestId: command.requestId, status: 'retired', record: null }]
@@ -9005,13 +9330,16 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
               'closure7'
             );
             expect(laterReservation.attachmentGeneration).toBe(attachmentGeneration + 1);
-            expect(await cold.connect(DIGEST, S3_STORE_ID)).toEqual({ status: 204, body: '' });
+            expect(await cold.connect(PHYSICAL_EPOCH, S3_STORE_ID)).toEqual({
+              status: 204,
+              body: '',
+            });
             const replay = await cold.post(
               s3Paths.receiptsReport,
               s3Report(
                 {
                   storeInstanceId: S3_STORE_ID,
-                  currentPhysicalEpoch: DIGEST,
+                  currentPhysicalEpoch: PHYSICAL_EPOCH,
                   lastReadinessGeneration: cold.generation(),
                 },
                 [
@@ -9020,7 +9348,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
                     status: 'settled',
                     record: s3Record(
                       command,
-                      s3Host(f, DIGEST),
+                      s3Host(f, PHYSICAL_EPOCH),
                       s3FailureOutcome('detached_available', mismatchedStorage).outcome
                     ),
                   },
@@ -9032,7 +9360,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
               onNative(cold.db, (owner) => getWorkerStorageBinding(owner, { storageRef }))
             ).toEqual(laterReservation);
           } else {
-            await f.connectFreshEpoch(DIGEST);
+            await f.connectFreshEpoch(PHYSICAL_EPOCH);
             const drained = await s3DrainReceipts(f.post, [
               { requestId: command.requestId, attemptId: command.leaseId },
             ]);
@@ -9043,7 +9371,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
                 s3Report(
                   {
                     storeInstanceId: S3_STORE_ID,
-                    currentPhysicalEpoch: DIGEST,
+                    currentPhysicalEpoch: PHYSICAL_EPOCH,
                     lastReadinessGeneration: f.connectionGeneration(),
                   },
                   [
@@ -9052,7 +9380,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
                       status: 'settled',
                       record: s3Record(
                         command,
-                        s3Host(f, DIGEST),
+                        s3Host(f, PHYSICAL_EPOCH),
                         s3FailureOutcome('detached_available', candidateStorage).outcome
                       ),
                     },
@@ -9088,7 +9416,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
     let unanswered: S3CreateCommand | undefined;
     let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
     try {
-      const w12Epoch = '1'.repeat(64);
+      const w12Epoch = W12_PHYSICAL_EPOCH;
       unanswered = await s3PollCreate(f.post);
       cold = await s3ColdCore(f);
       await cold.boot();
@@ -9122,7 +9450,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
       let unanswered: S3CreateCommand | undefined;
       let cold: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
       try {
-        const w12Epoch = '1'.repeat(64);
+        const w12Epoch = W12_PHYSICAL_EPOCH;
         unanswered = await s3PollCreate(f.post);
         cold = await s3ColdCore(f);
         await cold.boot();

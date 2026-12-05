@@ -207,3 +207,152 @@ it('holds the exact no-Turn epoch census across immutable staging and opens only
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchanged while preserving whole-Epoch containment fence', async () => {
+  const { getVaultGrant } = await import('./vault-native-codecs.js');
+  const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w7-vault-grant-'));
+  const db = openCoreDb(root);
+  try {
+    applyMigrations(db);
+    const referenceId = allocateEntityId('vault');
+    const grantA = allocateEntityId('grant');
+    const grantB = allocateEntityId('grant');
+    const sessionA = allocateEntityId('as');
+    const sessionB = allocateEntityId('as');
+    db.sqlite.transaction(() => {
+      applyControlVault(db, {
+        kind: 'reference-create',
+        record: {
+          referenceId,
+          ownerScope: 'server',
+          displayName: 'W7 isolated grant reference',
+          secretKind: 'api-token',
+          backendKind: 'encrypted-file',
+        },
+      });
+      applyControlVault(db, {
+        kind: 'grant-create',
+        record: {
+          grantId: grantA,
+          vaultReferenceId: referenceId,
+          ownerScope: 'server',
+          lifetime: 'agent-session',
+          targetAgentId: 'agent_codex_host',
+          targetAgentSessionId: sessionA,
+          targetCapabilityId: null,
+          allowedInjectionPaths: ['runtime-env'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          now: '2026-10-20T00:00:00.000Z',
+        },
+      });
+      applyControlVault(db, {
+        kind: 'grant-create',
+        record: {
+          grantId: grantB,
+          vaultReferenceId: referenceId,
+          ownerScope: 'server',
+          lifetime: 'agent-session',
+          targetAgentId: 'agent_codex_host',
+          targetAgentSessionId: sessionB,
+          targetCapabilityId: null,
+          allowedInjectionPaths: ['runtime-env'],
+          expiresAt: '2099-01-01T00:00:00.000Z',
+          now: '2026-10-20T00:00:00.000Z',
+        },
+      });
+    })();
+
+    const grantBBefore = getVaultGrant(db, grantB);
+    expect(grantBBefore).toMatchObject({ grantId: grantB, status: 'active' });
+
+    // Revoke grant A only: grant B stays bit-for-bit active and unchanged.
+    db.sqlite.transaction(() => {
+      applyControlVault(db, {
+        kind: 'grant-revoke',
+        record: {
+          grantId: grantA,
+          now: '2026-10-20T00:01:00.000Z',
+        },
+      });
+    })();
+    expect(getVaultGrant(db, grantA)).toMatchObject({ grantId: grantA, status: 'revoked' });
+    expect(getVaultGrant(db, grantB)).toEqual(grantBBefore);
+
+    // Whole-Epoch containment fence still covers delegated writers of that physical Epoch while leaving a disjoint Epoch free.
+    const placementOld = {
+      deploymentId: readDataRootLayoutMarker(root).deploymentId,
+      runtimeTargetId: 'target-w7',
+      physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
+      generation: '1',
+    };
+    const placementNew = {
+      ...placementOld,
+      physicalEpoch: 'hepoch_019af584-dddd-7abc-8123-456789abcdef',
+      generation: '2',
+    };
+    const refOld = allocateEntityId('vault');
+    const refNew = allocateEntityId('vault');
+    db.sqlite.transaction(() => {
+      for (const id of [refOld, refNew]) {
+        applyControlVault(db, {
+          kind: 'reference-create',
+          record: {
+            referenceId: id,
+            ownerScope: 'server',
+            displayName: `W7 ref ${id}`,
+            secretKind: 'provider-api-key',
+            backendKind: 'encrypted-file',
+          },
+        });
+      }
+      applyControlVault(db, {
+        kind: 'reference-writer',
+        record: {
+          action: 'delegate',
+          referenceId: refOld,
+          receiptId: 'holder-old-epoch',
+          expectedVersion: 1,
+          expectedGeneration: 0,
+          placement: placementOld,
+        },
+      });
+      applyControlVault(db, {
+        kind: 'reference-writer',
+        record: {
+          action: 'delegate',
+          referenceId: refNew,
+          receiptId: 'holder-new-epoch',
+          expectedVersion: 1,
+          expectedGeneration: 0,
+          placement: placementNew,
+        },
+      });
+    })();
+    const reserved = db.sqlite.transaction(() =>
+      reserveVaultEpochFenceInDb(db, placementOld, true, () => true)
+    )();
+    expect(reserved.state).toBe('settled');
+    if (reserved.state !== 'settled') throw new Error('Expected settled Epoch fence reservation.');
+    const fenced = db.sqlite.transaction(() =>
+      fenceNanoHostEpochInDb(db, reserved.receipt, true, (original) =>
+        isDeepStrictEqual(original, reserved.receipt)
+      )
+    )();
+    expect(fenced).toMatchObject({
+      state: 'settled',
+      receipt: { result: { fencedHolderReceiptIds: ['holder-old-epoch'] } },
+    });
+    expect(vaultCredentialWriterOf(requireVaultReference(db, refOld))).toMatchObject({
+      state: 'fenced',
+      holder: 'holder-old-epoch',
+    });
+    expect(vaultCredentialWriterOf(requireVaultReference(db, refNew))).toMatchObject({
+      state: 'pending',
+      holder: 'holder-new-epoch',
+    });
+    expect(getVaultGrant(db, grantB)).toEqual(grantBBefore);
+  } finally {
+    db.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

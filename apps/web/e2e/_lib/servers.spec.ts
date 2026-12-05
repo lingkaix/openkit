@@ -23,11 +23,11 @@ import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './capture-fence.js';
-import { readFixtureNanoHost } from './demo-data.js';
+import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
 import { startIsolatedWebStack } from './servers.js';
 
-const SYNTHETIC_LOCAL_EPOCH = 'a'.repeat(64);
-const SYNTHETIC_RESTARTED_EPOCH = '2'.padStart(64, '0');
+const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
+const SYNTHETIC_RESTARTED_EPOCH = syntheticSchedulerEpoch(2);
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.

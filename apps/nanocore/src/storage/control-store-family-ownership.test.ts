@@ -8,8 +8,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { type CommandRequestRecord, commandRequestKey } from '../lib/store.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { readCommandRequestRecordsFromSqlite } from './command-request-records.js';
-import { applyControlAdmission, pruneControlAdmissionReceipts } from './control-store-admission.js';
+import {
+  pruneControlAdmissionReceipts,
+  readCommandRequestRecordsFromSqlite,
+} from './command-request-records.js';
+import { applyControlAdmission } from './control-store-admission.js';
 import { type ControlAdmission, ControlAdmissionSchema } from './control-store-admission-codecs.js';
 import {
   type ControlProductOwner,

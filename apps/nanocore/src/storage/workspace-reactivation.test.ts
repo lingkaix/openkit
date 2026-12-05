@@ -1093,4 +1093,45 @@ try {
     },
     120_000
   );
+
+  it('S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture', async () => {
+    const f = await fixture();
+    const wsPath = workspaceDbPath(f.dataRoot, workspaceId);
+    const original = snapshot(f);
+
+    // 1. Stale expectedRevision refuses without clearing movedOut or recording workspace.reactivate Audit.
+    await expect(
+      reactivateWorkspace({ ...f.input, expectedRevision: f.input.expectedRevision - 1 })
+    ).rejects.toMatchObject({ code: 'request-conflict' });
+    expect(snapshot(f)).toEqual(original);
+
+    // 2. Stale/mismatched movedOut.manifestDigest under the same backupId and revision must also refuse.
+    const tamper = new Database(wsPath, { fileMustExist: true });
+    try {
+      const currentRow = tamper
+        .prepare('SELECT record_json FROM control_workspaces WHERE id = ?')
+        .get(workspaceId) as { record_json: string };
+      const parsed = JSON.parse(currentRow.record_json) as {
+        movedOut: { backupId: string; manifestDigest: string };
+      };
+      const forgedDigest =
+        parsed.movedOut.manifestDigest === `sha256:${'f'.repeat(64)}`
+          ? `sha256:${'e'.repeat(64)}`
+          : `sha256:${'f'.repeat(64)}`;
+      tamper.prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          ...parsed,
+          movedOut: { ...parsed.movedOut, manifestDigest: forgedDigest },
+        }),
+        workspaceId
+      );
+    } finally {
+      tamper.close();
+    }
+    const forgedSnapshot = snapshot(f);
+    await expect(reactivateWorkspace(f.input)).rejects.toThrow();
+    const afterForged = snapshot(f);
+    expect(afterForged.workspace).toEqual(forgedSnapshot.workspace);
+    expect(afterForged.audit).toEqual(forgedSnapshot.audit);
+  }, 120_000);
 });

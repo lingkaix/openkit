@@ -169,6 +169,7 @@ interface EffectCommand {
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
+  incarnationId: string;
   sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
   mode: 'baseline' | 'capture';
@@ -320,7 +321,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     });
     h2 = resources.h2 = firstPeer.h2;
     ({ build: workerReleaseIdentity } = await publicOperation<{ build: unknown }>(
@@ -335,7 +336,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const firstTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       workspaceId,
       threadId,
       requestId: smokeRequestId,
@@ -352,7 +353,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const siblingTurn = await runPublicWorkerMcpTurn({
       app,
       h2,
-      physicalEpoch: 'a'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
       ...sibling,
       requestId: randomUUID(),
       callFile,
@@ -388,7 +389,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondPeer = await connectWorkerPeer({
       port: nanoHostPort,
       secret: nanoHostSecret,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       async pollDuringAdmission() {
         await waitForHeldWorkerAcknowledgement(fixtureRoot, 'restart-admit');
         const [samples, credentials, enrollment, diagnostics] = await Promise.all([
@@ -424,13 +425,18 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     const secondTurn = await runPublicWorkerMcpTurn({
       app: { baseUrl: harness.baseUrl, administratorToken },
       h2,
-      physicalEpoch: 'b'.repeat(64),
+      physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
       workspaceId,
       threadId,
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
+      startupPredecessor: {
+        sandboxId: siblingTurn.sandboxId,
+        incarnationId: siblingTurn.incarnationId,
+        physicalEpoch: siblingTurn.physicalEpoch,
+      },
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, secondTurn.turnId);
@@ -578,6 +584,7 @@ async function runPublicWorkerMcpTurn(input: {
   };
   priorArtifact?: { artifactId: string; turnId: string };
   retiringSandboxId?: string;
+  startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
 }) {
   const { app, h2, workspaceId, threadId, requestId, callFile, expectedMcpCalls, setMcpServerPid } =
@@ -621,8 +628,33 @@ async function runPublicWorkerMcpTurn(input: {
         requestId: command.requestId,
         sandboxId: command.sandboxId,
         state,
+        ...(operation === 'sandbox.delete'
+          ? {
+              proofKind: 'exact',
+              incarnationId: command.incarnationId,
+              originPhysicalEpoch: input.physicalEpoch,
+              observingPhysicalEpoch: input.physicalEpoch,
+            }
+          : {}),
       });
     }
+  }
+  if (input.startupPredecessor) {
+    const { command, response } = await waitForEffect(h2, 'sandbox.delete', () => taskFailure);
+    const original = input.startupPredecessor;
+    assert.equal(header(response, 'x-openkit-origin-physical-epoch'), original.physicalEpoch);
+    assert.equal(command.sandboxId, original.sandboxId);
+    assert.equal(command.incarnationId, original.incarnationId);
+    assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
+    await settleJsonEffect(h2, 'sandbox.delete', {
+      requestId: command.requestId,
+      sandboxId: original.sandboxId,
+      incarnationId: original.incarnationId,
+      state: 'deleted',
+      proofKind: 'epoch-fenced',
+      originPhysicalEpoch: original.physicalEpoch,
+      observingPhysicalEpoch: input.physicalEpoch,
+    });
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
   assert.equal(image.command.imageReference, smokeImageDigest);
@@ -648,6 +680,7 @@ async function runPublicWorkerMcpTurn(input: {
   });
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
   const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
+  const incarnationId = requireString(sandbox.command.incarnationId, 'Sandbox incarnation');
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
     ...stockCreateReceipt({ ...sandbox.command }, input.physicalEpoch).live,
@@ -1110,7 +1143,13 @@ async function runPublicWorkerMcpTurn(input: {
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
   assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
   assert.ok(importCount >= 1);
-  return { turnId: task.turn.id, sandboxId, artifactId };
+  return {
+    turnId: task.turn.id,
+    sandboxId,
+    incarnationId,
+    physicalEpoch: input.physicalEpoch,
+    artifactId,
+  };
 }
 
 const inferencePrompt = { role: 'user', content: 'Call echo, then answer with its result.' };
@@ -1781,7 +1820,8 @@ async function waitForEffect(
   while (Date.now() < deadline) {
     throwIfFailed(failure());
     const response = await pollEffect(client, operation);
-    if (response.status === 200) return { command: parseJson(response, `${operation} command`) };
+    if (response.status === 200)
+      return { command: parseJson(response, `${operation} command`), response };
     assert.equal(response.status, 204, responseFailure(`${operation} poll`, response));
     await sleep(10);
   }

@@ -104,6 +104,45 @@ async fn ready_peer(
     }
 }
 
+/// A runtime-only Epoch is still prior custody under the startup barrier.
+#[tokio::test]
+async fn inv_1049_rebuild_disposes_runtime_only_epoch_roots() {
+    for expired in [false, true] {
+        let root = FixtureRoot::new();
+        let state = root.0.join("state");
+        let run = root.0.join("run");
+        let marker = root.0.join("fence-started");
+        let prior = run.join("epoch-runtime-only");
+        let preserved = run.join("unrelated");
+        fs::create_dir_all(&prior).unwrap();
+        fs::create_dir(&preserved).unwrap();
+        fs::write(prior.join("runtime-proof"), b"prior runtime evidence").unwrap();
+        let now = SystemTime::now();
+        let started = now - Duration::from_secs(301);
+        if expired {
+            epoch_evidence::record_fence_started_at(&marker, started).unwrap();
+        }
+        let reports = root.0.join("reports");
+        let mut evidence = EpochEvidenceWriter::new(reports.clone()).unwrap();
+
+        crate::prepare_epoch_rebuild(&state, &run, &marker, &mut evidence, now).unwrap();
+
+        assert!(!prior.exists(), "runtime-only predecessor remained live");
+        assert!(preserved.is_dir());
+        assert_eq!(fs::read_dir(&reports).unwrap().count(), 1);
+        if expired {
+            let stamp = started.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let retained = root
+                .0
+                .join("run-recovery")
+                .join(format!("rebuild-{stamp}"))
+                .join("epoch-runtime-only")
+                .join("runtime-proof");
+            assert_eq!(fs::read(retained).unwrap(), b"prior runtime evidence");
+        }
+    }
+}
+
 /// An expired cross-process interval preserves both roots and evidence, then admits a fresh Epoch.
 #[tokio::test]
 async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness() {
@@ -141,7 +180,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
             .expect("expired interval must permit a new process attempt");
     assert_eq!(fence_started, Some(now));
     assert_eq!(
-        epoch_evidence::observe_recovery_at(&state, &marker)
+        epoch_evidence::observe_recovery_at(&state, &run, &marker)
             .unwrap()
             .fence_started,
         Some(now)
@@ -204,12 +243,13 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     let physical_epoch = coordinator.physical_epoch().to_owned();
     let host = crate::run_sessions_fixture(inputs, coordinator, fence_started, deadline);
     tokio::pin!(host);
-    let (socket, _) = tokio::select! {
-        result = &mut host => panic!("Host ended before admission: {}", result.unwrap_err()),
-        socket = listener.accept() => socket.unwrap(),
-    };
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let peer = tokio::spawn(ready_peer(socket, ready_tx));
+    // Drive Core's accept outside the Host future's task. A blocking provider health check
+    // must not delay the fixture's accept wakeup until the Host startup deadline.
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        ready_peer(socket, ready_tx).await;
+    });
     let ready = tokio::select! {
         result = &mut host => panic!("Host ended before readiness: {}", result.unwrap_err()),
         ready = tokio::time::timeout(Duration::from_secs(5), ready_rx) => ready.unwrap().unwrap(),
@@ -454,3 +494,6 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     );
     assert!(!run.exists());
 }
+
+#[path = "s6_incarnation_witness_tests.rs"]
+mod s6_incarnation_witness_tests;

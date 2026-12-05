@@ -52,6 +52,8 @@ Publish a canonical AgentSession before a native Turn names its id. Await depend
 
 Its CA-as-leaf mode reproduces a server certificate that Rustls rejects although some other TLS clients accept it. A bounded pipe query observes HTTP requests, Token presentation and durable target absence after certificate rejection. These observations remain fixture-local and supply no runtime authority.
 
+`s6-core-producer-peer.ts` uses the production App for server bootstrap, NanoHost enrollment, Workspace and Thread creation, and Task start. Enrollment writes to the disposable root's normal credential slots. The Rust caller uses those slots and observes the original Create through the native HTTPS connection. The peer waits on the fixture pipe before admitting that unchanged Create to dispatch.
+
 Run the tests that consume the changed fixture and the NanoCore package test suite.
 
 See [NanoCore README](../../README.md) for the package test model.

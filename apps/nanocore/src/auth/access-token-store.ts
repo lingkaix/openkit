@@ -19,9 +19,9 @@ import {
   type OpenKitAccessTokenScope,
   type OpenKitAccessTokenStatus,
 } from './access-token.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import { observeRunBoundAccessTokenInDb } from './run-bound-access-token-native.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
 
 /** Stable server_settings key prefix for one user's default server-admin token id. */
 const DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX = 'auth.default_server_admin_token.';
@@ -850,4 +850,19 @@ export function requireCurrentDeploymentAdmin(
     return { tokenId: token.tokenId, userId: actor.userId };
   }
   throw new DeploymentAdminRequiredError();
+}
+
+/** Revokes the disabled user's usable Tokens inside the original Core lifecycle transaction. */
+export function revokeUserAccessTokensInDb(
+  coreDb: CoreDb,
+  userId: string,
+  disabledAt: string
+): void {
+  coreDb.sqlite
+    .prepare(
+      `UPDATE openkit_access_tokens
+       SET status = 'revoked', revoked_at = ?
+       WHERE owner_user_id = ? AND status IN ('active', 'rotated')`
+    )
+    .run(disabledAt, userId);
 }

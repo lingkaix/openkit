@@ -484,7 +484,7 @@ fn provider_admission_keeps_raw_refusal_and_uses_private_reference_carriage() {
         .split_once("    const imported = await this.effect(")
         .unwrap();
     assert!(metadata.contains("const providerBinding = WorkerProviderEffectIntentSchema.parse({"));
-    assert!(carriage.contains("'reference.import',\n      {\n        entryKind: 'file',\n        executable: false,\n        slot: 'runtime-credential',"));
+    assert!(carriage.contains("'reference.import',\n      {\n        incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,\n        attachmentGeneration:\n          session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,\n        entryKind: 'file',\n        executable: false,\n        slot: 'runtime-credential',"));
     assert!(carriage.contains(
         "relativePath: credentialBindingAddress(binding.declarationId, planId, receiptId),"
     ));

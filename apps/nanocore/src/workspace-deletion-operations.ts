@@ -20,6 +20,7 @@ import {
 import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
 import { listServerAuditEvents } from './audit-events.js';
+import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import type { Actor } from './auth/identity.js';
 import {
   evaluateProductAuthorization,
@@ -27,7 +28,6 @@ import {
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
 } from './auth/operation-authorizer.js';
-import { isCanonicalUserActive } from './auth/user-lifecycle.js';
 import { isScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
@@ -496,12 +496,8 @@ async function recoverOriginalDeletedWorkspace(
       // A resumed census can leave WAL readers. Reuse the native close boundary before the byte seal.
       const binding = bindWorkspaceRecoveryReadmissionNativeOwner(core, completed, freeze);
       const client = getControlStoreWorkerClient();
-      await client.open(binding.binding.command, binding);
-      try {
-        currentAuthority();
-      } finally {
-        await client.close(binding.binding.command.database, binding);
-      }
+      currentAuthority();
+      await client.closeWorkspaceForRecovery(binding);
       currentAuthority();
     }
     return project(
@@ -901,24 +897,27 @@ async function advanceWorkspaceDeletion(input: {
     }
     if (sourceExists) {
       requireWorkspaceRootIdentity(source, input.workspaceId);
-      const native = bindWorkspaceDeletionNativeOwner(input.coreDb, request, input.freezeOwner!);
       const client = getControlStoreWorkerClient();
-      await client.open(native.binding.command, native);
-      await client.close(native.binding.command.database, native);
-      if (
-        !getControlStoreWorkerClient().ownsWorkspaceFreeze(
-          input.dataRoot,
-          input.workspaceId,
-          input.freezeOwner!
-        ) ||
-        !hasWorkspaceDeletionRetryAuthority(input.coreDb, input.actor, input.workspaceId, {
-          dataRoot: input.dataRoot,
-          requestId: request.requestId,
-        })
-      )
-        throw recoveryRequired();
-      requireDeletingRegistry(input.coreDb, request);
-      requireWorkerStorageAbsence(input, request);
+      const assertCurrent = () => {
+        if (
+          !client.ownsWorkspaceFreeze(input.dataRoot, input.workspaceId, input.freezeOwner!) ||
+          !hasWorkspaceDeletionRetryAuthority(input.coreDb, input.actor, input.workspaceId, {
+            dataRoot: input.dataRoot,
+            requestId: request.requestId,
+          })
+        )
+          throw recoveryRequired();
+        requireDeletingRegistry(input.coreDb, request);
+        requireWorkerStorageAbsence(input, request);
+      };
+      const native = bindWorkspaceDeletionNativeOwner(
+        input.coreDb,
+        request,
+        input.freezeOwner!,
+        assertCurrent
+      );
+      await client.closeWorkspaceForRecovery(native);
+      assertCurrent();
       mkdirPrivate(dirname(target));
       closeWorkspaceProductReadHandles(source);
       renameSync(source, target);

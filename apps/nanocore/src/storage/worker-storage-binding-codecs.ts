@@ -1,3 +1,4 @@
+import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 const identity = z.string().min(1);
@@ -103,10 +104,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
     .object({
       ...exact,
       kind: z.literal('activate'),
-      createOriginPhysicalEpoch: z
-        .string()
-        .regex(/^[0-9a-f]{64}$/)
-        .optional(),
+      createOriginPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
       sandboxBindingRef: identity,
       targets: z.array(target),
     })
@@ -116,10 +114,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...exact,
       kind: z.literal('release'),
       cleanupProved: z.boolean(),
-      createOriginPhysicalEpoch: z
-        .string()
-        .regex(/^[0-9a-f]{64}$/)
-        .optional(),
+      createOriginPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
       initializedTargets: z.array(target).optional(),
       sandboxBindingRef: z.string().nullable().optional(),
     })

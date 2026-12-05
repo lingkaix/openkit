@@ -11,6 +11,7 @@ import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bin
 import {
   acceptWorkspaceBaseline,
   authorizeWorkspaceBaselineInitialization,
+  continueUnacceptedWorkspaceBaselineIdentity,
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
@@ -100,15 +101,5 @@ function continueUnfinishedBaseline(
     hold.attachmentGeneration !== identity.attachmentGeneration
   )
     return;
-  db.sqlite
-    .prepare(`UPDATE workspace_snapshot_cursors SET baseline_identity_json=?
-    WHERE workspace_id=? AND storage_ref=? AND work_slot=?
-      AND accepted_base_json IS NULL AND head_json IS NULL AND baseline_identity_json=?`)
-    .run(
-      JSON.stringify(identity),
-      db.workspaceId,
-      identity.storageRef,
-      identity.workSlot,
-      entry.original
-    );
+  continueUnacceptedWorkspaceBaselineIdentity(db, identity, entry.original);
 }

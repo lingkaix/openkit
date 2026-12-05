@@ -6,6 +6,7 @@
 
 mod credential_carrier;
 mod credential_slots;
+mod docker_ingress;
 mod environment_provider;
 mod epoch_coordinator;
 #[cfg(not(test))]
@@ -17,10 +18,11 @@ mod image_store;
 mod image_store_cli;
 mod live_inspection;
 mod nanocore_session;
-#[allow(dead_code)] // Staged until the desired-set owner supplies admitted incarnation rows.
+#[allow(dead_code)] // Inventory and stop adapters await their qualified producer.
 mod openshell_address;
 mod openshell_client;
 mod openshell_policy;
+mod sandbox_stop;
 // Static #604 Slice 4 is activated; delegated refresh remains dormant.
 #[allow(dead_code)]
 mod openshell_provider;
@@ -37,6 +39,7 @@ mod openshell_release;
 mod persistent_volume;
 mod receipt_store;
 mod resource_summary;
+mod runtime_identity;
 mod sandbox_bridge;
 mod start_barrier;
 mod telemetry;
@@ -77,10 +80,14 @@ use sandbox_bridge::{
     RetainedExportResult,
 };
 
+/// The original attachment could not be selected. No resident received the body.
+const REFERENCE_IMPORT_BINDING_REFUSED: &str = "reference.import attachment binding refused";
+
 /// Identifies an import failure whose local owner permits typed settlement.
 fn is_definite_import_failure(command: &PolledEffectCommand, error: &str) -> bool {
     command.kind == RuntimeEffectKind::ImportReference
         && (command.admission_failure.is_some()
+            || error == REFERENCE_IMPORT_BINDING_REFUSED
             || error == epoch_coordinator::REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE)
 }
 
@@ -181,10 +188,12 @@ fn parse_nanohost_session_inputs(
     })
 }
 
-/// One completed effect retained until its matching result is acknowledged.
+/// One effect execution observation; completed replies stay until acknowledged.
 enum ExecutedEffectResult {
     /// Compact Create evidence, committed by the session before reply.
     Create(CreateOutcome),
+    /// An unproved Stop ended the Epoch before any result could be made.
+    StopEpochFault(EpochFault),
     /// Existing bounded JSON result, including the exact optional-export absence fact.
     Json(serde_json::Value),
     /// Complete verified raw export tuple eligible for exact successor resend.
@@ -497,6 +506,16 @@ fn execute_create_command(
     };
     let parsed = (|| {
         let sandbox_id = required("sandboxId")?;
+        let incarnation_id = required("incarnationId")?;
+        if openshell_address::sandbox_name(incarnation_id).as_deref() != Ok(sandbox_id)
+            || openshell_address::incarnation_from_backend_binding(
+                required("backendSessionId")?,
+                required("packageSnapshotId")?,
+            ) != Some(incarnation_id)
+            || command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch())
+        {
+            return Err("sandbox Create scope invalid");
+        }
         let image_digest = required("imageDigest")?;
         let request = LifecycleEffectRequest::new(
             &command.request_id,
@@ -505,7 +524,6 @@ fn execute_create_command(
             LifecycleEffectKind::CreateSandbox,
         );
         let spec = SandboxSpec {
-            name: Some(sandbox_id.to_owned()),
             image: Some(image_digest.to_owned()),
             labels: HashMap::new(),
             environment: parse_sandbox_environment(input.get("environment"))?,
@@ -522,6 +540,7 @@ fn execute_create_command(
         }
         Ok((
             sandbox_id,
+            incarnation_id,
             image_digest,
             request,
             spec,
@@ -530,18 +549,26 @@ fn execute_create_command(
             storage,
         ))
     })();
-    let Ok((sandbox_id, image_digest, request, spec, credentials, policy, storage)) = parsed else {
+    let Ok((sandbox_id, incarnation_id, image_digest, request, spec, credentials, policy, storage)) =
+        parsed
+    else {
         return Ok(create_failure(StorageEvidence::NotTouched, None));
     };
-    if !coordinator.has_no_current_sandbox() {
-        return Err("sandbox Create availability unproved");
+    if coordinator
+        .reserve_incarnation(incarnation_id, &request, &storage)
+        .is_err()
+    {
+        return Ok(create_failure(StorageEvidence::NotTouched, None));
     }
     let mut mounts = match coordinator.prepare_storage(sandbox_id, image_digest, &storage) {
         Ok(mounts) => mounts,
         Err("persistent storage seed cleanup uncertain") => {
             return Err("persistent storage seed cleanup uncertain");
         }
-        Err(_) => return Ok(inspect_create_failure(coordinator, &storage)),
+        Err(_) => {
+            coordinator.retire_unmaterialized_incarnation(&request);
+            return Ok(inspect_create_failure(coordinator, &storage));
+        }
     };
     if coordinator
         .prepare_credentials(sandbox_id, image_digest, credentials, &mut mounts)
@@ -553,16 +580,13 @@ fn execute_create_command(
         {
             return Ok(create_failure(StorageEvidence::Unusable, None));
         }
+        coordinator.retire_unmaterialized_incarnation(&request);
         return Ok(inspect_create_failure(coordinator, &storage));
     }
-    match coordinator.execute_lifecycle_effect(&request, Some(spec), Some(policy), mounts, None) {
-        Ok(_) => {}
-        Err(environment_provider::LifecycleEffectError::CreateCleanupProved) => {
-            return Ok(inspect_create_failure(coordinator, &storage));
-        }
-        Err(environment_provider::LifecycleEffectError::Epoch(_)) => {
-            return Err("lifecycle effect failed");
-        }
+    if let epoch_coordinator::ReservedCreate::Rejected =
+        coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?
+    {
+        return Ok(inspect_create_failure(coordinator, &storage));
     }
     let inspection =
         coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
@@ -583,6 +607,8 @@ fn execute_create_command(
     })
 }
 
+type EffectExecution = Result<ExecutedEffectResult, &'static str>;
+
 /// Calls the one existing local owner selected by a fixed effect path.
 ///
 /// # Errors
@@ -592,7 +618,7 @@ fn execute_create_command(
 fn execute_effect_command(
     coordinator: &mut EpochCoordinator,
     command: &mut PolledEffectCommand,
-) -> Result<ExecutedEffectResult, &'static str> {
+) -> EffectExecution {
     let mut observation = telemetry::Observation::start(
         if matches!(
             command.kind,
@@ -628,13 +654,66 @@ fn execute_effect_command(
             let outcome = execute_create_command(coordinator, command)?;
             Ok(ExecutedEffectResult::Create(outcome))
         }
-        RuntimeEffectKind::DeleteSandbox | RuntimeEffectKind::CloseBridge => {
-            let sandbox_id = string("sandboxId")?;
-            let kind = if command.kind == RuntimeEffectKind::DeleteSandbox {
-                LifecycleEffectKind::DeleteSandbox
+        RuntimeEffectKind::DeleteSandbox => {
+            let incarnation = string("incarnationId")?;
+            let name = string("sandboxId")?;
+            let origin = command
+                .origin_physical_epoch
+                .as_deref()
+                .ok_or("Sandbox stop origin unavailable")?;
+            let backend = openshell_address::incarnation_from_backend_binding(
+                string("backendSessionId")?,
+                string("packageSnapshotId")?,
+            );
+            let result = if backend != Some(incarnation) {
+                serde_json::json!({"failureCode": "effect_failed"})
             } else {
-                LifecycleEffectKind::CloseBridge
+                match coordinator.stop_incarnation(incarnation, origin, name) {
+                    Ok(proof) if proof.state == "deleted" => {
+                        let mut result = serde_json::json!({
+                            "state": "deleted",
+                            "proofKind": "exact",
+                            "sandboxId": name,
+                            "incarnationId": incarnation,
+                            "originPhysicalEpoch": origin,
+                            "observingPhysicalEpoch": coordinator.physical_epoch(),
+                        });
+                        if let Some(summary) = proof.resource_summary {
+                            result["resourceSummary"] = summary;
+                        }
+                        result
+                    }
+                    Ok(_) => serde_json::json!({"state": "stop-pending"}),
+                    Err(epoch_coordinator::StopIncarnationError::Refused) => {
+                        serde_json::json!({"failureCode": "effect_failed"})
+                    }
+                    Err(epoch_coordinator::StopIncarnationError::Epoch(fault)) => {
+                        return Ok(ExecutedEffectResult::StopEpochFault(fault));
+                    }
+                }
             };
+            Ok(ExecutedEffectResult::Json(result))
+        }
+        RuntimeEffectKind::CloseBridge => {
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
+            let sandbox_id = string("sandboxId")?;
+            if !coordinator.has_live_bridge()
+                || openshell_address::incarnation_from_backend_binding(
+                    string("backendSessionId")?,
+                    string("packageSnapshotId")?,
+                ) != Some(incarnation_id)
+                || !coordinator
+                    .prove_incarnation(incarnation_id, Some(generation))
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
+            {
+                return Ok(ExecutedEffectResult::Json(
+                    serde_json::json!({"failureCode": "effect_failed"}),
+                ));
+            }
+            let kind = LifecycleEffectKind::CloseBridge;
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 string("leaseId")?,
@@ -653,10 +732,26 @@ fn execute_effect_command(
         RuntimeEffectKind::OpenBridge => {
             let sandbox_integration_binding_ref =
                 string("sandboxIntegrationBindingRef")?.to_string();
-            let sandbox_id = coordinator
-                .current_sandbox_name()
-                .map_err(|_| "bridge.open has no current Sandbox")?
-                .to_string();
+            let incarnation_id = string("incarnationId")?;
+            let generation = command.input["attachmentGeneration"]
+                .as_u64()
+                .unwrap_or_default();
+            let reference = coordinator
+                .can_start_incarnation_bridge()
+                .then(|| {
+                    coordinator
+                        .prove_incarnation(incarnation_id, Some(generation))
+                        .ok()
+                })
+                .flatten();
+            let Some(sandbox) = reference else {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({
+                    "accepted": false,
+                    "integrationReady": false,
+                    "state": "binding-conflict",
+                })));
+            };
+            let sandbox_id = sandbox.name.clone();
             let request = LifecycleEffectRequest::new(
                 &command.request_id,
                 &sandbox_integration_binding_ref,
@@ -807,10 +902,24 @@ fn execute_effect_command(
             if !live && max_byte_length != FILE_EFFECT_MAX_BYTES {
                 return Err("file.export terminal maximum invalid");
             }
+            let sandbox_id = string("sandboxId")?;
+            let incarnation = openshell_address::incarnation_from_backend_binding(
+                string("backendSessionId")?,
+                string("packageSnapshotId")?,
+            );
+            if !incarnation.is_some_and(|id| {
+                coordinator
+                    .prove_incarnation(id, None)
+                    .is_ok_and(|sandbox| sandbox.name == sandbox_id)
+            }) {
+                return Ok(ExecutedEffectResult::Json(serde_json::json!({
+                    "state": "refused", "reasonCode": "binding_conflict",
+                })));
+            }
             let request = FileEffectRequest {
                 artifact_submission: live,
                 request_id: command.request_id.clone(),
-                sandbox_id: string("sandboxId")?.to_string(),
+                sandbox_id: sandbox_id.to_owned(),
                 slot: string("slot")?.to_string(),
                 relative_path: PathBuf::from(string("relativePath")?),
                 sha256: String::new(),
@@ -845,9 +954,17 @@ fn execute_effect_command(
                 .file_data
                 .as_ref()
                 .ok_or("reference.import raw body missing")?;
+            let sandbox = coordinator
+                .prove_incarnation(
+                    &file_data.incarnation_id,
+                    Some(file_data.attachment_generation),
+                )
+                .map_err(|_| REFERENCE_IMPORT_BINDING_REFUSED)?
+                .clone();
             if let Some(metadata) = command.input.get("providerBinding") {
                 Ok(ExecutedEffectResult::Json(
                     coordinator.import_static_provider(
+                        &sandbox,
                         &command.request_id,
                         &file_data.relative_path,
                         &file_data.entry,
@@ -856,6 +973,7 @@ fn execute_effect_command(
                 ))
             } else {
                 let carriage = coordinator.import_reference(
+                    &sandbox,
                     &command.request_id,
                     &file_data.slot,
                     &file_data.relative_path,
@@ -915,6 +1033,45 @@ fn execute_effect_command(
     result
 }
 
+/// Answers an original-target question on a successor after the outside startup barrier.
+fn observe_prior_epoch_stop(
+    coordinator: &EpochCoordinator,
+    receipt_store: &ReceiptStore,
+    command: &PolledEffectCommand,
+) -> ExecutedEffectResult {
+    let scoped = || {
+        let name = command.input["sandboxId"].as_str()?;
+        let origin = command.origin_physical_epoch.as_deref()?;
+        let incarnation = command.input["incarnationId"].as_str()?;
+        (openshell_address::sandbox_name(incarnation).as_deref() == Ok(name)
+            && openshell_address::incarnation_from_backend_binding(
+                command.input["backendSessionId"].as_str()?,
+                command.input["packageSnapshotId"].as_str()?,
+            ) == Some(incarnation)
+            && origin != coordinator.physical_epoch())
+        .then_some((origin, incarnation, name))
+    };
+    let Some((origin, incarnation, name)) = scoped() else {
+        return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
+    };
+    // Historical Delete carries its own request ID. Only the immediate predecessor
+    // has physical proof without a correlation to the original Create request.
+    if !coordinator.can_observe_predecessor_absence()
+        || receipt_store::required_id(&command.input, "leaseId").is_err()
+        || !matches!(receipt_store.is_immediate_predecessor(origin), Ok(true))
+    {
+        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
+    }
+    ExecutedEffectResult::Json(serde_json::json!({
+        "state": "deleted",
+        "proofKind": "epoch-fenced",
+        "sandboxId": name,
+        "incarnationId": incarnation,
+        "originPhysicalEpoch": origin,
+        "observingPhysicalEpoch": coordinator.physical_epoch(),
+    }))
+}
+
 /// Applies the existing reconnect retention rule to the actual pending-result slot.
 fn clear_pending_after_failure(
     pending: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
@@ -941,7 +1098,9 @@ fn prepare_epoch_rebuild(
     evidence: &mut EpochEvidenceWriter,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
-    let recovery = epoch_evidence::observe_recovery_at(state_root, marker)
+    sandbox_stop::require_prior_mounts_absent(state_root)?;
+    sandbox_stop::require_prior_mounts_absent(run_root)?;
+    let recovery = epoch_evidence::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
@@ -951,7 +1110,7 @@ fn prepare_epoch_rebuild(
     let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
     let prior_epochs = if expired {
-        Some(recovery.prior_epoch_names.join(","))
+        Some(recovery.prior_epoch_names())
     } else {
         recovery.absent_prior_epochs.clone()
     };
@@ -1123,6 +1282,119 @@ fn attach_member_failure(failure: OuterSessionFailure, fault: EpochFault) -> Out
             failure.with_member_failure(member_failure)
         }
         _ => failure,
+    }
+}
+
+/// Closes Stop result carriage on a terminal Epoch fault, not a Stop result.
+fn stop_epoch_result_failure(fault: EpochFault) -> OuterSessionFailure {
+    attach_member_failure(
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Result,
+            OuterSessionOperation::DeleteSandbox,
+            None,
+            "nanohost epoch member failed",
+        ),
+        fault,
+    )
+}
+
+/// Identifies a finished physical proof eligible for submission across an Epoch fault.
+fn is_proved_stop_result(command: &PolledEffectCommand, result: &ExecutedEffectResult) -> bool {
+    command.kind == RuntimeEffectKind::DeleteSandbox
+        && matches!(result, ExecutedEffectResult::Json(body) if body["state"] == "deleted"
+            && matches!(body["proofKind"].as_str(), Some("exact" | "epoch-fenced")))
+}
+
+/// Stages a proved Stop in the existing result slot before checking member liveness.
+///
+/// A terminal Stop with no reply still ends carriage. Other effects retain the
+/// Harness export-before-fence checkpoint before result publication.
+fn stage_stop_or_check_liveness(
+    command: PolledEffectCommand,
+    executed: EffectExecution,
+    pending_result: &mut Option<(PolledEffectCommand, ExecutedEffectResult)>,
+    check_member_liveness: impl FnOnce() -> Result<(), EpochFault>,
+) -> Result<Option<(PolledEffectCommand, EffectExecution)>, OuterSessionFailure> {
+    let executed = match executed {
+        Ok(ExecutedEffectResult::StopEpochFault(fault)) => {
+            return Err(stop_epoch_result_failure(fault));
+        }
+        Ok(result) if is_proved_stop_result(&command, &result) => {
+            *pending_result = Some((command, result));
+            return Ok(None);
+        }
+        other => other,
+    };
+    check_member_liveness().map_err(|fault| {
+        let reason = if matches!(fault, EpochFault::CreateOutcomeUncertain(_)) {
+            executed
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or("nanohost epoch member failed")
+        } else {
+            "nanohost epoch member failed"
+        };
+        attach_member_failure(
+            OuterSessionFailure::terminal(
+                OuterSessionStage::Execute,
+                OuterSessionOperation::from(command.kind),
+                None,
+                reason,
+            ),
+            fault,
+        )
+    })?;
+    Ok(Some((command, executed)))
+}
+
+/// Drains the same accepted Stop reply before it handles an observed Epoch fault.
+///
+/// An unresponsive peer must not delay the terminal fence indefinitely. A failed or
+/// unacknowledged delivery does not reopen admission or make another Stop result.
+async fn submit_stop_before_fault(
+    submit: impl Future<Output = Result<(), OuterSessionFailure>>,
+    epoch_fault: impl Future<Output = EpochFault>,
+) -> Result<(), OuterSessionFailure> {
+    const STOP_RESULT_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+    tokio::pin!(submit);
+    tokio::select! {
+        biased;
+        fault = epoch_fault => {
+            match tokio::time::timeout(STOP_RESULT_DRAIN_LIMIT, submit).await {
+                Ok(Ok(())) => {}
+                Ok(Err(failure)) => eprintln!("nanohost Stop result before Epoch fault: {failure}"),
+                Err(_) => eprintln!("nanohost Stop result not acknowledged before Epoch fault"),
+            }
+            Err(stop_epoch_result_failure(fault))
+        }
+        result = &mut submit => result,
+    }
+}
+
+/// Admits one attempt to submit an unproved Stop only while the Epoch is live.
+async fn submit_live_stop(
+    submit: impl Future<Output = Result<(), OuterSessionFailure>>,
+    signal: &epoch_coordinator::MemberFailureSignal,
+    epoch_fault: impl Future<Output = EpochFault>,
+) -> Result<(), OuterSessionFailure> {
+    let submit_if_admitted = async {
+        // The observation under the fence publisher's gate admits this attempt.
+        // Release the gate before polling the transport future.
+        if signal.observed_failed() {
+            return None;
+        }
+        Some(submit.await)
+    };
+    tokio::pin!(epoch_fault);
+    tokio::select! {
+        biased;
+        () = signal.cancelled() => Err(stop_epoch_result_failure(epoch_fault.await)),
+        fault = &mut epoch_fault => Err(stop_epoch_result_failure(fault)),
+        submitted = submit_if_admitted => match submitted {
+            Some(result) if !signal.is_failed() => result,
+            _ => Err(stop_epoch_result_failure(epoch_fault.await)),
+        },
     }
 }
 
@@ -1379,11 +1651,14 @@ async fn run_sessions(
                     loop {
                         if let Some((command, result)) = pending_result.as_ref() {
                             let operation = OuterSessionOperation::from(command.kind);
-                            let submission = tokio::select! {
-                                submitted = async {
+                            let submission = {
+                                let submit = async {
                                     match result {
                                         ExecutedEffectResult::Create(_) => {
                                             unreachable!("Create outcomes are delivered from the receipt store")
+                                        }
+                                        ExecutedEffectResult::StopEpochFault(_) => {
+                                            unreachable!("a terminal Stop has no result to submit")
                                         }
                                         ExecutedEffectResult::Json(result) => {
                                             nanocore_session::submit_effect_result(
@@ -1410,17 +1685,31 @@ async fn run_sessions(
                                             ).await
                                         }
                                     }
-                                } => submitted,
-                                fault = coordinator.wait() => {
-                                    return Err(attach_member_failure(
-                                        OuterSessionFailure::terminal(
-                                            OuterSessionStage::Result,
-                                            operation,
-                                            None,
-                                            "nanohost epoch member failed",
-                                        ),
-                                        fault,
-                                    ));
+                                };
+                                if is_proved_stop_result(command, result) {
+                                    submit_stop_before_fault(submit, coordinator.wait()).await
+                                } else if command.kind == RuntimeEffectKind::DeleteSandbox {
+                                    // Keep the nested transport future off the session stack.
+                                    Box::pin(submit_live_stop(
+                                        submit,
+                                        &coordinator.member_failure_signal(),
+                                        coordinator.wait(),
+                                    )).await
+                                } else {
+                                    tokio::select! {
+                                        submitted = submit => submitted,
+                                        fault = coordinator.wait() => {
+                                            return Err(attach_member_failure(
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Result,
+                                                    operation,
+                                                    None,
+                                                    "nanohost epoch member failed",
+                                                ),
+                                                fault,
+                                            ));
+                                        }
+                                    }
                                 }
                             };
                             if let Err(failure) = submission {
@@ -1478,29 +1767,6 @@ async fn run_sessions(
                         poll_receipts = cursor == nanocore_session::EFFECT_OPERATION_COUNT;
                         let command = match polled_command {
                             Ok(command) => command,
-                            Err(failure)
-                                if matches!(
-                                    failure.reason(),
-                                    "bridge.open command delivery unknown"
-                                        | "static Harness bridge command invalid"
-                                ) =>
-                            {
-                                if coordinator.discard_unknown_bridge_command().is_err() {
-                                    return Err(OuterSessionFailure::terminal(
-                                        OuterSessionStage::Poll,
-                                        OuterSessionOperation::OpenBridge,
-                                        None,
-                                        "bridge.open command cleanup uncertain",
-                                    ));
-                                }
-                                return Err(OuterSessionFailure::terminal(
-                                    OuterSessionStage::Poll,
-                                    OuterSessionOperation::OpenBridge,
-                                    None,
-                                    failure.reason(),
-                                )
-                                .with_reconnect_after(Some(generation)));
-                            }
                             Err(failure) => {
                                 return Err(failure.with_reconnect_after(Some(generation)));
                             }
@@ -1540,21 +1806,22 @@ async fn run_sessions(
                                 Some(CreateAdmission::Replay(ref outcome)) => {
                                     Ok(ExecutedEffectResult::Create(outcome.clone()))
                                 }
+                                _ if command.kind == RuntimeEffectKind::DeleteSandbox
+                                    && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
+                                {
+                                    Ok(observe_prior_epoch_stop(coordinator, receipt_store, &command))
+                                }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };
-                            // A synchronous effect must not publish success while Harness
-                            // completion is still crossing the export-before-fence barrier.
-                            if let Err(fault) = coordinator.check_member_liveness() {
-                                return Err(attach_member_failure(
-                                    OuterSessionFailure::terminal(
-                                        OuterSessionStage::Execute,
-                                        OuterSessionOperation::from(command.kind),
-                                        None,
-                                        "nanohost epoch member failed",
-                                    ),
-                                    fault,
-                                ));
-                            }
+                            let Some((mut command, executed)) = stage_stop_or_check_liveness(
+                                command,
+                                executed,
+                                pending_result,
+                                || coordinator.check_member_liveness(),
+                            ).map_err(|failure| failure.with_reconnect_after(Some(generation)))?
+                            else {
+                                continue;
+                            };
                             let result = match executed {
                                 Ok(ExecutedEffectResult::Create(outcome)) => {
                                     if matches!(create_admission, Some(CreateAdmission::First)) {
@@ -1586,22 +1853,6 @@ async fn run_sessions(
                                     continue;
                                 }
                                 Ok(result) => result,
-                                Err("static Harness bridge command invalid") => {
-                                    if coordinator.discard_unknown_bridge_command().is_err() {
-                                        return Err(OuterSessionFailure::terminal(
-                                            OuterSessionStage::Execute,
-                                            OuterSessionOperation::OpenBridge,
-                                            None,
-                                            "bridge.open command cleanup uncertain",
-                                        ));
-                                    }
-                                    return Err(OuterSessionFailure::terminal(
-                                        OuterSessionStage::Execute,
-                                        OuterSessionOperation::OpenBridge,
-                                        None,
-                                        "bridge.open command delivery unknown",
-                                    ));
-                                }
                                 Err(_error)
                                     if is_definite_import_failure(&command, _error)
                                         || matches!(
@@ -1932,6 +2183,122 @@ mod tests {
     use crate::epoch_coordinator::{RuntimeBackend, configured_backend};
     use crate::nanocore_session::{OuterSessionFailure, OuterSessionOperation, OuterSessionStage};
 
+    #[tokio::test]
+    async fn stop_result_submission_finishes_when_the_epoch_fault_is_ready_first() {
+        let mut submitted = false;
+        let failure = super::submit_stop_before_fault(
+            async {
+                // The reply is accepted locally but its send has not completed.
+                tokio::task::yield_now().await;
+                submitted = true;
+                Ok(())
+            },
+            std::future::ready(crate::epoch_coordinator::EpochFault::DeleteOutcomeUncertain),
+        )
+        .await
+        .expect_err("the fault remains terminal after the reply is submitted");
+        assert!(submitted);
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=result operation=sandbox.delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_checkpoint_stages_scoped_reply_before_handling_member_fault() {
+        use crate::epoch_coordinator::{EpochFault, RuntimeEffectKind};
+        use std::cell::Cell;
+
+        let epoch = "hepoch_019af584-8888-7abc-8abc-aabbccddeeff";
+        let request_id = "ab".repeat(32);
+        let proof = serde_json::json!({
+            "state": "deleted",
+            "proofKind": "exact",
+            "sandboxId": "nh-keplbp5c6sa3ohuf",
+            "incarnationId": "sbxi_019af584-1234-7abc-8abc-aabbccddeeff",
+            "originPhysicalEpoch": epoch,
+            "observingPhysicalEpoch": epoch,
+        });
+        let command = || super::PolledEffectCommand {
+            kind: RuntimeEffectKind::DeleteSandbox,
+            request_id: request_id.clone(),
+            origin_physical_epoch: Some(epoch.into()),
+            input: serde_json::Value::Null,
+            file_data: None,
+            admission_failure: None,
+            trace_context: opentelemetry::Context::new(),
+        };
+        // Execution has returned its proof. The member fault is ready but no reply is stored yet.
+        let fault = Cell::new(Some(EpochFault::MemberExited(None)));
+        let mut pending = None;
+        let continuing = super::stage_stop_or_check_liveness(
+            command(),
+            Ok(super::ExecutedEffectResult::Json(proof.clone())),
+            &mut pending,
+            || Err(fault.take().expect("pending member fault")),
+        )
+        .expect("stage the existing reply without taking the fault");
+        assert!(continuing.is_none());
+        let (queued_command, super::ExecutedEffectResult::Json(queued_proof)) = pending
+            .take()
+            .expect("completed Stop staged in result slot")
+        else {
+            panic!("staged Stop must have a wire result");
+        };
+        let mut submitted = None;
+        let failure = super::submit_stop_before_fault(
+            async {
+                tokio::task::yield_now().await;
+                submitted = Some((queued_command.request_id, queued_proof));
+                Ok(())
+            },
+            std::future::ready(fault.take().expect("fault was not consumed at staging")),
+        )
+        .await
+        .expect_err("member fault remains terminal after submission");
+        assert_eq!(submitted, Some((request_id.clone(), proof)));
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=result operation=sandbox.delete")
+        );
+
+        // Without a reply, the same checkpoint still reports the member fault.
+        fault.set(Some(EpochFault::MemberExited(None)));
+        let Err(failure) = super::stage_stop_or_check_liveness(
+            command(),
+            Err("no Stop result"),
+            &mut pending,
+            || Err(fault.take().expect("pending member fault")),
+        ) else {
+            panic!("a Stop without a reply must propagate the member fault");
+        };
+        assert!(
+            failure
+                .to_string()
+                .contains("stage=execute operation=sandbox.delete")
+        );
+        assert!(pending.is_none());
+        assert!(fault.take().is_none());
+
+        for unproved in [
+            serde_json::json!({"state": "stop-pending"}),
+            serde_json::json!({"failureCode": "effect_failed"}),
+        ] {
+            let Err(failure) = super::stage_stop_or_check_liveness(
+                command(),
+                Ok(super::ExecutedEffectResult::Json(unproved)),
+                &mut pending,
+                || Err(EpochFault::DeleteOutcomeUncertain),
+            ) else {
+                panic!("An unproved Stop must propagate the Epoch fault before staging");
+            };
+            assert!(failure.to_string().contains("operation=sandbox.delete"));
+            assert!(pending.is_none());
+        }
+    }
+
     /// Only proved cleanup or pre-helper refusal can settle an import as effect-local failure.
     #[test]
     fn import_failure_settlement_requires_definite_local_proof() {
@@ -2091,7 +2458,11 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     use crate::epoch_coordinator::{EpochCoordinator, EpochFault};
-                    use crate::openshell_client::tests::create_gateway_fixture;
+                    use crate::openshell_client::tests::create_gateway_fixture_for;
+
+                    const INCARNATION: &str = "sbxi_00000000-0000-7000-8000-000000000001";
+                    const SANDBOX: &str = "nh-asjzlhxwhcrey2dr";
+                    const EPOCH: &str = "hepoch_019af584-0000-7abc-8123-456789abcdef";
                     use std::task::Poll;
                     use tokio::net::TcpListener;
 
@@ -2132,8 +2503,11 @@ mod tests {
                             &root,
                             &format!("http://{}", listener.local_addr().unwrap()),
                         );
-                        let (client, gateway) = create_gateway_fixture(case).await;
-                        let (mut coordinator, worktree) = EpochCoordinator::collection_fixture(&root);
+                        let (client, gateway) =
+                            create_gateway_fixture_for(case, SANDBOX, Some((INCARNATION, EPOCH))).await;
+                        let (mut coordinator, worktree) =
+                            EpochCoordinator::collection_fixture_for(&root, SANDBOX);
+                        let docker_reads = coordinator.fixture_empty_stop_daemon(&root);
                         let layout = crate::persistent_volume::tests::stored_layout();
                         let storage = coordinator.inspect_storage("storage-one", 1);
                         coordinator.fixture_storage_layout = Some(layout.clone());
@@ -2231,7 +2605,8 @@ mod tests {
                                         .find(|entry| entry["kind"] == "sandbox.create")
                                         .unwrap()["command"]
                                         .clone();
-                                    command["sandboxId"] = serde_json::json!("sandbox-one");
+                                    assert_eq!(command["sandboxId"], SANDBOX);
+                                    assert_eq!(command["incarnationId"], INCARNATION);
                                     command["storage"] = serde_json::json!({"storageRef": "storage-one",
                                         "scopeDigest": storage["scopeDigest"], "attachmentGeneration": 1,
                                         "layoutDigest": layout.layout_digest(),
@@ -2252,7 +2627,7 @@ mod tests {
                                 };
                                 let response = http::Response::builder()
                                     .status(if payload.is_some() { 200 } else { 204 })
-                                    .header("x-openkit-origin-physical-epoch", "a".repeat(64))
+                                    .header("x-openkit-origin-physical-epoch", EPOCH)
                                     .header(
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                                         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
@@ -2345,7 +2720,7 @@ mod tests {
                                 .collect();
                             assert_eq!(reports.len(), 1);
                             assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
-                            assert_eq!(reports[0]["fields"]["sandbox"], "sandbox-one");
+                            assert_eq!(reports[0]["fields"]["sandbox"], SANDBOX);
                             assert_eq!(reports[0]["fields"]["attempt"], *observed_key.lock().unwrap());
                             assert_eq!(
                                 reports[0]["fields"]["certainty_loss"],
@@ -2364,26 +2739,14 @@ mod tests {
                                 .count(),
                             1
                         );
-                        let deletes: Vec<_> = calls
-                            .iter()
-                            .filter(|(method, _)| method == "DeleteSandbox")
-                            .collect();
-                        assert_eq!(
-                            deletes.len(),
-                            usize::from(
-                                clean
-                                    || matches!(
-                                        case,
-                                        "delete-unproved" | "absence-error" | "delete-not-found-unproved"
-                                    )
-                            )
+                        let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
+                        assert!(
+                            !methods.contains(&"DeleteSandbox"),
+                            "{case}: Create recovery must use the exact Stop owner"
                         );
-                        if let Some((_, request)) = deletes.first() {
-                            let name = b"sandbox-one";
-                            let mut exact = vec![0, 0, 0, 0, (name.len() + 13) as u8, 0x0a, name.len() as u8];
-                            exact.extend_from_slice(name);
-                            exact.extend_from_slice(b"\x12\x09\x0a\x07default");
-                            assert_eq!(*request, exact, "delete must use the exact expected name in the default workspace");
+                        if clean {
+                            assert_eq!(methods, ["CreateSandbox", "ListSandboxes"], "{case}");
+                            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 2);
                         }
                         drop(calls);
                         std::fs::remove_dir_all(&root).unwrap();
@@ -2485,7 +2848,10 @@ mod tests {
                     };
                     let response = http::Response::builder()
                         .status(if payload.is_some() { 200 } else { 204 })
-                        .header("x-openkit-origin-physical-epoch", "a".repeat(64))
+                        .header(
+                            "x-openkit-origin-physical-epoch",
+                            "hepoch_019af584-0000-7abc-8123-456789abcdef",
+                        )
                         .header(
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION_HEADER,
                             crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),

@@ -27,7 +27,6 @@ import type {
   CommandRequestScope,
   ConversationCommandReceiptMetadata,
 } from '../lib/store.js';
-import type { ControlSqlStatement } from './control-store-worker-protocol.js';
 
 /** Exact physical owner selected by one command request scope. */
 export type CommandRequestOwner =
@@ -233,25 +232,5 @@ export function commandRequestValues(record: CommandRequestRecord) {
         : JSON.stringify(response.conversationMetadata),
     created_at: record.createdAt,
     expires_at: record.expiresAt,
-  };
-}
-
-/** Prepares one original Workspace receipt for its complete native tuple. */
-export function prepareControlCommandRequestStatement(
-  workspaceId: string,
-  record: CommandRequestRecord
-): Extract<ControlSqlStatement, { mode: 'run' }> {
-  WorkspaceIdSchema.parse(workspaceId);
-  const owner = commandRequestOwner(parseStoredCommandScope(record.scope));
-  if (owner.scope !== 'workspace' || owner.workspaceId !== workspaceId)
-    throw new Error('Native command receipt requires its exact Workspace owner.');
-  const values = commandRequestValues(record);
-  const columns = Object.keys(values);
-  return {
-    mode: 'run',
-    sql: `INSERT INTO idempotency_requests (${columns.join(', ')})
-          VALUES (${columns.map(() => '?').join(', ')})`,
-    parameters: Object.values(values),
-    expectChanges: 1,
   };
 }

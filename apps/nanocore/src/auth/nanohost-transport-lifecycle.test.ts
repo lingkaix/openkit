@@ -57,7 +57,7 @@ import {
 const IDENTITY = 'integration_nanohost_primary';
 const DEPLOYMENT = testEntityId('dep', 'transport-lifecycle');
 const TARGET = 'target_primary';
-const PHYSICAL_EPOCH = 'a'.repeat(64);
+const PHYSICAL_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 
 /**
  * Opens a migrated Core database under a unique temp root.

@@ -64,7 +64,11 @@ import {
 import { prepareControlReadMetadata } from './control-store-read-metadata.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { userDbPath } from './fs-layout.js';
-import { NATIVE_THREAD_LOGIN_FEATURE } from './native-thread-login.js';
+import {
+  NATIVE_THREAD_LOGIN_FEATURE,
+  NativeThreadLoginSchema,
+  nextNativeThreadLogin,
+} from './native-thread-login.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
 import {
   StoredEventV1Schema,
@@ -84,6 +88,7 @@ import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
   preserveDescriptiveRecord,
+  writeWorkspaceProductRevision,
 } from './workspace-file-records.js';
 
 export { assertControlProductWriter } from './control-store-product-records.js';
@@ -92,6 +97,81 @@ export type {
   ControlPublicationInput,
   ControlTerminalTransition,
 } from './control-store-publication-codecs.js';
+
+/** Publishes a skipped service Turn born terminal inside its original admission transaction. */
+export function insertSkippedControlTurn(
+  sqlite: Database.Database,
+  owner: ControlProductOwner,
+  record: Record<string, unknown>
+): void {
+  assertControlProductWriter(sqlite);
+  const turn = decode('turn', record, owner);
+  if (turn.status !== 'completed' || turn.agentSessionId != null)
+    throw new ControlProductPreconditionError();
+  sqlite
+    .prepare(
+      'INSERT INTO control_turns (id,schema_version,revision,record_json,thread_id,agent_session_id,status) VALUES (?,1,1,?,?,NULL,?)'
+    )
+    .run(turn.id, JSON.stringify(record), turn.threadId, turn.status);
+}
+
+/** Projects the Vault owner's proved affinity change onto the current exact Workspace Thread revision. */
+export function writeControlThreadLoginProjection(
+  db: WorkspaceDb,
+  input: {
+    threadId: string;
+    revision: number;
+    expectedReferenceId: string | null;
+    referenceId: string | null;
+    now: string;
+  }
+): boolean {
+  assertControlProductWriter(db.sqlite);
+  const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
+  const raw = db.sqlite
+    .prepare('SELECT record_json FROM control_threads WHERE id=? AND revision=?')
+    .get(input.threadId, input.revision) as { record_json: string } | undefined;
+  if (!raw) return false;
+  const record = JSON.parse(raw.record_json);
+  const previous =
+    record.login === undefined ? undefined : NativeThreadLoginSchema.parse(record.login);
+  if ((previous?.referenceId ?? null) !== input.expectedReferenceId) return false;
+  if (input.referenceId === input.expectedReferenceId) return true;
+  const replacement = {
+    ...record,
+    login: nextNativeThreadLogin(previous, input.referenceId, input.now),
+    requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
+  };
+  decode('thread', replacement, owner);
+  return (
+    db.sqlite
+      .prepare(
+        'UPDATE control_threads SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
+      )
+      .run(JSON.stringify(replacement), input.threadId, input.revision).changes === 1
+  );
+}
+
+/** Remaps existing private Thread owners once on the authorized private MOVE candidate. */
+export function remapControlThreadOwners(
+  db: WorkspaceDb,
+  pairs: ReadonlyMap<string, string>
+): void {
+  assertControlProductWriter(db.sqlite);
+  const threads = db.sqlite
+    .prepare(
+      "SELECT id,revision,json_extract(record_json,'$.privateOwnerUserId') AS owner FROM control_threads"
+    )
+    .all() as { id: string; revision: number; owner: string | null }[];
+  const update = db.sqlite.prepare(
+    "UPDATE control_threads SET revision=revision+1,record_json=json_set(record_json,'$.privateOwnerUserId',?) WHERE id=? AND revision=? AND json_extract(record_json,'$.privateOwnerUserId')=?"
+  );
+  for (const thread of threads) {
+    const target = thread.owner ? pairs.get(thread.owner) : undefined;
+    if (target && update.run(target, thread.id, thread.revision, thread.owner).changes !== 1)
+      throw new ControlProductPreconditionError();
+  }
+}
 
 /** One shared publication stays live until every admitted preparation or queued reference releases it. */
 export interface ControlContentPublication {
@@ -559,6 +639,10 @@ function applyProducts(
         ];
       }
       decode(kind, replacement, owner);
+      if (kind === 'workspace') {
+        writeWorkspaceProductRevision(sqlite, id, input.expectedRevision, replacement);
+        continue;
+      }
       const columns: Record<string, string | number | null> = {
         id,
         schema_version: 1,

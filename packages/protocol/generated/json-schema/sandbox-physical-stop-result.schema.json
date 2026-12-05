@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "state": {
+          "type": "string",
+          "const": "stop-pending"
+        }
+      },
+      "required": [
+        "requestId",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "state": {
+          "type": "string",
+          "const": "deleted"
+        },
+        "proofKind": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "epoch-fenced"
+          ]
+        },
+        "incarnationId": {
+          "type": "string",
+          "pattern": "^sbxi_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+        },
+        "sandboxId": {
+          "type": "string",
+          "pattern": "^nh-[a-z2-7]{16}$"
+        },
+        "originPhysicalEpoch": {
+          "type": "string",
+          "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+        },
+        "observingPhysicalEpoch": {
+          "type": "string",
+          "pattern": "^hepoch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "requestId",
+        "state",
+        "proofKind",
+        "incarnationId",
+        "sandboxId",
+        "originPhysicalEpoch",
+        "observingPhysicalEpoch"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

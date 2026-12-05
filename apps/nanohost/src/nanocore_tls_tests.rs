@@ -192,7 +192,7 @@ async fn assert_native_tls_ready(fragment: bool) {
             &presentation,
             None,
             (
-                &"a".repeat(64),
+                "hepoch_019af584-0000-7abc-8123-456789abcdef",
                 &"b".repeat(64),
                 startup_deadline,
                 None,
@@ -309,7 +309,7 @@ async fn assert_silent_startup<IO: AsyncRead + AsyncWrite + Unpin + Send + 'stat
             &presentation,
             reconnect_after,
             (
-                &"a".repeat(64),
+                "hepoch_019af584-0000-7abc-8123-456789abcdef",
                 &"b".repeat(64),
                 startup_deadline,
                 None,
@@ -386,7 +386,7 @@ async fn ready_session_outlives_startup_deadline() {
         &presentation,
         None,
         (
-            &"a".repeat(64),
+            "hepoch_019af584-0000-7abc-8123-456789abcdef",
             &"b".repeat(64),
             startup_deadline,
             None,
@@ -466,7 +466,7 @@ async fn assert_native_tls_verification_rejected(
             &presentation,
             None,
             (
-                &"a".repeat(64),
+                "hepoch_019af584-0000-7abc-8123-456789abcdef",
                 &"b".repeat(64),
                 startup_deadline,
                 None,

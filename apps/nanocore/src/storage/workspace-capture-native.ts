@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-capture-anchors.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
@@ -87,7 +87,7 @@ function requireIdleCaptureAttachment(
   // The live Harness identifies the resident. Its origin was admitted before any reuse.
   const resident = proof.native
     .prepare(
-      `SELECT s.sandbox_binding_ref AS bindingRef, s.sandbox_compatibility_key AS compatibilityKey
+      `SELECT s.sandbox_binding_ref AS bindingRef, s.sandbox_runtime_id AS incarnationId
        FROM agent_session_runtime_bindings b
        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -106,8 +106,8 @@ function requireIdleCaptureAttachment(
       anchor.threadId,
       anchor.runtimeTargetId,
       anchor.originPhysicalEpoch
-    ) as { bindingRef: string; compatibilityKey: string } | undefined;
-  if (!resident || nanoHostSandboxId(resident.compatibilityKey) !== input.identity.sandboxId)
+    ) as { bindingRef: string; incarnationId: string } | undefined;
+  if (!resident || nanoHostSandboxId(resident.incarnationId) !== input.identity.sandboxId)
     throw new WorkspaceCaptureRecoveryRequired(
       'Idle capture lacks its original attachment generation.'
     );

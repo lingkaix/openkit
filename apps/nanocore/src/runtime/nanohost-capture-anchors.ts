@@ -1,6 +1,6 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
@@ -43,7 +43,7 @@ export function readNanoHostWorkspaceCaptureAnchors(
   const residents = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id,
       sandbox_binding_ref AS binding, runtime_target_id AS target,
-      origin_physical_epoch AS epoch, sandbox_compatibility_key AS compatibility
+      origin_physical_epoch AS epoch
       FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
         OR (runtime_target_id=? AND origin_physical_epoch=?)`)
     .all(
@@ -55,21 +55,17 @@ export function readNanoHostWorkspaceCaptureAnchors(
     binding: string;
     target: string;
     epoch: string;
-    compatibility: string;
   }>;
   const resident = residents.find(
     (row) =>
       row.binding === sandboxBindingRef ||
-      (original &&
-        nanoHostSandboxId(row.compatibility) ===
-          nanoHostSandboxIdFromBackendSessionId(original.backendSessionId))
+      (original && row.id === nanoHostIncarnationIdFromBackendSessionId(original.backendSessionId))
   );
   if (!resident && !original) return [];
   const target = resident?.target ?? original!.runtimeTargetId;
   const epoch = resident?.epoch ?? original!.originPhysicalEpoch;
-  const sandboxId = resident
-    ? nanoHostSandboxId(resident.compatibility)
-    : nanoHostSandboxIdFromBackendSessionId(original!.backendSessionId);
+  const incarnationId =
+    resident?.id ?? nanoHostIncarnationIdFromBackendSessionId(original!.backendSessionId);
   const sessions = resident
     ? new Set(
         (
@@ -87,12 +83,7 @@ export function readNanoHostWorkspaceCaptureAnchors(
     (anchor) =>
       anchor.runtimeTargetId === target &&
       anchor.originPhysicalEpoch === epoch &&
-      nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) === sandboxId &&
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === incarnationId &&
       (!sessions || sessions.has(anchor.agentSessionId) || anchor.attemptId === original?.attemptId)
   );
-}
-
-/** Derives the existing physical Sandbox identity from its reuse key. */
-export function nanoHostSandboxId(sandboxCompatibilityKey: string): string {
-  return `nh-${sandboxCompatibilityKey.slice(0, 16)}`;
 }

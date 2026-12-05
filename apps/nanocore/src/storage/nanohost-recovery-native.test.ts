@@ -63,6 +63,10 @@ import {
 } from '../runtime/nanohost-compatibility.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostExactDeleteDigest,
+  nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
@@ -212,9 +216,11 @@ const turnId = testEntityId('tu', 'admitted-native-recovery');
 const agentSessionId = testEntityId('as', 'admitted-native-recovery');
 const deploymentId = testEntityId('dep', 'admitted-native-recovery');
 const targetId = 'recovery-target';
-const physicalEpoch = 'a'.repeat(64);
+const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const processKeyHash = 'b'.repeat(43);
 const inputRef = 'admitted-recovery-package';
+const sandboxIncarnation = testEntityId('sbxi', 'admitted-native-recovery');
+const backendSessionId = nanoHostBackendSessionId(sandboxIncarnation, inputRef);
 const bindingRef = 'admitted-recovery-binding';
 const operationId = commandInputHash({ attemptId, inputRef, operation: 'submit' });
 const lease: NanoHostRecoveryLease = {
@@ -273,7 +279,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
       backend_kind, deployment_id, backend_session_id, staging_directory_ref,
       workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
       origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json
-    ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, 'original-backend', 'original-staging',
+    ) VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, '${backendSessionId}', 'original-staging',
               'complete', ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         attemptId,
@@ -466,7 +472,7 @@ function setCleanupBackendId(f: Awaited<ReturnType<typeof fixture>>) {
   f.owner.setup((sqlite) =>
     sqlite
       .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
-      .run('nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb', attemptId)
+      .run(backendSessionId, attemptId)
   );
 }
 
@@ -521,7 +527,7 @@ it('reopens the original recovery window, refuses changed process authority and 
     input: { ...reconnect.input, reconnectProcessKeyHash: processKeyHash },
   };
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
-  setTargetEpoch('f'.repeat(64));
+  setTargetEpoch('hepoch_019af584-ffff-7abc-8123-456789abcdef');
   await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
   setTargetEpoch(physicalEpoch);
   await expect(f.send(reconnect)).rejects.toThrow('exact reconnect authority');
@@ -666,9 +672,9 @@ async function queuedSubmission(seedHarness = true) {
       sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,
       max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,
       cleanup_state,created_at,updated_at
-    ) VALUES ('sandbox',?,?,'sandbox-binding','sandbox-integration','compat','image','local',
+    ) VALUES (?,?,?,'sandbox-binding','sandbox-integration','compat','image','local',
       2,2,1,'open','ready','accepting','clean',?,?)`)
-        .run(targetId, physicalEpoch, created, created);
+        .run(sandboxIncarnation, targetId, physicalEpoch, created, created);
       sqlite
         .prepare(`INSERT INTO harness_instance_records (
       harness_instance_id,sandbox_runtime_id,harness_binding_ref,harness_compatibility_key,
@@ -676,9 +682,9 @@ async function queuedSubmission(seedHarness = true) {
       max_open_sessions,max_active_turns,open_session_count,active_turn_count,lifecycle_state,
       drain_state,next_sequence,operation_state,operation_id,operation_sequence,operation,
       command_body_json,command_fingerprint,created_at,updated_at
-    ) VALUES ('harness','sandbox','harness-binding','compat','local','adapter','version',1,'[]',
+    ) VALUES ('harness',?,'harness-binding','compat','local','adapter','version',1,'[]',
       2,1,1,0,'open','accepting',1,'queued',?,1,'turn.start',?,?,?,?)`)
-        .run(operationId, body, sha256Hex(body), created, created);
+        .run(sandboxIncarnation, operationId, body, sha256Hex(body), created, created);
       sqlite
         .prepare(`INSERT INTO agent_session_runtime_bindings (
       agent_session_runtime_binding_id,harness_instance_id,agent_session_id,workspace_id,thread_id,
@@ -1507,7 +1513,7 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
       workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
       origin_physical_epoch, backend_lineage_json, sandbox_binding_ref
     ) SELECT ?, workspace_id, ?, ?, ?, 'r1-sibling-package', backend_kind, deployment_id,
-      'nh-cccccccccccccccc-dddddddddddddddd', 'r1-sibling-staging',
+      '${nanoHostBackendSessionId(testEntityId('sbxi', siblingAttempt), 'r1-sibling-package')}', 'r1-sibling-staging',
       'complete', 'cleanup-pending', created_at, updated_at, runtime_target_id,
       origin_physical_epoch, backend_lineage_json, 'r1-sibling-binding'
       FROM worker_backend_sessions WHERE attempt_id=?`)
@@ -1526,7 +1532,21 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
         .prepare("UPDATE worker_backend_sessions SET state='cleanup-failed' WHERE attempt_id=?")
         .run(siblingAttempt)
     );
-    return { kind: 'fenced-absence', originPhysicalEpoch: physicalEpoch };
+    const { session, target } = cleanupRequest(fixture);
+    return {
+      kind: 'epoch-fenced',
+      proof: {
+        state: 'deleted',
+        proofKind: 'epoch-fenced',
+        requestId: prepareNanoHostCleanupOccurrence(session, target, 'sandbox.delete')
+          .deleteRequestId,
+        incarnationId: nanoHostIncarnationIdFromBackendSessionId(sibling.backendSessionId),
+        sandboxId: nanoHostSandboxIdFromBackendSessionId(sibling.backendSessionId),
+        originPhysicalEpoch: physicalEpoch,
+        observingPhysicalEpoch: target.physicalEpoch!,
+      },
+      observer: target,
+    };
   });
   const boot = cleanupFixtureBoot(fixture, { cleanupClaimedBackendSession: lifecycle });
   const request = cleanupRequest(fixture);
@@ -1552,7 +1572,7 @@ it('r1 refuses an absence proof for another backend before entering lifecycle cl
     receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -1636,7 +1656,7 @@ it('r1 settles the already-consumed same-Epoch idle delete once and retires it w
       core,
       intent,
       'completed',
-      commandInputHash({ sandboxId, state: 'deleted' }),
+      nanoHostExactDeleteDigest(before.session),
       processWitness
     );
   })();
@@ -1733,7 +1753,7 @@ it('restores only the original cleanup result after a lost caller and independen
   f.owner.setup((sqlite) =>
     sqlite
       .prepare('UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?')
-      .run('nh-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb', attemptId)
+      .run(backendSessionId, attemptId)
   );
   markSchedulerExecutionAttemptClosing(core, {
     attemptId,
@@ -1836,17 +1856,7 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
   });
   const closing = readRetainedNanoHostSubmission(core, attemptId)!.lease;
   const read = (lease: NanoHostRecoveryLease) => readNanoHostRecoveryLease(f.owner.sqlite, lease);
-  const before = read(closing);
-  await f.mutate({
-    lease: closing,
-    expectedSession: before.session,
-    expectedRecovery: before.proof,
-    kind: 'transition',
-    toState: 'cleanup-pending',
-    target: getNanoHostRuntimeTarget(f.owner, targetId)!,
-    observedAt: classifiedAt,
-  });
-  // A real successor fence proves the original physical resource absent. Pending state alone grants no result.
+  // Reconnect to the original physical Epoch before admitting the exact Stop occurrence.
   await f.owner.transition({ ...f.target, kind: 'allocate', observedAt: classifiedAt });
   await f.owner.transition({
     ...f.target,
@@ -1854,10 +1864,27 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
     receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
     observedAt: classifiedAt,
     connectionGeneration: 2,
-    physicalEpoch: 'b'.repeat(64),
+    physicalEpoch,
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
+  });
+  const before = read(closing);
+  const target = getNanoHostRuntimeTarget(f.owner, targetId)!;
+  const occurrence = prepareNanoHostCleanupOccurrence(before.session, target, 'sandbox.delete');
+  await f.send({
+    kind: 'pinned-recovery',
+    dataRoot: root,
+    input: {
+      lease: closing,
+      expectedSession: before.session,
+      expectedRecovery: before.proof,
+      kind: 'transition',
+      toState: 'cleanup-pending',
+      target,
+      observedAt: classifiedAt,
+      cleanupOccurrence: occurrence,
+    },
   });
   const pending = read(closing);
   await f.send({
@@ -1869,9 +1896,9 @@ it('joins the original orphan Audit after a lost acknowledgement and refuses cha
       expectedRecovery: pending.proof,
       kind: 'transition',
       toState: 'physical-cleaned',
-      target: getNanoHostRuntimeTarget(f.owner, targetId)!,
+      target,
       observedAt: classifiedAt,
-      cleanupResult: { kind: 'fenced-absence', originPhysicalEpoch: physicalEpoch },
+      cleanupResult: { kind: 'deleted', requestId: occurrence.deleteRequestId },
     },
   });
   closeOriginalAttempt(core, () => classifiedAt);
@@ -2114,9 +2141,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     sqlite
       .prepare('UPDATE sandbox_runtime_records SET sandbox_compatibility_key=?')
       .run(sandboxCompatibilityKey);
-    sqlite
-      .prepare('UPDATE worker_backend_sessions SET backend_session_id=?')
-      .run(`nh-${sandboxCompatibilityKey.slice(0, 16)}-${'b'.repeat(16)}`);
+    sqlite.prepare('UPDATE worker_backend_sessions SET backend_session_id=?').run(backendSessionId);
     sqlite.prepare("UPDATE harness_instance_records SET operation_state='settled'").run();
   });
   const target = getNanoHostRuntimeTarget(f.owner, targetId)!;
@@ -2131,7 +2156,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     backendId: 'nanohost',
   };
   const claim = {
-    sandboxRuntimeId: 'sandbox',
+    sandboxRuntimeId: sandboxIncarnation,
     sandboxBindingRef: 'sandbox-binding',
     sandboxCompatibilityKey,
     runtimeTargetId: targetId,
@@ -2205,7 +2230,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   f.owner.setup((sqlite) =>
     sqlite
       .prepare('UPDATE nanohost_runtime_targets SET connection_generation=2, physical_epoch=?')
-      .run('f'.repeat(64))
+      .run('hepoch_019af584-ffff-7abc-8123-456789abcdef')
   );
   const successor = getNanoHostRuntimeTarget(f.owner, targetId)!;
   await expect(submit(successor)).rejects.toThrow('changed before drain claim');
@@ -2372,7 +2397,7 @@ it.each(['reusable', 'live sibling'] as const)(
     const sandboxKey = nanoHostSandboxCompatibilityKey(pkg);
     const harnessKey = nanoHostHarnessCompatibilityKey(pkg);
     const sessionKey = agentSessionCompatibilityKeyFromPackage(pkg);
-    const sandboxId = `nh-${sandboxKey.slice(0, 16)}`;
+    const sandboxId = nanoHostSandboxId(sandboxIncarnation);
     expect(pkg.runtime.image.kind).toBe('reference');
     if (pkg.runtime.image.kind !== 'reference')
       throw new Error('Expected original reference image.');
@@ -2411,7 +2436,7 @@ it.each(['reusable', 'live sibling'] as const)(
         .prepare(`UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?,
         backend_lineage_json=?`)
         .run(
-          `${sandboxId}-${sha256Hex(inputRef).slice(0, 16)}`,
+          backendSessionId,
           `server/runtime/worker-backend-sessions/${inputRef}`,
           JSON.stringify({ imageRef })
         );
@@ -3630,7 +3655,7 @@ it('holds contradictory preparation cleanup coordinates and releases the origina
   };
   await expect(release()).resolves.toMatchObject({ state: 'released', fenceRef });
   await contradict({ ...receipt, connectionGeneration: 2 });
-  await contradict({ ...receipt, physicalEpoch: 'e'.repeat(64) });
+  await contradict({ ...receipt, physicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef' });
   // Move only the independent target. The receipt keeps the original generation and Epoch.
   mutateAdmittedTestNanoHost(core, (sqlite) =>
     sqlite
@@ -3640,8 +3665,12 @@ it('holds contradictory preparation cleanup coordinates and releases the origina
   expect(
     readAdmittedTestNanoHost(core, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId))
   ).toMatchObject({ connectionGeneration: 2, physicalEpoch });
-  await contradict({ ...receipt, physicalEpoch: 'e'.repeat(64) });
-  await contradict({ ...receipt, connectionGeneration: 2, physicalEpoch: 'e'.repeat(64) });
+  await contradict({ ...receipt, physicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef' });
+  await contradict({
+    ...receipt,
+    connectionGeneration: 2,
+    physicalEpoch: 'hepoch_019af584-eeee-7abc-8123-456789abcdef',
+  });
   setReceipt(receipt);
   await expect(release()).resolves.toMatchObject({ state: 'released', fenceRef });
   const settled = coreRelease(receipt);

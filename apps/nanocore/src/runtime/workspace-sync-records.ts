@@ -1,7 +1,6 @@
 export { listWorkerOutputManifests } from '../storage/workspace-handoff-read.js';
+export { updateBackendWorkspaceHandleCleanupStatus } from '../storage/workspace-materialization-records.js';
 
-import { BackendWorkspaceHandleReaderSchema } from '@openkit/app-api-schemas';
-import { readRetainedV1 } from '@openkit/protocol';
 import { listWorkerOutputManifests } from '../storage/workspace-handoff-read.js';
 
 export {
@@ -40,7 +39,6 @@ export {
 
 import {
   type BackendWorkspaceHandle,
-  BackendWorkspaceHandleSchema,
   type StagedWorkspaceReview,
   type WorkerOutputManifest,
   type WorkspaceChangeSet,
@@ -153,78 +151,4 @@ export function listExportableWorkspaceSyncRecords(
         review: item.review,
       })),
   };
-}
-
-/**
- * Updates backend workspace handle cleanup status for one AEP package.
- *
- * @param workspaceDb Open workspace-scope database handle.
- * @param workspaceId Workspace id.
- * @param packageSnapshotId AEP package snapshot id stored on backend handles.
- * @param cleanupStatus New cleanup status.
- * @param updatedAt Update timestamp.
- * @returns Updated backend handles in stable order.
- */
-export function updateBackendWorkspaceHandleCleanupStatus(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
-  workspaceId: string,
-  packageSnapshotId: string,
-  cleanupStatus: BackendWorkspaceHandle['cleanupStatus'],
-  updatedAt: string
-): BackendWorkspaceHandle[] {
-  const rows = workspaceDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, payload_json
-       FROM backend_workspace_handles
-       WHERE workspace_id = ? AND package_snapshot_id = ?
-       ORDER BY created_at ASC, backend_workspace_handle_id ASC`
-    )
-    .all(workspaceId, packageSnapshotId) as Array<{ schemaVersion: unknown; payload_json: string }>;
-  const resolved = rows.map((row) => {
-    const handle = BackendWorkspaceHandleReaderSchema.parse(
-      readRetainedV1(row, () => JSON.parse(row.payload_json)) as unknown
-    );
-    const effectiveCleanupStatus =
-      cleanupStatus === 'retained' && ['cleaned', 'failed'].includes(handle.cleanupStatus)
-        ? handle.cleanupStatus
-        : cleanupStatus;
-
-    if (effectiveCleanupStatus === handle.cleanupStatus) {
-      return { changed: false, handle, retained: row.payload_json };
-    }
-
-    return {
-      changed: true,
-      retained: row.payload_json,
-      handle: BackendWorkspaceHandleSchema.parse({
-        ...handle,
-        cleanupStatus: effectiveCleanupStatus,
-        updatedAt,
-      }),
-    };
-  });
-
-  for (const { changed, handle, retained } of resolved) {
-    if (!changed) {
-      continue;
-    }
-    workspaceDb.sqlite
-      .prepare(
-        `UPDATE backend_workspace_handles
-         SET payload_json = ?, updated_at = ?
-         WHERE workspace_id = ? AND backend_workspace_handle_id = ?`
-      )
-      .run(
-        JSON.stringify({
-          ...JSON.parse(retained),
-          cleanupStatus: handle.cleanupStatus,
-          updatedAt: handle.updatedAt,
-        }),
-        updatedAt,
-        workspaceId,
-        handle.id
-      );
-  }
-
-  return resolved.map(({ handle }) => handle);
 }

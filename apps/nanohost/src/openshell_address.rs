@@ -1,13 +1,15 @@
 //! Private v1 physical address for an admitted Sandbox incarnation.
 //!
-//! The current serving wire carries an opaque v0.1 Sandbox locator. The v1
-//! adapter stays staged until the incarnation owner supplies the guarded row.
+//! The openkit.dev provider labels and private locator project the original
+//! row. The locator never grants authority on its own.
 //! See NanoHost Runtime And Transport, Sandbox Incarnation Map, and OpenShell
 //! Gateway, Physical Sandbox Address.
 
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
+
+use crate::runtime_identity::canonical_v7;
 
 pub(crate) const INCARNATION_LABEL: &str = "openkit.dev/sbxi";
 pub(crate) const EPOCH_LABEL: &str = "openkit.dev/hepoch";
@@ -114,6 +116,11 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
         &self.name
     }
 
+    /// Returns the exact original identity for the scoped listing.
+    pub(crate) fn incarnation(&self) -> &str {
+        self.row.incarnation
+    }
+
     /// Project reserved labels only from the original admitted create.
     pub(crate) fn create_labels(
         &self,
@@ -172,9 +179,19 @@ impl<'row, 'scope> BoundAddress<'row, 'scope> {
     }
 }
 
+/// Reads the full incarnation from the existing Core package-scoped backend binding.
+pub(crate) fn incarnation_from_backend_binding<'a>(
+    binding: &'a str,
+    package: &str,
+) -> Option<&'a str> {
+    let (incarnation, suffix) = binding.rsplit_once('-')?;
+    let digest = format!("{:x}", Sha256::digest(package.as_bytes()));
+    (canonical_v7(incarnation, "sbxi_") && suffix == &digest[..16]).then_some(incarnation)
+}
+
 /// OpenShell Gateway, Physical Sandbox Address. The domain tag and all 41
 /// canonical ASCII identity bytes precede truncation to the first 80 bits.
-fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
+pub(crate) fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
     if !canonical_v7(incarnation, "sbxi_") {
         return Err(AddressError::Conflict);
     }
@@ -194,23 +211,6 @@ fn sandbox_name(incarnation: &str) -> Result<String, AddressError> {
         }
     }
     Ok(name)
-}
-
-/// Protocol Identifiers And Enums, typed runtime identities.
-fn canonical_v7(value: &str, prefix: &str) -> bool {
-    let Some(uuid) = value.strip_prefix(prefix).map(str::as_bytes) else {
-        return false;
-    };
-    uuid.len() == 36
-        && uuid[14] == b'7'
-        && matches!(uuid[19], b'8' | b'9' | b'a' | b'b')
-        && uuid.iter().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                matches!(byte, b'0'..=b'9' | b'a'..=b'f')
-            }
-        })
 }
 
 #[cfg(test)]

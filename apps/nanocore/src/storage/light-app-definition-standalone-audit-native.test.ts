@@ -7,7 +7,8 @@ import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { allocateEntityId, canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
-import { disableCanonicalUser, isCanonicalUserActive } from '../auth/user-lifecycle.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
+import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { prepareCatalogSkillDecision } from '../catalog/catalog-operations.js';
 import {
   exportWorkspaceLightAppDefinition,

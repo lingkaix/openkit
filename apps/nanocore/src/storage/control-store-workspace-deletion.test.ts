@@ -533,7 +533,7 @@ describe('native Core Workspace deletion current administrator credential', () =
       const { isCurrentDeploymentAdministrator, isWorkspaceOperationAuthorized } = await import(
         '../auth/operation-authorizer.js'
       );
-      const { isCanonicalUserActive } = await import('../auth/user-lifecycle.js');
+      const { isCanonicalUserActive } = await import('../auth/canonical-user-records.js');
       const owner = openCoreDb(f.root);
       try {
         const auth = createBetterAuth(owner, { env: {} });
@@ -624,4 +624,120 @@ describe('native Core Workspace deletion current administrator credential', () =
     },
     30_000
   );
+});
+
+describe('S4P W2 — M2 deletion failure after first child rolls back all families and retry commits only A once', () => {
+  it('rolls back registry, all recurring/trigger child families, Audit and receipt on mid-child failure, then commits only A once while leaving sibling B intact', async () => {
+    const f = await fixture();
+    const siblingId = allocateEntityId('ws');
+    const siblingThreadId = allocateEntityId('th');
+    const seeder = openCoreDb(f.root);
+    try {
+      recordWorkspaceOwnerMembership({
+        coreDb: seeder,
+        workspaceId: siblingId,
+        ownerUserId: f.actorId,
+      });
+      let siblingInstant = '2026-10-16T00:00:00.000Z';
+      const siblingSchedules = new AutomationStore(seeder, () => siblingInstant);
+      const siblingSchedule = await siblingSchedules.createAutomation(f.actorId, {
+        workspaceId: siblingId,
+        threadId: siblingThreadId,
+        name: 'Sibling B retained graph',
+        prompt: 'Keep sibling B untouched.',
+        intervalSeconds: 3600,
+      });
+      await siblingSchedules.updateAutomation(f.actorId, siblingSchedule.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: siblingInstant,
+      });
+      const siblingOccurrence = (await siblingSchedules.collectScanCandidates(siblingInstant))[0]!;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await siblingSchedules.commitAttempt(siblingOccurrence.id, 2, {
+          kind: 'failure',
+          code: 'selection_unavailable',
+        });
+      }
+      siblingInstant = '2026-10-16T03:10:00.000Z';
+      await siblingSchedules.collectScanCandidates(siblingInstant);
+      seeder.sqlite.transaction(() => {
+        const siblingTurnId = allocateEntityId('tu');
+        const entry = createSchedulerAdmissionEntry(seeder, {
+          queueEntryId: `sibling-external-${randomUUID()}`,
+          backendId: 'nanohost',
+          requestedAgentId: 'fixture-worker',
+          workspaceId: siblingId,
+          threadId: siblingThreadId,
+          turnId: siblingTurnId,
+          inputRef: schedulerFixtureInput(siblingId, siblingTurnId, 'Sibling external trigger.'),
+          triggerActor: siblingSchedule.actor,
+        });
+        insertExternalTriggerAdmission(seeder, {
+          scheduleId: siblingSchedule.id,
+          eventKey: 'source/sibling-event',
+          sourceTurnId: allocateEntityId('tu'),
+          queueEntryId: entry.queueEntryId,
+        });
+      })();
+      recordServerAuditEvent({
+        coreDb: seeder,
+        workspaceId: siblingId,
+        action: 'recurring.create',
+        resource: siblingSchedule.id,
+        outcome: 'succeeded',
+        summary: 'Sibling schedule Audit.',
+      });
+    } finally {
+      seeder.sqlite.close();
+    }
+
+    await f.client.workspaceDeletion(f.database, f.begin, f.freeze);
+    const beforeA = f.snapshot();
+    const beforeB = retained(f.path, siblingId);
+    expect(beforeB.schedules.length).toBe(1);
+    expect(beforeB.occurrences.length).toBeGreaterThan(0);
+    expect(beforeB.ranges.length).toBeGreaterThan(0);
+
+    // Inject failure AFTER the first deletion child (idempotency_requests trigger child and recurring_occurrences).
+    const fault = new Database(f.path, { fileMustExist: true });
+    try {
+      fault.exec(
+        `CREATE TRIGGER deletion_mid_child_failure BEFORE DELETE ON recurring_expired_ranges WHEN OLD.workspace_id = '${f.workspaceId}' BEGIN SELECT RAISE(ABORT, 'injected mid-child deletion failure'); END`
+      );
+    } finally {
+      fault.close();
+    }
+
+    await expect(
+      f.client.workspaceDeletion(f.database, f.complete, f.freeze)
+    ).rejects.toMatchObject({ commit: 'not-committed' });
+    expect(f.snapshot()).toEqual(beforeA);
+    expect(retained(f.path, siblingId)).toEqual(beforeB);
+
+    const repair = new Database(f.path, { fileMustExist: true });
+    try {
+      repair.exec('DROP TRIGGER deletion_mid_child_failure');
+    } finally {
+      repair.close();
+    }
+
+    await f.client.workspaceDeletion(f.database, f.complete, f.freeze);
+    const afterA = f.snapshot();
+    expect(afterA.registry).toMatchObject({ status: 'deleted', revision: 3 });
+    expect(afterA.schedules).toEqual([]);
+    expect(afterA.occurrences).toEqual([]);
+    expect(afterA.ranges).toEqual([]);
+    expect(afterA.audit.filter((event) => event.action === 'workspace.delete')).toHaveLength(1);
+    expect(afterA.receipts.filter((record) => record.key === f.key)).toHaveLength(1);
+
+    // Sibling B's registry, recurring schedules/occurrences/ranges, external trigger receipt, and Audits remain untouched.
+    const afterB = retained(f.path, siblingId);
+    expect(afterB.registry).toEqual(beforeB.registry);
+    expect(afterB.schedules).toEqual(beforeB.schedules);
+    expect(afterB.occurrences).toEqual(beforeB.occurrences);
+    expect(afterB.ranges).toEqual(beforeB.ranges);
+    expect(afterB.audit).toEqual(beforeB.audit);
+    expect(afterB.external).toHaveLength(1);
+  }, 30_000);
 });

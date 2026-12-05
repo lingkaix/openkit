@@ -3,6 +3,7 @@ import {
   NanoHostRuntimeTargetStatusResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
+import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
@@ -14,8 +15,12 @@ import {
 /** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
 export class NanoHostCleanupFencePendingError extends Error {
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
-  public constructor() {
-    super('NanoHost unknown cleanup fence has no different fresh physical Epoch proof.');
+  public constructor(origin?: string) {
+    super(
+      origin === 'pre-witness'
+        ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
+        : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
+    );
   }
 }
 
@@ -517,7 +522,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     );
   }
   if (
-    (row.ready === 1 && (!row.physical_epoch || !/^[0-9a-f]{64}$/.test(row.physical_epoch))) ||
+    (row.ready === 1 && (!row.physical_epoch || !isEntityId('hepoch', row.physical_epoch))) ||
     (row.ready === 0 && row.physical_epoch !== null) ||
     (row.receipt_store_id !== null && !/^[0-9a-f]{64}$/.test(row.receipt_store_id))
   ) {
@@ -542,7 +547,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
 
 /** Validates one live physical Epoch witness and rejects the reserved cutover marker. */
 export function requireNanoHostPhysicalEpoch(value: string): string {
-  if (!/^[0-9a-f]{64}$/.test(value)) {
+  if (!isEntityId('hepoch', value)) {
     throw new RuntimeTargetRefusal('NanoHost physical Epoch witness is invalid.');
   }
   return value;
@@ -552,4 +557,72 @@ export function requireNanoHostPhysicalEpoch(value: string): string {
 export function requireStoredNanoHostPhysicalEpoch(value: string): string {
   if (value === 'pre-witness') return value;
   return requireNanoHostPhysicalEpoch(value);
+}
+
+/** Closes only the originating ready Epoch and records its retained fence on the same Native transaction. */
+export function retireNanoHostRuntimeTargetEpoch(
+  owner: NanoHostRuntimeTargetDb,
+  input: {
+    targetId: string;
+    deploymentId: string;
+    identityId: string;
+    generation: number;
+    physicalEpoch: string;
+    expected: string | null;
+    next: string;
+  }
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(
+        `UPDATE nanohost_runtime_targets SET ready=0,fresh_empty=0,physical_epoch=NULL,vault_epoch_fence_json=?
+     WHERE target_id=? AND deployment_id=? AND identity_id=? AND connection_generation=? AND physical_epoch=?
+       AND ready=1 AND fresh_empty=1 AND vault_epoch_fence_json IS ?`
+      )
+      .run(
+        input.next,
+        input.targetId,
+        input.deploymentId,
+        input.identityId,
+        input.generation,
+        input.physicalEpoch,
+        input.expected
+      ).changes === 1
+  );
+}
+
+/** Updates only the selected RuntimeTarget generation's exact prior fence or transition record. */
+export function writeNanoHostRuntimeTargetEpochState(
+  owner: NanoHostRuntimeTargetDb,
+  original: {
+    readonly targetId: string;
+    readonly deploymentId: string;
+    readonly identityId: string;
+    readonly generation: number;
+    readonly physicalEpoch: string | null;
+    readonly ready: 0 | 1;
+    readonly freshEmpty: 0 | 1;
+    readonly epochFence: string | null;
+  },
+  next: string
+): boolean {
+  return (
+    owner.sqlite
+      .prepare(
+        `UPDATE nanohost_runtime_targets SET vault_epoch_fence_json=?
+     WHERE target_id=? AND deployment_id=? AND identity_id=? AND connection_generation=?
+       AND physical_epoch IS ? AND ready=? AND fresh_empty=? AND vault_epoch_fence_json IS ?`
+      )
+      .run(
+        next,
+        original.targetId,
+        original.deploymentId,
+        original.identityId,
+        original.generation,
+        original.physicalEpoch,
+        original.ready,
+        original.freshEmpty,
+        original.epochFence
+      ).changes === 1
+  );
 }

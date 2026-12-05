@@ -90,6 +90,7 @@ import { receiveContextInfluence } from '../security/context-influence.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   hasCoreWorkerFinalIntake,
   inspectAcceptedNanoHostFinalInDb,
@@ -223,6 +224,7 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  nanoHostExactDeleteDigest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
@@ -343,8 +345,8 @@ function workerGovernanceContinuityDisposition(
 
 /** Mutable exact-backend lifecycle retained while one turn executes and cleans up. */
 interface WorkerTurnBackendLifecycle {
-  /** Pure physical identity used for every cleanup attempt. */
-  readonly identity: WorkerGovernanceBackendSessionIdentity;
+  /** Physical identity bound at the pre-effect publication boundary. */
+  identity: WorkerGovernanceBackendSessionIdentity;
   /** Durable Core lifecycle record when the turn is scheduler-owned. */
   session: WorkerBackendSessionRecord | null;
   /** Exact pending occurrence whose dispatch right the guarded final consumed. */
@@ -3829,7 +3831,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
             stepId,
           });
-          const result = commandInputHash({ sandboxId, state: 'deleted' });
+          const result = nanoHostExactDeleteDigest(placement);
           if (
             deletion.state !== 'completed' ||
             deletion.control.kind !== 'inspect-cleanup' ||
@@ -3979,6 +3981,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let submissionInvoked = false;
     let primaryFailed = false;
     let primaryError: unknown;
+    let cleanupFailureIndex = -1;
     const errors: unknown[] = [];
     const finalIntake = this.coreDb
       ? { coreDb: this.coreDb, attemptId: executionAttempt.attemptId }
@@ -4312,10 +4315,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const launchCapabilities = backendCapabilities;
       const launchLifecycle = backendLifecycle;
       /** Publishes the execution binding only after the backend's final no-effect capacity guards. */
-      const publishMaterialization = async () => {
+      const publishMaterialization = async (identity?: WorkerGovernanceBackendSessionIdentity) => {
         preparedWorkerContext?.assertCurrentKnowledgeOverview();
         if (materializationPublished)
           throw new Error('Worker materialization publication may occur only once.');
+        if (identity) launchLifecycle.identity = identity;
         materializationPublished = true;
         // Recovery must have the exact initiating Item before its checkpoint names a Session.
         const userItem = recycle
@@ -4929,24 +4933,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         failedAttempt &&
         (!submissionInvoked || failedAttempt.disposition !== 'unknown' || unenqueued)
       ) {
-        if (!backendLifecycle || !environmentPackage || !backendCapabilities) {
-          errors.push(new Error('Backend cleanup is missing its durable runtime lineage.'));
-        } else {
-          try {
-            await this.cleanupBackendLifecycle(
-              store,
-              backendLifecycle,
-              workspaceDb,
-              environmentPackage,
-              backendCapabilities,
-              true,
-              false,
-              unenqueued
-            );
-            backendCleanupRequired = false;
-          } catch (error) {
-            errors.push(error);
-          }
+        try {
+          if (!backendLifecycle || !environmentPackage || !backendCapabilities)
+            throw new Error('Backend cleanup is missing its durable runtime lineage.');
+          await this.cleanupBackendLifecycle(
+            store,
+            backendLifecycle,
+            workspaceDb,
+            environmentPackage,
+            backendCapabilities,
+            true,
+            false,
+            unenqueued
+          );
+          backendCleanupRequired = false;
+        } catch (error) {
+          cleanupFailureIndex = errors.length;
+          errors.push(error);
         }
       }
     } finally {
@@ -5005,15 +5008,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       await this.releaseTerminalAttempt(store, context.attemptId!, environmentPackage!);
     if (errors.length > 0) {
       // Later passive cleanup preserves this diagnostic as the first cleanup attempt's history.
+      const message =
+        errors.length === 1
+          ? describeWorkerTurnFailure(errors[0])
+          : errors
+              .map((error, index) => {
+                const label =
+                  index === 0 && primaryFailed
+                    ? 'Worker execution failed.'
+                    : index === cleanupFailureIndex
+                      ? 'The first backend cleanup attempt failed.'
+                      : 'An additional closeout check failed.';
+                return `${label} ${describeWorkerTurnFailure(error)}`;
+              })
+              .join(' ');
       const error =
         errors.length === 1
           ? errors[0]
-          : new AggregateError(
-              errors,
-              `Worker execution failed and the first backend cleanup attempt failed${
-                primaryError instanceof Error ? `: ${primaryError.message}` : '.'
-              }`
-            );
+          : new AggregateError(errors, message, { cause: primaryError });
       if (!terminalObserved) {
         try {
           if (
@@ -5050,7 +5062,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   threadId: turn.threadId,
                   workspaceId: workspaceIdForOwner(turn.owner),
                 })?.agentSessionId === agentSessionId,
-              executionAttempt.attemptId
+              executionAttempt.attemptId,
+              message
             );
           }
         } catch (failureError) {
@@ -7341,6 +7354,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    * @param error Failure reason, including cleanup errors.
    * @param primaryError Original execution failure whose safe observation survives cleanup.
    * @param agentSessionRetained Whether the backend still holds the AgentSession's reusable binding.
+   * @param attemptId Exact attempt for the existing terminal publication.
+   * @param message Diagnostic with publication bounds already applied to each failure.
    * @throws AggregateError when one or more terminal writes report a partial failure.
    */
   private async failTurn(
@@ -7351,7 +7366,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     error: unknown,
     primaryError: unknown = error,
     agentSessionRetained = false,
-    attemptId?: string
+    attemptId?: string,
+    message = describeWorkerTurnFailure(error)
   ): Promise<void> {
     const attempts =
       this.coreDb && agentSessionId !== null
@@ -7370,7 +7386,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         ? primaryError.explanation
         : undefined
     );
-    const message = publishedErrorMessage(error, 'The governed worker turn failed.');
     await terminalizeGovernedWorkerTurn({
       agentSessionId,
       agentSessionRetained,
@@ -7404,6 +7419,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       turnId: turnScope.id,
     });
   }
+}
+
+/** Publishes the writer's closed category and commit result without native exception text. */
+function describeWorkerTurnFailure(error: unknown): string {
+  if (error instanceof ControlStoreWorkerError)
+    return `Control database writer operation failed (${error.code}, commit ${error.commit}).`;
+  return publishedErrorMessage(error, 'The governed worker turn failed.');
 }
 
 /** Identifies one redacted live Artifact collection validation failure. @param error Backend failure. @returns Whether the existing Turn boundary should return invalid_request. */

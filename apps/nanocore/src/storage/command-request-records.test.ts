@@ -737,4 +737,98 @@ describe('User command receipt inventories', () => {
       status: 'readable',
     });
   });
+
+  it('S4P W8 — replays a born-terminal receipt while another admission runs, expires a different scoped key and preserves permanent joins', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s4p-w8-cmd-receipt-'));
+    let writer: UserDb | undefined;
+    onTestFinished(async () => {
+      if (writer?.sqlite.open) writer.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      rmSync(dataRoot, { recursive: true, force: true });
+    });
+    const userId = testEntityId('usr', 's4p-w8-receipt-user');
+    const siblingUserId = testEntityId('usr', 's4p-w8-receipt-sibling');
+    await shutdownControlStoreWorkerClient();
+    writer = openUserDb(dataRoot, userId);
+    applyScopedMigrations(writer);
+
+    const permanentBornTerminal: CommandRequestRecord = {
+      key: commandRequestKey('workspace.create', '0190f4c8-0000-7000-8000-000000000801', {
+        userId,
+      }),
+      command: 'workspace.create',
+      requestId: '0190f4c8-0000-7000-8000-000000000801',
+      scope: { userId },
+      inputHash: 'sha256:s4p-w8-born-terminal-a',
+      response: { kind: 'workspace', id: testEntityId('ws', 's4p-w8-born-terminal') },
+      createdAt: '2026-10-20T00:00:00.000Z',
+      expiresAt: '9999-12-31T23:59:59.000Z',
+    };
+    const otherAdmission: CommandRequestRecord = {
+      key: commandRequestKey('workspace.create', '0190f4c8-0000-7000-8000-000000000802', {
+        userId,
+      }),
+      command: 'workspace.create',
+      requestId: '0190f4c8-0000-7000-8000-000000000802',
+      scope: { userId },
+      inputHash: 'sha256:s4p-w8-other-admission-b',
+      response: { kind: 'workspace', id: testEntityId('ws', 's4p-w8-other-admission') },
+      createdAt: '2026-10-20T00:00:01.000Z',
+      expiresAt: '3005-01-01T00:00:00.000Z',
+    };
+    const expirableDifferentScope: CommandRequestRecord = {
+      key: commandRequestKey('workspace.update', '0190f4c8-0000-7000-8000-000000000803', {
+        userId,
+      }),
+      command: 'workspace.update',
+      requestId: '0190f4c8-0000-7000-8000-000000000803',
+      scope: { userId },
+      inputHash: 'sha256:s4p-w8-expirable-c',
+      response: { kind: 'workspace', id: testEntityId('ws', 's4p-w8-expirable') },
+      createdAt: '2026-10-20T00:00:02.000Z',
+      expiresAt: '2026-10-21T00:00:00.000Z',
+    };
+    void siblingUserId;
+
+    seedRetainedReceipt(writer, permanentBornTerminal);
+    seedRetainedReceipt(writer, otherAdmission);
+    seedRetainedReceipt(writer, expirableDifferentScope);
+
+    // Replay born-terminal receipt A while B is active and C has expired at a later timestamp.
+    const afterExpiry = '2026-10-22T00:00:00.000Z';
+    expect(getCommandRequestRecordFromDb(writer, permanentBornTerminal.key, afterExpiry)).toEqual(
+      permanentBornTerminal
+    );
+    expect(getCommandRequestRecordFromDb(writer, otherAdmission.key, afterExpiry)).toEqual(
+      otherAdmission
+    );
+    expect(
+      getCommandRequestRecordFromDb(writer, expirableDifferentScope.key, afterExpiry)
+    ).toBeNull();
+    expect(listCommandRequestRecords(dataRoot, afterExpiry)).toEqual([
+      permanentBornTerminal,
+      otherAdmission,
+    ]);
+    // Permanent join survives intact and cannot be overwritten by a conflicting same-key insert.
+    expect(() =>
+      writer!.sqlite
+        .prepare(
+          `INSERT INTO idempotency_requests (request_key, command_name, request_id, scope_json, input_hash, response_json, created_at, expires_at, schema_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          permanentBornTerminal.key,
+          permanentBornTerminal.command,
+          permanentBornTerminal.requestId,
+          JSON.stringify(permanentBornTerminal.scope),
+          'sha256:conflicting-input',
+          JSON.stringify(permanentBornTerminal.response),
+          permanentBornTerminal.createdAt,
+          permanentBornTerminal.expiresAt
+        )
+    ).toThrow();
+    expect(getCommandRequestRecordFromDb(writer, permanentBornTerminal.key, afterExpiry)).toEqual(
+      permanentBornTerminal
+    );
+  });
 });

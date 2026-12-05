@@ -170,6 +170,7 @@ import {
   type ControlProductContentMount,
   type ControlProductKind,
   type ControlProductOwner,
+  ControlProductPreconditionError,
   type ControlProductSnapshot,
   type ControlStoreProductReadHandle,
   type ControlThreadTurnSnapshot,
@@ -761,6 +762,66 @@ export function nativeProductMetadataScope(
     path: join(root, 'db', owner.kind === 'workspace' ? 'workspace.sqlite' : 'core.sqlite'),
     owner,
   };
+}
+
+/** Exact source MOVE identity retained on one Workspace product row. */
+export interface WorkspaceMoveMarker {
+  readonly backupId: string;
+  readonly manifestDigest: string;
+}
+
+/** Reads the original product bytes for a caller's retained lifecycle decision. */
+export function readWorkspaceMoveRecord(sqlite: Database.Database, workspaceId: string) {
+  const row = sqlite
+    .prepare('SELECT revision, record_json FROM control_workspaces WHERE id=?')
+    .get(workspaceId) as { revision: number; record_json: string } | undefined;
+  if (!row) return undefined;
+  const record = JSON.parse(row.record_json) as Record<string, unknown> & {
+    movedOut?: WorkspaceMoveMarker;
+  };
+  return { revision: row.revision, movedOut: record.movedOut ?? undefined };
+}
+
+/** Updates only the MOVE marker on the original Workspace revision. */
+export function writeWorkspaceMoveMarkerRevision(
+  sqlite: Database.Database,
+  workspaceId: string,
+  expectedRevision: number,
+  movedOut: WorkspaceMoveMarker | null
+): void {
+  if (!sqlite.inTransaction || sqlite.readonly) throw new ControlProductPreconditionError();
+  const updated = sqlite
+    .prepare(
+      'UPDATE control_workspaces SET revision=revision+1,record_json=json_patch(record_json,?) WHERE id=? AND revision=?'
+    )
+    .run(JSON.stringify({ movedOut }), workspaceId, expectedRevision);
+  if (updated.changes !== 1) throw new ControlProductPreconditionError();
+}
+
+/** Installs one Workspace product revision inside its original writer transaction. */
+export function writeWorkspaceProductRevision(
+  sqlite: Database.Database,
+  workspaceId: string,
+  expectedRevision: number,
+  record: Record<string, unknown>
+): void {
+  if (!sqlite.inTransaction || sqlite.readonly || record.id !== workspaceId)
+    throw new ControlProductPreconditionError();
+  const recordJson = JSON.stringify(record);
+  if (expectedRevision === 0) {
+    sqlite
+      .prepare(
+        'INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES (?,1,1,?)'
+      )
+      .run(workspaceId, recordJson);
+    return;
+  }
+  const updated = sqlite
+    .prepare(
+      'UPDATE control_workspaces SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
+    )
+    .run(recordJson, workspaceId, expectedRevision);
+  if (updated.changes !== 1) throw new ControlProductPreconditionError();
 }
 
 /** Resolves the existing native retained-work byte binding; canonical product retention does not depend on capture enablement or Knowledge authority. */

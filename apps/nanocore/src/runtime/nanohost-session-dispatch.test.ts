@@ -43,7 +43,10 @@ import {
   createTestServerThread,
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
-import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
@@ -51,6 +54,7 @@ import {
   createNanoHostCleanupContinuation,
   type NanoHostCleanupClaim,
 } from './nanohost-cleanup-continuation.js';
+import { nanoHostBackendSessionId, nanoHostSandboxId } from './nanohost-effect-identity.js';
 import type { NanoHostHarnessResult } from './nanohost-harness.js';
 import type { AllocateNanoHostRuntimeTargetConnectionGenerationInput } from './nanohost-runtime-target.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
@@ -68,6 +72,72 @@ import {
   settleAdmittedWorkerImageInTransaction,
   type WorkerImageSettlement,
 } from './worker-image-settlements-records.js';
+
+/** Stock canonical physical Epochs. Same vectors as the native environment and S6 witnesses. */
+const EPOCH_A = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+const EPOCH_B = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+const EPOCH_D = 'hepoch_019af584-8888-7abc-8123-456789abcdef';
+const EPOCH_E = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
+
+/** Canonical Sandbox scope for one fixture label. The label is only the allocation key. */
+function fixtureIncarnation(key: string) {
+  const incarnationId = testEntityId('sbxi', key);
+  const packageSnapshotId = 'fixture-package';
+  return {
+    incarnationId,
+    sandboxId: nanoHostSandboxId(incarnationId),
+    backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
+    packageSnapshotId,
+    attachmentGeneration: 1,
+  };
+}
+
+/** Posted stop proof. The schema requires the request id on this object. */
+function deleteProof(
+  scope: { readonly incarnationId: string; readonly sandboxId: string },
+  requestId: string,
+  epoch: string
+) {
+  return {
+    requestId,
+    state: 'deleted' as const,
+    proofKind: 'exact' as const,
+    incarnationId: scope.incarnationId,
+    sandboxId: scope.sandboxId,
+    originPhysicalEpoch: epoch,
+    observingPhysicalEpoch: epoch,
+  };
+}
+
+/** Caller-facing stop proof. The product drops requestId after correlating the command. */
+function consumedDelete(
+  scope: { readonly incarnationId: string; readonly sandboxId: string },
+  epoch: string
+) {
+  return {
+    state: 'deleted' as const,
+    proofKind: 'exact' as const,
+    incarnationId: scope.incarnationId,
+    sandboxId: scope.sandboxId,
+    originPhysicalEpoch: epoch,
+    observingPhysicalEpoch: epoch,
+  };
+}
+
+/** Polled delete or bridge.close command. Every scope field is part of the expected value. */
+function scopedCommand(
+  scope: ReturnType<typeof fixtureIncarnation>,
+  requestId: string,
+  attachmentGeneration = false
+) {
+  return {
+    incarnationId: scope.incarnationId,
+    backendSessionId: scope.backendSessionId,
+    sandboxId: scope.sandboxId,
+    ...(attachmentGeneration ? { attachmentGeneration: scope.attachmentGeneration } : {}),
+    requestId,
+  };
+}
 
 function allocateDispatchTarget(
   fixture: ReturnType<typeof openNanoHostTestOwner>,
@@ -153,13 +223,13 @@ it.each([
       });
       await dispatch.readiness!(
         connection,
-        Buffer.from(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
-        ),
+        Buffer.from(JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })),
         target
       );
       const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
+      const originalScope = fixtureIncarnation('original-sandbox');
       const command = { kind: 'sandbox.delete', requestId: 'c'.repeat(64) } as const;
+      const proof = deleteProof(originalScope, command.requestId, ready.physicalEpoch!);
       const claim = {
         lease: { grant: { attemptId: 'cleanup-test', operationId: 'submit-test' } },
         session: { state: 'cleanup-pending', backendSessionId: 'original-sandbox' },
@@ -206,16 +276,10 @@ it.each([
             consumeResult,
           },
         ]);
-        await expect(
-          dispatch.result(connection, command.kind, {
-            requestId: command.requestId,
-            sandboxId: 'original-sandbox',
-            state: 'deleted',
-          })
-        ).resolves.toBeUndefined();
+        await expect(dispatch.result(connection, command.kind, proof)).resolves.toBeUndefined();
         await expect(later).resolves.toEqual({
           kind: 'sandbox.delete',
-          result: { sandboxId: 'original-sandbox', state: 'deleted' },
+          result: consumedDelete(originalScope, ready.physicalEpoch!),
         });
         expect(consumeResult).toHaveBeenCalledOnce();
         await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
@@ -241,7 +305,11 @@ it.each([
 
       const result = dispatch.effect({
         ...command,
-        input: { sandboxId: 'original-sandbox' },
+        input: {
+          incarnationId: originalScope.incarnationId,
+          backendSessionId: originalScope.backendSessionId,
+          sandboxId: originalScope.sandboxId,
+        },
         signal: cancel.signal,
         cleanupCarriage: {
           target: claim.target,
@@ -280,16 +348,11 @@ it.each([
         expect(continuation.withdraw(final)).toBeNull();
         if (transferred)
           expect(() => continuation.admit(command)).toThrow('no live dispatch right');
-        await expect(dispatch.poll(connection, command.kind)).resolves.toEqual({
-          sandboxId: 'original-sandbox',
-          requestId: command.requestId,
-        });
-        await dispatch.result(connection, command.kind, {
-          sandboxId: 'original-sandbox',
-          requestId: command.requestId,
-          state: 'deleted',
-        });
-        await expect(result).resolves.toEqual({ sandboxId: 'original-sandbox', state: 'deleted' });
+        await expect(dispatch.poll(connection, command.kind)).resolves.toEqual(
+          scopedCommand(originalScope, command.requestId)
+        );
+        await dispatch.result(connection, command.kind, proof);
+        await expect(result).resolves.toEqual(consumedDelete(originalScope, ready.physicalEpoch!));
       } else {
         await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
         await expect(result).rejects.toThrow();
@@ -320,7 +383,7 @@ describe('authoritative NanoHost session dispatch', () => {
     const result = await app.request('/api/nanohost/transport/session/readiness', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) }),
+      body: JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) }),
     });
     expect(result.status).toBe(503);
     expect(readiness).not.toHaveBeenCalled();
@@ -379,7 +442,13 @@ describe('authoritative NanoHost session dispatch', () => {
       const app = new Hono<{ Variables: AuthVariables }>();
       app.use(createHttpTelemetryMiddleware());
       const requestId = 'b'.repeat(64);
-      const command = { sandboxId: 'private-body-canary', requestId };
+      const traceScope = fixtureIncarnation('private-body-canary');
+      const command = {
+        incarnationId: traceScope.incarnationId,
+        backendSessionId: traceScope.backendSessionId,
+        sandboxId: traceScope.sandboxId,
+        requestId,
+      };
       let result: Promise<unknown> | undefined;
       app.post('/enqueue/:id', (c) => {
         result = dispatch.effect({ kind: 'sandbox.delete', requestId, input: command });
@@ -387,13 +456,16 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       const importBody = Buffer.from('raw-body-canary');
       const importId = 'e'.repeat(64);
+      const importScope = fixtureIncarnation('private-import-canary');
       let imported: Promise<unknown> | undefined;
       app.post('/import/:id', (c) => {
         imported = dispatch.effect({
           kind: 'reference.import',
           requestId: importId,
           input: {
-            sandboxId: 'fixture-sandbox',
+            incarnationId: importScope.incarnationId,
+            attachmentGeneration: importScope.attachmentGeneration,
+            sandboxId: importScope.sandboxId,
             slot: 'worktree',
             entryKind: 'file',
             executable: false,
@@ -465,7 +537,7 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(
           (
             await post('/api/nanohost/transport/session/readiness', {
-              physicalEpoch: 'a'.repeat(64),
+              physicalEpoch: EPOCH_A,
               receiptStoreId: 'b'.repeat(64),
             })
           ).headers[':status']
@@ -476,13 +548,13 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(JSON.parse(carried.body)).toEqual(command);
         const hostTraceId = 'c'.repeat(32);
         const hostSpanId = 'd'.repeat(16);
-        const response = { requestId, sandboxId: command.sandboxId, state: 'deleted' };
+        const response = deleteProof(traceScope, requestId, EPOCH_A);
         const returned = {
           traceparent: `00-${hostTraceId}-${hostSpanId}-01`,
           tracestate: 'vendor=private-header-canary',
         };
         expect((await post(`${path}/result`, response, returned)).headers[':status']).toBe(204);
-        await expect(result).resolves.toEqual({ sandboxId: command.sandboxId, state: 'deleted' });
+        await expect(result).resolves.toEqual(consumedDelete(traceScope, EPOCH_A));
         // An acknowledged duplicate is delivery replay, not another effect acceptance.
         expect((await post(`${path}/result`, response, returned)).headers[':status']).toBe(204);
         const idle = await post(path, {});
@@ -528,7 +600,7 @@ describe('authoritative NanoHost session dispatch', () => {
             const importResult = {
               requestId: importId,
               byteLength: importBody.length,
-              reference: 'sandbox://fixture-sandbox/worktree/fixture.txt',
+              reference: `sandbox://${importScope.sandboxId}/worktree/fixture.txt`,
             };
             expect(
               (
@@ -646,22 +718,36 @@ describe('authoritative NanoHost session dispatch', () => {
       };
       expect(
         await post('/api/nanohost/transport/session/readiness', {
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: EPOCH_A,
           receiptStoreId: 'b'.repeat(64),
         })
       ).toEqual({ status: 204, body: '' });
       let serial = 0;
       const queue = async (kind: 'sandbox.delete' | 'bridge.close' = 'sandbox.delete') => {
         const requestId = (++serial).toString(16).padStart(64, '0');
-        const sandboxId = `sandbox-resources-${serial}`;
+        const scope = fixtureIncarnation(`sandbox-resources-${serial}`);
+        const sandboxId = scope.sandboxId;
         const result = dispatch
-          .effect({ kind, requestId, input: { sandboxId } })
+          .effect({
+            kind,
+            requestId,
+            input: {
+              incarnationId: scope.incarnationId,
+              backendSessionId: scope.backendSessionId,
+              sandboxId,
+              ...(kind === 'bridge.close'
+                ? { attachmentGeneration: scope.attachmentGeneration }
+                : {}),
+            },
+          })
           .catch((error: unknown) => error);
         const path = `/api/nanohost/transport/effects/${kind}`;
         const command = await post(path, {});
         expect(command.status).toBe(200);
-        expect(JSON.parse(command.body)).toMatchObject({ requestId, sandboxId });
-        return { path, requestId, sandboxId, result };
+        expect(JSON.parse(command.body)).toEqual(
+          scopedCommand(scope, requestId, kind === 'bridge.close')
+        );
+        return { path, requestId, sandboxId, incarnationId: scope.incarnationId, result };
       };
 
       // Values and limits come from the resource owner, not production constants.
@@ -676,9 +762,11 @@ describe('authoritative NanoHost session dispatch', () => {
       };
       const complete = await queue();
       const response = {
-        requestId: complete.requestId,
-        sandboxId: complete.sandboxId,
-        state: 'deleted',
+        ...deleteProof(
+          { incarnationId: complete.incarnationId, sandboxId: complete.sandboxId },
+          complete.requestId,
+          EPOCH_A
+        ),
         resourceSummary: summary,
         note: 'PRIVATE_IGNORED_ADDITION',
       };
@@ -690,8 +778,10 @@ describe('authoritative NanoHost session dispatch', () => {
       const completed = await complete.result;
       // Soft comparisons let the independent fallback and receipt assertions run on baseline.
       expect.soft(completed).toEqual({
-        sandboxId: complete.sandboxId,
-        state: 'deleted',
+        ...consumedDelete(
+          { incarnationId: complete.incarnationId, sandboxId: complete.sandboxId },
+          EPOCH_A
+        ),
         resourceSummary: summary,
       });
 
@@ -704,9 +794,11 @@ describe('authoritative NanoHost session dispatch', () => {
       ]) {
         expect(
           await post(`${complete.path}/result`, {
-            requestId: complete.requestId,
-            sandboxId: complete.sandboxId,
-            state: 'deleted',
+            ...deleteProof(
+              { incarnationId: complete.incarnationId, sandboxId: complete.sandboxId },
+              complete.requestId,
+              EPOCH_A
+            ),
             ...resourceFields,
           })
         ).toEqual({ status: 204, body: '' });
@@ -722,15 +814,19 @@ describe('authoritative NanoHost session dispatch', () => {
       const sparseSummary = { oomKillCount: 0, backendOomKilled: false, cpuUsageSeconds: 0.25 };
       expect(
         await post(`${partial.path}/result`, {
-          requestId: partial.requestId,
-          sandboxId: partial.sandboxId,
-          state: 'deleted',
+          ...deleteProof(
+            { incarnationId: partial.incarnationId, sandboxId: partial.sandboxId },
+            partial.requestId,
+            EPOCH_A
+          ),
           resourceSummary: sparseSummary,
         })
       ).toEqual({ status: 204, body: '' });
       expect.soft(await partial.result).toEqual({
-        sandboxId: partial.sandboxId,
-        state: 'deleted',
+        ...consumedDelete(
+          { incarnationId: partial.incarnationId, sandboxId: partial.sandboxId },
+          EPOCH_A
+        ),
         resourceSummary: sparseSummary,
       });
 
@@ -753,13 +849,20 @@ describe('authoritative NanoHost session dispatch', () => {
         const pending = await queue();
         expect(
           await post(`${pending.path}/result`, {
-            requestId: pending.requestId,
-            sandboxId: pending.sandboxId,
-            state: 'deleted',
+            ...deleteProof(
+              { incarnationId: pending.incarnationId, sandboxId: pending.sandboxId },
+              pending.requestId,
+              EPOCH_A
+            ),
             ...resourceFields,
           })
         ).toEqual({ status: 204, body: '' });
-        expect(await pending.result).toEqual({ sandboxId: pending.sandboxId, state: 'deleted' });
+        expect(await pending.result).toEqual(
+          consumedDelete(
+            { incarnationId: pending.incarnationId, sandboxId: pending.sandboxId },
+            EPOCH_A
+          )
+        );
       }
       const bridge = await queue('bridge.close');
       expect(
@@ -770,7 +873,10 @@ describe('authoritative NanoHost session dispatch', () => {
           resourceSummary: summary,
         })
       ).toEqual({ status: 204, body: '' });
-      expect(await bridge.result).toEqual({ sandboxId: bridge.sandboxId, state: 'closed' });
+      expect(await bridge.result).toEqual({
+        sandboxId: bridge.sandboxId,
+        state: 'closed',
+      });
 
       const failed = await queue();
       expect(
@@ -854,12 +960,15 @@ describe('authoritative NanoHost session dispatch', () => {
         return { headers, body: Buffer.concat(chunks) };
       };
       await post('/api/nanohost/transport/session/readiness', {
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: EPOCH_A,
         receiptStoreId: 'b'.repeat(64),
       });
       const path = '/api/nanohost/transport/effects/reference.import';
+      const skillScope = fixtureIncarnation('sandbox-skill-import');
       const common = {
-        sandboxId: 'sandbox-skill-import',
+        incarnationId: skillScope.incarnationId,
+        attachmentGeneration: skillScope.attachmentGeneration,
+        sandboxId: skillScope.sandboxId,
         slot: 'worker-supply',
         relativePath: 'as_skill/supply/inputs/repo-guidelines/empty-dir',
       };
@@ -948,6 +1057,8 @@ describe('authoritative NanoHost session dispatch', () => {
       ]);
       const providerDigest = `sha256:${createHash('sha256').update(providerMaterial).digest('hex')}`;
       const providerInput = {
+        incarnationId: common.incarnationId,
+        attachmentGeneration: common.attachmentGeneration,
         sandboxId: common.sandboxId,
         slot: 'runtime-credential',
         relativePath: 'provider_wire/plan_provider_wire/receipt_provider_wire',
@@ -1108,7 +1219,7 @@ describe('authoritative NanoHost session dispatch', () => {
           physical,
           Buffer.from(
             JSON.stringify({
-              physicalEpoch: 'a'.repeat(64),
+              physicalEpoch: EPOCH_A,
               receiptStoreId: 'b'.repeat(64),
               note: 'ignored',
             })
@@ -1191,7 +1302,7 @@ describe('authoritative NanoHost session dispatch', () => {
           fixture.command
         );
         if (kind === 'sandbox.create') {
-          const receipt = stockCreateReceipt(fixture.command, 'a'.repeat(64));
+          const receipt = stockCreateReceipt(fixture.command, EPOCH_A);
           await current.result(physical, kind, { ...receipt.live, requestId: request.requestId });
           await expect(outcome).resolves.toEqual(receipt.consumer);
           await expect(
@@ -1227,20 +1338,28 @@ describe('authoritative NanoHost session dispatch', () => {
                             ? { releaseIdentity: TEST_WORKER_RELEASE_IDENTITY }
                             : {}),
                         }
-                      : {
-                          sandboxId: fixture.command.sandboxId,
-                          state: 'deleted',
-                          ...(storage
-                            ? {
-                                storage: {
-                                  ...storage,
-                                  targets: (storage.targets as Record<string, unknown>[]).map(
-                                    (entry) => ({ ...entry, initialized: true })
-                                  ),
-                                },
-                              }
-                            : {}),
-                        };
+                      : kind === 'sandbox.delete'
+                        ? consumedDelete(
+                            {
+                              incarnationId: String(fixture.command.incarnationId),
+                              sandboxId: String(fixture.command.sandboxId),
+                            },
+                            EPOCH_A
+                          )
+                        : {
+                            sandboxId: fixture.command.sandboxId,
+                            state: 'closed',
+                            ...(storage
+                              ? {
+                                  storage: {
+                                    ...storage,
+                                    targets: (storage.targets as Record<string, unknown>[]).map(
+                                      (entry) => ({ ...entry, initialized: true })
+                                    ),
+                                  },
+                                }
+                              : {}),
+                          };
           const extended: Record<string, unknown> = {
             ...resultCore,
             requestId: request.requestId,
@@ -1287,9 +1406,7 @@ describe('authoritative NanoHost session dispatch', () => {
       });
       await live.readiness!(
         physical,
-        Buffer.from(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
-        ),
+        Buffer.from(JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })),
         {
           ...target,
           coreDb,
@@ -1467,7 +1584,7 @@ describe('authoritative NanoHost session dispatch', () => {
         return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
       };
       const readinessPath = '/api/nanohost/transport/session/readiness';
-      const epoch = 'a'.repeat(64);
+      const epoch = EPOCH_A;
       expect(
         (await post(readinessPath, { physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })).status
       ).toBe(204);
@@ -1569,7 +1686,7 @@ describe('authoritative NanoHost session dispatch', () => {
           connectionGeneration: 1,
           physicalConnection: physical,
         });
-        const epoch = 'a'.repeat(64);
+        const epoch = EPOCH_A;
         await dispatch.readiness!(
           physical,
           Buffer.from(JSON.stringify({ physicalEpoch: epoch, receiptStoreId: 'b'.repeat(64) })),
@@ -1580,11 +1697,19 @@ describe('authoritative NanoHost session dispatch', () => {
           }
         );
         const requestId = 'b'.repeat(64);
-        const sandboxId = 'retained-cleanup';
-        const body = { sandboxId, state: kind === 'bridge.close' ? 'closed' : 'deleted' };
+        const retainedScope = fixtureIncarnation('retained-cleanup');
+        const sandboxId = retainedScope.sandboxId;
+        const observed =
+          kind === 'sandbox.delete'
+            ? consumedDelete(retainedScope, epoch)
+            : { sandboxId, state: 'closed' as const };
+        const posted =
+          kind === 'sandbox.delete'
+            ? deleteProof(retainedScope, requestId, epoch)
+            : { sandboxId, state: 'closed' as const, requestId };
         const consumer = vi.fn(async (value: unknown) => {
           const index = consumer.mock.calls.length - 1;
-          expect(value).toEqual(body);
+          expect(value).toEqual(observed);
           if (index > 1) throw new Error('Unexpected extra original consumption.');
           entered[index]!.resolve();
           await commit[index]!.promise;
@@ -1594,12 +1719,21 @@ describe('authoritative NanoHost session dispatch', () => {
         original = dispatch.effect({
           kind,
           requestId,
-          input: { sandboxId },
+          input: {
+            incarnationId: retainedScope.incarnationId,
+            backendSessionId: retainedScope.backendSessionId,
+            sandboxId,
+            ...(kind === 'bridge.close'
+              ? { attachmentGeneration: retainedScope.attachmentGeneration }
+              : {}),
+          },
           signal: abort.signal,
           consumeResult: consumer,
         });
         void original.catch(() => undefined);
-        await expect(dispatch.poll(physical, kind)).resolves.toEqual({ sandboxId, requestId });
+        await expect(dispatch.poll(physical, kind)).resolves.toEqual(
+          scopedCommand(retainedScope, requestId, kind === 'bridge.close')
+        );
         const expectation = {
           kind,
           requestId,
@@ -1614,7 +1748,7 @@ describe('authoritative NanoHost session dispatch', () => {
         );
         for (const mismatch of [
           { ...expectation, requestId: 'c'.repeat(64) },
-          { ...expectation, originPhysicalEpoch: 'd'.repeat(64) },
+          { ...expectation, originPhysicalEpoch: EPOCH_D },
         ])
           expect(() => dispatch.expectResultOnly!([mismatch])).toThrow(/conflict|pending|origin/i);
 
@@ -1630,9 +1764,20 @@ describe('authoritative NanoHost session dispatch', () => {
         );
         await expect(dispatch.poll(physical, kind)).resolves.toBeNull();
         await expect(
-          dispatch.effect({ kind, requestId: 'e'.repeat(64), input: { sandboxId: 'excluded' } })
+          dispatch.effect({
+            kind,
+            requestId: 'e'.repeat(64),
+            input: {
+              incarnationId: retainedScope.incarnationId,
+              backendSessionId: retainedScope.backendSessionId,
+              sandboxId,
+              ...(kind === 'bridge.close'
+                ? { attachmentGeneration: retainedScope.attachmentGeneration }
+                : {}),
+            },
+          })
         ).rejects.toThrow(/pending|enqueued|busy/i);
-        const result = { ...body, requestId };
+        const result = posted;
         const refused = dispatch.result(physical, kind, result);
         deliveries.push(refused);
         void refused.catch(() => undefined);
@@ -1670,7 +1815,7 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(replacementConsumer).not.toHaveBeenCalled();
         commit[1]!.resolve();
         await retried;
-        await expect(retained).resolves.toEqual({ kind, result: body });
+        await expect(retained).resolves.toEqual({ kind, result: observed });
         expect(acknowledged).toBe(true);
         await expect(original).rejects.toThrow(/allowance ended/);
         await expect(dispatch.result(physical, kind, result)).resolves.toBeUndefined();
@@ -1761,7 +1906,7 @@ describe('authoritative NanoHost session dispatch', () => {
       expect(
         (
           await post('/api/nanohost/transport/session/readiness', {
-            physicalEpoch: 'e'.repeat(64),
+            physicalEpoch: EPOCH_E,
             receiptStoreId: 'b'.repeat(64),
           })
         ).status
@@ -1856,7 +2001,10 @@ describe('authoritative NanoHost session dispatch', () => {
       ).not.toBe(204);
       expect(await invalidBaseline.result).toBeInstanceOf(Error);
       const abandoned = await queue();
-      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(physicalConnection!);
+      const oldDelivery = dispatch.beginWorkspaceCollectionDelivery!(
+        physicalConnection!,
+        abandoned.id
+      );
       oldDelivery.abandon();
       expect(await abandoned.result).toBeInstanceOf(Error);
       const independent = await queue();
@@ -1911,9 +2059,6 @@ describe('authoritative NanoHost session dispatch', () => {
       ).toBe(204);
       expect(await additive.result).toEqual({ outcome: 'no_new_head', unstable: false });
       for (const malformed of [
-        () => 'null',
-        () => '[]',
-        () => Buffer.from([0xff]),
         (id: string) =>
           `{"requestId":"${id}","outcome":"no_new_head","unstable":false,"outco\\u006de":"credential_hit"}`,
         (id: string) =>
@@ -1923,15 +2068,6 @@ describe('authoritative NanoHost session dispatch', () => {
         (id: string) => JSON.stringify({ requestId: id, outcome: 'unknown' }),
         (id: string) =>
           JSON.stringify({ requestId: id, outcome: 'recovery_required', cause: 'unknown' }),
-        (_id: string) =>
-          JSON.stringify({ requestId: 'f'.repeat(64), outcome: 'no_new_head', unstable: false }),
-        (id: string) =>
-          JSON.stringify({
-            requestId: id,
-            outcome: 'no_new_head',
-            unstable: false,
-            future: 'x'.repeat(512 * 1024),
-          }),
       ]) {
         const queued = await queue();
         expect((await post(`${path}/result`, malformed(queued.id))).status).not.toBe(204);
@@ -1939,7 +2075,6 @@ describe('authoritative NanoHost session dispatch', () => {
         expect((await post(path, {})).status).toBe(204);
       }
       for (const changedHeaders of [
-        { 'x-openkit-request-id': 'f'.repeat(64) },
         { 'x-openkit-head': `${head.tree} ${head.manifest}` },
         { 'x-openkit-head': `${'a'.repeat(64)} ${head.manifest}` },
         { 'x-openkit-previous-head': `${'9'.repeat(40)} ${head.manifest}` },
@@ -1974,7 +2109,10 @@ describe('authoritative NanoHost session dispatch', () => {
       try {
         const phased = await queue();
         await vi.advanceTimersByTimeAsync(119000);
-        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const phasedDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          phased.id
+        );
         await vi.advanceTimersByTimeAsync(2000);
         expect(phasedDelivery.signal?.aborted).toBe(false);
         expect(
@@ -1997,14 +2135,17 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(await lost.result).toBeInstanceOf(Error);
         expect((await post(path, {})).status).toBe(204);
         const absolute = await queue();
-        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        const absoluteDelivery = dispatch.beginWorkspaceCollectionDelivery(
+          physicalConnection!,
+          absolute.id
+        );
         await vi.advanceTimersByTimeAsync(119000);
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, absolute.id);
         await vi.advanceTimersByTimeAsync(1000);
         expect(absoluteDelivery.signal?.aborted).toBe(true);
         expect(await absolute.result).toBeInstanceOf(Error);
         const interrupted = await queue();
-        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!);
+        dispatch.beginWorkspaceCollectionDelivery(physicalConnection!, interrupted.id);
         const cancel = vi.fn();
         let markReading!: () => void;
         const reading = new Promise<void>((resolve) => {
@@ -2104,6 +2245,249 @@ describe('authoritative NanoHost session dispatch', () => {
     }
   });
 
+  async function startCollectionIsolationHost() {
+    const nanoHost = openNanoHostTestOwner();
+    const root = mkdtempSync(join(tmpdir(), 'openkit-collection-w6-'));
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({
+      coreDb,
+      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+      sessionAuthority: authority,
+    });
+    const target = { deploymentId: 'collection-w6', identityId: 'collection-w6' };
+    await allocateDispatchTarget(nanoHost, {
+      ...target,
+      targetId: target.identityId,
+      observedAt: new Date().toISOString(),
+    });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: nanoHost.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let admitted = false;
+    const server = createHttp2Server((request, response) => {
+      if (!admitted) {
+        authority.admit({
+          connectionGeneration: 1,
+          identityId: target.identityId,
+          physicalConnection: readNanoHostPhysicalConnectionContext(request)!,
+        });
+        admitted = true;
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string')
+      throw new Error('Missing collection isolation test address.');
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    const post = async (
+      routePath: string,
+      body: unknown,
+      extraHeaders: Record<string, string> = {}
+    ) => {
+      const stream = client.request({
+        ':method': 'POST',
+        ':path': routePath,
+        'content-type': 'application/json',
+        ...extraHeaders,
+      });
+      const headers = once(stream, 'response');
+      stream.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+      const [responseHeaders] = await headers;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    expect(
+      (
+        await post('/api/nanohost/transport/session/readiness', {
+          physicalEpoch: EPOCH_E,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ).status
+    ).toBe(204);
+    const path = '/api/nanohost/transport/effects/workspace.collect';
+    const head = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const captureInput = {
+      storageRef: 'wst_00000000-0000-75b8-8427-7b4778a52c54',
+      scopeDigest: `sha256:${'b'.repeat(64)}`,
+      attachmentGeneration: 1,
+      sandboxId: 'sandbox-collection',
+      workSlot: 'slot-collection',
+      collectionId: 'capture',
+      mode: 'capture',
+      acceptedBase: head,
+      previousHead: head,
+      checkValues: {
+        runtimeEnv: ['private-value'],
+        loopbackDigests: ['c'.repeat(64), 'd'.repeat(64)],
+      },
+    };
+    let serial = 0;
+    const queue = async () => {
+      const id = (++serial).toString(16).padStart(64, '0');
+      let settled = false;
+      const result = dispatch
+        .effect({ kind: 'workspace.collect' as never, requestId: id, input: captureInput })
+        .catch((error: unknown) => error)
+        .then((value) => {
+          settled = true;
+          return value;
+        });
+      const command = await post(path, {});
+      expect(command.status).toBe(200);
+      expect(JSON.parse(command.body).requestId).toBe(id);
+      return { id, result, isSettled: () => settled };
+    };
+    return {
+      path,
+      head,
+      post,
+      queue,
+      async close() {
+        client.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('S4P W6 — refuses workspace.collect reports with a foreign JSON requestId or foreign raw request header without abandoning B waiter or timer, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      // 1. Foreign JSON requestId is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitJson = await h.queue();
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: 'f'.repeat(64),
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitJson.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitJson.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitJson.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 2. Foreign raw x-openkit-request-id header is refused while B's waiter remains intact and accepts B's exact result once.
+      const waitRaw = await h.queue();
+      const bytes = Buffer.from('candidate');
+      expect(
+        (
+          await h.post(`${h.path}/result`, bytes, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(bytes.length),
+            'x-openkit-request-id': 'f'.repeat(64),
+            'x-openkit-head': `${'3'.repeat(40)} ${'4'.repeat(40)}`,
+            'x-openkit-previous-head': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-accepted-base': `${h.head.tree} ${h.head.manifest}`,
+            'x-openkit-unstable': 'false',
+            'x-openkit-byte-length': String(bytes.length),
+            'x-openkit-sha256': `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          })
+        ).status
+      ).not.toBe(204);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(waitRaw.isSettled()).toBe(false);
+      expect(
+        (
+          await h.post(`${h.path}/result`, {
+            requestId: waitRaw.id,
+            outcome: 'no_new_head',
+            unstable: false,
+          })
+        ).status
+      ).toBe(204);
+      expect(await waitRaw.result).toEqual({ outcome: 'no_new_head', unstable: false });
+      expect((await h.post(h.path, {})).status).toBe(204);
+
+      // 3. B's original timer stays intact after a foreign report and still expires at the collection deadline.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const timed = await h.queue();
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: 'f'.repeat(64),
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).not.toBe(204);
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(timed.isSettled()).toBe(false);
+        await vi.advanceTimersByTimeAsync(121_000);
+        expect(timed.isSettled()).toBe(true);
+        expect(await timed.result).toBeInstanceOf(Error);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('S4P W6 — refuses anonymous malformed or over-limit workspace.collect result bytes without abandoning B waiter, then accepts B exact result once', async () => {
+    const h = await startCollectionIsolationHost();
+    try {
+      for (const anonymousOrOverLimit of [
+        () => 'null',
+        () => '[]',
+        () => Buffer.from([0xff]),
+        (id: string) =>
+          JSON.stringify({
+            requestId: id,
+            outcome: 'no_new_head',
+            unstable: false,
+            future: 'x'.repeat(512 * 1024),
+          }),
+      ]) {
+        const queued = await h.queue();
+        expect((await h.post(`${h.path}/result`, anonymousOrOverLimit(queued.id))).status).not.toBe(
+          204
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(queued.isSettled()).toBe(false);
+        expect(
+          (
+            await h.post(`${h.path}/result`, {
+              requestId: queued.id,
+              outcome: 'no_new_head',
+              unstable: false,
+            })
+          ).status
+        ).toBe(204);
+        expect(await queued.result).toEqual({ outcome: 'no_new_head', unstable: false });
+        expect((await h.post(h.path, {})).status).toBe(204);
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
   it('keeps prepared-image effects off the wire without a mixed settlement owner', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-image-settlement-')));
     applyMigrations(coreDb);
@@ -2181,17 +2565,13 @@ describe('authoritative NanoHost session dispatch', () => {
       );
       await dispatch.readiness!(
         physical,
-        Buffer.from(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
-        ),
+        Buffer.from(JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })),
         target
       );
       await expect(
         dispatch.readiness!(
           physical,
-          Buffer.from(
-            JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
-          ),
+          Buffer.from(JSON.stringify({ physicalEpoch: EPOCH_B, receiptStoreId: 'b'.repeat(64) })),
           target
         )
       ).rejects.toThrow(/physical Epoch changed/i);
@@ -2199,11 +2579,16 @@ describe('authoritative NanoHost session dispatch', () => {
       const readbackEntered = Promise.withResolvers<void>();
       const releaseReadback = Promise.withResolvers<void>();
       const rejectedId = 'd'.repeat(64);
+      const withdrawnScope = fixtureIncarnation('fixture-withdrawn-sandbox');
       let readbackCalls = 0;
       const withdrawn = dispatch.effect({
         kind: 'sandbox.delete',
         requestId: rejectedId,
-        input: { sandboxId: 'fixture-withdrawn-sandbox' },
+        input: {
+          incarnationId: withdrawnScope.incarnationId,
+          backendSessionId: withdrawnScope.backendSessionId,
+          sandboxId: withdrawnScope.sandboxId,
+        },
         beforeDelivery: async () => {
           readbackCalls += 1;
           readbackEntered.resolve();
@@ -2284,7 +2669,7 @@ describe('authoritative NanoHost session dispatch', () => {
       readiness.readiness(
         retiredHandle,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         )
       )
     ).rejects.toThrow(/native|connection|authoritative|fenc/i);
@@ -2312,18 +2697,17 @@ describe('authoritative NanoHost session dispatch', () => {
     expect(effectHandler).not.toHaveBeenCalled();
   });
 
-  it.each(
-    (['success', 'effect_failed'] as const).flatMap((outcome) =>
-      (
-        [
-          'acknowledgement',
-          'consumer rejection',
-          'physical replacement',
-          'pending replacement',
-        ] as const
-      ).map((boundary) => ({ outcome, boundary }))
-    )
-  )('guards $outcome consumption across $boundary', async ({ outcome, boundary }) => {
+  async function runResultContinuationCase({
+    outcome,
+    boundary,
+  }: {
+    readonly outcome: 'success' | 'effect_failed';
+    readonly boundary:
+      | 'acknowledgement'
+      | 'consumer rejection'
+      | 'physical replacement'
+      | 'pending replacement';
+  }) {
     const root = mkdtempSync(join(tmpdir(), 'openkit-result-continuation-'));
     const nanoHost = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
@@ -2337,7 +2721,7 @@ describe('authoritative NanoHost session dispatch', () => {
       identityId: 'continuation',
       targetId: 'continuation',
     };
-    const epoch = 'a'.repeat(64);
+    const epoch = EPOCH_A;
     let acceptConnection: ((connection: object) => void) | undefined;
     const server = createHttp2Server((request, response) => {
       const connection = readNanoHostPhysicalConnectionContext(request);
@@ -2382,12 +2766,16 @@ describe('authoritative NanoHost session dispatch', () => {
       };
       const physical = await connect(1);
       const requestId = 'b'.repeat(64);
-      const sandboxId = 'continuation-sandbox';
-      const body =
+      const continuationScope = fixtureIncarnation('continuation-sandbox');
+      const sandboxId = continuationScope.sandboxId;
+      const observed =
         outcome === 'effect_failed'
-          ? { failureCode: 'effect_failed' }
-          : { sandboxId, state: 'deleted' };
-      const result = { ...body, requestId };
+          ? { failureCode: 'effect_failed' as const }
+          : consumedDelete(continuationScope, epoch);
+      const result =
+        outcome === 'effect_failed'
+          ? { failureCode: 'effect_failed' as const, requestId }
+          : deleteProof(continuationScope, requestId, epoch);
       const consumerError = new Error('Exact consumer acknowledgement refused.');
       let consumerCalls = 0;
       let callerSettled = false;
@@ -2396,10 +2784,14 @@ describe('authoritative NanoHost session dispatch', () => {
       const original = dispatch.effect({
         kind: 'sandbox.delete',
         requestId,
-        input: { sandboxId },
+        input: {
+          incarnationId: continuationScope.incarnationId,
+          backendSessionId: continuationScope.backendSessionId,
+          sandboxId,
+        },
         consumeResult: async (value) => {
           const index = consumerCalls++;
-          expect(value).toEqual(body);
+          expect(value).toEqual(observed);
           if (index > 1) throw new Error('Unexpected third original receipt consumption.');
           entered[index]!.resolve();
           await release[index]!.promise;
@@ -2415,10 +2807,9 @@ describe('authoritative NanoHost session dispatch', () => {
           callerSettled = true;
         }
       );
-      await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
-        sandboxId,
-        requestId,
-      });
+      await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual(
+        scopedCommand(continuationScope, requestId)
+      );
       const delivery = dispatch.result(physical, 'sandbox.delete', result);
       deliveries.push(delivery);
       void delivery.then(
@@ -2442,7 +2833,11 @@ describe('authoritative NanoHost session dispatch', () => {
         dispatch.effect({
           kind: 'sandbox.delete',
           requestId: 'c'.repeat(64),
-          input: { sandboxId: 'excluded-replacement' },
+          input: {
+            incarnationId: continuationScope.incarnationId,
+            backendSessionId: continuationScope.backendSessionId,
+            sandboxId,
+          },
         })
       ).rejects.toThrow(/pending|enqueued|busy/i);
       expect(callerSettled).toBe(false);
@@ -2460,7 +2855,11 @@ describe('authoritative NanoHost session dispatch', () => {
           dispatch.effect({
             kind: 'sandbox.delete',
             requestId: 'c'.repeat(64),
-            input: { sandboxId: 'excluded-successor' },
+            input: {
+              incarnationId: continuationScope.incarnationId,
+              backendSessionId: continuationScope.backendSessionId,
+              sandboxId,
+            },
           })
         ).rejects.toThrow(/pending|enqueued|busy/i);
         await expect(dispatch.poll(successor, 'sandbox.delete')).rejects.toThrow(/unknown|fenc/i);
@@ -2469,11 +2868,26 @@ describe('authoritative NanoHost session dispatch', () => {
       }
 
       let lateDelivery: Promise<void> | undefined;
+      let lateResultSettled = false;
       if (boundary === 'pending replacement') {
-        // Hold both exact deliveries at consumption, then let only the first retire the original.
+        // W6 once-only consumer commit: a second exact report joins the in-flight consumer
+        // without a second invocation and stays held until the first settlement completes.
         lateDelivery = dispatch.result(physical, 'sandbox.delete', result);
         deliveries.push(lateDelivery);
-        await entered[1]!.promise;
+        void lateDelivery.then(
+          () => {
+            lateResultSettled = true;
+          },
+          () => {
+            lateResultSettled = true;
+          }
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(consumerCalls).toBe(1);
+        expect(lateResultSettled).toBe(false);
+        expect(callerSettled).toBe(false);
+        expect(resultSettled).toBe(false);
       }
       release[0]!.resolve();
       if (boundary === 'consumer rejection') {
@@ -2484,7 +2898,11 @@ describe('authoritative NanoHost session dispatch', () => {
           dispatch.effect({
             kind: 'sandbox.delete',
             requestId: 'c'.repeat(64),
-            input: { sandboxId: 'excluded-after-refusal' },
+            input: {
+              incarnationId: continuationScope.incarnationId,
+              backendSessionId: continuationScope.backendSessionId,
+              sandboxId,
+            },
           })
         ).rejects.toThrow(/pending|enqueued|busy/i);
         // Reconcile the same admitted receipt; no original command is dispatched again.
@@ -2494,23 +2912,32 @@ describe('authoritative NanoHost session dispatch', () => {
         expect(callerSettled).toBe(false);
         release[1]!.resolve();
         await reconciliation;
+      } else if (lateDelivery) {
+        await expect(delivery).resolves.toBeUndefined();
+        await expect(lateDelivery).resolves.toBeUndefined();
+        expect(consumerCalls).toBe(1);
       } else {
         await delivery;
       }
       if (outcome === 'effect_failed')
         await expect(original).rejects.toMatchObject({ status: 500 });
-      else await expect(original).resolves.toEqual(body);
+      else await expect(original).resolves.toEqual(observed);
       expect(callerSettled).toBe(true);
       expect(authority.mayCarryWork(physical)).toBe(true);
 
       if (lateDelivery) {
         let replacementSettled = false;
         const replacementId = 'c'.repeat(64);
-        const replacementSandbox = 'replacement-sandbox';
+        const replacementScope = fixtureIncarnation('replacement-sandbox');
+        const replacementSandbox = replacementScope.sandboxId;
         const replacement = dispatch.effect({
           kind: 'sandbox.delete',
           requestId: replacementId,
-          input: { sandboxId: replacementSandbox },
+          input: {
+            incarnationId: replacementScope.incarnationId,
+            backendSessionId: replacementScope.backendSessionId,
+            sandboxId: replacementSandbox,
+          },
         });
         callers.push(replacement);
         void replacement.then(
@@ -2521,22 +2948,17 @@ describe('authoritative NanoHost session dispatch', () => {
             replacementSettled = true;
           }
         );
-        release[1]!.resolve();
-        await expect(lateDelivery).rejects.toMatchObject({ status: 409 });
         expect(replacementSettled).toBe(false);
-        await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual({
-          sandboxId: replacementSandbox,
-          requestId: replacementId,
-        });
-        await dispatch.result(physical, 'sandbox.delete', {
-          requestId: replacementId,
-          sandboxId: replacementSandbox,
-          state: 'deleted',
-        });
-        await expect(replacement).resolves.toEqual({
-          sandboxId: replacementSandbox,
-          state: 'deleted',
-        });
+        await expect(dispatch.poll(physical, 'sandbox.delete')).resolves.toEqual(
+          scopedCommand(replacementScope, replacementId)
+        );
+        await dispatch.result(
+          physical,
+          'sandbox.delete',
+          deleteProof(replacementScope, replacementId, epoch)
+        );
+        await expect(replacement).resolves.toEqual(consumedDelete(replacementScope, epoch));
+        expect(consumerCalls).toBe(1);
       } else {
         const callsBeforeReplay = consumerCalls;
         if (outcome === 'effect_failed')
@@ -2560,6 +2982,24 @@ describe('authoritative NanoHost session dispatch', () => {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+
+  it.each(
+    (['success', 'effect_failed'] as const).flatMap((outcome) =>
+      (['acknowledgement', 'consumer rejection', 'physical replacement'] as const).map(
+        (boundary) => ({ outcome, boundary })
+      )
+    )
+  )('guards $outcome consumption across $boundary', async (scenario) => {
+    await runResultContinuationCase(scenario);
+  });
+
+  it('guards success consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'success', boundary: 'pending replacement' });
+  });
+
+  it('guards effect_failed consumption across pending replacement', async () => {
+    await runResultContinuationCase({ outcome: 'effect_failed', boundary: 'pending replacement' });
   });
 
   it('settles exact ordinary and import typed failures and preserves successor result fences', async () => {
@@ -2619,7 +3059,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         firstPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -2672,7 +3112,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         successorPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -2746,8 +3186,11 @@ describe('authoritative NanoHost session dispatch', () => {
       await expect(buildPromise).resolves.toEqual({ digest: `sha256:${'f'.repeat(64)}` });
 
       const bridgeRequestId = 'c'.repeat(64);
+      const bridgeScope = fixtureIncarnation('bridge-open-special');
       const bridgePromise = dispatch.effect({
         input: {
+          incarnationId: bridgeScope.incarnationId,
+          attachmentGeneration: bridgeScope.attachmentGeneration,
           sandboxBindingRef: 'sandbox-binding-special',
           sandboxIntegrationBindingRef: 'harness-binding-special',
         },
@@ -2755,6 +3198,8 @@ describe('authoritative NanoHost session dispatch', () => {
         requestId: bridgeRequestId,
       });
       await expect(dispatch.poll(successorPhysical, 'bridge.open')).resolves.toEqual({
+        incarnationId: bridgeScope.incarnationId,
+        attachmentGeneration: bridgeScope.attachmentGeneration,
         sandboxBindingRef: 'sandbox-binding-special',
         sandboxIntegrationBindingRef: 'harness-binding-special',
         requestId: bridgeRequestId,
@@ -2846,7 +3291,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         thirdPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -2879,6 +3324,7 @@ describe('authoritative NanoHost session dispatch', () => {
         releaseIdentity: null,
       });
 
+      const specialScope = fixtureIncarnation('sandbox-special');
       const specialRequests = [
         {
           input: {
@@ -2887,7 +3333,9 @@ describe('authoritative NanoHost session dispatch', () => {
             executable: false,
             byteLength: 0,
             relativePath: 'package.json',
-            sandboxId: 'sandbox-special',
+            incarnationId: specialScope.incarnationId,
+            attachmentGeneration: specialScope.attachmentGeneration,
+            sandboxId: specialScope.sandboxId,
             sha256: `sha256:${'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}`,
             slot: 'package-config',
           },
@@ -2926,7 +3374,7 @@ describe('authoritative NanoHost session dispatch', () => {
           });
           const result = {
             byteLength: 0,
-            reference: 'sandbox://sandbox-special/package-config/package.json',
+            reference: `sandbox://${specialScope.sandboxId}/package-config/package.json`,
           };
           await dispatch.result(thirdPhysical, request.kind, { ...result, requestId: freshId });
           await expect(fresh).resolves.toEqual(result);
@@ -2946,7 +3394,7 @@ describe('authoritative NanoHost session dispatch', () => {
           },
           {
             kind: 'sandbox.delete',
-            originPhysicalEpoch: 'a'.repeat(64),
+            originPhysicalEpoch: EPOCH_A,
             requestId: '6'.repeat(64),
           },
         ])
@@ -2974,7 +3422,7 @@ describe('authoritative NanoHost session dispatch', () => {
       const unknownOutcome = dispatch.expectResultOnly!([
         {
           kind: 'sandbox.delete',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: EPOCH_A,
           requestId: unknownRequestId,
         },
       ]).then(
@@ -3003,7 +3451,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         fourthPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3079,21 +3527,27 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         firstPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
 
       const createRequestId = '6'.repeat(64);
+      const createScope = fixtureIncarnation('sandbox-create-cleanup-order');
+      const createPackageSnapshotId = 'aepsnap-create-cleanup-order';
       let createSettled = false;
       const createOutcome = dispatch
         .effect({
           input: {
-            backendSessionId: 'backend-create-cleanup-order',
+            incarnationId: createScope.incarnationId,
+            backendSessionId: nanoHostBackendSessionId(
+              createScope.incarnationId,
+              createPackageSnapshotId
+            ),
+            sandboxId: createScope.sandboxId,
             imageDigest: `sha256:${'a'.repeat(64)}`,
             leaseId: 'lease-create-cleanup-order',
-            packageSnapshotId: 'aepsnap-create-cleanup-order',
-            sandboxId: 'sandbox-create-cleanup-order',
+            packageSnapshotId: createPackageSnapshotId,
             policyIntent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
           },
           kind: 'sandbox.create',
@@ -3113,12 +3567,12 @@ describe('authoritative NanoHost session dispatch', () => {
       const cleanupOutcome = dispatch.expectResultOnly!([
         {
           kind: 'bridge.close',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: EPOCH_A,
           requestId: '7'.repeat(64),
         },
         {
           kind: 'sandbox.delete',
-          originPhysicalEpoch: 'a'.repeat(64),
+          originPhysicalEpoch: EPOCH_A,
           requestId: '8'.repeat(64),
         },
       ]).catch((error: unknown) => error);
@@ -3150,7 +3604,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         successorPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3185,7 +3639,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         freshPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3196,7 +3650,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.reportCreateReceipts!(freshPhysical, {
         schemaVersion: 1,
         storeInstanceId: 'b'.repeat(64),
-        currentPhysicalEpoch: 'a'.repeat(64),
+        currentPhysicalEpoch: EPOCH_A,
         lastReadinessGeneration: 3,
         reports: [{ requestId: createRequestId, status: 'absent', record: null }],
       });
@@ -3280,7 +3734,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         firstPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'a'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3303,7 +3757,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         secondPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_B, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3324,7 +3778,7 @@ describe('authoritative NanoHost session dispatch', () => {
       await dispatch.readiness?.(
         thirdPhysical,
         new TextEncoder().encode(
-          JSON.stringify({ physicalEpoch: 'b'.repeat(64), receiptStoreId: 'b'.repeat(64) })
+          JSON.stringify({ physicalEpoch: EPOCH_B, receiptStoreId: 'b'.repeat(64) })
         ),
         target
       );
@@ -3374,7 +3828,7 @@ describe('authoritative NanoHost session dispatch', () => {
       identityId: 'host-image-retry',
       targetId: 'host-image-retry',
     };
-    const physicalEpoch = 'a'.repeat(64);
+    const physicalEpoch = EPOCH_A;
     const writeReceipt = (write: (sqlite: Database.Database) => void) => {
       const sqlite = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
         fileMustExist: true,
@@ -3863,7 +4317,7 @@ async function privateLoginDispatchFixture(
     identityId: 'private-login',
     targetId: 'private-login',
   };
-  const epoch = 'a'.repeat(64);
+  const epoch = EPOCH_A;
   const app = new Hono<{ Variables: AuthVariables }>();
   let forwarded = 0;
   app.post('/api/worker-control/harness/login', (c) => {
@@ -3991,24 +4445,27 @@ it('recovers the exact accepted sandbox.delete result after dispatcher recreatio
   const kind = 'sandbox.delete';
   const f = await privateLoginDispatchFixture();
   const producer = new AbortController();
+  const releaseScope = fixtureIncarnation('release-refusal-sandbox');
   const reference = {
-    sandboxId: 'release-refusal-sandbox',
     requestId: '6'.repeat(64),
   };
-  const result = {
-    sandboxId: reference.sandboxId,
-    state: 'deleted',
-  };
+  const proof = deleteProof(releaseScope, reference.requestId, f.epoch);
   try {
     const original = f.dispatch
       .effect({
         kind,
         requestId: reference.requestId,
         signal: producer.signal,
-        input: { sandboxId: reference.sandboxId },
+        input: {
+          incarnationId: releaseScope.incarnationId,
+          backendSessionId: releaseScope.backendSessionId,
+          sandboxId: releaseScope.sandboxId,
+        },
       })
       .catch((error: unknown) => error);
-    await expect(f.dispatch.poll(f.physical(), kind)).resolves.toMatchObject(reference);
+    await expect(f.dispatch.poll(f.physical(), kind)).resolves.toEqual(
+      scopedCommand(releaseScope, reference.requestId)
+    );
     producer.abort(new Error('Original Core producer ended before reading the result.'));
     await expect(original).resolves.toBeInstanceOf(Error);
 
@@ -4028,20 +4485,23 @@ it('recovers the exact accepted sandbox.delete result after dispatcher recreatio
       consumeResult: consume,
     };
     const stale = restarted.expectResultOnly!([
-      { ...newExpectation, originPhysicalEpoch: 'b'.repeat(64) },
+      { ...newExpectation, originPhysicalEpoch: EPOCH_B },
     ]);
-    await expect(
-      restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId })
-    ).rejects.toThrow(/different physical Epoch/);
+    await expect(restarted.result(f.physical(), kind, proof)).rejects.toThrow(
+      /different physical Epoch/
+    );
     expect(consume).not.toHaveBeenCalled();
     await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
     await expect(stale).rejects.toThrow(/origin physical Epoch/);
 
     const retained = restarted.expectResultOnly!([newExpectation]);
     await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
-    await restarted.result(f.physical(), kind, { ...result, requestId: reference.requestId });
-    await expect(retained).resolves.toEqual({ kind, result });
-    expect(consume).toHaveBeenCalledExactlyOnceWith(result);
+    await restarted.result(f.physical(), kind, proof);
+    await expect(retained).resolves.toEqual({
+      kind,
+      result: consumedDelete(releaseScope, f.epoch),
+    });
+    expect(consume).toHaveBeenCalledExactlyOnceWith(consumedDelete(releaseScope, f.epoch));
     await expect(restarted.poll(f.physical(), kind)).resolves.toBeNull();
   } finally {
     producer.abort();
@@ -4328,29 +4788,37 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
       };
       expect(
         await post('/api/nanohost/transport/session/readiness', {
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: EPOCH_A,
           receiptStoreId: 'b'.repeat(64),
         })
       ).toEqual({ status: 204, body: '' });
       const requestId = '1'.padStart(64, '0');
-      const sandboxId = 'sandbox-wait-case';
+      const waitScope = fixtureIncarnation('sandbox-wait-case');
+      const sandboxId = waitScope.sandboxId;
       let executions = 0;
       const outcome = dispatch
-        .effect({ kind: 'sandbox.delete', requestId, input: { sandboxId } })
+        .effect({
+          kind: 'sandbox.delete',
+          requestId,
+          input: {
+            incarnationId: waitScope.incarnationId,
+            backendSessionId: waitScope.backendSessionId,
+            sandboxId,
+          },
+        })
         .catch((error: unknown) => error);
       const command = await post('/api/nanohost/transport/effects/sandbox.delete', {});
       expect(command.status).toBe(200);
       executions += 1;
       hold = true;
-      const settled = post('/api/nanohost/transport/effects/sandbox.delete/result', {
-        requestId,
-        sandboxId,
-        state: 'deleted',
-      });
+      const settled = post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(waitScope, requestId, EPOCH_A)
+      );
       // The route has no wait to enter: it answers while the acknowledgement stays held.
       expect(await settled).toEqual({ status: 204, body: '' });
       expect(heldCalls).toBe(0);
-      expect(await outcome).toEqual({ sandboxId, state: 'deleted' });
+      expect(await outcome).toEqual(consumedDelete(waitScope, EPOCH_A));
       expect(executions).toBe(1);
       expect(authority.mayCarryWork(physicalConnection!)).toBe(true);
     } finally {
@@ -4360,6 +4828,491 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
       await once(server, 'close');
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2', () => {
+  async function startW6Http2Host() {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w6-'));
+    const fixture = openNanoHostTestOwner();
+    const coreDb = openCoreDb(root);
+    applyMigrations(coreDb);
+    const target = { deploymentId: 's4p-w6', identityId: 's4p-w6', targetId: 's4p-w6' };
+    await fixture.transition({
+      kind: 'allocate',
+      ...target,
+      observedAt: new Date().toISOString(),
+    });
+    const authority = createNanoHostTransportSessionAuthority();
+    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerNanoHostSessionSemanticRoutes({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      app,
+      coreDb,
+      dispatch,
+      nanoHostConfig: target,
+      nativeStorage: { state: 'ready', value: fixture.storage },
+    });
+    registerNanoHostSessionEffectRoutes({ app, dispatch });
+    const listener = getRequestListener(app.fetch);
+    let currentConnection: object | undefined;
+    let generation = 0;
+    const server = createHttp2Server((request, response) => {
+      const connection = readNanoHostPhysicalConnectionContext(request)!;
+      if (connection !== currentConnection) {
+        currentConnection = connection;
+        generation += 1;
+        authority.admit({
+          connectionGeneration: generation,
+          identityId: target.identityId,
+          physicalConnection: connection,
+        });
+      }
+      void listener(request, response);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+    const openClient = () => connectHttp2(`http://127.0.0.1:${address.port}`);
+    let client = openClient();
+    const postOn = async (conn: ReturnType<typeof connectHttp2>, path: string, body: unknown) => {
+      const stream = conn.request({
+        ':method': 'POST',
+        ':path': path,
+        'content-type': 'application/json',
+      });
+      const received = once(stream, 'response');
+      stream.end(JSON.stringify(body));
+      const [headers] = await received;
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
+    };
+    const post = (path: string, body: unknown) => postOn(client, path, body);
+    const epoch = EPOCH_A;
+    expect(
+      await post('/api/nanohost/transport/session/readiness', {
+        physicalEpoch: epoch,
+        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+      })
+    ).toEqual({ status: 204, body: '' });
+    return {
+      root,
+      fixture,
+      coreDb,
+      target,
+      authority,
+      dispatch,
+      epoch,
+      post,
+      postOn,
+      openClient,
+      getClient: () => client,
+      setClient: (next: ReturnType<typeof connectHttp2>) => {
+        client = next;
+      },
+      async close() {
+        client.destroy();
+        server.close();
+        await once(server, 'close');
+        coreDb.sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('registers two result-only expectations of the same operation kind for distinct immutable original requestIds and settles only the matching owner while the sibling still accepts its own result', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '1'.padStart(64, 'a');
+      const reqB = '2'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-result-only-a');
+      const scopeB = fixtureIncarnation('w6-result-only-b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+      let settledA = false;
+      let settledB = false;
+
+      const waitA = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqA,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedA.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledA = true;
+          return res;
+        });
+      const waitB = h.dispatch
+        .expectResultOnly([
+          {
+            kind: 'sandbox.delete',
+            requestId: reqB,
+            originPhysicalEpoch: h.epoch,
+            consumeResult: async (result) => {
+              consumedB.push(result);
+            },
+          },
+        ])
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(scopeA, h.epoch),
+      });
+      expect(settledA).toBe(true);
+      expect(settledB).toBe(false);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(0);
+
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(scopeB, h.epoch),
+      });
+      expect(settledB).toBe(true);
+      expect(consumedA).toHaveLength(1);
+      expect(consumedB).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('holds A result/ACK at the port while probing selection for distinct-subject B of the same operation kind without cross-resolution', async () => {
+    const h = await startW6Http2Host();
+    const holdA = Promise.withResolvers<void>();
+    const enteredA = Promise.withResolvers<void>();
+    try {
+      const reqA = '3'.padStart(64, 'a');
+      const reqB = '4'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-held-a');
+      const scopeB = fixtureIncarnation('w6-probe-b');
+      const consumedA: unknown[] = [];
+      const consumedB: unknown[] = [];
+
+      const waitA = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqA,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedA.push(result);
+            enteredA.resolve();
+            await holdA.promise;
+          },
+        },
+      ]);
+      const replyA = h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(scopeA, reqA, h.epoch)
+      );
+      await enteredA.promise;
+
+      const waitB = h.dispatch.expectResultOnly([
+        {
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          originPhysicalEpoch: h.epoch,
+          consumeResult: async (result) => {
+            consumedB.push(result);
+          },
+        },
+      ]);
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await waitB).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(scopeB, h.epoch),
+      });
+      expect(consumedB).toHaveLength(1);
+
+      holdA.resolve();
+      expect(await replyA).toEqual({ status: 204, body: '' });
+      expect(await waitA).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(scopeA, h.epoch),
+      });
+      expect(consumedA).toHaveLength(1);
+    } finally {
+      holdA.resolve();
+      await h.close();
+    }
+  });
+
+  it('isolates sequential turnover A to B against late A result, changed duplicate, conflicting duplicate and exact result-only group cleanup', async () => {
+    const h = await startW6Http2Host();
+    try {
+      const reqA = '5'.padStart(64, 'a');
+      const reqB = '6'.padStart(64, 'b');
+      const scopeA = fixtureIncarnation('w6-seq-a');
+      const scopeAForged = fixtureIncarnation('w6-seq-a-forged');
+      const scopeB = fixtureIncarnation('w6-seq-b');
+      const scopeGroup = fixtureIncarnation('w6-group-c');
+      let consumerCallsA = 0;
+      let consumerCallsB = 0;
+
+      // 1. Sequential A: dispatch, poll, settle once, replay exact duplicate (no extra commit), refuse changed duplicate.
+      const effectA = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: reqA,
+        input: {
+          incarnationId: scopeA.incarnationId,
+          backendSessionId: scopeA.backendSessionId,
+          sandboxId: scopeA.sandboxId,
+        },
+        consumeResult: async () => {
+          consumerCallsA += 1;
+        },
+      });
+      const pollA = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollA.status).toBe(200);
+      expect(JSON.parse(pollA.body)).toMatchObject(scopedCommand(scopeA, reqA));
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectA).toEqual(consumedDelete(scopeA, h.epoch));
+      expect(consumerCallsA).toBe(1);
+
+      // Exact duplicate ACK without re-consuming.
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeA, reqA, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(consumerCallsA).toBe(1);
+
+      // Changed duplicate for A is refused with 409.
+      const changedDupA = await h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(scopeAForged, reqA, h.epoch)
+      );
+      expect(changedDupA.status).toBe(409);
+
+      // 2. Turnover to B: deliver late A result while B is pending; B must not cross-resolve and settles once on B's own result.
+      let settledB = false;
+      const effectB = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: reqB,
+          input: {
+            incarnationId: scopeB.incarnationId,
+            backendSessionId: scopeB.backendSessionId,
+            sandboxId: scopeB.sandboxId,
+          },
+          consumeResult: async () => {
+            consumerCallsB += 1;
+          },
+        })
+        .then((res) => {
+          settledB = true;
+          return res;
+        });
+      const pollB = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(pollB.status).toBe(200);
+      expect(JSON.parse(pollB.body)).toMatchObject(scopedCommand(scopeB, reqB));
+
+      const lateAWhileBPending = await h.post(
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        deleteProof(scopeA, reqA, h.epoch)
+      );
+      expect([204, 400, 409]).toContain(lateAWhileBPending.status);
+      expect(settledB).toBe(false);
+      expect(consumerCallsA).toBe(1);
+      expect(consumerCallsB).toBe(0);
+
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeB, reqB, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await effectB).toEqual(consumedDelete(scopeB, h.epoch));
+      expect(consumerCallsB).toBe(1);
+
+      // 3. Result-only group cleanup: registering a cleanup group and settling one member clears its exact group
+      // so a subsequent distinct expectation can register without collision.
+      const groupDelReq = '7'.padStart(64, 'c');
+      const groupCloseReq = '8'.padStart(64, 'c');
+      const groupWait = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: groupDelReq, originPhysicalEpoch: h.epoch },
+        { kind: 'bridge.close', requestId: groupCloseReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(scopeGroup, groupDelReq, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await groupWait).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(scopeGroup, h.epoch),
+      });
+
+      const afterCleanupReq = '9'.padStart(64, 'd');
+      const afterCleanupWait = h.dispatch.expectResultOnly([
+        { kind: 'bridge.close', requestId: afterCleanupReq, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post('/api/nanohost/transport/effects/bridge.close/result', {
+          requestId: afterCleanupReq,
+          bridgeSessionId: 'bridge-after-cleanup',
+          state: 'closed',
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await afterCleanupWait).toMatchObject({ kind: 'bridge.close' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('enforces pre-enqueue refusal, zero wire bytes when launch authority is revoked in held first-write callback, once-only send on matching authority, and post-send retention on late revocation', async () => {
+    const { NanoHostEffectNotEnqueuedError } = await import('./nanohost-session-dispatch.js');
+    const h = await startW6Http2Host();
+    try {
+      // 1. Hold the first-write callback, revoke launch authority before releasing -> zero bytes sent + NanoHostEffectNotEnqueuedError.
+      const revokedBeforeWriteId = '1'.padStart(64, 'e');
+      const revokedScope = fixtureIncarnation('w6-revoked-before-write');
+      const validScope = fixtureIncarnation('w6-valid-send');
+      const afterSendScope = fixtureIncarnation('w6-revoked-after-send');
+      let launchAuthorized = true;
+      const enteredWrite = Promise.withResolvers<void>();
+      const releaseWrite = Promise.withResolvers<void>();
+      const revokedCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: revokedBeforeWriteId,
+          input: {
+            incarnationId: revokedScope.incarnationId,
+            backendSessionId: revokedScope.backendSessionId,
+            sandboxId: revokedScope.sandboxId,
+          },
+          beforeDelivery: async () => {
+            enteredWrite.resolve();
+            await releaseWrite.promise;
+            return () => {
+              if (!launchAuthorized) {
+                throw new NanoHostEffectNotEnqueuedError(
+                  'Launch authority revoked before first wire write.'
+                );
+              }
+            };
+          },
+        })
+        .catch((error: unknown) => error);
+      const pollRevoked = h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      await enteredWrite.promise;
+      launchAuthorized = false;
+      releaseWrite.resolve();
+      const preWriteOutcome = await revokedCall;
+      expect(preWriteOutcome).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      const polledRevoked = await pollRevoked;
+      expect([204, 409]).toContain(polledRevoked.status);
+      expect(polledRevoked.body).not.toContain(revokedBeforeWriteId);
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+
+      // 2. Matching authority and deadline sends exactly once and settles cleanly.
+      const validId = '2'.padStart(64, 'e');
+      const validCall = h.dispatch.effect({
+        kind: 'sandbox.delete',
+        requestId: validId,
+        input: {
+          incarnationId: validScope.incarnationId,
+          backendSessionId: validScope.backendSessionId,
+          sandboxId: validScope.sandboxId,
+        },
+        beforeDelivery: () => () => undefined,
+      });
+      const validPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(validPoll.status).toBe(200);
+      expect(JSON.parse(validPoll.body)).toMatchObject(scopedCommand(validScope, validId));
+      expect(await h.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+        status: 204,
+        body: '',
+      });
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(validScope, validId, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await validCall).toEqual(consumedDelete(validScope, h.epoch));
+
+      // 3. Revocation AFTER possible send retains unknown/inspection (never claims not-enqueued).
+      const afterSendId = '3'.padStart(64, 'e');
+      const controller = new AbortController();
+      const afterSendCall = h.dispatch
+        .effect({
+          kind: 'sandbox.delete',
+          requestId: afterSendId,
+          input: {
+            incarnationId: afterSendScope.incarnationId,
+            backendSessionId: afterSendScope.backendSessionId,
+            sandboxId: afterSendScope.sandboxId,
+          },
+          signal: controller.signal,
+          beforeDelivery: () => () => {
+            controller.signal.throwIfAborted();
+          },
+        })
+        .catch((error: unknown) => error);
+      const afterSendPoll = await h.post('/api/nanohost/transport/effects/sandbox.delete', {});
+      expect(afterSendPoll.status).toBe(200);
+      controller.abort(new Error('Authority revoked after send'));
+      const afterSendOutcome = await afterSendCall;
+      expect(afterSendOutcome).toBeInstanceOf(Error);
+      expect(afterSendOutcome).not.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+      expect((afterSendOutcome as Error).message).toContain('outcome requires inspection');
+      // Result-only reconciliation can still receive the actual post-send result without re-sending.
+      const reconciled = h.dispatch.expectResultOnly([
+        { kind: 'sandbox.delete', requestId: afterSendId, originPhysicalEpoch: h.epoch },
+      ]);
+      expect(
+        await h.post(
+          '/api/nanohost/transport/effects/sandbox.delete/result',
+          deleteProof(afterSendScope, afterSendId, h.epoch)
+        )
+      ).toEqual({ status: 204, body: '' });
+      expect(await reconciled).toMatchObject({
+        kind: 'sandbox.delete',
+        result: consumedDelete(afterSendScope, h.epoch),
+      });
+    } finally {
+      await h.close();
     }
   });
 });

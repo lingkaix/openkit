@@ -64,7 +64,11 @@ import {
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { stockCreateReceipt } from '../test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  stockExactStopProof,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+} from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -336,7 +340,7 @@ async function createCheckpointCloseoutFixture(
               },
             };
           case 'sandbox.create':
-            return stockCreateReceipt(request.input, 'a'.repeat(64)).consumer;
+            return stockCreateReceipt(request.input, TEST_NANOHOST_PHYSICAL_EPOCH).consumer;
           case 'bridge.open':
             return { accepted: true, integrationReady: true, state: 'open' };
           case 'reference.import':
@@ -366,8 +370,9 @@ async function createCheckpointCloseoutFixture(
             return { stagingPath, byteLength: bytes.length, sha256: runtimeSha256(bytes) };
           }
           case 'bridge.close':
+            return { state: 'closed' };
           case 'sandbox.delete':
-            return { state: 'deleted' };
+            return stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
           default:
             throw new Error(`Unexpected receiver effect ${request.kind}.`);
         }

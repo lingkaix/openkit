@@ -138,7 +138,7 @@ describe('NanoHost extension baseline', () => {
         connectionGeneration: allocated.connectionGeneration,
         freshEmpty: true,
         observedAt: '2026-11-20T00:00:01.000Z',
-        physicalEpoch: 'a'.repeat(64),
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,

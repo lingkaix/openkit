@@ -271,23 +271,23 @@ export function recordCoreIdleHarnessConsumptionInDb(
   } as const;
 }
 
-/** Proves the exact linked consumption of the original physical effect result. */
+/** Identifies the exact linked receipt, including a late read of an immutable unknown result. */
 export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInvocation): boolean {
-  if (
-    original.control.outputRefs.length !== 1 ||
-    !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!)
-  )
-    return false;
-  return readExecutionJournalLinkedInspections(db, original.ref).some(
-    ({ inspection }) =>
+  return readExecutionJournalLinkedInspections(db, original.ref).some(({ inspection }) => {
+    const outputRefs = inspection.control.outputRefs;
+    return (
       inspection.state === 'completed' &&
       inspection.control.kind === 'consume-receipt' &&
       inspection.ref.execution.executionId === original.ref.execution.executionId &&
       inspection.ref.stepId === `${original.ref.stepId}:consume` &&
       inspection.control.operationId === original.carriage.requestId &&
-      isDeepStrictEqual(inspection.control.inputRefs, original.control.outputRefs) &&
-      isDeepStrictEqual(inspection.control.outputRefs, original.control.outputRefs)
-  );
+      outputRefs.length === 1 &&
+      /^sha256:[0-9a-f]{64}$/.test(outputRefs[0]!) &&
+      isDeepStrictEqual(inspection.control.inputRefs, outputRefs) &&
+      (isDeepStrictEqual(original.control.outputRefs, outputRefs) ||
+        (original.state === 'unknown' && original.control.outputRefs.length === 0))
+    );
+  });
 }
 
 /** Settles the existing complete idle outcome plus linked consumption tuple on the deciding Core connection. */

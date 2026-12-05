@@ -18,6 +18,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -135,7 +136,7 @@ import {
   openWorkspaceReadDb,
   withStoppedServerOwnerReadConnection,
 } from './db.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {
@@ -169,6 +170,7 @@ import {
   type WorkspaceRecoveryErrorCode,
 } from './workspace-recovery-error.js';
 import {
+  bindWorkspaceCapturePinOwner,
   captureRecoveryOrigin,
   listRecoveryExecutions,
   prepareRecoveryExecution,
@@ -1435,6 +1437,14 @@ async function validateCaptureHistory(
   }
 }
 
+/** Reads the same canonical physical identity on both sides of the pin rendezvous. */
+async function capturePinIdentity(path: string): Promise<string> {
+  const file = await lstat(path);
+  if (!file.isFile() || file.nlink !== 1 || (await realpath(path)) !== path)
+    refuse('recovery-required');
+  return `${file.dev}:${file.ino}`;
+}
+
 /** Opens the existing capture-record owner without migrating or initializing authority. */
 function captureDatabase(dataRoot: string, workspaceId: string) {
   const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite'), {
@@ -1500,7 +1510,7 @@ export type WorkspaceCapturePhase =
 export type WorkspaceCaptureControl =
   | { kind: 'source-proof'; file: StorageContent }
   | { kind: 'candidate'; workspaceId: string }
-  | { kind: 'phase'; phase: WorkspaceCapturePhase; at: number; path?: string }
+  | { kind: 'phase'; phase: WorkspaceCapturePhase; at: number; path?: string; identity?: string }
   | { kind: 'capacity'; action: 'reserve'; writes: FileWriteCapacity }
   | {
       kind: 'capacity';
@@ -1701,12 +1711,13 @@ export async function runWorkspaceCaptureWorker(
         },
       },
     },
-    (phase, path) =>
+    (phase, path, identity) =>
       control({
         kind: 'phase',
         phase,
         at: performance.timeOrigin + performance.now(),
         ...(path ? { path } : {}),
+        ...(identity ? { identity } : {}),
       }),
     async (proof, admission) => {
       const file = await publishRecoveryProof(dataRoot, proof, admission);
@@ -1799,6 +1810,8 @@ async function runWorkspaceCapture(
   let targetWorkspaceId = input.workspaceId;
   const reservations = new Map<number, FileStorageReservation>();
   let captureFreeze: WorkspaceFrozenAdmission | undefined;
+  let captureBinding: ReturnType<typeof bindWorkspaceCapturePinOwner> | undefined;
+  let captureHold: object | undefined;
   let releaseReplayRead: (() => void) | undefined;
   let resumeNative: (() => void) | undefined;
   let nativeCaptureClient: ReturnType<typeof getControlStoreWorkerClient> | undefined;
@@ -2016,7 +2029,10 @@ async function runWorkspaceCapture(
                     if (blockers.length) return blockers;
                     nativeCaptureClient = getControlStoreWorkerClient();
                     hold = nativeCaptureClient.tryPauseForWorkspaceCapture(
-                      `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`
+                      `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
+                      (claim) => {
+                        captureHold = claim;
+                      }
                     );
                     return hold
                       ? []
@@ -2124,6 +2140,34 @@ async function runWorkspaceCapture(
                 )
                   refuse('recovery-required');
               }
+              if (value.phase === 'pin') {
+                if (!captureFreeze || !captureHold || !nativeCaptureClient)
+                  refuse('recovery-required');
+                captureBinding = bindWorkspaceCapturePinOwner(live.coreDb, {
+                  workspaceId: targetWorkspaceId,
+                  captureId: input.backupId,
+                  captureOrigin: input.origin ?? 'manual',
+                  freeze: captureFreeze,
+                  ...(live.deletionRequest ? { deletion: live.deletionRequest } : {}),
+                  ...(live.currentAuthority ? { currentAuthority: live.currentAuthority } : {}),
+                });
+                if (value.identity !== captureBinding.binding.identity) refuse('recovery-required');
+                const pinOwner = await nativeCaptureClient.pinWorkspaceCapture(
+                  captureBinding,
+                  {
+                    workspaceId: targetWorkspaceId,
+                    captureId: input.backupId,
+                    origin: input.origin ?? 'manual',
+                  },
+                  captureHold
+                );
+                reply = pinOwner === 'native' ? 1 : 0;
+              }
+              if (value.phase === 'pin-end') {
+                if (!captureBinding || !captureHold || !nativeCaptureClient)
+                  refuse('recovery-required');
+                nativeCaptureClient.finishWorkspaceCapturePin(captureBinding, captureHold);
+              }
               await nativeCaptureClient?.captureReadBarrier(
                 `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
                 value.phase,
@@ -2133,6 +2177,7 @@ async function runWorkspaceCapture(
               if (value.phase === 'cut') {
                 resumeNative?.();
                 resumeNative = undefined;
+                captureHold = undefined;
                 if (input.purpose === 'backup' && captureFreeze !== live.freezeOwner) {
                   captureFreeze?.release();
                   captureFreeze = undefined;
@@ -2143,7 +2188,7 @@ async function runWorkspaceCapture(
                   );
                 }
               }
-              if (value.phase === 'finish' && input.purpose === 'backup' && !live.freezeOwner) {
+              if (value.phase === 'finish' && input.purpose === 'backup') {
                 // The fresh capture released its freeze at cut. Reuse the native
                 // first-terminal owner after the Worker verified and published its seal.
                 const client = getControlStoreWorkerClient();
@@ -2152,27 +2197,36 @@ async function runWorkspaceCapture(
                   workspaceId: targetWorkspaceId,
                 });
                 const database = `workspace:${scope.path}`;
+                const binding = live.freezeOwner ? captureBinding : undefined;
+                if (live.freezeOwner && !binding) refuse('recovery-required');
                 let opened = false;
                 let finishAttempted = false;
                 try {
-                  await client.open({
-                    database,
-                    path: scope.path,
-                    dataRoot: live.dataRoot,
-                    create: false,
-                    initialize: 'workspace',
-                    productOwner: scope.owner,
-                    contentMount: scope.contentMount,
-                  });
+                  await client.open(
+                    {
+                      database,
+                      path: scope.path,
+                      dataRoot: live.dataRoot,
+                      create: false,
+                      initialize: 'workspace',
+                      productOwner: scope.owner,
+                      contentMount: scope.contentMount,
+                    },
+                    binding
+                  );
                   opened = true;
                   if (closing) return;
                   live.currentAuthority?.();
                   finishAttempted = true;
-                  await client.recoveryCapture(database, {
-                    workspaceId: targetWorkspaceId,
-                    captureId: input.backupId,
-                    state: 'finished',
-                  });
+                  await client.recoveryCapture(
+                    database,
+                    {
+                      workspaceId: targetWorkspaceId,
+                      captureId: input.backupId,
+                      state: 'finished',
+                    },
+                    binding
+                  );
                   reply = 1;
                   live.currentAuthority?.();
                 } catch (error) {
@@ -2350,7 +2404,7 @@ async function runWorkspaceCapture(
  */
 async function captureWorkspaceBackup(
   input: CaptureInput,
-  phase?: (phase: WorkspaceCapturePhase, path?: string) => number | undefined,
+  phase?: (phase: WorkspaceCapturePhase, path?: string, identity?: string) => number | undefined,
   prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>
 ): Promise<WorkspaceBackupCreateResult> {
   let lock: DataRootLock | undefined;
@@ -2453,7 +2507,7 @@ async function captureWorkspaceBackup(
         refuse('recovery-required');
       if (live) {
         phase?.('authority');
-        const retained = captureDatabase(sourceRoot, input.workspaceId);
+        const retained = openWorkspaceReadDb(sourceRoot, input.workspaceId);
         try {
           if (inspectCapture(retained, input.workspaceId, input.backupId)?.state !== 'finished')
             refuse('recovery-required');
@@ -2564,19 +2618,40 @@ async function captureWorkspaceBackup(
     ownedOutput = true;
     if (!live) syncCanonicalDirectory(dirname(output));
     staging ??= privateRoot(dirname(output), input.workspaceId);
-    // Only the stopped live authority is writable. H1 protects its private snapshot instead.
     if (!verifiedParent) {
-      if (!live) {
+      if (live) {
+        const path = workspaceDbPath(sourceRoot, input.workspaceId);
+        const identity = await capturePinIdentity(path);
+        const pinOwner = phase?.('pin', undefined, identity);
+        if (pinOwner === 0) {
+          if ((await capturePinIdentity(path)) !== identity) refuse('recovery-required');
+          const writer = captureDatabase(sourceRoot, input.workspaceId);
+          try {
+            protectCapture(writer, input.workspaceId, input.backupId, {
+              origin: input.origin ?? 'manual',
+            });
+          } finally {
+            writer.sqlite.close();
+          }
+        } else if (pinOwner !== 1) refuse('recovery-required');
+        const reader = openWorkspaceReadDb(sourceRoot, input.workspaceId);
+        try {
+          const pin = inspectCapture(reader, input.workspaceId, input.backupId);
+          if (pin?.state !== 'active' || pin.origin !== (input.origin ?? 'manual'))
+            refuse('recovery-required');
+          startedAt = pin.createdAt;
+        } finally {
+          reader.sqlite.close();
+        }
+        phase?.('pin-end');
+      } else {
         const sourceDb = database(join(sourceWorkspace, 'db/workspace.sqlite'));
         sourceDb.close();
+        captureDb = captureDatabase(sourceRoot, input.workspaceId);
+        startedAt = protectCapture(captureDb, input.workspaceId, input.backupId, {
+          origin: input.origin ?? 'manual',
+        }).createdAt;
       }
-      captureDb = captureDatabase(sourceRoot, input.workspaceId);
-      // A lost acknowledgement can still leave an active MOVE pin. Unknown completion keeps its fence.
-      phase?.('pin');
-      startedAt = protectCapture(captureDb, input.workspaceId, input.backupId, {
-        origin: input.origin ?? 'manual',
-      }).createdAt;
-      phase?.('pin-end');
     }
     phase?.('mutable-copy');
     for (const path of sourceFiles) {
@@ -2635,13 +2710,7 @@ async function captureWorkspaceBackup(
       startedAt = protectCapture(captureDb, input.workspaceId, input.backupId).createdAt;
     }
     // All mutable bytes are independent. Only exactly protected create-only native objects remain live-dependent.
-    if (live) {
-      // Keep the writable cleanup owner until every SQLite backup reader closes,
-      // then retire it before ordinary native publication resumes at the cut.
-      captureDb?.sqlite.close();
-      captureDb = undefined;
-      phase?.('cut');
-    }
+    if (live) phase?.('cut');
     phase?.('post-cut-validation');
     // Canonical readers resolve native file-backed bodies inside the private cut.
     // Materialize protected bytes only after release; pool publication still reuses
@@ -2870,7 +2939,7 @@ async function captureWorkspaceBackup(
     } else publishCanonicalPath(staging.workspaceRoot, output);
     if (input.purpose === 'backup') {
       const finish = phase?.('finish');
-      if (live && finish !== undefined) {
+      if (live) {
         // Only the original native FULL acknowledgement establishes finished. Unknown
         // completion retains the seal for inspection; a proved active decision does not.
         captureFinished = finish !== 0;

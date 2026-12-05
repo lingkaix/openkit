@@ -7,7 +7,7 @@ import {
 import { assertControlProductWriter } from '../storage/control-store-products.js';
 import type { CoreDb } from '../storage/db.js';
 import { insertOpenKitAccessTokenRecord } from './access-token-store.js';
-import { isCanonicalUserActive } from './user-lifecycle.js';
+import { isCanonicalUserActive } from './canonical-user-records.js';
 
 /** Applies only the original stopped-operator Token and Audit tuple inside its native savepoint. */
 export function applyControlAdminRecovery(

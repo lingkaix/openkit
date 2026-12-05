@@ -71,7 +71,7 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       physical,
       Buffer.from(
         JSON.stringify({
-          physicalEpoch: 'a'.repeat(64),
+          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         })
       ),

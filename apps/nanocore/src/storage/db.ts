@@ -710,3 +710,8 @@ export function isFreshCoreInitializationScope(dataRoot: string): boolean {
     !readLayoutDirectory(dataRoot).some((entry) => entry.name === 'core.sqlite')
   );
 }
+
+/** Reads the deployment ID from the existing Data Root layout. */
+export function readDataRootDeploymentId(dataRoot: string): string {
+  return readDataRootLayoutMarker(dataRoot).deploymentId;
+}

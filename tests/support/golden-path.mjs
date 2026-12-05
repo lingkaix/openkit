@@ -13,7 +13,7 @@ import {
   fetchWithCaptureRetry,
 } from '../../packages/core-client/src/capture-retry.ts';
 import { PROTOCOL_VERSION } from '../../packages/protocol/src/common/version.ts';
-import { execute, save, scan } from '../../scripts/release-safety.mjs';
+import { execute, redact, save, scan } from '../../scripts/release-safety.mjs';
 
 const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
 const evidence = `${root}-evidence`;
@@ -618,13 +618,15 @@ async function turn(label, expected) {
         ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
         : `Read the existing ${filename} without rewriting it, then answer.`,
   });
-  observedTurns.push({ ...selector, turnId: admitted.id });
+  const observed = { ...selector, turnId: admitted.id };
+  observedTurns.push(observed);
   const turn = await until(
     label,
     () => operation('turn.read', { ...selector, turnId: admitted.id }),
     (value) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status),
     180_000
   );
+  observed.turnError = turn.error ?? null;
   assert.equal(turn.status, 'completed', `${label} must complete`);
   assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
   const items = await operation('thread.items', { ...selector, limit: 200 });
@@ -739,7 +741,9 @@ try {
   try {
     const core = openCoreReadDb(scratch);
     try {
-      const attempts = turns.flatMap((turn) => listSchedulerExecutionAttemptsForTurn(core, turn));
+      const attempts = turns.flatMap(({ workspaceId, threadId, turnId, turnError }) =>
+        listSchedulerExecutionAttemptsForTurn(core, { workspaceId, threadId, turnId })
+          .map((attempt) => ({ ...attempt, turnError })));
       const native = new Map();
       let nanoHost = 'unavailable';
       try {
@@ -763,10 +767,10 @@ try {
       } catch { /* Keep the Core evidence when the optional owner is unavailable. */ }
       console.log(JSON.stringify({ nanoHost, attempts: attempts.map(({
         attemptId, workspaceId, threadId, turnId, phase, disposition, terminalCause, createdAt,
-        updatedAt, deadline,
+        updatedAt, deadline, turnError,
       }) => ({
         attemptId, workspaceId, threadId, turnId, phase, disposition, terminalCause, createdAt,
-        updatedAt, deadline, native: native.get(attemptId) ?? null,
+        updatedAt, deadline, turnError, native: native.get(attemptId) ?? null,
       })) }));
     } finally {
       core.sqlite.close();
@@ -795,7 +799,7 @@ try {
     '-e',
     script,
     '/data/openkit',
-    JSON.stringify(observedTurns),
+    JSON.stringify(redact(observedTurns, secrets)),
   ]);
 }
 
@@ -1080,6 +1084,10 @@ async function selfCheck() {
   let text = 'GOLDEN FIRST OK';
   let readinessReads = 0;
   let fileBytes = marker;
+  const failedTurnError = {
+    code: 'worker_governance_turn_failed',
+    message: 'Worker execution failed. The first backend cleanup attempt failed.',
+  };
   globalThis.fetch = async (url, init) => {
     const id = new URL(url).pathname.split('/').at(-1);
     const input = JSON.parse(init.body ?? '{}');
@@ -1093,7 +1101,12 @@ async function selfCheck() {
       assert.equal(new Headers(init.headers).get('x-openkit-request-id'), input.requestId);
       data = { id: 'fixture-turn' };
     } else if (id === 'turn.read') {
-      data = { id: 'fixture-turn', status, agentId: 'agent_pi' };
+      data = {
+        id: 'fixture-turn',
+        status,
+        agentId: 'agent_pi',
+        error: status === 'failed' ? failedTurnError : null,
+      };
     } else if (id === 'artifact.download') {
       return new Response(fileBytes, {
         headers: {
@@ -1137,6 +1150,7 @@ async function selfCheck() {
     await assert.rejects(fileObservation({ id: 'fixture-turn' }), /Public Artifact bytes/);
     status = 'failed';
     await assert.rejects(turn('first-turn', 'GOLDEN FIRST OK'), /must complete/);
+    assert.deepEqual(observedTurns.at(-1)?.turnError, failedTurnError);
     status = 'completed';
     text = 'Wrong answer';
     await assert.rejects(turn('first-turn', 'GOLDEN FIRST OK'), /Exact assistant reply/);

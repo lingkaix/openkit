@@ -7,7 +7,10 @@ import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { listStoredWorkspaceEvidenceBundles } from '../evidence-bundles.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
+import {
+  nanoHostBackendSessionId,
+  nanoHostSandboxIdFromBackendSessionId,
+} from '../runtime/nanohost-effect-identity.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
 import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
 import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/workspace-capture-publication.js';
@@ -134,7 +137,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
-    physicalEpoch: 'a'.repeat(64),
+    physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
     observedAt: timestamp,
   });
   const entry = await createTestQueueEntry(coreDb, {
@@ -211,7 +214,10 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     },
   });
   const packageHash = createHash('sha256').update(pkg.snapshotId).digest('hex');
-  const backendSessionId = `nh-${'1'.repeat(16)}-${packageHash.slice(0, 16)}`;
+  const backendSessionId = nanoHostBackendSessionId(
+    testEntityId('sbxi', 'capture-owner'),
+    pkg.snapshotId
+  );
   const anchor = await recordWorkerBackendSessionMaterializing(coreDb, {
     backendVersion: null,
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
