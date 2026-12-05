@@ -213,8 +213,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workspaceMembers",
           "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
-          "lineStart": 151,
-          "lineEnd": 151
+          "lineStart": 170,
+          "lineEnd": 170
         }
       ],
       "tests": [
@@ -249,8 +249,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workspaceInvitations",
           "path": "apps/nanocore/src/storage/schema/workspace-membership.ts",
-          "lineStart": 63,
-          "lineEnd": 63
+          "lineStart": 82,
+          "lineEnd": 82
         }
       ],
       "tests": [

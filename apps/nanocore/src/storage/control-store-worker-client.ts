@@ -212,6 +212,7 @@ import type { getWorkerBackendSession } from '../runtime/worker-backend-session-
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
+  isWorkspaceWorkerStorageProvedAbsent,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
@@ -369,6 +370,8 @@ import {
   openCoreReadDb,
   openServerOwnerReadConnection,
   openUserReadDb,
+  readWorkspaceLifecycle,
+  readWorkspaceLifecycleAtRoot,
   serverStoragePath,
   type UserDb,
   type WorkspaceDb,
@@ -552,6 +555,17 @@ interface ControlWorkspaceDeletionCall {
   readonly path: string;
   readonly identity: string;
 }
+/** Binds one lifecycle write to its original Core opening and current Workspace authority. */
+interface ControlWorkspaceLifecycleCall {
+  readonly kind: 'workspace-lifecycle';
+  readonly opening: Opening;
+  readonly workspaceId: string;
+  readonly freeze: WorkspaceFrozenAdmission;
+  readonly assertCurrent: () => void;
+  readonly workspaceRestore:
+    | import('./control-store-worker-protocol.js').ControlWorkspaceRestorePublication
+    | undefined;
+}
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
 /** The current live freeze, or the original stopped root-lock lifetime, bound to one exact Core selection. */
 interface ControlRecoveryTargetRegistrationCall {
@@ -610,7 +624,8 @@ type ControlFrozenNativeCall =
   | ControlRecoveryTargetRegistrationCall
   | ControlRecoveryTargetPreparationCall
   | ControlRecoveryNativeCall
-  | ControlWorkspaceDeletionCall;
+  | ControlWorkspaceDeletionCall
+  | ControlWorkspaceLifecycleCall;
 
 export { nativeUserDatabasePath };
 
@@ -1671,6 +1686,10 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): (() => void) | null {
+    if (exclusion === 'ordinary') {
+      const current = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+      if (current && current.state !== 'active') return null;
+    }
     return this.enterScope(this.workspaceMutations(dataRoot), workspaceId, exclusion);
   }
 
@@ -1770,7 +1789,10 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     exclusion: 'ordinary' | 'capture' = 'ordinary'
   ): boolean {
-    return this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, exclusion);
+    if (this.isScopeClosed(this.workspaceMutations(dataRoot), workspaceId, exclusion)) return true;
+    if (exclusion !== 'ordinary') return false;
+    const current = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+    return current !== undefined && current.state !== 'active';
   }
 
   private isScopeClosed(
@@ -2746,6 +2768,18 @@ class ControlStoreWorkerClient {
       opening ?? ('database' in command ? this.openings.get(command.database) : undefined);
     const dataRoot = command.operation === 'open' ? command.dataRoot : physical?.command.dataRoot;
     const admission = dataRoot ? this.workspaceMutations(dataRoot) : undefined;
+    if (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle') {
+      if (
+        command.operation !== 'write' ||
+        !isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore) ||
+        physical !== recovery.opening ||
+        !dataRoot ||
+        !this.ownsWorkspaceFreeze(dataRoot, recovery.workspaceId, recovery.freeze)
+      )
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      recovery.assertCurrent();
+      return;
+    }
     if (recovery === undefined) {
       if (command.operation === 'recovery-capture-pin')
         throw new ControlStoreWorkerError('precondition', 'not-committed');
@@ -2962,6 +2996,8 @@ class ControlStoreWorkerClient {
     }
     try {
       const { binding, freeze } = recovery;
+      if (command.operation === 'goal' || command.operation === 'pending')
+        this.assertFrozenWorkspaceWriter(recovery);
       if (recovery.pin || command.operation === 'recovery-capture-pin') {
         if (
           !recovery.pin ||
@@ -3066,25 +3102,26 @@ class ControlStoreWorkerClient {
 
   /** Checks the original ACK and physical identity without changing the synchronous read API. */
   assertExistingAppReadReady(dataRoot: string, workspaceId: string, appId: string): void {
-    const opening = this.appReadOpening(dataRoot, workspaceId, appId);
+    const physicalRoot = realpathSync(dataRoot);
+    const opening = this.appReadOpening(physicalRoot, workspaceId, appId);
     if (!opening) return;
     const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
     this.assertAppReadIdentity(opening, workspaceId, appId, {
       ...readPhysicalDatabaseIdentity(path),
-      root: realpathSync(dataRoot),
+      root: physicalRoot,
       originalRoot: realpathSync(opening.command.dataRoot!),
     });
   }
 
   /** Noncreating state check shared by the synchronous primitive and async admission. */
   private appReadOpening(
-    dataRoot: string,
+    physicalRoot: string,
     workspaceId: string,
     appId: string
   ): Opening | undefined {
-    const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
+    const path = resolve(lightAppDbPath(physicalRoot, workspaceId, appId));
     const opening = this.openings.get(`app:${path}`);
-    const parent = this.openings.get(`workspace:${workspaceDbPath(dataRoot, workspaceId)}`);
+    const parent = this.openings.get(`workspace:${workspaceDbPath(physicalRoot, workspaceId)}`);
     if (opening?.retirement || parent?.retirement)
       throw new ControlStoreWorkerError('busy', 'not-committed');
     if (this.stopping && !this.closed) throw new ControlStoreWorkerError('busy', 'not-committed');
@@ -3124,21 +3161,21 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     appId: string
   ): Promise<void> {
-    const opening = this.appReadOpening(dataRoot, workspaceId, appId);
+    const physicalRoot = await realpath(dataRoot);
+    const opening = this.appReadOpening(physicalRoot, workspaceId, appId);
     if (!opening) return;
     const path = resolve(lightAppDbPath(dataRoot, workspaceId, appId));
-    const [current, canonicalPath, root, originalRoot] = await Promise.all([
+    const [current, canonicalPath, originalRoot] = await Promise.all([
       stat(path),
       realpath(path),
-      realpath(dataRoot),
       realpath(opening.command.dataRoot!),
     ]);
-    if (this.appReadOpening(dataRoot, workspaceId, appId) !== opening)
+    if (this.appReadOpening(physicalRoot, workspaceId, appId) !== opening)
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     this.assertAppReadIdentity(opening, workspaceId, appId, {
       path: canonicalPath,
       identity: `${current.dev}:${current.ino}`,
-      root,
+      root: physicalRoot,
       originalRoot,
     });
   }
@@ -3399,6 +3436,18 @@ class ControlStoreWorkerClient {
         reason: 'missing',
       }
     );
+  }
+
+  /** Checks complete Worker storage absence on the admitted NanoHost reader. */
+  provesWorkspaceWorkerStorageAbsent(dataRoot: string, workspaceId: string): boolean {
+    try {
+      const evidence = this.readAdmittedNanoHost(dataRoot, (sqlite) =>
+        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId)
+      );
+      return evidence.state === 'ready' && evidence.value;
+    } catch {
+      return false;
+    }
   }
 
   /** Binds gated NanoHost methods through existing-only admission and one acknowledged opening. */
@@ -6260,7 +6309,7 @@ class ControlStoreWorkerClient {
     try {
       const registry = await this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
       if (!registry && !registryRequired) return { owner, workspaceId, command, release };
-      if (registry?.status !== 'active')
+      if (registry?.status !== 'active' || registry.lifecycle !== 'active')
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
       const scope = nativeProductScope(dataRoot, productOwner);
@@ -6361,7 +6410,13 @@ class ControlStoreWorkerClient {
     if (!(await lstat(coreDbPath(dataRoot)).catch(absentOnEnoent))) return null;
     const reader = openCoreReadDb(dataRoot);
     try {
-      return getWorkspaceRegistryLifecycleFact(reader, workspaceId);
+      const registry = getWorkspaceRegistryLifecycleFact(reader, workspaceId);
+      return (
+        registry && {
+          ...registry,
+          lifecycle: readWorkspaceLifecycle(reader.sqlite, workspaceId)?.state,
+        }
+      );
     } finally {
       reader.sqlite.close();
     }
@@ -6393,7 +6448,11 @@ class ControlStoreWorkerClient {
       binding.assertCurrent?.();
       const owner = this.workspaceMutations(binding.sourceDataRoot);
       const state = this.workspaceGate(owner, workspaceId);
-      const scope = nativeProductScope(dataRoot, productOwner);
+      const scope = nativeProductScope(
+        dataRoot,
+        productOwner,
+        dataRoot === binding.sourceDataRoot ? undefined : join(dataRoot, 'workspaces', workspaceId)
+      );
       const physical = readPhysicalDatabaseIdentity(scope.path);
       if (
         !this.isWorkspaceRecoveryBinding(binding.sourceDataRoot, workspaceId, freeze, binding) ||
@@ -6564,17 +6623,43 @@ class ControlStoreWorkerClient {
     }
   }
 
+  /** Retains one exact Core opening and the lifecycle checks needed when the writer can post. */
+  bindWorkspaceLifecycleWrite(
+    database: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    assertCurrent: () => void,
+    workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore']
+  ): ControlWorkspaceLifecycleCall {
+    const opening = this.openings.get(database);
+    if (
+      opening?.command.productOwner?.kind !== 'server' ||
+      opening.command.initialize !== 'core' ||
+      opening.command.create !== false
+    )
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    return {
+      kind: 'workspace-lifecycle',
+      opening,
+      workspaceId,
+      freeze,
+      assertCurrent,
+      workspaceRestore,
+    };
+  }
+
   /**
-   * Submits a whole conditional transition and its original receipt, never a callback.
+   * Submits a whole conditional transition and its original receipt.
    *
    * @param database Already-admitted worker database key.
    * @param statements Bounded Core-owned SQL; immutable content is synchronized before submission.
+   * @param recovery Current local ownership required at the original post.
    * @returns Materialized results only after durable outer COMMIT.
    */
   async write(
     database: string,
     statements: readonly ControlSqlStatement[],
-    recovery?: ControlRecoveryNativeCall
+    recovery?: ControlRecoveryNativeCall | ControlWorkspaceLifecycleCall
   ): Promise<readonly ControlSqlResult[]> {
     // Existing producers keep their original context/credits; exact recovery keeps its frozen owner.
     if (recovery || this.operationContext.getStore()?.active)
@@ -6603,8 +6688,17 @@ class ControlStoreWorkerClient {
     statements: readonly ControlSqlStatement[],
     recovery?: ControlFrozenNativeCall
   ): Promise<readonly ControlSqlResult[]> {
+    const workspaceRestore =
+      recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle'
+        ? recovery.workspaceRestore
+        : undefined;
     const reply = await this.request(
-      { operation: 'write', database, statements },
+      {
+        operation: 'write',
+        database,
+        statements,
+        ...(workspaceRestore ? { workspaceRestore } : {}),
+      },
       undefined,
       undefined,
       false,
@@ -10080,6 +10174,121 @@ class ControlStoreWorkerClient {
     if (disposable.length !== 0) syncCanonicalDirectory(dirname(binding.path));
   }
 
+  /** Binds privileged archive operations to the exact closed generation. */
+  private bindWorkspaceArchive(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    authorize?: () => void
+  ): ControlRecoveryNativeCall {
+    const assertCurrent = () => {
+      if (
+        !this.ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
+        readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archiving'
+      )
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      authorize?.();
+    };
+    assertCurrent();
+    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+    const path = scope.path;
+    const database = `workspace:${path}`;
+    const file = readPhysicalDatabaseIdentity(path);
+    if (!file.file.isFile() || file.file.nlink !== 1 || file.path !== path)
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    const binding: ControlRecoveryNativeBinding = {
+      command: {
+        database,
+        path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      },
+      sourceDataRoot: dataRoot,
+      path,
+      identity: file.identity,
+      assertCurrent,
+    };
+    this.bindWorkspaceRecovery(dataRoot, workspaceId, freeze, { canonical: binding });
+    return { freeze, binding };
+  }
+
+  /** Posts only existing kernel stop and denial tuples under the original W4 freeze. */
+  async closeWorkspaceArchiveChildren(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission,
+    authorize: () => void,
+    commands: readonly (
+      | { operation: 'goal'; input: ControlGoalInput }
+      | { operation: 'pending'; input: ControlPendingTransition }
+    )[]
+  ): Promise<void> {
+    if (!commands.length) return;
+    const recovery = this.bindWorkspaceArchive(dataRoot, workspaceId, freeze, authorize);
+    const { command } = recovery.binding;
+    const openedForArchive = !this.openings.has(command.database);
+    if (openedForArchive) await this.open(command, recovery);
+    try {
+      for (const child of commands) {
+        if (
+          child.operation === 'goal'
+            ? !('command' in child.input) ||
+              child.input.command.operation !== 'goal.cancel' ||
+              child.input.command.arguments.workspaceId !== workspaceId
+            : !['deny', 'invalidate'].includes(child.input.input.action) ||
+              child.input.input.workspaceId !== workspaceId
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        const result = await this.request(
+          { ...child, database: command.database },
+          undefined,
+          undefined,
+          false,
+          recovery
+        );
+        if (result.operation === 'goal' && result.result.refusal)
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+    } finally {
+      if (openedForArchive) await this.close(command.database, recovery);
+    }
+  }
+
+  /** Checkpoints the selected Workspace under the archive freeze and leaves no writable handle. */
+  async checkpointWorkspaceForArchive(
+    dataRoot: string,
+    workspaceId: string,
+    freeze: WorkspaceFrozenAdmission
+  ): Promise<void> {
+    const recovery = this.bindWorkspaceArchive(dataRoot, workspaceId, freeze);
+    const { binding } = recovery;
+    const { path, assertCurrent } = binding;
+    const { database } = binding.command;
+    closeWorkspaceProductReadHandles(path);
+    await drainMainScopeReadHandles([path]);
+    closeWorkspaceProductReadHandles(path);
+    assertCurrent?.();
+    await this.workspaceRecoverySidecars(path);
+    if (!this.openings.has(database)) await this.open(binding.command, recovery);
+    try {
+      await this.request(
+        { operation: 'checkpoint', database, truncate: true },
+        undefined,
+        undefined,
+        false,
+        recovery
+      );
+    } finally {
+      await this.close(database, recovery);
+    }
+    assertCurrent?.();
+    if ((await this.workspaceRecoverySidecars(path)).checkpoint)
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+
   /** Verifies exact SQLite sidecars and distinguishes retained WAL frames from empty files. */
   private async workspaceRecoverySidecars(path: string): Promise<{
     readonly checkpoint: boolean;
@@ -10225,7 +10434,7 @@ class ControlStoreWorkerClient {
    */
   /** Joins existing Turn preparation and live original Worker operations on this same component. */
   drainWorkspacePreparations(dataRoot: string, workspaceId: string): Promise<void> | undefined {
-    const database = `workspace:${join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite')}`;
+    const database = `workspace:${workspaceDbPath(dataRoot, workspaceId)}`;
     const path =
       this.openings.get(database)?.path ?? resolve(database.slice(database.indexOf(':') + 1));
     const owner = this.workspaceMutations(dataRoot);

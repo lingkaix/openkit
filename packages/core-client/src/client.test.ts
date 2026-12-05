@@ -1978,6 +1978,12 @@ describe('createCoreClient', () => {
         ...{ status: 'archived' },
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       })
+    ).rejects.toMatchObject({ issues: [{ code: 'unrecognized_keys', keys: ['status'] }] });
+    await expect(
+      client.operations['workspace.update']({
+        name: 'Renamed Workspace',
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      })
     ).resolves.toEqual(workspace());
     await expect(
       client.operations['knowledge.notebook.list']({
@@ -2231,7 +2237,7 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/environment.snapshot-read',
       'POST /api/app/operations/thread.items',
     ]);
-    expect(requests[3]?.body).toMatchObject({ status: 'archived' });
+    expect(requests[3]?.body).toMatchObject({ name: 'Renamed Workspace' });
     expect(requests[3]?.headers['x-openkit-request-id']).toEqual(expect.any(String));
     expect(requests[7]?.body).toEqual({
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

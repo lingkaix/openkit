@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import {
   completeServerBootstrap,
   type NanoCoreHarness,
+  publishedWorkspaceDatabasePath,
   removeDataRoot,
   startNanoCoreHarness,
 } from './_lib/harness.js';
@@ -146,7 +147,7 @@ it.each(['corrupt', 'missing'] as const)(
     const configPath = join(personalRoot, 'config', 'workspace.jsonc');
     const configBefore = await readFile(configPath);
     const databaseDirectory = join(personalRoot, 'db');
-    const databasePath = join(databaseDirectory, 'workspace.sqlite');
+    const databasePath = publishedWorkspaceDatabasePath(dataRoot, personalId);
     expect((await readFile(databasePath)).length).toBeGreaterThan(0);
     const corruptBytes = Buffer.from('Personal authority fault: preserve these bytes.');
     if (fault === 'missing') await rm(databasePath);
@@ -207,7 +208,7 @@ it.each(['corrupt', 'missing'] as const)(
         expect(await readdir(databaseDirectory)).toEqual([]);
       } else {
         expect(await readFile(databasePath)).toEqual(corruptBytes);
-        expect(await readdir(databaseDirectory)).toEqual(['workspace.sqlite']);
+        expect(await readdir(databaseDirectory)).toEqual([basename(databasePath)]);
       }
     }
 

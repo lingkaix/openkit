@@ -11,6 +11,7 @@ import { getWorkerCheckpoint, upsertWorkerCheckpoint } from '../runtime/worker-c
 import { terminalizeGovernedWorkerTurn } from '../runtime/worker-turn-failure.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
@@ -246,7 +247,7 @@ describe('Workspace failure scope isolation', () => {
         expect(getWorkerCheckpoint(db, healthy.id, receiving.id, turnId)).toMatchObject({
           workerSessionId: null,
         });
-        const canonicalPath = join(dataRoot, 'workspaces', healthy.id, 'db', 'workspace.sqlite');
+        const canonicalPath = workspaceDbPath(dataRoot, healthy.id);
         await shutdownControlStoreWorkerClient();
         db.sqlite.close();
         if (fault === 'selected-quarantine') {

@@ -39,6 +39,16 @@ export const workspaceRegistry = sqliteTable(
     status: text('status', { enum: ['active', 'deleting', 'deleted', 'retired'] })
       .$type<WorkspaceRegistryStatus>()
       .notNull(),
+    /** Core Instance Manager's Workspace lifecycle state. */
+    lifecycleState: text('lifecycle_state', {
+      enum: ['active', 'archiving', 'archived', 'restoring', 'deleted'],
+    })
+      .default('active')
+      .notNull(),
+    /** Selected Workspace database generation. */
+    activeDbGeneration: integer('active_db_generation').default(1),
+    /** Archive command intent to delete after verified drain. */
+    deleteAfter: integer('delete_after', { mode: 'boolean' }).default(false).notNull(),
     /** Positive monotonic compare-and-set revision. */
     revision: integer('revision').default(1).notNull(),
     /** ISO timestamp for workspace registration. */
@@ -52,6 +62,15 @@ export const workspaceRegistry = sqliteTable(
       'workspace_registry_status_check',
       sql`${table.status} IN ('active', 'deleting', 'deleted', 'retired')`
     ),
+    check(
+      'workspace_lifecycle_state_check',
+      sql`${table.lifecycleState} IN ('active', 'archiving', 'archived', 'restoring', 'deleted')`
+    ),
+    check(
+      'workspace_db_generation_check',
+      sql`${table.activeDbGeneration} > 0 OR ${table.lifecycleState} IN ('restoring', 'deleted')`
+    ),
+    check('workspace_delete_after_check', sql`${table.deleteAfter} IN (0, 1)`),
     check(
       'workspace_registry_revision_check',
       sql`typeof(${table.revision}) = 'integer' AND ${table.revision} > 0`

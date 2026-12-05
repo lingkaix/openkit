@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { allocateEntityId, ItemSchema, readRetainedV1, WorkOwnerSchema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -18,7 +18,7 @@ import { createTestStore } from '../test-support/store.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openWorkspaceDb } from './db.js';
-import { WorkOwnershipViolationError } from './fs-layout.js';
+import { WorkOwnershipViolationError, workspaceFileDbPath } from './fs-layout.js';
 import { publishImmutableProductJson } from './immutable-content.js';
 import { nativeProductScope, readNativeProductEntries } from './workspace-file-records.js';
 
@@ -111,6 +111,7 @@ async function fixture() {
 
 /** Preserves native SQL schema/raw values and all other bytes; only its regular WAL/SHM are bookkeeping. */
 function tree(root: string): Record<string, Buffer | string> {
+  const databaseEntry = join('db', basename(workspaceFileDbPath(root, basename(root))));
   const entries: Record<string, Buffer | string> = {};
   const visit = (directory: string, prefix = '') => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -122,7 +123,7 @@ function tree(root: string): Record<string, Buffer | string> {
         entries[key] = 'directory';
         visit(path, key);
       } else if (entry.isFile()) {
-        if (key === join('db', 'workspace.sqlite')) {
+        if (key === databaseEntry) {
           const sqlite = new Database(path, { readonly: true, fileMustExist: true });
           try {
             entries[key] = sqlite.transaction(() => {
@@ -151,10 +152,7 @@ function tree(root: string): Record<string, Buffer | string> {
           } finally {
             sqlite.close();
           }
-        } else if (
-          key !== join('db', 'workspace.sqlite-wal') &&
-          key !== join('db', 'workspace.sqlite-shm')
-        ) {
+        } else if (key !== `${databaseEntry}-wal` && key !== `${databaseEntry}-shm`) {
           entries[key] = readFileSync(path);
         }
       } else {

@@ -289,6 +289,7 @@ describe('Core Policy native publication', () => {
     async (stage) => {
       const root = mkdtempSync(join(tmpdir(), 'openkit-core-policy-closed-boundary-'));
       const db = openCoreDb(root);
+      applyMigrations(db);
       const workspace = openWorkspaceDb(root, allocateEntityId('ws'));
       const client = getControlStoreWorkerClient();
       const capture = vi.spyOn(client, 'coreCapability');
@@ -300,7 +301,6 @@ describe('Core Policy native publication', () => {
         db.sqlite.close();
         rmSync(root, { recursive: true, force: true });
       });
-      applyMigrations(db);
       applyScopedMigrations(workspace);
       db.sqlite.pragma('query_only = ON');
       workspace.sqlite.pragma('query_only = ON');

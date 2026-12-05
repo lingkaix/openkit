@@ -167,7 +167,7 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     binding: 'json',
     mutating: true,
     description:
-      'Restore the original Workspace identity from a verified local backup, freezing only that target.',
+      'Publish a fresh database generation for an Archived Workspace from its verified local backup.',
     inputSchema: z.strictObject({
       ...localBackup,
       requestId: RequestIdSchema,

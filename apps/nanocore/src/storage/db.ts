@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { isEntityId } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
@@ -24,6 +25,7 @@ import {
   ownMainScopeReadHandle,
 } from './control-store-product-records.js';
 import {
+  bindWorkspaceGenerationReader,
   coreDbPath,
   type DataRootLayoutMarker,
   ensureLayout,
@@ -46,6 +48,8 @@ import {
   type StorageMigrationScope,
 } from './migrate.js';
 import * as schema from './schema/index.js';
+
+export { workspaceDbPath };
 
 /** Resolves an installed Server owner to its canonical SQLite path. */
 export function serverStoragePath(
@@ -430,6 +434,41 @@ export function openCoreReadDb(dataRoot: string): CoreDb {
   return bindCoreSqlite(reader.sqlite, dataRoot);
 }
 
+/** Durable Workspace state owned by the Core Instance Manager. */
+export type WorkspaceLifecycleState = 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+
+/** Reads the selected generation and the current archive intent from the Deployment DB. */
+export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: string) {
+  return sqlite
+    .prepare(
+      `SELECT lifecycle_state AS state, active_db_generation AS generation,
+              delete_after AS deleteAfter, revision, owner_user_id AS ownerId
+       FROM workspace_registry WHERE workspace_id = ?`
+    )
+    .get(workspaceId) as
+    | {
+        state: WorkspaceLifecycleState;
+        generation: number | null;
+        deleteAfter: 0 | 1;
+        revision: number;
+        ownerId: string;
+      }
+    | undefined;
+}
+
+/** Selects the Workspace row through the same existing Core reader when present. */
+export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
+  if (!sqlitePathExists(coreDbPath(dataRoot))) return undefined;
+  const core = openCoreReadDb(dataRoot);
+  try {
+    return readWorkspaceLifecycle(core.sqlite, workspaceId);
+  } finally {
+    core.sqlite.close();
+  }
+}
+
+bindWorkspaceGenerationReader(readWorkspaceLifecycleAtRoot);
+
 /**
  * Opens the boot or explicit setup Core writer; serving reads use openCoreReadDb.
  *
@@ -548,6 +587,13 @@ export function openUserReadDb(dataRoot: string, userId: string): UserDb {
   }
 }
 
+/** Enforces the retained writer fence on stopped and bootstrap Workspace maintenance open paths. */
+export function assertSelectedWorkspaceWritable(dataRoot: string, workspaceId: string): void {
+  const selected = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+  if (selected && selected.state !== 'active')
+    throw new Error('Workspace generation is not open for writes.');
+}
+
 /**
  * Opens one workspace-scope database under the provided data root.
  *
@@ -556,6 +602,7 @@ export function openUserReadDb(dataRoot: string, userId: string): UserDb {
  * @returns Raw SQLite handle for the workspace-scope database.
  */
 export function openWorkspaceDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  assertSelectedWorkspaceWritable(dataRoot, workspaceId);
   ensureWorkspaceLayout(dataRoot, workspaceId);
 
   const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace');
@@ -578,6 +625,44 @@ export function openWorkspaceReadDb(dataRoot: string, workspaceId: string): Work
   return bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
 }
 
+/**
+ * Opens the checkpointed Archived generation for retention inspection without WAL or SHM writes.
+ * The caller has already verified the selected physical location under the Workspace freeze.
+ */
+export function tryOpenImmutableArchivedWorkspaceDb(
+  dataRoot: string,
+  workspaceId: string
+): WorkspaceDb | undefined {
+  if (readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archived')
+    throw new Error('Workspace retention inspection requires an Archived generation.');
+  const path = workspaceDbPath(dataRoot, workspaceId);
+  const uri = pathToFileURL(path);
+  uri.search = 'mode=ro&immutable=1';
+  let sqlite: Database.Database;
+  try {
+    sqlite = openSqliteConnection(uri.href, { readonly: true, fileMustExist: true });
+  } catch (error) {
+    // The shipped better-sqlite3 build can have URI handling disabled. The deletion owner
+    // can use the already required operational backup cut without another full database copy.
+    if (error instanceof Database.SqliteError && error.code === 'SQLITE_CANTOPEN') return undefined;
+    throw error;
+  }
+  try {
+    if (
+      !(sqlite.pragma('database_list') as { name: string; file: string }[]).some(
+        (db) => db.name === 'main' && db.file === path
+      )
+    )
+      throw new Error('Workspace immutable database identity changed.');
+    assertSupportedNativeLedger(sqlite, 'workspace');
+    sqlite.pragma('query_only = ON');
+    return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
+  } catch (error) {
+    sqlite.close();
+    throw error;
+  }
+}
+
 /** Opens a current admitted Workspace for observation, without layout creation or migration. */
 export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
@@ -586,6 +671,7 @@ export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: strin
 
 /** Opens an existing Workspace database after the current boot already verified its layout. */
 export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: string): WorkspaceDb {
+  assertSelectedWorkspaceWritable(dataRoot, workspaceId);
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace', {
     fileMustExist: true,
@@ -598,13 +684,18 @@ export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: strin
  * Opens one workspace-scope database under an already resolved workspace root.
  *
  * @param input Data root, Workspace id, and resolved workspace root.
- * @returns Raw SQLite and Drizzle handles for the staged workspace database.
+ * @returns Raw SQLite and Drizzle handles for the selected generation or private staged image.
  */
 export function openWorkspaceDbAtRoot(input: {
   dataRoot: string;
   workspaceId: string;
   workspaceRoot: string;
 }): WorkspaceDb {
+  if (
+    resolve(input.workspaceRoot) ===
+    resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId)
+  )
+    return openWorkspaceDb(input.dataRoot, input.workspaceId);
   ensureWorkspaceLayoutRoot(input.workspaceRoot);
 
   const sqlite = openOwnedSqlite(join(input.workspaceRoot, 'db', 'workspace.sqlite'), 'workspace');

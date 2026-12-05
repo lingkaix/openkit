@@ -32,6 +32,7 @@ import {
 } from './runtime/idempotent-command.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from './storage/db.js';
+import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
 import { publishWorkspaceOwnerMembership } from './workspace-membership.js';
 import {
   readAuthorizedWorkspaceRelation,
@@ -248,7 +249,13 @@ async function updateWorkspace(
 export function createWorkspaceOperationImplementations(
   dependencies: Pick<
     OperationInvocationDependencies,
-    'coreDb' | 'store' | 'inflightCommands' | 'runtimeConfigManager'
+    | 'coreDb'
+    | 'store'
+    | 'inflightCommands'
+    | 'runtimeConfigManager'
+    | 'diagnosticsServices'
+    | 'fileAdmission'
+    | 'turnExecutor'
   >
 ) {
   const workspaceDependencies = {
@@ -293,6 +300,37 @@ export function createWorkspaceOperationImplementations(
         workspaceDependencies,
         publicOperationActor(context),
         administrator(context)
+      ),
+    'workspace.archive': (input, context) => {
+      const release = dependencies.diagnosticsServices?.releaseIdentity;
+      return archiveWorkspace(
+        {
+          coreDb: dependencies.coreDb!,
+          store: dependencies.store!,
+          workspaceId: input.workspaceId,
+          deletion:
+            dependencies.fileAdmission && release?.sourceCommit
+              ? {
+                  admission: dependencies.fileAdmission,
+                  release: {
+                    version: release.releaseTag ?? 'source',
+                    buildId: release.sourceCommit,
+                  },
+                }
+              : undefined,
+        },
+        publicOperationActor(context),
+        input.deleteAfter ?? false
+      );
+    },
+    'workspace.unarchive': (input, context) =>
+      unarchiveWorkspace(
+        {
+          coreDb: dependencies.coreDb!,
+          store: dependencies.store!,
+          workspaceId: input.workspaceId,
+        },
+        publicOperationActor(context)
       ),
     'workspace.dashboard': (input, context) =>
       readWorkspaceDashboard({

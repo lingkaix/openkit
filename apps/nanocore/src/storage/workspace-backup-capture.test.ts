@@ -12,13 +12,14 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
@@ -770,11 +771,11 @@ describe('D0-1: capture complete stopped authority', () => {
         );
       const original = retainedRows(databaseRows(sourcePath));
       // Capture can checkpoint SQLite and record its refusal; retained authority must stay unchanged.
+      const member = `db/${basename(sourcePath)}`;
+      const databaseFamily = new Set([member, `${member}-wal`, `${member}-shm`]);
       const retainedFiles = () =>
         Object.fromEntries(
-          Object.entries(tree(f.workspaceRoot)).filter(
-            ([path]) => !path.startsWith('db/workspace.sqlite')
-          )
+          Object.entries(tree(f.workspaceRoot)).filter(([path]) => !databaseFamily.has(path))
         );
       const originalFiles = retainedFiles();
       const input = inputFor(f);
@@ -1063,6 +1064,8 @@ async function sealedFixture(f: Fixture) {
   const parent = await hotParent(f);
   const input = inputFor(f);
   cpSync(join(parent.backupRoot, 'workspaces', workspaceId), input.bundleRoot, { recursive: true });
+  const selected = basename(workspaceDbPath(f.dataRoot, workspaceId));
+  renameSync(join(input.bundleRoot, 'db', selected), join(input.bundleRoot, 'db/workspace.sqlite'));
   for (const omitted of ['indexes', 'logs', 'projections'])
     rmSync(join(input.bundleRoot, omitted), { recursive: true, force: true });
   removeEmptyFixtureDirectories(input.bundleRoot);

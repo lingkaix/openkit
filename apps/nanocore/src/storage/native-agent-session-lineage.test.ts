@@ -88,7 +88,7 @@ async function fixture() {
 function canonicalTree(root: string): Record<string, Buffer | string> {
   const result: Record<string, Buffer | string> = {};
   const databasePathPattern =
-    /^(?:server\/db\/core|workspaces\/ws_[^/]+\/db\/workspace|users\/usr_[^/]+\/db\/user)\.sqlite$/;
+    /^(?:server\/db\/core|workspaces\/(ws_[^/]+)\/db\/(?:workspace|ws_\1\.gen_[1-9][0-9]*)|users\/usr_[^/]+\/db\/user)\.sqlite$/;
   const visit = (directory: string, prefix = '') => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const key = join(prefix, entry.name);

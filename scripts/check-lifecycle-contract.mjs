@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
+import { checkWorkspaceLifecycleWriters } from './check-workspace-lifecycle-writers.mjs';
 
 const text = z.string().regex(/\S/, 'expected non-blank text');
 const list = z.array(text);
@@ -227,7 +228,16 @@ if (import.meta.main) {
   try {
     const path =
       process.argv[2] ?? new URL('../docs/core/lifecycle-contract.json', import.meta.url);
-    console.log(JSON.stringify(validateLifecycleContract(JSON.parse(readFileSync(path, 'utf8')))));
+    const contract = JSON.parse(readFileSync(path, 'utf8'));
+    console.log(JSON.stringify(validateLifecycleContract(contract)));
+    if (!process.argv[2]) {
+      const { sites, knownSql, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
+      for (const { id, site } of sites) console.log(`${id} ${site}`);
+      console.log(`SQLite SQL inputs: ${knownSql} constant, ${reviewedSql.opaque} opaque`);
+      console.log(
+        `Reviewed SQL baseline: ${reviewedSql.opaque} opaque sites, ${reviewedSql.raw} raw batch uses`
+      );
+    }
   } catch (error) {
     console.error(`Lifecycle contract: ${error.message}`);
     process.exitCode = 1;

@@ -82,7 +82,7 @@ vi.mock('node:worker_threads', async (load) => {
             const db=this, stmt=prepare.call(this,sql), run=stmt.run;
             stmt.run=function(...args){
               const result=run.apply(this,args);
-              if(basename(db.name)!=='workspace.sqlite') return result;
+              if(!/^ws_ws_[0-9a-f-]+\\.gen_[1-9][0-9]*\\.sqlite$/.test(basename(db.name))) return result;
               if(result.changes && /^(?:INSERT(?: OR \\w+)? INTO|UPDATE|DELETE FROM)\\s+(?:main\\.)?["\\[]?pending_requests\\b/i.test(sql.trim())){
                 Atomics.add(state,3,result.changes);
                 const first=Atomics.compareExchange(state,9,0,threadId);
@@ -142,7 +142,7 @@ async function fixture() {
     const run = statement.run;
     statement.run = function (...args) {
       const result = run.apply(this, args);
-      if (basename(db.name) !== 'workspace.sqlite') return result;
+      if (!/^ws_ws_[0-9a-f-]+\.gen_[1-9][0-9]*\.sqlite$/.test(basename(db.name))) return result;
       if (
         result.changes &&
         /^(?:INSERT(?: OR \w+)? INTO|UPDATE|DELETE FROM)\s+(?:main\.)?["[]?pending_requests\b/i.test(

@@ -30,13 +30,13 @@ const otherWorkspaceId = allocateEntityId('ws');
 function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'notebook-audit-'));
   const coreDb = openCoreDb(dataRoot);
+  applyMigrations(coreDb);
   const userDb = openUserDb(dataRoot, ownerUserId);
   const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
   onTestFinished(() => {
     for (const { sqlite } of [coreDb, userDb, workspaceDb]) if (sqlite.open) sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
   });
-  applyMigrations(coreDb);
   applyScopedMigrations(userDb);
   applyScopedMigrations(workspaceDb);
   return { dataRoot, coreDb, userDb, workspaceDb };

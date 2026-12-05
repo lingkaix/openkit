@@ -6,12 +6,178 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateLifecycleContract } from '../scripts/check-lifecycle-contract.mjs';
+import { checkWorkspaceLifecycleWriters } from '../scripts/check-workspace-lifecycle-writers.mjs';
 
 const source = new URL('../docs/core/lifecycle-contract.json', import.meta.url);
 const contract = JSON.parse(readFileSync(source, 'utf8'));
 
 test('the canonical table yields its declared census', () => {
   assert.deepEqual(validateLifecycleContract(contract), contract.counts);
+});
+
+test('the Workspace write map rejects an unmapped schema-qualified writer', () => {
+  for (const table of [
+    'workspace_registry',
+    'main.workspace_registry',
+    '"main"."WORKSPACE_REGISTRY"',
+    '[main] . [workspace_registry]',
+  ]) {
+    assert.throws(
+      () =>
+        checkWorkspaceLifecycleWriters(contract, (path) => {
+          const body = readFileSync(path, 'utf8');
+          return path.endsWith('/storage/fs-layout.ts')
+            ? `${body}\nconst unexpected = \`UPDATE ${table} SET lifecycle_state = 'deleted'\`;\n`
+            : body;
+        }),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts/
+    );
+  }
+});
+
+const qualifiedUpdate = 'UPDATE "main"."workspace_registry" SET lifecycle_state = lifecycle_state';
+for (const [form, literal] of [
+  ['template', `\`${qualifiedUpdate}\``],
+  ['single-quoted', `'${qualifiedUpdate}'`],
+  ['double-quoted', JSON.stringify(qualifiedUpdate)],
+  [
+    'escaped SQL tokens and identifiers',
+    String.raw`"\u0055PDATE \x22main\x22.\u0022workspace\x5fregistry\u0022 SET lifecycle\u005fstate = lifecycle_state"`,
+  ],
+  [
+    'escaped template',
+    '`UPDATE "main"."workspace\\u005fregistry" SET lifecycle_state = lifecycle_state`',
+  ],
+  [
+    'template with a string substitution',
+    `\`UPDATE "main"."workspace_\${"registry"}" SET lifecycle_state = lifecycle_state\``,
+  ],
+]) {
+  test(`the Workspace write map checks decoded SQL in a ${form} string`, () => {
+    assert.throws(
+      () =>
+        checkWorkspaceLifecycleWriters(contract, (path) =>
+          path.endsWith('/storage/fs-layout.ts')
+            ? `const unexpected = ${literal};\n`
+            : readFileSync(path, 'utf8')
+        ),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts:1/
+    );
+  });
+}
+
+const sqlProbePath = '/storage/fs-layout.ts';
+const sqlProbe = (body) => (path) =>
+  path.endsWith(sqlProbePath) ? body : readFileSync(path, 'utf8');
+
+for (const [form, body] of [
+  [
+    'concatenation',
+    'sqlite.prepare(\'UPDATE "main".\' + \'"workspace_registry" SET lifecycle_state = lifecycle_state\').run();',
+  ],
+  ['parentheses', `sqlite.prepare((${JSON.stringify(qualifiedUpdate)})).run();`],
+  [
+    'constant template substitution',
+    `sqlite.prepare(\`UPDATE "main"."workspace_\${("regis" + "try")}" SET lifecycle_state = lifecycle_state\`).run();`,
+  ],
+  [
+    'const identifier',
+    'const table = "workspace_registry";\nsqlite.prepare(\'UPDATE "main"."\' + table + \'" SET lifecycle_state = lifecycle_state\').run();',
+  ],
+]) {
+  test(`the Workspace write map folds a SQL ${form}`, () => {
+    assert.throws(
+      () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+      /Unmapped Workspace lifecycle SQL writer at apps\/nanocore\/src\/storage\/fs-layout\.ts/
+    );
+  });
+}
+
+test('the Workspace write map refuses a runtime SQL argument at a database write site', () => {
+  const body = [
+    'declare const sqlite: import("better-sqlite3").Database;',
+    'const name = "workspace_registry";',
+    'function write(name: string) {',
+    `  const statement = \`UPDATE "main"."\${name}" SET lifecycle_state = lifecycle_state\`;`,
+    '  sqlite.prepare(statement).run();',
+    '}',
+  ].join('\n');
+  assert.throws(
+    () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+    /Unmapped nonconstant SQL at \d+ database sites:[\s\S]*apps\/nanocore\/src\/storage\/fs-layout\.ts:5/
+  );
+});
+
+for (const [label, statement] of [
+  [
+    'a protected column in a concatenated fragment',
+    `sqlite.exec('UPDATE other_table SET ' + ('life' + 'cycle_state') + ' = ' + input);`,
+  ],
+  ['a nonconstant table position', `sqlite.exec(\`DELETE FROM "main"."\${input}" WHERE id = 1\`);`],
+  ['opaque SQL outside the baseline', 'sqlite.exec(input);'],
+  ['a parameter with a statement terminator', 'sqlite.exec(input + ";");'],
+  ['a literal prefix with a parameter body', 'sqlite.exec("/* prefix */ " + input);'],
+]) {
+  test(`the Workspace SQL census refuses ${label}`, () => {
+    const body = [
+      'declare const sqlite: import("better-sqlite3").Database;',
+      'function injected(input: string) {',
+      `  ${statement}`,
+      '}',
+    ].join('\n');
+    assert.throws(
+      () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+      /fs-layout\.ts:3 \(opaque\).*#injected sha256:/
+    );
+  });
+}
+
+test('the collection writer mapping requires the admitted App database', () => {
+  const body = [
+    "import type { CoreDb } from '../storage/db.js';",
+    "import { collectionTableName, quoteIdent } from './native.js';",
+    'function insertRecordRow(appDb: CoreDb, collection: { id: string }, quoted: string, placeholders: string) {',
+    `  appDb.sqlite.prepare(\`INSERT INTO \${quoteIdent(collectionTableName(collection.id))} (\${quoted}) VALUES (\${placeholders})\`).run();`,
+    '}',
+  ].join('\n');
+  assert.throws(
+    () =>
+      checkWorkspaceLifecycleWriters(contract, (path) =>
+        path.endsWith('/generative-kernel/native-command-worker.ts')
+          ? body
+          : readFileSync(path, 'utf8')
+      ),
+    /native-command-worker\.ts:4 \(opaque\)/
+  );
+});
+
+test('the write map rejects a new raw statement-batch caller with constant SQL', () => {
+  const body = [
+    "import { getControlStoreWorkerClient } from './control-store-worker-client.js';",
+    "getControlStoreWorkerClient().write('core:fixture', [",
+    "  { mode: 'get', sql: 'SELECT 1', parameters: [] },",
+    ']);',
+  ].join('\n');
+  assert.throws(
+    () => checkWorkspaceLifecycleWriters(contract, sqlProbe(body)),
+    /Unmapped raw statement-batch caller:[\s\S]*apps\/nanocore\/src\/storage\/fs-layout\.ts:2/
+  );
+});
+
+test('the write map rejects a change to a listed SQL producer', () => {
+  assert.throws(
+    () =>
+      checkWorkspaceLifecycleWriters(contract, (path) => {
+        const body = readFileSync(path, 'utf8');
+        return path.endsWith('/src/audit-events.ts')
+          ? body.replace(
+              '  assertNoUnsafeAuditValue(input);',
+              '  // drift\n  assertNoUnsafeAuditValue(input);'
+            )
+          : body;
+      }),
+    /Workspace SQL proof changed: apps\/nanocore\/src\/audit-events\.ts#prepareAuditEventStatement/
+  );
 });
 
 const brokenTables = [

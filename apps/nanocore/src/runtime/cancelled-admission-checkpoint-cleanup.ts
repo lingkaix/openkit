@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
@@ -8,6 +9,7 @@ import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bo
 import {
   type DurableCommandRequestRead,
   inspectServerWorkReceipt,
+  readCommandRequestRecordsFromSqlite,
   readDurableCommandRequestRecords,
 } from '../storage/command-request-records.js';
 import { clearWorkerCheckpointIfUnchanged } from '../storage/control-store-checkpoints.js';
@@ -24,7 +26,11 @@ import {
   type WorkspaceDb,
   withStoppedServerOwnerReadConnection,
 } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceGenerationPath,
+} from '../storage/fs-layout.js';
 import { loadServerThreadRecords } from '../storage/server-thread-records.js';
 import { readStagedServerWork } from '../storage/server-work-intents.js';
 import {
@@ -34,8 +40,9 @@ import {
   nativeProductScope,
   readNativeProduct,
   readNativeTurnEvents,
+  readNativeTurnHistory,
   readPublishedAgentSessionIds,
-  readPublishedTurnFileRecords,
+  verifyTurnFileInputs,
 } from '../storage/workspace-file-records.js';
 import { listWorkspaceRecoveryPredecessors } from '../storage/workspace-recovery-journal.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './aep-snapshot-ledger.js';
@@ -58,6 +65,8 @@ export interface CancelledAdmissionCheckpointCleanupRow
   extends CancelledAdmissionCheckpointIdentity {
   readonly decision: 'absent' | 'removable' | 'removed' | 'refused';
   readonly reason: string;
+  /** Exit for a checkpoint retained because an old published generation was reaped. */
+  readonly nextAction?: 'workspace.archive then workspace.delete';
 }
 
 /** Result of one stopped-server checkpoint cleanup invocation. */
@@ -87,6 +96,12 @@ type Classification = {
   readonly decision: 'absent' | 'removable' | 'refused';
   readonly reason: string;
 };
+
+const unprovedPredecessor = {
+  decision: 'refused',
+  reason: 'predecessor-history-unproved',
+  nextAction: 'workspace.archive then workspace.delete',
+} as const;
 
 /**
  * Reports or deletes explicit failed Task checkpoints whose product Turns were never persisted.
@@ -176,6 +191,15 @@ export async function cleanCancelledAdmissionTaskCheckpoints(
     if (classified.some((row) => row.reason === 'unreadable-history')) {
       return blocked(input.checkpoints, 'unreadable-history');
     }
+    if (classified.some((row) => row.reason === unprovedPredecessor.reason)) {
+      return {
+        applied: false,
+        backupRoot: null,
+        outcome: 'blocked',
+        removedCount: 0,
+        rows: classified,
+      };
+    }
     if (!apply) {
       return {
         applied: false,
@@ -241,6 +265,10 @@ export async function cleanCancelledAdmissionTaskCheckpoints(
         receipts: againReceipts.records,
         workspaceDb,
       });
+      if (again.reason === unprovedPredecessor.reason) {
+        rows.push({ ...row, ...unprovedPredecessor });
+        continue;
+      }
       if (again.decision !== 'removable' || again.reason !== row.reason) {
         rows.push({ ...row, decision: 'refused', reason: 'changed-before-delete' });
         continue;
@@ -382,6 +410,7 @@ type CleanupHistoryRead =
       readonly turns: readonly CleanupTurnIdentity[];
       readonly receipts: ReadableReceipts;
       readonly nativeEvidence: ReadonlySet<string>;
+      readonly missingPredecessor: boolean;
     }
   | { readonly status: 'unreadable' };
 
@@ -495,8 +524,10 @@ async function readCleanupHistory(
       (id) => id !== '.staging'
     );
     const retained = coreDb.sqlite
-      .prepare("SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted'")
-      .all() as { workspace_id: string }[];
+      .prepare(
+        "SELECT workspace_id, active_db_generation FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'"
+      )
+      .all() as { workspace_id: string; active_db_generation: number | null }[];
     if (retained.some((row) => !workspaceIds.includes(row.workspace_id)))
       return { status: 'unreadable' };
     const predecessors = listWorkspaceRecoveryPredecessors(coreDb);
@@ -506,12 +537,37 @@ async function readCleanupHistory(
       if (read.status === 'unreadable') return { status: 'unreadable' };
       receipts.push(...read.records);
     }
-    for (const { workspaceId, dataRoot: historyRoot } of [
+    let missingPredecessor = false;
+    const sources = [
       ...workspaceIds.map((workspaceId) => ({ workspaceId, dataRoot })),
       ...predecessors,
-    ]) {
+    ].map(({ workspaceId, dataRoot: historyRoot }) => {
       assertSafeWorkspacePathSegment(workspaceId, 'Workspace id');
-      const scope = nativeProductScope(historyRoot, { kind: 'workspace', workspaceId });
+      return {
+        workspaceId,
+        scope: nativeProductScope(historyRoot, { kind: 'workspace', workspaceId }),
+        isGenerationPredecessor: false,
+      };
+    });
+    for (const { workspace_id: workspaceId, active_db_generation: current } of retained) {
+      if (current === null || current === 1) continue;
+      if (!Number.isSafeInteger(current) || current < 1) return { status: 'unreadable' };
+      const root = join(dataRoot, 'workspaces', workspaceId);
+      const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+      assertCanonicalDirectory(root);
+      assertCanonicalDirectory(dirname(scope.path));
+      let found = 0;
+      for (const name of await readdir(dirname(scope.path))) {
+        const generation = Number(/\.gen_([1-9][0-9]*)\.sqlite$/.exec(name)?.[1]);
+        if (!Number.isSafeInteger(generation) || generation >= current) continue;
+        const path = workspaceGenerationPath(root, workspaceId, generation);
+        if (basename(path) !== name) continue;
+        found++;
+        sources.push({ workspaceId, scope: { ...scope, path }, isGenerationPredecessor: true });
+      }
+      if (found !== current - 1) missingPredecessor = true;
+    }
+    for (const { workspaceId, scope, isGenerationPredecessor } of sources) {
       assertCanonicalDirectory(dirname(dirname(scope.path)));
       assertCanonicalDirectory(dirname(scope.path));
       assertCanonicalRegularFile(scope.path);
@@ -520,6 +576,8 @@ async function readCleanupHistory(
       try {
         if (reader.sqlite.prepare('PRAGMA foreign_key_check(control_product_entries)').get())
           return { status: 'unreadable' };
+        if (isGenerationPredecessor)
+          receipts.push(...readCommandRequestRecordsFromSqlite(reader.sqlite));
       } finally {
         reader.close();
       }
@@ -528,13 +586,14 @@ async function readCleanupHistory(
         const turnId = row.record.id as string;
         const threadId = row.record.threadId as string;
         if (!threads.has(threadId)) return { status: 'unreadable' };
-        const history = readPublishedTurnFileRecords(historyRoot, workspaceId, threadId, turnId);
-        if (!history) return { status: 'unreadable' };
+        const history = readNativeTurnHistory(scope, turnId);
+        if (!history || history.turn.threadId !== threadId) return { status: 'unreadable' };
+        verifyTurnFileInputs(dirname(dirname(scope.path)), history.turn);
         readNativeTurnEvents(scope, history.turn);
         turns.push({ owner: scope.owner, threadId, turnId });
       }
     }
-    return { status: 'readable', turns, receipts, nativeEvidence };
+    return { status: 'readable', turns, receipts, nativeEvidence, missingPredecessor };
   } catch {
     return { status: 'unreadable' };
   }
@@ -552,7 +611,7 @@ function openSelectedWorkspace(
     const root = join(dataRoot, 'workspaces', workspaceId);
     assertCanonicalDirectory(root);
     assertCanonicalDirectory(join(root, 'db'));
-    assertCanonicalRegularFile(join(root, 'db', 'workspace.sqlite'));
+    assertCanonicalRegularFile(workspaceDbPath(dataRoot, workspaceId));
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
     if (!readNativeProduct(scope, 'workspace', workspaceId)) return null;
   } catch {
@@ -617,7 +676,10 @@ function classifyCheckpoint(input: {
     workspaceDb: input.workspaceDb,
   });
   if (evidence) return evidence;
-  return classifyProof(input.coreDb, checkpoint, leases[0]);
+  const proof = classifyProof(input.coreDb, checkpoint, leases[0]);
+  return proof.decision === 'removable' && input.history.missingPredecessor
+    ? unprovedPredecessor
+    : proof;
 }
 
 function classifyShape(checkpoint: WorkerCheckpointRecord): Classification | null {

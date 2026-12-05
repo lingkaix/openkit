@@ -34,6 +34,7 @@ import {
   type WorkspaceRecoveryCliReport,
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
+import { readRecoveryExecution } from './workspace-recovery-journal.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const roots: string[] = [];
@@ -263,18 +264,14 @@ async function refuses(f: Fixture, argv: readonly string[], code: string) {
   expect(String(error)).not.toContain(f.root);
 }
 
-describe('D0-2 actual source lifecycle and inert transfer', () => {
-  it('WM MOVE interruption: an unfinished Turn without a Pending Request retains identity and unknown effects without redispatch', async () => {
-    const f = await fixture(true, false);
-    expect(f.turnId).toBeDefined();
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'pending_requests')).toEqual([]);
-    const { report } = await movedOut(f);
-    expect(report.capture!.unknownEffectTurnIds).toContain(f.turnId);
-    const targetRoot = join(f.root, 'target-without-pending');
-    const core = openCoreDb(targetRoot);
+/** Confirms that the inspected target is a verified private proof outside the serving Workspace tree. */
+async function heldMoveTarget(f: Fixture, targetRoot: string) {
+  const core = openCoreDb(targetRoot);
+  try {
     applyMigrations(core);
     const ownerId = ensureLocalUser(core);
-    core.sqlite.close();
+    const requestId = randomUUID();
+    const output: string[] = [];
     await expect(
       runCli(
         [
@@ -284,17 +281,47 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
           '--bundle-root',
           f.bundleRoot,
           '--request-id',
-          randomUUID(),
+          requestId,
           '--target-owner-id',
           ownerId,
         ],
-        () => {},
+        (line) => output.push(line),
         f
       )
-    ).resolves.toMatchObject({ disposition: 'imported', workspaceId });
-    const targetDb = workspaceDbPath(targetRoot, workspaceId);
+    ).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('openkit-restore workspace abandon'),
+    });
+    expect(output).toEqual([]);
+    const admission = readRecoveryExecution(core, requestId);
+    expect(admission).toMatchObject({
+      workspace_id: workspaceId,
+      state: 'prepared',
+      proof: {
+        candidateDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        capture: { unknownEffectTurnIds: expect.arrayContaining([f.turnId]) },
+      },
+    });
+    expect(core.sqlite.prepare('SELECT * FROM workspace_registry').all()).toEqual([]);
+    expect(existsSync(join(targetRoot, 'workspaces', workspaceId))).toBe(false);
+    return admission!.candidate_ref;
+  } finally {
+    core.sqlite.close();
+  }
+}
+
+describe('D0-2 actual source lifecycle and inert transfer', () => {
+  it('WM MOVE interruption: an unfinished Turn without a Pending Request retains identity and unknown effects without redispatch', async () => {
+    const f = await fixture(true, false);
+    expect(f.turnId).toBeDefined();
+    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'pending_requests')).toEqual([]);
+    const { report } = await movedOut(f);
+    expect(report.capture!.unknownEffectTurnIds).toContain(f.turnId);
+    const targetRoot = join(f.root, 'target-without-pending');
+    const candidate = await heldMoveTarget(f, targetRoot);
+    const targetDb = join(candidate, 'db', 'workspace.sqlite');
     const restored = readNativeTurnHistory(
-      nativeProductScope(targetRoot, { kind: 'workspace', workspaceId }),
+      nativeProductScope(targetRoot, { kind: 'workspace', workspaceId }, candidate),
       f.turnId!
     )!.turn;
     expect(restored).toMatchObject({
@@ -372,8 +399,11 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
       currentRevision: report.currentRevision,
       capture: { backupId: f.backupId, manifestDigest: rawDigest },
     });
-    await refuses(
-      f,
+    const generation = workspaceDbPath(f.dataRoot, workspaceId);
+    const before = rows(generation, 'control_workspaces');
+    const audit = rows(generation, 'audit_events');
+    const sealed = retainedBytes(f.bundleRoot);
+    const restored = runCli(
       [
         'restore',
         '--data-root',
@@ -385,8 +415,16 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
         '--request-id',
         randomUUID(),
       ],
-      'workspace-moved-out'
+      () => {},
+      f
     );
+    await expect(restored).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    expect(rows(generation, 'control_workspaces')).toEqual(before);
+    expect(rows(generation, 'audit_events')).toEqual(audit);
+    expect(retainedBytes(f.bundleRoot)).toEqual(sealed);
   }, 120_000);
 
   it('WM 411–415 / current revision: stale move-out refuses request-conflict with unchanged revision, disposition and Audit', async () => {
@@ -484,43 +522,20 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
     const { report } = await movedOut(f);
     expect(report.capture!.unknownEffectTurnIds).toContain(f.turnId);
     const targetRoot = join(f.root, 'target');
-    const core = openCoreDb(targetRoot);
-    applyMigrations(core);
-    const ownerId = ensureLocalUser(core);
-    core.sqlite.close();
-    const promise = runCli(
-      [
-        'move-in',
-        '--data-root',
-        targetRoot,
-        '--bundle-root',
-        f.bundleRoot,
-        '--request-id',
-        randomUUID(),
-        '--target-owner-id',
-        ownerId,
-      ],
-      () => {},
-      f
-    );
-    await expect(promise).resolves.toMatchObject({
-      disposition: 'imported',
-      workspaceId,
-      capture: { unknownEffectTurnIds: expect.arrayContaining([f.turnId]) },
-    });
+    const candidate = await heldMoveTarget(f, targetRoot);
+    const targetDb = join(candidate, 'db', 'workspace.sqlite');
     expect(rows(coreDbPath(targetRoot), 'scheduler_admission_entries')).toEqual([]);
     expect(rows(coreDbPath(targetRoot), 'scheduler_execution_attempts')).toEqual([]);
-    expect(rows(workspaceDbPath(targetRoot, workspaceId), 'capability_calls')).toEqual(
+    expect(rows(targetDb, 'capability_calls')).toEqual(
       expect.arrayContaining([expect.objectContaining({ call_id: f.callId, status: 'unknown' })])
     );
-    expect(rows(workspaceDbPath(targetRoot, workspaceId), 'pending_requests')).toEqual(
+    expect(rows(targetDb, 'pending_requests')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ request_id: f.pendingId, delivery_turn_id: null }),
       ])
     );
     // Pending Requests:217,242,247,274 require separate, inert closeout publication.
     const sourceTurns = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_turns');
-    const targetDb = workspaceDbPath(targetRoot, workspaceId);
     const targetTurns = rows(targetDb, 'control_turns');
     const sourceIds = new Set(sourceTurns.map((turn) => turn.id));
     const addedTurns = targetTurns.filter((turn) => !sourceIds.has(turn.id));
@@ -541,7 +556,7 @@ describe('D0-2 actual source lifecycle and inert transfer', () => {
         status: status === 'pending' || status === 'running' ? 'interrupted' : status,
       }))
     );
-    const scope = nativeProductScope(targetRoot, { kind: 'workspace', workspaceId });
+    const scope = nativeProductScope(targetRoot, { kind: 'workspace', workspaceId }, candidate);
     const sourceScope = nativeProductScope(f.dataRoot, { kind: 'workspace', workspaceId });
     for (const { id } of sourceTurns) {
       const original = readNativeTurnHistory(sourceScope, String(id))!.turn;

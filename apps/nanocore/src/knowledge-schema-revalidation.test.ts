@@ -23,6 +23,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import { workspaceDbPath } from './storage/fs-layout.js';
 import { createAppWithWorkspaceAuthority } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
@@ -429,7 +430,7 @@ it('checks the complete schema closure once per synchronous preview and apply in
   const client = getControlStoreWorkerClient();
   const pause = vi.spyOn(client, 'tryPauseForWorkspaceCapture');
   Object.assign(schemaBoundary, {
-    database: `workspace:${join(f.coreDb.dataRoot, 'workspaces', f.workspace.id, 'db', 'workspace.sqlite')}`,
+    database: `workspace:${workspaceDbPath(f.coreDb.dataRoot, f.workspace.id)}`,
     events,
     requests: [],
     forecasts: [],
@@ -575,7 +576,7 @@ it('refuses schema publication when the actual writer token is revoked before th
         }))
     : [];
   Object.assign(schemaBoundary, {
-    database: `workspace:${join(f.coreDb.dataRoot, 'workspaces', f.workspace.id, 'db', 'workspace.sqlite')}`,
+    database: `workspace:${workspaceDbPath(f.coreDb.dataRoot, f.workspace.id)}`,
     events: [],
     requests: [],
     forecasts: [],

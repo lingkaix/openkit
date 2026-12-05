@@ -312,6 +312,7 @@ export function listMyWorkspaceInvitations(
          INNER JOIN workspace_registry AS registry
            ON registry.workspace_id = invitation.workspace_id
          WHERE invitation.invitee_user_id = ? AND registry.status = 'active'
+           AND registry.lifecycle_state <> 'deleted'
          ORDER BY invitation.created_at DESC, invitation.invitation_id DESC`
       )
       .all(userId) as WorkspaceInvitationRow[]
@@ -428,7 +429,8 @@ export function acceptWorkspaceInvitation(
          AND julianday(expires_at) > julianday(?) AND revision = ?
          AND EXISTS (
            SELECT 1 FROM workspace_registry
-           WHERE workspace_id = workspace_invitations.workspace_id AND status = 'active'
+           WHERE workspace_id = workspace_invitations.workspace_id
+             AND status = 'active' AND lifecycle_state <> 'deleted'
          )`
     )
     .run(nowIso, nowIso, input.invitationId, input.inviteeUserId, nowIso, input.expectedRevision);
@@ -730,6 +732,7 @@ function requireOuterTransaction(coreDb: CoreDb): void {
 
 /** Acquires the Core writer lock only when one registry revision still matches. */
 function fenceRegistry(coreDb: CoreDb, workspaceId: string, expectedRevision: number): boolean {
+  if (!getWorkspaceRegistryFact(coreDb, workspaceId)) return false;
   return (
     coreDb.sqlite
       .prepare(
@@ -752,6 +755,8 @@ export function retireQuarantinedWorkspaceRegistry(input: {
   readonly expectedRegistryRevision: number;
 }): WorkspaceRegistryLifecycleFact {
   requireOuterTransaction(input.coreDb);
+  if (!getWorkspaceRegistryFact(input.coreDb, input.workspaceId))
+    throw new Error('Workspace retirement registry transition changed.');
   const changed = input.coreDb.sqlite
     .prepare(
       `UPDATE workspace_registry SET status = 'retired', revision = revision + 1, updated_at = ? WHERE workspace_id = ? AND status = 'active' AND revision = ?`
@@ -769,6 +774,7 @@ export function beginWorkspaceDeletion(
   const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
   if (
     !registry ||
+    !getWorkspaceRegistryFact(input.coreDb, input.workspaceId) ||
     registry.status !== 'active' ||
     registry.ownerUserId !== input.originalOwnerUserId ||
     registry.registryRevision !== input.expectedRegistryRevision ||
@@ -795,6 +801,16 @@ export function beginWorkspaceDeletion(
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
+/** Removes non-owner membership while preserving the original owner as retained authority. */
+export const removeWorkspaceDeletionMembersSql = `UPDATE workspace_members
+       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND user_id <> ? AND status = 'active'`;
+
+/** Closes pending invitations at the terminal deletion commit. */
+export const revokeWorkspaceDeletionInvitationsSql = `UPDATE workspace_invitations
+       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND status = 'pending'`;
+
 /** Completes one exact deleting registry and its Core membership and invitation tombstones. */
 export function completeWorkspaceDeletion(
   input: CompleteWorkspaceDeletionInput
@@ -811,18 +827,10 @@ export function completeWorkspaceDeletion(
   }
   const nowIso = (input.now ?? new Date()).toISOString();
   input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_members
-       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND user_id <> ? AND status = 'active'`
-    )
+    .prepare(removeWorkspaceDeletionMembersSql)
     .run(nowIso, nowIso, input.workspaceId, input.originalOwnerUserId);
   input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND status = 'pending'`
-    )
+    .prepare(revokeWorkspaceDeletionInvitationsSql)
     .run(nowIso, nowIso, input.workspaceId);
   const changed = input.coreDb.sqlite
     .prepare(
@@ -869,13 +877,23 @@ export function insertInitialWorkspaceRegistry(
   now: string
 ): void {
   requireOuterTransaction(core);
-  core.sqlite
+  const inserted = core.sqlite
     .prepare(
-      `INSERT INTO workspace_registry (workspace_id,owner_user_id,status,revision,created_at,updated_at)
-       VALUES (?,?,'active',1,?,?)
+      `INSERT INTO workspace_registry
+       (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
+       VALUES (?, ?, 'active', 'restoring', NULL, 1, ?, ?)
        ON CONFLICT(workspace_id) DO NOTHING`
     )
     .run(workspaceId, ownerUserId, now, now);
+  if (!inserted.changes) return;
+  // The first owner tuple publishes the already durable staged Workspace and the W1 selector together.
+  const published = core.sqlite
+    .prepare(
+      `UPDATE workspace_registry SET lifecycle_state = 'active', active_db_generation = 1
+       WHERE workspace_id = ? AND owner_user_id = ? AND lifecycle_state = 'restoring' AND active_db_generation IS NULL`
+    )
+    .run(workspaceId, ownerUserId);
+  if (published.changes !== 1) throw new Error('Fresh Workspace publication was contradicted.');
 }
 
 /** Seeds initial membership on the original Core transaction without reviving an existing row. */
@@ -951,7 +969,8 @@ export function getWorkspaceRegistryFact(
   const row = coreDb.sqlite
     .prepare(
       `SELECT workspace_id, owner_user_id, revision
-       FROM workspace_registry WHERE workspace_id = ? AND status = 'active'`
+       FROM workspace_registry
+       WHERE workspace_id = ? AND status = 'active' AND lifecycle_state <> 'deleted'`
     )
     .get(workspaceId) as
     | { owner_user_id: string; revision: number; workspace_id: string }
@@ -1193,7 +1212,7 @@ export function resolveWorkspaceMembershipRelation(
        LEFT JOIN workspace_members AS owner_member
          ON owner_member.workspace_id = registry.workspace_id
         AND owner_member.user_id = registry.owner_user_id
-       WHERE registry.workspace_id = ?`
+       WHERE registry.workspace_id = ? AND registry.lifecycle_state <> 'deleted'`
     )
     .get(userId, workspaceId) as
     | {
@@ -1236,7 +1255,7 @@ export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
     .prepare(
       `SELECT workspace_id
        FROM workspace_registry
-       WHERE status = 'active'
+       WHERE status = 'active' AND lifecycle_state <> 'deleted'
        ORDER BY workspace_id`
     )
     .all() as Array<{ workspace_id: string }>;
@@ -1263,6 +1282,7 @@ export function listActiveWorkspaceIdsForActor(coreDb: CoreDb, userId: string): 
          ON member.workspace_id = registry.workspace_id
         AND member.user_id = actor_user.id
        WHERE registry.status = 'active'
+         AND registry.lifecycle_state <> 'deleted'
          AND member.status = 'active'
        ORDER BY registry.workspace_id`
     )

@@ -12,10 +12,9 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { verifyWorkspaceDeletionClosure } from '../workspace-deletion-evidence.js';
-import { readWorkspaceDeletionRequest } from '../workspace-deletion-request.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, readWorkspaceLifecycle } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 
@@ -56,14 +55,16 @@ it('seals the complete recurring graph before deletion removes its Core rows and
       });
     instant = '2026-10-16T03:10:00.000Z';
     await automationStore.collectScanCandidates(instant);
-    const before = ['recurring_schedules', 'recurring_occurrences', 'recurring_expired_ranges'].map(
-      (table) =>
+    const tables = ['recurring_schedules', 'recurring_occurrences', 'recurring_expired_ranges'];
+    const readGraph = () =>
+      tables.map((table) =>
         (
           coreDb.sqlite
             .prepare(`SELECT record_json FROM ${table} WHERE workspace_id = ? ORDER BY id`)
             .all(workspace.id) as { record_json: string }[]
         ).map((row) => JSON.parse(row.record_json))
-    );
+      );
+    const before = readGraph();
     expect(before.every((records) => records.length > 0)).toBe(true);
     const retainedCoreAudit = recordServerAuditEvent({
       coreDb,
@@ -82,23 +83,63 @@ it('seals the complete recurring graph before deletion removes its Core rows and
       automationStore,
       releaseIdentity: { releaseTag: null, sourceCommit },
     });
-    const response = await app.request(
-      ...operationRequest(
-        'workspace.delete',
-        { workspaceId: workspace.id },
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            requestId,
-            expectedRegistryRevision: 1,
-            confirmation: `permanently-delete-workspace:${workspace.id}:1`,
-          }),
-        }
+    const archive = await app.request(
+      ...operationRequest('workspace.archive', { workspaceId: workspace.id })
+    );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    expect(await archive.json()).toMatchObject({ state: 'archived' });
+    const archived = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!;
+    const remove = () =>
+      app.request(
+        ...operationRequest(
+          'workspace.delete',
+          { workspaceId: workspace.id },
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              requestId,
+              expectedRegistryRevision: archived.revision,
+              confirmation: `permanently-delete-workspace:${workspace.id}:${archived.revision}`,
+            }),
+          }
+        )
+      );
+    const readAudit = () =>
+      coreDb.sqlite
+        .prepare('SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY audit_event_id')
+        .all(workspace.id);
+    const originalAudit = readAudit();
+    // Refuse the terminal Audit after the earlier statements of the W8 tuple have run.
+    coreDb.sqlite.exec(`CREATE TRIGGER refuse_w8_audit BEFORE INSERT ON audit_events
+      WHEN NEW.action = 'workspace.delete'
+      BEGIN SELECT RAISE(ABORT, 'test W8 Audit rollback'); END`);
+    try {
+      const refused = await remove();
+      expect(refused.ok).toBe(false);
+      expect(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)).toEqual(archived);
+      expect(readGraph()).toEqual(before);
+      expect(readAudit()).toEqual(originalAudit);
+      expect(
+        coreDb.sqlite
+          .prepare('SELECT 1 FROM idempotency_requests WHERE request_id = ?')
+          .get(requestId)
+      ).toBeUndefined();
+    } finally {
+      coreDb.sqlite.exec('DROP TRIGGER refuse_w8_audit');
+    }
+    const response = await remove();
+    expect(response.status, await response.clone().text()).toBe(200);
+    const request = JSON.parse(
+      String(
+        coreDb.sqlite
+          .prepare(
+            "SELECT response_json FROM idempotency_requests WHERE command_name = 'workspace.lifecycle-delete' AND request_id = ?"
+          )
+          .pluck()
+          .get(requestId)
       )
     );
-    expect(response.status, await response.clone().text()).toBe(200);
-    const request = readWorkspaceDeletionRequest(dataRoot, workspace.id, requestId);
     const root = join(
       dataRoot,
       'server',
@@ -115,7 +156,7 @@ it('seals the complete recurring graph before deletion removes its Core rows and
       closureRoot: root,
       workspaceId: workspace.id,
       requestId,
-      originalOwnerUserId: request.originalOwnerUserId,
+      originalOwnerUserId: localUserId,
       sourceRegistryRevision: manifest.sourceRegistryRevision,
       closureId: request.closureId!,
       recoveryBackupId: request.recoveryBackupId!,
@@ -137,11 +178,7 @@ it('seals the complete recurring graph before deletion removes its Core rows and
     const audit = readFileSync(join(root, 'records', 'core-audit-events.jsonl'), 'utf8');
     expect(audit).toContain('recurring.expired-range.record');
     expect(audit).toContain(retainedCoreAudit.id);
-    for (const table of [
-      'recurring_schedules',
-      'recurring_occurrences',
-      'recurring_expired_ranges',
-    ])
+    for (const table of tables)
       expect(
         coreDb.sqlite
           .prepare(`SELECT count(*) AS n FROM ${table} WHERE workspace_id = ?`)
