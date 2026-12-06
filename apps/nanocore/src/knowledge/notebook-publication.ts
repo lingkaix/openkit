@@ -26,6 +26,7 @@ import {
 import { notebookWriteInfluence } from '../security/notebook-influence.js';
 import { prepareWorkspaceKnowledgeSelection } from '../storage/control-store-knowledge.js';
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import { changedPagesRequireCredentialReview } from './credential-review.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import {
   type NotebookEmbedAdmission,
@@ -935,11 +936,15 @@ async function publishAdmittedNotebook(
         )
       )
         throw new NotebookError('review_required');
+      const credentialReviewRequired =
+        !dependencies.reviewedCandidate &&
+        changedPagesRequireCredentialReview(validated.changedPaths, files);
       if (
         !dependencies.reviewedCandidate &&
-        validated.changedPaths.some((path) =>
-          admission.reviewRequiredPageIds.includes(path.slice(0, -3))
-        )
+        (credentialReviewRequired ||
+          validated.changedPaths.some((path) =>
+            admission.reviewRequiredPageIds.includes(path.slice(0, -3))
+          ))
       )
         throw new NotebookError('review_required');
       if (
@@ -1021,9 +1026,10 @@ async function publishAdmittedNotebook(
         ].sort();
         if (
           !dependencies.reviewedCandidate &&
-          validated.changedPaths.some((path) =>
-            finalAdmission.reviewRequiredPageIds.includes(path.slice(0, -3))
-          )
+          (credentialReviewRequired ||
+            validated.changedPaths.some((path) =>
+              finalAdmission.reviewRequiredPageIds.includes(path.slice(0, -3))
+            ))
         )
           throw new NotebookError('review_required');
         if (

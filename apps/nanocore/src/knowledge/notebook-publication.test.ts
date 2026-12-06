@@ -139,6 +139,80 @@ function currentFixtureRevision(f: {
 }
 
 describe('Notebook publication through existing Audit and command receipts', () => {
+  it.each([
+    ['okt_ token', () => `${'okt_'}${'a'.repeat(12)}`],
+    ['ghp_ token', () => `${'ghp_'}${'b'.repeat(12)}`],
+    [
+      'PEM private key',
+      () => `-----BEGIN ${'PRIVATE'} KEY-----\nABC\n-----END ${'PRIVATE'} KEY-----\n`,
+    ],
+  ] as const)(
+    'holds a KnowledgePage whose markdown body contains a %s for review',
+    async (_form, secret) => {
+      const f = await fixture();
+      const before = f.selectNotebook();
+      const beforeReceipts = f.store.listCommandRequests(workspaceId);
+      const content = serializeKnowledgePageFixture(
+        {
+          title: 'Credential note',
+          content: `Ordinary prose before the form.\n${secret()}\n`,
+          createdAt: '2026-10-20T00:00:00.000Z',
+          updatedAt: '2026-10-20T00:00:00.000Z',
+        },
+        { kind: 'workspace', workspaceId }
+      );
+      await expect(
+        f.publish({
+          ...f.request,
+          summary: 'Hold a credential-shaped KnowledgePage',
+          changes: [{ path: 'notes/credential.md', content }],
+        })
+      ).rejects.toMatchObject({ code: 'review_required' });
+      const after = f.selectNotebook();
+      expect(after.head).toEqual(before.head);
+      expect(after.notebook.readContent(after.head.notebookCommit)).toEqual(
+        before.notebook.readContent(before.head.notebookCommit)
+      );
+      expect(f.store.listCommandRequests(workspaceId)).toEqual(beforeReceipts);
+      expect(
+        f.workspaceDb.sqlite.prepare('SELECT COUNT(*) AS count FROM audit_events').get()
+      ).toEqual({ count: f.retainedCounts.audit });
+    }
+  );
+
+  it('holds a KnowledgePage whose frontmatter value contains a credential form', async () => {
+    const f = await fixture();
+    const before = f.selectNotebook();
+    const beforeReceipts = f.store.listCommandRequests(workspaceId);
+    const token = `${'ghp_'}${'e'.repeat(12)}`;
+    const content = serializeKnowledgePageFixture(
+      {
+        title: token,
+        content: 'Ordinary prose with no credential form in the body.\n',
+        createdAt: '2026-10-20T00:00:00.000Z',
+        updatedAt: '2026-10-20T00:00:00.000Z',
+      },
+      { kind: 'workspace', workspaceId }
+    );
+    await expect(
+      f.publish({
+        ...f.request,
+        summary: 'Hold a frontmatter credential value',
+        changes: [{ path: 'notes/frontmatter.md', content }],
+      })
+    ).rejects.toMatchObject({ code: 'review_required', message: 'Notebook review required.' });
+    const after = f.selectNotebook();
+    expect(after.head).toEqual(before.head);
+    expect(after.notebook.readContent(after.head.notebookCommit)).toEqual(
+      before.notebook.readContent(before.head.notebookCommit)
+    );
+    expect(f.store.listCommandRequests(workspaceId)).toEqual(beforeReceipts);
+    expect(
+      f.workspaceDb.sqlite.prepare('SELECT COUNT(*) AS count FROM audit_events').get()
+    ).toEqual({ count: f.retainedCounts.audit });
+    expect(JSON.stringify({ content })).toContain(token);
+  });
+
   it('admits an embedded raw original and pins its Source in the same commit, including receipt replay', async () => {
     const f = await fixture();
     const raw = join(f.dataRoot, 'workspaces', workspaceId, 'knowledge', 'raw', 'sources');

@@ -23,6 +23,7 @@ import {
 import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 
+import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { DEFAULT_NOTEBOOK_INDEX, KnowledgeNotebook, NotebookError } from './notebook.js';
 import type { NotebookPublicationDependencies } from './notebook-publication.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
@@ -276,6 +277,9 @@ function prepareNotebookInitialization(input: {
     candidate: { files },
   });
   if (validation.errors.length) throw new NotebookError('invalid_request');
+  // Hold before prepareInitialRevision creates the repository. A miss is not a confidentiality proof.
+  if (Object.values(files).some((content) => pageBytesContainCredentialPattern(content)))
+    throw new NotebookError('review_required');
   let evidence: KnowledgeNotebookAdmission | undefined;
   const audits: ReturnType<typeof prepareAuditEvent>[] = [];
   const audit = (action: string): void => {
