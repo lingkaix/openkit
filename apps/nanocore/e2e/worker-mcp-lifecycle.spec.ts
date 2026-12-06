@@ -945,9 +945,10 @@ async function runPublicWorkerMcpTurn(input: {
       ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId)
       : undefined;
   void artifact?.catch(() => undefined);
+  // A resumed Turn must acknowledge the same ready handle on start as on open.
   const result = settleHarness(h2, integrationBindingRef, started, {
-    nativeHandleDigest: null,
-    nativeHandleState: 'pending',
+    nativeHandleDigest: input.expectedResumeDigest ?? null,
+    nativeHandleState: input.expectedResumeDigest ? 'ready' : 'pending',
     state: 'started',
   });
   const [metadata, harnessResult] = await Promise.allSettled([metadataAppend, result]);
@@ -1216,10 +1217,12 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(artifact.origin.turnId, task.turn.id);
   }
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
-  assert.deepEqual(
-    collections,
-    input.keepResidentForRestart ? ['baseline', 'capture'] : ['baseline', 'capture', 'capture']
-  );
+  // Resume starts from the original accepted Workspace base, not a fresh baseline.
+  assert.deepEqual(collections, [
+    input.expectedResumeDigest ? 'capture' : 'baseline',
+    'capture',
+    ...(input.keepResidentForRestart ? [] : ['capture']),
+  ]);
   assert.ok(importCount >= 1);
   return {
     packageSnapshotId: environmentPackage.snapshotId,
