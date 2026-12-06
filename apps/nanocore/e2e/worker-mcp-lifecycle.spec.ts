@@ -166,6 +166,7 @@ interface EffectCommand {
   operationId: string;
   harnessInstanceId: string;
   sequence: number;
+  dbGeneration?: number;
   imageReference: string;
   imageDigest: string;
   sandboxId: string;
