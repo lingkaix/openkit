@@ -16,6 +16,7 @@ import { finishCapabilityCall, startCapabilityCall } from './capability/usage-le
 import { parseJsoncObject } from './config/jsonc.js';
 import { initializeDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { findAssistantTimeline } from './internal-agents/assistant-timeline.js';
+import { pageBytesContainCredentialPattern } from './knowledge/credential-review.js';
 import { applyMemoryForget, prepareMemoryForgetCommand } from './knowledge/memory-forget.js';
 import {
   diffMemoryHistory,
@@ -130,6 +131,9 @@ function createFreshMemory(writer: MemoryWriter, input: OperationInput<'memory.c
           .get()
       )
         throw new NotebookError('recovery_required');
+      // Hold the whole page before a knowledge base or Git repository exists.
+      if (pageBytesContainCredentialPattern(input.content))
+        throw new NotebookError('review_required');
       // The explicit first save binds its base before Notebook publication.
       const knowledgeBaseId = initializeDefaultKnowledgeBaseId({
         dataRoot: writer.coreDb.dataRoot,

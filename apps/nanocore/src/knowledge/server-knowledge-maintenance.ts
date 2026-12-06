@@ -453,43 +453,48 @@ export async function prepareServerKnowledgeMaintenance(
                       ? content
                       : attributedNotebookPageBytes(path, content, { kind: 'server' }, 'delegated');
               }
-              const published = await publishNotebook(
-                {
-                  owner: { kind: 'server', coreDb },
-                  store,
-                  inflightCommands: dependencies.inflightCommands,
-                  notebook: git,
-                  sourceTurnId: turn.id,
-                  producer,
-                  actor: { kind: 'user', id: actor!.userId },
-                  publicationAuthority: {
-                    kind: 'delegated',
-                    settingReference: 'server:knowledgeMaintenance',
-                    settingDigest: commandInputHash(setting),
+              try {
+                const published = await publishNotebook(
+                  {
+                    owner: { kind: 'server', coreDb },
+                    store,
+                    inflightCommands: dependencies.inflightCommands,
+                    notebook: git,
+                    sourceTurnId: turn.id,
+                    producer,
+                    actor: { kind: 'user', id: actor!.userId },
+                    publicationAuthority: {
+                      kind: 'delegated',
+                      settingReference: 'server:knowledgeMaintenance',
+                      settingDigest: commandInputHash(setting),
+                    },
+                    revalidate: () => {
+                      assertCurrent();
+                      if (
+                        commandInputHash(
+                          dependencies.runtimeConfigManager.current().openKitConfig
+                            .knowledgeMaintenance ?? { enabled: false, reviewRequiredPageIds: [] }
+                        ) !== commandInputHash(setting)
+                      )
+                        throw new NotebookError('review_required');
+                      return readScopedNotebookPublicationFacts(
+                        'server',
+                        dependencies,
+                        actor!,
+                        candidateFiles
+                      );
+                    },
                   },
-                  revalidate: () => {
-                    assertCurrent();
-                    if (
-                      commandInputHash(
-                        dependencies.runtimeConfigManager.current().openKitConfig
-                          .knowledgeMaintenance ?? { enabled: false, reviewRequiredPageIds: [] }
-                      ) !== commandInputHash(setting)
-                    )
-                      throw new NotebookError('review_required');
-                    return readScopedNotebookPublicationFacts(
-                      'server',
-                      dependencies,
-                      actor!,
-                      candidateFiles
-                    );
-                  },
-                },
-                edit
-              );
-              outcome = result('published', edit.summary, {
-                notebookRevision: published.notebookRevision,
-              });
-              return published;
+                  edit
+                );
+                outcome = result('published', edit.summary, {
+                  notebookRevision: published.notebookRevision,
+                });
+                return published;
+              } catch (error) {
+                if (!(error instanceof NotebookError) || error.code !== 'review_required')
+                  throw error;
+              }
             }
             const proposal = await createServerNotebookProposal(
               {

@@ -135,6 +135,30 @@ function notebook(input: Parameters<typeof resolveScopedNotebookOwner>[0]): Know
 }
 
 describe('internal direct User and Server Notebook publication', () => {
+  it.each([
+    ['okt_ token', () => `${'okt_'}${'a'.repeat(12)}`],
+    ['ghp_ token', () => `${'ghp_'}${'b'.repeat(12)}`],
+    [
+      'PEM private key',
+      () => `-----BEGIN ${'PRIVATE'} KEY-----\nABC\n-----END ${'PRIVATE'} KEY-----\n`,
+    ],
+  ] as const)(
+    'holds a User Memory page whose markdown body contains a %s for review',
+    async (_form, secret) => {
+      const f = await fixture();
+      const ownerScope = resolveScopedNotebookOwner(f.user).ownerScope;
+      const before = counts(f.userDb);
+      await expect(
+        publishScopedNotebook(
+          f.user,
+          edit(f.initialUser, ownerScope, `Remember this.\n${secret()}\n`)
+        )
+      ).rejects.toMatchObject({ code: 'review_required' });
+      expect(notebook(f.user).publishedRevision()).toBe(f.initialUser);
+      expect(counts(f.userDb)).toEqual(before);
+    }
+  );
+
   it.each(['user', 'server'] as const)(
     'auto-admits a native %s raw embed with the same scope and immutable digest',
     async (target) => {

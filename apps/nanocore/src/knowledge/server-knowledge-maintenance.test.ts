@@ -1578,3 +1578,80 @@ it('propagates Server Proposal base and candidate provenance to the actual recei
   expect(reloaded.getTurnById(turn.id).externallyInfluenced).toBe(true);
   expect(reloaded.getAgentSession(session.id).externallyInfluenced).toBe(true);
 });
+
+/** Drives one enabled Server curator edit that appends a runtime-built credential form. */
+async function runCredentialCurator(f: Awaited<ReturnType<typeof fixture>>, token: string) {
+  f.run.mockImplementationOnce(async (run) => {
+    const execute = async (name: string, value: unknown) =>
+      run.tools
+        .find((tool) => tool.name === name)!
+        .execute(value, { signal: run.signal, callId: randomUUID(), toolOccurrence: 1 });
+    await execute('knowledge.notebook-workspace.update', {
+      script: `printf '\\n%s\\n' ${JSON.stringify(token)} >> index.md`,
+    });
+    await execute('knowledge.notebook.update', { summary: 'Hold the Server fact for review.' });
+    const terminal = { status: 'completed' as const, completedAt: new Date().toISOString() };
+    await f.store.completeTurn(run.turn.id, terminal, {
+      items: run.terminalItems?.(terminal) ?? [],
+    });
+    return { turnId: run.turn.id, text: '{"summary":"Held."}' };
+  });
+  const result = await runServerKnowledgeMaintenanceCommand(f.dependencies, {
+    ...f.input,
+    tellContent: 'Record the held Server fact.',
+  });
+  return { result };
+}
+
+it('saves a pending Server Knowledge proposal when curator page bytes contain a credential form', async () => {
+  const f = await fixture(true);
+  const token = `${'okt_'}${'c'.repeat(12)}`;
+  const { result } = await runCredentialCurator(f, token);
+  expect(result.outcome).toBe('review-required');
+  expect(result.proposalId).toEqual(expect.any(String));
+  const context = {
+    ...f.dependencies,
+    actor: f.requestActor,
+    revalidate: (files?: Readonly<Record<string, string>>) =>
+      readScopedNotebookPublicationFacts('server', f.dependencies, f.requestActor, files),
+  };
+  const candidate = await readServerNotebookProposal(context, result.proposalId!);
+  expect(f.notebook.publishedRevision()).toBe(candidate.proposal.baseRevision);
+  expect(
+    f.notebook.readRevision(candidate.proposal.baseRevision).files['index.md'] ?? ''
+  ).not.toContain(token);
+  expect(candidate.diff.some((change) => (change.after ?? '').includes(token))).toBe(true);
+  const audits = f.coreDb.sqlite.prepare('SELECT action, summary FROM audit_events').all() as {
+    action: string;
+    summary: string;
+  }[];
+  expect(JSON.stringify(audits)).not.toContain(token);
+  expect(result.summary).not.toContain(token);
+}, 60_000);
+
+it('publishes the unchanged Server candidate after the credential-shaped proposal is accepted', async () => {
+  const f = await fixture(true);
+  const token = `${'okt_'}${'c'.repeat(12)}`;
+  const { result } = await runCredentialCurator(f, token);
+  expect(result.outcome).toBe('review-required');
+  const context = {
+    ...f.dependencies,
+    actor: f.requestActor,
+    revalidate: (files?: Readonly<Record<string, string>>) =>
+      readScopedNotebookPublicationFacts('server', f.dependencies, f.requestActor, files),
+  };
+  const candidate = await readServerNotebookProposal(context, result.proposalId!);
+  const held = f.notebook.readRevision(candidate.proposal.candidateRevision).files['index.md'];
+  const decision = await decideServerNotebookProposal(context, {
+    proposalId: result.proposalId!,
+    requestId: randomUUID(),
+    proposalDigest: candidate.proposalDigest,
+    baseRevision: candidate.proposal.baseRevision,
+    candidateRevision: candidate.proposal.candidateRevision,
+    decision: 'accepted',
+  });
+  expect(decision.notebookRevision).toBe(candidate.proposal.candidateRevision);
+  expect(f.notebook.publishedRevision()).toBe(decision.notebookRevision);
+  expect(f.notebook.readRevision(decision.notebookRevision!).files['index.md']).toBe(held);
+  expect(held).toContain(token);
+}, 90_000);

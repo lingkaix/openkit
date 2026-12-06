@@ -137,6 +137,23 @@ describe('Notebook ordinary archive remint', () => {
     expect(state.source.readRevision(state.sourceRevision).files['entry.md']).toBe(page());
   });
 
+  it('holds a portable import whose page bytes contain a credential form', () => {
+    const state = fixture();
+    const token = `${'ghp_'}${'e'.repeat(12)}`;
+    const credentialPage = page().replace('title: "Portable"', `title: ${JSON.stringify(token)}`);
+    const nativeKnowledgePages = new Map(state.input.nativeKnowledgePages);
+    nativeKnowledgePages.set('knowledge/pages/entry.md', credentialPage);
+    const pageProofs = new Map(state.input.pageProofs);
+    pageProofs.set('entry', {
+      revision: state.sourceRevision,
+      contentDigest: digest(credentialPage),
+    });
+    expect(() =>
+      importPortableNotebookTree({ ...state.input, nativeKnowledgePages, pageProofs })
+    ).toThrow(expect.objectContaining({ code: 'review_required' }));
+    expect(existsSync(state.targetPath)).toBe(false);
+  });
+
   it('does not import retained Proposal refs, source decisions or source command metadata', () => {
     const state = fixture();
     const proposalId = `kp_${'4'.repeat(64)}`;

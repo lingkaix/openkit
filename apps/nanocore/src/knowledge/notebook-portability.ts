@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
+import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { type KnowledgeNotebook, type NotebookCommitMetadata, NotebookError } from './notebook.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
 import {
@@ -156,6 +157,9 @@ export function importPortableNotebookTree(
     if (error instanceof NotebookError) throw error;
     throw new NotebookError('invalid_request');
   }
+  // Hold the rewritten page bytes before initialize creates the target repository.
+  if (Object.values(files).some((content) => pageBytesContainCredentialPattern(content)))
+    throw new NotebookError('review_required');
   // initialize owns path/UTF-8 validation and refuses an existing target before changing it.
   const revision = input.notebook.initialize({ files, metadata: input.metadata });
   const pageProofs = new Map<string, PortableNotebookPageProof>();
