@@ -360,7 +360,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
-      retiringSandboxId: firstTurn.sandboxId,
+      retiringSandbox: firstTurn,
       keepResidentForRestart: true,
       setMcpServerPid,
     });
@@ -587,7 +587,12 @@ async function runPublicWorkerMcpTurn(input: {
   };
   priorArtifact?: { artifactId: string; turnId: string };
   keepResidentForRestart?: boolean;
-  retiringSandboxId?: string;
+  retiringSandbox?: {
+    sandboxId: string;
+    incarnationId: string;
+    integrationBindingRef: string;
+    sandboxBindingRef: string;
+  };
   startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
 }) {
@@ -621,13 +626,28 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.retiringSandboxId) {
+  const retiring = input.retiringSandbox;
+  if (retiring) {
+    // Idle continuity first closes the original Harness binding. Only the later exact Stop retires it.
+    const close = await waitForHarnessOperation(
+      h2,
+      retiring.integrationBindingRef,
+      retiring.sandboxBindingRef,
+      'session.close',
+      () => taskFailure
+    );
+    await settleHarness(h2, retiring.integrationBindingRef, close, {
+      childState: 'absent',
+      privateState: 'absent',
+      state: 'closed',
+    });
     for (const [operation, state] of [
       ['bridge.close', 'closed'],
       ['sandbox.delete', 'deleted'],
     ] as const) {
       const { command } = await waitForEffect(h2, operation, () => taskFailure);
-      assert.equal(command.sandboxId, input.retiringSandboxId);
+      assert.equal(command.sandboxId, retiring.sandboxId);
+      assert.equal(command.incarnationId, retiring.incarnationId);
       await settleJsonEffect(h2, operation, {
         requestId: command.requestId,
         sandboxId: command.sandboxId,
@@ -1186,6 +1206,8 @@ async function runPublicWorkerMcpTurn(input: {
     turnId: task.turn.id,
     sandboxId,
     incarnationId,
+    sandboxBindingRef,
+    integrationBindingRef,
     physicalEpoch: input.physicalEpoch,
     artifactId,
   };
