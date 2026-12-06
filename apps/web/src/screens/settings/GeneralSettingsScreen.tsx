@@ -46,8 +46,8 @@ export function GeneralSettingsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspace = useSettingsWorkspace(workspaceId);
   const updateName = useUpdateWorkspaceName(workspaceId);
-  const archiveWorkspace = useArchiveWorkspace(workspaceId);
-  const unarchiveWorkspace = useUnarchiveWorkspace(workspaceId);
+  const archiveWorkspace = useArchiveWorkspace();
+  const unarchiveWorkspace = useUnarchiveWorkspace();
   const deleteWorkspace = useDeleteWorkspace();
   const recoverWorkspace = useRecoverDeletedWorkspace();
   const summaries = useWorkspaceSummaries();
@@ -318,15 +318,8 @@ function ArchiveWorkspaceControl({
   function submit() {
     if (disconnected || archiveWorkspace.isPending || submitInFlight.current) return;
     submitInFlight.current = true;
-    const prior = archiveWorkspace.variables;
     archiveWorkspace.mutate(
-      {
-        workspaceId,
-        requestId:
-          prior?.workspaceId === workspaceId && archiveWorkspace.isError
-            ? prior.requestId
-            : createRequestId(),
-      },
+      { workspaceId },
       {
         onSettled: () => {
           submitInFlight.current = false;
@@ -370,15 +363,8 @@ function UnarchiveWorkspaceControl({
   function submit() {
     if (disconnected || unarchiveWorkspace.isPending || submitInFlight.current) return;
     submitInFlight.current = true;
-    const prior = unarchiveWorkspace.variables;
     unarchiveWorkspace.mutate(
-      {
-        workspaceId,
-        requestId:
-          prior?.workspaceId === workspaceId && unarchiveWorkspace.isError
-            ? prior.requestId
-            : createRequestId(),
-      },
+      { workspaceId },
       {
         onSettled: () => {
           submitInFlight.current = false;

@@ -1294,16 +1294,15 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
   };
 }
 
-/** Exact Workspace archive command. */
+/** Exact Workspace archive command. The operation schema admits workspaceId and optional deleteAfter. */
 export interface ArchiveWorkspaceVariables {
   workspaceId: string;
-  requestId: string;
+  deleteAfter?: boolean;
 }
 
-/** Exact Workspace unarchive command. */
+/** Exact Workspace unarchive command. The operation schema admits only workspaceId. */
 export interface UnarchiveWorkspaceVariables {
   workspaceId: string;
-  requestId: string;
 }
 
 /** Exact confirmed Workspace deletion command; `workspaceName` is presentation-only and is not sent. */
@@ -1399,33 +1398,29 @@ export function useRefreshWorkspaceDiscovery() {
 }
 
 /** Archives the selected Workspace through the settled lifecycle operation. */
-export function useArchiveWorkspace(workspaceId: string | null) {
+export function useArchiveWorkspace() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
   return useMutation({
     retry: false,
     mutationFn: (request: ArchiveWorkspaceVariables) =>
       client.operations['workspace.archive'](request),
-    onSuccess: () => {
-      if (workspaceId) {
-        void invalidateWorkspaceLifecycleQueries(queryClient, workspaceId);
-      }
+    onSuccess: (_result, variables) => {
+      void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
     },
   });
 }
 
 /** Reopens an archived Workspace through the settled lifecycle operation. */
-export function useUnarchiveWorkspace(workspaceId: string | null) {
+export function useUnarchiveWorkspace() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
   return useMutation({
     retry: false,
     mutationFn: (request: UnarchiveWorkspaceVariables) =>
       client.operations['workspace.unarchive'](request),
-    onSuccess: () => {
-      if (workspaceId) {
-        void invalidateWorkspaceLifecycleQueries(queryClient, workspaceId);
-      }
+    onSuccess: (_result, variables) => {
+      void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
     },
   });
 }

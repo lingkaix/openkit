@@ -1,4 +1,8 @@
-import { KnowledgeDerivedIndexesResponseSchema, operationHttpPath } from '@openkit/app-api-schemas';
+import {
+  KnowledgeDerivedIndexesResponseSchema,
+  OPERATION_DEFINITIONS,
+  operationHttpPath,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, type WorkspaceRecord } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -7560,11 +7564,12 @@ describe('Workspace archive settings', () => {
 
   it('archives an active Workspace through workspace.archive and shows 409 refusal text', async () => {
     const user = userEvent.setup();
-    const archiveWorkspace = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Workspace archive conflicts.', {
+    const archiveWorkspace = vi.fn(async (input: unknown) => {
+      OPERATION_DEFINITIONS['workspace.archive'].inputSchema.parse(input);
+      throw new ApiCallError(409, 'Workspace archive conflicts.', {
         code: 'workspace_lifecycle_conflict',
-      })
-    );
+      });
+    });
     useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_A.id);
     renderApp(
       '/settings/general',
@@ -7572,9 +7577,11 @@ describe('Workspace archive settings', () => {
     );
     await user.click(await screen.findByRole('button', { name: 'Archive Workspace' }));
     await waitFor(() => expect(archiveWorkspace).toHaveBeenCalledTimes(1));
-    expect(archiveWorkspace.mock.calls[0]?.[0]).toEqual(
-      expect.objectContaining({ workspaceId: WORKSPACE_A.id, requestId: expect.any(String) })
-    );
+    expect(
+      OPERATION_DEFINITIONS['workspace.archive'].inputSchema.parse(
+        archiveWorkspace.mock.calls[0]?.[0]
+      )
+    ).toEqual({ workspaceId: WORKSPACE_A.id });
     expect(
       await screen.findByText('Archive conflicts with the current Workspace state.')
     ).toBeInTheDocument();
@@ -7583,9 +7590,9 @@ describe('Workspace archive settings', () => {
   it('unarchives an archived Workspace through workspace.unarchive', async () => {
     const user = userEvent.setup();
     const archived: WorkspaceRecord = { ...WORKSPACE_A, status: 'archived' };
-    const unarchiveWorkspace = vi.fn().mockResolvedValue({
-      workspaceId: WORKSPACE_A.id,
-      state: 'active',
+    const unarchiveWorkspace = vi.fn(async (input: unknown) => {
+      OPERATION_DEFINITIONS['workspace.unarchive'].inputSchema.parse(input);
+      return { workspaceId: WORKSPACE_A.id, state: 'active' as const };
     });
     useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_A.id);
     renderApp(
@@ -7594,9 +7601,11 @@ describe('Workspace archive settings', () => {
     );
     await user.click(await screen.findByRole('button', { name: 'Unarchive Workspace' }));
     await waitFor(() => expect(unarchiveWorkspace).toHaveBeenCalledTimes(1));
-    expect(unarchiveWorkspace.mock.calls[0]?.[0]).toEqual(
-      expect.objectContaining({ workspaceId: WORKSPACE_A.id, requestId: expect.any(String) })
-    );
+    expect(
+      OPERATION_DEFINITIONS['workspace.unarchive'].inputSchema.parse(
+        unarchiveWorkspace.mock.calls[0]?.[0]
+      )
+    ).toEqual({ workspaceId: WORKSPACE_A.id });
   });
 });
 
