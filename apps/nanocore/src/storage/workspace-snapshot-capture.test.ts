@@ -3880,9 +3880,7 @@ describe('C-a independent sealed generations', () => {
 
   it('retains MOVE admission closure after the active capture pin commits but its acknowledgement is lost', async () => {
     const f = await fixture();
-    // The exact commit observer is installed when the owning native Worker opens.
-    await shutdownControlStoreWorkerClient();
-    await reopenAdmittedTestNanoHost(f.coreDb);
+    // Keep the admitted Workspace writer: dropping it selects a different capture-worker path.
     const input = { ...f.input(), purpose: 'move' as const };
     let calls = 0;
     const client = getControlStoreWorkerClient();
@@ -3904,7 +3902,9 @@ describe('C-a independent sealed generations', () => {
       throw new Error('Injected lost acknowledgement after capture pin COMMIT.');
     });
     try {
-      await expect(createWorkspaceBackup(input)).rejects.toThrow();
+      await expect(createWorkspaceBackup(input)).rejects.toThrow(
+        'Injected lost acknowledgement after capture pin COMMIT.'
+      );
     } finally {
       pin.mockRestore();
     }
