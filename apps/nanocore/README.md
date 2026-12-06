@@ -254,6 +254,8 @@ The package-specific Turbo `build` task is uncached; the cached `build:compiled`
 
 Tests of unrelated AEP consumers use `src/test-support/prepared-agent-environment.ts` for confirmed image evidence and explicit default-off capture fixtures. Capture-admission tests use the production resolver directly so missing historical coverage remains a dispatch refusal.
 
+Use the repository test environment for the full `worker-governance-turn-executor.test.ts` suite. For a direct Vitest run, build the source-matched Retrieval Kernel and set `OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE` to its absolute path. The credential case also needs Git, Docker CLI, AWS CLI, kubectl, OpenSSH, and OpenSSL on PATH. It uses local fixture endpoints, not production credentials or services.
+
 Run `node --test apps/nanocore/test-support/s5-release-witness.test.mjs` from the repository root to verify the three deferred S5 exit witnesses. The check changes only the first successor's receipt-store pin in memory and requires a readiness failure in each witness suite.
 
 ```bash

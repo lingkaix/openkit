@@ -277,8 +277,10 @@ import {
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
 import {
-  stockCreateReceipt, stockExactStopProof, TEST_NANOHOST_PHYSICAL_EPOCH,
+  stockCreateReceipt,
+  stockExactStopProof,
   TEST_CREATE_RECEIPT_STORE_ID,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
@@ -3903,7 +3905,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
           status: 'cancelled',
           stopReason: 'aborted',
         });
-        expect(await Promise.race([f.execution, delay(2000, 'completion-timeout')])).toBeNull();
+        // The test owns the frozen product clock. Join native closeout, not a wall-clock race.
+        expect(await f.execution).toBeNull();
         const terminal = f.store.getTurnById(f.turn.id);
         expect(terminal.status).toBe(status);
         expect(f.store.getTurnEvents(f.turn.id)).toEqual(
@@ -14312,7 +14315,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
               case 'sandbox.delete': {
                 expect(request.input.sandboxId).toBe(externalSandbox);
                 const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
-                if (!physicalEpoch) throw new Error('Cleanup requires its original physical Epoch.');
+                if (!physicalEpoch)
+                  throw new Error('Cleanup requires its original physical Epoch.');
                 if (heldProducer) {
                   if (!producerConnection)
                     throw new Error('Cleanup producer readiness is required.');
@@ -14500,7 +14504,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, attemptId)
           ),
-          failure instanceof AggregateError ? failure.errors.map(String).join('\n') : String(failure)
+          failure instanceof AggregateError
+            ? failure.errors.map(String).join('\n')
+            : String(failure)
         ).toMatchObject({
           state: expectedState,
         });
@@ -17080,7 +17086,14 @@ describe('credential carrier unified Vault operation acceptance', () => {
           excludedFromExport: true as const,
         },
       });
-      const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
+      // The Stop lookup decodes the original Native session locator even when no Stop is present.
+      const placement = new FakeWorkerGovernanceBackend({
+        sandboxName: nanoHostBackendSessionId(
+          testEntityId('sbxi', 'vault-binding-removal'),
+          fixture.turn.id
+        ),
+      });
+      const backend = Object.assign(placement, {
         async deliverCredentialBinding(
           packageSnapshotId: string,
           planId: string,

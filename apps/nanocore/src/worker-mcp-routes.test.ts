@@ -2300,6 +2300,7 @@ describe('worker MCP routes', () => {
             },
           }
         );
+      let clearReadOnlyPeers: (() => void) | undefined;
       try {
         let callerUserId = actor.id as string;
         if (audience === 'nonmember administrator') {
@@ -2378,9 +2379,52 @@ describe('worker MCP routes', () => {
           threadId: threads[index]!.id,
           timestamp,
         }));
-        for (const binding of bindingInputs.slice(0, 3))
-          await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
-        const [peerSession, , withdrawnSession, foreignSession] = sessions as [
+        const sameSandboxPeers = bindingInputs.slice(0, 3);
+        const seededPeers = new Set<(typeof bindingInputs)[number]>();
+        const seedReadOnlyPeers = async () => {
+          for (const binding of sameSandboxPeers) {
+            await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
+            seededPeers.add(binding);
+          }
+        };
+        const removeReadOnlyPeers = (bindings: (typeof bindingInputs)[number][]) => {
+          if (bindings.length === 0) return;
+          mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+            for (const binding of bindings) {
+              const { changes } = sqlite
+                .prepare(`DELETE FROM agent_session_runtime_bindings
+                WHERE agent_session_runtime_binding_id = ? AND agent_session_id = ?
+                  AND harness_instance_id = ? AND workspace_id = ? AND thread_id = ?
+                  AND lifecycle_state = 'opening' AND native_environment_applied = 0
+                  AND current_turn_id IS NULL AND current_attempt_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM sandbox_participants p
+                    WHERE p.agent_session_runtime_binding_id = agent_session_runtime_bindings.agent_session_runtime_binding_id)`)
+                .run(
+                  binding.agentSessionRuntimeBindingId,
+                  binding.agentSessionId,
+                  binding.harnessInstanceId,
+                  binding.workspaceId,
+                  binding.threadId
+                );
+              expect(changes).toBe(1);
+              sqlite
+                .prepare(`DELETE FROM agent_session_runtime_binding_image_digests
+                WHERE agent_session_runtime_binding_id = ?`)
+                .run(binding.agentSessionRuntimeBindingId);
+              expect(
+                sqlite
+                  .prepare(`UPDATE harness_instance_records
+                SET open_session_count = open_session_count - 1
+                WHERE harness_instance_id = ? AND open_session_count > 0`)
+                  .run(binding.harnessInstanceId).changes
+              ).toBe(1);
+            }
+          });
+          for (const binding of bindings) seededPeers.delete(binding);
+        };
+        clearReadOnlyPeers = () => removeReadOnlyPeers([...seededPeers]);
+        await seedReadOnlyPeers();
+        const [peerSession, , , foreignSession] = sessions as [
           (typeof sessions)[number],
           (typeof sessions)[number],
           (typeof sessions)[number],
@@ -2728,6 +2772,9 @@ describe('worker MCP routes', () => {
           effects: native.effects.length,
         };
         expect(after).toEqual(before);
+        // Gate rule 3: rc2 requires one retained binding at carriage. The extra read-only
+        // inputs are synthetic, never launched, and not retained across Turn admission.
+        clearReadOnlyPeers();
         first.completion.resolve();
         await first.execution;
         const replay = await task(firstRequestId, issued.secret);
@@ -2741,6 +2788,7 @@ describe('worker MCP routes', () => {
         const second = native.executionFor(successor.id);
         await second.launched.promise;
         await native.waitForStartup(native.executor.nativeLineage!.turnId);
+        await seedReadOnlyPeers();
         const target = await recordTestNativeRuntimeTarget(coreDb);
         await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
           adapterId: 'codex',
@@ -2924,16 +2972,7 @@ describe('worker MCP routes', () => {
           ).structuredContent!.turns
         ).toEqual([expect.objectContaining({ id: queued.id, status: 'pending' })]);
         // Lose only the valid, unstarted binding; the fixture claims no physical close.
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const { changes } = sqlite
-            .prepare(`DELETE FROM agent_session_runtime_bindings
-            WHERE agent_session_runtime_binding_id = ? AND agent_session_id = ?
-              AND workspace_id = ? AND thread_id = ?
-              AND lifecycle_state = 'opening' AND native_environment_applied = 0
-              AND current_turn_id IS NULL AND current_attempt_id IS NULL`)
-            .run('binding_withdrawn', withdrawnSession.id, workspaceId, threads[2]!.id);
-          expect(changes).toBe(1);
-        });
+        removeReadOnlyPeers([sameSandboxPeers[2]!]);
         expect(
           readFixtureThreadBinding(coreDb, { workspaceId, threadId: threads[2]!.id })
         ).toBeNull();
@@ -2966,6 +3005,7 @@ describe('worker MCP routes', () => {
         });
       } finally {
         await Promise.allSettled([client.close(), laterClient.close()]);
+        clearReadOnlyPeers?.();
         native.executor.completion.resolve();
         for (const turn of store.listThreadTurns(workspaceId, threadId))
           native.executionFor(turn.id).completion.resolve();
