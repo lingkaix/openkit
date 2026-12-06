@@ -116,6 +116,10 @@ An exclusive resource returns to use only by proof. The proof has three parts, i
 
 If part 2 cannot be met, the proof comes from the parent: the parent unit is replaced and proved fresh and empty. A timeout, a missed heartbeat, a kill or delete acknowledgement alone, a reconnect and a clock jump are never a proof.
 
+### Original Cleanup Readback
+
+A restart MUST use the original owner's proof when it continues cleanup. The original fence, the immutably covered writer and participants, and the acknowledgement of logical cleanup answer different questions. Proof of one MUST NOT stand in for another. See [S5-M4-FENCE, S5-M6-REP and S5-6-COVER-JOIN](lifecycle-contract.json), enforced by the Core attempt writer and the Native retirement and cleanup owners.
+
 ### Replace On Core-Owned State
 
 Core may start a replacement when the fence is durable and release is proved for each exclusive resource that the replacement reuses. A resource that is not released is not reused. The replacement takes a fresh resource and starts from state that Core owns. New capacity never authorizes a duplicate Turn.

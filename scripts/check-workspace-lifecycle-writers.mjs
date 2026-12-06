@@ -269,6 +269,9 @@ export function checkWorkspaceLifecycleWriters(
       .map((edge) => [edge.id, edge])
   );
   const central = [];
+  const closeout = contract.boundaries.U3.write_map;
+  const s5Sites = new Map();
+  let coverageInsert;
   let initialized = false;
   const sites = [];
   const unresolved = [];
@@ -289,6 +292,24 @@ export function checkWorkspaceLifecycleWriters(
     const checked = new Set();
     function inspectSql(node, statement) {
       if (typeof statement !== 'string') return false;
+      for (const [, command, , table] of statement.matchAll(writeSql)) {
+        if (table.replace(/^["'`[]|["'`\]]$/g, '').toLowerCase() !== 'worker_retirement_coverage')
+          continue;
+        let owner = node.parent;
+        while (
+          owner &&
+          !(ts.isFunctionDeclaration(owner) && owner.name?.text === 'applyWorkerRetirementCoverage')
+        )
+          owner = owner.parent;
+        if (
+          name !== 'apps/nanocore/src/storage/worker-retirement-coverage-native.ts' ||
+          !owner ||
+          !/^INSERT\s+INTO$/i.test(command) ||
+          (coverageInsert && coverageInsert !== node)
+        )
+          throw Error(`Unmapped immutable S5 coverage writer at ${here(node)}`);
+        coverageInsert = node;
+      }
       const command = workspaceWrite(statement);
       if (!command) return false;
       if (!checked.has(node)) {
@@ -329,6 +350,19 @@ export function checkWorkspaceLifecycleWriters(
     }
     function inspect(node) {
       baseline.definition(node);
+      const implementation = ts.isFunctionDeclaration(node)
+        ? node.body
+        : ts.isVariableDeclaration(node) && node.initializer && ts.isArrowFunction(node.initializer)
+          ? node.initializer.body
+          : undefined;
+      if (implementation && node.name && ts.isIdentifier(node.name)) {
+        for (const edge of closeout) {
+          if (`apps/nanocore/src/${edge.path}` !== name || edge.symbol !== node.name.text) continue;
+          if (s5Sites.has(edge.id) || !implementation.getText(source).includes(edge.write))
+            throw Error(`S5 write-map edge ${edge.id} disagrees with ${here(node)}`);
+          s5Sites.set(edge.id, { id: edge.id, site: here(node) });
+        }
+      }
       if (isRawBatchUse(node, checker)) {
         const failure = baseline.visit(node, 'raw');
         if (failure) rawSites.push(`${here(node)} (${failure})`);
@@ -424,5 +458,7 @@ export function checkWorkspaceLifecycleWriters(
     if (!sites.some((site) => site.id === id))
       throw Error(`No production Workspace lifecycle call uses ${id}`);
   }
-  return { sites, knownSql, reviewedSql: baseline.counts() };
+  if (!coverageInsert || s5Sites.size !== closeout.length)
+    throw Error('Missing S5 coverage insert or write-map owner site');
+  return { sites, s5Sites: [...s5Sites.values()], knownSql, reviewedSql: baseline.counts() };
 }

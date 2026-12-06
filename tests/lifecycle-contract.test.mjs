@@ -35,6 +35,29 @@ test('the Workspace write map rejects an unmapped schema-qualified writer', () =
   }
 });
 
+test('[S5-M6-REP] the write map refuses mutation of immutable coverage by another owner', () => {
+  assert.throws(
+    () =>
+      checkWorkspaceLifecycleWriters(contract, (path) => {
+        const body = readFileSync(path, 'utf8');
+        return path.endsWith('/storage/fs-layout.ts')
+          ? `${body}\nconst unexpected = 'DELETE FROM "main"."worker_retirement_coverage"';`
+          : body;
+      }),
+    /Unmapped immutable S5 coverage writer/
+  );
+});
+
+test('[S5-6-COVER-JOIN] the write map requires its exact Native proof arm', () => {
+  const edited = structuredClone(contract);
+  const edge = edited.boundaries.U3.write_map.find(({ id }) => id === 'S5-6-COVER-JOIN');
+  edge.write = "proofKind: 'unmapped-cover'";
+  assert.throws(
+    () => checkWorkspaceLifecycleWriters(edited),
+    /S5 write-map edge S5-6-COVER-JOIN disagrees/
+  );
+});
+
 const qualifiedUpdate = 'UPDATE "main"."workspace_registry" SET lifecycle_state = lifecycle_state';
 for (const [form, literal] of [
   ['template', `\`${qualifiedUpdate}\``],
