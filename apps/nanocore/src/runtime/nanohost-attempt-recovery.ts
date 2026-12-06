@@ -100,6 +100,7 @@ export interface AdmittedNanoHostAttemptRecovery {
   readonly restorePreparationResult?: BootNanoHostRecovery['restorePreparationResult'];
   readonly settleClaimAbsence?: BootNanoHostRecovery['settleClaimAbsence'];
   readonly settleIdleClaimResult?: BootNanoHostRecovery['settleIdleClaimResult'];
+  /** Native teardown settles the original reservation and backend, pruning any now-unused covered close in the same write. */
   recoverUndeliveredSuccessor?(
     attempt: Pick<SchedulerExecutionAttemptRecord, 'attemptId' | 'workspaceId'>,
     stage: z.output<typeof UndeliveredRefusalSuccessorSchema>['stage']

@@ -4527,9 +4527,11 @@ const undeliveredRecoveryCuts = [
   'Workspace before Core, reused',
   'conflicting Turn outcome',
   'Core ACK lost',
+  'FIXR2-1 covered close acknowledgement',
 ] as const;
 
 async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)[number]) {
+  const coveredClose = cut === 'FIXR2-1 covered close acknowledgement';
   const createAccepted = Promise.withResolvers<NanoHostSessionEffectRequest>();
   const stopOriginal = Promise.withResolvers<void>();
   void stopOriginal.promise.catch(() => undefined);
@@ -4561,6 +4563,11 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     await f.maintenance();
     await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
     await f.running.catch(() => undefined);
+    if (coveredClose) {
+      // The predecessor still has a participant. Give the successor its own physical Epoch
+      // so its withheld Create is the last anchor for the close under test.
+      await f.connectFreshEpoch();
+    }
 
     const { manifest } = createTestAgentSetup({
       imageRef: `sha256:${'b'.repeat(64)}`,
@@ -4590,6 +4597,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     const originalHold = onNative(db, (owner) => getWorkerStorageBinding(owner, writer));
     expect(attempt).toMatchObject({ phase: 'open', operationId: request.requestId });
     expect(session).toMatchObject({ state: 'materializing', workspaceHandoffState: 'pending' });
+    if (coveredClose) expect(session.originPhysicalEpoch).not.toBe(predecessor.originPhysicalEpoch);
     expect(requireSchedulerAdmissionEntry(db, attempt.queueEntryId).status).toBe('admitted');
     expect(originalHold).toMatchObject({
       state: 'reserved',
@@ -4767,6 +4775,10 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
     expect(onNative(db, (owner) => getWorkerStorageBinding(owner, writer))).toEqual(originalHold);
 
+    if (coveredClose) {
+      // Retire the original connection, then reconnect in the same physical Epoch.
+      await connectEpoch(session.originPhysicalEpoch);
+    }
     // The 409 ends the original Host epoch. Model the supervised fresh-empty epoch
     // after the provider has removed the old Sandbox, without inventing a Delete receipt.
     await connectEpoch(SUCCESSOR_PHYSICAL_EPOCH, async () => {
@@ -4797,6 +4809,33 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
       'cleanup-failed'
     );
     const nativeOwner = nanoHostStorage.value.owner;
+    const readCloseAcks = () =>
+      onNative(db, ({ sqlite }) =>
+        sqlite
+          .prepare(`SELECT deployment_id AS deploymentId, runtime_target_id AS targetId,
+            physical_epoch AS physicalEpoch, closed_generation AS generation
+            FROM nanohost_covered_close_acks`)
+          .all()
+      );
+    if (coveredClose) {
+      const ack = [
+        {
+          deploymentId: target.deploymentId,
+          targetId: target.targetId,
+          physicalEpoch: session.originPhysicalEpoch,
+          generation: generation - 1,
+        },
+      ];
+      expect(readCloseAcks()).toEqual(ack);
+      expect(
+        onNative(db, ({ sqlite }) =>
+          sqlite
+            .prepare(`SELECT 1 FROM sandbox_runtime_records
+              WHERE runtime_target_id=? AND origin_physical_epoch=?`)
+            .get(target.targetId, session.originPhysicalEpoch)
+        )
+      ).toBeUndefined();
+    }
     const readVolume = () => onNative(db, (owner) => getWorkerStorageBinding(owner, writer))!;
     const readBackend = () => onNative(db, (owner) => getWorkerBackendSession(owner, successorId))!;
     const restart = () => {
@@ -5017,6 +5056,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
         workspaceHandoffState: 'complete',
         physicalCleanedAt: expect.any(String),
       });
+      if (coveredClose) expect(readCloseAcks()).toEqual([]);
       if (cut.includes('reused') || cut.endsWith('contributor') || cut === 'different binding') {
         const later = await reserveForAnotherThread();
         if (cut === 'Native ACK lost, reused then released') {

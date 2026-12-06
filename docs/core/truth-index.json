@@ -1818,6 +1818,12 @@
           "lineStart": 248,
           "lineEnd": 248,
           "name": "S5-CLOSE-ACK refuses a conflicting write-once acknowledgement"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 4530,
+          "lineEnd": 4530,
+          "name": "FIXR2-1 covered close acknowledgement"
         }
       ]
     },

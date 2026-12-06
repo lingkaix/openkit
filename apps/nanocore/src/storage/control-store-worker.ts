@@ -2273,6 +2273,8 @@ function canEndNanoHostCoveredCloseUse(mutation: NanoHostOwnerMutation): boolean
         (input.kind === 'transition' && input.toState === 'physical-cleaned')
       );
     }
+    case 'undelivered-refusal-successor':
+      return mutation.input.stage === 'teardown';
     case 'cleanup-only-classification':
     case 'sandbox-release-refusal-detach':
     case 'worker-storage-purge':
