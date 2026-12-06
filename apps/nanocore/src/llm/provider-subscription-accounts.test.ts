@@ -24,6 +24,7 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxText,
+  ModelsError,
   type MutableModels,
   type OAuthCredential,
   type StreamOptions,
@@ -1921,7 +1922,7 @@ describe('ProviderSubscriptionAccountManager', () => {
     });
   });
 
-  it('commits an initial OAuth credential in binding-Core-Vault order and rejects reused Core rows', async () => {
+  it('publishes an initial OAuth credential after Core and Vault commits and rejects reused Core rows', async () => {
     const fixture = createFixture();
     const pair = accountPair('initial_store');
     fixture.queueReferenceIds('vault_00000000-0000-74ca-9472-d99dcaf4497c');
@@ -1950,10 +1951,10 @@ describe('ProviderSubscriptionAccountManager', () => {
         command.input?.kind === 'reference-create' &&
         command.input.record?.referenceId === 'vault_00000000-0000-74ca-9472-d99dcaf4497c'
       ) {
-        expect(readAccountJson(fixture.dataRoot, pair)).toMatchObject({
-          vaultReferenceId: 'vault_00000000-0000-74ca-9472-d99dcaf4497c',
-        });
-        observedOrder.push('binding-before-core');
+        expect(readAccountJson(fixture.dataRoot, pair)).toEqual(
+          validAccountRecord(pair, { displayName: 'Initial Store' })
+        );
+        observedOrder.push('core-before-publication');
       }
       postMessage.call(this, value, transferList);
     });
@@ -1973,19 +1974,32 @@ describe('ProviderSubscriptionAccountManager', () => {
         userId: null,
         workspaceId: null,
       });
+      expect(readAccountJson(fixture.dataRoot, pair)).toEqual(
+        validAccountRecord(pair, { displayName: 'Initial Store' })
+      );
+      const entry = realStore(input);
+      expect(readAccountJson(fixture.dataRoot, pair)).toEqual(
+        validAccountRecord(pair, { displayName: 'Initial Store' })
+      );
       observedOrder.push('vault-after-core');
-      return realStore(input);
+      return entry;
     });
 
     const handle: ProviderSubscriptionPairHandle = await fixture.manager.getPairHandle(pair);
     const credential = oauthCredential('initial');
+    durability.events.length = 0;
     const stored = await handle.credentials.modify('openai-codex', async (current) => {
       expect(current).toBeUndefined();
       return credential;
     });
 
     expect(stored).toEqual(credential);
-    expect(observedOrder).toEqual(['binding-before-core', 'vault-after-core']);
+    expect(observedOrder).toEqual(['core-before-publication', 'vault-after-core']);
+    expect(
+      durability.events.filter(
+        (event) => event.op === 'rename' && event.path === accountPath(fixture.dataRoot, pair)
+      )
+    ).toHaveLength(1);
     expect(readAccountJson(fixture.dataRoot, pair)).toMatchObject({
       status: 'logged_in',
       vaultReferenceId: 'vault_00000000-0000-74ca-9472-d99dcaf4497c',
@@ -2018,6 +2032,8 @@ describe('ProviderSubscriptionAccountManager', () => {
     expect(JSON.stringify(await fixture.manager.listAccounts('openai-codex'))).not.toContain(
       'vault_00000000-0000-74ca-9472-d99dcaf4497c'
     );
+    const reopenedHandle = await fixture.createManager().getPairHandle(pair);
+    await expect(reopenedHandle.credentials.read('openai-codex')).resolves.toEqual(credential);
 
     const reusedFixture = createFixture();
     const reusedPair = accountPair('reused_core');
@@ -2040,9 +2056,9 @@ describe('ProviderSubscriptionAccountManager', () => {
         }),
       PERSISTENCE_ERROR
     );
-    expect(readAccountJson(reusedFixture.dataRoot, reusedPair)).toMatchObject({
-      vaultReferenceId: 'vault_00000000-0000-7bc1-9737-fc66c69d2cfc',
-    });
+    expect(readAccountJson(reusedFixture.dataRoot, reusedPair)).toEqual(
+      validAccountRecord(reusedPair)
+    );
     expect(
       getVaultReference(reusedFixture.coreDb, 'vault_00000000-0000-7bc1-9737-fc66c69d2cfc')
     ).toEqual(reusedCoreBefore);
@@ -2076,10 +2092,9 @@ describe('ProviderSubscriptionAccountManager', () => {
     expect(JSON.stringify(completeErrorProjection(failedStoreError))).not.toContain(
       persistenceFailureCanary
     );
-    expect(readAccountJson(failedStoreFixture.dataRoot, failedStorePair)).toMatchObject({
-      status: 'logged_out',
-      vaultReferenceId: 'vault_00000000-0000-796c-aace-24efd1eba4ae',
-    });
+    expect(readAccountJson(failedStoreFixture.dataRoot, failedStorePair)).toEqual(
+      validAccountRecord(failedStorePair)
+    );
     expect(
       getVaultReference(failedStoreFixture.coreDb, 'vault_00000000-0000-796c-aace-24efd1eba4ae')
     ).toMatchObject({
@@ -2090,21 +2105,14 @@ describe('ProviderSubscriptionAccountManager', () => {
 
     const failedStoreManager = failedStoreFixture.createManager();
     const failedStoreFreshHandle = await failedStoreManager.getPairHandle(failedStorePair);
-    const ambiguousBefore = authoritySnapshot(failedStoreFixture);
-    failedStoreFixture.queueReferenceIds('vault_00000000-0000-796c-aace-24efd1eba4ae');
+    const coreOnlyBefore = authoritySnapshot(failedStoreFixture);
 
-    for (const operation of [
-      () =>
-        failedStoreFreshHandle.credentials.modify('openai-codex', async () =>
-          oauthCredential('must-not-reuse')
-        ),
-      () => failedStoreFreshHandle.credentials.delete('openai-codex'),
-      () => failedStoreManager.reconcileAccount(failedStorePair),
-      () => failedStoreManager.createAccount(failedStorePair),
-    ]) {
-      await expectAccountError(operation, PERSISTENCE_ERROR);
-      expect(authoritySnapshot(failedStoreFixture)).toEqual(ambiguousBefore);
-    }
+    await expect(failedStoreFreshHandle.models.getAuth('openai-codex')).resolves.toBeUndefined();
+    await expect(failedStoreManager.reconcileAccount(failedStorePair)).resolves.toMatchObject({
+      status: 'logged_out',
+    });
+    expect(authoritySnapshot(failedStoreFixture)).toEqual(coreOnlyBefore);
+    expect(listVaultUseRecords(failedStoreFixture.coreDb)).toEqual([]);
     expect(failedStoreSpy).toHaveBeenCalledTimes(1);
 
     const committedStoreFixture = createFixture();
@@ -2128,10 +2136,9 @@ describe('ProviderSubscriptionAccountManager', () => {
         committedStoreHandle.credentials.modify('openai-codex', async () => committedCredential),
       PERSISTENCE_ERROR
     );
-    expect(readAccountJson(committedStoreFixture.dataRoot, committedStorePair)).toMatchObject({
-      status: 'logged_out',
-      vaultReferenceId: 'vault_00000000-0000-7d5b-9359-5d1ad65e5b8a',
-    });
+    expect(readAccountJson(committedStoreFixture.dataRoot, committedStorePair)).toEqual(
+      validAccountRecord(committedStorePair)
+    );
     expect(committedStoreBackend.listReferences()).toEqual([
       expect.objectContaining({
         currentVersion: 1,
@@ -2142,14 +2149,36 @@ describe('ProviderSubscriptionAccountManager', () => {
 
     const committedStoreManager = committedStoreFixture.createManager();
     const committedFreshHandle = await committedStoreManager.getPairHandle(committedStorePair);
-    const reconciled = await committedStoreManager.reconcileAccount(committedStorePair);
+    const unpublishedBefore = authoritySnapshot(committedStoreFixture);
 
-    expect(reconciled).toMatchObject({ status: 'logged_in' });
-    expect(JSON.stringify(reconciled)).not.toContain('vault_00000000-0000-7d5b-9359-5d1ad65e5b8a');
-    expect(committedStoreSpy).toHaveBeenCalledTimes(1);
-    await expect(committedFreshHandle.credentials.read('openai-codex')).resolves.toEqual(
-      committedCredential
+    await expect(committedStoreManager.listAccounts('openai-codex')).resolves.toMatchObject([
+      { ...committedStorePair, status: 'logged_out' },
+    ]);
+    await expect(committedStoreManager.reconcileAll()).resolves.toMatchObject([
+      { ...committedStorePair, status: 'logged_out' },
+    ]);
+    await expectAccountError(
+      () => committedStoreManager.reconcileAccount(committedStorePair),
+      PERSISTENCE_ERROR
     );
+    let authFailure: unknown;
+    try {
+      await committedFreshHandle.models.getAuth('openai-codex');
+    } catch (error) {
+      authFailure = error;
+    }
+    expect(authFailure).toBeInstanceOf(ModelsError);
+    expect(authFailure).toMatchObject({
+      cause: PERSISTENCE_ERROR,
+      code: 'auth',
+    });
+    const authFailureProjection = JSON.stringify(completeErrorProjection(authFailure));
+    expect(authFailureProjection).toContain(PERSISTENCE_ERROR.message);
+    expect(authFailureProjection).not.toContain('committed-initial');
+    expect(authFailureProjection).not.toContain('vault_00000000-0000-7d5b-9359-5d1ad65e5b8a');
+    expect(authoritySnapshot(committedStoreFixture)).toEqual(unpublishedBefore);
+    expect(listVaultUseRecords(committedStoreFixture.coreDb)).toEqual([]);
+    expect(committedStoreSpy).toHaveBeenCalledTimes(1);
 
     const projectionFixture = createFixture();
     const projectionPair = accountPair('post_store_projection');
@@ -2177,9 +2206,211 @@ describe('ProviderSubscriptionAccountManager', () => {
     );
     unlinkSync(projectionAccountDirectory);
     renameSync(parkedProjectionAccountDirectory, projectionAccountDirectory);
-    expect(await projectionFixture.manager.reconcileAccount(projectionPair)).toMatchObject({
-      status: 'logged_in',
+    expect(readAccountJson(projectionFixture.dataRoot, projectionPair)).toEqual(
+      validAccountRecord(projectionPair)
+    );
+    await expectAccountError(
+      () => projectionFixture.createManager().reconcileAccount(projectionPair),
+      PERSISTENCE_ERROR
+    );
+    expect(listVaultUseRecords(projectionFixture.coreDb)).toEqual([]);
+  });
+
+  it.each(['logout', 'deleteAccount'] as const)(
+    '%s clears an exact legacy binding with no Vault material, with or without its Core row',
+    async (operation) => {
+      const onRevoked = vi.fn(async (_referenceId: string) => {});
+      const fixture = createFixture(onRevoked);
+      const revoke = vi.spyOn(fixture.backend(), 'revoke');
+      for (const hasCore of [true, false]) {
+        const pair = accountPair(hasCore ? 'legacy_with_core' : 'legacy_without_core');
+        const referenceId = testEntityId('vault', pair.accountSlotId);
+        if (hasCore) await createExactCoreReference(fixture, referenceId);
+        writeAccountJson(
+          fixture.dataRoot,
+          pair,
+          validAccountRecord(pair, { vaultReferenceId: referenceId })
+        );
+
+        const manager = fixture.createManager();
+        const handle = await manager.getPairHandle(pair);
+        const modelsLogout = vi.spyOn(handle.models, 'logout');
+        if (hasCore) {
+          onRevoked.mockRejectedValueOnce(new Error('Injected failure after Core revocation.'));
+          await expectAccountError(() => manager[operation](pair), PERSISTENCE_ERROR);
+          expect(getVaultReference(fixture.coreDb, referenceId)?.status).toBe('revoked');
+          expect(readAccountJson(fixture.dataRoot, pair)).toHaveProperty(
+            'vaultReferenceId',
+            referenceId
+          );
+        }
+        expect(modelsLogout).not.toHaveBeenCalled();
+        const restarted = fixture.createManager();
+        const restartedHandle = await restarted.getPairHandle(pair);
+        const restartedModelsLogout = vi.spyOn(restartedHandle.models, 'logout');
+        await restarted[operation](pair);
+        expect(restartedModelsLogout).not.toHaveBeenCalled();
+        expect(getVaultReference(fixture.coreDb, referenceId)?.status ?? null).toBe(
+          hasCore ? 'revoked' : null
+        );
+        if (operation === 'logout') {
+          expect(readAccountJson(fixture.dataRoot, pair)).toEqual(validAccountRecord(pair));
+        } else {
+          expect(existsSync(accountPath(fixture.dataRoot, pair))).toBe(false);
+        }
+      }
+      const legacyReference = testEntityId('vault', 'legacy_with_core');
+      expect(onRevoked.mock.calls).toEqual([[legacyReference], [legacyReference]]);
+      expect(revoke).not.toHaveBeenCalled();
+      expect(listVaultUseRecords(fixture.coreDb)).toEqual([]);
+    }
+  );
+
+  it.each(['logout', 'deleteAccount'] as const)(
+    '%s clears unpublished v1 after a restart at the Vault tombstone boundary',
+    async (operation) => {
+      const onRevoked = vi.fn(async (_referenceId: string) => {});
+      const fixture = createFixture(onRevoked);
+      const pair = accountPair('unpublished');
+      const sibling = accountPair('healthy_sibling');
+      const referenceId = testEntityId('vault', 'unpublished_exit');
+      const siblingCredential = oauthCredential('healthy-sibling');
+      const siblingHandle = await createStoredPair(
+        fixture,
+        sibling,
+        testEntityId('vault', 'unpublished_sibling'),
+        siblingCredential
+      );
+
+      await fixture.manager.createAccount(pair);
+      await createExactCoreReference(fixture, referenceId);
+      const backend = fixture.backend();
+      backend.store({
+        material: JSON.stringify(oauthCredential('unpublished-exit')),
+        metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
+        referenceId,
+      });
+      const before = readAccountJson(fixture.dataRoot, pair);
+      const manager = fixture.createManager();
+      await expect(siblingHandle.credentials.list()).resolves.toEqual([
+        { providerId: sibling.subscriptionProviderId, type: 'oauth' },
+      ]);
+      await expect(siblingHandle.resolveInferenceAuth()).resolves.toMatchObject({
+        auth: { apiKey: siblingCredential.access },
+      });
+      await expect(manager.reconcileAll()).resolves.toMatchObject([
+        { ...sibling, status: 'logged_in' },
+        { ...pair, status: 'logged_out' },
+      ]);
+      expect(readAccountJson(fixture.dataRoot, pair)).toEqual(before);
+      await expect(fixture.manager.logout(sibling)).resolves.toMatchObject({
+        status: 'logged_out',
+      });
+
+      const handle = await manager.getPairHandle(pair);
+      const modelsLogout = vi.spyOn(handle.models, 'logout');
+      const revoke = backend.revoke.bind(backend);
+      const revokeOnce = vi.spyOn(backend, 'revoke').mockImplementationOnce((input) => {
+        revoke(input);
+        throw new Error('Injected failure after Vault revocation.');
+      });
+      await expectAccountError(() => manager[operation](pair), PERSISTENCE_ERROR);
+      expect(readAccountJson(fixture.dataRoot, pair)).toEqual(before);
+      expect(getVaultReference(fixture.coreDb, referenceId)).toMatchObject({ status: 'active' });
+      expect(backend.listReferences({ referenceId })).toMatchObject([{ revoked: true }]);
+      expect(modelsLogout).not.toHaveBeenCalled();
+
+      const restarted = fixture.createManager();
+      const restartedHandle = await restarted.getPairHandle(pair);
+      const restartedModelsLogout = vi.spyOn(restartedHandle.models, 'logout');
+      await restarted[operation](pair);
+      expect(restartedModelsLogout).not.toHaveBeenCalled();
+      expect(revokeOnce).toHaveBeenCalledOnce();
+      expect(getVaultReference(fixture.coreDb, referenceId)).toMatchObject({ status: 'revoked' });
+      expect(onRevoked.mock.calls).toEqual([[testEntityId('vault', 'unpublished_sibling')]]);
+      expect(
+        listVaultUseRecords(fixture.coreDb).filter((use) => use.referenceId === referenceId)
+      ).toEqual([]);
+
+      if (operation === 'deleteAccount') {
+        expect(existsSync(accountPath(fixture.dataRoot, pair))).toBe(false);
+        await restarted.createAccount(pair);
+      }
+      expect(readAccountJson(fixture.dataRoot, pair)).toEqual(validAccountRecord(pair));
+      const freshReferenceId = testEntityId('vault', 'fresh_after_unpublished_exit');
+      const freshCredential = oauthCredential('fresh-after-unpublished-exit');
+      fixture.queueReferenceIds(freshReferenceId);
+      const freshHandle = await restarted.getPairHandle(pair);
+      await expect(
+        freshHandle.credentials.modify(pair.subscriptionProviderId, async () => freshCredential)
+      ).resolves.toEqual(freshCredential);
+      expect(readAccountJson(fixture.dataRoot, pair)).toMatchObject({
+        status: 'logged_in',
+        vaultReferenceId: freshReferenceId,
+      });
+    }
+  );
+
+  it('rejects removal when an exact legacy reference has another binding or a partial Vault directory', async () => {
+    const fixture = createFixture();
+    const pair = accountPair('legacy_conflicted');
+    const sibling = { ...accountPair('other_binding'), subscriptionProviderId: 'xai' } as const;
+    const referenceId = testEntityId('vault', 'legacy_conflicted_reference');
+    await createExactCoreReference(fixture, referenceId);
+    writeAccountJson(
+      fixture.dataRoot,
+      pair,
+      validAccountRecord(pair, { vaultReferenceId: referenceId })
+    );
+    writeAccountJson(
+      fixture.dataRoot,
+      sibling,
+      validAccountRecord(sibling, { vaultReferenceId: referenceId })
+    );
+    const manager = fixture.createManager();
+    for (const remove of [() => manager.logout(pair), () => manager.deleteAccount(pair)]) {
+      const before = authoritySnapshot(fixture);
+      await expectAccountError(remove, PERSISTENCE_ERROR);
+      expect(authoritySnapshot(fixture)).toEqual(before);
+    }
+
+    rmSync(accountDirectory(fixture.dataRoot, sibling), { recursive: true });
+    mkdirSync(join(fixture.dataRoot, 'server', 'vault', 'entries', referenceId), {
+      recursive: true,
+      mode: 0o700,
     });
+    for (const remove of [() => manager.logout(pair), () => manager.deleteAccount(pair)]) {
+      await expectAccountError(remove, VAULT_UNAVAILABLE_ERROR);
+      expect(getVaultReference(fixture.coreDb, referenceId)).toMatchObject({ status: 'active' });
+      expect(readAccountJson(fixture.dataRoot, pair)).toHaveProperty(
+        'vaultReferenceId',
+        referenceId
+      );
+    }
+    expect(listVaultUseRecords(fixture.coreDb)).toEqual([]);
+  });
+
+  it('keeps an unbound account with rotated material outside the unpublished exit', async () => {
+    const fixture = createFixture();
+    const pair = accountPair('unbound_rotated');
+    const referenceId = testEntityId('vault', 'unbound_rotated_reference');
+    const handle = await createStoredPair(fixture, pair, referenceId);
+    await handle.credentials.modify(pair.subscriptionProviderId, async () =>
+      oauthCredential('unbound-rotated-v2')
+    );
+    writeAccountJson(fixture.dataRoot, pair, validAccountRecord(pair));
+
+    const manager = fixture.createManager();
+    const before = authoritySnapshot(fixture);
+    const vaultUsesBefore = listVaultUseRecords(fixture.coreDb);
+    await expectAccountError(
+      () => manager.listAccounts(pair.subscriptionProviderId),
+      PERSISTENCE_ERROR
+    );
+    await expectAccountError(() => manager.logout(pair), PERSISTENCE_ERROR);
+    await expectAccountError(() => manager.deleteAccount(pair), PERSISTENCE_ERROR);
+    expect(authoritySnapshot(fixture)).toEqual(before);
+    expect(listVaultUseRecords(fixture.coreDb)).toEqual(vaultUsesBefore);
   });
 
   it('repairs lower positive Core versions stepwise and fails closed on ahead or mismatched reconciliation', async () => {
@@ -4081,6 +4312,11 @@ describe('ProviderSubscriptionAccountManager', () => {
       validAccountRecord(pair, { vaultReferenceId: 'vault_00000000-0000-779b-80eb-ff407b303de3' })
     );
     await createExactCoreReference(fixture, 'vault_00000000-0000-779b-80eb-ff407b303de3');
+    mutateCoreReference(
+      fixture,
+      'vault_00000000-0000-779b-80eb-ff407b303de3',
+      "secret_kind = 'provider-api-key'"
+    );
     await expectAccountError(() => fixture.manager.deleteAccount(pair), PERSISTENCE_ERROR);
     expect(aborted).not.toHaveBeenCalled();
   });
@@ -4245,6 +4481,11 @@ describe('ProviderSubscriptionAccountManager', () => {
     await createExactCoreReference(
       invalidLogoutFixture,
       'vault_00000000-0000-708a-80e9-c7af21ac9e04'
+    );
+    mutateCoreReference(
+      invalidLogoutFixture,
+      'vault_00000000-0000-708a-80e9-c7af21ac9e04',
+      "secret_kind = 'provider-api-key'"
     );
 
     await expectAccountError(
