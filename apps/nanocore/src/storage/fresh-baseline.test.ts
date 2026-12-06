@@ -56,6 +56,7 @@ const k8Tables = {
     'nanohost_integration_identities',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',
+    'sandbox_participants',
     'sandbox_runtime_records',
     'worker_backend_sessions',
     'worker_control_records',

@@ -3461,7 +3461,10 @@ export function registerNanoHostSessionSemanticRoutes(
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
               return context.body(null, 204);
             if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
-            if (handed.operation === 'session.open' && input.nativeStorage?.state === 'ready') {
+            if (
+              (handed.operation === 'session.open' || handed.operation === 'turn.start') &&
+              input.nativeStorage?.state === 'ready'
+            ) {
               if (!input.assertHarnessLaunchAuthority)
                 throw effectTransportError(503, 'NanoHost launch authority is unavailable.');
               input.assertHarnessLaunchAuthority(handed);

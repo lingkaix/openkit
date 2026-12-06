@@ -1919,6 +1919,7 @@ async function settleHarness(
     JSON.stringify({
       body,
       disposition: 'succeeded',
+      ...(command.dbGeneration === undefined ? {} : { dbGeneration: command.dbGeneration }),
       harnessInstanceId: command.harnessInstanceId,
       operationId: command.operationId,
       schemaVersion: 2,

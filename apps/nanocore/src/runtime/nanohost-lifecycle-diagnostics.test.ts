@@ -323,6 +323,8 @@ describe('Harness delivery localization through real Core and shim owners', () =
           committed.resolve();
           return wireCommand;
         },
+        // This diagnostic fixture supplies the outside admission owner, not a scheduler principal.
+        assertHarnessLaunchAuthority: () => {},
         // Model the outside Workspace consumer; this suite proves Core/shim diagnostics, not native execution.
         harnessResultSettled: async () =>
           await acknowledgeTestExternalWorkspaceConsumer(

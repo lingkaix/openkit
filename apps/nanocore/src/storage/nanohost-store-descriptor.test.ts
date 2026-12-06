@@ -61,7 +61,7 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(14);
+        expect(tables).toHaveLength(15);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{

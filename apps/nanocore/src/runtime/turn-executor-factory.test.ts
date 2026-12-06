@@ -3690,8 +3690,9 @@ describe('createConfiguredTurnExecutor', () => {
           `Expected queued ${operation} Harness command, received ${command?.operation ?? 'none'}.`
         );
       }
-      await runtime.acceptNanoHostHarnessCommand(command);
+      const carried = await runtime.acceptNanoHostHarnessCommand(command);
       const result = {
+        ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
         body,
         disposition: 'succeeded' as const,
         harnessInstanceId: command.harnessInstanceId,
@@ -11244,8 +11245,9 @@ describe('createConfiguredTurnExecutor', () => {
         if (!command || command.operation !== operation) {
           throw new Error(`Expected queued ${operation} Harness command.`);
         }
-        await firstRuntime.acceptNanoHostHarnessCommand(command);
+        const carried = await firstRuntime.acceptNanoHostHarnessCommand(command);
         const result = {
+          ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
           body,
           disposition: 'succeeded' as const,
           harnessInstanceId: command.harnessInstanceId,
@@ -14686,6 +14688,7 @@ describe('createConfiguredTurnExecutor', () => {
           await interruptReply.promise;
         }
         const result = {
+          ...(wireCommand?.dbGeneration === undefined ? {} : { dbGeneration: wireCommand.dbGeneration }),
           body,
           disposition,
           harnessInstanceId: command.harnessInstanceId,
@@ -16380,8 +16383,9 @@ describe('createConfiguredTurnExecutor', () => {
         }
         // Continuity: acknowledged ready proof precedes native Turn work, not an event-loop delay.
         if (operation === 'turn.start') expect(recordedDigests).toEqual([predecessorDigest]);
-        await runtime.acceptNanoHostHarnessCommand(command);
+        const carried = await runtime.acceptNanoHostHarnessCommand(command);
         const result = {
+          ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
           body,
           disposition: 'succeeded' as const,
           harnessInstanceId: command.harnessInstanceId,
@@ -16559,8 +16563,9 @@ describe('createConfiguredTurnExecutor', () => {
           throw new Error('Expected queued session.open Harness command.');
         }
         expect(command.body).toMatchObject({ resume: null });
-        await runtime.acceptNanoHostHarnessCommand(command);
+        const carried = await runtime.acceptNanoHostHarnessCommand(command);
         const result = {
+          ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
           body: {
             maxActiveTurns: 20,
             nativeHandleDigest: readyDigest,
@@ -16738,8 +16743,9 @@ describe('createConfiguredTurnExecutor', () => {
         if (!command || command.operation !== operation) {
           throw new Error(`Expected queued ${operation} Harness command.`);
         }
-        await runtime.acceptNanoHostHarnessCommand(command);
+        const carried = await runtime.acceptNanoHostHarnessCommand(command);
         const result = {
+          ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
           body,
           disposition: 'succeeded' as const,
           harnessInstanceId: command.harnessInstanceId,
@@ -20958,7 +20964,7 @@ describe('createConfiguredTurnExecutor', () => {
           if (!command || command.operation !== operation) {
             throw new Error(`Expected queued ${operation} Harness command.`);
           }
-          await runtime.acceptNanoHostHarnessCommand(command);
+          const carried = await runtime.acceptNanoHostHarnessCommand(command);
           const integrationRef = (
             readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
               .prepare(
@@ -20968,6 +20974,7 @@ describe('createConfiguredTurnExecutor', () => {
               .get()) as { readonly integrationRef: string }
           ).integrationRef;
           const result = {
+            ...(carried?.dbGeneration === undefined ? {} : { dbGeneration: carried.dbGeneration }),
             body,
             disposition,
             harnessInstanceId: command.harnessInstanceId,
@@ -22597,6 +22604,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               transcriptEvent = events.length ? JSON.parse(events[0]!.record_json) : undefined;
             }
             const result = {
+              ...(wire?.dbGeneration === undefined ? {} : { dbGeneration: wire.dbGeneration }),
               schemaVersion: 2 as const,
               harnessInstanceId: exact.harnessInstanceId,
               operationId: exact.operationId,

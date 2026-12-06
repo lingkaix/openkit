@@ -620,6 +620,7 @@ describe('database setup', () => {
         'origin_physical_epoch',
         'backend_lineage_json',
         'sandbox_binding_ref',
+        'original_placement_json',
         'worker_route_binding_json',
         'worker_recovery_json',
         'schema_version',

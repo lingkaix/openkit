@@ -4948,6 +4948,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** Reads current Core launch authority under the existing final carriage hold. */
   public assertHarnessLaunchAuthority(command: NanoHostHarnessCommand): void {
+    if (command.operation === 'turn.start') {
+      const attemptId = command.body.leaseId;
+      if (typeof attemptId !== 'string')
+        throw new Error('NanoHost Turn launch has no exact admission.');
+      const admission = requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, attemptId);
+      if (
+        admission.turnId !== command.body.turnId ||
+        !currentSchedulerAdmissionWorkspaceAuthority(this.coreDb, admission, 'runtime.launch', true)
+      )
+        throw new Error('NanoHost Turn launch authority is no longer current.');
+      return;
+    }
     const original = this.readNanoHost((owner) => readRc2SandboxParticipantLaunch(owner, command));
     const workspace = original && readWorkspaceLifecycle(this.coreDb.sqlite, original.workspaceId);
     const admission =

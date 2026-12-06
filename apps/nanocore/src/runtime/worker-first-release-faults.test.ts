@@ -2719,10 +2719,7 @@ describe('first-release worker faults (real Core crossings)', () => {
   it.each([
     ['Epoch retirement', 'NanoHost current physical Epoch authority is unavailable.'],
     ['lost collection ACK', 'NanoHost terminal inspection is unavailable.'],
-    [
-      'binding close timeout',
-      'NanoHost Harness session.close result outage budget expired: dispatched-awaiting-result.',
-    ],
+    ['binding close timeout', 'NanoHost whole Stop result timed out.'],
     [
       'turnStopSettlement timeout',
       'NanoHost Harness turn.interrupt result outage budget expired: dispatched-awaiting-result.',
@@ -2734,7 +2731,18 @@ describe('first-release worker faults (real Core crossings)', () => {
       const { readStoppedTestNanoHost } = await import('../test-support/admitted-nanohost.js');
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true });
+      const stopEntered = Promise.withResolvers<void>();
+      const stopResult = Promise.withResolvers<never>();
+      void stopResult.promise.catch(() => undefined);
+      const f = await faultFixture({
+        alignFixtureWall: true,
+        beforeEffect(operation) {
+          if (fault === 'binding close timeout' && operation === 'sandbox.delete') {
+            stopEntered.resolve();
+            return stopResult.promise;
+          }
+        },
+      });
       const attemptId = testEntityId('attempt', 'fault-lease');
       const turnId = testEntityId('tu', 'fault-turn');
       let collectionStep: string | undefined;
@@ -2804,7 +2812,9 @@ describe('first-release worker faults (real Core crossings)', () => {
               nativeHandleState: 'absent',
               nativeHandleDigest: null,
             });
-            await f.dispatch('session.close');
+            // rc2 cannot dispose a member with a local close receipt. Hold the exact whole Stop.
+            await stopEntered.promise;
+            stopResult.reject(new Error(expectedCause));
           }
         }
         if (fault !== 'Epoch retirement') await vi.advanceTimersByTimeAsync(300_000);
@@ -2836,7 +2846,13 @@ describe('first-release worker faults (real Core crossings)', () => {
             getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
           )
         ).toMatchObject(final);
-        expect(f.effects.map(({ kind }) => kind)).not.toContain('sandbox.delete');
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(
+          fault === 'binding close timeout' ? 1 : 0
+        );
+        if (fault === 'binding close timeout')
+          expect(f.dispatchedCommands.some(({ operation }) => operation === 'session.close')).toBe(
+            false
+          );
         expect(f.dispatchedCommands.some(({ operation }) => operation === 'session.inspect')).toBe(
           !stopping && fault !== 'Epoch retirement'
         );
@@ -2850,6 +2866,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           );
         }
       } finally {
+        stopResult.reject(new Error(expectedCause));
         if (!f.isSettled()) await vi.advanceTimersByTimeAsync(600_000);
         await f.close();
         vi.useRealTimers();
@@ -4094,13 +4111,31 @@ it.each(['refusal', 'first-final'] as const)(
   }
 );
 
-it('U2 FIX-1 refuses a queued launch when the original membership is withdrawn before handoff', async () => {
+it.each([
+  [
+    'U2 FIX-1 refuses a queued launch when the original membership is withdrawn before handoff',
+    'session.open',
+  ],
+  [
+    'U2 FIX-2 refuses the first queued Turn when membership is withdrawn before handoff',
+    'turn.start',
+  ],
+] as const)('%s', async (_name, operation) => {
   const f = await faultFixture({ launchAsMember: true, orderReleaseRefusalRecycle: true });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let polled: ReturnType<typeof f.poll> | undefined;
   try {
-    await f.waitQueued('session.open');
+    if (operation === 'turn.start') {
+      const opened = await f.dispatch('session.open');
+      expect(opened.dbGeneration).toBeGreaterThan(0);
+      await f.result(opened, {
+        ...ready,
+        state: 'open',
+        maxActiveTurns: opened.body.maxActiveTurns,
+      });
+    }
+    await f.waitQueued(operation);
     const admission = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
     expect(
       currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true)
@@ -4113,6 +4148,22 @@ it('U2 FIX-1 refuses a queued launch when the original membership is withdrawn b
         throw new Error(`Poll ended before handoff: ${response.status}`);
       }),
     ]);
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const readOwners = () => ({
+      lease: requireNanoHostExecutionAttempt(f.coreDb, attemptId),
+      attachment: onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare(`SELECT b.*
+        FROM worker_storage_bindings b JOIN sandbox_participants p ON p.storage_ref = b.storage_ref
+        WHERE p.attempt_id = ?`)
+          .get(attemptId)
+      ),
+    });
+    const before = operation === 'turn.start' ? readOwners() : null;
+    if (before) {
+      expect(before.lease.phase).toBe('open');
+      expect(before.attachment).toBeDefined();
+    }
     const userId = admission.triggerActor.id;
     const owner = 'usr_00000000-0000-7000-8000-000000000001';
     const member = getWorkspaceMember(f.coreDb, admission.workspaceId, userId);
@@ -4140,9 +4191,10 @@ it('U2 FIX-1 refuses a queued launch when the original membership is withdrawn b
     ).toBeNull();
     release.resolve();
     const response = await polled;
-    expect(response.status, response.body).toBe(409);
+    expect(response.status).toBe(409);
     expect(JSON.parse(response.body)).toMatchObject({ code: 'nanohost_transport_effect_rejected' });
-    expect(response.body).not.toContain('"operation":"session.open"');
+    expect(response.body).not.toContain(`"operation":"${operation}"`);
+    if (before) expect(readOwners()).toEqual(before);
   } finally {
     release.resolve();
     await polled?.catch(() => undefined);
