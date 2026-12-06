@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
   readBreakingAllowances,
@@ -266,6 +267,53 @@ test('the v0.2.0 tag closes the breaking list for a later snapshot transition', 
     commit(after, `${listed}${breakingEntry(next, later, 'second change')}\n`);
     assert.throws(() => validateHistory(root, after), /contract changed/);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a git exit of 0 with stderr is accepted and a non-zero exit fails closed', () => {
+  const modulePath = join(
+    dirname(fileURLToPath(import.meta.url)),
+    '../scripts/validate-operation-stability.mjs'
+  );
+  const bin = mkdtempSync(join(tmpdir(), 'openkit-git-stderr-'));
+  const root = mkdtempSync(join(tmpdir(), 'openkit-git-stderr-repo-'));
+  const gitPath = join(bin, 'git');
+  const checker = `
+    import { validateHistory } from ${JSON.stringify(modulePath)};
+    validateHistory(process.env.ROOT, { schemaVersion: 1, operations: {} });
+  `;
+  const run = () =>
+    spawnSync(process.execPath, ['--input-type=module', '-e', checker], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ROOT: root },
+    });
+  try {
+    writeFileSync(
+      gitPath,
+      `#!/bin/sh
+echo "warning: noisy git" >&2
+if [ "$1" = "-C" ]; then shift 2; fi
+cmd="$1"; shift
+if [ "$cmd" = "rev-parse" ] && [ "$1" = "--is-shallow-repository" ]; then echo false; exit 0; fi
+if [ "$cmd" = "rev-parse" ]; then exit 1; fi
+if [ "$cmd" = "log" ]; then printf '%s\\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; exit 0; fi
+if [ "$cmd" = "show" ]; then printf '%s\\n' '{"schemaVersion":1,"operations":{}}'; exit 0; fi
+exit 9
+`
+    );
+    chmodSync(gitPath, 0o755);
+    const accepted = run();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.equal(accepted.stderr.includes('warning: noisy git'), false);
+
+    writeFileSync(gitPath, '#!/bin/sh\necho "warning: noisy git" >&2\nexit 4\n');
+    chmodSync(gitPath, 0o755);
+    const failed = run();
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /exited 4|status 4|Command failed/);
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
 });
