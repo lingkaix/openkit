@@ -144,12 +144,7 @@ RUN chmod +x /app/nanocore/dist/openkit-operator.js \
 # Release identity is a file, not an image ENV. The App-update helper replays every old container Config.Env entry as --env, so an ENV identity from the previous image would override the new image after every update. See https://github.com/lingkaix/openkit/issues/239.
 ARG OPENKIT_RELEASE_TAG
 ARG OPENKIT_SOURCE_COMMIT
-ARG OPENKIT_IMAGE_VERSION
-ARG OPENKIT_IMAGE_SOURCE
 RUN node -e 'const fs=require("node:fs"); const releaseTag=process.env.OPENKIT_RELEASE_TAG||null; const sourceCommit=process.env.OPENKIT_SOURCE_COMMIT||null; if(releaseTag===null&&sourceCommit===null) process.exit(0); fs.mkdirSync("/usr/local/lib/openkit",{recursive:true}); fs.writeFileSync("/usr/local/lib/openkit/release-identity.json", JSON.stringify({releaseTag,sourceCommit})+"\n");'
-LABEL org.opencontainers.image.source="${OPENKIT_IMAGE_SOURCE}"
-LABEL org.opencontainers.image.revision="${OPENKIT_SOURCE_COMMIT}"
-LABEL org.opencontainers.image.version="${OPENKIT_IMAGE_VERSION}"
 
 EXPOSE 8080
 
