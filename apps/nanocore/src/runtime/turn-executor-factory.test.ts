@@ -17100,7 +17100,7 @@ describe('createConfiguredTurnExecutor', () => {
             published.push(probe.snapshotId);
           };
           expect(configuration.openKitConfig.nanohost?.maxActiveTurnsPerSandbox).toBe(2);
-          // U2 rc2 charges the one live place through release; authored capacity is unchanged.
+          // Gate rule 3: U2 rc2 charges one place through release; authored capacity is unchanged.
           expect(await inspect(probe)).toBe('capacity-saturated');
           if (scenario === 'late-capacity') {
             // Reducing the authored ceiling must not reopen that charged place.
@@ -17246,8 +17246,10 @@ describe('createConfiguredTurnExecutor', () => {
           requestId: requestIds[1],
           agentSessionId,
         });
-        if (scenario === 'late-capacity')
-          expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(4);
+        if (scenario === 'late-capacity') {
+          expect(configuration.openKitConfig.nanohost?.maxActiveTurnsPerSandbox).toBe(4);
+          expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(1);
+        }
         expect((await admitted.complete()).startedTurns).toHaveLength(1);
         await Promise.all(
           admissions.mock.results
@@ -28737,6 +28739,7 @@ describe('inert initial private Login exchange through the concrete backend sess
       const startEntered = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
       const stopStart = Promise.withResolvers<void>();
       const departure = ending.startsWith('departure-');
+      // Gate rule 3: the exact Stop settlement, not local close, owns this Login departure.
       const foreignStopTarget = ending === 'departure-ordinary-collected-foreign-target';
       const collectedDeparture = ending === 'departure-ordinary-collected' || foreignStopTarget;
       const liveDeparture = ending === 'departure-ordinary' || collectedDeparture;

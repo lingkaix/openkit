@@ -1034,6 +1034,7 @@ async function runPublicWorkerMcpTurn(input: {
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
+    // Gate rule 3: active rc2 disposal uses exact whole Stop, not local session.close.
     const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
     assert.equal(
       nextHarness.status,
