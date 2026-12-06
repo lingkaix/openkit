@@ -302,7 +302,7 @@ export function checkWorkspaceLifecycleWriters(
         )
           owner = owner.parent;
         if (
-          name !== 'apps/nanocore/src/storage/worker-retirement-coverage-native.ts' ||
+          name !== 'apps/nanocore/src/storage/core-journal-native.ts' ||
           !owner ||
           !/^INSERT\s+INTO$/i.test(command) ||
           (coverageInsert && coverageInsert !== node)

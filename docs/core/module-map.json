@@ -346,6 +346,7 @@
         "apps/nanocore/src/runtime/scheduler-dispatch-input.ts",
         "apps/nanocore/src/runtime/scheduler-dispatch-loop.ts",
         "apps/nanocore/src/runtime/scheduler-dispatch-service.ts",
+        "apps/nanocore/src/runtime/scheduler-capacity-wake.ts",
         "apps/nanocore/src/runtime/scheduler-input-staging.ts",
         "apps/nanocore/src/runtime/execution-attempt*.ts",
         "apps/nanocore/src/runtime/execution-backend.ts",

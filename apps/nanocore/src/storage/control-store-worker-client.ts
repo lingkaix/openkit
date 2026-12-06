@@ -1,107 +1,3 @@
-import type {
-  ServerEvidenceBundleRecord,
-  WorkspaceBlocker,
-  WorkspaceReconciliationRecord,
-} from '@openkit/app-api-schemas';
-import type Database from 'better-sqlite3';
-import {
-  type ControlAccessTokenLifecycle,
-  type ControlAccessTokenLifecycleResult,
-  ControlAccessTokenLifecycleResultSchema,
-} from '../auth/access-token-lifecycle-codecs.js';
-import {
-  type ControlBootstrapConsume,
-  type ControlBootstrapConsumeResult,
-  ControlBootstrapConsumeResultSchema,
-} from '../auth/bootstrap-consume-codecs.js';
-import {
-  type ControlBootstrapEnsure,
-  type ControlBootstrapEnsureResult,
-  ControlBootstrapEnsureResultSchema,
-} from '../auth/bootstrap-ensure-codecs.js';
-import {
-  type ControlLocalIdentity,
-  ControlLocalIdentityResultSchema,
-} from '../auth/local-identity-codecs.js';
-import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
-import { assertScopeAdmitted } from '../bootstrap/readiness.js';
-import type { DiscordChannelOwners } from '../channel-services.js';
-import { BootConfigError } from '../config/mode.js';
-import { ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
-import { AttentionError } from '../notifications/attention-error.js';
-import type { ControlGoalCommandResult, ControlGoalInput } from '../runtime/goal-codecs.js';
-import { GoalCommandError } from '../runtime/goal-error.js';
-import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
-import {
-  PreservedWorkspaceCaptureRefusal,
-  WorkspaceCaptureRecoveryRequired,
-} from '../runtime/workspace-snapshot-chain.js';
-import type {
-  ControlAutomationScanner,
-  ControlAutomationScannerResult,
-} from './automation-scanner-codecs.js';
-import type { CommunicationAttentionOwner } from './communication-attention.js';
-import type {
-  CommunicationDiscordWrites,
-  PairingAuthorityObservation,
-  WithPairingAuthority,
-} from './communication-discord.js';
-import { communicationOwner } from './communication-owner.js';
-import type {
-  CommunicationWriterCommand,
-  CommunicationWriterReply,
-} from './communication-writer.js';
-import type { ControlKernelStore } from './control-kernel-port.js';
-import {
-  CoreSchedulerRefusalSchema,
-  CoreSchedulerResultSchema,
-} from './control-store-admission-codecs.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { coreDbPath, readDataRootLayoutMarker } from './fs-layout.js';
-import type { ControlPrivateWorkspaceInput } from './private-workspace-codecs.js';
-import type {
-  ControlResolvedAgentSetupInput,
-  ControlResolvedAgentSetupRecord,
-  ControlResolvedAgentSetupResult,
-} from './resolved-agent-setup-codecs.js';
-import {
-  type RuntimePolicyPublicationInput,
-  RuntimePolicyPublicationInputSchema,
-  type RuntimePolicyPublicationResult,
-  RuntimePolicyPublicationResultSchema,
-} from './runtime-policy-publication.js';
-import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
-import {
-  type ControlSecurityTrigger,
-  type ControlSecurityTriggerResult,
-  ControlSecurityTriggerSchema,
-  SecurityTriggerRefusal,
-} from './security-trigger-codecs.js';
-import {
-  type ControlStandaloneAuditInput,
-  ControlStandaloneAuditInputSchema,
-} from './standalone-audit-codecs.js';
-import type {
-  ControlWorkspaceBackendHandoff,
-  ControlWorkspaceBackendHandoffResult,
-} from './workspace-backend-handoff-codecs.js';
-import type { ControlWorkspaceBaseline } from './workspace-baseline-codecs.js';
-import type {
-  ControlWorkspaceCapture,
-  ControlWorkspaceCaptureResult,
-} from './workspace-capture-codecs.js';
-
-import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
-import {
-  type ControlRecoverySourceReactivationInput,
-  ControlRecoverySourceReactivationInputSchema,
-} from './workspace-reactivation-codecs.js';
-import type { ControlWorkspaceRecoveryDecision } from './workspace-recovery-decision-codecs.js';
-import type { ControlWorkspaceStageReview } from './workspace-stage-review-codecs.js';
-import type { ControlWorkspaceTakeover } from './workspace-takeover-codecs.js';
-
-export { ControlStoreWorkerError } from './control-store-worker-error.js';
-
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
@@ -112,7 +8,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, Worker } from 'node:worker_threads';
-import type { ApplyKnowledgeSchemaResponse } from '@openkit/app-api-schemas';
+import type {
+  ApplyKnowledgeSchemaResponse,
+  ServerEvidenceBundleRecord,
+  WorkspaceBlocker,
+  WorkspaceReconciliationRecord,
+} from '@openkit/app-api-schemas';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   createPrivateTreeSync,
@@ -123,6 +24,7 @@ import {
   syncCanonicalDirectory,
   writePrivateTextFileExclusive,
 } from '@openkit/storage';
+import type Database from 'better-sqlite3';
 import type {
   RecordResolvedAgentSetupInput,
   ResolvedAgentSetupRecord,
@@ -138,11 +40,30 @@ import {
   type ControlReviewCommandResult,
 } from '../artifact-review-codecs.js';
 import {
+  type ControlAccessTokenLifecycle,
+  type ControlAccessTokenLifecycleResult,
+  ControlAccessTokenLifecycleResultSchema,
+} from '../auth/access-token-lifecycle-codecs.js';
+import {
   BetterAuthNativeError,
   type ControlBetterAuthInput,
   type ControlBetterAuthResult,
   isBetterAuthRefusal,
 } from '../auth/better-auth-codecs.js';
+import {
+  type ControlBootstrapConsume,
+  type ControlBootstrapConsumeResult,
+  ControlBootstrapConsumeResultSchema,
+} from '../auth/bootstrap-consume-codecs.js';
+import {
+  type ControlBootstrapEnsure,
+  type ControlBootstrapEnsureResult,
+  ControlBootstrapEnsureResultSchema,
+} from '../auth/bootstrap-ensure-codecs.js';
+import {
+  type ControlLocalIdentity,
+  ControlLocalIdentityResultSchema,
+} from '../auth/local-identity-codecs.js';
 import type { NanoHostAdministratorEnroll } from '../auth/nanohost-operations.js';
 import {
   type ControlNanoHostTransportInput,
@@ -157,6 +78,10 @@ import type {
   listNanoHostTransportTokenRecords,
   NanoHostTransportTokenRecord,
 } from '../auth/nanohost-transport-token-store.js';
+import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
+import { assertScopeAdmitted } from '../bootstrap/readiness.js';
+import type { DiscordChannelOwners } from '../channel-services.js';
+import { BootConfigError } from '../config/mode.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
   type ControlAppInput,
@@ -166,7 +91,9 @@ import {
 } from '../generative-kernel/native-command-codecs.js';
 import type { ControlGenerativePresentation } from '../generative-ui/native-publication-codecs.js';
 import { NotebookError } from '../knowledge/notebook.js';
+import { ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { AttentionError } from '../notifications/attention-error.js';
 import {
   IdempotencyKeyConflictError,
   OperationError,
@@ -191,13 +118,18 @@ import {
   readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
 import type { ExecutionStepKind, ExecutionStepRef } from '../runtime/execution-step-journal.js';
+import type { ControlGoalCommandResult, ControlGoalInput } from '../runtime/goal-codecs.js';
+import { GoalCommandError } from '../runtime/goal-error.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
 import type {
   AdmittedNanoHostHarnessTurnLifecycle,
   WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
-import type { hasQueuedNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
+import {
+  type hasQueuedNanoHostHarnessOperation,
+  isRc2SandboxIngressSealed,
+} from '../runtime/nanohost-harness-records.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -210,7 +142,6 @@ import type {
   WorkerBackendCleanupProjectionResult,
 } from '../runtime/worker-backend-cleanup-projection.js';
 import type { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
-import { readWorkerCollectionLoss } from '../runtime/worker-collection-outcome.js';
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
@@ -223,6 +154,11 @@ import type {
   WriteNanoHostStoragePurge,
   WriteNanoHostStorageRelease,
 } from '../runtime/worker-storage-bindings.js';
+import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
+import {
+  PreservedWorkspaceCaptureRefusal,
+  WorkspaceCaptureRecoveryRequired,
+} from '../runtime/workspace-snapshot-chain.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import {
   type ControlMaterialCommandInput,
@@ -245,19 +181,34 @@ import {
   FileStorageAdmission,
   type FileStorageReservation,
 } from './artifacts/file-admission.js';
-import type { WorkInputRef } from './control-kernel-port.js';
-import { CONTROL_STORE_BUDGET, type ControlCheckpoint } from './control-store.js';
 import type {
-  CommandReceipt,
-  ControlAdmission,
-  ControlAdmissionInput,
-  ControlAdmissionResult,
-  ControlCommandReceiptAdmission,
-  ControlKnowledgeAdmissionResult,
-} from './control-store-admission-codecs.js';
+  ControlAutomationScanner,
+  ControlAutomationScannerResult,
+} from './automation-scanner-codecs.js';
+import type { CommunicationAttentionOwner } from './communication-attention.js';
+import type {
+  CommunicationDiscordWrites,
+  PairingAuthorityObservation,
+  WithPairingAuthority,
+} from './communication-discord.js';
+import { communicationOwner } from './communication-owner.js';
+import type {
+  CommunicationWriterCommand,
+  CommunicationWriterReply,
+} from './communication-writer.js';
+import type { ControlKernelStore, WorkInputRef } from './control-kernel-port.js';
+import { CONTROL_STORE_BUDGET, type ControlCheckpoint } from './control-store.js';
 import {
+  type CommandReceipt,
   CommandReceiptSchema,
+  type ControlAdmission,
+  type ControlAdmissionInput,
+  type ControlAdmissionResult,
+  type ControlCommandReceiptAdmission,
+  type ControlKnowledgeAdmissionResult,
+  CoreSchedulerRefusalSchema,
   type CoreSchedulerResult,
+  CoreSchedulerResultSchema,
   PairingAuditIntentSchema,
   SchedulerAdmissionTransitionError,
 } from './control-store-admission-codecs.js';
@@ -270,13 +221,17 @@ import {
   controlCapabilityText,
   prepareControlCapabilityTransfer,
 } from './control-store-capability.js';
-import { commandInputHash, frameControlScalarText } from './control-store-input.js';
+import {
+  commandInputHash,
+  frameControlScalarText,
+  readWorkerCollectionLoss,
+} from './control-store-input.js';
 import type { ControlPendingTransition } from './control-store-pending.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
-import type { ControlProductTransition } from './control-store-product-records.js';
 import {
   CONTROL_PRODUCT_LIMITS,
   type ControlProductEntry,
+  type ControlProductTransition,
   closeWorkspaceProductReadHandles,
   drainMainScopeReadHandles,
   openControlStoreProductReadHandle,
@@ -300,6 +255,10 @@ import type {
   ControlRecoverySafetyInput,
   ControlRecoverySafetyResult,
 } from './control-store-recovery.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+
+export { ControlStoreWorkerError } from './control-store-worker-error.js';
+
 import {
   CONTROL_WORKER_LIMITS,
   CONTROL_WORKER_VERSION,
@@ -385,7 +344,14 @@ import {
   ExecutionAttemptRefusal,
 } from './execution-attempt-codecs.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
-import { ensureUserLayout, resolveDataRootPath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import {
+  coreDbPath,
+  ensureUserLayout,
+  readDataRootLayoutMarker,
+  resolveDataRootPath,
+  userDbPath,
+  workspaceDbPath,
+} from './fs-layout.js';
 import type {
   ControlHarnessLifecycleInput,
   ControlHarnessLifecycleResult,
@@ -414,12 +380,31 @@ import type {
   readNanoHostTerminalPhysicalCleanup,
 } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
+import type { ControlPrivateWorkspaceInput } from './private-workspace-codecs.js';
 import type { ControlRemoteMcpAudit } from './remote-mcp-audit-codecs.js';
 import type { RepairWorkerInput, RepairWorkerReply } from './repair-kernel-codecs.js';
+import type {
+  ControlResolvedAgentSetupInput,
+  ControlResolvedAgentSetupRecord,
+  ControlResolvedAgentSetupResult,
+} from './resolved-agent-setup-codecs.js';
+import {
+  type RuntimePolicyPublicationInput,
+  RuntimePolicyPublicationInputSchema,
+  type RuntimePolicyPublicationResult,
+  RuntimePolicyPublicationResultSchema,
+} from './runtime-policy-publication.js';
 import type {
   ControlRuntimeTargetInput,
   ControlRuntimeTargetResult,
 } from './runtime-target-codecs.js';
+import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
+import {
+  type ControlSecurityTrigger,
+  type ControlSecurityTriggerResult,
+  ControlSecurityTriggerSchema,
+  SecurityTriggerRefusal,
+} from './security-trigger-codecs.js';
 import type { ControlServerAdminTokenDefault } from './server-admin-token-default-codecs.js';
 import type { readServerCallUsageIds } from './server-work-call.js';
 import type { ServerWorkCommandBinding } from './server-work-command.js';
@@ -436,6 +421,10 @@ import type {
 } from './server-work-intents.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
+import {
+  type ControlStandaloneAuditInput,
+  ControlStandaloneAuditInputSchema,
+} from './standalone-audit-codecs.js';
 import type {
   StorageDecision,
   StorageOwner,
@@ -481,13 +470,28 @@ import type {
 import type { ControlWorkerImageInput } from './worker-image-codecs.js';
 import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
 import type { ControlWorkspaceApplyPlan } from './workspace-apply-plan-codecs.js';
+import type {
+  ControlWorkspaceBackendHandoff,
+  ControlWorkspaceBackendHandoffResult,
+} from './workspace-backend-handoff-codecs.js';
+import type { ControlWorkspaceBaseline } from './workspace-baseline-codecs.js';
+import type {
+  ControlWorkspaceCapture,
+  ControlWorkspaceCaptureResult,
+} from './workspace-capture-codecs.js';
 import {
   type ControlWorkspaceDeletionInput,
   ControlWorkspaceDeletionInputSchema,
   type ControlWorkspaceDeletionResult,
 } from './workspace-deletion-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
+import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
+import {
+  type ControlRecoverySourceReactivationInput,
+  ControlRecoverySourceReactivationInputSchema,
+} from './workspace-reactivation-codecs.js';
 import type { WorkspaceRecoveryCliReport } from './workspace-recovery-cli.js';
+import type { ControlWorkspaceRecoveryDecision } from './workspace-recovery-decision-codecs.js';
 import {
   type ControlRecoveryTargetPreparationInput,
   ControlRecoveryTargetPreparationInputSchema,
@@ -499,6 +503,8 @@ import type {
   ControlWorkspaceReviewFinish,
 } from './workspace-review-codecs.js';
 import type { ControlCoreSharing, ControlCoreSharingResult } from './workspace-sharing-codecs.js';
+import type { ControlWorkspaceStageReview } from './workspace-stage-review-codecs.js';
+import type { ControlWorkspaceTakeover } from './workspace-takeover-codecs.js';
 
 /** Definite refusal of new work by this host lifetime; no command was admitted. */
 export class ControlStoreWorkerShutdownError extends ControlStoreWorkerError {
@@ -777,6 +783,7 @@ export interface NanoHostOwnerBinding
   readRuntimeTarget(
     targetId: string
   ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+  readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
   firstSubmission(
     input: Pick<ControlNanoHostFirstSubmissionInput, 'attemptId' | 'observedAt'>
   ): Promise<ControlNanoHostFirstSubmissionResult>;
@@ -4935,6 +4942,8 @@ class ControlStoreWorkerClient {
           administerTransport,
           readWorkerCompletion,
           readRuntimeTarget,
+          readIngressSealed: (incarnationId) =>
+            read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId)),
           firstSubmission,
           harnessTurnLifecycle,
           releaseRefusal,

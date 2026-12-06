@@ -30,10 +30,7 @@ import {
 } from '../evidence-bundles.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error-core.js';
-import {
-  workerCollectionLossKind,
-  workerCollectionOperations,
-} from '../runtime/worker-collection-outcome.js';
+import { workerCollectionLossKind, workerCollectionOperations } from './control-store-input.js';
 import {
   type ControlProductOwner,
   ControlProductPreconditionError,

@@ -72,6 +72,7 @@ import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js'
 import {
   inspectAcceptedNanoHostFinalInDb,
   type NanoHostAcceptedFinalCommitment,
+  readOriginalWorkerRetirementCoverOnRoot,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import {
@@ -105,7 +106,7 @@ import {
 } from '../storage/native-thread-login.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
-import { readOriginalWorkerRetirementCoverOnRoot } from '../storage/worker-retirement-coverage-native.js';
+
 import {
   AgentSessionRecordSchema,
   assertCanonicalDirectory,

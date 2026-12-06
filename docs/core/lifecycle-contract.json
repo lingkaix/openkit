@@ -1624,7 +1624,7 @@
           "to": "Linked Stop proof retained",
           "guard": "Read the exact original Create pin, authenticated Stop, detached writer and sole claim; no effect or waiter is admitted.",
           "owner": "Core Workspace Runtime",
-          "path": "runtime/nanohost-retirement-proof.ts",
+          "path": "runtime/nanohost-create-settlement.ts",
           "symbol": "retainOriginalNanoHostRetirementProof",
           "write": "settleWorkspaceExecutionJournalStep"
         },
@@ -1644,7 +1644,7 @@
           "to": "Original ingress sealed",
           "guard": "Match the M4 fence, Create and sole original claim; no later first carriage can use this incarnation.",
           "owner": "Core Compute Manager",
-          "path": "storage/harness-lifecycle-native.ts",
+          "path": "storage/core-journal-native.ts",
           "symbol": "sealStoppedSandboxIngress",
           "write": "sealRc2SandboxHarnessIngress"
         },
@@ -1654,7 +1654,7 @@
           "to": "Workspace command and wait ended with no-send",
           "guard": "Match the still-queued slot, original binding, invocation and sequence; dispatched or unknown is not no-send.",
           "owner": "Core Workspace Runtime",
-          "path": "runtime/nanohost-retirement-proof.ts",
+          "path": "runtime/nanohost-create-settlement.ts",
           "symbol": "recordOriginalNanoHostInspectionNoSend",
           "write": "plan.noSendRef"
         },
@@ -1664,7 +1664,7 @@
           "to": "Exact original slot expired",
           "guard": "Reread both Workspace no-send ACKs before expiring the original slot.",
           "owner": "Core Compute Manager",
-          "path": "storage/harness-lifecycle-native.ts",
+          "path": "storage/core-journal-native.ts",
           "symbol": "sealStoppedSandboxIngress",
           "write": "expireNanoHostSealedInspectionSlot"
         },
@@ -1674,7 +1674,7 @@
           "to": "Exact original cover committed",
           "guard": "Complete ingress and Stop proof; atomically dispose original claim, clear attachment and retain member receipt. Only inspected bytes qualify for idle; otherwise quarantine. Exact replay precedes current G lookup.",
           "owner": "Core Compute Manager",
-          "path": "storage/worker-retirement-coverage-native.ts",
+          "path": "storage/core-journal-native.ts",
           "symbol": "applyWorkerRetirementCoverage",
           "write": "INSERT INTO worker_retirement_coverage"
         },
@@ -1714,7 +1714,7 @@
           "to": "Missing obligations ended as output-not-collected-sandbox-cleaned-first",
           "guard": "Recheck O18 cleaned, original M6 cover, original M4 fence, exact turn.start consumption and absence of a final. Keep genuine collection proofs; report the missing outputs in the interrupted Turn's observation.",
           "owner": "Core Workspace Runtime",
-          "path": "storage/worker-collection-loss-native.ts",
+          "path": "storage/control-store-worker.ts",
           "symbol": "applyWorkerCollectionLoss",
           "write": "encodeWorkerCollectionLoss"
         },

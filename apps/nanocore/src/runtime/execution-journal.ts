@@ -39,7 +39,11 @@ import {
   KernelInputStepSchema,
   SelectedKernelInputSchema,
 } from '../storage/control-kernel-proof-codecs.js';
-import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  commandInputHash,
+  type WorkerCollectionOperation,
+  workerCollectionLossKind,
+} from '../storage/control-store-input.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -48,7 +52,7 @@ import {
   storageReceipt,
   storageRequestId,
 } from '../storage/storage-owner.js';
-import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
+import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
 import {
   type EndedExecutionStep,
   type ExecutionInvocation,
@@ -70,7 +74,6 @@ import {
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
-import { workerCollectionLossKind } from './worker-collection-outcome.js';
 
 /** Release-authored interpretation for the first existing administrative image-acquisition invocation. */
 export const CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION = 'core-image-acquire/v1';
@@ -3217,4 +3220,11 @@ export function readRetainedExecutionJournalIntent(
         : null,
     span: { ...span, endTimeUnixNano: null },
   };
+}
+
+export function workerCollectionLossStepId(
+  retirementRef: ExecutionStepRef,
+  operation: WorkerCollectionOperation
+): string {
+  return `${workerCollectionLossKind}:${commandInputHash({ retirementRef, operation }).slice(7)}`;
 }

@@ -52,6 +52,8 @@ export interface AdmittedNanoHostTransportStorage {
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
     read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
+    /** Reads the original incarnation's durable ingress decision through the admitted owner. */
+    readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
     afterWorkerControlAcknowledgement?<Value>(
       read: () => Value | Promise<Value>,
       signal?: AbortSignal
