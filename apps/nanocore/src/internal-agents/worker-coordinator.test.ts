@@ -140,6 +140,37 @@ describe('Worker Coordinator explicit selection', () => {
     });
   });
 
+  it('composes the authorized Knowledge retrieval trace into worker context references', () => {
+    const scopeId =
+      'retrieval-trace/thread/ws_00000000-0000-7000-8000-000000000001/th_00000000-0000-7000-8000-000000000001';
+    const objectId = 'krt_0190f4c8-0000-7000-8000-000000000399';
+    const knowledgeRef = {
+      kind: 'knowledge' as const,
+      id: `openkit:${scopeId}/${objectId}`,
+    };
+    const decision = createWorkerCoordinatorDecision({
+      entryIntent: 'explicit_task',
+      prompt: 'Implement the release dashboard and run focused tests.',
+      readiness: [READY_CODEX],
+      threadState: { status: 'idle', threadId: 'th_00000000-0000-7000-8000-000000000001' },
+      workspaceSummary: { name: 'OpenKit', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+      knowledgeSelectionInput: {
+        retrievalTraceRef: { scopeId, objectId },
+      },
+    });
+
+    expect(decision.workerRequest?.contextRefs).toEqual([
+      { kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' },
+      { kind: 'thread', id: 'th_00000000-0000-7000-8000-000000000001' },
+      knowledgeRef,
+    ]);
+    expect(decision.delegationDraft?.contextRefs).toEqual([
+      { kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' },
+      { kind: 'thread', id: 'th_00000000-0000-7000-8000-000000000001' },
+      knowledgeRef,
+    ]);
+  });
+
   it('emits domain-neutral defaults for a non-software direct Task', () => {
     const prompt =
       'Collect the March supplier invoices into one summary table and list any invoice missing a tax number.';

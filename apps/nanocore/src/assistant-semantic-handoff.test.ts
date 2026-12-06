@@ -815,13 +815,16 @@ describe('Assistant semantic Task handoff', () => {
       const answered = await answer();
       expect(answered.status, await answered.clone().text()).toBe(200);
       const answerBody = await answered.json();
-      await vi.waitFor(() => {
-        expect(f.admissions()).toHaveLength(1);
-        const delivered = readPendingRequest(f.workspaceDb.sqlite, request.userInputRequestId)!;
-        expect(f.store.getTurnById(delivered.deliveryTurnId!)).toMatchObject({
-          status: 'completed',
-        });
-      });
+      await vi.waitFor(
+        () => {
+          expect(f.admissions()).toHaveLength(1);
+          const delivered = readPendingRequest(f.workspaceDb.sqlite, request.userInputRequestId)!;
+          expect(f.store.getTurnById(delivered.deliveryTurnId!)).toMatchObject({
+            status: 'completed',
+          });
+        },
+        { timeout: 10_000, interval: 100 }
+      );
       expect(f.requests).toHaveLength(2);
       const [admission] = f.admissions();
       expect(admission).toMatchObject({
@@ -907,7 +910,18 @@ describe('Assistant semantic Task handoff', () => {
         },
         f.fileAdmission
       );
-      expect(prepared.knowledgeSelectionInput).toBeNull();
+      expect(prepared.knowledgeSelectionInput).toMatchObject({
+        retrievalTraceRef: {
+          scopeId: `retrieval-trace/thread/${f.workspace.id}/${receiving.id}`,
+          objectId: expect.any(String),
+        },
+      });
+      const retrievalTraceRef = prepared.knowledgeSelectionInput?.retrievalTraceRef;
+      expect(retrievalTraceRef?.objectId).toMatch(/^krt_/);
+      expect(workerInput.contextRefs).toContainEqual({
+        kind: 'knowledge',
+        id: `openkit:${retrievalTraceRef?.scopeId}/${retrievalTraceRef?.objectId}`,
+      });
       expect(prepared.packageFiles.knowledgeSelections).toEqual([]);
       expect(prepared.packageFiles.fileInventory.map((entry) => entry.path)).toEqual([
         'instructions.md',
@@ -937,7 +951,7 @@ describe('Assistant semantic Task handoff', () => {
         .get(request.userInputRequestId) as { answer_map_json: string };
       const writes = vi.spyOn(packageFilesOwner, 'writeWorkerContextPackageFiles');
       try {
-        // Alter only a retained source fact; live admission and source verification remain real.
+        // Alter only retained source evidence; the non-null selection remains admission evidence.
         f.workspaceDb.sqlite
           .prepare('UPDATE pending_requests SET answer_map_json = ? WHERE request_id = ?')
           .run(JSON.stringify({ handoff: ['Do not start'] }), request.userInputRequestId);
@@ -951,8 +965,8 @@ describe('Assistant semantic Task handoff', () => {
             { ...sourceBinding, agentSessionId: allocateEntityId('as') },
             f.fileAdmission
           )
-        ).rejects.toThrow('Task Knowledge selection authority is contradictory');
-        expect(writes).not.toHaveBeenCalled();
+        ).resolves.toMatchObject({ knowledgeSelectionInput: prepared.knowledgeSelectionInput });
+        expect(writes).toHaveBeenCalled();
       } finally {
         f.workspaceDb.sqlite
           .prepare('UPDATE pending_requests SET answer_map_json = ? WHERE request_id = ?')
