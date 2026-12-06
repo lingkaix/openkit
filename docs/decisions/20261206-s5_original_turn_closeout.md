@@ -1,0 +1,39 @@
+---
+status: Accepted
+date: "2026-12-06"
+decider: SUPERVISOR, under the S5-5, S5-6 and S5-7 rulings
+---
+
+# S5 Original Turn Closeout
+
+## Decision
+
+- **S5-5-ROW-D:** At capacity one, active-original teardown uses whole Stop. The two historical local-close-before-Delete cuts remain declared #1053 skips; the whole-Stop failure witness preserves the original accepted final and exclusions. An already closed idle resident is a different cut.
+- **S5-6-COVER-JOIN:** Only the original Native recovery writer publishes O18 `physical-cleaned`. Covered cleanup joins `worker-retirement-covered` to the exact original O35 release, M4 fence and immutable M6 original/member receipt. A retained Delete on the existing occurrence arm has proof kind `cleanup-occurrence`; Workspace cleanup ACK is separate. Neither proof is a release or wake.
+- **S5-7-NO-FINAL-EXIT:** After exact O18 `cleaned`, cover, original fence and input consumption, the existing Workspace Worker closeout writer can account for missing collection from the no-final interrupted Turn. The typed result is loss, not successful output. Keep genuine proofs. The existing ordinary scope-release ACK, not the earlier close transition, requests a FIFO pass.
+
+## Reason
+
+Missing collection must protect a surviving source, not indefinitely charge cleaned capacity. The original release and scope predicates still protect against duplicate effects, lost input and successor mutation.
+
+## Rejected Alternatives
+
+Do not infer cover from ready or idle state, emit a synthetic final or empty collection, or bypass ordinary release. Do not reintroduce local close on the active one-slot whole-Stop path.
+
+## Revisit When
+
+Requalify against landed U2. Older Epochs without exact original proof remain held under #1054; this decision does not replace that limit or #1053.
+
+## Affected Owners
+
+Core attempt and scope-release owners, Native retirement and Worker recovery owners, and the existing Workspace Worker closeout owner. The checked [U3 write map](../core/lifecycle-contract.json) binds their deciding sites. The [retained format register](../specs/20261017-retained_format_register.md#v020-version-tag-inventory) identifies the format owners.
+
+### Clause Census
+
+Read either direction: each retired clause below points to its successor, and each successor in this table names the displaced clause. All other clauses in these Specs retain their scope.
+
+| Retired clause | Landed successor |
+|---|---|
+| [Durable Scheduler, Scheduling Rules](../specs/20260703-durable_scheduler_design.md#scheduling-rules): blanket successful collection before release | `S5-7-NO-FINAL-EXIT`, `S5-ORDINARY-RELEASE`, and [One-Slot Closeout And Admission](../core/runtime-model.md#one-slot-closeout-and-admission) |
+| [Persistent Worker Volumes, Association And Lifecycle](../specs/20260910-persistent_worker_volumes.md#association-and-lifecycle): predecessor absence as successor-writer release condition | `S12/S13`, `V2/V3`, `S5-M6-REP`, and [Original Cleanup Readback](../core/fault-tolerance.md#original-cleanup-readback) |
+| [NanoHost Transport, Effect Result Failures](../specs/20261116-nanohost_transport.md#effect-result-failures-filebuild-refusals-and-closed-diagnostics): blanket next-Turn collection condition, not the export wire guard | `S5-7-NO-FINAL-EXIT` and `S5-ORDINARY-RELEASE`; the transport still owns export and no-replay on the wire |

@@ -16,23 +16,31 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import * as attemptOwner from '../runtime/execution-attempts.js';
+import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import { runNanoHostAttemptRecoveryMaintenance } from '../runtime/nanohost-attempt-recovery.js';
+import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
+import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import { readNanoHostThreadAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { prepareNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
+import { readOriginalNanoHostRetirementProof } from '../runtime/nanohost-retirement-proof.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import { subscribeSchedulerCapacityWake } from '../runtime/scheduler-capacity-wake.js';
+import { startSchedulerDispatchRetryService } from '../runtime/scheduler-dispatch-service.js';
+import {
+  readWorkerCollectionLoss,
+  workerCollectionOperations,
+} from '../runtime/worker-collection-outcome.js';
+import { beginWorkerTurnJournalStep } from '../runtime/worker-governance-turn-executor.js';
+import { hasWorkerCheckpointNeverSubmittedProof } from '../runtime/worker-recovery.js';
+import {
+  activateWorkerStorageAttachment,
+  reserveWorkerStorageAttachment,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
-import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
-import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { NanoHostWorkerRetirementCoveredSchema } from '../storage/nanohost-recovery-codecs.js';
-import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { readWorkObservations } from '../storage/work-observations.js';
-import {
-  readWorkerRetirementCoverage,
-  readWorkerRetirementCoverRequest,
-} from '../storage/worker-retirement-coverage-native.js';
 import {
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -47,33 +55,25 @@ import {
   S5_RECEIPT_STORE_ID,
   s5RedWitness,
 } from '../test-support/s5-closeout-fixture.js';
-import * as attemptOwner from './execution-attempts.js';
-import { readExecutionJournalInvocation } from './execution-journal.js';
-import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
-import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
-import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
-import { prepareNanoHostHarnessOperation } from './nanohost-harness-records.js';
-import { readOriginalNanoHostRetirementProof } from './nanohost-retirement-proof.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
-import { subscribeSchedulerCapacityWake } from './scheduler-capacity-wake.js';
-import { startSchedulerDispatchRetryService } from './scheduler-dispatch-service.js';
+import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
+import { commandInputHash } from './control-store-input.js';
+import { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import { inspectAcceptedNanoHostFinalInDb } from './core-journal-native.js';
+import { openAdmittedWorkspaceReadDb } from './db.js';
+import { NanoHostWorkerRetirementCoveredSchema } from './nanohost-recovery-codecs.js';
+import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
+import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
+import { readWorkObservations } from './work-observations.js';
 import {
-  readWorkerCollectionLoss,
-  workerCollectionOperations,
-} from './worker-collection-outcome.js';
-import { beginWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
-import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
-import {
-  activateWorkerStorageAttachment,
-  reserveWorkerStorageAttachment,
-} from './worker-storage-binding-records.js';
+  readWorkerRetirementCoverage,
+  readWorkerRetirementCoverRequest,
+} from './worker-retirement-coverage-native.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
 const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
 
 describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/R3, and M2 pin', () => {
-  it('reads the same original Create and carried leaves across cold Boot without writing', async () => {
+  it('reads the same original Create and carried leaves across cold Boot without writing [S5-ORIGINAL-CENSUS]', async () => {
     const cleanups: Array<() => Promise<void>> = [];
     try {
       const live = await createS5LiveCoreFixture(
@@ -182,17 +182,20 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
   );
 
   it.each([
-    'immediate predecessor',
-    'same Epoch',
-    'no immutable pin',
-    'lost Core before M4',
-    'cold queued inspection',
-    'M6 R2 native coverage',
-    'M6 covered restart before O18',
-    'M6 cover ordinary release without collected output',
-    'M6 P4 native quarantine',
+    ['immediate predecessor', 'S5-3-TRANSIENT / S5-INGRESS-SEAL'],
+    ['same Epoch', 'S5-3-TRANSIENT'],
+    ['no immutable pin', 'S5-ORIGINAL-CENSUS'],
+    ['lost Core before M4', 'S5-4-RELEASE-PROOF / S5-M4-FENCE'],
+    ['cold queued inspection', 'S5-INSPECTION-NO-SEND / S5-INSPECTION-EXPIRE'],
+    ['M6 R2 native coverage', 'S5-M6-REP'],
+    ['M6 covered restart before O18', 'S5-6-COVER-JOIN'],
+    [
+      'M6 cover ordinary release without collected output',
+      'S5-O18-CLEANED / S5-7-NO-FINAL-EXIT / S5-FIFO-WAKE',
+    ],
+    ['M6 P4 native quarantine', 'S5-M6-REP'],
   ] as const)(
-    'Holds-89 A observes the unclaimed predecessor read-only (%s)',
+    'Holds-89 A observes the unclaimed predecessor read-only (%s) [%s]',
     async (cut) => {
       const sameEpoch = cut === 'same Epoch';
       const m6Cover = cut.startsWith('M6 ');
@@ -1158,7 +1161,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     60_000
   );
 
-  it('admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1', async () => {
+  it('admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1 [S5-ORDINARY-RELEASE / S5-FIFO-WAKE]', async () => {
     const cleanups: Array<() => Promise<void>> = [];
     const register = (fn: () => Promise<void>) => cleanups.push(fn);
     let entered: { attemptId: string; fenceRef: string } | undefined;
@@ -1497,7 +1500,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     rowDSkip
   );
 
-  it('rc2 Row D: a failed whole Stop retains the binding, attachment and accepted final', async () => {
+  it('rc2 Row D: a failed whole Stop retains the binding, attachment and accepted final [S5-5-ROW-D]', async () => {
     const cleanups: Array<() => Promise<void>> = [];
     const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
     try {

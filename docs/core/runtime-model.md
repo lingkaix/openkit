@@ -229,6 +229,12 @@ An adapter declares, beside its existing declarations for intake, read-back and 
 
 A report from the Worker Shim is evidence. It is enough for capacity and scheduling. Safety comes from fences outside the Sandbox, and the removal of the Sandbox incarnation by the provider is the outside fallback.
 
+### One-Slot Closeout And Admission
+
+An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. [S5-7-NO-FINAL-EXIT](lifecycle-contract.json) names the Workspace closeout enforcer and exact proof requirements.
+
+At capacity one, the [S5-FIFO-WAKE](lifecycle-contract.json) release acknowledgement can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, cleanup, or a terminal Turn alone MUST NOT admit the next request. The enforcers are the ordinary release owner and scheduler admission. [S5 Original Turn Closeout](../decisions/20261206-s5_original_turn_closeout.md) records the ruling.
+
 ## Execution-Substrate Lifecycle
 
 `protocol.md` owns the closed protocol AgentSession and Turn lifecycle enums. AgentSession identity remains hidden from ordinary product navigation and action. `agent-session.md` owns continuity interpretation. Runtime owns the separate execution-substrate lifecycle and must bind every substrate effect to those existing owners without creating another product workflow.

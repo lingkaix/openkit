@@ -1616,7 +1616,129 @@
     "U3": {
       "owner": "Core Compute Manager",
       "proofs": ["member_disposition", "whole_retirement", "command_result", "external_handoff"],
-      "decision": "Core Compute Manager commits member and physical claims and their original coverage. Workspace Runtime alone commits Turns, Items and cursor. The scheduler proposes placement. Use ordered owner commits and original-key readback across DBs; timeout gives a bounded user disposition while physical exclusions persist."
+      "decision": "Core Compute Manager commits member and physical claims and their original coverage. Workspace Runtime alone commits Turns, Items and cursor. The scheduler proposes placement. Use ordered owner commits and original-key readback across DBs; timeout gives a bounded user disposition while physical exclusions persist. The following S5 continuations refine S12/S13, J2, V2/V3 and Turn admission; they do not add target lifecycle states.",
+      "write_map": [
+        {
+          "id": "S5-4-RELEASE-PROOF",
+          "from": "Original Workspace release pending",
+          "to": "Linked Stop proof retained",
+          "guard": "Read the exact original Create pin, authenticated Stop, detached writer and sole claim; no effect or waiter is admitted.",
+          "owner": "Core Workspace Runtime",
+          "path": "runtime/nanohost-retirement-proof.ts",
+          "symbol": "retainOriginalNanoHostRetirementProof",
+          "write": "settleWorkspaceExecutionJournalStep"
+        },
+        {
+          "id": "S5-M4-FENCE",
+          "from": "Attempt closing, fence absent",
+          "to": "Attempt closing with original M4 fence",
+          "guard": "An authenticated same-Epoch Stop or exact applied successor fence qualifies. A different fence or an unproved older Epoch holds; #1054 retains exclusions.",
+          "owner": "Core Compute Manager",
+          "path": "runtime/execution-attempt-records.ts",
+          "symbol": "commitClosingSchedulerAttemptFenceInDb",
+          "write": "recordLifecycle(coreDb, attempt"
+        },
+        {
+          "id": "S5-INGRESS-SEAL",
+          "from": "Original ingress still open",
+          "to": "Original ingress sealed",
+          "guard": "Match the M4 fence, Create and sole original claim; no later first carriage can use this incarnation.",
+          "owner": "Core Compute Manager",
+          "path": "storage/harness-lifecycle-native.ts",
+          "symbol": "sealStoppedSandboxIngress",
+          "write": "sealRc2SandboxHarnessIngress"
+        },
+        {
+          "id": "S5-INSPECTION-NO-SEND",
+          "from": "Original inspection queued",
+          "to": "Workspace command and wait ended with no-send",
+          "guard": "Match the still-queued slot, original binding, invocation and sequence; dispatched or unknown is not no-send.",
+          "owner": "Core Workspace Runtime",
+          "path": "runtime/nanohost-retirement-proof.ts",
+          "symbol": "recordOriginalNanoHostInspectionNoSend",
+          "write": "plan.noSendRef"
+        },
+        {
+          "id": "S5-INSPECTION-EXPIRE",
+          "from": "Sealed inspection slot queued",
+          "to": "Exact original slot expired",
+          "guard": "Reread both Workspace no-send ACKs before expiring the original slot.",
+          "owner": "Core Compute Manager",
+          "path": "storage/harness-lifecycle-native.ts",
+          "symbol": "sealStoppedSandboxIngress",
+          "write": "expireNanoHostSealedInspectionSlot"
+        },
+        {
+          "id": "S5-M6-REP",
+          "from": "Original writer and sole participant charged",
+          "to": "Exact original cover committed",
+          "guard": "Complete ingress and Stop proof; atomically dispose original claim, clear attachment and retain member receipt. Only inspected bytes qualify for idle; otherwise quarantine. Exact replay precedes current G lookup.",
+          "owner": "Core Compute Manager",
+          "path": "storage/worker-retirement-coverage-native.ts",
+          "symbol": "applyWorkerRetirementCoverage",
+          "write": "INSERT INTO worker_retirement_coverage"
+        },
+        {
+          "id": "S5-6-COVER-JOIN",
+          "from": "O18 cleanup pending",
+          "to": "O18 physical-cleaned with worker-retirement-coverage",
+          "guard": "Consume worker-retirement-covered only after exact O35 release, original M4 fence and immutable original and member cover readback in the Native write.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "proofKind: 'worker-retirement-coverage'"
+        },
+        {
+          "id": "S5-6-EXACT-DELETE",
+          "from": "O18 cleanup pending",
+          "to": "O18 physical-cleaned with cleanup-occurrence",
+          "guard": "An exact retained Delete result must match the original occurrence and its placement. The qualified S5 same-Epoch covered arm uses S5-6-COVER-JOIN, not a second occurrence.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "proofKind: 'cleanup-occurrence'"
+        },
+        {
+          "id": "S5-O18-CLEANED",
+          "from": "O18 physical-cleaned",
+          "to": "O18 cleaned",
+          "guard": "Acknowledge the separate exact Workspace cleanup handoff. Neither state closes the attempt or wakes admissions.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "input.kind === 'finish-cleanup'"
+        },
+        {
+          "id": "S5-7-NO-FINAL-EXIT",
+          "from": "Interrupted Turn with missing collection",
+          "to": "Missing obligations ended as output-not-collected-sandbox-cleaned-first",
+          "guard": "Recheck O18 cleaned, original M6 cover, original M4 fence, exact turn.start consumption and absence of a final. Keep genuine collection proofs; report the missing outputs in the interrupted Turn's observation.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/worker-collection-loss-native.ts",
+          "symbol": "applyWorkerCollectionLoss",
+          "write": "encodeWorkerCollectionLoss"
+        },
+        {
+          "id": "S5-ORDINARY-RELEASE",
+          "from": "Original applicable scope exclusions retained",
+          "to": "Original applicable scopes released",
+          "guard": "Ordinary Core release rechecks terminal and input consumption, Integration loopback drain, Turn route revocation, applicable scopes and a proved safe resident or cleaned backend. Retain the original fence. Typed loss requires the same exact cleaned cover; accepted final keeps real collection.",
+          "owner": "Core Compute Manager",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "releaseCoreNanoHostRecoveryInDb",
+          "write": "closeSchedulerExecutionAttemptWithFence"
+        },
+        {
+          "id": "S5-FIFO-WAKE",
+          "from": "Next eligible request queued",
+          "to": "Ordinary FIFO admission retried",
+          "guard": "Wake after ordinary release ACK only; Boot and retry recheck current authority and exclusions. No-effect requeue does not wake itself.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/control-store-worker-client.ts",
+          "symbol": "releaseTerminalScopes",
+          "write": "notifySchedulerCapacityRelease(root)"
+        }
+      ]
     }
   },
   "guarantees": [

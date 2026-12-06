@@ -107,6 +107,12 @@ The named fresh-root cutover freezes the target below. Compare the predecessor a
 | Workspace backup/MOVE manifest and seal | `openkit-workspace-backup` and `openkit-workspace-backup-seal`, version 1 | 1 each | Workspace Backup And MOVE |
 | Workspace deletion closure | Envelope/schema marker 1; deletion closure 1 | 1 each | Workspace lifecycle and Storage Layout |
 | App update settings, receipts and component outcomes | `schemaVersion` 1 | 1 | App Update Delivery |
+| Original retirement coverage (`worker_retirement_coverage`) | Native SQLite `schema_version` 1; full O35 release ref plus original/member key | 1 | Native Compute retirement writer, `applyWorkerRetirementCoverage` |
+| O18 `physicalCleanup` proof kind (`cleanup-occurrence`, `worker-retirement-coverage`) | `worker_recovery_json.version` 1; original attempt and retained occurrence or exact original cover | 1 | Native Worker recovery writer, `applyNanoHostRecoveryMutation` |
+| O35 original Stop and queued no-send proofs | Existing Workspace execution-journal record version 1; immutable linked original release, command and wait refs | 1 | Workspace execution-journal writer |
+| O35 original closing fence observation | Existing Core execution-journal record version 1; original attempt and `fence` output ref | 1 | Core scheduler attempt writer |
+| O35 collection loss (`output-not-collected-sandbox-cleaned-first`) | Existing Workspace execution-journal record version 1; canonical value under the original release with operation, fence and cover digest | 1 | Workspace Worker journal closeout, `applyWorkerCollectionLoss` |
+| `worker.collection-lost` observation | Existing Workspace observation record `v` 1; one bounded row per Turn, with the missing operations | 1 | Workspace Work Observation writer, guarded by the same Worker closeout transaction |
 
 Retain vendor API versions, MCP, ACP, native Harness wire versions, OCI, OKF interchange version 0.2 and the external Generative UI protocol version. A recorded `protocolVersion` identifies the wire that produced the record and retains its wire meaning independently of the record envelope. An adapter wrapper marker does not relabel embedded native bytes. Immutable payloads with no owner-defined codec retain their exact bytes. Scalar relations with no independent payload keep their owner journal rather than gaining a JSON tag. Rebuildable processor and index versions do not version retained records.
 

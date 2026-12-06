@@ -6136,7 +6136,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  it('prepares exact result-only cleanup lineage before post-listener maintenance', async () => {
+  it('prepares exact result-only cleanup lineage before post-listener maintenance [S5-6-EXACT-DELETE]', async () => {
     const coreDb = await createMigratedCoreDb();
     const workspaceDb = openWorkspaceDb(coreDb.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
     const suffix = 'restart_cleanup_retry';
@@ -6274,7 +6274,7 @@ describe('scheduler restart recovery', () => {
   });
 
   it.each(['ordinary', 'before release', 'after release before O18'] as const)(
-    'cleans the qualified same-Epoch result on the exact retained legacy lineage (%s)',
+    'cleans the qualified same-Epoch result on the exact retained legacy lineage (%s) [S5-6-COVER-JOIN]',
     async (cut) => {
       const cleanups: Array<() => Promise<void>> = [];
       const live = await createS5LiveCoreFixture(

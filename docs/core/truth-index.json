@@ -580,6 +580,14 @@
         "lineStart": 113,
         "lineEnd": 113
       },
+      "additionalSpecs": [
+        {
+          "heading": "S5-6-COVER-JOIN",
+          "path": "docs/core/lifecycle-contract.json",
+          "lineStart": 1682,
+          "lineEnd": 1682
+        }
+      ],
       "schemaTypes": [
         {
           "kind": "typescript-schema",
@@ -587,9 +595,22 @@
           "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
           "lineStart": 22,
           "lineEnd": 22
+        },
+        {
+          "kind": "typescript-schema",
+          "symbol": "nanoHostPhysicalCleanupSchema",
+          "path": "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
+          "lineStart": 62,
+          "lineEnd": 62
         }
       ],
       "tests": [
+        {
+          "name": "M6 covered restart before O18",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 191,
+          "lineEnd": 191
+        },
         {
           "path": "apps/nanocore/src/runtime/worker-backend-sessions.test.ts",
           "lineStart": 373,
@@ -848,8 +869,8 @@
         {
           "heading": "SQLite Authority Families",
           "path": "docs/specs/20261017-retained_format_register.md",
-          "lineStart": 185,
-          "lineEnd": 211
+          "lineStart": 191,
+          "lineEnd": 217
         }
       ],
       "schemaTypes": [
@@ -1547,8 +1568,8 @@
           "kind": "wire-schema",
           "symbol": "NanoHostPhysicalEpochSchema",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 817,
-          "lineEnd": 817
+          "lineStart": 818,
+          "lineEnd": 818
         }
       ],
       "tests": [
@@ -1769,8 +1790,8 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 838,
-          "lineEnd": 838
+          "lineStart": 839,
+          "lineEnd": 839
         }
       ],
       "tests": [
@@ -1888,6 +1909,126 @@
           "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
           "lineStart": 219,
           "lineEnd": 219
+        }
+      ]
+    },
+    {
+      "id": "worker_retirement_coverage",
+      "name": "Original retirement cover",
+      "kind": "durable-proof",
+      "atomicObject": "O28",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "S5-M6-REP",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1672,
+        "lineEnd": 1672
+      },
+      "schemaTypes": [
+        {
+          "kind": "sqlite-schema",
+          "symbol": "worker_retirement_coverage",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 269,
+          "lineEnd": 269
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 R2 native coverage",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 190,
+          "lineEnd": 190
+        }
+      ]
+    },
+    {
+      "id": "nanohost_original_stop_proof",
+      "name": "Original linked Stop proof",
+      "kind": "durable-proof",
+      "atomicObject": "O35",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "S5-4-RELEASE-PROOF",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1622,
+        "lineEnd": 1622
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "NanoHostRetirementProofSchema",
+          "path": "apps/nanocore/src/runtime/nanohost-retirement-proof-records.ts",
+          "lineStart": 34,
+          "lineEnd": 34
+        }
+      ],
+      "tests": [
+        {
+          "name": "lost Core before M4",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 188,
+          "lineEnd": 188
+        }
+      ]
+    },
+    {
+      "id": "worker_collection_loss",
+      "name": "Terminal collection loss",
+      "kind": "retained-outcome",
+      "atomicObject": "O35",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "S5-7-NO-FINAL-EXIT",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1712,
+        "lineEnd": 1712
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "lossSchema",
+          "path": "apps/nanocore/src/runtime/worker-collection-outcome.ts",
+          "lineStart": 12,
+          "lineEnd": 12
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 cover ordinary release without collected output",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 193,
+          "lineEnd": 193
+        }
+      ]
+    },
+    {
+      "id": "worker_collection_loss_observation",
+      "name": "Interrupted Turn collection-loss observation",
+      "kind": "retained-observation",
+      "atomicObject": "O09",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "S5-7-NO-FINAL-EXIT",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1712,
+        "lineEnd": 1712
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "worker.collection-lost",
+          "path": "apps/nanocore/src/storage/work-observations.ts",
+          "lineStart": 276,
+          "lineEnd": 276
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 cover ordinary release without collected output",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 193,
+          "lineEnd": 193
         }
       ]
     }
