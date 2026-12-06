@@ -150,6 +150,7 @@ import {
   openNanoHostAgentSessionBinding,
   readNanoHostThreadAgentSessionBinding,
 } from './runtime/nanohost-harness.js';
+import { removeNanoHostAgentSessionBindingProjection } from './runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import {
   createNanoHostSessionDispatch,
@@ -2391,33 +2392,32 @@ describe('worker MCP routes', () => {
           if (bindings.length === 0) return;
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
             for (const binding of bindings) {
-              const { changes } = sqlite
-                .prepare(`DELETE FROM agent_session_runtime_bindings
+              const staged = sqlite
+                .prepare(`SELECT 1 FROM agent_session_runtime_bindings
                 WHERE agent_session_runtime_binding_id = ? AND agent_session_id = ?
                   AND harness_instance_id = ? AND workspace_id = ? AND thread_id = ?
                   AND lifecycle_state = 'opening' AND native_environment_applied = 0
                   AND current_turn_id IS NULL AND current_attempt_id IS NULL
                   AND NOT EXISTS (SELECT 1 FROM sandbox_participants p
                     WHERE p.agent_session_runtime_binding_id = agent_session_runtime_bindings.agent_session_runtime_binding_id)`)
-                .run(
+                .get(
                   binding.agentSessionRuntimeBindingId,
                   binding.agentSessionId,
                   binding.harnessInstanceId,
                   binding.workspaceId,
                   binding.threadId
                 );
-              expect(changes).toBe(1);
+              expect(staged).toBeDefined();
+              removeNanoHostAgentSessionBindingProjection(
+                { sqlite },
+                binding.agentSessionRuntimeBindingId,
+                binding.harnessInstanceId
+              );
+              // This image copy belongs only to the unstarted fixture, not retained Worker history.
               sqlite
                 .prepare(`DELETE FROM agent_session_runtime_binding_image_digests
                 WHERE agent_session_runtime_binding_id = ?`)
                 .run(binding.agentSessionRuntimeBindingId);
-              expect(
-                sqlite
-                  .prepare(`UPDATE harness_instance_records
-                SET open_session_count = open_session_count - 1
-                WHERE harness_instance_id = ? AND open_session_count > 0`)
-                  .run(binding.harnessInstanceId).changes
-              ).toBe(1);
             }
           });
           for (const binding of bindings) seededPeers.delete(binding);

@@ -3456,18 +3456,25 @@ export function registerNanoHostSessionSemanticRoutes(
             return context.body(null, 204);
           await checkHarnessCarriage();
           const handed = command;
+          let authorityRefused = false;
           const handoff = (fenced: boolean): Response => {
             if (fenced) return context.body(null, 204);
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
               return context.body(null, 204);
             if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
             if (
-              (handed.operation === 'session.open' || handed.operation === 'turn.start') &&
-              input.nativeStorage?.state === 'ready'
+              handed.operation === 'session.open' ||
+              handed.operation === 'turn.start' ||
+              handed.operation === 'turn.steer'
             ) {
-              if (!input.assertHarnessLaunchAuthority)
-                throw effectTransportError(503, 'NanoHost launch authority is unavailable.');
-              input.assertHarnessLaunchAuthority(handed);
+              try {
+                if (!input.assertHarnessLaunchAuthority)
+                  throw effectTransportError(503, 'NanoHost launch authority is unavailable.');
+                input.assertHarnessLaunchAuthority(handed);
+              } catch {
+                authorityRefused = true;
+                return context.body(null, 204);
+              }
             }
             const wire = JSON.stringify(handed);
             if (delivery && delivery.wire !== wire)
@@ -3548,9 +3555,12 @@ export function registerNanoHostSessionSemanticRoutes(
             outgoing.end(wire);
             return RESPONSE_ALREADY_SENT;
           };
-          return refusal
+          const response = refusal
             ? await refusal.withCarriage(sandboxIntegrationBindingRef, sandboxBindingRef, handoff)
             : handoff(false);
+          // The writer cannot settle delivery until the carriage read hold is released.
+          if (authorityRefused) await failDelivery(handed);
+          return response;
         }
         const result = HarnessResultEnvelopeReaderSchema.parse(value);
         if (input.nativeStorage && !nativeHarness)

@@ -343,6 +343,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: smokeRequestId,
       callFile,
       expectedMcpCalls: 1,
+      keepResidentForRestart: true,
       delayedAck: {
         beforeToolOutput: provider.beforeToolOutput,
         wait: (sequence) => waitForHeldWorkerAcknowledgement(fixtureRoot, sequence),
@@ -359,7 +360,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
-      // Keep one independently reusable Sandbox for the real successor-Epoch check.
+      retiringSandboxId: firstTurn.sandboxId,
       keepResidentForRestart: true,
       setMcpServerPid,
     });
@@ -586,6 +587,7 @@ async function runPublicWorkerMcpTurn(input: {
   };
   priorArtifact?: { artifactId: string; turnId: string };
   keepResidentForRestart?: boolean;
+  retiringSandboxId?: string;
   startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
 }) {
@@ -619,6 +621,28 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
+  if (input.retiringSandboxId) {
+    for (const [operation, state] of [
+      ['bridge.close', 'closed'],
+      ['sandbox.delete', 'deleted'],
+    ] as const) {
+      const { command } = await waitForEffect(h2, operation, () => taskFailure);
+      assert.equal(command.sandboxId, input.retiringSandboxId);
+      await settleJsonEffect(h2, operation, {
+        requestId: command.requestId,
+        sandboxId: command.sandboxId,
+        state,
+        ...(operation === 'sandbox.delete'
+          ? {
+              proofKind: 'exact',
+              incarnationId: command.incarnationId,
+              originPhysicalEpoch: input.physicalEpoch,
+              observingPhysicalEpoch: input.physicalEpoch,
+            }
+          : {}),
+      });
+    }
+  }
   if (input.startupPredecessor) {
     const { command, response } = await waitForEffect(h2, 'sandbox.delete', () => taskFailure);
     const original = input.startupPredecessor;

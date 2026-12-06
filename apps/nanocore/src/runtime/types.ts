@@ -100,6 +100,8 @@ export type ApprovalDecision = 'granted' | 'denied';
 
 /** Existing public Item and receipt producer callbacks inside one exact private operation. */
 export interface TaskSteerControl {
+  /** Presented public actor, including its exact authentication lineage, for the final Native hold. */
+  readonly carriageActor?: import('../auth/identity.js').Actor;
   /** Current caller and Task authority; called again before authenticated native dispatch. */
   readonly recheck: () => Promise<void>;
   /** FULL Item commit before private enqueue, using its original operation and execution identities. */

@@ -44,6 +44,7 @@ import {
   currentScheduledTurnWorkspaceAuthority,
   currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkerLineageWorkspaceAuthority,
+  currentWorkspaceAuthority,
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from '../auth/thread-visibility.js';
@@ -273,6 +274,7 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   readNanoHostOriginalPlacementForSandbox,
+  readNanoHostPlacementForAttempt,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
 import {
@@ -2111,6 +2113,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return;
     }
     if (pending.timeout) clearTimeout(pending.timeout);
+    if (session && pending.operation === 'turn.start')
+      this.workerControlGateway?.unregisterSession(session.environmentPackage.snapshotId);
     if (session?.pendingHarnessOperation === pending) session.pendingHarnessOperation = null;
     if (closeOwner?.pending === pending) {
       closeOwner.pending = null;
@@ -4027,16 +4031,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !(session?.turnStarted && session.terminalInspectionComplete);
       if (!widenCleanup && wantsMemberStop && session) {
         const resident = session.sharedHarness.sandbox;
-        const member = session.environmentPackage.scope.agentSessionId;
         // Neither local close nor a process locator supplies physical member disposition in rc2.
         // Keep capture and routing evidence if the original cannot take the exact whole Stop.
         retainUnrecordedProof = true;
         recheckSoleParticipant = () =>
-          this.requireRc2SoleParticipantStop(
-            member,
-            resident.sandboxBindingRef,
-            !session.turnStarted
-          );
+          this.requireRc2SoleParticipantStop(session, !session.turnStarted);
         recheckSoleParticipant();
         await drainNanoHostSandboxAdmission(this.harnessWriter(), {
           sandboxBindingRef: resident.sandboxBindingRef,
@@ -4941,15 +4940,86 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** A member-specific request cannot cause the whole Stop to close a sibling. */
   private requireRc2SoleParticipantStop(
-    agentSessionId: string,
-    sandboxBindingRef: string,
+    session: NanoHostBackendTurnSession,
     allowBeforeLaunch = false
   ): void {
-    const retained = this.retainedSandboxAgentSessions(sandboxBindingRef);
-    // The live Create owner can stop its own incarnation before any member opens.
-    // Empty residency is not a receipt; the caller still needs exact whole Stop proof.
-    if (allowBeforeLaunch && retained.length === 0) return;
-    if (retained.length !== 1 || retained[0] !== agentSessionId)
+    const { scope, snapshotId } = session.environmentPackage;
+    const resident = session.sharedHarness.sandbox;
+    const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, scope.workspaceId);
+    const eligible =
+      workspace?.state === 'active' &&
+      workspace.generation !== null &&
+      this.readNanoHost((owner) =>
+        owner.sqlite
+          .transaction(() => {
+            const placement = getWorkerBackendSession(owner, session.attemptId);
+            if (
+              !placement ||
+              placement.packageSnapshotId !== snapshotId ||
+              placement.workspaceId !== scope.workspaceId ||
+              placement.turnId !== scope.turnId ||
+              placement.threadId !== scope.threadId ||
+              placement.agentSessionId !== scope.agentSessionId
+            )
+              return false;
+            const original = readNanoHostPlacementForAttempt(
+              owner,
+              placement,
+              workspace.generation!
+            );
+            if (
+              !original ||
+              original.creatorBindingRef !== resident.sandboxBindingRef ||
+              original.incarnationId !== resident.sandboxRuntimeId ||
+              original.targetId !== resident.runtimeTargetId ||
+              original.sandboxId !== resident.sandboxId ||
+              original.originalEpoch !== resident.originPhysicalEpoch
+            )
+              return false;
+            const retained = owner.sqlite
+              .prepare(`SELECT b.agent_session_runtime_binding_id AS id
+          FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+            ON h.harness_instance_id = b.harness_instance_id WHERE h.sandbox_runtime_id = ?`)
+              .all(original.incarnationId) as { id: string }[];
+            const charged = owner.sqlite
+              .prepare(`SELECT workspace_id AS workspaceId, db_generation AS generation,
+          sandbox_id AS sandboxId, original_placement_ref AS placementRef, schema_version AS version,
+          state, agent_session_id AS sessionId, agent_session_runtime_binding_id AS bindingId
+          FROM sandbox_participants WHERE sandbox_incarnation = ? AND state IN ('claimed', 'closing')`)
+              .all(original.incarnationId) as {
+              workspaceId: string;
+              generation: number;
+              sandboxId: string;
+              placementRef: string;
+              version: number;
+              state: string;
+              sessionId: string;
+              bindingId: string;
+            }[];
+            if (retained.length === 0)
+              return (
+                allowBeforeLaunch &&
+                original.originalCreatorAttemptId === session.attemptId &&
+                charged.length === 0
+              );
+            const [claim] = charged;
+            return (
+              retained.length === 1 &&
+              retained[0]!.id === session.agentSessionRuntimeBindingId &&
+              charged.length === 1 &&
+              claim?.version === 1 &&
+              claim.state === 'claimed' &&
+              claim.bindingId === session.agentSessionRuntimeBindingId &&
+              claim.sessionId === scope.agentSessionId &&
+              claim.workspaceId === scope.workspaceId &&
+              claim.generation === original.dbGeneration &&
+              claim.sandboxId === original.sandboxId &&
+              claim.placementRef === original.originalPlacementRef
+            );
+          })
+          .deferred()
+      );
+    if (!eligible)
       throw new OperationError(
         'cleanup_unresolved',
         'NanoHost cannot prove a member Stop without the sole original participant.',
@@ -4957,35 +5027,61 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
   }
 
-  /** Reads current Core launch authority under the existing final carriage hold. */
+  /** Rechecks the exact live command after all asynchronous admission work and before wire bytes. */
   public assertHarnessLaunchAuthority(command: NanoHostHarnessCommand): void {
-    if (command.operation === 'turn.start') {
-      const attemptId = command.body.leaseId;
-      if (typeof attemptId !== 'string')
-        throw new Error('NanoHost Turn launch has no exact admission.');
-      const admission = requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, attemptId);
-      if (
-        admission.turnId !== command.body.turnId ||
-        !currentSchedulerAdmissionWorkspaceAuthority(this.coreDb, admission, 'runtime.launch', true)
-      )
-        throw new Error('NanoHost Turn launch authority is no longer current.');
-      return;
-    }
-    const original = this.readNanoHost((owner) => readRc2SandboxParticipantLaunch(owner, command));
-    const workspace = original && readWorkspaceLifecycle(this.coreDb.sqlite, original.workspaceId);
-    const admission =
-      original && requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, original.attemptId);
+    const session = [...this.sessions.values()].find(
+      (candidate) =>
+        candidate.harnessInstanceId === command.harnessInstanceId &&
+        candidate.pendingHarnessOperation?.operationId === command.operationId &&
+        candidate.pendingHarnessOperation.operation === command.operation
+    );
+    if (!session || session.turnStopSettlement)
+      throw new Error('NanoHost carriage has no live original operation.');
+    const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+    const admission = requireSchedulerExecutionAttemptAdmissionContext(
+      this.coreDb,
+      attempt.attemptId
+    );
+    const { scope } = session.environmentPackage;
+    const generation = this.requireRc2ParticipantAdmission(session, true, command);
     if (
-      !original ||
-      !admission ||
-      admission.workspaceId !== original.workspaceId ||
-      responsibleUserIdForActor(admission.triggerActor) !== original.principalId ||
-      original.dbGeneration !== command.dbGeneration ||
-      workspace?.state !== 'active' ||
-      workspace.generation !== original.dbGeneration ||
+      attempt.phase !== 'open' ||
+      attempt.workspaceId !== scope.workspaceId ||
+      admission.turnId !== scope.turnId ||
+      (command.operation !== 'session.open' && command.body.turnId !== scope.turnId) ||
       !currentSchedulerAdmissionWorkspaceAuthority(this.coreDb, admission, 'runtime.launch', true)
     )
-      throw new Error('NanoHost launch authority is no longer current.');
+      throw new Error('NanoHost carriage authority is no longer current.');
+    if (command.operation === 'session.open') {
+      const original = this.readNanoHost((owner) =>
+        readRc2SandboxParticipantLaunch(owner, command)
+      );
+      if (
+        !original ||
+        original.attemptId !== attempt.attemptId ||
+        original.dbGeneration !== generation ||
+        original.dbGeneration !== command.dbGeneration ||
+        responsibleUserIdForActor(admission.triggerActor) !== original.principalId
+      )
+        throw new Error('NanoHost launch has no exact participant authority.');
+    } else if (command.operation === 'turn.start' && command.body.leaseId !== attempt.attemptId) {
+      throw new Error('NanoHost Turn launch has no exact admission.');
+    } else if (command.operation === 'turn.steer') {
+      const actor = session.pendingHarnessOperation?.steer?.control.carriageActor;
+      if (
+        !actor ||
+        !currentWorkspaceAuthority(
+          this.coreDb,
+          scope.workspaceId,
+          { kind: 'user', id: actor.userId },
+          'turn.run',
+          true,
+          actor
+        )
+      )
+        throw new Error('NanoHost steer authority is no longer current.');
+    }
+    assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
   }
 
   /** Rechecks NanoHost's rc2 participant limit at the actual native handoff. */
@@ -11316,11 +11412,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ...(idleCloseDrain ? { drain: idleCloseDrain } : {}),
     };
     const packageSnapshotId = session.environmentPackage.snapshotId;
-    if (!idleCloseDrain)
-      this.requireRc2SoleParticipantStop(
-        inspection.agentSessionId,
-        session.sharedHarness.sandbox.sandboxBindingRef
-      );
+    if (!idleCloseDrain) this.requireRc2SoleParticipantStop(session);
     const sandbox = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(`SELECT sandbox_runtime_id AS id,

@@ -22,7 +22,10 @@ import { OperationError } from '../operation-error.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
-import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
+import {
+  hasWholeStopLoginResident,
+  requireNanoHostLoginRemoval,
+} from '../runtime/nanohost-harness-records.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
@@ -1965,38 +1968,16 @@ export function applyWholeStopLoginRemoval(
     selected.generation === null
   )
     return;
-  const binding = peers.native
-    .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
-    JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-    JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-    JOIN sandbox_participants p ON p.agent_session_runtime_binding_id = b.agent_session_runtime_binding_id
-      AND p.harness_instance_id = h.harness_instance_id AND p.sandbox_incarnation = s.sandbox_runtime_id
-    WHERE b.agent_session_runtime_binding_id = ? AND h.harness_instance_id = ?
-      AND b.schema_version = 1 AND h.schema_version = 1 AND p.schema_version = 1
-      AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
-      AND s.sandbox_runtime_id = ? AND s.sandbox_binding_ref = ? AND s.origin_physical_epoch = ?
-      AND t.target_id = ? AND t.physical_epoch = s.origin_physical_epoch AND t.ready = 1
-      AND t.predecessor_fenced = 1 AND t.fresh_empty = 1
-      AND p.workspace_id = b.workspace_id AND p.thread_id = b.thread_id AND p.agent_session_id = b.agent_session_id
-      AND p.db_generation = ? AND p.sandbox_id = ? AND p.state = 'claimed'
-      AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings other
-        WHERE other.workspace_id = b.workspace_id AND other.thread_id = b.thread_id
-          AND other.agent_session_runtime_binding_id <> b.agent_session_runtime_binding_id)`)
-    .get(
-      input.bindingId,
-      input.harnessInstanceId,
-      db.workspaceId,
-      attempt.threadId,
-      attempt.agentSessionId,
-      receipt.incarnationId,
-      attempt.bindingRef,
-      receipt.originPhysicalEpoch,
-      input.targetId,
+  if (
+    !hasWholeStopLoginResident(
+      { sqlite: peers.native },
+      attempt,
       selected.generation,
-      receipt.sandboxId
-    );
-  if (!binding) return;
+      input,
+      receipt
+    )
+  )
+    return;
   const thread = readProduct(
     db.sqlite,
     { kind: 'workspace', workspaceId: db.workspaceId },
@@ -2007,7 +1988,8 @@ export function applyWholeStopLoginRemoval(
   const login = NativeThreadLoginSchema.safeParse(thread.record.login);
   if (!login.success || login.data.referenceId !== input.referenceId) return;
   const ms = Number(settled.endTimeUnixNano / 1_000_000n);
-  if (!Number.isSafeInteger(ms) || ms > Date.now() || ms <= 0) return;
+  // The authenticated journal committed this result clock. A reader's wall clock is not proof.
+  if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 8_640_000_000_000_000) return;
   const now = new Date(ms).toISOString();
   const left = login.data.lastLeftAt[input.referenceId];
   if (

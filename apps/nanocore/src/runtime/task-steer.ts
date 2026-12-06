@@ -258,6 +258,7 @@ export async function steerTask(
           store,
           { ...target, inputDigest: inputRef.digest },
           {
+            carriageActor: actor,
             recheck,
             complete,
             admit: async (source) => {

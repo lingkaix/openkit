@@ -1409,9 +1409,11 @@ describe('Policy reservation through the real two-host activation entry', () => 
       f.record.context.threadId
     )!;
     expect(afterRemove.revision).toBe(afterActivate.revision + 1);
+    // U2-G6-CLOCK preserves the proof kind and the original clock source for each departure.
     expect(afterRemove.record.login).toEqual({
       referenceId: null,
       lastLeftAt: { [f.record.referenceId]: closeAt },
+      lastDeparture: { clockSource: 'harness-result', completedAt: closeAt, kind: 'session.close' },
     });
     expect(readProduct(f.workspace.sqlite, owner, 'thread', siblingThread.id)).toEqual(
       siblingBefore

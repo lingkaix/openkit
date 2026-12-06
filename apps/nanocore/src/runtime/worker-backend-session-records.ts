@@ -1195,6 +1195,7 @@ export function readNanoHostOriginalPlacement(owner: WorkerBackendSessionDb, pla
   return {
     ...creator.originalPlacement,
     workspaceId: creator.workspaceId,
+    creatorBindingRef: creator.sandboxBindingRef,
     originalCreatorAttemptId: creator.attemptId,
     originalPlacementRef: placementRef,
   };
@@ -1227,6 +1228,29 @@ export function readNanoHostOriginalPlacementForSandbox(
   if (rows.length > 1) throw new BackendSessionRefusal('Original Sandbox placement is ambiguous.');
   return rows[0]
     ? readNanoHostOriginalPlacement(owner, `worker_backend_sessions:${rows[0].attempt_id}`)
+    : null;
+}
+
+/** Resolves a Turn's persisted placement to the creator of that exact physical incarnation. */
+export function readNanoHostPlacementForAttempt(
+  owner: WorkerBackendSessionDb,
+  attempt: WorkerBackendSessionRecord,
+  dbGeneration: number
+): ReturnType<typeof readNanoHostOriginalPlacement> {
+  let incarnationId: string;
+  try {
+    incarnationId = nanoHostIncarnationIdFromBackendSessionId(attempt.backendSessionId);
+  } catch {
+    return null;
+  }
+  const original = readNanoHostOriginalPlacementForSandbox(owner, {
+    workspaceId: attempt.workspaceId,
+    runtimeTargetId: attempt.runtimeTargetId,
+    originPhysicalEpoch: attempt.originPhysicalEpoch,
+    incarnationId,
+  });
+  return original?.dbGeneration === dbGeneration && original.deploymentId === attempt.deploymentId
+    ? original
     : null;
 }
 

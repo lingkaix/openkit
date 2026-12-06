@@ -4191,10 +4191,23 @@ it.each([
     ).toBeNull();
     release.resolve();
     const response = await polled;
-    expect(response.status).toBe(409);
-    expect(JSON.parse(response.body)).toMatchObject({ code: 'nanohost_transport_effect_rejected' });
-    expect(response.body).not.toContain(`"operation":"${operation}"`);
-    if (before) expect(readOwners()).toEqual(before);
+    expect(response).toEqual({ status: 204, body: '' });
+    expect(
+      onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare(
+            `SELECT 1 FROM harness_instance_records WHERE operation = ? AND operation_state = 'dispatched'`
+          )
+          .get(operation)
+      )
+    ).toBeUndefined();
+    expect((await f.poll()).status).toBe(204);
+    await vi.waitFor(
+      () => {
+        expect(f.turnExecutor.isTurnExecutionActive?.(admission.turnId)).toBe(false);
+      },
+      { timeout: 5_000 }
+    );
   } finally {
     release.resolve();
     await polled?.catch(() => undefined);

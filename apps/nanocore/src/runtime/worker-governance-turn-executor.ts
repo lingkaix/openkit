@@ -102,6 +102,7 @@ import {
   bindWorkspaceSqlite,
   type CoreDb,
   openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
@@ -266,6 +267,7 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   listWorkerBackendSessions,
+  readNanoHostPlacementForAttempt,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
   workerBackendLineageFromRuntimeImage,
@@ -3570,6 +3572,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         declarationId: string;
         receiptId: string;
         attemptId: string;
+        joinedAttemptId: string | undefined;
       }
     >();
     for (const receipt of listVaultInjectionReceipts(coreDb)) {
@@ -3620,23 +3623,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const live = attempts.find(
           ({ attempt }) => attempt.agentSessionId === receipt.agentSessionId
         );
-        const creator =
-          live?.attempt ??
-          listSchedulerExecutionAttemptsForTurn(coreDb, original.scope)
-            .filter(
-              (value) =>
-                value.backendId === this.executionBackend.id &&
-                value.agentSessionId === receipt.agentSessionId &&
-                value.inputRef === original.snapshotId
-            )
-            .at(-1);
-        if (!creator) throw new Error('Credential revocation has no exact placement lineage.');
+        const creators = listSchedulerExecutionAttemptsForTurn(coreDb, original.scope).filter(
+          (value) =>
+            value.backendId === this.executionBackend.id &&
+            value.agentSessionId === receipt.agentSessionId &&
+            value.inputRef === original.snapshotId &&
+            value.disposition === 'accepted'
+        );
+        const [creator] = creators;
+        if (creators.length !== 1 || !creator)
+          throw new Error('Credential revocation has no exact placement lineage.');
         if (!originalCloseouts.has(creator.attemptId))
           originalCloseouts.set(creator.attemptId, creator);
         bindingRevocations.set(plan.planId, {
           declarationId: declaration.id,
           receiptId: receipt.receiptId,
           attemptId: creator.attemptId,
+          joinedAttemptId: live?.attempt.attemptId,
         });
       } finally {
         db.sqlite.close();
@@ -3688,14 +3691,50 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const provedRemoval = requireNanoHostObservation(
         coreDb,
         (sqlite) => {
-          const placement = getWorkerBackendSession({ sqlite }, binding.attemptId);
-          if (!placement) return false;
+          const owner = { sqlite };
+          const exposure = getWorkerBackendSession(owner, binding.attemptId);
+          const attempt = requireSchedulerExecutionAttempt(coreDb, binding.attemptId);
+          if (
+            !exposure ||
+            exposure.workspaceId !== attempt.workspaceId ||
+            exposure.threadId !== attempt.threadId ||
+            exposure.turnId !== attempt.turnId ||
+            exposure.agentSessionId !== attempt.agentSessionId ||
+            exposure.packageSnapshotId !== attempt.inputRef ||
+            exposure.sandboxBindingRef !== attempt.bindingRef
+          )
+            throw new Error('Credential revocation has no exact original exposure placement.');
+          const workspace = readWorkspaceLifecycle(coreDb.sqlite, exposure.workspaceId);
+          if (workspace?.state !== 'active' || workspace.generation === null) return false;
+          const original = readNanoHostPlacementForAttempt(owner, exposure, workspace.generation);
+          if (!original) return false;
           const resident = sqlite
-            .prepare(
-              'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
-            )
-            .get(placement.sandboxBindingRef, placement.originPhysicalEpoch);
-          return !resident && this.hasConsumedGrantRemovalDelete(coreDb, placement);
+            .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+            .get(original.incarnationId);
+          if (resident) return false;
+          const joinedId = binding.joinedAttemptId ?? binding.attemptId;
+          const joined =
+            joinedId === binding.attemptId ? exposure : getWorkerBackendSession(owner, joinedId);
+          if (!joined) return false;
+          const joinedAttempt = requireSchedulerExecutionAttempt(coreDb, joinedId);
+          if (
+            joined.workspaceId !== exposure.workspaceId ||
+            joined.threadId !== joinedAttempt.threadId ||
+            joined.turnId !== joinedAttempt.turnId ||
+            joined.agentSessionId !== joinedAttempt.agentSessionId ||
+            joined.packageSnapshotId !== joinedAttempt.inputRef ||
+            joined.sandboxBindingRef !== joinedAttempt.bindingRef
+          )
+            return false;
+          const joinedOriginal = readNanoHostPlacementForAttempt(
+            owner,
+            joined,
+            workspace.generation
+          );
+          return (
+            joinedOriginal?.originalPlacementRef === original.originalPlacementRef &&
+            this.hasConsumedGrantRemovalDelete(coreDb, joined)
+          );
         },
         this.readNanoHostEnvironment
       );

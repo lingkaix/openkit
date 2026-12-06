@@ -3905,8 +3905,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           status: 'cancelled',
           stopReason: 'aborted',
         });
-        // The test owns the frozen product clock. Join native closeout, not a wall-clock race.
-        expect(await f.execution).toBeNull();
+        expect(await Promise.race([f.execution, delay(2000, 'completion-timeout')])).toBeNull();
         const terminal = f.store.getTurnById(f.turn.id);
         expect(terminal.status).toBe(status);
         expect(f.store.getTurnEvents(f.turn.id)).toEqual(

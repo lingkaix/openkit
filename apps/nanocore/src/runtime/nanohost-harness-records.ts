@@ -76,6 +76,7 @@ import {
 import {
   getWorkerBackendSession,
   readNanoHostOriginalPlacementForSandbox,
+  readNanoHostPlacementForAttempt,
   readNanoHostWorkerLease,
 } from './worker-backend-session-records.js';
 import { hashWorkerRouteToken } from './worker-control-gateway.js';
@@ -2119,7 +2120,36 @@ export function markNanoHostHarnessOperationUnknown(
   }
 }
 
-/** Projects operation-specific success without giving a Harness result product terminal authority. */
+/** Updates exact binding and slot projections after the caller proves removal. This is not a receipt owner. */
+export function removeNanoHostAgentSessionBindingProjection(
+  owner: NanoHostHarnessDb,
+  bindingId: string,
+  harnessId: string
+): void {
+  if (!owner.sqlite.inTransaction)
+    throw new Error('NanoHost binding removal requires its owner transaction.');
+  const removed = owner.sqlite
+    .prepare(
+      `DELETE FROM agent_session_runtime_bindings
+       WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?
+       RETURNING current_turn_id AS currentTurnId`
+    )
+    .get(bindingId, harnessId) as { currentTurnId: string | null } | undefined;
+  if (!removed) throw new Error('NanoHost AgentSession close binding is missing.');
+  // A failed Turn inspection can leave the binding holding its Turn slot until this close.
+  const releasedTurns = removed.currentTurnId === null ? 0 : 1;
+  const released = owner.sqlite
+    .prepare(
+      `UPDATE harness_instance_records
+       SET open_session_count = open_session_count - 1, active_turn_count = active_turn_count - ?
+       WHERE harness_instance_id = ? AND open_session_count > 0 AND active_turn_count >= ?`
+    )
+    .run(releasedTurns, harnessId, releasedTurns);
+  if (released.changes !== 1)
+    throw new Error('NanoHost AgentSession close capacity changed concurrently.');
+}
+
+/** Applies a successful authenticated operation to its Native projection. */
 function projectSuccessfulResult(
   owner: NanoHostHarnessDb,
   harness: HarnessRow,
@@ -2156,28 +2186,7 @@ function projectSuccessfulResult(
     .get(bindingId, harness.harness_instance_id);
   if (retainedBinding) readRetainedV1(retainedBinding, () => retainedBinding);
   if (harness.operation === 'session.close') {
-    const removed = owner.sqlite
-      .prepare(
-        `DELETE FROM agent_session_runtime_bindings
-         WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?
-         RETURNING current_turn_id AS currentTurnId`
-      )
-      .get(bindingId, harness.harness_instance_id) as { currentTurnId: string | null } | undefined;
-    if (!removed) {
-      throw new Error('NanoHost AgentSession close binding is missing.');
-    }
-    // A failed Turn inspection can leave the binding holding its Turn slot until this close.
-    const releasedTurns = removed.currentTurnId === null ? 0 : 1;
-    const released = owner.sqlite
-      .prepare(
-        `UPDATE harness_instance_records
-         SET open_session_count = open_session_count - 1, active_turn_count = active_turn_count - ?
-         WHERE harness_instance_id = ? AND open_session_count > 0 AND active_turn_count >= ?`
-      )
-      .run(releasedTurns, harness.harness_instance_id, releasedTurns);
-    if (released.changes !== 1) {
-      throw new Error('NanoHost AgentSession close capacity changed concurrently.');
-    }
+    removeNanoHostAgentSessionBindingProjection(owner, bindingId, harness.harness_instance_id);
     return;
   }
   // An interrupt proves cancellation only. The Turn keeps its occupancy and lineage until a
@@ -2980,13 +2989,73 @@ export function readNanoHostRecoveredHarnessClose(
   return { operationId, sequence, absence: true };
 }
 
+/** Proves the settling attempt, original resident, and retained Login binding under one Native read. */
+export function hasWholeStopLoginResident(
+  owner: NanoHostHarnessDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  dbGeneration: number,
+  input: { bindingId: string; harnessInstanceId: string; targetId: string },
+  receipt: { incarnationId: string; originPhysicalEpoch: string; sandboxId: string }
+): boolean {
+  const placement = getWorkerBackendSession(owner, attempt.attemptId);
+  if (
+    !placement ||
+    placement.workspaceId !== attempt.workspaceId ||
+    placement.threadId !== attempt.threadId ||
+    placement.turnId !== attempt.turnId ||
+    placement.agentSessionId !== attempt.agentSessionId ||
+    placement.packageSnapshotId !== attempt.inputRef ||
+    placement.sandboxBindingRef !== attempt.bindingRef ||
+    placement.runtimeTargetId !== input.targetId ||
+    placement.originPhysicalEpoch !== receipt.originPhysicalEpoch
+  )
+    return false;
+  const original = readNanoHostPlacementForAttempt(owner, placement, dbGeneration);
+  if (
+    !original ||
+    original.incarnationId !== receipt.incarnationId ||
+    original.sandboxId !== receipt.sandboxId
+  )
+    return false;
+  const binding = owner.sqlite
+    .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+    JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+    JOIN sandbox_participants p ON p.agent_session_runtime_binding_id = b.agent_session_runtime_binding_id
+      AND p.harness_instance_id = h.harness_instance_id AND p.sandbox_incarnation = s.sandbox_runtime_id
+    WHERE b.agent_session_runtime_binding_id = ? AND h.harness_instance_id = ?
+      AND b.schema_version = 1 AND h.schema_version = 1 AND p.schema_version = 1
+      AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
+      AND s.sandbox_runtime_id = ? AND s.sandbox_binding_ref = ? AND s.origin_physical_epoch = ?
+      AND s.runtime_target_id = ?
+      AND p.workspace_id = b.workspace_id AND p.thread_id = b.thread_id AND p.agent_session_id = b.agent_session_id
+      AND p.db_generation = ? AND p.sandbox_id = ? AND p.state = 'claimed'
+      AND p.original_placement_ref = ?
+      AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings other
+        WHERE other.workspace_id = b.workspace_id AND other.thread_id = b.thread_id
+          AND other.agent_session_runtime_binding_id <> b.agent_session_runtime_binding_id)`)
+    .get(
+      input.bindingId,
+      input.harnessInstanceId,
+      attempt.workspaceId,
+      attempt.threadId,
+      attempt.agentSessionId,
+      receipt.incarnationId,
+      original.creatorBindingRef,
+      receipt.originPhysicalEpoch,
+      input.targetId,
+      dbGeneration,
+      receipt.sandboxId,
+      original.originalPlacementRef
+    );
+  return binding !== undefined;
+}
+
 /**
  * Reads the original successful, consumed native removal effect for the private Thread owner.
- * Revocation is not a reason to retain an already removed native account; this is effect evidence,
- * never credential-use permission. A successor operation or an unknown receipt refuses.
- * The caller supplies the original close callback's Core ACK clock, never a later row-read clock.
- * A changed generic Harness updated_at refuses rather than extending the departure timestamp.
- * @returns That exact original Core close-ACK timestamp.
+ * Revocation does not invalidate removal evidence; this check never supplies use permission.
+ * The caller supplies the original Core close-ACK clock, not a later read clock.
+ * A successor operation, uncertain receipt, or changed Harness update clock refuses.
  */
 export function requireNanoHostLoginRemoval(
   coreDb: CoreDb,

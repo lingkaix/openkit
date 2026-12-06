@@ -70,10 +70,22 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
-import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
+import {
+  createNativeCommandTurn,
+  createNativeTaskAdmissionFixture,
+} from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  createTestWorkspaceDb,
+  setTestBackendSessionTurn,
+} from '../test-support/store.js';
+import {
+  countAgentSessionRuntimeBindings,
+  readSandboxParticipantObservation,
+} from '../test-support/u2-participant-observations.js';
 import {
   createVaultGrant,
   getVaultGrant,
@@ -101,7 +113,10 @@ import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.j
 import { startProductTurn } from './product-turn-start.js';
 import * as dispatch from './scheduler-dispatch-loop.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
-import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
+import {
+  type WorkerGovernanceBackend,
+  WorkerGovernanceCapacityUnavailableError,
+} from './worker-governance-backend.js';
 import { getWorkerStorageBindingForSandbox } from './worker-storage-bindings.js';
 import { runWorkerTurnLoop } from './worker-turn-loop.js';
 
@@ -388,7 +403,9 @@ async function start(
   runtimeOptions: Pick<
     NonNullable<Parameters<typeof createNativeTaskAdmissionFixture>[2]>,
     'readRuntimeConfig' | 'policyInterception'
-  > = {}
+  > & {
+    beforeStart?: (native: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>>) => void;
+  } = {}
 ) {
   const effects: NanoHostSessionEffectRequest[] = [];
   let crossedFault = false;
@@ -444,6 +461,7 @@ async function start(
     await admitted?.cleanup();
     await native.restore();
   });
+  runtimeOptions.beforeStart?.(native);
   if (f.helper) {
     admitted = await native.admitTurn(f.entry, {
       attemptId: f.attemptId,
@@ -1284,6 +1302,162 @@ describe('credential carrier slice 1: Core acceptance', () => {
     }
   );
 
+  it('allows the genuine creator to stop an unopened incarnation with no charged claim', async () => {
+    const f = await fixture();
+    const proved = Promise.withResolvers<void>();
+    void proved.promise.catch(() => undefined);
+    const started = await start(f, undefined, {
+      beforeStart(native) {
+        const backend = native.executor.executionBackend;
+        if (!backend || !('prepareLaunch' in backend))
+          throw new Error('Native preparation is unavailable.');
+        const prepare = vi.spyOn(backend as WorkerGovernanceBackend, 'prepareLaunch');
+        cleanup.push(async () => {
+          prepare.mockRestore();
+        });
+        void native.executionFor(f.turn.id).execution.catch(() => undefined);
+        prepare.mockImplementationOnce(async () => {
+          try {
+            const anchor = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, f.attemptId)
+            )!;
+            expect(anchor.originalPlacement).toBeDefined();
+            expect(countAgentSessionRuntimeBindings(f.coreDb)).toBe(0);
+            expect(readSandboxParticipantObservation(f.coreDb).rows).toEqual([]);
+            await native.runtime.cleanupBackendSession({
+              backendKind: 'openshell',
+              backendSessionId: anchor.backendSessionId,
+              agentSessionId: anchor.agentSessionId,
+              deploymentId: anchor.deploymentId,
+              packageSnapshotId: anchor.packageSnapshotId,
+              runtimeTargetId: anchor.runtimeTargetId,
+              stagingDirectoryRef: anchor.stagingDirectoryRef,
+              transientProviderInstanceId: anchor.transientProviderInstanceId,
+            });
+            expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([
+              expect.objectContaining({ input: expect.objectContaining({ leaseId: f.attemptId }) }),
+            ]);
+            proved.resolve();
+          } catch (error) {
+            proved.reject(error);
+            throw error;
+          }
+          throw new Error('Fixture ends after proving cleanup before the first native open.');
+        });
+      },
+    });
+    await Promise.race([proved.promise, started.execution]);
+    await started.execution.catch(() => undefined);
+  }, 60_000);
+
+  it('does not use a later Turn Stop for a credential with contradictory original placement', async () => {
+    const f = await fixture();
+    const { native, execution, ready } = await start(f);
+    await ready;
+    await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
+    native.executionFor(f.turn.id).completion.resolve();
+    await execution;
+    expect(f.store.getTurnById(f.turn.id).status).toBe('completed');
+    expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(0);
+    const requestId = randomUUID();
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const { turn } = await createNativeCommandTurn(
+      f.store,
+      { requestId, agentId: f.agentSetup.manifest.id },
+      workspaceId,
+      f.turn.threadId,
+      'Read the original file credential',
+      f.turn.triggerActor!,
+      null,
+      { agentId: f.agentSetup.manifest.id, executorKind: 'worker' }
+    );
+    const entry = await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${turn.id}`,
+      requestId,
+      requestedAgentId: f.agentSetup.manifest.id,
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      text: 'Read the original file credential',
+      triggerActor: turn.triggerActor,
+    });
+    const attemptId = testEntityId('attempt', randomUUID());
+    const bindingRef = `binding:${randomUUID()}`;
+    recordTestExecutionAttempt(f.coreDb, {
+      entry,
+      attemptId,
+      agentSessionId: f.agentSessionId,
+      inputRef: `aepsnap_${turn.id}_${f.agentSessionId}`,
+      bindingRef,
+      sessionCompatibilityKey: 'synthetic-static-file',
+    });
+    const successor = native.executionFor(turn.id);
+    const running = native.executor.startTurn(
+      f.store,
+      turn.id,
+      'Read the original file credential',
+      {
+        agentSetup: f.agentSetup,
+        agentSessionId: f.agentSessionId,
+        attemptId,
+        sandboxBindingRef: bindingRef,
+        triggerActor: turn.triggerActor,
+        requestId,
+        workspaceRoots: [],
+      }
+    );
+    void running.catch(() => undefined);
+    try {
+      await Promise.race([successor.launched.promise, running]);
+      await native.waitForStartup(turn.id);
+      const placement = (id: string) =>
+        readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, id))!;
+      const original = placement(f.attemptId);
+      expect(original.originalPlacement).toBeDefined();
+      expect(placement(attemptId).backendSessionId.slice(0, -17)).toBe(
+        original.backendSessionId.slice(0, -17)
+      );
+      expect(placement(attemptId).sandboxBindingRef).not.toBe(original.sandboxBindingRef);
+      // Break only the exposure's retained Turn join. Preserve its original reservation and the new Turn.
+      await setTestBackendSessionTurn(
+        f.coreDb,
+        f.attemptId,
+        testEntityId('tu', 'foreign-exposure-turn')
+      );
+      await revokeVaultGrant(f.coreDb, { grantId: f.grantId });
+      const removing = closeRevokedCredentialBindings(
+        {
+          coreDb: f.coreDb,
+          store: f.store,
+          turnExecutor: native.executor,
+        },
+        { grantId: f.grantId }
+      );
+      await expect(removing).rejects.toMatchObject({ code: 'recovery_required' });
+      await running.catch(() => undefined);
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([
+        expect.objectContaining({ input: expect.objectContaining({ leaseId: attemptId }) }),
+      ]);
+      expect(
+        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          getWorkerStorageBindingForSandbox(
+            { sqlite },
+            { sandboxBindingRef: original.sandboxBindingRef }
+          )
+        )
+      ).toBeNull();
+      expect(
+        receipts
+          .listVaultInjectionReceipts(f.coreDb)
+          .map(({ revocationStatus }) => revocationStatus)
+      ).toEqual(['stale-session']);
+    } finally {
+      successor.completion.resolve();
+      await running.catch(() => undefined);
+    }
+  }, 60_000);
+
   it.each([false, true])(
     'revocation closes the binding and fences an unproved removal (removal fails: %s)',
     async (fails) => {
@@ -1338,7 +1512,8 @@ describe('credential carrier slice 1: Core acceptance', () => {
       // An unproved rc2 Stop keeps the original close unresolved. The revoked Session
       // must be stale and cannot regain route authority in either case.
       const retired = f.store.getAgentSession(f.agentSessionId);
-      if (!fails) expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
+      if (fails) expect(retired.status).toBe('busy');
+      else expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
       expect(retired.stale).toBe(true);
       expect(
         receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)
@@ -1381,6 +1556,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
       const storage = readStorage();
       const priorAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
       if (fails) {
+        expect(priorAttempt).toMatchObject({ phase: 'closing', fenceRef: null });
         expect(sandboxes).toHaveLength(1);
         expect(sandboxes[0]!.state).toMatchObject({
           lifecycleState: 'failed',
