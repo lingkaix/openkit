@@ -1,22 +1,20 @@
 // openkit-test-platform: posix
 /**
- * Custody re-cut witnesses W1-W3 and W5a (rc2 card sections 1 and 4, Astra card check edits 1, 2, 4
+ * Custody re-cut witnesses W1-W3 and W5 (rc2 card sections 1 and 4, Astra card check edits 1, 2, 4
  * and 6, supervisor ruling on native egress). A sequential successor B on the same Thread takes
  * over the warm NanoHost Sandbox that A used, with changed Core/Gateway permission, MCP
  * configuration and mediated credential. OpenShell native egress is create-time physical envelope:
- * it never changes on a warm switch, and a change to it recycles the Sandbox. W5a (card INV-06,
- * build step 2) refuses A's member close acknowledgement and requires immediate Draining with no
- * turnover. A timed-out close is not witnessed here: Core arms its 300-second result timer before
- * the peer sees the close, and this fixture does not reach that close under a fake clock. These
- * witnesses drive real native admission through the existing native task fixture; only placement
- * effects are modeled.
+ * it never changes on a warm switch, and a change to it recycles the Sandbox. W5 (card INV-06,
+ * build step 2) refuses (W5a) or times out (W5b) A's member close acknowledgement and requires
+ * immediate Draining with no turnover. These witnesses drive real native admission through the
+ * existing native task fixture; only placement effects are modeled.
  */
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
@@ -56,6 +54,7 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { commandInputHash } from './idempotent-command.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
+import { NANO_HOST_HARNESS_RESULT_BUDGET_MS } from './nanohost-harness-records.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 
@@ -318,6 +317,32 @@ async function createWarmSwitchFixture(label: string) {
   };
 }
 
+/** Shortest recorded long-timer delay; it exceeds every wait this fixture completes in real time. */
+const LONG_TIMER_MS = 10_000;
+
+/**
+ * INV-06: after A's failed member close the warm incarnation drains at once, and A's claim stays
+ * charged on it with no writer handback or successor participant. Physical Stop then follows the
+ * existing drain path; its timing is not the subject.
+ */
+function expectDrainedWithoutTurnover(
+  fixture: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
+  a: { readonly agentSessionId: string; readonly entry: { readonly turnId: string } },
+  incarnation: string
+) {
+  expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('draining');
+  expect(fixture.participant(a.agentSessionId)).toMatchObject({
+    sandbox_incarnation: incarnation,
+    state: 'closing',
+  });
+  expect(
+    readSandboxParticipantObservation(fixture.coreDb)
+      .rows.filter((row) => row.sandbox_incarnation === incarnation)
+      .map((row) => row.agent_session_id)
+  ).toEqual([a.agentSessionId]);
+  expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
+}
+
 /** Reads what the shared route-token gate serves, or the refusal it raises. */
 function serve(
   fixture: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
@@ -440,21 +465,82 @@ describe('custody warm participant switch witnesses', () => {
 
       // B's request is a truthful refused request; it never joins the incarnation A's close left open.
       await expect(fixture.admit('b', B)).rejects.toThrow();
-      // INV-06: the warm incarnation drains at once, and A's claim stays charged on it with no writer
-      // handback. Physical Stop then follows the existing drain path; its timing is not the subject.
-      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('draining');
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
-        sandbox_incarnation: incarnation,
-        state: 'closing',
-      });
-      expect(
-        readSandboxParticipantObservation(fixture.coreDb)
-          .rows.filter((row) => row.sandbox_incarnation === incarnation)
-          .map((row) => row.agent_session_id)
-      ).toEqual([a.agentSessionId]);
-      expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
+      expectDrainedWithoutTurnover(fixture, a, incarnation);
     } finally {
       fixture.native.peerFaults.closeRefusal = undefined;
+      await fixture.dispose();
+    }
+  }, 60_000);
+
+  it('W5b a timed-out member close drains the warm incarnation at once and admits no successor on it', async () => {
+    const fixture = await createWarmSwitchFixture('w5b');
+    const closeHeld = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    // Core arms its close result budget before the peer sees the close, and a global fake clock
+    // stops this fixture's admission before that close. So every real timer is kept, and each long
+    // timer armed after B's request is also recorded. Expiry fires those due within the budget, in
+    // delay order, as elapsed time does; the wall clock does not move.
+    const armed: Array<{ readonly delay: number; readonly expire: () => void }> = [];
+    let recording = false;
+    const realSetTimeout = globalThis.setTimeout;
+    const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      callback: (...values: unknown[]) => void,
+      delay?: number,
+      ...values: unknown[]
+    ) => {
+      const handle = realSetTimeout(callback, delay, ...values);
+      if (
+        recording &&
+        delay !== undefined &&
+        delay >= LONG_TIMER_MS &&
+        delay <= NANO_HOST_HARNESS_RESULT_BUDGET_MS
+      )
+        armed.push({
+          delay,
+          expire: () => {
+            clearTimeout(handle);
+            callback(...values);
+          },
+        });
+      return handle;
+    }) as typeof setTimeout);
+    let peer: { mockRestore(): void } | undefined;
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const runtime = fixture.native.runtime;
+      const accept = runtime.acceptNanoHostHarnessCommand.bind(runtime);
+      peer = vi
+        .spyOn(runtime, 'acceptNanoHostHarnessCommand')
+        .mockImplementation(async (command, signal) => {
+          if (
+            command.operation === 'session.close' &&
+            command.body.agentSessionId === a.agentSessionId
+          ) {
+            closeHeld.resolve();
+            await releaseClose.promise;
+          }
+          return accept(command, signal);
+        });
+
+      recording = true;
+      const b = fixture.admit('b', B);
+      void b.catch(() => undefined);
+      // The peer holds A's actual close command, so no acknowledgement reaches Core.
+      await closeHeld.promise;
+      recording = false;
+      expect(
+        armed.some((timer) => timer.delay > NANO_HOST_HARNESS_RESULT_BUDGET_MS - LONG_TIMER_MS)
+      ).toBe(true);
+      for (const timer of armed.sort((left, right) => left.delay - right.delay)) timer.expire();
+
+      await expect(b).rejects.toThrow();
+      expectDrainedWithoutTurnover(fixture, a, incarnation);
+    } finally {
+      releaseClose.resolve();
+      timers.mockRestore();
+      peer?.mockRestore();
       await fixture.dispose();
     }
   }, 60_000);
