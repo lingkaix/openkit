@@ -84,6 +84,7 @@ import { confirmContextDefaultsForApp } from '../test-support/context-defaults.j
 import {
   createDemoStore,
   createDemoWorkspaceForUser,
+  DEMO_WORKSPACE_ID,
   retainSharedAssistantTurn,
   seedDemoWorkspace,
   seedRetainedPersonalWorkspace,
@@ -109,6 +110,7 @@ import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createS5LiveCoreFixture } from '../test-support/native-task-admission.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
@@ -116,7 +118,6 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
-import { createS5LiveCoreFixture } from '../test-support/s5-closeout-fixture.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -6279,7 +6280,24 @@ describe('scheduler restart recovery', () => {
       const cleanups: Array<() => Promise<void>> = [];
       const live = await createS5LiveCoreFixture(
         (cleanup) => cleanups.push(cleanup),
-        'retained-exact-result'
+        'retained-exact-result',
+        {
+          registerMembership: (coreDb) =>
+            recordWorkspaceOwnerMembership({
+              coreDb,
+              ownerUserId: LOCAL_USER_ID,
+              workspaceId: DEMO_WORKSPACE_ID,
+            }),
+          providerRegistry: new ProviderRegistry([
+            {
+              defaultModel: 'openai/gpt-5.2',
+              displayName: 'S5 witness inference provider',
+              id: 'agent-openrouter',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        }
       );
       const coreDb = live.coreDb;
       let restoreFault: { mockRestore(): void } | undefined;

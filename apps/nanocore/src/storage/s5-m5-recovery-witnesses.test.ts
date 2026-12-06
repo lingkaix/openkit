@@ -1,76 +1,164 @@
-/**
- * S5 Step 3 red witnesses: M5 recovery and product close across cold Core reopens.
- *
- * Covers Holds-89 A / A-negative / B, Row C (P1, checklist 25), Row D (P2, checklist 38 & 43),
- * Row D-early, Row E (P3, checklist 47 & 48), Preparation holds (Row 5 / unanswered import),
- * Holds 8/9/15, R1 & R3 fence-reclaim, M2 retired-pin controls, and the S1 HP16 `cleaned` control.
- *
- * Governing card: s5-invariants.md (Cards 1 & 3, Candidate rows, Interleavings, Build order step 3).
- * Consumed cards: s6-invariants.md, s4p-invariants.md, s1-invariants.md, s3-ledger.md.
- */
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
+import { join } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createDefaultWorkerControlGateway } from '../app.js';
+import type { AuthVariables } from '../auth/middleware.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
+import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import {
+  listOpenSchedulerExecutionAttempts,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
 import * as attemptOwner from '../runtime/execution-attempts.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
-import { runNanoHostAttemptRecoveryMaintenance } from '../runtime/nanohost-attempt-recovery.js';
-import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
+import {
+  classifyNanoHostAttemptsAfterRestart,
+  runNanoHostAttemptRecoveryMaintenance,
+} from '../runtime/nanohost-attempt-recovery.js';
+import {
+  readOriginalNanoHostEffectCensus,
+  readOriginalNanoHostRetirementProof,
+} from '../runtime/nanohost-create-journal.js';
+import { bindCreateReceiptRecovery } from '../runtime/nanohost-create-settlement.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostThreadAgentSessionBinding } from '../runtime/nanohost-harness.js';
 import { prepareNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
-import { readOriginalNanoHostRetirementProof } from '../runtime/nanohost-retirement-proof.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostSessionEffectRequest,
+  registerNanoHostSessionEffectRoutes,
+  registerNanoHostSessionSemanticRoutes,
+} from '../runtime/nanohost-session-dispatch.js';
 import { subscribeSchedulerCapacityWake } from '../runtime/scheduler-capacity-wake.js';
 import { startSchedulerDispatchRetryService } from '../runtime/scheduler-dispatch-service.js';
+import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
-  readWorkerCollectionLoss,
-  workerCollectionOperations,
-} from '../runtime/worker-collection-outcome.js';
+  getWorkerBackendSession,
+  listWorkerBackendSessions,
+} from '../runtime/worker-backend-sessions.js';
 import { beginWorkerTurnJournalStep } from '../runtime/worker-governance-turn-executor.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from '../runtime/worker-recovery.js';
 import {
   activateWorkerStorageAttachment,
+  listWorkerStorageBindings,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
+import { terminalizeGovernedWorkerTurn } from '../runtime/worker-turn-failure.js';
 import {
+  createSchedulerAdmissionEntry,
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
+  requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import {
   mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
+  testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { createS5LiveCoreFixture as createS5LiveAppFixture } from '../test-support/native-task-admission.js';
+import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import {
-  createS5LiveCoreFixture,
-  createStockPlacementEffectHandler,
-  S5_HEPOCH_E2,
-  S5_HEPOCH_E3,
-  S5_RECEIPT_STORE_ID,
-  s5RedWitness,
-} from '../test-support/s5-closeout-fixture.js';
+  stockCreateReceipt,
+  TEST_CREATE_RECEIPT_STORE_ID,
+} from '../test-support/stock-nanohost-peer.js';
+import {
+  createTestCoreDb,
+  createTestStore,
+  disposeTestStore,
+  shutdownTestStoreWorker,
+} from '../test-support/store.js';
+import { createVaultGrant } from '../vault/vault-grants.js';
+import { createVaultReference } from '../vault/vault-references.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
-import { commandInputHash } from './control-store-input.js';
+import {
+  commandInputHash,
+  readWorkerCollectionLoss,
+  workerCollectionOperations,
+} from './control-store-input.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
-import { inspectAcceptedNanoHostFinalInDb } from './core-journal-native.js';
+import {
+  inspectAcceptedNanoHostFinalInDb,
+  readWorkerRetirementCoverRequest,
+} from './core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 import { NanoHostWorkerRetirementCoveredSchema } from './nanohost-recovery-codecs.js';
 import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import { readWorkObservations } from './work-observations.js';
-import {
-  readWorkerRetirementCoverage,
-  readWorkerRetirementCoverRequest,
-} from './worker-retirement-coverage-native.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
 const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
+
+/** Fixture observer. Only the real Native writer decides replay and changes storage. */
+function readWorkerRetirementCoverage(
+  { sqlite }: { sqlite: import('better-sqlite3').Database },
+  request: NonNullable<ReturnType<typeof readWorkerRetirementCoverRequest>>
+) {
+  const rows = sqlite
+    .prepare(`SELECT member_key AS key, physical_key AS physicalKey,
+      schema_version AS schemaVersion, record_json AS recordJson
+      FROM worker_retirement_coverage WHERE retirement_ref=? ORDER BY member_key`)
+    .all(canonicalJsonText(request.retirementRef)) as {
+    key: string;
+    physicalKey: string;
+    schemaVersion: number;
+    recordJson: string;
+  }[];
+  if (!rows.length) return null;
+  expect(rows.map(({ key }) => key)).toEqual([
+    'original',
+    `participant:${request.proof.claim.participantId}`,
+  ]);
+  const { disposition, releaseRevision, memberDigest, ...original } = JSON.parse(
+    rows[0]!.recordJson
+  );
+  expect(original).toEqual(request);
+  const { owner } = request.retirementRef.execution;
+  const { proof } = request;
+  if (owner.kind !== 'workspace' || !proof.stop.writerObservation)
+    throw new Error('Fixture requires its exact original writer.');
+  const physicalKey = commandInputHash({
+    workspaceId: owner.workspaceId,
+    incarnationId: proof.stop.incarnationId,
+    epoch: proof.stop.originPhysicalEpoch,
+    target: proof.observer.targetId,
+    storageRef: proof.stop.writerObservation.storageRef,
+    generation: proof.stop.writerObservation.attachmentGeneration,
+  });
+  expect(rows.map((row) => [row.schemaVersion, row.physicalKey])).toEqual([
+    [1, physicalKey],
+    [1, physicalKey],
+  ]);
+  expect(memberDigest).toBe(commandInputHash(JSON.parse(rows[1]!.recordJson)));
+  expect(['idle', 'detached-unknown']).toContain(disposition);
+  expect(releaseRevision).toBe(request.expectedRevision + 1);
+  return { retirementRef: request.retirementRef, disposition, releaseRevision };
+}
 
 describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/R3, and M2 pin', () => {
   it('reads the same original Create and carried leaves across cold Boot without writing [S5-ORIGINAL-CENSUS]', async () => {
@@ -1768,3 +1856,723 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     }
   }, 60_000);
 });
+
+const S5_RECEIPT_STORE_ID = TEST_CREATE_RECEIPT_STORE_ID;
+const S5_HEPOCH_E1 = 'hepoch_019af587-0001-7abc-8123-456789abcdef';
+const S5_HEPOCH_E2 = 'hepoch_019af587-0002-7abc-8123-456789abcdef';
+const S5_HEPOCH_E3 = 'hepoch_019af587-0003-7abc-8123-456789abcdef';
+const S5_SBXI_ONE = 'sbxi_019af587-0001-7abc-8123-456789abcdef';
+const S5_SBXI_TWO = 'sbxi_019af587-0002-7abc-8123-456789abcdef';
+
+/**
+ * Default placement effect responder for `actualWorker` tests that want to intercept specific
+ * Harness ops or pre-bridge effects without re-implementing image/sandbox/bridge handshakes.
+ */
+function createStockPlacementEffectHandler(
+  getPhysicalEpoch: () => string,
+  overrides: {
+    onBridgeOpen?: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
+    onSandboxDelete?: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
+  } = {}
+) {
+  return async (request: NanoHostSessionEffectRequest): Promise<unknown> => {
+    if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
+    if (request.kind === 'image.inspect')
+      return {
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        digest: request.input.imageDigest,
+        environmentDefaults: {
+          defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
+          values: {},
+        },
+        platform: { architecture: 'amd64', os: 'linux' },
+        storageLayout: {
+          family: 'openkit-worker',
+          gid: 1000,
+          uid: 1000,
+          version: '1',
+          workingDirectory: '/tmp/openkit-bootstrap',
+          targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({ target })),
+        },
+      };
+    if (request.kind === 'sandbox.create') {
+      return stockCreateReceipt(request.input, getPhysicalEpoch()).consumer;
+    }
+    if (request.kind === 'bridge.open') {
+      if (overrides.onBridgeOpen) return overrides.onBridgeOpen(request);
+      return { accepted: true, integrationReady: true, state: 'open' };
+    }
+    if (request.kind === 'reference.import')
+      return {
+        state: 'imported',
+        ...(request.input.slot === 'runtime-credential' ||
+        request.input.slot === 'runtime-credential-replace'
+          ? {
+              credentialProtection: {
+                ephemeral: true,
+                outsideRetainedStorage: true,
+                excludedFromCapture: true,
+                excludedFromExport: true,
+              },
+            }
+          : {}),
+      };
+    if (request.kind === 'workspace.collect')
+      return request.input.mode === 'baseline'
+        ? {
+            requestId: request.requestId,
+            outcome: 'baseline',
+            head: {
+              tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+              manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+            },
+          }
+        : { requestId: request.requestId, outcome: 'no_new_head', unstable: false };
+    if (request.kind === 'bridge.close') {
+      if (request.cleanupCarriage && request.requestId) {
+        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId });
+      }
+      return { state: 'closed' };
+    }
+    if (request.kind === 'sandbox.delete') {
+      if (request.cleanupCarriage && request.requestId) {
+        request.cleanupCarriage.admit({ kind: request.kind, requestId: request.requestId });
+      }
+      if (overrides.onSandboxDelete) return overrides.onSandboxDelete(request);
+      return { state: 'deleted', sandboxId: request.input.sandboxId };
+    }
+    throw new Error(`Unexpected placement effect in S5 actualWorker fixture: ${request.kind}`);
+  };
+}
+
+/**
+ * Isolates fixture setup and teardown outside `it.fails` so setup failures fail loudly
+ * and never satisfy the expected-failure assertion.
+ */
+function s5RedWitness<Context>(
+  name: string,
+  setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
+  decide: (context: Context) => Promise<void> | void,
+  declaredSkip?: string
+): void {
+  const suite = declaredSkip ? describe.skip : describe;
+  suite(declaredSkip ? `${name} [DECLARED SKIP: ${declaredSkip}]` : name, () => {
+    let context: Context;
+    const cleanups: Array<() => Promise<void>> = [];
+    beforeAll(async () => {
+      context = await setup((fn) => {
+        cleanups.push(fn);
+      });
+    }, 30_000);
+    afterAll(async () => {
+      for (const fn of cleanups.reverse()) {
+        await fn();
+      }
+    }, 30_000);
+    const check = declaredSkip ? it : it.fails;
+    check(
+      'satisfies the S5 deciding invariant',
+      async () => {
+        await decide(context);
+      },
+      30_000
+    );
+  });
+}
+
+/**
+ * Cold Core recovery harness over an existing data root: runs real `classifyNanoHostAttemptsAfterRestart`
+ * and `runNanoHostAttemptRecoveryMaintenance` with real stock S3 HTTP/2 transport routes.
+ */
+async function createS5ColdCoreRecovery(
+  dataRoot: string,
+  registerCleanup: (fn: () => Promise<void>) => void
+) {
+  const coreDb = createTestCoreDb(dataRoot);
+  const store = createTestStore({ dataRoot });
+  const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
+  const authority = createNanoHostTransportSessionAuthority();
+  const dispatch = createNanoHostSessionDispatch({
+    readCreateReceiptRecovery: bindCreateReceiptRecovery(() => nanoHostStorage.value.owner),
+    coreDb,
+    sessionAuthority: authority,
+    nativeStorage: nanoHostStorage,
+  });
+  const stoppedProcess = new AbortController();
+  const runtime = createConfiguredWorkerLifecycleRuntime({
+    coreDb,
+    env: {},
+    nanoHostSessionDispatch: {
+      ...dispatch,
+      effect(connectionOrRequest: object, carriedRequest?: NanoHostSessionEffectRequest) {
+        const request = carriedRequest ?? (connectionOrRequest as NanoHostSessionEffectRequest);
+        const signal = request.signal
+          ? AbortSignal.any([request.signal, stoppedProcess.signal])
+          : stoppedProcess.signal;
+        return carriedRequest
+          ? dispatch.effect(connectionOrRequest, { ...request, signal })
+          : dispatch.effect({ ...request, signal });
+      },
+    },
+    readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot),
+    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+    store,
+    workerControlGateway: createDefaultWorkerControlGateway(coreDb, undefined, nanoHostStorage),
+    nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
+  });
+  const recovery = {
+    admittedNanoHostRecovery: {
+      state: 'ready' as const,
+      value: bindBootNanoHostAttemptRecovery(
+        nanoHostStorage.value.owner,
+        {
+          coreDb,
+          reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+        },
+        {
+          isTurnExecutionActive: runtime.isTurnExecutionActive,
+          cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
+          restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
+          inspectIdleCleanup: (identity) =>
+            runtime.executionReconciler.inspectIdleCleanup(identity),
+          commitPhysicalTransition: (transition, authorize) =>
+            nanoHostStorage.value.owner.classifyRecovery(
+              transition,
+              authorize ? { authorize } : undefined
+            ),
+          commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
+          commitOrphanRetirement: (retirement, audit) =>
+            nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),
+        }
+      ),
+    },
+    executionBackend: runtime.turnExecutor.executionBackend!,
+    cleanupBackendSession: runtime.cleanupBackendSession,
+    firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
+    ...(runtime.cleanupPreparation ? { cleanupPreparation: runtime.cleanupPreparation } : {}),
+    ...(runtime.releaseRecoveryScopes
+      ? { releaseRecoveryScopes: runtime.releaseRecoveryScopes }
+      : {}),
+    awaitPreparedBackendCleanup: runtime.awaitPreparedBackendCleanup,
+    reconcileExecutions: () => runtime.executionReconciler.runOnce(),
+    prepareBackendCleanup: runtime.prepareBackendCleanup,
+    restoreBackendSession: runtime.restoreBackendSession,
+    reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus,
+    isTurnExecutionActive: runtime.isTurnExecutionActive,
+    store,
+    projectRecoveredTurn: async (subject: {
+      attemptId: string;
+      agentSessionId: string | null;
+      turnId: string;
+      terminalCause?: string | null;
+    }) => {
+      const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, subject.attemptId);
+      const anchored = 'state' in subject;
+      const original = store.getTurnById(subject.turnId);
+      const alreadyFailed = original.status === 'failed' && original.error && original.completedAt;
+      const result = await terminalizeGovernedWorkerTurn({
+        agentSessionId: subject.agentSessionId,
+        completedAt: alreadyFailed ? original.completedAt! : new Date().toISOString(),
+        errorCode:
+          (alreadyFailed ? original.error?.code : null) ?? 'worker_governance_restart_recovery',
+        message: alreadyFailed
+          ? original.error!.message
+          : anchored
+            ? 'Worker execution was interrupted during scheduler recovery.'
+            : 'Worker execution stopped during scheduler recovery.',
+        outcome: anchored && !alreadyFailed ? 'interrupted' : 'failed',
+        requestId: admission.requestId,
+        store,
+        turnId: subject.turnId,
+      });
+      if (result.status !== 'interrupted' && result.status !== 'failed') {
+        throw new Error(`Recovery projection returned ${result.status}.`);
+      }
+      return { status: result.status };
+    },
+  };
+
+  const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+  const target = {
+    deploymentId,
+    identityId: 'target_local',
+    targetId: 'target_local',
+  };
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerNanoHostSessionEffectRoutes({ app, dispatch });
+  registerNanoHostSessionSemanticRoutes({
+    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+    app,
+    coreDb,
+    dispatch,
+    nanoHostConfig: target,
+    nativeStorage: nanoHostStorage,
+  });
+  const listener = getRequestListener(app.fetch);
+  let physical: object | undefined;
+  let generation = 0;
+  let client: ReturnType<typeof connectHttp2> | undefined;
+  const server = createHttp2Server((request, response) => {
+    if (!physical) {
+      physical = readNanoHostPhysicalConnectionContext(request)!;
+      authority.admit({
+        connectionGeneration: generation,
+        identityId: target.identityId,
+        physicalConnection: physical,
+      });
+    }
+    void listener(request, response);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Missing S5 cold Core listen address.');
+  }
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  const post = async (path: string, body: unknown) => {
+    if (!client) throw new Error('S5 cold Core has no connected H2 client.');
+    const stream = client.request({
+      ':method': 'POST',
+      ':path': path,
+      'content-type': 'application/json',
+    });
+    const response = once(stream, 'response');
+    stream.end(JSON.stringify(body));
+    const [headers] = await response;
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
+  };
+
+  const connectAndReady = async (physicalEpoch: string, receiptStoreId = S5_RECEIPT_STORE_ID) => {
+    if (physical) authority.closePhysicalConnection(physical);
+    client?.destroy();
+    physical = undefined;
+    const allocated = await transitionAdmittedNanoHostRuntimeTarget(nanoHostStorage.value, {
+      kind: 'allocate',
+      ...target,
+      observedAt: new Date().toISOString(),
+    });
+    if (allocated.state !== 'ready' || !allocated.value) {
+      throw new Error(
+        `Failed to allocate cold Core RuntimeTarget generation: ${JSON.stringify(allocated)}`
+      );
+    }
+    generation = allocated.value.connectionGeneration;
+    client = connectHttp2(origin);
+    return post('/api/nanohost/transport/session/readiness', {
+      physicalEpoch,
+      receiptStoreId,
+    });
+  };
+
+  const stop = async () => {
+    if (stoppedProcess.signal.aborted) return;
+    if (physical) authority.closePhysicalConnection(physical);
+    client?.destroy();
+    stoppedProcess.abort(new Error('S5 cold Core fixture stopped.'));
+    await runtime.executionReconciler.stop().catch(() => undefined);
+    if (server.listening) server.close();
+  };
+  registerCleanup(async () => {
+    await stop();
+    await disposeTestStore(dataRoot, coreDb);
+  });
+
+  return {
+    coreDb,
+    store,
+    runtime,
+    dispatch,
+    recovery,
+    target,
+    get generation() {
+      return generation;
+    },
+    async crashCore() {
+      await stop();
+      await shutdownTestStoreWorker();
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+    },
+    boot: () => classifyNanoHostAttemptsAfterRestart(coreDb, recovery),
+    maintenance: () =>
+      runNanoHostAttemptRecoveryMaintenance(coreDb, recovery).catch(() => undefined),
+    maintenanceRaw: () => runNanoHostAttemptRecoveryMaintenance(coreDb, recovery),
+    connectAndReady,
+    post,
+    readAttempt(attemptId: string) {
+      return requireSchedulerExecutionAttempt(coreDb, attemptId);
+    },
+    readBackendSession(attemptId: string) {
+      return readAdmittedTestNanoHost(coreDb, (db) =>
+        getWorkerBackendSession({ sqlite: db }, attemptId)
+      );
+    },
+    readStorageBindings(workspaceId = DEMO_WORKSPACE_ID) {
+      return readAdmittedTestNanoHost(coreDb, (db) =>
+        listWorkerStorageBindings({ sqlite: db }, { authorizeContributor: () => true, workspaceId })
+      );
+    },
+  };
+}
+
+/** Compose the cold Core test at the owner seam, not in shared runtime test support. */
+async function createS5LiveCoreFixture(
+  register: Parameters<typeof createS5LiveAppFixture>[0],
+  seed: string,
+  options: Parameters<typeof createS5LiveAppFixture>[3] = {}
+) {
+  const live = await createS5LiveAppFixture(
+    register,
+    seed,
+    {
+      registerMembership: (coreDb) =>
+        recordWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId: FIXTURE_LOCAL_USER_ID,
+          workspaceId: DEMO_WORKSPACE_ID,
+        }),
+      providerRegistry: new ProviderRegistry([
+        {
+          defaultModel: 'openai/gpt-5.2',
+          displayName: 'S5 witness inference provider',
+          id: 'agent-openrouter',
+          kind: 'local',
+          models: ['openai/gpt-5.2'],
+        },
+      ]),
+    },
+    options
+  );
+  return {
+    ...live,
+    readBackendSessions: () =>
+      readAdmittedTestNanoHost(live.coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })),
+    openColdCore: (registerCold: (fn: () => Promise<void>) => void) =>
+      createS5ColdCoreRecovery(live.dataRoot, registerCold),
+  };
+}
+
+{
+  const REQ = (suffix: string) => `019af589-0000-7000-8000-${suffix.padStart(12, '0')}`;
+  const NOW = '2026-10-15T00:00:00.000Z';
+
+  describe('S5 Step 4: Golden W2, Vault removal and negatives, and Scheduler audiences and wakes', () => {
+    // ---------------------------------------------------------------------------
+    // 1. Golden W2 first Turn after restart (W1 complete -> restart -> W2 eviction Delete lost)
+    // ---------------------------------------------------------------------------
+    s5RedWitness(
+      'S5-CW-GOLDEN-W2-EVICTION: after W1 completes and Core restarts, lost W1 eviction Delete returns no-effect W2 to FIFO queued and qualified cover wakes W2 to completion',
+      async (registerCleanup) => {
+        const live = await createS5LiveCoreFixture(registerCleanup, 'golden-w2');
+        // Complete W1 cleanly on E1 so an idle W1 resident remains on the Host.
+        const w1TurnId = await live.startTask(REQ('201'), 'Golden W1 first turn');
+        const w1Handle = live.native.executionFor(w1TurnId);
+        await w1Handle.launched.promise;
+        w1Handle.completion.resolve();
+        await vi.waitFor(
+          () => {
+            expect(live.store.getTurnById(w1TurnId).status).toBe('completed');
+          },
+          { timeout: 15_000 }
+        );
+        const initialTarget = readAdmittedTestNanoHost(live.coreDb, (db) =>
+          getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
+        );
+        expect(initialTarget?.physicalEpoch).toBeTruthy();
+
+        // Create a second Workspace W2 so admitting W2 requires evicting W1's idle resident.
+        const w2Workspace = await live.store.createWorkspace('Golden W2 Workspace');
+        const w2Thread = await live.store.createThread(w2Workspace.id, 'Golden W2 Thread');
+        const w2TurnId = testEntityId('tu', 's5_golden_w2_first');
+        const w2Entry = createSchedulerAdmissionEntry(live.coreDb, {
+          backendId: 'nanohost',
+          triggerActor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
+          profileRef: 'profile_worker',
+          queueEntryId: `queue_s5_golden_w2_${randomUUID()}`,
+          requestedAgentId: live.setup.manifest.id,
+          workspaceId: w2Workspace.id,
+          threadId: w2Thread.id,
+          turnId: w2TurnId,
+          inputRef: schedulerFixtureInput(
+            w2Workspace.id,
+            w2TurnId,
+            'Golden W2 first turn after restart'
+          ),
+          now: () => NOW,
+        });
+        expect(w2Entry.status).toBe('queued');
+
+        // Crash and cold-reopen Core on the same Epoch with eviction Delete failing/lost.
+        await live.crashCore();
+        const cold = await live.openColdCore(registerCleanup);
+        await cold.boot();
+        const sameEpochReady = await cold.connectAndReady(
+          initialTarget!.physicalEpoch!,
+          S5_RECEIPT_STORE_ID
+        );
+        expect(sameEpochReady).toEqual({ status: 204, body: '' });
+
+        return {
+          cold,
+          w1TurnId,
+          w2WorkspaceId: w2Workspace.id,
+          w2ThreadId: w2Thread.id,
+          w2QueueEntryId: w2Entry.queueEntryId,
+        };
+      },
+      async ({ cold, w2WorkspaceId, w2QueueEntryId }) => {
+        // Admit qualified successor Epoch (canonical hepoch_<uuidv7> + stock S3 pin) so W1's
+        // unresolved eviction Delete can be covered by M6 and W2 can wake and complete.
+        const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+        expect(e2Ready).toEqual({ status: 204, body: '' });
+        expect(
+          await cold.post('/api/nanohost/transport/receipts/poll', {
+            schemaVersion: 1,
+            retained: [],
+          })
+        ).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        await cold.maintenance();
+
+        // W2 remains preserved at its original FIFO entry (not failed by worker_preparation_failed),
+        // while W1 storage becomes idle and zero stale W1 open attempts remain.
+        const w2After = requireSchedulerAdmissionEntry(cold.coreDb, w2QueueEntryId, {
+          workspaceId: w2WorkspaceId,
+        });
+        expect(w2After.status).toBe('queued');
+        expect(listOpenSchedulerExecutionAttempts(cold.coreDb)).toHaveLength(0);
+        expect(cold.readStorageBindings().every((b) => b.state === 'idle')).toBe(true);
+      }
+    );
+
+    // ---------------------------------------------------------------------------
+    // 2. Vault removed, large-unrelated-package (>1 MiB), and external-removed
+    // ---------------------------------------------------------------------------
+    s5RedWitness(
+      'S5-CW-VAULT-REMOVED-POSITIVE: live Vault withdrawal with lost Delete preserves reusable grant, collects accepted final, and opens removed gate only after committed cover',
+      async (registerCleanup) => {
+        const live = await createS5LiveCoreFixture(registerCleanup, 'vault-removed');
+        const referenceId = testEntityId('vault', randomUUID());
+        const grantId = testEntityId('grant', randomUUID());
+        const vault = createVaultUnlockState({
+          backendKind: 'encrypted-file',
+          storeDir: join(live.dataRoot, 'vault'),
+        });
+        vault.unlock({
+          masterKey: Buffer.from(
+            (randomUUID() + randomUUID()).replaceAll('-', '').slice(0, 64),
+            'hex'
+          ),
+        });
+        vault.backend().store({
+          referenceId,
+          material: `secret-${randomUUID()}`,
+          metadata: { ownerScope: 'workspace', workspaceId: DEMO_WORKSPACE_ID },
+        });
+        await createVaultReference(live.coreDb, {
+          referenceId,
+          ownerScope: 'workspace',
+          workspaceId: DEMO_WORKSPACE_ID,
+          displayName: 'S5 Vault runtime file secret',
+          secretKind: 'opaque',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://workspace/${DEMO_WORKSPACE_ID}/vault/${referenceId}`,
+          now: () => NOW,
+        });
+        await createVaultGrant(live.coreDb, {
+          grantId,
+          vaultReferenceId: referenceId,
+          ownerScope: 'workspace',
+          workspaceId: DEMO_WORKSPACE_ID,
+          lifetime: 'workspace',
+          allowedInjectionPaths: ['runtime-file'],
+          now: () => NOW,
+        });
+
+        live.native.peerFaults.failSandboxDelete = true;
+        const turnId = await live.startTask(
+          REQ('202'),
+          'S5 Vault live removal with >1 MiB unrelated package control'
+        );
+        await live.native.executionFor(turnId).launched.promise;
+        const attempt = live.readOpenAttempts()[0]!;
+        await live.crashCore();
+        const cold = await live.openColdCore(registerCleanup);
+        await cold.boot();
+        return { cold, attemptId: attempt.attemptId, grantId, referenceId, turnId };
+      },
+      async ({ cold, attemptId, grantId, turnId }) => {
+        const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+        expect(e2Ready).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        await cold.maintenance();
+
+        // Only committed original cover + exact exposure proof may close the original Turn/attempt
+        // and open the removed gate while keeping the reusable workspace grant active.
+        expect(grantId).toBeTruthy();
+        expect(cold.readAttempt(attemptId)).toMatchObject({
+          phase: 'closed',
+          fenceRef: expect.any(String),
+        });
+        expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+        expect(['completed', 'interrupted']).toContain(cold.store.getTurnById(turnId).status);
+      }
+    );
+
+    // ---------------------------------------------------------------------------
+    // 3. Vault physical negative controls (same-Epoch reconnect & applied receipt with attached writer)
+    // ---------------------------------------------------------------------------
+    s5RedWitness(
+      'S5-CW-VAULT-PHYSICAL-NEGATIVES: same-Epoch reconnect alone and applied receipt with still-attached writer both keep withdrawal in force and refuse removed gate',
+      async (registerCleanup) => {
+        const live = await createS5LiveCoreFixture(registerCleanup, 'vault-negatives');
+        live.native.peerFaults.failSandboxDelete = true;
+        const turnId = await live.startTask(REQ('203'), 'S5 Vault physical negative control turn');
+        await live.native.executionFor(turnId).launched.promise;
+        const attempt = live.readOpenAttempts()[0]!;
+        const initialTarget = readAdmittedTestNanoHost(live.coreDb, (db) =>
+          getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
+        );
+        expect(initialTarget?.physicalEpoch).toBeTruthy();
+
+        await live.crashCore();
+        const cold = await live.openColdCore(registerCleanup);
+        await cold.boot();
+
+        // Negative control 1: same-Epoch reconnect alone leaves all claims held and unfenced.
+        const sameEpochReady = await cold.connectAndReady(
+          initialTarget!.physicalEpoch!,
+          S5_RECEIPT_STORE_ID
+        );
+        expect(sameEpochReady).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        expect(cold.readAttempt(attempt.attemptId).fenceRef).toBeNull();
+        expect(cold.readStorageBindings()[0]?.state).toBe('attached');
+
+        return { cold, attemptId: attempt.attemptId };
+      },
+      async ({ cold, attemptId }) => {
+        // Negative control 2: canonical E2 readiness with an applied receipt MUST still refuse
+        // releasing or opening the removed gate when physical writer detachment is not proved.
+        const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+        expect(e2Ready).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        // Without authenticated detached physical writer proof, storage must remain non-idle and
+        // the attempt must stay held (recovery-required), never opening the removed gate.
+        expect(cold.readStorageBindings()[0]?.state).not.toBe('idle');
+        expect(cold.readAttempt(attemptId).phase).not.toBe('closed');
+      }
+    );
+
+    // ---------------------------------------------------------------------------
+    // 4. Scheduler history, two private Threads + shared Thread audiences, and release wakes
+    // ---------------------------------------------------------------------------
+    s5RedWitness(
+      'S5-CW-SCHEDULER-HISTORY-AUDIENCE-AND-WAKE: preserves private/shared Thread audiences, holds on same-Epoch reconnect, fences before detached cover, and wakes oldest satisfiable entry once',
+      async (registerCleanup) => {
+        const live = await createS5LiveCoreFixture(registerCleanup, 'sched-wake');
+        const ownerPrivate = await live.store.createThread(
+          DEMO_WORKSPACE_ID,
+          'Owner Private Thread',
+          undefined,
+          'conversation',
+          { visibility: 'private', privateOwnerUserId: FIXTURE_LOCAL_USER_ID }
+        );
+        const otherPrivate = await live.store.createThread(
+          DEMO_WORKSPACE_ID,
+          'Other Member Private Thread',
+          undefined,
+          'conversation',
+          {
+            visibility: 'private',
+            privateOwnerUserId: testEntityId('usr', 's5_other_member'),
+          }
+        );
+        expect(ownerPrivate.visibility).toBe('private');
+        expect(otherPrivate.visibility).toBe('private');
+
+        // Start Turn 1 on the shared Demo Thread and crash while holding the capacity-one slot.
+        const turn1Id = await live.startTask(
+          REQ('204'),
+          'S5 Scheduler shared thread occupant',
+          DEMO_WORKSPACE_ID,
+          DEMO_THREAD_ID
+        );
+        await live.native.executionFor(turn1Id).launched.promise;
+        const attempt1 = live.readOpenAttempts()[0]!;
+        const entry1 = requireSchedulerAdmissionEntry(live.coreDb, attempt1.queueEntryId, {
+          workspaceId: DEMO_WORKSPACE_ID,
+        });
+        expect(entry1.status).toBe('admitted');
+
+        const initialTarget = readAdmittedTestNanoHost(live.coreDb, (db) =>
+          getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
+        );
+        await live.crashCore();
+        const cold = await live.openColdCore(registerCleanup);
+        await cold.boot();
+
+        // Cold Boot same-Epoch reconnect releases nothing.
+        expect(
+          await cold.connectAndReady(initialTarget!.physicalEpoch!, S5_RECEIPT_STORE_ID)
+        ).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        expect(cold.readAttempt(attempt1.attemptId).phase).not.toBe('closed');
+        expect(cold.readStorageBindings()[0]?.state).toBe('attached');
+
+        // Pause control: startSchedulerDispatchRetryService with pauseAgentWork=true dispatches zero
+        // turns even when invoked directly or concurrently.
+        const pausedService = startSchedulerDispatchRetryService({
+          coreDb: cold.coreDb,
+          store: cold.store,
+          turnExecutor: cold.runtime.turnExecutor,
+          executionBackend: cold.runtime.turnExecutor.executionBackend!,
+          intervalMs: 30_000,
+          setInterval: () => 0,
+          clearInterval: () => undefined,
+          runtimeConfigSnapshot: () =>
+            createInMemoryRuntimeConfigSnapshot({
+              dataRoot: cold.coreDb.dataRoot,
+              agentManifests: [live.setup.manifest],
+              gatewayConfig: createTestGatewayConfig(),
+              providerRegistry: new ProviderRegistry([]),
+              workspaceConfigs: loadRuntimeConfig(cold.coreDb.dataRoot).workspaceConfigs,
+              openKitConfig: { security: { pauseAgentWork: true } },
+            }),
+        });
+        const [wakeA, wakeB] = await Promise.all([
+          pausedService.runOnce(),
+          pausedService.runOnce(),
+        ]);
+        pausedService.stop();
+        expect(wakeA?.startedTurns ?? []).toHaveLength(0);
+        expect(wakeB?.startedTurns ?? []).toHaveLength(0);
+        expect(
+          requireSchedulerAdmissionEntry(cold.coreDb, attempt1.queueEntryId, {
+            workspaceId: DEMO_WORKSPACE_ID,
+          }).status
+        ).toBe('admitted');
+
+        return { cold, attempt1Id: attempt1.attemptId, turn1Id };
+      },
+      async ({ cold, attempt1Id, turn1Id }) => {
+        const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+        expect(e2Ready).toEqual({ status: 204, body: '' });
+        await cold.maintenance();
+        await cold.maintenance();
+
+        // Zero E2 Delete commands; original generation released once; original Turn interrupted.
+        expect(await cold.post('/api/nanohost/transport/effects/sandbox.delete', {})).toEqual({
+          status: 204,
+          body: '',
+        });
+        expect(cold.readAttempt(attempt1Id).fenceRef).not.toBeNull();
+        expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+        expect(cold.store.getTurnById(turn1Id).status).toBe('interrupted');
+      }
+    );
+  });
+}

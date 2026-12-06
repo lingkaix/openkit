@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { isEntityId } from '@openkit/protocol';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
-import type { SchedulerExecutionAttemptRecord } from '../runtime/execution-attempt-records.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  requireSchedulerExecutionAttempt,
+  type SchedulerExecutionAttemptRecord,
+} from '../runtime/execution-attempt-records.js';
 import {
   commitClosingSchedulerAttemptFence,
   schedulerExecutionCorrelation,
@@ -17,10 +19,16 @@ import {
   type NanoHostCleanupSelection,
   type NanoHostUndispatchedCleanupClaim,
 } from '../runtime/nanohost-cleanup-continuation.js';
-import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
+import {
+  type NanoHostRetirementProof,
+  readOriginalNanoHostEffectCensus,
+  readOriginalNanoHostRetirementProof,
+} from '../runtime/nanohost-create-journal.js';
 import {
   readCreateReceiptSubject,
+  recordOriginalNanoHostInspectionNoSend,
   retainCreateEpochHold,
+  retainOriginalNanoHostRetirementProof,
   retirePreGrantCreate,
 } from '../runtime/nanohost-create-settlement.js';
 import {
@@ -33,12 +41,6 @@ import {
   readNanoHostRecoveredHarnessClose,
   readNanoHostSealedInspectionSlot,
 } from '../runtime/nanohost-harness-records.js';
-import {
-  type NanoHostRetirementProof,
-  readOriginalNanoHostRetirementProof,
-  recordOriginalNanoHostInspectionNoSend,
-  retainOriginalNanoHostRetirementProof,
-} from '../runtime/nanohost-retirement-proof.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
@@ -63,6 +65,9 @@ import {
   type NanoHostAcceptedFinalCommitment,
   type NanoHostFinalCloseDecision,
   readNanoHostFinalCloseDecision,
+  readOriginalWorkerRetirementCoverOnRoot,
+  readOriginalWorkerRetirementPin,
+  readWorkerRetirementCoverRequest,
   verifyNanoHostCleanupSubmitPlacement,
 } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
@@ -87,11 +92,6 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { StorageResult } from '../storage/storage-owner.js';
-import {
-  readOriginalWorkerRetirementCoverOnRoot,
-  readOriginalWorkerRetirementPin,
-  readWorkerRetirementCoverRequest,
-} from '../storage/worker-retirement-coverage-native.js';
 
 /** The existing restart closeout owner. Its guarded read rechecks the same commitment. */
 export interface BootNanoHostAcceptedFinalCloseout {

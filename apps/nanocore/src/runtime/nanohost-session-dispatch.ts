@@ -103,7 +103,6 @@ import {
   type NanoHostHarnessResultSettlement,
   settleNanoHostHarnessOperation,
 } from './nanohost-harness.js';
-import { isRc2SandboxIngressSealed } from './nanohost-harness-records.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
@@ -455,7 +454,7 @@ function assertOriginalEffectIngress(
     return;
   const owner = readiness.runtimeTarget.nativeStorage?.owner;
   if (!owner) return;
-  const read = owner.read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId));
+  const read = owner.readIngressSealed(incarnationId);
   if (read.state !== 'ready') throw new NanoHostEffectNotEnqueuedError(operation, requestId);
   if (read.value)
     throw new NanoHostEffectNotEnqueuedError(

@@ -1958,9 +1958,9 @@
         {
           "kind": "typescript-schema",
           "symbol": "NanoHostRetirementProofSchema",
-          "path": "apps/nanocore/src/runtime/nanohost-retirement-proof-records.ts",
-          "lineStart": 34,
-          "lineEnd": 34
+          "path": "apps/nanocore/src/runtime/nanohost-create-journal.ts",
+          "lineStart": 290,
+          "lineEnd": 290
         }
       ],
       "tests": [
@@ -1988,9 +1988,9 @@
         {
           "kind": "typescript-schema",
           "symbol": "lossSchema",
-          "path": "apps/nanocore/src/runtime/worker-collection-outcome.ts",
-          "lineStart": 12,
-          "lineEnd": 12
+          "path": "apps/nanocore/src/storage/control-store-input.ts",
+          "lineStart": 96,
+          "lineEnd": 96
         }
       ],
       "tests": [
@@ -2019,8 +2019,8 @@
           "kind": "typescript-schema",
           "symbol": "worker.collection-lost",
           "path": "apps/nanocore/src/storage/work-observations.ts",
-          "lineStart": 276,
-          "lineEnd": 276
+          "lineStart": 273,
+          "lineEnd": 273
         }
       ],
       "tests": [

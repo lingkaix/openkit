@@ -1,52 +1,33 @@
-import { isDeepStrictEqual } from 'node:util';
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
   isSandboxReleaseRefusalFenced,
   sandboxReleaseRefusalExecutionId,
 } from '../runtime/core-journal-records.js';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import { readNanoHostCreateReservationState } from '../runtime/execution-journal.js';
+
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
-import {
-  readCreateOccurrence,
-  readCreateOrReservationOccurrence,
-} from '../runtime/nanohost-create-journal.js';
-import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
-import {
-  readOriginalNanoHostInspectionNoSend,
-  readOriginalNanoHostRetirementProof,
-} from '../runtime/nanohost-retirement-proof-records.js';
+
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
-import {
-  getWorkerBackendSession,
-  readNanoHostOriginalPlacement,
-} from '../runtime/worker-backend-session-records.js';
-import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
-import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
-import { commandInputHash, presentControlFacts } from './control-store-input.js';
+
+import { presentControlFacts } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
+import type { CoreDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
   type ControlHarnessLifecycleInput,
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
-import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
-import {
-  applyWorkerRetirementCoverage,
-  readWorkerRetirementCoverRequest,
-} from './worker-retirement-coverage-native.js';
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
@@ -92,64 +73,6 @@ export function applyControlHarnessLifecycle(
           return null;
         })();
       }
-      case 'worker-retirement.cover': {
-        if (owner.scope === 'core' || !admitted) break;
-        const core = admitted.coreDb;
-        const read = () =>
-          readWorkerRetirementCoverRequest(core, input.attemptId, input.expectedRevision);
-        const request = read();
-        if (!request || commandInputHash(request) !== input.requestDigest)
-          throw new ControlProductPreconditionError();
-        applyWorkerRetirementCoverage(
-          owner,
-          request,
-          {
-            verifyRelease: (kind) => {
-              if (!isDeepStrictEqual(read(), request)) throw new ControlProductPreconditionError();
-              if (kind === 'replay') return;
-              if (request.proof.stop.proofKind === 'exact') {
-                const lease = readRetainedNanoHostSubmission(core, input.attemptId)?.lease;
-                const occurrence =
-                  lease && readNanoHostRecoveryLease(owner.sqlite, lease).proof.cleanupOccurrence;
-                if (
-                  !occurrence ||
-                  occurrence.deleteRequestId !== request.proof.stop.requestId ||
-                  occurrence.physicalEpoch !== request.proof.stop.originPhysicalEpoch ||
-                  occurrence.connectionGeneration !== request.proof.observer.connectionGeneration ||
-                  occurrence.identityId !== request.proof.observer.identityId ||
-                  occurrence.deploymentId !== request.proof.observer.deploymentId ||
-                  occurrence.targetId !== request.proof.observer.targetId
-                )
-                  throw new ControlProductPreconditionError();
-              }
-              const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-              const session = getWorkerBackendSession(owner, attempt.attemptId);
-              if (
-                attempt.phase !== 'closing' ||
-                !attempt.backendId ||
-                !session ||
-                nonClosedSandboxAttempts(
-                  core,
-                  attempt.backendId,
-                  { scope: attempt, snapshotId: session.packageSnapshotId },
-                  session.runtimeTargetId,
-                  session.originPhysicalEpoch,
-                  request.proof.stop.incarnationId,
-                  owner
-                ).some((peer) => peer.attemptId !== attempt.attemptId)
-              )
-                throw new ControlProductPreconditionError();
-            },
-            ...(input.storageInspection ? { inspectDetachedBytes: input.storageInspection } : {}),
-          },
-          input.timestamp
-        );
-        return null;
-      }
-      case 'sandbox.seal-stopped-ingress':
-        if (owner.scope === 'core' || !admitted) break;
-        owner.sqlite.transaction(() => sealStoppedSandboxIngress(admitted.coreDb, owner, input))();
-        return null;
       case 'harness.claim-idle-capture-drain':
         if (owner.scope === 'core' || !admitted) break;
         owner.sqlite.transaction(() => claimIdleCaptureDrain(admitted.coreDb, input, owner))();
@@ -267,171 +190,6 @@ export function applyControlHarnessLifecycle(
 }
 
 /** Quiesces the sole original participant. This changes no Volume or attempt disposition. */
-function sealStoppedSandboxIngress(
-  coreDb: CoreDb,
-  owner: { sqlite: Database.Database },
-  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.seal-stopped-ingress' }>
-): void {
-  const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
-  const anchor = getWorkerBackendSession(owner, input.attemptId);
-  const placement = readNanoHostOriginalPlacement(
-    owner,
-    `worker_backend_sessions:${input.attemptId}`
-  );
-  const stop = input.stop;
-  if (
-    attempt.phase !== 'closing' ||
-    !attempt.backendId ||
-    attempt.fenceRef !== input.fenceRef ||
-    !anchor ||
-    !placement ||
-    placement.attachment.kind !== 'attached' ||
-    stop.state !== 'deleted' ||
-    !stop.writerObservation ||
-    stop.sandboxId !== placement.sandboxId ||
-    stop.incarnationId !== placement.incarnationId ||
-    stop.originPhysicalEpoch !== placement.originalEpoch ||
-    stop.requestId !==
-      createNanoHostEffectRequest(anchor, input.attemptId, 'sandbox.delete', {
-        attemptId: input.attemptId,
-        sandboxId: placement.sandboxId,
-      }).requestId
-  )
-    throw new ControlProductPreconditionError();
-
-  const target = getNanoHostRuntimeTarget(owner, placement.targetId);
-  const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
-  if (
-    generation == null ||
-    anchor.agentSessionId !== attempt.agentSessionId ||
-    anchor.threadId !== attempt.threadId ||
-    anchor.turnId !== attempt.turnId ||
-    anchor.sandboxBindingRef !== attempt.bindingRef ||
-    anchor.packageSnapshotId !== attempt.inputRef
-  )
-    throw new ControlProductPreconditionError();
-  const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
-  const { create, retained, noSend } = (() => {
-    try {
-      return workspace.sqlite
-        .transaction(() => {
-          const pin = readCreateOrReservationOccurrence(workspace, generation, attempt, placement);
-          const occurrence = readCreateOccurrence(workspace, attempt);
-          return {
-            create: pin.create?.requestId === occurrence?.requestId ? occurrence : null,
-            retained: input.retainedReleaseProof
-              ? readOriginalNanoHostRetirementProof(workspace, attempt)
-              : null,
-            noSend: input.noSendInspection
-              ? readOriginalNanoHostInspectionNoSend(workspace, attempt, input.noSendInspection)
-              : null,
-          };
-        })
-        .deferred();
-    } finally {
-      workspace.sqlite.close();
-    }
-  })();
-  const recorded = retained?.state === 'completed' ? retained.proof : undefined;
-  if (
-    input.noSendInspection &&
-    (!recorded || noSend?.child.state !== 'cancelled' || noSend.wait.state !== 'cancelled')
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    input.retainedReleaseProof &&
-    (!recorded ||
-      recorded.fenceRef !== input.fenceRef ||
-      recorded.createRequestId !== create?.requestId ||
-      recorded.placementDigest !== commandInputHash(anchor.originalPlacement) ||
-      recorded.claim.sandboxIncarnation !== placement.incarnationId ||
-      recorded.claim.dbGeneration !== generation ||
-      recorded.observer.targetId !== placement.targetId ||
-      recorded.observer.identityId !== placement.hostId ||
-      recorded.observer.deploymentId !== placement.deploymentId ||
-      recorded.observer.connectionGeneration !== input.observingGeneration ||
-      !isDeepStrictEqual(recorded.stop, stop))
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    !create ||
-    readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
-      'requested' ||
-    !target?.ready ||
-    !target.physicalEpoch ||
-    target.identityId !== placement.hostId ||
-    target.deploymentId !== placement.deploymentId ||
-    (recorded && target.connectionGeneration > input.observingGeneration
-      ? stop.proofKind === 'epoch-fenced' && target.physicalEpoch === stop.originPhysicalEpoch
-      : target.physicalEpoch !== stop.observingPhysicalEpoch ||
-        target.connectionGeneration !== input.observingGeneration) ||
-    (stop.proofKind === 'epoch-fenced'
-      ? !target.freshEmpty ||
-        !target.predecessorFenced ||
-        stop.observingPhysicalEpoch === stop.originPhysicalEpoch ||
-        !readAppliedNanoHostPhysicalEpochFence(
-          coreDb,
-          {
-            deploymentId: placement.deploymentId,
-            runtimeTargetId: placement.targetId,
-            physicalEpoch: placement.originalEpoch,
-            minimumGeneration: create.connectionGeneration,
-          },
-          input.fenceRef
-        )
-      : stop.proofKind !== 'exact' ||
-        stop.observingPhysicalEpoch !== stop.originPhysicalEpoch ||
-        commandInputHash(stop) !== input.fenceRef)
-  )
-    throw new ControlProductPreconditionError();
-
-  const { storageRef, attachmentGeneration } = placement.attachment;
-  const binding = getWorkerStorageBinding(owner, { storageRef });
-  if (
-    !binding?.currentWorkSlotRef ||
-    !['attached', 'unknown'].includes(binding.state) ||
-    binding.workspaceId !== attempt.workspaceId ||
-    binding.runtimeTargetId !== placement.targetId ||
-    binding.deploymentId !== placement.deploymentId ||
-    binding.currentSandboxBindingRef !== anchor.sandboxBindingRef ||
-    binding.attachmentGeneration !== attachmentGeneration ||
-    stop.writerObservation.storageRef !== storageRef ||
-    stop.writerObservation.attachmentGeneration !== attachmentGeneration ||
-    stop.writerObservation.scopeDigest !== binding.scopeDigest ||
-    nonClosedSandboxAttempts(
-      coreDb,
-      attempt.backendId,
-      { scope: attempt, snapshotId: anchor.packageSnapshotId },
-      placement.targetId,
-      placement.originalEpoch,
-      placement.incarnationId,
-      owner
-    ).some((peer) => peer.attemptId !== attempt.attemptId)
-  )
-    throw new ControlProductPreconditionError();
-  records.sealRc2SandboxHarnessIngress(owner, {
-    incarnationId: placement.incarnationId,
-    workspaceId: attempt.workspaceId,
-    dbGeneration: placement.dbGeneration,
-    creatorAttemptId: attempt.attemptId,
-    agentSessionId: anchor.agentSessionId,
-    threadId: attempt.threadId,
-    turnId: attempt.turnId,
-    placementRef: `worker_backend_sessions:${attempt.attemptId}`,
-    storageRef,
-    generation: attachmentGeneration,
-    workSlotRef: binding.currentWorkSlotRef,
-    ...(recorded ? { expectedClaim: recorded.claim } : {}),
-  });
-  if (input.noSendInspection && recorded)
-    records.expireNanoHostSealedInspectionSlot(
-      owner,
-      recorded.claim,
-      input.noSendInspection,
-      input.timestamp
-    );
-}
-
 function refuseHarnessLifecycle(error: unknown): never {
   // Preserve domain messages and the existing capacity facts, never SQL text or bound values.
   if (error instanceof Error && !('code' in error)) {
