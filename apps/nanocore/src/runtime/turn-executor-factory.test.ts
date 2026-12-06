@@ -17204,7 +17204,7 @@ describe('createConfiguredTurnExecutor', () => {
         staleObservation = false;
         configuration = scenario === 'late-capacity' ? raised : initial;
         if (scenario === 'late-capacity')
-          expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(2);
+          expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(1);
         release.resolve();
         firstWork.completion.resolve();
         await firstWork.execution;
