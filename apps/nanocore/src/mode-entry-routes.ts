@@ -6296,6 +6296,32 @@ export function createTaskStartOperation({
               reservedTurnId
             );
             if (!checkpoint) {
+              const turn = store.getTurn(workspaceId, threadId, reservedTurnId);
+              const receipt = store.getCommandRequest('task.start', taskInput.requestId, {
+                actorId,
+                workspaceId,
+                threadId,
+              });
+              // Maintenance can collect the promoted row before this writer reads it back.
+              // The receipt and sealed Turn are the outcome; replay must not invent another one.
+              if (
+                receipt?.inputHash === requestInputHash &&
+                receipt.response.kind === 'turn' &&
+                receipt.response.id === reservedTurnId &&
+                turn.id === reservedTurnId &&
+                turn.status !== 'pending' &&
+                turn.status !== 'running'
+              ) {
+                return await replayTaskModeCommand(
+                  store,
+                  actorId,
+                  coreDb,
+                  repositoryWorkspaceDb,
+                  workspaceId,
+                  threadId,
+                  receipt
+                );
+              }
               throw directTaskModeRecoveryError('The Task worker checkpoint is unavailable.');
             }
             return await recoverDirectTaskModeCheckpoint({
