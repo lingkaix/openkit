@@ -12,6 +12,7 @@ import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it, vi } from 'vitest';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
@@ -41,6 +42,7 @@ import { beginWorkerTurnJournalStep } from './worker-governance-turn-executor.js
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
+const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
 
 describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/R3, and M2 pin', () => {
   it('reads the same original Create and carried leaves across cold Boot without writing', async () => {
@@ -746,7 +748,8 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
       expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
       expect(cold.readStorageBindings()[0]?.state).toBe('idle');
       expect(cold.readAttempt(attemptId).phase).toBe('closed');
-    }
+    },
+    rowDSkip
   );
 
   // ---------------------------------------------------------------------------
@@ -794,8 +797,63 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
       expect(cold.readAttempt(attemptId).phase).toBe('closed');
       expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
       expect(cold.readStorageBindings()[0]?.state).toBe('idle');
-    }
+    },
+    rowDSkip
   );
+
+  it('rc2 Row D: a failed whole Stop retains the binding, attachment and accepted final', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
+    try {
+      const live = await createS5LiveCoreFixture(register, 'row-d-whole-stop', {
+        requireTerminalSessionClose: () => true,
+      });
+      live.native.executor.failCloseout = true;
+      live.native.peerFaults.failSandboxDelete = true;
+      const accept = vi.spyOn(live.native.runtime, 'acceptNanoHostHarnessCommand');
+      const turnId = await live.startTask(REQ('126'), 'Retain final after failed whole Stop');
+      const worker = live.native.executionFor(turnId);
+      await worker.launched.promise;
+      const attempt = live.readOpenAttempts()[0]!;
+      const [original] = live.readStorageBindings();
+      expect(original?.currentSandboxBindingRef).toBe(attempt.bindingRef);
+      worker.completion.resolve();
+      await worker.execution.catch(() => undefined);
+      expect(live.native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
+      expect(accept.mock.calls.map(([command]) => command.operation)).not.toContain(
+        'session.close'
+      );
+      const read = (coreDb: typeof live.coreDb) =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          final: inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, attempt.attemptId),
+          binding: readNanoHostThreadAgentSessionBinding(
+            { sqlite },
+            { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
+          ),
+        }));
+      const before = read(live.coreDb);
+      expect(before.final).toMatchObject({ state: 'settled' });
+      expect(before.binding).toMatchObject({ agentSessionId: attempt.agentSessionId });
+      const storagePin = {
+        storageRef: original!.storageRef,
+        attachmentGeneration: original!.attachmentGeneration,
+        currentSandboxBindingRef: original!.currentSandboxBindingRef,
+        currentWorkSlotRef: original!.currentWorkSlotRef,
+      };
+      expect(live.readStorageBindings()[0]).toMatchObject(storagePin);
+      await live.crashCore();
+      const cold = await live.openColdCore(register);
+      await cold.boot();
+      expect((await cold.connectAndReady(S5_HEPOCH_E2)).status).toBe(204);
+      await cold.maintenance();
+      expect(read(cold.coreDb)).toEqual(before);
+      expect(cold.readStorageBindings()[0]).toMatchObject(storagePin);
+      expect(cold.readBackendSession(attempt.attemptId)?.physicalCleanedAt).toBeNull();
+      expect(cold.readAttempt(attempt.attemptId).phase).toBe('closing');
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    }
+  }, 60_000);
 
   // ---------------------------------------------------------------------------
   // 6. Row E, checklist 47 & 48 (P3): dispatched first turn.start lost reply (unknown)

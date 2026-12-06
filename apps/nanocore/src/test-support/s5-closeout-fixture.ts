@@ -166,9 +166,11 @@ export function createStockPlacementEffectHandler(
 export function s5RedWitness<Context>(
   name: string,
   setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
-  decide: (context: Context) => Promise<void> | void
+  decide: (context: Context) => Promise<void> | void,
+  declaredSkip?: string
 ): void {
-  describe(name, () => {
+  const suite = declaredSkip ? describe.skip : describe;
+  suite(declaredSkip ? `${name} [DECLARED SKIP: ${declaredSkip}]` : name, () => {
     let context: Context;
     const cleanups: Array<() => Promise<void>> = [];
     beforeAll(async () => {
@@ -181,9 +183,14 @@ export function s5RedWitness<Context>(
         await fn();
       }
     }, 30_000);
-    it.fails('satisfies the S5 deciding invariant', async () => {
-      await decide(context);
-    }, 30_000);
+    const check = declaredSkip ? it : it.fails;
+    check(
+      'satisfies the S5 deciding invariant',
+      async () => {
+        await decide(context);
+      },
+      30_000
+    );
   });
 }
 
