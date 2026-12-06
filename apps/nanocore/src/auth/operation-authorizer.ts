@@ -1043,6 +1043,19 @@ export function hasWorkspaceDeletionRetryAuthority(
 ): boolean {
   const current = currentWorkspaceDeletionRetryCoreAuthority(coreDb, actor, workspaceId);
   if (!current) return false;
+  if (current.terminalLifecycle) {
+    return (
+      current.administrator ||
+      (current.ownerUserId === actor.userId &&
+        Boolean(
+          coreDb.sqlite
+            .prepare(
+              "SELECT 1 FROM idempotency_requests WHERE request_key = ? AND response_kind = 'storage-receipt'"
+            )
+            .get(JSON.stringify(['workspace.lifecycle-delete', workspaceId, request.requestId]))
+        ))
+    );
+  }
   // Administrators may inspect a contradictory request through the deletion owner, which returns recovery_required before effects. A malformed record never supplies member authority.
   if (current.administrator) return true;
   let deletion: ReturnType<typeof readWorkspaceDeletionRequest>;
@@ -1062,7 +1075,7 @@ function currentWorkspaceDeletionRetryCoreAuthority(
   coreDb: CoreDb,
   actor: Actor,
   workspaceId: string
-): Readonly<{ ownerUserId: string; administrator: boolean }> | null {
+): Readonly<{ ownerUserId: string; administrator: boolean; terminalLifecycle: boolean }> | null {
   if (!isCanonicalUserActive(coreDb, actor.userId) || !isUsablePresentedCredential(coreDb, actor))
     return null;
   if (actor.kind === 'token' && !isUsablePresentedServerAdminToken(coreDb, actor)) {
@@ -1072,20 +1085,30 @@ function currentWorkspaceDeletionRetryCoreAuthority(
   }
   const row = coreDb.sqlite
     .prepare(
-      `SELECT registry.owner_user_id AS ownerUserId, registry.status, users.status AS userStatus
+      `SELECT registry.owner_user_id AS ownerUserId, registry.status, registry.lifecycle_state,
+              users.status AS userStatus
        FROM workspace_registry AS registry
        INNER JOIN users ON users.id = registry.owner_user_id
        WHERE registry.workspace_id = ?`
     )
     .get(workspaceId) as
-    | { ownerUserId: string; status: 'active' | 'deleting' | 'deleted'; userStatus: string }
+    | {
+        ownerUserId: string;
+        status: 'active' | 'deleting' | 'deleted';
+        lifecycle_state: string;
+        userStatus: string;
+      }
     | undefined;
-  if (row?.userStatus !== 'active' || (row.status !== 'deleting' && row.status !== 'deleted')) {
+  if (
+    row?.userStatus !== 'active' ||
+    (row.lifecycle_state !== 'deleted' && row.status !== 'deleting' && row.status !== 'deleted')
+  ) {
     return null;
   }
   return {
     ownerUserId: row.ownerUserId,
     administrator: isCurrentDeploymentAdministrator(coreDb, actor),
+    terminalLifecycle: row.lifecycle_state === 'deleted',
   };
 }
 
@@ -1099,6 +1122,7 @@ export function hasWorkspaceDeletionRetryAuthorityForRequest(
   const current = currentWorkspaceDeletionRetryCoreAuthority(coreDb, actor, workspaceId);
   return (
     !!current &&
+    !current.terminalLifecycle &&
     (current.administrator ||
       (request.originalOwnerUserId === current.ownerUserId &&
         request.initiatingUserId === actor.userId))
@@ -1275,9 +1299,11 @@ export function isUsablePresentedCredential(
  */
 function isActiveRegisteredWorkspace(coreDb: CoreDb, workspaceId: string): boolean {
   const row = coreDb.sqlite
-    .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-    .get(workspaceId) as { status: string } | undefined;
-  return row?.status === 'active';
+    .prepare(
+      "SELECT 1 FROM workspace_registry WHERE workspace_id = ? AND status = 'active' AND lifecycle_state <> 'deleted'"
+    )
+    .get(workspaceId);
+  return Boolean(row);
 }
 
 /**

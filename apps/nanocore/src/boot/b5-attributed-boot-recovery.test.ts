@@ -42,7 +42,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { plannedRetainedProductJson } from '../storage/immutable-content.js';
 import { rebuildInvalidExistingWorkspaceDerivedIndexes } from '../storage/index-rebuild.js';
 import { appendWorkObservation } from '../storage/work-observations.js';
@@ -4510,7 +4510,12 @@ function spawnServer(root: SeededRoot, fault?: BootWalkFault): ChildProcess {
   env.OPENKIT_BIND_HOST = '127.0.0.1';
   env.OPENKIT_DATA_ROOT = root.dataRoot;
   env.PORT = String(root.appPort);
-  if (fault) env.OPENKIT_TEST_BOOT_WALK_FAULT = JSON.stringify(fault);
+  if (fault) {
+    env.OPENKIT_TEST_BOOT_WALK_FAULT = JSON.stringify({
+      ...fault,
+      database: fault.workspaceId ? workspaceDbPath(root.dataRoot, fault.workspaceId) : undefined,
+    });
+  }
   const child = spawn(
     process.execPath,
     [...(fault ? ['--require', faultPreload] : []), '--import', 'tsx', 'src/index.ts'],

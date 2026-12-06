@@ -8,6 +8,7 @@ import {
   completeServerBootstrap,
   findOpenPort,
   type NanoCoreHarness,
+  publishedWorkspaceDatabasePath,
   removeDataRoot,
   startNanoCoreHarness,
 } from './_lib/harness.js';
@@ -150,7 +151,7 @@ describe('nanocore e2e server boot', () => {
       const { dataRoot } = harness;
       await harness.stop();
       const workspaceRoot = join(dataRoot, 'workspaces', damaged.id);
-      const databasePath = join(workspaceRoot, 'db', 'workspace.sqlite');
+      const databasePath = publishedWorkspaceDatabasePath(dataRoot, damaged.id);
       expect((await readFile(databasePath)).length).toBeGreaterThan(0);
       const corruptBytes = Buffer.from('Damaged Workspace authority: do not replace or repair.');
       if (fault === 'missing') await rm(databasePath);

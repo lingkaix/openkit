@@ -42,11 +42,12 @@ vi.mock('node:worker_threads', async (load) => {
           process.env.R2_CLOSE_CHANNEL = cfg.channel;
           process.env.OPENKIT_R2_ATTR_OUTPUT_DIR = cfg.output;
           process.env.R2_LOAD_PROFILE = 'rep2-one';
+          const { workspaceOwner } = require(cfg.observer);
           const Database = createRequire(cfg.observer)('better-sqlite3');
           const exec = Database.prototype.exec;
           const gate = new Int32Array(cfg.gate);
           Database.prototype.exec = function(...args) {
-            const held = Atomics.load(gate, 0) === 1 && /^COMMIT\\s*;?$/i.test(String(args[0]).trim()) && /[\\\\/]workspaces[\\\\/].+[\\\\/]workspace\\.sqlite$/.test(this.name);
+            const held = Atomics.load(gate, 0) === 1 && /^COMMIT\\s*;?$/i.test(String(args[0]).trim()) && workspaceOwner(this.name) !== undefined;
             if (held) {
               Atomics.store(gate, 0, 2);
               parentPort.postMessage({ observerFixture: 'before-commit' });
@@ -56,7 +57,6 @@ vi.mock('node:worker_threads', async (load) => {
             if (held) parentPort.postMessage({ observerFixture: 'commit-returned' });
             return result;
           };
-          require(cfg.observer);
           await import(workerData.entry);
           parentPort.postMessage({ observerFixture: 'booted' });
         })().catch(error => { setImmediate(() => { throw error; }); });`;

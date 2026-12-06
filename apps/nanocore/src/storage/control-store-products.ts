@@ -665,19 +665,28 @@ function applyProducts(
       }
       if (previous) {
         const names = Object.keys(columns).filter((name) => name !== 'id');
+        const assignments = names.map((name) => `${name}=?`).join(', ');
+        const update =
+          kind === 'thread'
+            ? `UPDATE control_threads SET ${assignments} WHERE id=? AND revision=?`
+            : kind === 'turn'
+              ? `UPDATE control_turns SET ${assignments} WHERE id=? AND revision=?`
+              : `UPDATE control_agent_sessions SET ${assignments} WHERE id=? AND revision=?`;
         const result = sqlite
-          .prepare(
-            `UPDATE ${tables[kind]} SET ${names.map((name) => `${name}=?`).join(',')} WHERE id=? AND revision=?`
-          )
+          .prepare(update)
           .run(...names.map((name) => columns[name]!), id, input.expectedRevision);
         if (result.changes !== 1) throw new ControlProductPreconditionError();
       } else {
         const names = Object.keys(columns);
-        sqlite
-          .prepare(
-            `INSERT INTO ${tables[kind]} (${names.join(',')}) VALUES (${names.map(() => '?').join(',')})`
-          )
-          .run(...Object.values(columns));
+        const fields = names.join(', ');
+        const values = names.map(() => '?').join(', ');
+        const insert =
+          kind === 'thread'
+            ? `INSERT INTO control_threads (${fields}) VALUES (${values})`
+            : kind === 'turn'
+              ? `INSERT INTO control_turns (${fields}) VALUES (${values})`
+              : `INSERT INTO control_agent_sessions (${fields}) VALUES (${values})`;
+        sqlite.prepare(insert).run(...Object.values(columns));
       }
     }
   }

@@ -29,9 +29,9 @@ describe('workspace audit events', () => {
     const dataRoot = createDataRoot();
     const sourceId = testEntityId('ws', 'audit-auth-source');
     const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
     const source = openWorkspaceDb(dataRoot, sourceId);
     try {
-      applyMigrations(coreDb);
       applyScopedMigrations(source);
       const authentication = {
         credentialKind: 'token' as const,
@@ -98,9 +98,9 @@ describe('workspace audit events', () => {
     const dataRoot = createDataRoot();
     const workspaceId = testEntityId('ws', 'audit-selected-workspace');
     const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     try {
-      applyMigrations(coreDb);
       applyScopedMigrations(workspaceDb);
       const local = recordWorkspaceAuditEvent({
         workspaceDb,
@@ -151,9 +151,9 @@ describe('workspace audit events', () => {
     const dataRoot = createDataRoot();
     const workspaceId = testEntityId('ws', 'audit-selected-workspace');
     const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     try {
-      applyMigrations(coreDb);
       applyScopedMigrations(workspaceDb);
       const schedules = new AutomationStore(coreDb, () => '2026-10-16T00:00:00.000Z');
       const schedule = await schedules.createAutomation(testEntityId('usr', 'audit-user'), {

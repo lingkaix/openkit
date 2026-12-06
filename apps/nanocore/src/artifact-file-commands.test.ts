@@ -11,7 +11,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +27,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import { openWorkspaceDb, type WorkspaceDb } from './storage/db.js';
+import { workspaceFileDbPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
 import { createTestStore } from './test-support/store.js';
 
@@ -70,6 +71,7 @@ describe('artifact file command contract', () => {
   /** Records paths, link targets and retained bytes, including deleted or added entries. */
   function snapshotTree(root: string): Record<string, Buffer | string> {
     const entries: Record<string, Buffer | string> = {};
+    const sqliteWalIndex = join('db', `${basename(workspaceFileDbPath(root, basename(root)))}-shm`);
     const visit = (directory: string, prefix = '') => {
       for (const entry of readdirSync(directory, { withFileTypes: true })) {
         const key = join(prefix, entry.name);
@@ -77,7 +79,7 @@ describe('artifact file command contract', () => {
         if (entry.isDirectory()) {
           entries[key] = 'directory';
           visit(path, key);
-        } else if (entry.isFile() && key === join('db', 'workspace.sqlite-shm')) {
+        } else if (entry.isFile() && key === sqliteWalIndex) {
           // SQLite's WAL-index is transient; canonical records and content are owned by storage.
           entries[key] = 'sqlite-wal-index';
         } else {

@@ -58,8 +58,8 @@ import { listVaultUseRecords } from './vault-use-records.js';
 function createDbs(): { coreDb: CoreDb; workspaceDb: WorkspaceDb } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-use-audited-'));
   const coreDb = openCoreDb(dataRoot);
-  const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
   applyMigrations(coreDb);
+  const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
   applyScopedMigrations(workspaceDb);
   return { coreDb, workspaceDb };
 }

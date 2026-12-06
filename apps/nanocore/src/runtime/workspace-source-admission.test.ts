@@ -209,7 +209,10 @@ describe('bounded workspace source admission', () => {
     async (scope) => {
       const f = await fixture();
       restrictPolicy(f, scope);
-      await expect(f.resolve()).rejects.toMatchObject(BLOCKED);
+      await expect(f.resolve()).rejects.toMatchObject({
+        ...BLOCKED,
+        message: expect.not.stringContaining('attached repository entry'),
+      });
     }
   );
 

@@ -15,7 +15,12 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { bindWorkspaceSqlite, type CoreDb, openWorkspaceReadDb } from './db.js';
+import {
+  assertSelectedWorkspaceWritable,
+  bindWorkspaceSqlite,
+  type CoreDb,
+  openWorkspaceReadDb,
+} from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import {
   assertWorkspaceBackupCut,
@@ -93,6 +98,7 @@ export interface WorkspaceRecoverySelectedInput {
 }
 /** Reads native Workspace lifecycle without creating or recovering a missing database. */
 function source(dataRoot: string, workspaceId: string) {
+  assertSelectedWorkspaceWritable(dataRoot, workspaceId);
   const db = openRecoveryDatabase(workspaceDbPath(dataRoot, workspaceId));
   const row = db
     .prepare('SELECT revision, record_json FROM control_workspaces WHERE id=?')
@@ -298,7 +304,8 @@ export function inspectWorkspaceRecoveryAtCore(
             : 'quarantined',
     selection: input.selection,
     ...(current ? { currentRevision: current.revision } : {}),
-    nextAction: row.state === 'prepared' ? 'finish' : 'none',
+    nextAction:
+      row.state !== 'prepared' ? 'none' : input.selection.kind === 'capture' ? 'finish' : 'abandon',
   };
 }
 /** Offline inspection keeps its root lock and delegates retained Core report selection. */
@@ -308,7 +315,8 @@ export async function inspectWorkspaceRecovery(
   return withRecoveryRoot(input.dataRoot, async (core) => {
     const id =
       input.selection.kind === 'capture' ? input.selection.backupId : input.selection.requestId;
-    if (!readRecoveryExecution(core, id)) return incompleteCapture(input, 'inspect');
+    const selected = readRecoveryExecution(core, id);
+    if (!selected) return incompleteCapture(input, 'inspect');
     if (input.selection.kind !== 'capture') return inspectWorkspaceRecoveryAtCore(core, input);
     const current = source(input.dataRoot, input.workspaceId);
     try {
@@ -499,9 +507,13 @@ export function readWorkspaceCaptureRecoveryAtCore(
 ) {
   if (resolve(core.dataRoot) !== resolve(input.dataRoot) || input.selection.kind !== 'capture')
     refuseRecovery('recovery-required');
-  if (!existsSync(join(core.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')))
-    refuseRecovery('recovery-required');
-  const db = openWorkspaceReadDb(core.dataRoot, input.workspaceId);
+  const db = (() => {
+    try {
+      return openWorkspaceReadDb(core.dataRoot, input.workspaceId);
+    } catch {
+      return refuseRecovery('recovery-required');
+    }
+  })();
   try {
     const row = readNativeProduct(
       nativeProductScope(core.dataRoot, { kind: 'workspace', workspaceId: input.workspaceId }),
@@ -655,7 +667,7 @@ export async function finishWorkspaceCaptureAtCore(
   input: WorkspaceRecoverySelectedInput,
   freeze: WorkspaceFrozenAdmission
 ): Promise<WorkspaceRecoveryCliReport> {
-  const owner = sourceCaptureOwner(policy, input, freeze);
+  let owner = sourceCaptureOwner(policy, input, freeze);
   let facts = owner.current();
   if (facts.capture.state === 'abandoned' || facts.owned?.state === 'abandoned')
     refuseRecovery('request-conflict');
@@ -684,6 +696,8 @@ export async function finishWorkspaceCaptureAtCore(
       capture: verified.report,
       result: recoveryReport('capture', 'prepared', verified.report),
     });
+    // Native OPEN must use the binding for the proof that source preparation just committed.
+    owner = sourceCaptureOwner(policy, input, freeze);
     facts = owner.current();
   }
   if (

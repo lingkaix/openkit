@@ -75,6 +75,11 @@ import type { VaultReferenceRecord } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import type { CreateVaultInjectionReceiptInput } from '../vault-injection-receipts.js';
+import {
+  isSuppliedWorkspaceRepositoryRoot,
+  workspaceRepositoryRootId,
+  workspaceRepositorySource,
+} from '../workspace/repository-source.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import {
   isSchedulerExecutionBusyRefusal,
@@ -105,6 +110,7 @@ import {
   assertSupportedWorkspaceSourceInputs,
   assertWorkspaceSourcePolicy,
   blockedWorkspaceSource,
+  WORKSPACE_REPOSITORY_RECOVERY,
 } from './workspace-source-admission.js';
 
 type Turn = z.infer<typeof TurnSchema>;
@@ -1207,9 +1213,15 @@ function workspaceInputSource(
   input: Omit<ResolveAgentEnvironmentPackageInput, 'captureCoverage'>
 ): Record<string, unknown> {
   const sourceRef = input.workspaceSourceRefs?.[root.id];
+  const authored = input.agentSetup.manifest.workspace?.inputs?.find(
+    (entry) => entry.id === root.id
+  );
+  const attached = !authored && isSuppliedWorkspaceRepositoryRoot(root);
+  const retrySource =
+    'Reload source configuration and submit a new request, or remove this source input.';
   if (!sourceRef || !input.workspaceDataSourceCatalog) {
     throw blockedWorkspaceSource(
-      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. Reload source configuration and submit a new request, or remove this source input.`
+      `Workspace data source catalog required for sourceRef: ${sourceRef ?? root.id}. ${retrySource}`
     );
   }
   const workspaceId = workspaceIdForOwner(input.turn.owner);
@@ -1218,21 +1230,20 @@ function workspaceInputSource(
     current = input.readRuntimeConfig?.();
   } catch {
     throw blockedWorkspaceSource(
-      'Current workspace source authority is unavailable. Reload source configuration and submit a new request, or remove this source input.'
+      `Current workspace source authority is unavailable. ${retrySource}`
     );
   }
-  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb);
-  const currentCatalog = current.workspaceDataSourceCatalogs?.find(
+  const currentCatalog = current?.workspaceDataSourceCatalogs?.find(
     (entry) => entry.workspaceId === workspaceId
   )?.catalog;
+  const recovery =
+    attached && workspaceRepositorySource(currentCatalog)
+      ? WORKSPACE_REPOSITORY_RECOVERY
+      : undefined;
+  assertWorkspaceSourcePolicy(current, workspaceId, input.turn.threadId, input.coreDb, recovery);
   if (!currentCatalog) {
-    throw blockedWorkspaceSource(
-      'Current workspace source catalog is unavailable. Reload source configuration and submit a new request, or remove this source input.'
-    );
+    throw blockedWorkspaceSource(`Current workspace source catalog is unavailable. ${retrySource}`);
   }
-  const authored = input.agentSetup.manifest.workspace?.inputs?.find(
-    (entry) => entry.id === root.id
-  );
   if (authored && (authored.sourceRef !== sourceRef || authored.access !== root.access)) {
     throw blockedWorkspaceSource(
       'Workspace source selection changed before dispatch. Refresh the selected source and submit a new request.'
@@ -1250,6 +1261,13 @@ function workspaceInputSource(
     const live = resolveWorkspaceDataSourceReference({ ...request, catalog: currentCatalog });
     locator = requireCredentialFreeHttpsGitLocator(resolved.locator);
     if (
+      attached &&
+      (workspaceRepositorySource(input.workspaceDataSourceCatalog)?.id !== sourceRef ||
+        workspaceRepositoryRootId(resolved.catalogEntryDigest) !== root.id)
+    ) {
+      throw new Error('The attached repository changed after this Turn was queued.');
+    }
+    if (
       live.catalogEntryDigest !== resolved.catalogEntryDigest ||
       resolved.sourceKind !== 'git' ||
       resolved.vaultGrantRef ||
@@ -1259,7 +1277,7 @@ function workspaceInputSource(
     }
   } catch (error) {
     throw blockedWorkspaceSource(
-      `${error instanceof Error ? error.message : String(error)} Refresh the selected source and submit a new request, or remove this source input.`
+      `${error instanceof Error ? error.message : String(error)} ${recovery ?? 'Refresh the selected source and submit a new request, or remove this source input.'}`
     );
   }
 

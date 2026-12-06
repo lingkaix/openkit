@@ -193,6 +193,8 @@ import {
   ensureLayoutDirectories,
   ensureWorkspaceLayoutRoot,
   WorkOwnershipViolationError,
+  workspaceDbPath,
+  workspaceFileDbPath,
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
@@ -759,7 +761,12 @@ export function nativeProductMetadataScope(
       ? (workspaceRoot ?? join(dataRoot, 'workspaces', owner.workspaceId))
       : join(dataRoot, 'server');
   return {
-    path: join(root, 'db', owner.kind === 'workspace' ? 'workspace.sqlite' : 'core.sqlite'),
+    path:
+      owner.kind === 'workspace'
+        ? workspaceRoot === undefined
+          ? workspaceDbPath(dataRoot, owner.workspaceId)
+          : workspaceFileDbPath(workspaceRoot, owner.workspaceId)
+        : join(root, 'db', 'core.sqlite'),
     owner,
   };
 }
@@ -835,7 +842,12 @@ export function nativeProductScope(
       ? (workspaceRoot ?? join(dataRoot, 'workspaces', owner.workspaceId))
       : join(dataRoot, 'server');
   return {
-    path: join(root, 'db', owner.kind === 'workspace' ? 'workspace.sqlite' : 'core.sqlite'),
+    path:
+      owner.kind === 'workspace'
+        ? workspaceRoot === undefined
+          ? workspaceDbPath(dataRoot, owner.workspaceId)
+          : workspaceFileDbPath(workspaceRoot, owner.workspaceId)
+        : join(root, 'db', 'core.sqlite'),
     owner,
     contentMount: {
       root: join(root, 'evidence', 'backend'),
@@ -2232,7 +2244,13 @@ export function loadWorkspaceFileRecords(
     assertSafeWorkspacePathSegment(workspaceId, 'Workspace id');
     if (!isScopeAdmitted(dataRoot, 'workspace', workspaceId))
       throw new Error('Workspace authority is refused.');
-    return [loadWorkspace(join(dataRoot, 'workspaces', workspaceId), workspaceId)];
+    return [
+      loadWorkspace(
+        join(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        workspaceDbPath(dataRoot, workspaceId)
+      ),
+    ];
   }
   const workspacesRoot = join(dataRoot, 'workspaces');
   if (!lstatSync(workspacesRoot, { throwIfNoEntry: false })) return [];
@@ -2244,7 +2262,13 @@ export function loadWorkspaceFileRecords(
     assertSafeWorkspacePathSegment(workspaceId, 'Workspace id');
     if (!isScopeAdmitted(dataRoot, 'workspace', workspaceId)) continue;
     try {
-      records.push(loadWorkspace(join(workspacesRoot, workspaceId), workspaceId));
+      records.push(
+        loadWorkspace(
+          join(workspacesRoot, workspaceId),
+          workspaceId,
+          workspaceDbPath(dataRoot, workspaceId)
+        )
+      );
     } catch (error) {
       if (error instanceof WorkOwnershipViolationError) throw error;
       refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records' });
@@ -2364,7 +2388,11 @@ export function writeWorkspaceFileRecords(
  * @param workspaceId Workspace directory id.
  * @returns Loaded canonical workspace records.
  */
-export function loadWorkspace(workspaceRoot: string, workspaceId: string): WorkspaceFileRecords {
+export function loadWorkspace(
+  workspaceRoot: string,
+  workspaceId: string,
+  databasePath = workspaceFileDbPath(workspaceRoot, workspaceId)
+): WorkspaceFileRecords {
   assertExistingWorkspaceDirectoryParents(workspaceRoot);
   const retiredWorkspacePath = join(workspaceRoot, 'workspace.json');
   const workspaceConfigPath = join(workspaceRoot, 'config', 'workspace.jsonc');
@@ -2378,10 +2406,10 @@ export function loadWorkspace(workspaceRoot: string, workspaceId: string): Works
     );
   }
 
-  const productReader = openControlStoreProductReadHandle(
-    join(workspaceRoot, 'db', 'workspace.sqlite'),
-    { kind: 'workspace', workspaceId }
-  );
+  const productReader = openControlStoreProductReadHandle(databasePath, {
+    kind: 'workspace',
+    workspaceId,
+  });
   let workspaceRecord: z.infer<typeof WorkspaceSystemRecordSchema>;
   const threads: Thread[] = [];
   try {
@@ -2417,11 +2445,14 @@ export function loadWorkspace(workspaceRoot: string, workspaceId: string): Works
     );
   }
 
-  const scope = nativeProductScope(
-    dirname(dirname(workspaceRoot)),
-    { kind: 'workspace', workspaceId },
-    workspaceRoot
-  );
+  const scope = {
+    ...nativeProductScope(
+      dirname(dirname(workspaceRoot)),
+      { kind: 'workspace', workspaceId },
+      workspaceRoot
+    ),
+    path: databasePath,
+  };
   const turns: Turn[] = [];
   const itemRevisions: Item[] = [];
   const streamEvents: Array<readonly [string, readonly SseEventEnvelope[]]> = [];
@@ -2442,11 +2473,21 @@ export function loadWorkspace(workspaceRoot: string, workspaceId: string): Works
   const turnsById = new Map(turns.map((turn) => [turn.id, turn]));
   const artifacts = readWorkspaceArtifacts(workspaceRoot, workspaceId, threadIds, turnsById);
   // Published scopes select their current SQL authority. Missing heads never authorize a file fallback.
-  const selection = readAdmittedWorkspaceKnowledgeSelection(workspaceRoot, workspaceId);
+  const knowledgeDb = {
+    scope: 'workspace' as const,
+    workspaceId,
+    sqlite: getWorkspaceProductReadHandle(databasePath, { kind: 'workspace', workspaceId }).sqlite,
+  };
+  const selection = readAdmittedWorkspaceKnowledgeSelection(
+    workspaceRoot,
+    workspaceId,
+    knowledgeDb
+  );
   const knowledge = readWorkspaceKnowledgePages(workspaceRoot, selection);
   const { knowledgeProposals, knowledgeProposalReviews } = readWorkspaceKnowledgeProposalInventory(
     workspaceRoot,
-    workspaceId
+    workspaceId,
+    knowledgeDb
   );
   const knowledgeSources = loadKnowledgeSources(
     workspaceRoot,
@@ -2556,12 +2597,15 @@ export function projectWorkspaceSystemRecord(workspace: WorkspaceRecord) {
   return preserveDescriptiveRecord(record, known, known) as typeof known;
 }
 
-/** Reads the complete native transcript, never a mutable event file. */
-export function readWorkspaceTurnEvents(workspaceRoot: string, turn: Turn): SseEventEnvelope[] {
-  return readNativeTurnEvents(
-    nativeProductScope(dirname(dirname(workspaceRoot)), turn.owner, workspaceRoot),
-    turn
-  ) as SseEventEnvelope[];
+/** Reads the complete transcript from the selected native Workspace scope. */
+export function readWorkspaceTurnEvents(scope: NativeProductScope, turn: Turn): SseEventEnvelope[] {
+  if (
+    scope.owner.kind !== 'workspace' ||
+    turn.owner.kind !== 'workspace' ||
+    scope.owner.workspaceId !== turn.owner.workspaceId
+  )
+    throw new Error('Workspace transcript requires its owning Workspace.');
+  return readNativeTurnEvents(scope, turn) as SseEventEnvelope[];
 }
 
 /**
@@ -2744,7 +2788,7 @@ export function readAdmittedWorkspaceKnowledgeSelection(
   const owner = { kind: 'workspace' as const, workspaceId };
   const sqlite =
     workspaceDb?.sqlite ??
-    getWorkspaceProductReadHandle(join(workspaceRoot, 'db', 'workspace.sqlite'), owner).sqlite;
+    getWorkspaceProductReadHandle(workspaceFileDbPath(workspaceRoot, workspaceId), owner).sqlite;
   if (workspaceDb && (workspaceDb.scope !== 'workspace' || workspaceDb.workspaceId !== workspaceId))
     throw new Error('Workspace Knowledge binding is recovery_required.');
   const config = readRetainedV1(
@@ -2818,7 +2862,7 @@ function* readWorkspaceKnowledgeProposalInventoryWithOwners(
     throw new Error('Workspace Knowledge Proposal binding is recovery_required.');
   const sqlite =
     workspaceDb?.sqlite ??
-    getWorkspaceProductReadHandle(join(workspaceRoot, 'db', 'workspace.sqlite'), {
+    getWorkspaceProductReadHandle(workspaceFileDbPath(workspaceRoot, workspaceId), {
       kind: 'workspace',
       workspaceId,
     }).sqlite;

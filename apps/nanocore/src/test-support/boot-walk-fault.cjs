@@ -3,7 +3,7 @@
 
 // Fault fixture only: it refuses selected SQLite reads and writes nothing, except writerGoal.
 // OPENKIT_TEST_BOOT_WALK_FAULT =
-//   { workspaceId?, fail?, within?, outside?, after?, times?, miss?, arm?, live?, shared?, census?,
+//   { database?, workspaceId?, fail?, within?, outside?, after?, times?, miss?, arm?, live?, shared?, census?,
 //     writer?, writerSql?, writerWithin?, writerAfter?, writerWatch?, writerGoal?, label }.
 // - fail: SQL text that throws on the named Workspace's own database in Main once armed.
 // - within / outside: the fail applies only while one listed function is / no listed function is
@@ -39,7 +39,7 @@
   const Database = createRequire(path.join(__dirname, '..', '..', 'package.json'))(
     'better-sqlite3'
   );
-  const scoped = path.join('workspaces', fault.workspaceId ?? '', 'db', 'workspace.sqlite');
+  const scoped = fault.database;
   // Owner reads sit deep below the Boot walk, so read the whole stack, not the default ten frames.
   const stack = () => {
     const limit = Error.stackTraceLimit;
@@ -63,7 +63,7 @@
         const name = typeof database?.name === 'string' ? database.name : '';
         if (
           !changed &&
-          name.endsWith(scoped) &&
+          name === scoped &&
           !database.inTransaction &&
           stack().includes('prepareControlPendingPlan')
         ) {
@@ -85,7 +85,7 @@
         const name = typeof this.database?.name === 'string' ? this.database.name : '';
         if (
           !entered &&
-          name.endsWith(scoped) &&
+          name === scoped &&
           /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(String(this.source))
         ) {
           entered = true;
@@ -102,7 +102,7 @@
     statement.get = function (...args) {
       const name = typeof this.database?.name === 'string' ? this.database.name : '';
       if (
-        name.endsWith(scoped) &&
+        name === scoped &&
         String(this.source) === (fault.writerSql ?? 'SELECT * FROM control_turns WHERE id=?') &&
         stack().includes(fault.writerWithin ?? 'prepareControlItemAppend') &&
         writerPassed++ >= (fault.writerAfter ?? 0)
@@ -157,7 +157,7 @@
       (armed ||
         (disarmed && fault.live && listed(fault.live).some((name) => stack().includes(name)))) &&
       fault.fail &&
-      name.endsWith(scoped) &&
+      name === scoped &&
       sql.includes(fault.fail) &&
       (!fault.within || listed(fault.within).some((name) => stack().includes(name))) &&
       (!fault.outside || !listed(fault.outside).some((name) => stack().includes(name))) &&

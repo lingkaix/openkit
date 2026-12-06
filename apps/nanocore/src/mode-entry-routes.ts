@@ -186,7 +186,11 @@ import {
   recoverWorkerCheckpointStopReason,
   resolveInterruptedWorkerRetryDecision,
 } from './runtime/worker-recovery.js';
-import { isTerminalWorkerTurnStage, workerTurnStageForStopReason } from './runtime/worker-stage.js';
+import {
+  isTerminalWorkerTurnStage,
+  taskModeStateForStopReason,
+  workerTurnStageForStopReason,
+} from './runtime/worker-stage.js';
 import {
   terminalizeGovernedWorkerTurn,
   workerTurnTerminalPublication,
@@ -2659,34 +2663,6 @@ function pendingRequestTaskState(
     return 'awaiting-human';
   }
   return fallback;
-}
-
-function taskModeStateForTurn(status: z.infer<typeof TurnSchema>['status']) {
-  switch (status) {
-    case 'completed':
-      return 'completed';
-    case 'failed':
-      return 'failed';
-    case 'cancelled':
-      return 'cancelled';
-    case 'interrupted':
-      return 'blocked';
-    default:
-      return 'running';
-  }
-}
-
-/**
- * Maps a canonical worker stop reason to the Task Mode state vocabulary.
- *
- * @param stopReason Canonical terminal worker outcome.
- * @returns Task Mode state owned by that outcome.
- */
-function taskModeStateForStopReason(stopReason: StopReason) {
-  if (stopReason === 'aborted') return 'cancelled';
-  return stopReason === 'length' || stopReason === 'budget_exhausted'
-    ? 'blocked'
-    : taskModeStateForTurn(turnStatusForCanonicalWorkerStopReason(stopReason));
 }
 
 /** Derives the same checkpoint failure summary for live closeout and recovery. */

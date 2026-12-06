@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,7 +10,14 @@ import {
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { copyVerifiedFile, createPrivateTree, removePrivateTree } from '@openkit/storage';
+import {
+  copyVerifiedFile,
+  createPrivateMetadataDirectory,
+  createPrivateTree,
+  publishCanonicalPath,
+  removeAuthoredFileSync,
+  removePrivateTree,
+} from '@openkit/storage';
 import type { Actor } from '../auth/identity.js';
 import {
   isScopeAdmitted,
@@ -27,7 +34,7 @@ import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { WorkspaceDeletionRequestRecord } from '../workspace-deletion-request.js';
 import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { FileAdmissionError, FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandInputHash } from './control-store-input.js';
 import type { WorkspaceFrozenAdmission } from './control-store-worker-client.js';
 import {
@@ -38,14 +45,24 @@ import {
   workspaceRecoveryCandidateDigest as candidateDigest,
   inventoryRegularFiles,
 } from './data-root-backup.js';
-import type { CoreDb } from './db.js';
+import {
+  type CoreDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceGenerationPath,
+  workspaceRestoreStagePath,
+} from './fs-layout.js';
 import { RECURRING_PORTABLE_PATHS } from './recurring-portable-history.js';
 import {
   inspectWorkspaceSnapshot,
+  inventorySanitizedWorkspace,
   invokeWorkspaceRecoveryOperation,
-  readBlockers,
   readWorkspaceBackupManifest,
   readWorkspaceRecoveryBlockers,
   stageWorkspaceBackup,
@@ -54,6 +71,7 @@ import {
   workspaceSnapshotOperationPolicy,
 } from './workspace-backup.js';
 import {
+  readWorkspaceSnapshotMetadata,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   type WorkspaceBackupManifest,
 } from './workspace-backup-bundle.js';
@@ -63,6 +81,15 @@ import {
   nativeProductScope,
   syncCanonicalDirectory,
 } from './workspace-file-records.js';
+import {
+  commitWorkspaceLifecycle,
+  planWorkspaceGoalStops,
+  preflightWorkspaceGeneration,
+  readWorkspaceDrainCensus,
+  readWorkspaceLifecycleReceipt,
+  runWorkspaceLifecycleExclusive,
+  workspaceLifecycleConflict,
+} from './workspace-lifecycle.js';
 import {
   abandonWorkspaceCaptureAtCore,
   finishWorkspaceCaptureAtCore,
@@ -85,6 +112,7 @@ import {
   listRecoveryExecutions,
   openRecoveryDatabase,
   publishRecoveryProof,
+  type ReadStoppedWorkspaceTaskEvidence,
   type RecoveryExecution,
   type RecoveryProof,
   readRecoveryExecution,
@@ -172,7 +200,7 @@ function requestIdentity(input: TargetArgs) {
         ),
       ];
 }
-/** Publishes a proved candidate before one Core registration/result transaction; failure retains ownership. */
+/** Replays an existing result or places an exact historical deleted-recovery target. */
 async function finishTarget(
   owner: TargetCoreOwner,
   owned: RecoveryExecution,
@@ -193,6 +221,7 @@ async function finishTarget(
   if (expectedRelease && !isDeepStrictEqual(expectedRelease, owned.proof.manifest.release))
     refuseRecovery('release-mismatch');
   mapping(core, input, owned.proof.manifest, owned.proof.capture.manifestDigest);
+  if (!owner.deletedRecovery) refuseWholeTreePlacement();
   const workspaceId = owned.workspace_id;
   const final = join(core.dataRoot, 'workspaces', workspaceId);
   const predecessor = workspaceRecoveryPredecessorRoot(owned);
@@ -250,6 +279,14 @@ async function finishTarget(
     deps.atBoundary?.('after-registration-commit');
     return report;
   });
+}
+
+/** A rejected placement retains its private proof for the existing abandon command. */
+function refuseWholeTreePlacement(): never {
+  throw new WorkspaceRecoveryError(
+    'recovery-required',
+    'Legacy whole-tree placement is deferred. Use openkit-restore workspace abandon for this admission.'
+  );
 }
 
 /** Checks the exact retained target on private bytes without acquiring a published Main writer. */
@@ -444,9 +481,92 @@ export async function admitWorkspaceBackup(
   input: WorkspaceTargetRecoveryInput,
   deps: WorkspaceRecoveryDependencies = {}
 ): Promise<WorkspaceRecoveryCliReport> {
-  return withRecoveryRoot(input.dataRoot, (core, fileAdmission) =>
-    admitTarget({ core, fileAdmission }, input, deps)
-  );
+  return withRecoveryRoot(input.dataRoot, async (core, fileAdmission, readStoppedTaskEvidence) => {
+    if (input.command === 'move-in') return admitTarget({ core, fileAdmission }, input, deps);
+    const owner = { coreDb: core, workspaceId: input.workspaceId };
+    const scope = nativeProductScope(core.dataRoot, { kind: 'server' });
+    let restoreFailed = false;
+    try {
+      const prior = readWorkspaceLifecycleReceipt(
+        owner,
+        'workspace.backup-restore',
+        input.requestId
+      );
+      if (prior) {
+        const committed = WorkspaceSnapshotReportSchema.parse(JSON.parse(prior));
+        if (!committed.capture) refuseRecovery('recovery-required');
+        readWorkspaceLifecycleReceipt(
+          owner,
+          'workspace.backup-restore',
+          input.requestId,
+          restoreRequestHash({ ...input, backupId: committed.capture.backupId })
+        );
+        let manifest: WorkspaceBackupManifest | undefined;
+        try {
+          manifest = readWorkspaceBackupManifest(input.bundleRoot);
+        } catch (error) {
+          // A damaged bundle cannot repeat any effect after an exact committed request.
+          if (!(error instanceof WorkspaceRecoveryError && error.code === 'invalid-bundle'))
+            throw error;
+        }
+        if (
+          manifest &&
+          (manifest.backupId !== committed.capture.backupId ||
+            manifest.workspaceId !== input.workspaceId ||
+            `sha256:${sha256Hex(await readFile(join(input.bundleRoot, WORKSPACE_BACKUP_MANIFEST_FILE)))}` !==
+              committed.capture.manifestDigest)
+        )
+          refuseRecovery('request-conflict');
+        const { source, ...capture } = committed.capture;
+        return recoveryReport('restore', 'restored', { ...capture, ...(source ? { source } : {}) });
+      }
+      const manifest = readWorkspaceBackupManifest(input.bundleRoot);
+      if (manifest.workspaceId !== input.workspaceId) refuseRecovery('deployment-mismatch');
+      const result = await restoreArchivedWorkspace(
+        {
+          coreDb: core,
+          dataRoot: core.dataRoot,
+          currentAuthority: () => assertTargetRecoveryOwner({ core }, input.dataRoot),
+          sourceBundle: input.bundleRoot,
+          readStoppedTaskEvidence,
+          verification: {
+            ...WORKSPACE_BACKUP_POLICY,
+            admission: fileAdmission,
+            expectedRelease: input.expectedRelease,
+            stagingParent: dirname(resolve(input.bundleRoot)),
+          },
+        },
+        { ...input, backupId: manifest.backupId }
+      );
+      if (!result.capture) refuseRecovery('recovery-required');
+      const { source, ...capture } = result.capture;
+      return recoveryReport('restore', 'restored', { ...capture, ...(source ? { source } : {}) });
+    } catch (error) {
+      restoreFailed = true;
+      if (error instanceof OperationError && error.code === 'workspace_lifecycle_conflict')
+        throw new WorkspaceRecoveryError('recovery-required', error.message);
+      if (error instanceof OperationError && error.code === 'request-conflict')
+        refuseRecovery('request-conflict');
+      if (
+        error instanceof ControlStoreWorkerError &&
+        error.code === 'no-space' &&
+        error.commit === 'not-committed'
+      )
+        refuseRecovery('capacity-exceeded');
+      throw error;
+    } finally {
+      await getControlStoreWorkerClient()
+        .close(`core:${scope.path}`)
+        .catch((error: unknown) => {
+          // A guard can refuse before the first native Core open. Keep the primary failure.
+          if (
+            !restoreFailed &&
+            !(error instanceof ControlStoreWorkerError && error.code === 'not-open')
+          )
+            throw error;
+        });
+    }
+  });
 }
 
 /** Prepares and places a target through the already-owned Core and exact live freeze. */
@@ -695,6 +815,7 @@ async function admitTarget(
       result,
     }
   );
+  // Complete the proof on the private candidate. finishTarget still fences legacy placement.
   const owned = readRecoveryExecution(core, input.requestId)!;
   const map = mapping(core, input, owned.proof.manifest, owned.proof.capture.manifestDigest);
   const previousProofHash = commandInputHash(owned.proof);
@@ -1156,7 +1277,7 @@ async function decideWorkspaceRecovery(
       const blockers = inspect();
       if (blockers.length) return blockers;
       hold = getControlStoreWorkerClient().tryPauseForWorkspaceCapture(
-        `workspace:${join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')}`
+        `workspace:${workspaceDbPath(owned.dataRoot, input.workspaceId)}`
       );
       return hold
         ? []
@@ -1236,7 +1357,7 @@ async function decideWorkspaceRecovery(
         try {
           // This recovery preflight has no later capture-read phases.
           await getControlStoreWorkerClient().finishCaptureReads(
-            `workspace:${join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')}`
+            `workspace:${workspaceDbPath(owned.dataRoot, input.workspaceId)}`
           );
         } finally {
           release?.();
@@ -1324,10 +1445,23 @@ export function createWorkspaceRestoreOperationImplementations(
       invokeWorkspaceRecoveryOperation(async () => {
         const owned = workspaceSnapshotOperationPolicy(dependencies, context);
         const selected = { ...input, dataRoot: owned.dataRoot };
-        if (input.selection.kind === 'admission')
+        if (input.selection.kind === 'admission') {
+          const receipt = readWorkspaceLifecycleReceipt(
+            { coreDb: owned.coreDb, workspaceId: input.workspaceId },
+            'workspace.backup-restore',
+            input.selection.requestId
+          );
+          if (receipt) {
+            return WorkspaceSnapshotReportSchema.parse({
+              ...WorkspaceSnapshotReportSchema.parse(JSON.parse(receipt)),
+              command: 'inspect',
+              selection: input.selection,
+            });
+          }
           return WorkspaceSnapshotReportSchema.parse(
             inspectWorkspaceRecoveryAtCore(owned.coreDb, selected)
           );
+        }
         const facts = readWorkspaceCaptureRecoveryAtCore(owned.coreDb, selected);
         const state = facts.capture;
         const current = facts;
@@ -1365,197 +1499,325 @@ export function createWorkspaceRestoreOperationImplementations(
         });
       }),
     'workspace.backup-restore': (input: Input, context: AdmittedOperationContext) =>
-      invokeWorkspaceRecoveryOperation(async () => {
-        const owned = workspaceSnapshotOperationPolicy(dependencies, context);
-        const manager = dependencies.runtimeConfigManager;
-        if (
-          !manager ||
-          manager.getDataRoot() === null ||
-          resolve(manager.getDataRoot()!) !== resolve(owned.dataRoot)
-        )
-          throw new OperationError(
-            'operation_storage_unavailable',
-            'Workspace configuration is unavailable.',
-            503
-          );
-        const target: WorkspaceTargetRecoveryInput = {
-          command: 'restore',
-          dataRoot: owned.dataRoot,
-          bundleRoot: join(
-            owned.dataRoot,
-            'server/backups/workspaces',
-            input.workspaceId,
-            input.backupId
-          ),
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          acknowledgeLostSafety: input.acknowledgeLostSafety,
-          expectedRelease: owned.verification.expectedRelease,
-          snapshotSource: {
-            dataRoot: owned.dataRoot,
-            source: {
-              kind: 'local-snapshot',
-              workspaceId: input.workspaceId,
-              backupId: input.backupId,
-            },
-          },
-        };
-        const previous = originalTargetRequest(owned.coreDb, target);
-        // Original committed replay never freezes or rewrites current healthy work.
-        if (
-          previous?.state === 'finished' &&
-          isScopeAdmitted(owned.dataRoot, 'workspace', input.workspaceId)
-        ) {
-          owned.currentAuthority();
-          return WorkspaceSnapshotReportSchema.parse(previous.proof.result);
-        }
-        const storeRoot = owned.store.getDataRoot();
-        if (!storeRoot || resolve(storeRoot) !== resolve(owned.dataRoot))
-          throw new Error('Store Workspace mutations must use their native scope owner.');
-        const inspect = () =>
-          previous
-            ? readWorkspaceRecoveryBlockers(
-                {
-                  coreDb: owned.coreDb,
-                  store: owned.store,
-                  workspaceId: input.workspaceId,
-                  operation: 'restore',
-                },
-                previous
-              )
-            : readBlockers({
-                coreDb: owned.coreDb,
-                store: owned.store,
-                workspaceId: input.workspaceId,
-                operation: 'restore',
-              });
-        let hold: Promise<() => void> | null = null;
-        const inspectAndHold = () => {
-          const blockers = inspect();
-          if (blockers.length) return blockers;
-          hold = getControlStoreWorkerClient().tryPauseForWorkspaceCapture(
-            `workspace:${join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')}`
-          );
-          return hold
-            ? []
-            : [
-                {
-                  kind: 'publication' as const,
-                  reason: 'pending-publication' as const,
-                  reference: { workspaceId: input.workspaceId },
-                  actions: [],
-                },
-              ];
-        };
-        const wasClosed = getControlStoreWorkerClient().isWorkspaceMutationClosed(
-          owned.dataRoot,
-          input.workspaceId
-        );
-        const freeze = previous
-          ? resumeWorkspaceRecoveryOwner(owned.coreDb, previous, inspectAndHold)
-          : getControlStoreWorkerClient().tryFreezeWorkspace(
-              owned.dataRoot,
-              input.workspaceId,
-              inspectAndHold
-            );
-        if (freeze.status !== 'frozen')
-          throw new OperationError(
-            freeze.status === 'busy' && wasClosed ? 'workspace_frozen' : 'workspace_blocked',
-            'Workspace restore is not admitted.',
-            409,
-            {
-              details: {
-                workspaceId: input.workspaceId,
-                operation: 'restore',
-                retryable: freeze.status === 'busy' && wasClosed,
-                blockers:
-                  freeze.status === 'blocked'
-                    ? freeze.blockers
-                    : [
-                        {
-                          kind: 'publication',
-                          reason: wasClosed ? 'frozen' : 'pending-publication',
-                          reference: { workspaceId: input.workspaceId },
-                          actions: [],
-                        },
-                      ],
-              },
-            }
-          );
-        let releaseHold: (() => void) | undefined;
-        try {
-          try {
-            if (!hold) refuseRecovery('recovery-required');
-            releaseHold = await hold;
-            owned.currentAuthority();
-            const blockers = inspect();
-            if (blockers.length)
-              throw new OperationError(
-                'workspace_blocked',
-                'Workspace restore is not admitted.',
-                409,
-                {
-                  details: {
-                    workspaceId: input.workspaceId,
-                    operation: 'restore',
-                    retryable: false,
-                    blockers,
-                  },
-                }
-              );
-          } finally {
-            try {
-              // End the preflight generation before native replacement or a later retry.
-              await getControlStoreWorkerClient().finishCaptureReads(
-                `workspace:${join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite')}`
-              );
-            } finally {
-              // Native lifecycle posts must not wait on this operation's own hold.
-              releaseHold?.();
-            }
-          }
-          const owner = {
-            core: owned.coreDb,
-            fileAdmission: owned.verification.admission,
-            native: { freeze },
-            currentAuthority: owned.currentAuthority,
-            actor: publicOperationActor(context),
-          };
-          await admitWorkspaceBackupAtCore(owner, target);
-          owned.currentAuthority();
-          const report = await activateWorkspaceRecoveryAtCore(owner, {
-            requestId: input.requestId,
-            store: owned.store,
-            runtimeConfigManager: manager,
-            currentAuthority: owned.currentAuthority,
-          });
-          return WorkspaceSnapshotReportSchema.parse(report);
-        } catch (error) {
-          const current = readRecoveryExecution(owned.coreDb, input.requestId);
-          if (
-            current &&
-            current.workspace_id === input.workspaceId &&
-            current.state !== 'abandoned'
-          ) {
-            refuseScope(owned.dataRoot, {
-              scope: 'workspace',
-              id: input.workspaceId,
-              check: 'recovery',
-            });
-            getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(
-              owned.dataRoot,
-              input.workspaceId,
-              {
-                admissionId: current.admission_id,
-                revision: current.revision - (current.state === 'finished' ? 1 : 0),
-                candidateRef: current.candidate_ref,
-              }
-            );
-          }
-          throw error;
-        } finally {
-          freeze.release();
-        }
-      }),
+      invokeWorkspaceRecoveryOperation(() =>
+        restoreArchivedWorkspace(workspaceSnapshotOperationPolicy(dependencies, context), input)
+      ),
   };
+}
+
+/** Refuses ambiguous paths without following symbolic links. */
+async function restoreEntryExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+const restorePredecessorRequired =
+  'Restore requires an Archived Workspace. Use workspace.archive before retrying restore.';
+
+/** Binds one restore receipt to its exact Workspace, backup and explicit loss consent. */
+function restoreRequestHash(input: {
+  workspaceId: string;
+  backupId: string;
+  acknowledgeLostSafety: boolean;
+}): string {
+  return commandInputHash({
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+    acknowledgeLostSafety: input.acknowledgeLostSafety,
+  });
+}
+
+/** Reads persisted NanoHost evidence only when the final census needs to prove cancellation. */
+async function readStoppedRestoreDrainCensus(
+  db: WorkspaceDb,
+  coreDb: CoreDb,
+  readStoppedTaskEvidence: ReadStoppedWorkspaceTaskEvidence
+): Promise<string[]> {
+  let needsNativeEvidence = false;
+  const provisional = readWorkspaceDrainCensus(db, coreDb, () => {
+    needsNativeEvidence = true;
+    return undefined;
+  });
+  if (!needsNativeEvidence) return provisional;
+
+  // The candidate is closed to writers, and the original Data Root remains locked across both reads.
+  return readStoppedTaskEvidence((readNativeEvidence) =>
+    readWorkspaceDrainCensus(db, coreDb, readNativeEvidence)
+  ).catch(() => refuseRecovery('safety-unproved'));
+}
+
+/** Stages and sanitizes an Archived target without replacing any predecessor database bytes. */
+async function restoreArchivedWorkspace(
+  owned: Pick<
+    ReturnType<typeof workspaceSnapshotOperationPolicy>,
+    'dataRoot' | 'coreDb' | 'currentAuthority' | 'verification'
+  > & {
+    actor?: Actor;
+    store?: FsStore;
+    sourceBundle?: string;
+    readStoppedTaskEvidence?: ReadStoppedWorkspaceTaskEvidence;
+  },
+  input: {
+    workspaceId: string;
+    backupId: string;
+    requestId: string;
+    acknowledgeLostSafety: boolean;
+  }
+) {
+  const { workspaceId, backupId } = input;
+  const { dataRoot, coreDb, actor } = owned;
+  const owner = { ...owned, workspaceId };
+  owned.currentAuthority();
+  const inputHash = restoreRequestHash(input);
+  const readReceipt = () =>
+    readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
+  // An ineligible request must not wait for a writer or a capture on an Active generation.
+  if (!readReceipt() && readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state !== 'archived')
+    throw workspaceLifecycleConflict(restorePredecessorRequired);
+  return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+    owned.currentAuthority();
+    const replay = readReceipt();
+    if (replay) {
+      const result = WorkspaceSnapshotReportSchema.parse(JSON.parse(replay));
+      if (
+        owned.sourceBundle &&
+        result.capture?.manifestDigest !==
+          `sha256:${sha256Hex(await readFile(join(owned.sourceBundle, WORKSPACE_BACKUP_MANIFEST_FILE)))}`
+      )
+        refuseRecovery('request-conflict');
+      return result;
+    }
+    const predecessor = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+    if (
+      predecessor?.state !== 'archived' ||
+      predecessor.generation === null ||
+      predecessor.deleteAfter
+    )
+      throw workspaceLifecycleConflict(restorePredecessorRequired);
+    const previousPath = workspaceDbPath(dataRoot, workspaceId);
+    const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+    const snapshotSource = owned.sourceBundle
+      ? undefined
+      : {
+          dataRoot,
+          source: { kind: 'local-snapshot' as const, workspaceId, backupId },
+        };
+    const bundleRoot =
+      owned.sourceBundle ?? join(dataRoot, 'server/backups/workspaces', workspaceId, backupId);
+    const manifest = owned.sourceBundle
+      ? readWorkspaceBackupManifest(bundleRoot)
+      : (
+          await readWorkspaceSnapshotMetadata({
+            ...WORKSPACE_BACKUP_POLICY,
+            dataRoot,
+            workspaceId,
+            backupId,
+          })
+        ).manifest;
+    if (manifest.sourceDeploymentId !== deploymentId) refuseRecovery('deployment-mismatch');
+    if (manifest.purpose !== 'backup') refuseRecovery('safety-unproved');
+    if (manifest.accounts.ownerId !== predecessor.ownerId)
+      throw new WorkspaceRecoveryError(
+        'safety-unproved',
+        'This backup belongs to a previous Workspace owner. Use workspace.unarchive to reopen the current Workspace, then capture a new backup under its current owner.'
+      );
+    if (manifest.requiredFeatures.length)
+      throw new WorkspaceRecoveryError(
+        'safety-unproved',
+        'This backup requires a feature unavailable for overwrite restore. Use workspace.unarchive to reopen the Archived predecessor.'
+      );
+    owned.currentAuthority();
+    const generation = predecessor.generation + 1;
+    const root = join(dataRoot, 'workspaces', workspaceId);
+    const path = workspaceGenerationPath(root, workspaceId, generation);
+    const stagingRoot = workspaceRestoreStagePath(dataRoot, workspaceId, generation);
+    if ((await restoreEntryExists(stagingRoot)) || (await restoreEntryExists(path)))
+      refuseRecovery('candidate-conflict');
+    // A capacity refusal must leave the cold predecessor unopened. The verified cut and
+    // private candidate coexist during staging, which rechecks capacity as it writes.
+    const inventoryBytes = manifest.inventory.reduce((sum, entry) => sum + BigInt(entry.bytes), 0n);
+    try {
+      owned.verification.admission
+        .reserve({
+          stagingBytes: inventoryBytes,
+          extractionBytes: inventoryBytes,
+          derivativeBytes: 0n,
+          publicationBytes: 0n,
+        })
+        .release();
+    } catch (error) {
+      if (error instanceof FileAdmissionError) refuseRecovery('capacity-exceeded');
+      throw error;
+    }
+    preflightWorkspaceGeneration(owner);
+    const restoring = await commitWorkspaceLifecycle(owner, freeze, 'W7', predecessor, {
+      ...(actor ? { actor } : {}),
+      currentAuthority: owned.currentAuthority,
+    });
+    const deadline = performance.now() + 120_000;
+    let stage: string | undefined;
+    let linked = false;
+    const newFiles: string[] = [];
+    try {
+      assertCanonicalDirectory(dirname(stagingRoot));
+      await createPrivateMetadataDirectory(stagingRoot);
+      stage = stagingRoot;
+      const candidate = join(stage, 'workspaces', workspaceId);
+      ensureCanonicalDirectory(dirname(candidate));
+      const staged = await stageWorkspaceBackup({
+        ...owned.verification,
+        bundleRoot,
+        ...(snapshotSource ? { snapshotSource } : {}),
+
+        candidateRoot: candidate,
+        expectedWorkspaceId: workspaceId,
+        expectedSourceDeploymentId: deploymentId,
+        purpose: 'backup',
+      });
+      const client = getControlStoreWorkerClient();
+      const scope = nativeProductScope(stage, { kind: 'workspace', workspaceId });
+      publishCanonicalPath(join(candidate, 'db', 'workspace.sqlite'), scope.path);
+      const database = `workspace:${scope.path}`;
+      client.setFileStorageAdmission(stage, owned.verification.admission.forPath(candidate));
+      await client.open({
+        database,
+        path: scope.path,
+        dataRoot: stage,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+      try {
+        const safety = await client.recoverySafety(database, {
+          workspaceId,
+          sourceDataRoot: dataRoot,
+          reuseWorkspaceFiles: true,
+        });
+        if (safety !== 'preserved') refuseRecovery('safety-unproved');
+        await client.recoveryCleanup(database, {
+          workspaceId,
+          action: 'workspace.restore',
+          preparation: {
+            now: new Date().toISOString(),
+            requiredFeatures: [],
+            restricted: false,
+            ownerId: predecessor.ownerId,
+            memberMappings: [],
+          },
+          summary: JSON.stringify({ backupId, manifestDigest: staged.report.manifestDigest }),
+        });
+        for (;;) {
+          if (performance.now() > deadline) refuseRecovery('recovery-required');
+          if (await client.recoveryHistory(database, workspaceId)) break;
+        }
+        const goals = (() => {
+          const reader = openWorkspaceReadDb(stage, workspaceId);
+          try {
+            return planWorkspaceGoalStops(owner, actor, reader);
+          } finally {
+            reader.sqlite.close();
+          }
+        })();
+        for (const goal of goals) {
+          if (performance.now() > deadline) refuseRecovery('recovery-required');
+          owned.currentAuthority();
+          if ((await client.goal(database, goal)).refusal) refuseRecovery('safety-unproved');
+        }
+      } finally {
+        await client.close(database);
+      }
+      const finalReader = openWorkspaceReadDb(stage, workspaceId);
+      try {
+        if (finalReader.sqlite.pragma('integrity_check', { simple: true }) !== 'ok')
+          refuseRecovery('invalid-database');
+        const blockers = owned.readStoppedTaskEvidence
+          ? await readStoppedRestoreDrainCensus(finalReader, coreDb, owned.readStoppedTaskEvidence)
+          : readWorkspaceDrainCensus(finalReader, coreDb);
+        if (blockers.length) refuseRecovery('safety-unproved');
+      } finally {
+        finalReader.sqlite.close();
+      }
+      const portablePath = join(candidate, 'db', 'workspace.sqlite');
+      publishCanonicalPath(scope.path, portablePath);
+      const finalInventory = await inventorySanitizedWorkspace(stage, workspaceId);
+      // The existing Workspace namespace retains immutable bytes across generations. Never
+      // overwrite a predecessor file to make the candidate readable.
+      for (const entry of finalInventory) {
+        if (entry.path === 'db/workspace.sqlite') continue;
+        const destination = join(root, entry.path);
+        const candidateFile = join(candidate, entry.path);
+        if (await restoreEntryExists(destination)) {
+          await copyVerifiedFile({
+            sourcePath: destination,
+            expectedBytes: entry.bytes,
+            expectedSha256: entry.sha256,
+            maxBytes: entry.bytes,
+          });
+        } else {
+          if (entry.path.startsWith('light-apps/') || entry.path.startsWith('config/'))
+            refuseRecovery('safety-unproved');
+          ensureCanonicalDirectory(dirname(destination));
+          await copyVerifiedFile({
+            sourcePath: candidateFile,
+            destinationPath: destination,
+            expectedBytes: entry.bytes,
+            expectedSha256: entry.sha256,
+            maxBytes: entry.bytes,
+            mode: entry.mode,
+          });
+          newFiles.push(destination);
+          syncCanonicalDirectory(dirname(destination));
+        }
+      }
+      if (performance.now() > deadline) refuseRecovery('recovery-required');
+      owned.currentAuthority();
+      if (await restoreEntryExists(path)) refuseRecovery('candidate-conflict');
+      try {
+        publishCanonicalPath(portablePath, path);
+        linked = true;
+      } catch (error) {
+        linked = !(await restoreEntryExists(portablePath)) && (await restoreEntryExists(path));
+        throw error;
+      }
+      const result = WorkspaceSnapshotReportSchema.parse(
+        recoveryReport('restore', 'restored', staged.report)
+      );
+      await commitWorkspaceLifecycle(owner, freeze, 'W1', restoring, {
+        ...(actor ? { actor } : {}),
+        currentAuthority: owned.currentAuthority,
+        generation,
+        receipt: {
+          command: 'workspace.backup-restore',
+          requestId: input.requestId,
+          inputHash,
+          result: JSON.stringify(result),
+        },
+      });
+      // W1 already selected the durable candidate. Failed predecessor cleanup must not roll it back.
+      try {
+        removeAuthoredFileSync(previousPath);
+        syncCanonicalDirectory(dirname(previousPath));
+      } catch {
+        // A retained earlier generation remains unreachable and can be inspected.
+      }
+      return result;
+    } catch (error) {
+      const current = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+      if (current?.state === 'restoring' && current.revision === restoring.revision) {
+        preflightWorkspaceGeneration(owner);
+        await commitWorkspaceLifecycle(owner, freeze, 'W2', restoring);
+        if (linked) removeAuthoredFileSync(path);
+        for (const file of newFiles) removeAuthoredFileSync(file);
+      }
+      throw error;
+    } finally {
+      if (stage) await removePrivateTree(stage);
+    }
+  });
 }

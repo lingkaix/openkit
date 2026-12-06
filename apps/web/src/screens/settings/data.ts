@@ -645,8 +645,8 @@ function projectAuditAndDecisions(
  * @param workspace Workspace from `workspace.read`.
  * @returns Workspace with no secret-shaped fields.
  */
-export function projectWorkspace(workspace: WorkspaceRecord): WorkspaceRecord {
-  return projectSafeValue(workspace) as WorkspaceRecord;
+export function projectWorkspace<T extends WorkspaceRecord>(workspace: T): T {
+  return projectSafeValue(workspace) as T;
 }
 
 /**

@@ -57,6 +57,7 @@ export {
   removeCanonicalTreeSync,
   removeConsumedStagedFile,
   removeDurableFile,
+  removeIdentifiedCanonicalEntry,
   removeKnowledgePackageFilesSync,
   removePrivateTree,
   removePrivateTreeInventory,

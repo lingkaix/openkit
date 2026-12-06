@@ -2,6 +2,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
+
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,7 +25,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -38,6 +39,7 @@ import {
   transpileModule,
 } from 'typescript6';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { restoreWorkspaceDeletionMutationAdmission } from '../app.js';
 import { createBetterAuth } from '../auth/better-auth.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { isScopeAdmitted, scopeAdmissionFailures } from '../bootstrap/readiness.js';
@@ -96,7 +98,10 @@ import { workspaceMembershipDecisionFixture } from '../test-support/resource-pol
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
-import { listWorkspaceDeletionRequests } from '../workspace-deletion-request.js';
+import {
+  createWorkspaceDeletionRequest,
+  listWorkspaceDeletionRequests,
+} from '../workspace-deletion-request.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
@@ -141,6 +146,7 @@ import {
   readNativeProductEntries,
   readNativeTurnHistory,
 } from './workspace-file-records.js';
+import { reconcileWorkspaceLifecycles } from './workspace-lifecycle.js';
 import { finishRecoveryExecution, readRecoveryExecution } from './workspace-recovery-journal.js';
 
 const namespaceSyncFault = vi.hoisted(() => ({
@@ -562,6 +568,13 @@ function tree(root: string): Record<string, string> {
       ];
     })
   );
+}
+
+/**
+ * Names only the selected database. Other generations remain in the tree comparison.
+ */
+function selectedTreeDatabase(dataRoot: string): string {
+  return `/db/${basename(workspaceDbPath(dataRoot, workspaceId))}`;
 }
 
 /** A read-only existing database observation proves the actual native rows in the cut. */
@@ -2469,8 +2482,9 @@ describe('C-a nonwaiting native holds', () => {
       );
       const afterSessionWrite = tree(f.workspaceRoot);
       // SQLite readers may update SHM lock metadata; canonical rows and every other byte stay exact.
-      delete beforeSessionWrite['/db/workspace.sqlite-shm'];
-      delete afterSessionWrite['/db/workspace.sqlite-shm'];
+      const selectedShm = `${selectedTreeDatabase(f.dataRoot)}-shm`;
+      delete beforeSessionWrite[selectedShm];
+      delete afterSessionWrite[selectedShm];
       expect(afterSessionWrite).toEqual(beforeSessionWrite);
       expect(checkpointPosts(database)).toHaveLength(0);
       expect(checkpointPosts(siblingDatabase)).toHaveLength(1);
@@ -2535,9 +2549,7 @@ function deletionOperations(
   cleanup = vi.fn(async (_workspaceId: string): Promise<void> => {
     throw new Error('Unexpected external MCP cleanup.');
   }),
-  releaseIdentity?: NonNullable<
-    OperationInvocationDependencies['diagnosticsServices']
-  >['releaseIdentity']
+  releaseIdentity = { releaseTag: release.version, sourceCommit: release.buildId }
 ) {
   const invoke = createOperationInvocation({
     coreDb: f.coreDb,
@@ -2545,13 +2557,9 @@ function deletionOperations(
     store: f.store,
     fileAdmission: f.policy.admission,
     closeWorkspaceMcpSessions: cleanup,
-    ...(releaseIdentity
-      ? {
-          diagnosticsServices: { releaseIdentity } as NonNullable<
-            OperationInvocationDependencies['diagnosticsServices']
-          >,
-        }
-      : {}),
+    diagnosticsServices: { releaseIdentity } as NonNullable<
+      OperationInvocationDependencies['diagnosticsServices']
+    >,
     inflightCommands: new WeakMap(),
     repositoryWorkspaceDb: (selected) => {
       const db = openWorkspaceDb(f.dataRoot, selected);
@@ -2674,9 +2682,9 @@ describe('C-a capture and existing deletion ownership', () => {
       await expect(
         deletion.invoke('workspace.delete', deletion.request, deletion.context)
       ).rejects.toMatchObject({
-        code: 'workspace_blocked',
+        code: 'workspace_lifecycle_conflict',
         status: 409,
-        details: { workspaceId, operation: 'delete', retryable: false },
+        message: expect.stringContaining('workspace.archive'),
       });
       expect(listWorkspaceDeletionRequests(f.dataRoot, workspaceId)).toEqual([]);
       expect(getWorkspaceRegistryLifecycleFact(f.coreDb, workspaceId)).toEqual(deletion.registry);
@@ -2688,6 +2696,12 @@ describe('C-a capture and existing deletion ownership', () => {
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
         false
       );
+      await expect(
+        deletion.invoke('workspace.archive', { workspaceId }, deletion.context)
+      ).resolves.toMatchObject({ state: 'archiving' });
+      expect(readFileSync(sourcePath)).toEqual(original);
+      expect(lstatSync(f.workspaceRoot).ino).toBe(sourceInode);
+      expect(inspectCapture(db, workspaceId, input.backupId)).toMatchObject({ state: 'active' });
     } finally {
       resume();
       copy.mockRestore();
@@ -2695,15 +2709,33 @@ describe('C-a capture and existing deletion ownership', () => {
     }
     expect(captured.disposition).toBe('sealed');
     expect(inspectCapture(db, workspaceId, input.backupId)).toMatchObject({ state: 'finished' });
-    // The same ordinary request is now admitted. Stop at the external cleanup boundary,
-    // avoiding the independent deletion recovery/format migration owned by the later lane.
+    db.sqlite.close();
     await expect(
-      deletion.invoke('workspace.delete', deletion.request, deletion.context)
-    ).rejects.toThrow();
-    expect(deletion.cleanup).toHaveBeenCalledExactlyOnceWith(workspaceId);
-    expect(listWorkspaceDeletionRequests(f.dataRoot, workspaceId)).toEqual([
-      expect.objectContaining({ requestId: deletion.request.requestId, phase: 'requested' }),
-    ]);
+      deletion.invoke('workspace.archive', { workspaceId }, deletion.context)
+    ).resolves.toMatchObject({ state: 'archived' });
+    const revision = getWorkspaceRegistryLifecycleFact(f.coreDb, workspaceId)!.registryRevision;
+    await expect(
+      deletion.invoke(
+        'workspace.delete',
+        {
+          ...deletion.request,
+          expectedRegistryRevision: revision,
+          confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+        },
+        deletion.context
+      )
+    ).resolves.toMatchObject({
+      deletion: { phase: 'cleaned', requestId: deletion.request.requestId },
+    });
+    expect(existsSync(f.workspaceRoot)).toBe(false);
+    await f.read(input.backupId, async (bundle) =>
+      expect(
+        await bytes(
+          bundle,
+          captured.manifest.inventory.find((entry) => entry.sha256 === digest(original))!.path
+        )
+      ).toEqual(original)
+    );
   }, 120_000);
 
   it('keeps the Workspace root in place when a dependent App close loses its native host', async () => {
@@ -2764,19 +2796,17 @@ describe('C-a capture and existing deletion ownership', () => {
       }
       return post.apply(this, args);
     });
-    let refusal: unknown;
+    let result: unknown;
     try {
-      refusal = await deletion
-        .invoke('workspace.delete', deletion.request, deletion.context)
-        .catch((error: unknown) => error);
+      result = await deletion.invoke('workspace.archive', { workspaceId }, deletion.context);
     } finally {
       intercepted.mockRestore();
       await termination;
     }
     expect(closePosted).toBe(true);
-    expect(refusal).toBeInstanceOf(Error);
+    expect(result).toMatchObject({ state: 'archiving' });
     expect(workspaceClosePosts).toBe(0);
-    expect(cleanup).toHaveBeenCalledExactlyOnceWith(workspaceId);
+    expect(cleanup).not.toHaveBeenCalled();
     expect(lstatSync(f.workspaceRoot).ino).toBe(boundaryInode);
     expect(lstatSync(appPath).ino).toBe(appInode);
     expect(databaseRows(appPath, f.root)).toEqual(appRows);
@@ -2826,9 +2856,9 @@ describe('C-a capture and existing deletion ownership', () => {
               (error: unknown) => ({ error, result: undefined })
             );
           expect(refusal.error).toMatchObject({
-            code: 'workspace_frozen',
+            code: 'workspace_lifecycle_conflict',
             status: 409,
-            details: { workspaceId, operation: 'delete', retryable: true },
+            message: expect.stringContaining('workspace.archive'),
           });
           expect(refusal.result).toBeUndefined();
           expect(deletion.cleanup).not.toHaveBeenCalled();
@@ -2872,15 +2902,17 @@ describe('C-a capture and existing deletion ownership', () => {
           getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)
         ).toBe(true);
         if (!deleting)
-          deleting = deletion.invoke('workspace.delete', deletion.request, deletion.context).then(
-            (result) => ({ result }),
-            (error: unknown) => ({ error })
-          );
+          deleting = deletion
+            .invoke('workspace.archive', { workspaceId, deleteAfter: true }, deletion.context)
+            .then(
+              (result) => ({ result }),
+              (error: unknown) => ({ error })
+            );
         const refusal = await deleting;
         expect(refusal.error).toMatchObject({
-          code: 'workspace_frozen',
+          code: 'workspace_lifecycle_conflict',
           status: 409,
-          details: { workspaceId, operation: 'delete', retryable: true },
+          message: expect.stringContaining('admission is busy'),
         });
         expect(refusal.result).toBeUndefined();
         expect(deletion.cleanup).not.toHaveBeenCalled();
@@ -2932,8 +2964,18 @@ describe('C-a capture and existing deletion ownership', () => {
     const deletion = deletionOperations(f);
     await expect(
       deletion.invoke('workspace.delete', deletion.request, deletion.context)
-    ).rejects.toThrow();
-    expect(deletion.cleanup).toHaveBeenCalledOnce();
+    ).rejects.toMatchObject({
+      code: 'workspace_lifecycle_conflict',
+      status: 409,
+      message: expect.stringContaining('workspace.archive'),
+    });
+    expect(deletion.cleanup).not.toHaveBeenCalled();
+    createWorkspaceDeletionRequest(f.dataRoot, {
+      ...deletion.request,
+      createdAt: new Date().toISOString(),
+      originalOwnerUserId: f.ownerId,
+      initiatingUserId: f.ownerId,
+    });
     const requests = listWorkspaceDeletionRequests(f.dataRoot, workspaceId);
     expect(requests).toEqual([
       expect.objectContaining({ requestId: deletion.request.requestId, phase: 'requested' }),
@@ -2943,6 +2985,7 @@ describe('C-a capture and existing deletion ownership', () => {
     const coreDb = openCoreDb(f.dataRoot);
     databaseHandles.push(coreDb);
     await reopenAdmittedTestNanoHost(coreDb);
+    restoreWorkspaceDeletionMutationAdmission({ coreDb, dataRoot: f.dataRoot });
     const store = new FsStore({ dataRoot: f.dataRoot });
     const input = { ...f.input(), source: { ...f.source, coreDb, store } };
     expect(readBlockers({ coreDb, store, workspaceId }).length).toBeGreaterThan(0);
@@ -3009,11 +3052,13 @@ function entrypointSnapshotMaintenance(
     dataRoot: f.dataRoot,
     activeCoreDb: f.coreDb,
     store: f.store,
+    turnExecutor: new SimulatedTurnExecutor({ coreDb: f.coreDb }),
     fileAdmission: f.policy.admission,
     WORKSPACE_BACKUP_POLICY,
     join,
     ensureCanonicalDirectory,
     readDataRootLayoutMarker,
+    reconcileWorkspaceLifecycles,
     runWorkspaceSnapshotMaintenance,
   };
   const javascript = transpileModule(`const input = ${argument.getText(source)};`, {
@@ -4166,7 +4211,8 @@ describe('C-a independent sealed generations', () => {
       f.coreDb.sqlite.close();
       rmSync(f.workspaceRoot, { recursive: true });
       await f.read(captured.manifest.backupId, async (bundle) => {
-        const scope = nativeProductScope(join(f.root, 'verified-inline-replay'), turn.owner);
+        const root = join(f.root, 'verified-inline-replay');
+        const scope = nativeProductScope(root, turn.owner, join(root, 'workspaces', workspaceId));
         mkdirSync(dirname(scope.path), { recursive: true });
         writeFileSync(scope.path, await bytes(bundle, 'db/workspace.sqlite'));
         expect(readNativeTurnHistory(scope, turn.id)?.turn).toEqual(completed);
@@ -4536,11 +4582,8 @@ describe('C-a independent sealed generations', () => {
       }
       expect(tree(previousInput.bundleRoot)).toEqual(previousBytes);
       const afterSource = tree(f.workspaceRoot);
-      for (const path of [
-        '/db/workspace.sqlite',
-        '/db/workspace.sqlite-wal',
-        '/db/workspace.sqlite-shm',
-      ]) {
+      const selected = selectedTreeDatabase(f.dataRoot);
+      for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
         delete beforeSource[path];
         delete afterSource[path];
       }
@@ -4636,7 +4679,7 @@ describe('C-a independent sealed generations', () => {
         const result = tryFreeze(...args);
         if (result.status !== 'frozen') return result;
         const release = result.release.bind(result);
-        vi.spyOn(result, 'release').mockImplementation(() => {
+        vi.spyOn(result, 'release').mockImplementationOnce(() => {
           release();
           released = true;
           writeFileSync(authored, 'A live source change after the cut.');
@@ -5028,7 +5071,11 @@ describe('C-a independent sealed generations', () => {
           mkdirSync(dirname(destination), { recursive: true });
           writeFileSync(destination, actual, { mode: entry.mode });
         }
-        const replayScope = nativeProductScope(replayRoot, nativeTurn.owner);
+        const replayScope = nativeProductScope(
+          replayRoot,
+          nativeTurn.owner,
+          join(replayRoot, 'workspaces', workspaceId)
+        );
         expect(readNativeTurnHistory(replayScope, nativeTurn.id)?.turn).toEqual(completedNative);
         const replayReader = openControlStoreProductReadHandle(replayScope.path, nativeTurn.owner);
         try {
@@ -5279,11 +5326,8 @@ describe('C-a independent sealed generations', () => {
     expect(result).toBeUndefined();
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
     const afterSource = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete beforeSource[path];
       delete afterSource[path];
     }
@@ -5469,11 +5513,8 @@ describe('C-a independent sealed generations', () => {
     expect(readFileSync(sourcePath)).toEqual(authored);
     expect(lstatSync(sourcePath).mode & 0o777).toBe(0o640);
     const after = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete before[path];
       delete after[path];
     }
@@ -5536,11 +5577,8 @@ describe('C-a independent sealed generations', () => {
     }
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
     const afterSource = tree(f.workspaceRoot);
-    for (const path of [
-      '/db/workspace.sqlite',
-      '/db/workspace.sqlite-wal',
-      '/db/workspace.sqlite-shm',
-    ]) {
+    const selected = selectedTreeDatabase(f.dataRoot);
+    for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
       delete beforeSource[path];
       delete afterSource[path];
     }
@@ -5617,11 +5655,8 @@ describe('C-a independent sealed generations', () => {
       expect(calls).toBe(1);
       expect(publishedDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
       const afterSource = tree(f.workspaceRoot);
-      for (const path of [
-        '/db/workspace.sqlite',
-        '/db/workspace.sqlite-wal',
-        '/db/workspace.sqlite-shm',
-      ]) {
+      const selected = selectedTreeDatabase(f.dataRoot);
+      for (const path of [selected, `${selected}-wal`, `${selected}-shm`]) {
         delete beforeSource[path];
         delete afterSource[path];
       }

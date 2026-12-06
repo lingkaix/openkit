@@ -143,3 +143,14 @@ test('a second database claiming a NanoHost table is rejected', () => {
   coreRow.predecessorLocation += '; `worker_storage_bindings`';
   assert.throws(() => assertNoSecondNanoHostClaim(mutated), /registered outside NanoHost/u);
 });
+
+test('the retained-format register keeps the Workspace repository supply family at its current owner', () => {
+  const supplyRows = register.workspaceRepositorySupply;
+  assert.equal(supplyRows.length, 1);
+  const [row] = supplyRows;
+  assert.deepEqual(Object.keys(row), Object.keys(rows[0]));
+  assert.equal(row.family, 'Workspace repository supply');
+  assert.equal(row.predecessorOwner, 'docs/core/agent-supply.md#workspace-repository-supply');
+  assert.match(read('docs/core/agent-supply.md'), /^## Workspace Repository Supply$/mu);
+  assert.match(row.versionMarkerOrIdentity, /openkit\.workspace-repository/u);
+});

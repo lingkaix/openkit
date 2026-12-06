@@ -32,13 +32,16 @@ import {
   type CoreDb,
   openCoreDb,
   openWorkspaceDb,
+  readWorkspaceLifecycle,
   serverStoragePath,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
 import { readStagedServerWork } from '../storage/server-work-intents.js';
 import { serverWorkStorageDescriptor } from '../storage/server-work-schema.js';
+import { archiveWorkspace } from '../storage/workspace-lifecycle.js';
 import { reopenAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -59,6 +62,7 @@ import {
   closeSchedulerExecutionAttemptWithoutEffects,
   createSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { recordWorkerRuntimeProvenanceEvidence } from './runtime-evidence.js';
 import { getWorkerCheckpoint, upsertWorkerCheckpoint } from './worker-checkpoints.js';
 
 const ACTOR = { kind: 'user' as const, id: LOCAL_USER_ID };
@@ -969,41 +973,82 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
     expect(readCheckpoint(fixture.dataRoot, identity)).toBeNull();
   });
 
-  it('refuses a runtime evidence row without using context digest as a shortcut', async () => {
-    const fixture = await createFixture();
-    const identity = identityFor(fixture, 'tu_00000000-0000-7cd8-ac6d-ce67f0efa520');
-    const requestId = '0190f4c8-0000-7000-8000-000000001001';
-    writeCancelledAdmission(fixture.coreDb, { ...identity, requestId });
-    await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
-    fixture.workspaceDb.sqlite
-      .prepare(
-        `INSERT INTO runtime_evidence (
+  it.each(['checkpoint', 'transcript'] as const)(
+    'refuses cleanup and archive for independent %s runtime evidence on the same Turn',
+    async (kind) => {
+      const fixture = await createFixture();
+      const identity = identityFor(fixture, 'tu_00000000-0000-7cd8-ac6d-ce67f0efa520');
+      const requestId = '0190f4c8-0000-7000-8000-000000001001';
+      writeCancelledAdmission(fixture.coreDb, { ...identity, requestId });
+      await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
+      if (kind === 'checkpoint') {
+        fixture.workspaceDb.sqlite
+          .prepare(
+            `INSERT INTO runtime_evidence (
            runtime_evidence_id, workspace_id, thread_id, turn_id, placement, phase, summary,
            upload_manifest_json, download_manifest_json, outcome, evidence_bundle_ids_json,
            content_digests_json, required_features_json, created_at
          ) VALUES (?, ?, ?, ?, 'local', 'checkpoint', 'fixture', '[]', '[]', 'unknown', '[]', '[]', '[]', ?)`
-      )
-      .run(
-        `rte_${identity.turnId}`,
-        fixture.workspaceId,
-        fixture.threadId,
-        identity.turnId,
-        '2026-09-22T00:00:00.000Z'
-      );
-    await closeFixture(fixture);
+          )
+          .run(
+            `rte_${identity.turnId}`,
+            fixture.workspaceId,
+            fixture.threadId,
+            identity.turnId,
+            '2026-09-22T00:00:00.000Z'
+          );
+      } else {
+        recordWorkerRuntimeProvenanceEvidence(fixture.workspaceDb, {
+          ...identity,
+          packageSnapshotId: 'aepsnap_cancelled_admission_transcript',
+          policyDigest: `sha256:${'a'.repeat(64)}`,
+          agentSessionId: testEntityId('as', 'cancelled_admission_transcript'),
+          backendType: 'nanohost',
+          backendVersion: null,
+          placement: 'local',
+          summary: 'Retained transcript collection for the same Turn.',
+          evidenceBundleIds: [],
+          contentDigests: [],
+          outcome: 'succeeded',
+          collectedAt: '2026-09-22T00:00:00.000Z',
+        });
+      }
+      await closeFixture(fixture);
 
-    const result = await cleanCancelledAdmissionTaskCheckpoints({
-      apply: true,
-      backupRoot: fixture.backupRoot,
-      checkpoints: [identity],
-      dataRoot: fixture.dataRoot,
-    });
+      const result = await cleanCancelledAdmissionTaskCheckpoints({
+        apply: true,
+        backupRoot: fixture.backupRoot,
+        checkpoints: [identity],
+        dataRoot: fixture.dataRoot,
+      });
 
-    expect(result.rows).toEqual([
-      expect.objectContaining({ decision: 'refused', reason: 'runtime-evidence' }),
-    ]);
-    expect(readCheckpoint(fixture.dataRoot, identity)).not.toBeNull();
-  });
+      expect(result.rows).toEqual([
+        expect.objectContaining({ decision: 'refused', reason: 'runtime-evidence' }),
+      ]);
+      expect(readCheckpoint(fixture.dataRoot, identity)).not.toBeNull();
+      const coreDb = openCoreDb(fixture.dataRoot);
+      try {
+        await reopenAdmittedTestNanoHost(coreDb);
+        const before = readWorkspaceLifecycle(coreDb.sqlite, identity.workspaceId);
+        expect(before?.state).toBe('active');
+        await expect(
+          archiveWorkspace(
+            { coreDb, store: fixture.store, workspaceId: identity.workspaceId },
+            { kind: 'user', userId: LOCAL_USER_ID },
+            false
+          )
+        ).rejects.toMatchObject({
+          code: 'workspace_lifecycle_conflict',
+          status: 409,
+          details: { children: [`task:${identity.threadId}`] },
+        });
+        expect(readWorkspaceLifecycle(coreDb.sqlite, identity.workspaceId)).toEqual(before);
+        expect(readCheckpoint(fixture.dataRoot, identity)).not.toBeNull();
+      } finally {
+        coreDb.sqlite.close();
+      }
+    }
+  );
 
   it.each(['before inspection', 'after backup'] as const)(
     'preserves the checkpoint when NanoHost evidence appears %s',
@@ -1428,7 +1473,7 @@ function corruptNativeMetadata(
   id: string,
   change: (raw: string) => string
 ): void {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
   });
   try {
@@ -1458,10 +1503,9 @@ function nativeHistoryBytes(
 ): string | Buffer | null {
   if (kind === 'items-json' || kind === 'missing-items')
     return existsSync(record.itemsPath) ? readFileSync(record.itemsPath) : null;
-  const sqlite = new Database(
-    join(record.dataRoot, 'workspaces', record.workspaceId, 'db', 'workspace.sqlite'),
-    { readonly: true }
-  );
+  const sqlite = new Database(workspaceDbPath(record.dataRoot, record.workspaceId), {
+    readonly: true,
+  });
   try {
     const table = kind === 'thread-json' ? 'control_threads' : 'control_turns';
     return (
@@ -1476,7 +1520,7 @@ function nativeHistoryBytes(
 
 /** Reads exact retained Item descriptors and original bytes without a repair or prune path. */
 function nativeItemBytes(dataRoot: string, workspaceId: string, turnId: string) {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
   });
   try {
@@ -1700,13 +1744,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       await closeFixture(fixture);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const sqlite = new Database(evidenceOwner === 'Server' ? serverPath : workspacePath, {
         fileMustExist: true,
       });
@@ -2025,13 +2063,7 @@ describe('cancelled-admission cleanup global native absence', () => {
       if (missingRoot) renameSync(missingRoot, retainedRoot);
       const corePath = join(fixture.dataRoot, 'server', 'db', 'core.sqlite');
       const serverPath = serverStoragePath(fixture.dataRoot, 'server-work');
-      const workspacePath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'db',
-        'workspace.sqlite'
-      );
+      const workspacePath = workspaceDbPath(fixture.dataRoot, fixture.workspaceId);
       const rows = (path: string, tables: readonly string[]) => {
         const db = new Database(path, { fileMustExist: true, readonly: true });
         try {

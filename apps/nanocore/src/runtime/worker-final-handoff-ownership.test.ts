@@ -81,11 +81,11 @@ function acceptedFinal(db: ReturnType<typeof openCoreDb>, lineage: WorkerControl
 it('accepts the original Core final under a Workspace write lock without claiming handoff cleanup', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-final-handoff-'));
   let coreDb = openCoreDb(dataRoot);
+  applyMigrations(coreDb);
   const workspaceId = testEntityId('ws', 'final-handoff');
   let workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
   const competingWriter = openWorkspaceDb(dataRoot, workspaceId);
   try {
-    applyMigrations(coreDb);
     const nanoHostStorage = await openAdmittedTestNanoHost(coreDb);
     applyScopedMigrations(workspaceDb);
     const userId = ensureLocalUser(coreDb);

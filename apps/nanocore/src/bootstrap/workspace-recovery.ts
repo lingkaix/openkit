@@ -2,15 +2,15 @@ import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { syncCanonicalDirectory } from '@openkit/storage';
-import Database from 'better-sqlite3';
-import { configureOwnedSqlite } from '../storage/control-store.js';
+import type Database from 'better-sqlite3';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { workspaceRecoveryCandidateDigest } from '../storage/data-root-backup.js';
 import type { CoreDb } from '../storage/db.js';
-import { bindWorkspaceSqlite } from '../storage/db.js';
+import { bindWorkspaceSqlite, openWorkspaceReadDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { abandonCapture, inspectCapture } from '../storage/workspace-capture-protection.js';
 import {
   listRecoveryExecutions,
+  openRecoveryDatabase,
   type RecoveryExecution,
   readFinishedDeletedWorkspaceRecovery,
 } from '../storage/workspace-recovery-journal.js';
@@ -82,7 +82,9 @@ export function restoreWorkspaceRetirementAdmission(input: { readonly coreDb: Co
 export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
   const registered = new Set(
     core.sqlite
-      .prepare("SELECT workspace_id FROM workspace_registry WHERE status='active'")
+      .prepare(
+        "SELECT workspace_id FROM workspace_registry WHERE status='active' AND active_db_generation IS NOT NULL AND lifecycle_state <> 'deleted'"
+      )
       .pluck()
       .all() as string[]
   );
@@ -158,10 +160,7 @@ export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
         )
           continue;
       }
-      db = new Database(join(workspaces, id, 'db/workspace.sqlite'), {
-        readonly: true,
-        fileMustExist: true,
-      });
+      db = openWorkspaceReadDb(core.dataRoot, id).sqlite;
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='workspace_capture_records'").get()) {
         // This scan precedes scoped migrations: old rows cannot prove automatic origin.
         const columns = db.pragma('table_info(workspace_capture_records)') as { name: string }[];
@@ -174,14 +173,11 @@ export function restoreWorkspaceRecoveryAdmission(core: CoreDb): void {
           const unsealed = automatic.filter((row) =>
             captureSealIsAbsent(core.dataRoot, id, row.capture_id)
           );
-          if (unsealed.length) {
+          if (unsealed.length && readWorkspaceLifecycle(core.sqlite, id)?.state === 'active') {
+            const path = db.name;
             db.close();
             // Startup still owns the data-root lock; native and request producers have not started.
-            db = new Database(join(workspaces, id, 'db/workspace.sqlite'), {
-              fileMustExist: true,
-              timeout: 5,
-            });
-            configureOwnedSqlite(db);
+            db = openRecoveryDatabase(path);
             const writer = bindWorkspaceSqlite(db, core.dataRoot, id);
             for (const row of unsealed) abandonCapture(writer, id, row.capture_id);
           }

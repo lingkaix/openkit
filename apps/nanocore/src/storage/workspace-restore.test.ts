@@ -1,5 +1,3 @@
-import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-
 // openkit-test-platform: posix
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -11,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -19,9 +18,10 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { isMainThread, type Worker as NativeWorker, Worker } from 'node:worker_threads';
+import { type Worker as NativeWorker, Worker } from 'node:worker_threads';
 import { WORKSPACE_RESOURCE_POLICY_FEATURE, WorkspaceConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
+import * as storageFiles from '@openkit/storage';
 import { copyFileForCut } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -33,7 +33,7 @@ import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
 import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
-import { startCapabilityCall } from '../capability/usage-ledger.js';
+import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
 import {
   publishWorkspaceResourceCatalog,
   readWorkspaceResourceCatalog,
@@ -66,6 +66,7 @@ import {
   replaceRecoveryJournalProof,
 } from '../test-support/recovery-journal.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -89,17 +90,37 @@ import {
   verifyDataRootBackupManifest,
   writeHotDataRootBackup,
 } from './data-root-backup.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
-import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import {
+  openCoreDb,
+  openWorkspaceDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from './db.js';
+import {
+  coreDbPath,
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceRestoreStagePath,
+} from './fs-layout.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
-import { WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
+import {
+  createWorkspaceBackup,
+  WORKSPACE_BACKUP_DATABASE_FORMATS,
+  WORKSPACE_BACKUP_POLICY,
+} from './workspace-backup.js';
 import {
   parseWorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './workspace-backup-bundle.js';
-import { protectCapture } from './workspace-capture-protection.js';
+import { abandonCapture, protectCapture } from './workspace-capture-protection.js';
 import { nativeProductScope, readNativeTurnHistory } from './workspace-file-records.js';
+import {
+  archiveWorkspace,
+  deleteWorkspaceGeneration,
+  unarchiveWorkspace,
+} from './workspace-lifecycle.js';
 import { inspectWorkspaceRecoveryAtCore } from './workspace-move.js';
 import {
   runWorkspaceRecoveryCli,
@@ -111,8 +132,8 @@ import {
   openRecoveryDatabase,
   readRecoveryExecution,
   resumeWorkspaceRecoveryOwner,
-  workspaceRecoveryPredecessorRoot,
 } from './workspace-recovery-journal.js';
+import { ControlRecoveryTargetRegistrationResultSchema } from './workspace-recovery-target-codecs.js';
 import {
   abandonWorkspaceRecoveryAtCore,
   activateWorkspaceRecoveryAtCore,
@@ -125,35 +146,8 @@ import {
 const recoveryInspectionObservation = vi.hoisted(() => ({
   beforeConstruct: undefined as ((path: unknown) => Q05InputBinding | undefined) | undefined,
   onConstruct: undefined as
-    | ((sqlite: import('better-sqlite3').Database, before?: Q05InputBinding) => void)
+    | ((sqlite: Database.Database, before: Q05InputBinding | undefined) => void)
     | undefined,
-  native: undefined as
-    | {
-        corePath: string;
-        inspectedPath: string;
-        inspectedInode: string;
-        inputs: Q05InputBinding['inputs'];
-        admissionId: string;
-        workspaceId: string;
-        gate: SharedArrayBuffer;
-      }
-    | undefined,
-  posts: [] as { id: number; database: string; admissionId: string; workspaceId: string }[],
-  replies: [] as { id: number; status: string; operation: string }[],
-  shutdownReplies: [] as number[],
-  workerEntries: 0,
-  privateNative: [] as Array<{
-    path: string;
-    inode: string;
-    beforeConstructor: Q05InputBinding;
-    sourceBeforeIntegrity: Q05InputBinding;
-    readonly: boolean;
-    queryOnly: number;
-    inTransaction: boolean;
-    result: unknown;
-    order: number;
-  }>,
-  boundaries: [] as Array<{ edge: string; order: number; integrityOrder: number }>,
 }));
 
 // A transparent constructor observer, not a SQLite double. Prototype method
@@ -173,11 +167,11 @@ vi.mock('better-sqlite3', async (load) => {
   };
 });
 
-const registrationInterception = vi.hoisted(() => ({
+const restoreCommitInterception = vi.hoisted(() => ({
   selected: undefined as
     | {
         corePath: string;
-        admissionId: string;
+        requestId: string;
         workspaceId: string;
         gate: SharedArrayBuffer;
       }
@@ -193,152 +187,13 @@ vi.mock('node:worker_threads', async (load) => {
   return {
     ...actual,
     Worker: class extends actual.Worker {
-      override emit(event: string | symbol, ...args: unknown[]): boolean {
-        const message = args[0] as
-          | {
-              __openkitQ05PrivateIntegrity?: (typeof recoveryInspectionObservation.privateNative)[number];
-            }
-          | undefined;
-        if (event === 'message' && message?.__openkitQ05PrivateIntegrity) {
-          // Observer metadata is consumed here, never presented as an unknown reply to the real client.
-          recoveryInspectionObservation.privateNative.push(message.__openkitQ05PrivateIntegrity);
-          return true;
-        }
-        return super.emit(event, ...args);
-      }
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
-        const selected = registrationInterception.selected;
+        const selected = restoreCommitInterception.selected;
         if (!selected) {
-          const inspection = recoveryInspectionObservation.native;
-          if (!inspection) {
-            super(filename, options);
-            return;
-          }
-          const prelude = `
-        const recoveryJournalFact = ${recoveryJournalFact.toString()};
-            const { workerData, parentPort } = require('node:worker_threads');
-            const fs = require('node:fs');
-            const { createHash } = require('node:crypto');
-            const Module = require('node:module');
-            const facts = workerData.q05Inspection;
-            const gate = new Int32Array(facts.gate);
-            const bindings = new WeakMap();
-            const inputBinding = (path) => {
-              if (typeof path !== 'string' || !fs.existsSync(path) || !fs.statSync(path).isFile()) return;
-              const file = fs.statSync(path);
-              const inputs = Object.fromEntries(['', '-wal', '-journal'].map(suffix => {
-                const name = path + suffix;
-                return [suffix, fs.existsSync(name) ? {bytes:fs.statSync(name).size,sha256:createHash('sha256').update(fs.readFileSync(name)).digest('hex')} : null];
-              }));
-              return {path,inode:file.dev+':'+file.ino,inputs};
-            };
-            const sameInputs = (a,b) => JSON.stringify(a) === JSON.stringify(b);
-            const databaseModule = require.resolve(workerData.q05DatabaseModule);
-            if (require.cache[databaseModule]) throw new Error('Q05 driver loaded before its constructor observer.');
-            const loadJs = Module._extensions['.js'];
-            const hook = function(mod, filename) {
-              loadJs(mod, filename);
-              if (filename !== databaseModule) return;
-              const Driver = mod.exports;
-              mod.exports = new Proxy(Driver, {construct(target,args,newTarget) {
-                const before = inputBinding(args[0]);
-                const source = before && inputBinding(facts.inspectedPath);
-                const selected = before && before.inode === facts.inspectedInode;
-                const privateCopy = before && !selected && source?.inode === facts.inspectedInode && sameInputs(before.inputs,facts.inputs) && sameInputs(source.inputs,facts.inputs);
-                const sqlite = Reflect.construct(target,args,newTarget);
-                if (selected || privateCopy) bindings.set(sqlite,{before,privateCopy});
-                return sqlite;
-              }});
-              if (Module._extensions['.js'] === hook) Module._extensions['.js'] = loadJs;
-            };
-            Module._extensions['.js'] = hook;
-            const Database = require(databaseModule);
-            const pragma = Database.prototype.pragma;
-            const execute = Database.prototype.exec;
-            Database.prototype.pragma = function(sql, ...args) {
-              const binding = bindings.get(this);
-              const sourceBeforeIntegrity = binding?.privateCopy && inputBinding(facts.inspectedPath);
-              const result = pragma.call(this, sql, ...args);
-              if (/^integrity_check(?:\\s|$)/i.test(sql) && binding) {
-                if (result !== 'ok') throw new Error('Q05 native integrity observation was not ok.');
-                const current = inputBinding(this.name);
-                if (current?.inode !== binding.before.inode) throw new Error('Q05 actual native inspection binding changed.');
-                const order = Atomics.add(gate,3,1)+1;
-                Atomics.compareExchange(gate,4,0,order);
-                if (binding.privateCopy) {
-                  if (sourceBeforeIntegrity?.inode !== facts.inspectedInode || !sameInputs(sourceBeforeIntegrity.inputs,facts.inputs)) throw new Error('Q05 private native source bytes changed.');
-                  Atomics.add(gate,5,1);
-                  parentPort.postMessage({__openkitQ05PrivateIntegrity:{path:this.name,inode:binding.before.inode,beforeConstructor:binding.before,sourceBeforeIntegrity,readonly:this.readonly,queryOnly:pragma.call(this,'query_only',{simple:true}),inTransaction:this.inTransaction,result,order}});
-                } else Atomics.add(gate,0,1);
-              }
-              return result;
-            };
-            Database.prototype.exec = function(sql) {
-              const result = execute.call(this, sql);
-              if (/^COMMIT$/i.test(sql) && this.name === facts.corePath) {
-                const row = recoveryJournalFact(this, facts.admissionId, require('node:path').resolve(this.name,'../../..'), require('node:fs').readFileSync, require('node:crypto').createHash);
-                if (row?.state === 'finished' && row.workspace_id === facts.workspaceId) {
-                  if (this.inTransaction) throw new Error('Q05 covering COMMIT is still active.');
-                  Atomics.store(gate,2,pragma.call(this,'synchronous',{simple:true}));
-                  Atomics.add(gate,1,1);
-                }
-              }
-              return result;
-            };
-          `;
-          const entry = options?.eval
-            ? String(filename)
-            : `import(${JSON.stringify(String(filename))});`;
-          const require = createRequire(import.meta.url);
-          super(prelude + entry, {
-            ...options,
-            eval: true,
-            workerData: {
-              ...options?.workerData,
-              q05Inspection: inspection,
-              q05DatabaseModule: require.resolve('better-sqlite3'),
-            },
-          });
-          recoveryInspectionObservation.workerEntries += 1;
-          const post = this.postMessage.bind(this);
-          const selectedIds = new Set<number>();
-          this.postMessage = (message, ...args) => {
-            if (
-              message.operation === 'recovery-target-registration' &&
-              message.database === `core:${inspection.corePath}` &&
-              message.input?.admissionId === inspection.admissionId &&
-              message.input?.workspaceId === inspection.workspaceId
-            ) {
-              const gate = new Int32Array(inspection.gate);
-              recoveryInspectionObservation.boundaries.push({
-                edge: 'registration-post',
-                order: Atomics.add(gate, 3, 1) + 1,
-                integrityOrder: Atomics.load(gate, 4),
-              });
-              selectedIds.add(message.id);
-              recoveryInspectionObservation.posts.push({
-                id: message.id,
-                database: message.database,
-                admissionId: message.input.admissionId,
-                workspaceId: message.input.workspaceId,
-              });
-            }
-            return post(message, ...args);
-          };
-          this.on('message', (reply) => {
-            if (selectedIds.has(reply.id))
-              recoveryInspectionObservation.replies.push({
-                id: reply.id,
-                status: reply.status,
-                operation: reply.operation,
-              });
-            if (reply.status === 'ok' && reply.operation === 'shutdown')
-              recoveryInspectionObservation.shutdownReplies.push(reply.id);
-          });
+          super(filename, options);
           return;
         }
         const prelude = `
-        const recoveryJournalFact = ${recoveryJournalFact.toString()};
           const { workerData } = require('node:worker_threads');
           const Database = require(workerData.databaseModule);
           const execute = Database.prototype.exec;
@@ -346,11 +201,10 @@ vi.mock('node:worker_threads', async (load) => {
           Database.prototype.exec = function(sql) {
             const result = execute.call(this, sql);
             if (/^COMMIT$/i.test(sql) && this.name === workerData.corePath && Atomics.load(gate, 2)) {
-              const admission = recoveryJournalFact(this, workerData.admissionId, require('node:path').resolve(this.name,'../../..'), require('node:fs').readFileSync, require('node:crypto').createHash);
-              if (admission?.state === 'finished' && admission.workspace_id === workerData.workspaceId &&
-                  Atomics.load(gate, 0) === 0) {
+              const receipt = this.prepare('SELECT response_json FROM idempotency_requests WHERE request_key = ? AND response_kind = ?').get(JSON.stringify(['workspace.backup-restore', workerData.workspaceId, workerData.requestId]), 'storage-receipt');
+              if (receipt && Atomics.load(gate, 0) === 0) {
                 Atomics.store(gate, 3, this.pragma('synchronous', { simple: true }));
-                if (this.inTransaction) throw new Error('Registration COMMIT is still active.');
+                if (this.inTransaction) throw new Error('W1 COMMIT is still active.');
                 // Publish readiness only after the observer's metadata is complete.
                 Atomics.store(gate, 0, 1);
                 Atomics.wait(gate, 1, 0);
@@ -376,17 +230,17 @@ vi.mock('node:worker_threads', async (load) => {
         const post = this.postMessage.bind(this);
         this.postMessage = (message, ...args) => {
           if (
-            message.operation === 'recovery-target-registration' &&
+            message.operation === 'write' &&
             message.database === `core:${selected.corePath}` &&
-            message.input?.admissionId === selected.admissionId &&
-            message.input?.workspaceId === selected.workspaceId
+            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
+              parameters?.includes(selected.requestId)
+            )
           ) {
-            if (registrationInterception.worker)
-              throw new Error('Duplicate selected native registration post.');
-            registrationInterception.worker = this;
+            if (restoreCommitInterception.worker) throw new Error('Duplicate selected W1 post.');
+            restoreCommitInterception.worker = this;
             Atomics.store(new Int32Array(selected.gate), 2, 1);
             this.on('message', (reply) => {
-              if (reply.id === message.id) registrationInterception.replied = true;
+              if (reply.id === message.id) restoreCommitInterception.replied = true;
             });
           }
           return post(message, ...args);
@@ -408,9 +262,9 @@ const runCli: (
 ) => Promise<WorkspaceRecoveryCliReport> = runWorkspaceRecoveryCli;
 
 afterEach(async () => {
-  registrationInterception.selected = undefined;
-  registrationInterception.worker = undefined;
-  registrationInterception.replied = false;
+  restoreCommitInterception.selected = undefined;
+  restoreCommitInterception.worker = undefined;
+  restoreCommitInterception.replied = false;
   await shutdownControlStoreWorkerClient();
   for (const cleanup of readmissionCleanups.splice(0).reverse()) cleanup();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -432,22 +286,28 @@ function rows(path: string, table: string): unknown[] {
 }
 
 /** Copies a stopped owner's actual files, preserving required modes and omitting empty directories. */
-function copyInventory(source: string, target: string, relative = '') {
+function copyInventory(source: string, target: string, sourceDatabase: string, relative = '') {
   const result: { path: string; bytes: number; sha256: string; mode: number }[] = [];
   for (const name of readdirSync(join(source, relative)).sort()) {
     const path = relative ? `${relative}/${name}` : name;
     if (/^(indexes|logs|projections)(\/|$)/.test(path)) continue;
     const from = join(source, path);
     const stat = statSync(from);
-    if (stat.isDirectory()) result.push(...copyInventory(source, target, path));
+    if (stat.isDirectory()) result.push(...copyInventory(source, target, sourceDatabase, path));
     else {
       expect(stat.isFile()).toBe(true);
-      const to = join(target, path);
+      const entryPath = from === sourceDatabase ? 'db/workspace.sqlite' : path;
+      const to = join(target, entryPath);
       mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
       copyFileSync(from, to);
       chmodSync(to, stat.mode & 0o777);
       const bytes = readFileSync(to);
-      result.push({ path, bytes: bytes.length, sha256: sha(bytes), mode: stat.mode & 0o777 });
+      result.push({
+        path: entryPath,
+        bytes: bytes.length,
+        sha256: sha(bytes),
+        mode: stat.mode & 0o777,
+      });
     }
   }
   return result;
@@ -545,11 +405,13 @@ async function fixture(channelHistory = false, unfinished = false, longPage = fa
     }
   }
   const pendingId = randomUUID();
+  let channelTurnId: string | undefined;
   if (channelHistory) {
     const turn = await store.createTurn(workspaceId, DEMO_THREAD_ID, 'Historical channel request', {
       kind: 'user',
       id: ownerId,
     });
+    channelTurnId = turn.id;
     const pendingDb = openWorkspaceDb(dataRoot, workspaceId);
     const now = new Date().toISOString();
     const itemId = pendingRequestItemId(pendingId, 'request');
@@ -659,7 +521,11 @@ async function fixture(channelHistory = false, unfinished = false, longPage = fa
   });
   const bundleRoot = join(root, 'bundle');
   mkdirSync(bundleRoot, { mode: 0o700 });
-  const inventory = copyInventory(join(parent, 'workspaces', workspaceId), bundleRoot);
+  const inventory = copyInventory(
+    join(parent, 'workspaces', workspaceId),
+    bundleRoot,
+    workspaceDbPath(parent, workspaceId)
+  );
   const sourceDb = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
@@ -763,6 +629,7 @@ async function fixture(channelHistory = false, unfinished = false, longPage = fa
     requestId,
     argv,
     inspectChannel,
+    channelTurnId,
     capturedTurnId,
     capturedCallId,
     capturedCaptureId,
@@ -781,19 +648,51 @@ async function refuses(f: Awaited<ReturnType<typeof fixture>>, code: string, arg
   expect(String(error)).not.toContain(f.root);
 }
 
-/** Reaches boot quarantine through a real interrupted restore, with stale live read models. */
-async function readmissionFixture(
-  priorRecovery = false,
-  interruption: 'before-target-rename' | 'after-target-rename' = 'before-target-rename',
-  prepareCurrent?: (f: Awaited<ReturnType<typeof fixture>>, siblingId: string) => Promise<void>
-) {
-  const f = await fixture();
-  let foreignRuntimeConfigManager: ReturnType<typeof createRuntimeConfigManager> | undefined;
-  if (priorRecovery) {
-    const foreignDataRoot = join(f.root, 'foreign-data-root');
-    await createDemoStore({ dataRoot: foreignDataRoot });
-    foreignRuntimeConfigManager = createRuntimeConfigManager({ dataRoot: foreignDataRoot });
+const legacyPlacementRefusal = {
+  code: 'recovery-required',
+  message: expect.stringContaining('openkit-restore workspace abandon'),
+};
+
+/** Runs the exact private preparation owner without granting whole-tree publication. */
+async function prepareLegacyRestore(f: Awaited<ReturnType<typeof fixture>>) {
+  await shutdownControlStoreWorkerClient();
+  const core = openCoreDb(f.dataRoot);
+  const lock = acquireDataRootLock(f.dataRoot, { bootId: randomUUID() });
+  const freeze = getControlStoreWorkerClient().tryFreezeWorkspace(
+    f.dataRoot,
+    workspaceId,
+    () => []
+  );
+  try {
+    if (freeze.status !== 'frozen') throw new Error('Expected the private preparation freeze.');
+    return await admitWorkspaceBackupAtCore(
+      {
+        core,
+        actor: { kind: 'local', userId: f.ownerId },
+        fileAdmission: new FileStorageAdmission(f.dataRoot, () => 128n * 1024n * 1024n),
+        native: { freeze },
+      },
+      {
+        command: 'restore',
+        dataRoot: f.dataRoot,
+        bundleRoot: f.bundleRoot,
+        workspaceId,
+        requestId: f.requestId,
+        acknowledgeLostSafety: false,
+        expectedRelease: f.manifest.release,
+      }
+    );
+  } finally {
+    if (freeze.status === 'frozen') freeze.release();
+    await shutdownControlStoreWorkerClient();
+    core.sqlite.close();
+    lock.release();
   }
+}
+
+/** Reopens a privately prepared legacy recovery with stale live read models. */
+async function readmissionFixture() {
+  const f = await fixture();
   const sibling = await f.store.createWorkspace('Readmission healthy sibling');
   const registry = openCoreDb(f.dataRoot);
   try {
@@ -805,7 +704,6 @@ async function readmissionFixture(
   } finally {
     registry.sqlite.close();
   }
-  await prepareCurrent?.(f, sibling.id);
   const staleThread = await f.store.createThread(workspaceId, 'Newer than the restored snapshot');
   const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: f.dataRoot });
   const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
@@ -821,35 +719,7 @@ async function readmissionFixture(
     })
   );
   await shutdownControlStoreWorkerClient();
-  const input = {
-    command: 'restore' as const,
-    dataRoot: f.dataRoot,
-    bundleRoot: f.bundleRoot,
-    workspaceId,
-    requestId: f.requestId,
-    acknowledgeLostSafety: false,
-    expectedRelease: f.manifest.release,
-  };
-  const priorRequestId = priorRecovery ? randomUUID() : undefined;
-  if (priorRequestId) {
-    await expect(
-      admitWorkspaceBackup({ ...input, requestId: priorRequestId })
-    ).resolves.toMatchObject({
-      disposition: 'restored',
-      workspaceId,
-    });
-  }
-  let interrupted = false;
-  await expect(
-    admitWorkspaceBackup(input, {
-      atBoundary: (point) => {
-        if (point !== interruption) return;
-        interrupted = true;
-        throw new Error('Interrupt canonical placement for boot readmission.');
-      },
-    })
-  ).rejects.toMatchObject({ code: 'recovery-required' });
-  expect(interrupted).toBe(true);
+  await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
   const core = openCoreDb(f.dataRoot);
   readmissionCleanups.push(() => core.sqlite.close());
   await openAdmittedTestNanoHost(core);
@@ -879,13 +749,52 @@ async function readmissionFixture(
     staleThread,
     runtimeConfigManager,
     configPath,
-    input,
     freeze,
     owner,
     activation,
-    priorRequestId,
-    foreignRuntimeConfigManager,
   };
+}
+
+/** Closes the live predecessor before invoking the stopped W7 command. */
+async function archiveRestorePredecessor(
+  f: Awaited<ReturnType<typeof fixture>>,
+  ownerId = f.ownerId
+) {
+  const coreDb = openCoreDb(f.dataRoot);
+  try {
+    await openAdmittedTestNanoHost(coreDb);
+    const archived = await archiveWorkspace(
+      { coreDb, workspaceId, store: f.store },
+      { kind: 'user', userId: ownerId },
+      false
+    );
+    expect(archived.state).toBe('archived');
+  } finally {
+    coreDb.sqlite.close();
+    await shutdownControlStoreWorkerClient();
+  }
+}
+
+/** Installs a conflicting terminal registry fact through the original Core fixture owner. */
+function retireLegacyRegistryFixture(core: ReturnType<typeof openCoreDb>, ownerId: string) {
+  core.sqlite
+    .transaction(() => {
+      const registry = getWorkspaceRegistryLifecycleFact(core, workspaceId)!;
+      const deleting = beginWorkspaceDeletion({
+        coreDb: core,
+        workspaceId,
+        originalOwnerUserId: ownerId,
+        expectedRegistryRevision: registry.registryRevision,
+      });
+      completeWorkspaceDeletion({
+        coreDb: core,
+        workspaceId,
+        originalOwnerUserId: ownerId,
+        expectedRegistryRevision: deleting.registryRevision,
+      });
+    })
+    .immediate();
+  expect(getWorkspaceRegistryLifecycleFact(core, workspaceId)?.status).toBe('deleted');
 }
 
 describe('D0-2 same-deployment restore', () => {
@@ -895,6 +804,11 @@ describe('D0-2 same-deployment restore', () => {
     const original = readTestWorkspaceNotebookSelection(f.dataRoot, workspaceId);
     const content = original.notebook.readRevision(original.head.notebookCommit).files[path];
     expect(content).toContain('Portable long page.');
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    await archiveRestorePredecessor(f);
     const result = await runCli(f.argv, () => {}, f);
     expect(result.disposition).toBe('restored');
     const restored = readTestWorkspaceNotebookSelection(f.dataRoot, workspaceId);
@@ -903,6 +817,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('uses server.fileReserveBytes for stopped restore before publishing any replacement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
     writeFileSync(
       join(f.dataRoot, 'config/server.jsonc'),
@@ -936,43 +851,37 @@ describe('D0-2 same-deployment restore', () => {
     }
   });
 
-  it('retains the actual committed registration after its native host loses the FULL reply, then resolves by explicit selected replay', async () => {
-    const f = await readmissionFixture(false, 'after-target-rename');
-    await shutdownControlStoreWorkerClient();
+  it('retains the actual W1 commit after its native host loses the FULL reply, then replays without replacement', async () => {
+    const f = await fixture();
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    const predecessorBytes = readFileSync(predecessor);
     const gate = new Int32Array(new SharedArrayBuffer(16));
-    registrationInterception.selected = {
+    restoreCommitInterception.selected = {
       corePath: coreDbPath(f.dataRoot),
-      admissionId: f.requestId,
+      requestId: f.requestId,
       workspaceId,
       gate: gate.buffer as SharedArrayBuffer,
     };
     const client = getControlStoreWorkerClient();
-    const publish = client.recoveryTargetRegistration.bind(client);
+    const write = client.write.bind(client);
     let nativeFailure: unknown;
-    const publication = vi
-      .spyOn(client, 'recoveryTargetRegistration')
-      .mockImplementation(async (...args) => {
-        try {
-          return await publish(...args);
-        } catch (error) {
+    const writer = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+      try {
+        return await write(...args);
+      } catch (error) {
+        if (args[1].some(({ parameters }) => parameters?.includes(f.requestId)))
           nativeFailure = error;
-          throw error;
-        }
-      });
-    const core = f.owner.core;
-    core.sqlite.pragma('query_only = ON');
-    const selected = {
-      dataRoot: f.dataRoot,
-      workspaceId,
-      selection: { kind: 'admission' as const, requestId: f.requestId },
-    };
-    const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-    const before = readRecoveryExecution(core, f.requestId)!;
+        throw error;
+      }
+    });
     const tuple = () =>
       Object.fromEntries(
         [
-          'control_executions',
-          'control_execution_steps',
           'workspace_registry',
           'workspace_members',
           'recurring_schedules',
@@ -981,86 +890,157 @@ describe('D0-2 same-deployment restore', () => {
           'scheduler_admission_entries',
           'scheduler_execution_attempts',
           'audit_events',
+          'idempotency_requests',
         ].map((table) => [table, rows(coreDbPath(f.dataRoot), table)])
       );
     let settled = false;
     let command: Promise<unknown> | undefined;
     try {
-      command = finishWorkspaceRecoveryAtCore(f.owner, selected).then(
+      command = runCli(f.argv, () => {}, f).then(
         (result) => {
           settled = true;
           return { result };
         },
-        (error) => {
+        (error: unknown) => {
           settled = true;
           return { error };
         }
       );
       while (Atomics.load(gate, 0) === 0 && !settled) await nextTurn();
-      expect(
-        Atomics.load(gate, 0),
-        'Selected registration did not reach its actual native post-COMMIT gate.'
-      ).toBe(1);
+      expect(Atomics.load(gate, 0), 'W1 did not reach its actual post-COMMIT gate.').toBe(1);
       expect(settled).toBe(false);
-      expect(registrationInterception.replied).toBe(false);
+      expect(restoreCommitInterception.replied).toBe(false);
       expect(Atomics.load(gate, 3)).toBe(2);
       const committed = tuple();
-      const finished = readRecoveryExecution(core, f.requestId)!;
-      expect(finished).toMatchObject({ state: 'finished', revision: before.revision + 1 });
-      expect(finished.proof.result).toMatchObject({ disposition: 'restored', workspaceId });
-      expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
-      const host = registrationInterception.worker;
+      expect(committed.workspace_registry).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            workspace_id: workspaceId,
+            lifecycle_state: 'active',
+            active_db_generation: 2,
+          }),
+        ])
+      );
+      expect(committed.idempotency_requests).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            request_id: f.requestId,
+            command_name: 'workspace.backup-restore',
+          }),
+        ])
+      );
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(selected).not.toBe(predecessor);
+      const bytes = readFileSync(selected);
+      expect(readFileSync(predecessor)).toEqual(predecessorBytes);
+      const host = restoreCommitInterception.worker;
       expect(host).toBeDefined();
       await host!.terminate();
-      expect(await command).toHaveProperty('error');
+      expect(await command).toMatchObject({ error: { code: 'recovery-required' } });
       expect(nativeFailure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
-      expect(registrationInterception.replied).toBe(false);
+      expect(restoreCommitInterception.replied).toBe(false);
       expect(tuple()).toEqual(committed);
-      expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
-      expect(
-        getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, f.freeze)
-      ).toBe(true);
-      expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-      registrationInterception.selected = undefined;
+      expect(readFileSync(selected)).toEqual(bytes);
+      restoreCommitInterception.selected = undefined;
       await shutdownControlStoreWorkerClient();
-      expect(inspectWorkspaceRecoveryAtCore(core, selected)).toMatchObject({
-        command: 'inspect',
+      await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
+        command: 'restore',
         disposition: 'restored',
         workspaceId,
-        selection: selected.selection,
       });
-      const replayPublication = vi.spyOn(
-        getControlStoreWorkerClient(),
-        'recoveryTargetRegistration'
-      );
-      try {
-        const replay = await finishWorkspaceRecoveryAtCore(f.owner, selected);
-        expect(replay).toEqual({
-          ...finished.proof.result,
-          command: 'finish',
-          selection: selected.selection,
-        });
-        expect(replayPublication).not.toHaveBeenCalled();
-      } finally {
-        replayPublication.mockRestore();
-      }
-      expect(publication).toHaveBeenCalledTimes(1);
       expect(tuple()).toEqual(committed);
-      expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+      expect(readFileSync(selected)).toEqual(bytes);
     } finally {
-      registrationInterception.selected = undefined;
+      writer.mockRestore();
+      restoreCommitInterception.selected = undefined;
       Atomics.store(gate, 1, 1);
       Atomics.notify(gate, 1);
-      if (registrationInterception.worker) await registrationInterception.worker.terminate();
+      if (restoreCommitInterception.worker) await restoreCommitInterception.worker.terminate();
       await command;
-      publication.mockRestore();
     }
   }, 120_000);
 
-  it.each(['credential-revoked', 'freeze-released', 'registry-deleted'] as const)(
-    'refuses selected registration after %s while its actual Core post is deferred',
+  it.each(['freeze-released', 'registry-deleted'] as const)(
+    'refuses to select a W1 generation after %s at the deferred Core post',
     async (fault) => {
-      const f = await readmissionFixture(false, 'after-target-rename');
+      const f = await fixture();
+      await archiveRestorePredecessor(f);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const predecessorBytes = readFileSync(predecessor);
+      const client = getControlStoreWorkerClient();
+      const freeze = vi.spyOn(client, 'tryFreezeWorkspaceAfterDrain');
+      const write = client.write.bind(client);
+      const queued = Promise.withResolvers<() => void>();
+      const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+        if (!args[1].some(({ parameters }) => parameters?.includes(f.requestId)))
+          return write(...args);
+        const resume = await client.pauseForDataRootBackup(args[0]);
+        const pending = write(...args);
+        queued.resolve(resume);
+        return pending;
+      });
+      const posts = vi.spyOn(Worker.prototype, 'postMessage');
+      const postedW1 = () =>
+        posts.mock.calls.filter(
+          ([message]) =>
+            message.operation === 'write' &&
+            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
+              parameters?.includes(f.requestId)
+            )
+        );
+      const outcome = runCli(f.argv, () => {}, f).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error })
+      );
+      let resume: (() => void) | undefined;
+      try {
+        resume = await Promise.race([
+          queued.promise,
+          outcome.then(() => {
+            throw new Error('Restore did not reach the deferred W1 post.');
+          }),
+        ]);
+        expect(postedW1()).toEqual([]);
+        expect(freeze).toHaveBeenCalledTimes(1);
+        const original = await freeze.mock.results[0]!.value;
+        if (original.status !== 'frozen') throw new Error('Expected the real W1 freeze.');
+        if (fault === 'freeze-released') {
+          original.release();
+          expect(client.ownsWorkspaceFreeze(f.dataRoot, workspaceId, original)).toBe(false);
+        } else {
+          const core = openCoreDb(f.dataRoot);
+          try {
+            retireLegacyRegistryFixture(core, f.ownerId);
+          } finally {
+            core.sqlite.close();
+          }
+        }
+        const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+        resume();
+        expect(await outcome).toMatchObject({ error: { code: 'recovery-required' } });
+        expect(postedW1()).toHaveLength(fault === 'freeze-released' ? 0 : 1);
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+        expect(readFileSync(predecessor)).toEqual(predecessorBytes);
+        expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(registry);
+        expect(rows(coreDbPath(f.dataRoot), 'idempotency_requests')).not.toContainEqual(
+          expect.objectContaining({ request_id: f.requestId })
+        );
+      } finally {
+        resume?.();
+        await outcome;
+        posts.mockRestore();
+        writes.mockRestore();
+        freeze.mockRestore();
+      }
+    },
+    120_000
+  );
+
+  it.each(['credential-revoked', 'freeze-released', 'registry-deleted'] as const)(
+    'refuses retired placement and keeps the original private proof after %s',
+    async (fault) => {
+      const f = await readmissionFixture();
       const core = f.owner.core;
       const token = createOpenKitAccessTokenRecord(core, {
         ownerUserId: f.ownerId,
@@ -1081,155 +1061,41 @@ describe('D0-2 same-deployment restore', () => {
         currentAuthority: () => requireAdministratorOperation(core, actor, 'api.call'),
       };
       owner.currentAuthority();
-      const client = getControlStoreWorkerClient();
-      const scope = nativeProductScope(f.dataRoot, { kind: 'server' });
-      const database = `core:${scope.path}`;
-      await client.open({
-        database,
-        path: scope.path,
-        dataRoot: f.dataRoot,
-        create: false,
-        initialize: 'core',
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      });
-      let release = await client.pauseForDataRootBackup(database);
       const selected = {
         dataRoot: f.dataRoot,
         workspaceId,
         selection: { kind: 'admission' as const, requestId: f.requestId },
       };
-      const tuple = () =>
-        Object.fromEntries(
-          [
-            'control_executions',
-            'control_execution_steps',
-            'workspace_registry',
-            'workspace_members',
-            'recurring_schedules',
-            'recurring_occurrences',
-            'recurring_expired_ranges',
-            'scheduler_admission_entries',
-            'scheduler_execution_attempts',
-            'audit_events',
-          ].map((table) => [table, rows(scope.path, table)])
-        );
-      const before = tuple();
-      let expected = before;
-      const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-      core.sqlite.pragma('query_only = ON');
-      const publication = vi.spyOn(client, 'recoveryTargetRegistration');
-      const actualOpen = client.open.bind(client);
-      let upstreamOpenRejected = false;
-      let upstreamOpenFailure: unknown;
-      const opening = vi.spyOn(client, 'open').mockImplementation((...args) => {
-        const operation = actualOpen(...args);
-        void operation.catch((error: unknown) => {
-          if (args[0].database === database) {
-            upstreamOpenRejected = true;
-            upstreamOpenFailure = error;
-          }
-        });
-        return operation;
-      });
-      const posts = vi.spyOn(Worker.prototype, 'postMessage');
-      const registrationPosts = () =>
-        posts.mock.calls.filter(
-          ([message]) =>
-            message.operation === 'recovery-target-registration' &&
-            message.database === database &&
-            message.input?.admissionId === f.requestId &&
-            message.input?.workspaceId === workspaceId
-        );
-      let settled = false;
-      const command = finishWorkspaceRecoveryAtCore(owner, selected).then(
-        (result) => {
-          settled = true;
-          return { result };
-        },
-        (error) => {
-          settled = true;
-          return { error };
-        }
-      );
+      const original = readRecoveryExecution(core, f.requestId)!;
+      const candidate = inventoryRegularFiles(original.candidate_ref);
+      const source = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
+      const publication = vi.spyOn(getControlStoreWorkerClient(), 'recoveryTargetRegistration');
       try {
-        // A failed open can enter producer cleanup, whose real close waits for this
-        // posting hold. Observe that rejection before joining the whole producer.
-        while (!publication.mock.calls.length && !settled && !upstreamOpenRejected)
-          await nextTurn();
-        expect(
-          upstreamOpenFailure,
-          'Actual selected Core open rejected before registration.'
-        ).toBeUndefined();
-        expect(publication).toHaveBeenCalledTimes(1);
-        expect(settled).toBe(false);
-        expect(registrationPosts()).toEqual([]);
-        if (fault === 'credential-revoked') {
-          const writer = openCoreDb(f.dataRoot);
-          try {
-            revokeOpenKitAccessTokenRecord(writer, token.tokenId);
-          } finally {
-            writer.sqlite.close();
-          }
-        } else if (fault === 'freeze-released') f.freeze.release();
-        else {
-          const writer = openCoreDb(f.dataRoot);
-          try {
-            // Change the actual Core lifecycle through its domain owners. This
-            // adversarial current fact is not a public deletion/file-closure fixture.
-            writer.sqlite
-              .transaction(() => {
-                const registry = getWorkspaceRegistryLifecycleFact(writer, workspaceId)!;
-                const deleting = beginWorkspaceDeletion({
-                  coreDb: writer,
-                  workspaceId,
-                  originalOwnerUserId: f.ownerId,
-                  expectedRegistryRevision: registry.registryRevision,
-                });
-                completeWorkspaceDeletion({
-                  coreDb: writer,
-                  workspaceId,
-                  originalOwnerUserId: f.ownerId,
-                  expectedRegistryRevision: deleting.registryRevision,
-                });
-              })
-              .immediate();
-          } finally {
-            writer.sqlite.close();
-          }
-          expected = tuple();
-          expect(expected.control_executions).toEqual(before.control_executions);
-          expect(expected.control_execution_steps).toEqual(before.control_execution_steps);
-          expect(expected.workspace_registry).toContainEqual(
-            expect.objectContaining({
-              workspace_id: workspaceId,
-              status: 'deleted',
-            })
-          );
-        }
-        release();
-        release = () => {};
-        expect(await command).toHaveProperty('error');
-        expect(registrationPosts()).toHaveLength(fault === 'freeze-released' ? 0 : 1);
-        expect(tuple()).toEqual(expected);
-        expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
+        await expect(finishWorkspaceRecoveryAtCore(owner, selected)).rejects.toMatchObject(
+          legacyPlacementRefusal
+        );
+        if (fault === 'credential-revoked') revokeOpenKitAccessTokenRecord(core, token.tokenId);
+        else if (fault === 'freeze-released') f.freeze.release();
+        else retireLegacyRegistryFixture(core, f.ownerId);
+        const before = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+        await expect(finishWorkspaceRecoveryAtCore(owner, selected)).rejects.toBeInstanceOf(Error);
+        expect(publication).not.toHaveBeenCalled();
+        expect(readRecoveryExecution(core, f.requestId)).toEqual(original);
+        expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(before);
+        expect(inventoryRegularFiles(original.candidate_ref)).toEqual(candidate);
+        expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(source);
         expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-        expect(readRecoveryExecution(core, f.requestId)?.state).toBe('prepared');
       } finally {
-        release();
-        await command;
-        opening.mockRestore();
         publication.mockRestore();
-        posts.mockRestore();
       }
     },
     120_000
   );
 
   it.each(['descriptive-extensions', 'unknown-core'] as const)(
-    'selected registration preserves retained report compatibility for %s before committing its result',
+    'preserves retained report compatibility for %s without legacy placement',
     async (shape) => {
-      const f = await readmissionFixture(false, 'after-target-rename');
+      const f = await readmissionFixture();
       const retained = readRecoveryExecution(f.owner.core, f.requestId)!;
       expect(retained.state).toBe('prepared');
       expect(retained.proof.candidateDigest).toBeTypeOf('string');
@@ -1263,7 +1129,7 @@ describe('D0-2 same-deployment restore', () => {
         futureReportDescription: { label: 'Original retained report description' },
       } as typeof retained.proof.result;
       const injected = { ...retained.proof, capture, result };
-      // Retained-content fault/format specimen after genuine placement, following
+      // Retained-content fault/format specimen after genuine private preparation, following
       // the existing recovery-admission owner's corruption fixture. No authority changes.
       expect(recoveryJournalFact(f.owner.core.sqlite, f.requestId, f.dataRoot)!.proof_json).toBe(
         rawProof
@@ -1301,94 +1167,47 @@ describe('D0-2 same-deployment restore', () => {
         futureReportDescription: { label: 'Original retained report description' },
       });
       expect(installed.proof).toEqual(injected);
-      const client = getControlStoreWorkerClient();
-      const publish = client.recoveryTargetRegistration.bind(client);
-      let selectedCalls = 0;
-      let nativeRefusal: unknown;
-      const publication = vi
-        .spyOn(client, 'recoveryTargetRegistration')
-        .mockImplementation(async (...args) => {
-          if (
-            args[0] === `core:${coreDbPath(f.dataRoot)}` &&
-            args[1].admissionId === f.requestId &&
-            args[1].workspaceId === workspaceId
-          ) {
-            selectedCalls++;
-            try {
-              return await publish(...args);
-            } catch (error) {
-              nativeRefusal = error;
-              throw error;
-            }
-          }
-          return publish(...args);
-        });
-      onTestFinished(() => {
-        try {
-          expect(
-            selectedCalls,
-            'Selected registration must reach its real native method once.'
-          ).toBe(1);
-          if (shape === 'unknown-core')
-            expect(nativeRefusal).toMatchObject({
-              commit: 'not-committed',
-              domain: {
-                operation: 'recovery-target-registration',
-                code: 'recovery-required',
-                status: 409,
-              },
-            });
-        } finally {
-          publication.mockRestore();
-        }
-      });
-      const before = readRecoveryExecution(f.owner.core, f.requestId)!;
-      const tuple = () =>
-        Object.fromEntries(
-          [
-            'control_executions',
-            'control_execution_steps',
-            'workspace_registry',
-            'workspace_members',
-            'recurring_schedules',
-            'recurring_occurrences',
-            'recurring_expired_ranges',
-            'scheduler_admission_entries',
-            'scheduler_execution_attempts',
-            'audit_events',
-          ].map((table) => [table, rows(coreDbPath(f.dataRoot), table)])
-        );
+      const registrationResult = {
+        ...installed.proof.result,
+        disposition: 'restored',
+        droppedSourceMemberIds: [],
+        nextAction: 'none',
+      };
+      // This is the original native registration result codec. The retired placement
+      // cannot be used to get to its retained-data decision.
+      const decoded = ControlRecoveryTargetRegistrationResultSchema.safeParse(registrationResult);
+      if (shape === 'unknown-core') expect(decoded.success).toBe(false);
+      else expect(decoded).toEqual({ success: true, data: registrationResult });
+
+      const corePath = coreDbPath(f.dataRoot);
+      const tables = [
+        'control_executions',
+        'control_execution_steps',
+        'workspace_registry',
+        'workspace_members',
+        'recurring_schedules',
+        'recurring_occurrences',
+        'recurring_expired_ranges',
+        'scheduler_admission_entries',
+        'scheduler_execution_attempts',
+        'audit_events',
+      ];
+      const tuple = () => tables.map((table) => rows(corePath, table));
       const original = tuple();
-      const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
+      const canonical = join(f.dataRoot, 'workspaces', workspaceId);
+      const placed = inventoryRegularFiles(canonical);
       const selected = {
         dataRoot: f.dataRoot,
         workspaceId,
         selection: { kind: 'admission' as const, requestId: f.requestId },
       };
       f.owner.core.sqlite.pragma('query_only = ON');
-      if (shape === 'unknown-core') {
-        await expect(finishWorkspaceRecoveryAtCore(f.owner, selected)).rejects.toBeInstanceOf(
-          Error
-        );
-        expect(tuple()).toEqual(original);
-        expect(readRecoveryExecution(f.owner.core, f.requestId)).toEqual(before);
-      } else {
-        const result = await finishWorkspaceRecoveryAtCore(f.owner, selected);
-        const expected = {
-          ...before.proof.result,
-          disposition: 'restored',
-          droppedSourceMemberIds: [],
-          nextAction: 'none',
-        };
-        expect(result).toEqual({ ...expected, command: 'finish', selection: selected.selection });
-        const finished = readRecoveryExecution(f.owner.core, f.requestId)!;
-        expect(finished).toMatchObject({ state: 'finished', revision: before.revision + 1 });
-        expect(finished.proof).toEqual({ ...before.proof, result: expected });
-        const committed = tuple();
-        await expect(finishWorkspaceRecoveryAtCore(f.owner, selected)).resolves.toEqual(result);
-        expect(tuple()).toEqual(committed);
-      }
-      expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
+      await expect(finishWorkspaceRecoveryAtCore(f.owner, selected)).rejects.toMatchObject(
+        legacyPlacementRefusal
+      );
+      expect(tuple()).toEqual(original);
+      expect(readRecoveryExecution(f.owner.core, f.requestId)).toEqual(installed);
+      expect(inventoryRegularFiles(canonical)).toEqual(placed);
       expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
     },
     120_000
@@ -1400,9 +1219,18 @@ describe('D0-2 same-deployment restore', () => {
     let deniedId = '';
     let cancelledId = '';
     let siblingQueueId = '';
-    const f = await readmissionFixture(false, 'after-target-rename', async (current, siblingId) => {
+    const f = await fixture();
+    const siblingWorkspace = await f.store.createWorkspace('W1 scheduling sibling');
+    {
+      const current = f;
+      const siblingId = siblingWorkspace.id;
       const core = openCoreDb(current.dataRoot);
       try {
+        recordWorkspaceOwnerMembership({
+          coreDb: core,
+          workspaceId: siblingId,
+          ownerUserId: current.ownerId,
+        });
         const instant = new Date(Date.now() - 30 * 60_000).toISOString();
         const schedules = new AutomationStore(core, () => instant);
         const schedule = await schedules.createAutomation(current.ownerId, {
@@ -1456,10 +1284,12 @@ describe('D0-2 same-deployment restore', () => {
       } finally {
         core.sqlite.close();
       }
-    });
-    const core = f.owner.core;
+    }
+    await archiveRestorePredecessor(f);
+    const core = openCoreDb(f.dataRoot);
+    onTestFinished(() => core.sqlite.close());
     const corePath = coreDbPath(f.dataRoot);
-    const tuple = () =>
+    const tuple = (): Record<string, Record<string, unknown>[]> =>
       Object.fromEntries(
         [
           'control_executions',
@@ -1472,37 +1302,86 @@ describe('D0-2 same-deployment restore', () => {
           'scheduler_admission_entries',
           'scheduler_execution_attempts',
           'audit_events',
-        ].map((table) => [table, rows(corePath, table)])
+          'idempotency_requests',
+        ].map((table) => [table, rows(corePath, table) as Record<string, unknown>[]])
       );
     const before = tuple();
-    const prepared = readRecoveryExecution(core, f.requestId)!;
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    const predecessorReader = openWorkspaceReadDb(f.dataRoot, workspaceId);
+    onTestFinished(() => {
+      if (predecessorReader.sqlite.open) predecessorReader.sqlite.close();
+    });
     const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-    const sibling = inventoryRegularFiles(join(f.dataRoot, 'workspaces', f.sibling.id));
+    const sibling = inventoryRegularFiles(join(f.dataRoot, 'workspaces', siblingWorkspace.id));
     core.sqlite.exec(`CREATE TRIGGER restore_terminal_failure
-      BEFORE UPDATE OF phase ON control_executions WHEN NEW.definition_version='core-workspace-recovery/v1' AND OLD.phase='open' AND NEW.phase='closed' AND NEW.terminal_cause IS NULL
+      BEFORE INSERT ON idempotency_requests
+      WHEN NEW.command_name='workspace.backup-restore'
+        AND EXISTS (SELECT 1 FROM workspace_registry WHERE workspace_id = NEW.response_id
+          AND lifecycle_state = 'active' AND active_db_generation = 2)
+        AND EXISTS (SELECT 1 FROM recurring_schedules WHERE workspace_id = NEW.response_id AND status = 'paused')
+        AND 2 = (SELECT count(*) FROM scheduler_admission_entries WHERE queue_entry_id IN ('${queuedId}', '${deniedId}') AND status = 'cancelled')
+        AND EXISTS (SELECT 1 FROM audit_events WHERE request_id = NEW.request_id AND action = 'workspace.restore')
       BEGIN SELECT RAISE(ABORT, 'RESTORE_TERMINAL_FAULT'); END`);
-    const selected = {
-      dataRoot: f.dataRoot,
-      workspaceId,
-      selection: { kind: 'admission' as const, requestId: f.requestId },
+    const native = getControlStoreWorkerClient();
+    const freezes = vi.spyOn(native, 'tryFreezeWorkspaceAfterDrain');
+    const write = native.write.bind(native);
+    let checkedRollbackFreeze = false;
+    const writes = vi.spyOn(native, 'write').mockImplementation(async (...args) => {
+      const selector = args[1][0]?.parameters;
+      if (selector?.[0] === 'archived' && selector.includes('restoring')) {
+        const freeze = await freezes.mock.results[0]!.value;
+        if (freeze.status !== 'frozen') throw new Error('Expected the real W2 freeze.');
+        expect(native.ownsWorkspaceFreeze(f.dataRoot, workspaceId, freeze)).toBe(true);
+        checkedRollbackFreeze = true;
+      }
+      return write(...args);
+    });
+    try {
+      await expect(runCli(f.argv, () => {}, f)).rejects.toBeInstanceOf(Error);
+      expect(checkedRollbackFreeze).toBe(true);
+    } finally {
+      writes.mockRestore();
+      freezes.mockRestore();
+    }
+    const failed = tuple();
+    const assertRegistry = (
+      snapshot: typeof failed,
+      state: 'archived' | 'active',
+      generation: number,
+      addedRevisions: number
+    ) => {
+      const selected = snapshot.workspace_registry!.find((row) => row.workspace_id === workspaceId);
+      expect(selected?.updated_at).toEqual(expect.any(String));
+      expect(snapshot.workspace_registry).toEqual(
+        before.workspace_registry!.map((row) =>
+          row.workspace_id === workspaceId
+            ? {
+                ...row,
+                lifecycle_state: state,
+                active_db_generation: generation,
+                revision: Number(row.revision) + addedRevisions,
+                updated_at: selected?.updated_at,
+              }
+            : row
+        )
+      );
     };
-    await expect(finishWorkspaceRecoveryAtCore(f.owner, selected)).rejects.toBeInstanceOf(Error);
-    expect(tuple()).toEqual(before);
-    expect(readRecoveryExecution(core, f.requestId)).toEqual(prepared);
+    assertRegistry(failed, 'archived', 1, 2);
+    expect({ ...failed, workspace_registry: before.workspace_registry }).toEqual(before);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
     expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
-    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', f.sibling.id))).toEqual(sibling);
-    expect(
-      getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, f.freeze)
-    ).toBe(true);
-    expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
+    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', siblingWorkspace.id))).toEqual(
+      sibling
+    );
+    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
+      true
+    );
+    await expect(f.store.createThread(workspaceId, 'Still archived')).rejects.toBeInstanceOf(Error);
+    predecessorReader.sqlite.close();
     core.sqlite.exec('DROP TRIGGER restore_terminal_failure');
     core.sqlite.pragma('query_only = ON');
-    const result = await finishWorkspaceRecoveryAtCore(f.owner, selected);
-    expect(result).toMatchObject({
-      disposition: 'restored',
-      workspaceId,
-      selection: selected.selection,
-    });
+    const result = await runCli(f.argv, () => {}, f);
+    expect(result).toMatchObject({ disposition: 'restored', workspaceId });
     const committed = tuple();
     expect(committed.recurring_schedules).toContainEqual(
       expect.objectContaining({
@@ -1531,78 +1410,79 @@ describe('D0-2 same-deployment restore', () => {
         (row) => row.queue_entry_id === siblingQueueId
       )
     );
-    expect(committed.workspace_registry).toEqual(before.workspace_registry);
+    assertRegistry(committed, 'active', 2, 4);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(predecessor);
     expect(committed.workspace_members).toEqual(before.workspace_members);
-    const finished = readRecoveryExecution(core, f.requestId)!;
-    expect(finished).toMatchObject({ state: 'finished', revision: prepared.revision + 1 });
-    expect(finished.proof.result).toMatchObject({ disposition: 'restored', workspaceId });
-    await expect(finishWorkspaceRecoveryAtCore(f.owner, selected)).resolves.toEqual(result);
-    expect(tuple()).toEqual(committed);
-    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', f.sibling.id))).toEqual(sibling);
-  }, 120_000);
-
-  it('finishes the exact placed restore through the native Core owner with query-only Main', async () => {
-    const f = await readmissionFixture(false, 'after-target-rename');
-    const core = f.owner.core;
-    const before = readRecoveryExecution(core, f.requestId)!;
-    const corePath = coreDbPath(f.dataRoot);
-    const registry = rows(corePath, 'workspace_registry');
-    const members = rows(corePath, 'workspace_members');
-    const sibling = rows(workspaceDbPath(f.dataRoot, f.sibling.id), 'control_workspaces');
-    const placed = inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId));
-    expect(before.state).toBe('prepared');
-    expect(before.proof.result.disposition).toBe('quarantined');
-    expect(existsSync(before.candidate_ref)).toBe(false);
-    core.sqlite.pragma('query_only = ON');
-    expect(() =>
-      core.sqlite
-        .prepare(
-          `UPDATE control_executions SET revision=revision WHERE id IN (SELECT execution_id FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.requestId')=?)`
-        )
-        .run(f.requestId)
-    ).toThrow(/readonly/i);
-    const selection = { kind: 'admission' as const, requestId: f.requestId };
-    const result = await finishWorkspaceRecoveryAtCore(f.owner, {
-      dataRoot: f.dataRoot,
-      workspaceId,
-      selection,
-    });
-    expect(result).toMatchObject({
-      command: 'finish',
+    const receipt = committed.idempotency_requests!.find((row) => row.request_id === f.requestId);
+    expect(receipt).toMatchObject({ command_name: 'workspace.backup-restore' });
+    expect(JSON.parse(receipt!.response_json as string)).toMatchObject({
       disposition: 'restored',
       workspaceId,
-      selection,
-      nextAction: 'none',
     });
-    const finished = readRecoveryExecution(core, f.requestId)!;
-    expect(finished).toMatchObject({
-      admission_id: before.admission_id,
-      workspace_id: workspaceId,
-      state: 'finished',
-      revision: before.revision + 1,
-      candidate_ref: before.candidate_ref,
-    });
-    expect(finished.proof).toEqual({
-      ...before.proof,
-      result: {
-        ...before.proof.result,
-        disposition: 'restored',
-        droppedSourceMemberIds: [],
-        nextAction: 'none',
-      },
-    });
-    expect(rows(corePath, 'workspace_registry')).toEqual(registry);
-    expect(rows(corePath, 'workspace_members')).toEqual(members);
-    expect(rows(workspaceDbPath(f.dataRoot, f.sibling.id), 'control_workspaces')).toEqual(sibling);
-    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', workspaceId))).toEqual(placed);
-    expect(
-      getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, f.freeze)
-    ).toBe(true);
-    expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-    await expect(
-      finishWorkspaceRecoveryAtCore(f.owner, { dataRoot: f.dataRoot, workspaceId, selection })
-    ).resolves.toEqual(result);
-    expect(readRecoveryExecution(core, f.requestId)).toEqual(finished);
+    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(result);
+    expect(tuple()).toEqual(committed);
+    expect(inventoryRegularFiles(join(f.dataRoot, 'workspaces', siblingWorkspace.id))).toEqual(
+      sibling
+    );
+  }, 120_000);
+
+  it('keeps exact legacy placement refused on a query-only Main Core', async () => {
+    const f = await fixture();
+    await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
+    const core = openCoreDb(f.dataRoot);
+    restoreWorkspaceRecoveryAdmission(core);
+    const prepared = readRecoveryExecution(core, f.requestId)!;
+    const freeze = resumeWorkspaceRecoveryOwner(core, prepared, () => []);
+    try {
+      if (freeze.status !== 'frozen') throw new Error('Expected the exact retained freeze.');
+      expect(prepared).toMatchObject({
+        state: 'prepared',
+        proof: { result: { disposition: 'quarantined' } },
+      });
+      const physical = join(f.dataRoot, 'workspaces', workspaceId);
+      const source = inventoryRegularFiles(physical);
+      const candidate = inventoryRegularFiles(prepared.candidate_ref);
+      const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+      const members = rows(coreDbPath(f.dataRoot), 'workspace_members');
+      const post = vi.spyOn(getControlStoreWorkerClient(), 'recoveryTargetRegistration');
+      try {
+        core.sqlite.pragma('query_only = ON');
+        expect(() =>
+          core.sqlite
+            .prepare('UPDATE control_executions SET revision=revision WHERE work_id=?')
+            .run(workspaceId)
+        ).toThrow(/readonly/i);
+        const selection = { kind: 'admission' as const, requestId: f.requestId };
+        const selected = { dataRoot: f.dataRoot, workspaceId, selection };
+        const owner = {
+          core,
+          native: { freeze },
+          actor: { kind: 'local' as const, userId: f.ownerId },
+        };
+        for (let retry = 0; retry < 2; retry++) {
+          await expect(finishWorkspaceRecoveryAtCore(owner, selected)).rejects.toMatchObject(
+            legacyPlacementRefusal
+          );
+          expect(inspectWorkspaceRecoveryAtCore(core, selected)).toMatchObject({
+            command: 'inspect',
+            disposition: 'quarantined',
+            selection,
+            nextAction: 'abandon',
+          });
+          expect(readRecoveryExecution(core, f.requestId)).toEqual(prepared);
+          expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(registry);
+          expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual(members);
+          expect(inventoryRegularFiles(physical)).toEqual(source);
+          expect(inventoryRegularFiles(prepared.candidate_ref)).toEqual(candidate);
+        }
+        expect(post).not.toHaveBeenCalled();
+      } finally {
+        post.mockRestore();
+      }
+    } finally {
+      if (freeze.status === 'frozen') freeze.release();
+      core.sqlite.close();
+    }
   }, 120_000);
 
   it('selected abandon closes an unsealed native candidate before terminal authority or byte retirement', async () => {
@@ -1699,10 +1579,10 @@ describe('D0-2 same-deployment restore', () => {
     }
   }, 120_000);
 
-  it.each(['before-target-rename', 'after-target-rename'] as const)(
+  it.each(['before-retirement', 'after-retirement'] as const)(
     'readmission: selected abandon validates and reopens the preserved predecessor after %s',
     async (interruption) => {
-      const f = await readmissionFixture(false, interruption);
+      const f = await readmissionFixture();
       const prepared = readRecoveryExecution(f.owner.core, f.requestId)!;
       const candidate = existsSync(prepared.candidate_ref)
         ? prepared.candidate_ref
@@ -1714,6 +1594,30 @@ describe('D0-2 same-deployment restore', () => {
         workspaceId,
         selection: { kind: 'admission' as const, requestId: f.requestId },
       };
+      if (interruption === 'after-retirement') {
+        const client = getControlStoreWorkerClient();
+        const prepare = client.recoveryTargetPreparation.bind(client);
+        let reached = false;
+        const post = vi
+          .spyOn(client, 'recoveryTargetPreparation')
+          .mockImplementation(async (...args) => {
+            if (args[1].kind === 'abandon-result') {
+              reached = true;
+              throw new Error('Stop after retiring the exact private candidate.');
+            }
+            return prepare(...args);
+          });
+        try {
+          await expect(abandonWorkspaceRecoveryAtCore(f.owner, selected)).rejects.toThrow(
+            'Stop after retiring the exact private candidate.'
+          );
+          expect(reached).toBe(true);
+          expect(existsSync(prepared.candidate_ref)).toBe(false);
+          expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
+        } finally {
+          post.mockRestore();
+        }
+      }
       const result = await abandonWorkspaceRecoveryAtCore(f.owner, selected);
       expect(result).toMatchObject({ disposition: 'abandoned', nextAction: 'none' });
       const abandoned = readRecoveryExecution(f.owner.core, f.requestId);
@@ -1766,7 +1670,7 @@ describe('D0-2 same-deployment restore', () => {
   );
 
   it('readmission: an abandoned result cannot admit invalid predecessor Store or config', async () => {
-    const f = await readmissionFixture(false, 'after-target-rename');
+    const f = await readmissionFixture();
     const result = await abandonWorkspaceRecoveryAtCore(f.owner, {
       command: 'abandon',
       dataRoot: f.dataRoot,
@@ -1807,159 +1711,123 @@ describe('D0-2 same-deployment restore', () => {
     expect(f.store.getThread(workspaceId, f.staleThread.id).id).toBe(f.staleThread.id);
   }, 120_000);
 
-  it('readmission: opens only the validated finished target and preserves independent scope failures', async () => {
-    const f = await readmissionFixture();
-    const result = await admitWorkspaceBackupAtCore(f.owner, f.input);
-    expect(result).toMatchObject({ disposition: 'restored', workspaceId });
-    const finished = readRecoveryExecution(f.owner.core, f.requestId);
-    expect(finished?.state).toBe('finished');
-    expect(() => f.store.getWorkspace(workspaceId)).toThrow();
+  it('W1 readmission opens the validated selected generation and preserves independent scope failures', async () => {
+    const f = await fixture();
+    const sibling = await f.store.createWorkspace('Readmission healthy sibling');
+    const core = openCoreDb(f.dataRoot);
+    try {
+      recordWorkspaceOwnerMembership({
+        coreDb: core,
+        workspaceId: sibling.id,
+        ownerUserId: f.ownerId,
+      });
+    } finally {
+      core.sqlite.close();
+    }
+    const siblingBefore = f.store.getWorkspace(sibling.id);
+    const staleThread = await f.store.createThread(workspaceId, 'Newer than the restored snapshot');
+    const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+    const config = readFileSync(configPath);
+    const canonical = workspaceDbPath(f.dataRoot, workspaceId);
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    expect(f.store.getThread(workspaceId, staleThread.id)).toEqual(staleThread);
+    await archiveRestorePredecessor(f);
     await expect(f.store.createThread(workspaceId, 'Still closed')).rejects.toBeInstanceOf(Error);
-    const siblingBefore = f.store.getWorkspace(f.sibling.id);
-    const configBefore = f.runtimeConfigManager.current();
-    expect(
-      configBefore.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config
-        .workspace.name
-    ).not.toBe('Current recovered configuration');
     const refusedSibling = allocateEntityId('ws');
     refuseScope(f.dataRoot, { scope: 'workspace', id: refusedSibling, check: 'database' });
     refuseScope(f.dataRoot, { scope: 'workspace', id: workspaceId, check: 'index' });
-    const independent = scopeAdmissionFailures(f.dataRoot).filter(
-      (failure) =>
-        failure.scope !== 'workspace' || failure.id !== workspaceId || failure.check !== 'recovery'
-    );
-    let checkedAuthority = false;
-    const activated = activateWorkspaceRecoveryAtCore(f.owner, {
-      ...f.activation,
-      currentAuthority: () => {
-        checkedAuthority = true;
-        expect(
-          getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-        ).toBeNull();
-        expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-      },
-    });
-    expect(activated).toEqual(result);
-    expect(checkedAuthority).toBe(true);
-    expect(readRecoveryExecution(f.owner.core, f.requestId)).toEqual(finished);
+    const independent = scopeAdmissionFailures(f.dataRoot);
+
+    const report = await runCli(f.argv, () => {}, f);
+    expect(report).toMatchObject({ disposition: 'restored', workspaceId });
+    const selected = workspaceDbPath(f.dataRoot, workspaceId);
+    expect(selected).not.toBe(canonical);
     expect(scopeAdmissionFailures(f.dataRoot)).toEqual(independent);
     expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(true);
-    // Same-Deployment Restore step 5 requires the restored authority, never the predecessor cache.
     expect(f.store.getWorkspace(workspaceId).id).toBe(workspaceId);
-    expect(() => f.store.getThread(workspaceId, f.staleThread.id)).toThrow();
-    expect(
-      f.runtimeConfigManager
-        .current()
-        .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config.workspace.name
-    ).toBe('Current recovered configuration');
-    expect(
-      f.runtimeConfigManager
-        .current()
-        .workspaceConfigs.find((entry) => entry.workspaceId === f.sibling.id)
-    ).toEqual(configBefore.workspaceConfigs.find((entry) => entry.workspaceId === f.sibling.id));
-    expect(f.store.getWorkspace(f.sibling.id)).toEqual(siblingBefore);
-    f.freeze.release();
-    const ordinary = getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId);
-    expect(ordinary).toBeTypeOf('function');
-    ordinary!();
+    expect(() => f.store.getThread(workspaceId, staleThread.id)).toThrow();
+    expect(readFileSync(configPath)).toEqual(config);
+    expect(f.store.getWorkspace(sibling.id)).toEqual(siblingBefore);
     await expect(
       f.store.createThread(workspaceId, 'Recovered target accepts fresh work')
     ).resolves.toMatchObject({ name: 'Recovered target accepts fresh work' });
-    await expect(
-      f.store.createThread(f.sibling.id, 'Sibling remains usable')
-    ).resolves.toMatchObject({ name: 'Sibling remains usable' });
+    await expect(f.store.createThread(sibling.id, 'Sibling remains usable')).resolves.toMatchObject(
+      { name: 'Sibling remains usable' }
+    );
   }, 120_000);
 
-  it('readmission: terminal placement cannot override stale ownership, lost authority or invalid target', async () => {
-    const f = await readmissionFixture(true);
-    const assertClosed = () => {
-      expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-      expect(
-        getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-      ).toBeNull();
-      expect(() => f.store.getWorkspace(workspaceId)).toThrow();
-    };
-    expect(() => activateWorkspaceRecoveryAtCore(f.owner, f.activation)).toThrow(
-      WorkspaceRecoveryError
-    );
-    assertClosed();
-    // A previous result cannot settle the later recovery which owns the resumed boot closure.
-    expect(readRecoveryExecution(f.owner.core, f.priorRequestId!)?.state).toBe('finished');
-    expect(() =>
-      activateWorkspaceRecoveryAtCore(f.owner, { ...f.activation, requestId: f.priorRequestId! })
-    ).toThrow(WorkspaceRecoveryError);
-    assertClosed();
-    const result = await admitWorkspaceBackupAtCore(f.owner, f.input);
-    const finished = readRecoveryExecution(f.owner.core, f.requestId);
-    expect(result.disposition).toBe('restored');
-    expect(() =>
-      activateWorkspaceRecoveryAtCore(f.owner, {
-        ...f.activation,
-        runtimeConfigManager: f.foreignRuntimeConfigManager!,
+  it('W1 replay cannot reopen a later Archived generation or publish an invalid candidate', async () => {
+    const f = await fixture();
+    await archiveRestorePredecessor(f);
+    const committed = await runCli(f.argv, () => {}, f);
+    expect(committed).toMatchObject({ disposition: 'restored', workspaceId });
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    const bytes = readFileSync(predecessor);
+    const registry = () => rows(coreDbPath(f.dataRoot), 'workspace_registry');
+    const receipts = () => rows(coreDbPath(f.dataRoot), 'idempotency_requests');
+    const before = registry();
+    const receipt = receipts();
+    expect(before).toContainEqual(
+      expect.objectContaining({
+        workspace_id: workspaceId,
+        lifecycle_state: 'archived',
       })
-    ).toThrow(WorkspaceRecoveryError);
-    assertClosed();
-    expect(() =>
-      activateWorkspaceRecoveryAtCore(f.owner, { ...f.activation, requestId: randomUUID() })
-    ).toThrow(WorkspaceRecoveryError);
-    const foreign = getControlStoreWorkerClient().tryFreezeWorkspace(
-      join(f.dataRoot, 'foreign-native-scope'),
-      workspaceId,
-      () => []
     );
-    if (foreign.status !== 'frozen') throw new Error('Expected the independent foreign freeze.');
+    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(committed);
+    expect(registry()).toEqual(before);
+    expect(receipts()).toEqual(receipt);
+    await expect(f.store.createThread(workspaceId, 'Replay opened nothing')).rejects.toBeInstanceOf(
+      Error
+    );
+
+    const requestId = randomUUID();
+    const argv = f.argv.map((arg) => (arg === f.requestId ? requestId : arg));
+    const portable = join(f.bundleRoot, 'db', 'workspace.sqlite');
+    const portableBytes = readFileSync(portable);
+    const native = new Database(portable, { fileMustExist: true });
     try {
-      expect(() =>
-        activateWorkspaceRecoveryAtCore({ ...f.owner, native: { freeze: foreign } }, f.activation)
-      ).toThrow(WorkspaceRecoveryError);
-    } finally {
-      foreign.release();
-    }
-    expect(() =>
-      activateWorkspaceRecoveryAtCore(f.owner, {
-        ...f.activation,
-        currentAuthority: () => {
-          throw new Error('Current administrator authority was revoked.');
-        },
-      })
-    ).toThrow();
-    assertClosed();
-    // Same-Deployment Restore step 5 requires an authoritative open, not just valid config.
-    const native = new Database(workspaceDbPath(f.dataRoot, workspaceId), { fileMustExist: true });
-    const retainedThread = native
-      .prepare('SELECT record_json FROM control_threads WHERE id=?')
-      .pluck()
-      .get(DEMO_THREAD_ID) as string;
-    expect(JSON.parse(retainedThread)).toMatchObject({ id: DEMO_THREAD_ID });
-    try {
+      const retainedThread = native
+        .prepare('SELECT record_json FROM control_threads WHERE id=?')
+        .pluck()
+        .get(DEMO_THREAD_ID) as string;
+      expect(JSON.parse(retainedThread)).toMatchObject({ id: DEMO_THREAD_ID });
       native
         .prepare('UPDATE control_threads SET record_json=? WHERE id=?')
         .run('{}', DEMO_THREAD_ID);
-      expect(() => activateWorkspaceRecoveryAtCore(f.owner, f.activation)).toThrow();
-      assertClosed();
     } finally {
-      native
-        .prepare('UPDATE control_threads SET record_json=? WHERE id=?')
-        .run(retainedThread, DEMO_THREAD_ID);
       native.close();
     }
-    const config = readFileSync(f.configPath);
-    writeFileSync(f.configPath, '{ invalid restored config');
-    expect(() => activateWorkspaceRecoveryAtCore(f.owner, f.activation)).toThrow();
-    expect(readFileSync(f.configPath, 'utf8')).toBe('{ invalid restored config');
-    assertClosed();
-    writeFileSync(f.configPath, config);
-    refuseScope(f.dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });
-    expect(() => activateWorkspaceRecoveryAtCore(f.owner, f.activation)).toThrow();
-    expect(scopeAdmissionFailures(f.dataRoot)).toContainEqual({
-      scope: 'workspace',
-      id: workspaceId,
-      check: 'retired',
-    });
-    f.freeze.release();
-    expect(() => activateWorkspaceRecoveryAtCore(f.owner, f.activation)).toThrow();
-    assertClosed();
-    expect(readRecoveryExecution(f.owner.core, f.requestId)).toEqual(finished);
+    const corrupted = readFileSync(portable);
+    const inventory = f.manifest.inventory.map((entry) =>
+      entry.path === 'db/workspace.sqlite'
+        ? { ...entry, bytes: corrupted.length, sha256: sha(corrupted) }
+        : entry
+    );
+    f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
+    await expect(runCli(argv, () => {}, f)).rejects.toBeInstanceOf(WorkspaceRecoveryError);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+    expect(readFileSync(predecessor)).toEqual(bytes);
+    expect(receipts()).toEqual(receipt);
+
+    writeFileSync(portable, portableBytes);
+    f.writeManifest();
+    const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+    const config = readFileSync(configPath);
+    writeFileSync(configPath, '{ invalid restored config');
+    await expect(runCli(argv, () => {}, f)).rejects.toBeInstanceOf(WorkspaceRecoveryError);
+    expect(readFileSync(configPath, 'utf8')).toBe('{ invalid restored config');
+    writeFileSync(configPath, config);
+    const after = registry().find((row) => row.workspace_id === workspaceId);
+    expect(after).toMatchObject({ lifecycle_state: 'archived', active_db_generation: 2 });
+    expect(readFileSync(predecessor)).toEqual(bytes);
+    expect(receipts()).toEqual(receipt);
+    await expect(
+      f.store.createThread(workspaceId, 'Invalid candidate opened nothing')
+    ).rejects.toBeInstanceOf(Error);
   }, 120_000);
 
   it('prepares an admitted frozen target under the existing root lock without publishing it', async () => {
@@ -2007,25 +1875,15 @@ describe('D0-2 same-deployment restore', () => {
       ).rejects.toBeInstanceOf(WorkspaceRecoveryError);
       expect(existsSync(wrongRoot)).toBe(false);
       expect(readRecoveryExecution(core, f.requestId)).toBeUndefined();
-      let reachedPlacement = false;
-      let capacityChecksBeforePlacement = 0;
-      let ordinary: Promise<unknown> | undefined;
+      const placement = vi.fn();
       await expect(
-        admitWorkspaceBackupAtCore(owner, input, {
-          atBoundary: (point) => {
-            if (point !== 'before-target-rename') return;
-            reachedPlacement = true;
-            capacityChecksBeforePlacement = preparedCapacityChecks;
-            ordinary = f.store
-              .createThread(workspaceId, 'Ordinary mutation remains frozen')
-              .catch((error: unknown) => error);
-            throw new Error('Stop admitted preparation before canonical placement.');
-          },
-        })
-      ).rejects.toBeInstanceOf(Error);
-      expect(reachedPlacement).toBe(true);
-      expect(capacityChecksBeforePlacement).toBeGreaterThan(0);
-      expect(await ordinary).toMatchObject({ code: 'workspace_frozen' });
+        admitWorkspaceBackupAtCore(owner, input, { atBoundary: placement })
+      ).rejects.toMatchObject(legacyPlacementRefusal);
+      expect(placement).not.toHaveBeenCalled();
+      expect(preparedCapacityChecks).toBeGreaterThan(0);
+      await expect(
+        f.store.createThread(workspaceId, 'Ordinary mutation remains frozen')
+      ).rejects.toMatchObject({ code: 'workspace_frozen' });
       expect(
         getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, freeze)
       ).toBe(true);
@@ -2050,28 +1908,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('rejoins the exact Core recovery owner after boot without clearing scoped quarantine', async () => {
     const f = await fixture();
-    let reachedPlacement = false;
-    await expect(
-      admitWorkspaceBackup(
-        {
-          command: 'restore',
-          dataRoot: f.dataRoot,
-          bundleRoot: f.bundleRoot,
-          workspaceId,
-          requestId: f.requestId,
-          acknowledgeLostSafety: false,
-          expectedRelease: f.manifest.release,
-        },
-        {
-          atBoundary: (point) => {
-            if (point !== 'before-target-rename') return;
-            reachedPlacement = true;
-            throw new Error('Interrupt a real prepared recovery before canonical placement.');
-          },
-        }
-      )
-    ).rejects.toMatchObject({ code: 'recovery-required' });
-    expect(reachedPlacement).toBe(true);
+    await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
     const core = openCoreDb(f.dataRoot);
     try {
       const owned = readRecoveryExecution(core, f.requestId)!;
@@ -2155,29 +1992,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('keeps native recovery authority exact through freeze, rebinding and deferred posting', async () => {
     const f = await fixture();
-    let reachedPlacement = false;
-    await expect(
-      admitWorkspaceBackup(
-        {
-          command: 'restore',
-          dataRoot: f.dataRoot,
-          bundleRoot: f.bundleRoot,
-          workspaceId,
-          requestId: f.requestId,
-          acknowledgeLostSafety: false,
-          expectedRelease: f.manifest.release,
-        },
-        {
-          atBoundary: (point) => {
-            if (point === 'before-target-rename') {
-              reachedPlacement = true;
-              throw new Error('Stop the valid private candidate before placement.');
-            }
-          },
-        }
-      )
-    ).rejects.toMatchObject({ code: 'recovery-required' });
-    expect(reachedPlacement).toBe(true);
+    await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
     const core = openCoreDb(f.dataRoot);
     const owned = readRecoveryExecution(core, f.requestId)!;
     expect(owned.state).toBe('prepared');
@@ -2328,7 +2143,12 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
-    await refuses(f, 'recovery-required');
+    // The retired route refuses before effects. The private owner still reaches the real SQL fault.
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
     await expect(
       runCli(
         [
@@ -2429,7 +2249,12 @@ describe('D0-2 same-deployment restore', () => {
         : entry
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
-    await refuses(f, 'recovery-required');
+    // The retired route refuses before effects. The private owner still reaches the real SQL fault.
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
     // Same-Deployment Restore publishes only after complete private preparation, including Audit.
     expect(statSync(originalPath).ino).toBe(original.ino);
     expect(sha(readFileSync(originalPath))).toBe(before);
@@ -2488,6 +2313,29 @@ describe('D0-2 same-deployment restore', () => {
     const beforeTurns = rows(dbPath, 'control_turns');
     const beforeAdmissions = rows(coreDbPath(f.dataRoot), 'scheduler_admission_entries');
     const beforeAttempts = rows(coreDbPath(f.dataRoot), 'scheduler_execution_attempts');
+    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
+    });
+    expect(rows(dbPath, 'control_turns')).toEqual(beforeTurns);
+    // The live Turn ends before Archive. The immutable backup still contains its in-flight state.
+    await f.store.completeTurn(f.capturedTurnId!, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
+    const active = openWorkspaceDb(f.dataRoot, workspaceId);
+    try {
+      abandonCapture(active, workspaceId, f.capturedCaptureId!);
+      await openTestNativeWorkspace(active);
+      await finishCapabilityCall({
+        workspaceDb: active,
+        callId: f.capturedCallId!,
+        status: 'aborted',
+      });
+    } finally {
+      active.sqlite.close();
+    }
+    await archiveRestorePredecessor(f);
     await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
       disposition: 'restored',
       workspaceId,
@@ -2495,7 +2343,9 @@ describe('D0-2 same-deployment restore', () => {
     // COORD07:1x: retained readers close while the final path still names the predecessor.
     expect(reader.open).toBe(false);
     if (wasRetained) expect(closedAt).toEqual({ dev: original.dev, ino: original.ino });
-    const replacement = statSync(dbPath);
+    const selected = workspaceDbPath(f.dataRoot, workspaceId);
+    expect(selected).not.toBe(dbPath);
+    const replacement = statSync(selected);
     expect({ dev: replacement.dev, ino: replacement.ino }).not.toEqual({
       dev: original.dev,
       ino: original.ino,
@@ -2518,25 +2368,25 @@ describe('D0-2 same-deployment restore', () => {
       status: 'interrupted',
       completedAt: restored.completedAt,
     });
-    expect(rows(dbPath, 'control_turns')).toHaveLength(beforeTurns.length);
-    expect(rows(dbPath, 'pending_requests')).toEqual([]);
-    expect(rows(dbPath, 'control_executions')).toEqual([]);
+    expect(rows(selected, 'control_turns')).toHaveLength(beforeTurns.length);
+    expect(rows(selected, 'pending_requests')).toEqual([]);
+    expect(rows(selected, 'control_executions')).toEqual([]);
     expect(rows(coreDbPath(f.dataRoot), 'scheduler_admission_entries')).toEqual(beforeAdmissions);
     expect(rows(coreDbPath(f.dataRoot), 'scheduler_execution_attempts')).toEqual(beforeAttempts);
     // Restore step 4 retains uncertain effects as unknown and closes captured protection without replay.
-    expect(rows(dbPath, 'capability_calls')).toEqual([
+    expect(rows(selected, 'capability_calls')).toEqual([
       expect.objectContaining({
         call_id: f.capturedCallId,
         status: 'unknown',
         error_code: 'capability_call_recovered_after_restart',
       }),
     ]);
-    expect(rows(dbPath, 'workspace_capture_records')).toEqual(
+    expect(rows(selected, 'workspace_capture_records')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ capture_id: f.capturedCaptureId, state: 'finished' }),
       ])
     );
-    expect(rows(dbPath, 'audit_events')).toEqual(
+    expect(rows(selected, 'audit_events')).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           capability_call_id: f.capturedCallId,
@@ -2584,6 +2434,10 @@ describe('D0-2 same-deployment restore', () => {
           null,
           { turnId: identity.turnId }
         );
+        await f.store.completeTurn(identity.turnId, {
+          status: 'completed',
+          completedAt: new Date().toISOString(),
+        });
       }
       await shutdownControlStoreWorkerClient();
       const core = openCoreDb(f.dataRoot);
@@ -2646,25 +2500,24 @@ describe('D0-2 same-deployment restore', () => {
           rows: [{ ...identity, decision: 'removable', reason: 'cancelled-admission' }],
         });
       }
-      // Enumerate only this finite fixture tree; recovery decides predecessor placement.
-      const databasePaths = () =>
-        readdirSync(f.root, { recursive: true, withFileTypes: true })
-          .filter((entry) => entry.isFile() && entry.name === 'workspace.sqlite')
-          .map((entry) => join(entry.parentPath, entry.name));
-      const databasePathsBefore = new Set(databasePaths());
+      await archiveRestorePredecessor(f);
       const canonicalRootsBefore = readdirSync(join(f.dataRoot, 'workspaces')).sort();
-      const originalWorkspaceBytes = sha(readFileSync(workspaceDbPath(f.dataRoot, workspaceId)));
-      await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
-      const predecessors = databasePaths()
-        .filter((path) => !databasePathsBefore.has(path))
-        .filter((path) =>
-          rows(path, 'control_workspaces').some(
-            (row) =>
-              typeof row === 'object' && row !== null && 'id' in row && row.id === workspaceId
-          )
-        );
-      expect(predecessors).toHaveLength(1);
-      const predecessorDb = predecessors[0]!;
+      const predecessorDb = workspaceDbPath(f.dataRoot, workspaceId);
+      const originalWorkspaceBytes = sha(readFileSync(predecessorDb));
+      const remove = storageFiles.removeAuthoredFileSync;
+      const reap = vi.spyOn(storageFiles, 'removeAuthoredFileSync').mockImplementation((path) => {
+        if (path === predecessorDb) throw new Error('Retain the exact W1 predecessor.');
+        return remove(path);
+      });
+      try {
+        await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
+          disposition: 'restored',
+        });
+        expect(reap).toHaveBeenCalledWith(predecessorDb);
+      } finally {
+        reap.mockRestore();
+      }
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(predecessorDb);
       expect(sha(readFileSync(predecessorDb))).toBe(originalWorkspaceBytes);
       expect(rows(predecessorDb, 'control_workspaces')).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: workspaceId })])
@@ -2716,142 +2569,407 @@ describe('D0-2 same-deployment restore', () => {
       expect(sha(readFileSync(predecessorDb))).toBe(predecessorBytes);
       expect(readdirSync(join(f.dataRoot, 'workspaces')).sort()).toEqual(canonicalRootsBefore);
       expect(existsSync(backupRoot)).toBe(false);
+      if (history === 'absent') {
+        remove(predecessorDb);
+        expect(existsSync(predecessorDb)).toBe(false);
+        await expect(
+          cleanCancelledAdmissionTaskCheckpoints({
+            apply: true,
+            dataRoot: f.dataRoot,
+            backupRoot,
+            checkpoints: [identity],
+          })
+        ).resolves.toMatchObject({
+          outcome: 'blocked',
+          removedCount: 0,
+          rows: [
+            {
+              ...identity,
+              decision: 'refused',
+              reason: 'predecessor-history-unproved',
+              nextAction: 'workspace.archive then workspace.delete',
+            },
+          ],
+        });
+        expect(rows(siblingPath, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
+        expect(existsSync(backupRoot)).toBe(false);
+        const coreDb = openCoreDb(f.dataRoot);
+        try {
+          await openAdmittedTestNanoHost(coreDb);
+          const owner = {
+            coreDb,
+            workspaceId: sibling.id,
+            store: f.store,
+            deletion: {
+              admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+              release: f.manifest.release,
+            },
+          };
+          const actor = { kind: 'user' as const, userId: f.ownerId };
+          const archived = await archiveWorkspace(owner, actor, false);
+          expect(archived.state).toBe('archived');
+          expect(rows(siblingPath, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
+          const result = await deleteWorkspaceGeneration(
+            owner,
+            actor,
+            readWorkspaceLifecycle(coreDb.sqlite, sibling.id)!.revision,
+            randomUUID()
+          );
+          expect(result.cleaned).toBe(true);
+          expect(readWorkspaceLifecycle(coreDb.sqlite, sibling.id)?.state).toBe('deleted');
+          expect(existsSync(siblingPath)).toBe(false);
+          const bundleRoot = join(
+            f.dataRoot,
+            'server/backups/workspaces',
+            sibling.id,
+            result.recoveryBackupId
+          );
+          await withVerifiedWorkspaceBackupBundle(
+            {
+              bundleRoot,
+              stagingParent: f.root,
+              admission: owner.deletion.admission,
+              expectedRelease: owner.deletion.release,
+              supportedDatabaseFormats: WORKSPACE_BACKUP_DATABASE_FORMATS,
+            },
+            async (backup) => {
+              expect(backup.manifestDigest).toBe(result.recoveryBackupManifestDigest);
+              const saved = join(f.root, 'retained-checkpoint.sqlite');
+              const bytes = [];
+              for await (const part of backup.readFile('db/workspace.sqlite')) bytes.push(part);
+              writeFileSync(saved, Buffer.concat(bytes));
+              expect(rows(saved, 'worker_turn_checkpoints')).toEqual(checkpointsBefore);
+            }
+          );
+        } finally {
+          coreDb.sqlite.close();
+        }
+      }
     },
     120_000
   );
 
-  it('WM 377–381: current registry, membership, grants, restrictions, holds and expiry win over backup state', async () => {
-    const f = await fixture();
-    const core = openCoreDb(f.dataRoot);
-    revokeOpenKitAccessTokenRecord(core, f.credential.tokenId);
-    const currentOwner = allocateEntityId('usr');
-    const changedAt = new Date().toISOString();
-    core.sqlite.transaction(() => {
-      core.sqlite
-        .prepare(`INSERT INTO users
+  it.each(['old-owner', 'current-owner'] as const)(
+    'WM 377–381: current registry, membership, grants, restrictions, holds and expiry win over backup state (%s)',
+    async (backupOwner) => {
+      const f = await fixture();
+      const core = openCoreDb(f.dataRoot);
+      revokeOpenKitAccessTokenRecord(core, f.credential.tokenId);
+      const currentOwner = backupOwner === 'old-owner' ? allocateEntityId('usr') : f.ownerId;
+      const changedAt = new Date().toISOString();
+      if (backupOwner === 'old-owner')
+        core.sqlite.transaction(() => {
+          core.sqlite
+            .prepare(`INSERT INTO users
         (id, kind, display_name, email, email_verified, created_at, updated_at, status)
         VALUES (?, 'human', 'Current owner', ?, 0, ?, ?, 'active')`)
-        .run(currentOwner, `${currentOwner}@example.invalid`, Date.now(), Date.now());
-      core.sqlite
-        .prepare(`INSERT INTO workspace_members
+            .run(currentOwner, `${currentOwner}@example.invalid`, Date.now(), Date.now());
+          core.sqlite
+            .prepare(`INSERT INTO workspace_members
         (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at)
         VALUES (?,?,'active',NULL,?,NULL,1,?,?)`)
-        .run(workspaceId, currentOwner, changedAt, changedAt, changedAt);
-      core.sqlite
-        .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
+            .run(workspaceId, currentOwner, changedAt, changedAt, changedAt);
+          core.sqlite
+            .prepare(`UPDATE workspace_registry SET owner_user_id=?, revision=revision+1, updated_at=?
         WHERE workspace_id=?`)
-        .run(currentOwner, changedAt, workspaceId);
-      core.sqlite
-        .prepare(`UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1,
+            .run(currentOwner, changedAt, workspaceId);
+          core.sqlite
+            .prepare(`UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1,
         updated_at=? WHERE workspace_id=? AND user_id=?`)
-        .run(changedAt, changedAt, workspaceId, f.ownerId);
-    })();
-    core.sqlite.close();
-    const db = openWorkspaceDb(f.dataRoot, workspaceId);
-    try {
-      recordWorkspaceEvidenceBundle(db, {
-        id: 'evb_current_hold',
-        workspaceId,
-        threadId: null,
-        goalId: null,
-        turnId: null,
-        agentSessionId: null,
-        backendType: null,
-        sourceKind: 'legal-hold',
-        summary: 'Current hold',
-        rawEvidenceRefs: [],
-        redactedEvidenceRefs: [],
-        contentDigests: [],
-        retentionClass: 'legal-hold',
-        sensitivityClass: 'restricted',
-        importStatus: 'collected',
-        requiredFeatures: [],
-        createdAt: new Date().toISOString(),
-      });
-      expect(
-        compactWorkspaceEvidenceBundles({
-          workspaceDb: db,
+            .run(changedAt, changedAt, workspaceId, f.ownerId);
+        })();
+      core.sqlite.close();
+      const db = openWorkspaceDb(f.dataRoot, workspaceId);
+      try {
+        recordWorkspaceEvidenceBundle(db, {
+          id: 'evb_current_hold',
           workspaceId,
-          olderThan: '2021-01-01T00:00:00.000Z',
-        })
-      ).toEqual({ expiredCount: 1 });
-    } finally {
-      db.sqlite.close();
-    }
-    const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
-    const policy = managedThreadPolicy({
-      workspaceId,
-      threadId: DEMO_THREAD_ID,
-      userId: f.ownerId,
-    });
-    const priorConfig = WorkspaceConfigSchema.parse(
-      parseJsoncObject(readFileSync(configPath, 'utf8'))
-    );
-    const config = WorkspaceConfigSchema.parse({
-      ...priorConfig,
-      schemaVersion: 1,
-      requiredFeatures: [
-        ...new Set([...(priorConfig.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
-      ],
-      workspace: {
-        ...priorConfig.workspace,
-        name: 'Current restricted Workspace',
-        policy: { mediation: policy },
-      },
-    });
-    const configBytes = Buffer.from(
-      `// Current post-capture policy: 🌍\r\n${JSON.stringify(config, null, 2)}\r\n`,
-      'utf8'
-    );
-    writeFileSync(configPath, configBytes);
-    const capturedCatalog = readWorkspaceResourceCatalog(f.dataRoot, workspaceId);
-    const currentCatalog = {
-      ...capturedCatalog,
-      revision: capturedCatalog.revision + 1,
-      recoveryNote: 'Current post-capture catalog',
-      mcp: { ...capturedCatalog.mcp, recoveryNote: 'Retained current annotation' },
-    };
-    publishWorkspaceResourceCatalog({
-      dataRoot: f.dataRoot,
-      workspaceId,
-      expectedRevision: capturedCatalog.revision,
-      catalog: currentCatalog,
-    });
-    const current = Object.fromEntries(
-      ['workspace_registry', 'workspace_members', 'openkit_access_tokens'].map((table) => [
-        table,
-        rows(coreDbPath(f.dataRoot), table),
-      ])
-    );
-    const safety = rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles');
-    const output: string[] = [];
-    // The public CLI accepts a relative root with the same current-safety obligations.
+          threadId: null,
+          goalId: null,
+          turnId: null,
+          agentSessionId: null,
+          backendType: null,
+          sourceKind: 'legal-hold',
+          summary: 'Current hold',
+          rawEvidenceRefs: [],
+          redactedEvidenceRefs: [],
+          contentDigests: [],
+          retentionClass: 'legal-hold',
+          sensitivityClass: 'restricted',
+          importStatus: 'collected',
+          requiredFeatures: [],
+          createdAt: new Date().toISOString(),
+        });
+        expect(
+          compactWorkspaceEvidenceBundles({
+            workspaceDb: db,
+            workspaceId,
+            olderThan: '2021-01-01T00:00:00.000Z',
+          })
+        ).toEqual({ expiredCount: 1 });
+      } finally {
+        db.sqlite.close();
+      }
+      const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
+      const policy = managedThreadPolicy({
+        workspaceId,
+        threadId: DEMO_THREAD_ID,
+        userId: f.ownerId,
+      });
+      const priorConfig = WorkspaceConfigSchema.parse(
+        parseJsoncObject(readFileSync(configPath, 'utf8'))
+      );
+      const config = WorkspaceConfigSchema.parse({
+        ...priorConfig,
+        schemaVersion: 1,
+        requiredFeatures: [
+          ...new Set([...(priorConfig.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
+        ],
+        workspace: {
+          ...priorConfig.workspace,
+          name: 'Current restricted Workspace',
+          policy: { mediation: policy },
+        },
+      });
+      const configBytes = Buffer.from(
+        `// Current post-capture policy: 🌍\r\n${JSON.stringify(config, null, 2)}\r\n`,
+        'utf8'
+      );
+      writeFileSync(configPath, configBytes);
+      const capturedCatalog = readWorkspaceResourceCatalog(f.dataRoot, workspaceId);
+      const currentCatalog = {
+        ...capturedCatalog,
+        revision: capturedCatalog.revision + 1,
+        recoveryNote: 'Current post-capture catalog',
+        mcp: { ...capturedCatalog.mcp, recoveryNote: 'Retained current annotation' },
+      };
+      publishWorkspaceResourceCatalog({
+        dataRoot: f.dataRoot,
+        workspaceId,
+        expectedRevision: capturedCatalog.revision,
+        catalog: currentCatalog,
+      });
+      const catalogPath = join(f.dataRoot, 'workspaces', workspaceId, 'catalog/catalog.json');
+      const catalogBytes = readFileSync(catalogPath);
+      await archiveRestorePredecessor(f, currentOwner);
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      const predecessor = readFileSync(selected);
+      const current = Object.fromEntries(
+        ['workspace_registry', 'workspace_members', 'openkit_access_tokens'].map((table) => [
+          table,
+          rows(coreDbPath(f.dataRoot), table),
+        ])
+      );
+      const safety = rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles');
+      const output: string[] = [];
+      if (backupOwner === 'old-owner') {
+        await expect(runCli(f.argv, (line) => output.push(line), f)).rejects.toMatchObject({
+          code: 'safety-unproved',
+          message: expect.stringContaining('workspace.unarchive'),
+        });
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+        expect(readFileSync(selected)).toEqual(predecessor);
+        for (const [table, expected] of Object.entries(current))
+          expect(rows(coreDbPath(f.dataRoot), table)).toEqual(expected);
+        expect(output).toEqual([]);
+      } else {
+        const original = current.workspace_registry as Record<string, unknown>[];
+        const report = await runCli(f.argv, (line) => output.push(line), f);
+        expect(report).toMatchObject({
+          command: 'restore',
+          disposition: 'restored',
+          workspaceId,
+          restrictedRecovery: false,
+          capture: {
+            backupId: f.manifest.backupId,
+            sourceDeploymentId: f.manifest.sourceDeploymentId,
+          },
+        });
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(selected);
+        const registryNow = rows(coreDbPath(f.dataRoot), 'workspace_registry') as Record<
+          string,
+          unknown
+        >[];
+        expect(registryNow).toEqual(
+          original.map((row) =>
+            row.workspace_id === workspaceId
+              ? {
+                  ...row,
+                  lifecycle_state: 'active',
+                  active_db_generation: 2,
+                  revision: Number(row.revision) + 2,
+                  updated_at: expect.any(String),
+                }
+              : row
+          )
+        );
+        for (const table of ['workspace_members', 'openkit_access_tokens'])
+          expect(rows(coreDbPath(f.dataRoot), table)).toEqual(current[table]);
+        expect(output.map((line) => JSON.parse(line))).toEqual([report]);
+      }
+      expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles')).toEqual(safety);
+      expect(readFileSync(configPath)).toEqual(configBytes);
+      expect(
+        WorkspaceConfigSchema.parse(parseJsoncObject(readFileSync(configPath, 'utf8'))).workspace
+          .policy?.mediation
+      ).toEqual(policy);
+      expect(readWorkspaceResourceCatalog(f.dataRoot, workspaceId)).toEqual(currentCatalog);
+      expect(readFileSync(catalogPath)).toEqual(catalogBytes);
+      expect(rows(coreDbPath(f.dataRoot), 'openkit_access_tokens')).toContainEqual(
+        expect.objectContaining({ token_id: f.credential.tokenId, status: 'revoked' })
+      );
+      expect(output.join('')).not.toContain(f.root);
+      if (backupOwner === 'old-owner') {
+        const coreDb = openCoreDb(f.dataRoot);
+        try {
+          await unarchiveWorkspace(
+            { coreDb, workspaceId, store: f.store },
+            { kind: 'user', userId: currentOwner }
+          );
+          expect(readWorkspaceLifecycle(coreDb.sqlite, workspaceId)).toMatchObject({
+            state: 'active',
+            ownerId: currentOwner,
+            generation: 1,
+          });
+        } finally {
+          coreDb.sqlite.close();
+        }
+      }
+    },
+    120_000
+  );
+
+  it('restores a verified Workspace from an Archived predecessor with a relative CLI data root', async () => {
+    const f = await fixture();
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
     const relativeRoot = relative(process.cwd(), f.dataRoot);
     const argv = f.argv.map((value) => (value === f.dataRoot ? relativeRoot : value));
-    const promise = runCli(argv, (line) => output.push(line), f);
-    await expect(promise).resolves.toMatchObject({
+    await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
       command: 'restore',
       disposition: 'restored',
       workspaceId,
-      restrictedRecovery: false,
-      capture: { backupId: f.manifest.backupId, sourceDeploymentId: f.manifest.sourceDeploymentId },
     });
-    const report = await promise;
-    for (const [table, expected] of Object.entries(current))
-      expect(rows(coreDbPath(f.dataRoot), table)).toEqual(expected);
-    expect(rows(workspaceDbPath(f.dataRoot, workspaceId), 'evidence_bundles')).toEqual(safety);
-    expect(readFileSync(configPath)).toEqual(configBytes);
-    expect(
-      WorkspaceConfigSchema.parse(parseJsoncObject(readFileSync(configPath, 'utf8'))).workspace
-        .policy?.mediation
-    ).toEqual(policy);
-    expect(readWorkspaceResourceCatalog(f.dataRoot, workspaceId)).toEqual(currentCatalog);
-    expect(output.map((line) => JSON.parse(line))).toEqual([report]);
-    expect(output.join('')).not.toContain(f.root);
-  }, 120_000);
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).not.toBe(predecessor);
+  });
+
+  it.each(['relative', 'absolute', 'unreadable NanoHost'] as const)(
+    'uses stopped runtime evidence for a pure cancelled checkpoint through the CLI: %s',
+    async (mode) => {
+      const f = await fixture();
+      const thread = await f.store.createThread(workspaceId, 'Cancelled before admission');
+      const identity = { workspaceId, threadId: thread.id, turnId: allocateEntityId('tu') };
+      const requestId = randomUUID();
+      const queueEntryId = `restore-maintenance-${requestId}`;
+      const core = openCoreDb(f.dataRoot);
+      const selectedDb = openWorkspaceDb(f.dataRoot, workspaceId);
+      try {
+        createSchedulerAdmissionEntry(core, {
+          ...identity,
+          backendId: 'nanohost',
+          queueEntryId,
+          requestId,
+          requestedAgentId: 'agent_codex_host',
+          triggerActor: { kind: 'user', id: f.ownerId },
+          inputRef: schedulerFixtureInput(
+            workspaceId,
+            identity.turnId,
+            'Cancelled before Turn publication.'
+          ),
+        });
+        cancelSchedulerAdmissionEntry(core, { queueEntryId, workspaceId });
+        await openTestNativeWorkspace(selectedDb);
+        await upsertWorkerCheckpoint(selectedDb, {
+          ...identity,
+          requestId,
+          requestInputHash: `sha256:${requestId}`,
+          stage: 'failed',
+          stopReason: 'error',
+          workerSessionId: null,
+          goalId: null,
+          taskId: null,
+          iteration: 0,
+          contextDigest: null,
+        });
+        expect(
+          await getControlStoreWorkerClient().provisionServerOwner(
+            f.dataRoot,
+            serverWorkStorageDescriptor
+          )
+        ).toEqual({
+          state: 'ready',
+          owner: 'server-work',
+        });
+      } finally {
+        await shutdownControlStoreWorkerClient();
+        selectedDb.sqlite.close();
+        core.sqlite.close();
+      }
+      const stoppedProof = await cleanCancelledAdmissionTaskCheckpoints({
+        apply: false,
+        dataRoot: f.dataRoot,
+        backupRoot: join(f.root, 'dry-checkpoints'),
+        checkpoints: [identity],
+      });
+      expect(stoppedProof.rows).toMatchObject([
+        { ...identity, decision: 'removable', reason: 'cancelled-admission' },
+      ]);
+      expect(stoppedProof.removedCount).toBe(0);
+
+      const bundleRoot = join(f.root, 'capture-from-owner');
+      await createWorkspaceBackup({
+        ...WORKSPACE_BACKUP_POLICY,
+        workspaceId,
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+        expectedSourceDeploymentId: f.manifest.sourceDeploymentId,
+        expectedRelease: f.manifest.release,
+        source: { kind: 'stopped-data-root', dataRoot: f.dataRoot },
+        stagingParent: f.root,
+        bundleRoot,
+        admission: new FileStorageAdmission(f.dataRoot, () => 0n),
+      });
+      await archiveRestorePredecessor(f);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const checkpoints = rows(predecessor, 'worker_turn_checkpoints');
+      expect(checkpoints).toHaveLength(1);
+      expect(getControlStoreWorkerClient().readAdmittedNanoHost(f.dataRoot, () => true).state).toBe(
+        'unavailable'
+      );
+      const dataRoot = mode === 'relative' ? relative(process.cwd(), f.dataRoot) : f.dataRoot;
+      const argv = f.argv.map((value) =>
+        value === f.dataRoot ? dataRoot : value === f.bundleRoot ? bundleRoot : value
+      );
+      if (mode === 'unreadable NanoHost') {
+        renameSync(
+          serverStoragePath(f.dataRoot, 'nanohost'),
+          join(f.root, 'unavailable-nanohost.sqlite')
+        );
+        await refuses(f, 'safety-unproved', argv);
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+        expect(
+          rows(coreDbPath(f.dataRoot), 'workspace_registry').find(
+            (row) => row.workspace_id === workspaceId
+          )
+        ).toMatchObject({ lifecycle_state: 'archived' });
+        expect(rows(predecessor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+        return;
+      }
+      await expect(runCli(argv, () => {}, f)).resolves.toMatchObject({
+        command: 'restore',
+        disposition: 'restored',
+        workspaceId,
+      });
+      const successor = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(successor).not.toBe(predecessor);
+      expect(rows(successor, 'worker_turn_checkpoints')).toEqual(checkpoints);
+    },
+    120_000
+  );
 
   it('WM 377: a verified bundle from another deployment refuses deployment-mismatch before replacement', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     f.writeManifest({ ...f.manifest, sourceDeploymentId: allocateEntityId('dep') });
     const before = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_workspaces');
     await refuses(f, 'deployment-mismatch');
@@ -2860,9 +2978,20 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 381, 385, 389: lost safety without acknowledgement stays quarantined and creates no replacement', async () => {
     const f = await fixture();
-    rmSync(workspaceDbPath(f.dataRoot, workspaceId));
-    await refuses(f, 'safety-unproved');
-    expect(existsSync(workspaceDbPath(f.dataRoot, workspaceId))).toBe(false);
+    await archiveRestorePredecessor(f);
+    const original = workspaceDbPath(f.dataRoot, workspaceId);
+    rmSync(original);
+    const tuple = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+    await refuses(f, 'recovery-required');
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(original);
+    expect(existsSync(original)).toBe(false);
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(tuple);
+    const core = openCoreDb(f.dataRoot);
+    try {
+      expect(readRecoveryExecution(core, f.requestId)).toBeUndefined();
+    } finally {
+      core.sqlite.close();
+    }
     await expect(
       runCli(
         [
@@ -2877,15 +3006,10 @@ describe('D0-2 same-deployment restore', () => {
         () => {},
         f
       )
-    ).resolves.toMatchObject({
-      command: 'inspect',
-      disposition: 'quarantined',
-      workspaceId,
-      selection: { kind: 'admission', requestId: f.requestId },
-    });
+    ).rejects.toMatchObject({ code: 'recovery-required' });
   }, 120_000);
 
-  it('WM 385–387: acknowledged restricted recovery records the exact backup and bounded loss window', async () => {
+  it('WM 385–387: acknowledgement cannot overwrite a missing Archived predecessor', async () => {
     const f = await fixture(true);
     const core = openCoreDb(f.dataRoot);
     const instant = new Date().toISOString();
@@ -2899,45 +3023,42 @@ describe('D0-2 same-deployment restore', () => {
     });
     await schedules.updateAutomation(f.ownerId, schedule.id, {
       expectedRevision: 1,
-      status: 'active',
-      scheduledAt: instant,
+      status: 'paused',
     });
     core.sqlite.close();
-    rmSync(workspaceDbPath(f.dataRoot, workspaceId));
-    const before = Date.now();
-    const promise = runCli([...f.argv, '--acknowledge-lost-safety'], () => {}, f);
-    await expect(promise).resolves.toMatchObject({
-      disposition: 'restored',
-      workspaceId,
-      restrictedRecovery: {
-        backupId: f.manifest.backupId,
-        captureStartedAt: f.manifest.capture.startedAt,
-      },
+    const argv = [...f.argv, '--acknowledge-lost-safety'];
+    await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({
+      code: 'recovery-required',
+      message: expect.stringContaining('workspace.archive'),
     });
-    const report = await promise;
-    expect(report.restrictedRecovery).not.toBe(false);
-    if (report.restrictedRecovery === false)
-      throw new Error('Restricted recovery was not reported.');
-    expect(Date.parse(report.restrictedRecovery.lossDetectedAt)).toBeGreaterThanOrEqual(before);
-    expect(Date.parse(report.restrictedRecovery.lossDetectedAt)).toBeLessThanOrEqual(Date.now());
-    expect(rows(coreDbPath(f.dataRoot), 'recurring_schedules')).toEqual([
-      expect.objectContaining({ id: schedule.id, status: 'paused', next_scheduled_at: null }),
-    ]);
+    expect(f.channelTurnId).toBeDefined();
+    await f.store.completeTurn(f.channelTurnId!, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    rmSync(predecessor);
+    const backup = inventoryRegularFiles(f.bundleRoot);
+    const retained = [
+      'workspace_registry',
+      'recurring_schedules',
+      'idempotency_requests',
+      'audit_events',
+    ];
+    const tuple = () => retained.map((table) => rows(coreDbPath(f.dataRoot), table));
+    const before = tuple();
+    await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({ code: 'recovery-required' });
+    expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+    expect(existsSync(predecessor)).toBe(false);
+    expect(inventoryRegularFiles(f.bundleRoot)).toEqual(backup);
+    expect(tuple()).toEqual(before);
     expect(await f.inspectChannel()).toMatchObject({ status: 'unavailable' });
-    const audit = rows(workspaceDbPath(f.dataRoot, workspaceId), 'audit_events');
-    expect(
-      audit.some(
-        (row) =>
-          JSON.stringify(row).includes(f.manifest.backupId) &&
-          JSON.stringify(row).includes(
-            report.restrictedRecovery === false ? '' : report.restrictedRecovery.captureStartedAt
-          )
-      )
-    ).toBe(true);
   }, 120_000);
 
   it('WM 389 / exact-command restart: committed restore wins before rereading a subsequently damaged bundle', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     const first = runCli(f.argv, () => {}, f);
     await expect(first).resolves.toMatchObject({ disposition: 'restored', workspaceId });
     const committed = await first;
@@ -2949,6 +3070,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('WM 389 / command identity: changed backup under the same request refuses request-conflict', async () => {
     const f = await fixture();
+    await archiveRestorePredecessor(f);
     await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
     f.writeManifest({ ...f.manifest, backupId: allocateEntityId('wsbak') });
     await refuses(f, 'request-conflict');
@@ -2958,6 +3080,7 @@ describe('D0-2 same-deployment restore', () => {
     'WM 356, 379: a different installed %s refuses release-mismatch',
     async (field) => {
       const f = await fixture();
+      await archiveRestorePredecessor(f);
       writeFileSync(
         f.releaseIdentityPath,
         JSON.stringify({
@@ -2971,7 +3094,7 @@ describe('D0-2 same-deployment restore', () => {
   );
 });
 
-// Same-Deployment Restore requires current authority and an authoritative open before serving.
+// Abandon readmission requires current authority and an authoritative open before serving.
 // Use the bound manager and the original native reply; unchanged Policy may elide close/activate.
 describe('Recovery readmission joins bound native Policy publication', () => {
   it.each(['current-owner', 'revoked-credential', 'released-freeze'] as const)(
@@ -3000,10 +3123,21 @@ describe('Recovery readmission joins bound native Policy publication', () => {
       };
       const owner = { ...f.owner, actor, currentAuthority };
       currentAuthority();
-      const report = await admitWorkspaceBackupAtCore(owner, f.input);
-      expect(report).toMatchObject({ disposition: 'restored', workspaceId });
-      const finished = readRecoveryExecution(core, f.requestId);
-      expect(finished?.state).toBe('finished');
+      const selected = {
+        dataRoot: f.dataRoot,
+        workspaceId,
+        selection: { kind: 'admission' as const, requestId: f.requestId },
+      };
+      await expect(finishWorkspaceRecoveryAtCore(owner, selected)).rejects.toMatchObject(
+        legacyPlacementRefusal
+      );
+      const report = await abandonWorkspaceRecoveryAtCore(owner, {
+        ...selected,
+        command: 'abandon',
+      });
+      expect(report).toMatchObject({ disposition: 'abandoned', workspaceId });
+      const abandoned = readRecoveryExecution(core, f.requestId);
+      expect(abandoned?.state).toBe('abandoned');
       const failures = scopeAdmissionFailures(f.dataRoot);
       const sibling = f.store.getWorkspace(f.sibling.id);
       const previous = f.runtimeConfigManager.current();
@@ -3066,7 +3200,7 @@ describe('Recovery readmission joins bound native Policy publication', () => {
         expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
         expect(() => f.store.getWorkspace(workspaceId)).toThrow();
         expect(f.runtimeConfigManager.current()).toBe(previous);
-        expect(readRecoveryExecution(core, f.requestId)).toEqual(finished);
+        expect(readRecoveryExecution(core, f.requestId)).toEqual(abandoned);
         expect(scopeAdmissionFailures(f.dataRoot)).toEqual(failures);
         expect(f.store.getWorkspace(f.sibling.id)).toEqual(sibling);
 
@@ -3076,7 +3210,7 @@ describe('Recovery readmission joins bound native Policy publication', () => {
         releaseInspect();
         const result = await outcome;
         expect(settled).toBe(true);
-        expect(readRecoveryExecution(core, f.requestId)).toEqual(finished);
+        expect(readRecoveryExecution(core, f.requestId)).toEqual(abandoned);
         expect(f.store.getWorkspace(f.sibling.id)).toEqual(sibling);
         if (fault === 'current-owner') {
           expect(result.status).toBe('fulfilled');
@@ -3092,7 +3226,7 @@ describe('Recovery readmission joins bound native Policy publication', () => {
           ).toBe('Current recovered configuration');
           expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(true);
           expect(f.store.getWorkspace(workspaceId).id).toBe(workspaceId);
-          expect(() => f.store.getThread(workspaceId, f.staleThread.id)).toThrow();
+          expect(f.store.getThread(workspaceId, f.staleThread.id)).toEqual(f.staleThread);
           expect(scopeAdmissionFailures(f.dataRoot)).toEqual(
             failures.filter(
               (failure) =>
@@ -3186,256 +3320,101 @@ function q05SameInputs(left: Q05InputBinding['inputs'], right: Q05InputBinding['
   return JSON.stringify(left) === JSON.stringify(right);
 }
 /** A shared sequence orders actual completed integrity before the original placement/registration edges. */
-function q05IntegrityOrder(gate: Int32Array) {
-  const order = Atomics.add(gate, 3, 1) + 1;
-  Atomics.compareExchange(gate, 4, 0, order);
-  return order;
-}
-
-/** Observes source handles and independently byte-bound private inspections without requiring either strategy. */
-function q05ObserveMain(
-  inspectedPath: string,
-  inspectInode: string,
-  probeWrite: boolean,
-  gate: Int32Array
-) {
+/** Ties the source, its verified private copy and the final candidate to the actual W1 post. */
+function q05ObserveMain(inspectedPath: string, stagedPath: string) {
   const source = q05InputBinding(inspectedPath)!;
-  expect(source.inode).toBe(inspectInode);
-  const connections = new Map<
-    Database.Database,
-    {
-      path: string;
-      inode: string;
-      readonly: boolean;
-      firstEdge: string;
-      queryOnlyAtClose?: number;
-      physicallyClosed?: boolean;
-    }
-  >();
-  const inspections: {
-    path: string;
-    inode: string;
-    readonly: boolean;
-    queryOnly: number;
-    inTransaction: boolean;
-    order?: number;
-    result?: unknown;
-    protectedUpdate?: { allowed: boolean; code: string | null; rolledBack: boolean };
-  }[] = [];
+  const connections: string[] = [];
+  const stagedInspections: { result: unknown; queryOnly: number; readonly: boolean }[] = [];
   const privateInspections: {
-    path: string;
     inode: string;
     beforeConstructor: Q05InputBinding;
-    sourceBeforeIntegrity: Q05InputBinding;
+    sourceBeforeIntegrity: Q05InputBinding | undefined;
     readonly: boolean;
     queryOnly: number;
     inTransaction: boolean;
-    order: number;
     result: unknown;
   }[] = [];
-  let privateBindings = new WeakMap<Database.Database, Q05InputBinding>();
-  let active = false,
-    calibrating = false,
-    calibratingPrivate = false,
-    probing = false;
-  let calibrationConstructors = 0,
-    calibrationIntegrity = 0,
-    privateCalibrationConstructors = 0,
-    privateCalibrationIntegrity = 0;
-  const pragma = Database.prototype.pragma,
-    prepare = Database.prototype.prepare,
-    execute = Database.prototype.exec,
-    close = Database.prototype.close;
-  const sourceStillExact = () => {
-    const current = q05InputBinding(inspectedPath);
-    return current?.inode === inspectInode && q05SameInputs(current.inputs, source.inputs);
-  };
-  const note = (sqlite: Database.Database, edge: string) => {
-    if (!active || probing || !isMainThread || !sqlite.open || !existsSync(sqlite.name)) return;
-    const file = statSync(sqlite.name),
-      inode = `${file.dev}:${file.ino}`;
-    if (inode !== inspectInode) return;
-    if (!connections.has(sqlite))
-      connections.set(sqlite, {
-        path: sqlite.name,
-        inode,
-        readonly: sqlite.readonly,
-        firstEdge: edge,
-      });
-    return connections.get(sqlite);
-  };
+  const privateBindings = new WeakMap<Database.Database, Q05InputBinding>();
+  let active = false;
   recoveryInspectionObservation.beforeConstruct = (path) => {
-    if ((!active && !calibratingPrivate) || typeof path !== 'string') return undefined;
+    if (!active || typeof path !== 'string') return undefined;
     const binding = q05InputBinding(path);
-    if (
-      !binding ||
-      binding.inode === inspectInode ||
-      !q05SameInputs(binding.inputs, source.inputs) ||
-      !sourceStillExact()
-    )
+    if (!binding) return undefined;
+    if (binding.inode === source.inode) {
+      connections.push(path);
       return undefined;
-    return binding;
+    }
+    if (q05SameInputs(binding.inputs, source.inputs)) return binding;
   };
   recoveryInspectionObservation.onConstruct = (sqlite, before) => {
-    if (calibrating && sqlite.name === ':memory:') calibrationConstructors += 1;
-    if (before) {
-      const current = q05InputBinding(sqlite.name);
-      if (current?.inode !== before.inode)
-        throw new Error('Q05 private inspection constructor binding changed.');
-      privateBindings.set(sqlite, before);
-      if (calibratingPrivate) privateCalibrationConstructors += 1;
-    }
-    note(sqlite, 'constructor');
+    if (!before) return;
+    expect(q05InputBinding(sqlite.name)?.inode).toBe(before.inode);
+    privateBindings.set(sqlite, before);
   };
-  const pragmaObservation = vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
+  const pragma = Database.prototype.pragma;
+  const observation = vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
     this: Database.Database,
     ...args: Parameters<Database.Database['pragma']>
   ) {
-    const observed = note(this, 'pragma'),
-      integrity = /^integrity_check(?:\s|$)/i.test(args[0]);
-    if (calibrating && this.name === ':memory:' && integrity) calibrationIntegrity += 1;
-    const inspection =
-      observed && integrity
-        ? ({
-            path: observed.path,
-            inode: observed.inode,
-            readonly: this.readonly,
-            queryOnly: Number(pragma.call(this, 'query_only', { simple: true })),
-            inTransaction: this.inTransaction,
-          } as (typeof inspections)[number])
-        : undefined;
-    if (inspection && probeWrite && !inspection.inTransaction) {
-      probing = true;
-      let allowed = false,
-        code: string | null = null,
-        rolledBack = false;
-      try {
-        execute.call(this, 'SAVEPOINT q05_inspection_capability');
-        try {
-          prepare
-            .call(this, 'UPDATE control_workspaces SET revision=revision WHERE id=?')
-            .run(workspaceId);
-          allowed = true;
-        } catch (error) {
-          code = (error as { code?: string }).code ?? 'unknown';
-        } finally {
-          execute.call(
-            this,
-            'ROLLBACK TO q05_inspection_capability; RELEASE q05_inspection_capability'
-          );
-          rolledBack = !this.inTransaction;
-        }
-      } finally {
-        probing = false;
-      }
-      inspection.protectedUpdate = { allowed, code, rolledBack };
-    }
-    const privateBinding = integrity ? privateBindings.get(this) : undefined;
-    const sourceBeforeIntegrity = privateBinding ? q05InputBinding(inspectedPath) : undefined;
+    const binding = active && args[0] === 'quick_check' ? privateBindings.get(this) : undefined;
+    const sourceBeforeIntegrity = binding ? q05InputBinding(inspectedPath) : undefined;
     const result = pragma.apply(this, args);
-    if (inspection) {
-      inspection.result = result;
-      if (result === 'ok') inspection.order = q05IntegrityOrder(gate);
-      inspections.push(inspection);
+    if (binding) {
+      expect(q05InputBinding(this.name)?.inode).toBe(binding.inode);
+      privateInspections.push({
+        inode: binding.inode,
+        beforeConstructor: binding,
+        sourceBeforeIntegrity,
+        readonly: this.readonly,
+        queryOnly: Number(pragma.call(this, 'query_only', { simple: true })),
+        inTransaction: this.inTransaction,
+        result,
+      });
     }
-    if (privateBinding && integrity) {
-      expect(sourceBeforeIntegrity).toEqual(source);
-      expect(q05InputBinding(this.name)?.inode).toBe(privateBinding.inode);
-      expect(result).toBe('ok');
-      if (calibratingPrivate) privateCalibrationIntegrity += 1;
-      else if (active)
-        privateInspections.push({
-          path: this.name,
-          inode: privateBinding.inode,
-          beforeConstructor: privateBinding,
-          sourceBeforeIntegrity: sourceBeforeIntegrity!,
-          readonly: this.readonly,
-          queryOnly: Number(pragma.call(this, 'query_only', { simple: true })),
-          inTransaction: this.inTransaction,
-          order: q05IntegrityOrder(gate),
-          result,
-        });
+    if (active && this.name === stagedPath && args[0] === 'integrity_check') {
+      stagedInspections.push({
+        result,
+        readonly: this.readonly,
+        queryOnly: Number(pragma.call(this, 'query_only', { simple: true })),
+      });
     }
-    return result;
-  });
-  const prepareObservation = vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
-    this: Database.Database,
-    ...args: Parameters<Database.Database['prepare']>
-  ) {
-    note(this, 'prepare');
-    return prepare.apply(this, args);
-  });
-  const executeObservation = vi.spyOn(Database.prototype, 'exec').mockImplementation(function (
-    this: Database.Database,
-    ...args: Parameters<Database.Database['exec']>
-  ) {
-    note(this, 'exec');
-    return execute.apply(this, args);
-  });
-  const closeObservation = vi.spyOn(Database.prototype, 'close').mockImplementation(function (
-    this: Database.Database,
-    ...args: Parameters<Database.Database['close']>
-  ) {
-    const observed = note(this, 'close');
-    if (observed)
-      observed.queryOnlyAtClose = Number(pragma.call(this, 'query_only', { simple: true }));
-    const result = close.apply(this, args);
-    if (observed) observed.physicallyClosed = !this.open;
     return result;
   });
   return {
     connections,
-    inspections,
     privateInspections,
-    source,
+    stagedInspections,
     async calibrate(root: string) {
-      calibrating = true;
+      const scratch = mkdtempSync(join(root, 'q05-calibration-'));
       try {
-        const calibration = new Database(':memory:');
+        const path = join(scratch, 'workspace.sqlite');
+        for (const entry of Object.entries(source.inputs)) {
+          const [suffix, file] = entry;
+          if (!file) continue;
+          await copyFileForCut({
+            sourcePath: inspectedPath + suffix,
+            destinationPath: path + suffix,
+            maxBytes: file.bytes,
+            mode: 0o600,
+          });
+        }
+        active = true;
+        const db = openRecoveryDatabase(path);
         try {
-          expect(calibration.pragma('integrity_check', { simple: true })).toBe('ok');
+          expect(privateInspections).toHaveLength(0);
+          expect(db.pragma('quick_check', { simple: true })).toBe('ok');
+          expect(privateInspections).toHaveLength(1);
+          expect(privateInspections[0]?.beforeConstructor.inputs).toEqual(source.inputs);
         } finally {
-          calibration.close();
+          db.close();
         }
-        expect(calibrationConstructors).toBe(1);
-        expect(calibrationIntegrity).toBe(1);
+        expect(connections).toEqual([]);
+        expect(stagedInspections).toEqual([]);
       } finally {
-        calibrating = false;
-      }
-      const scratch = mkdtempSync(join(root, 'q05-private-inspection-calibration-'));
-      calibratingPrivate = true;
-      try {
-        for (const [index, fullIntegrity] of [true, false].entries()) {
-          const path = join(scratch, `independent-${index}`);
-          for (const suffix of ['', '-wal', '-journal']) {
-            const file = source.inputs[suffix];
-            if (file)
-              await copyFileForCut({
-                sourcePath: inspectedPath + suffix,
-                destinationPath: path + suffix,
-                maxBytes: file.bytes,
-                mode: 0o600,
-              });
-          }
-          const db = openRecoveryDatabase(path);
-          try {
-            if (fullIntegrity) expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
-          } finally {
-            db.close();
-          }
-          expect(privateCalibrationConstructors).toBe(index + 1);
-          // A constructor-only byte-identical copy is not an integrity witness.
-          expect(privateCalibrationIntegrity).toBe(1);
-        }
-      } finally {
-        calibratingPrivate = false;
-        privateBindings = new WeakMap();
+        active = false;
+        privateInspections.length = 0;
         rmSync(scratch, { recursive: true, force: true });
       }
-      expect(inspections).toEqual([]);
-      expect(privateInspections).toEqual([]);
-      expect(connections.size).toBe(0);
-      expect(Atomics.load(gate, 4)).toBe(0);
     },
     start() {
       active = true;
@@ -3443,314 +3422,98 @@ function q05ObserveMain(
     stop() {
       active = false;
     },
-    calibration() {
-      return {
-        constructors: calibrationConstructors,
-        integrity: calibrationIntegrity,
-        privateConstructors: privateCalibrationConstructors,
-        privateIntegrity: privateCalibrationIntegrity,
-        constructorOnlyContribution: 0,
-      };
-    },
     restore() {
       active = false;
       recoveryInspectionObservation.beforeConstruct = undefined;
       recoveryInspectionObservation.onConstruct = undefined;
-      pragmaObservation.mockRestore();
-      prepareObservation.mockRestore();
-      executeObservation.mockRestore();
-      closeObservation.mockRestore();
+      observation.mockRestore();
     },
   };
 }
 
 describe('Q05 live selected recovery inspection policy', () => {
-  it.each(['before-target-rename', 'after-target-rename'] as const)(
-    'Q05 reaches the real live finish after %s and preserves its exact retained result',
-    async (interruption) => {
-      expect(isMainThread).toBe(true);
-      const f = await readmissionFixture(false, interruption);
-      // The existing fixture has a genuine prepared admission and native live freeze.
-      // Restart only its physical native hosts, as the existing lost-reply case does.
-      await shutdownControlStoreWorkerClient();
-      const core = f.owner.core;
-      const before = readRecoveryExecution(core, f.requestId)!;
-      const canonical = workspaceDbPath(f.dataRoot, workspaceId);
-      const placed = interruption === 'after-target-rename';
-      const selectedRoot = existsSync(before.candidate_ref)
-        ? before.candidate_ref
-        : join(f.dataRoot, 'workspaces', workspaceId);
-      const selectedPath = join(selectedRoot, 'db/workspace.sqlite');
-      const selectedStat = statSync(selectedPath);
-      const selectedInode = `${selectedStat.dev}:${selectedStat.ino}`;
-      const canonicalBefore = statSync(canonical);
-      const canonicalBeforeInode = `${canonicalBefore.dev}:${canonicalBefore.ino}`;
-      expect(before.state).toBe('prepared');
-      expect(before.proof.result.disposition).toBe('quarantined');
-      expect(existsSync(before.candidate_ref)).toBe(!placed);
-      expect(selectedPath === canonical).toBe(placed);
-      expect(selectedInode === canonicalBeforeInode).toBe(placed);
-      expect(
-        getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, f.freeze)
-      ).toBe(true);
-      expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-      const retained = q05RetainedRows(f.root, selectedPath, 'selected-before');
-      const predecessor = !placed
-        ? q05RetainedRows(f.root, canonical, 'predecessor-before')
-        : undefined;
-      const registry = rows(coreDbPath(f.dataRoot), 'workspace_registry');
-      const members = rows(coreDbPath(f.dataRoot), 'workspace_members');
-      const sibling = rows(workspaceDbPath(f.dataRoot, f.sibling.id), 'control_workspaces');
-      core.sqlite.pragma('query_only = ON');
-      expect(() =>
-        core.sqlite
-          .prepare(
-            `UPDATE control_executions SET revision=revision WHERE id IN (SELECT execution_id FROM control_execution_steps WHERE json_extract(invocation_json,'$.carriage.requestId')=?)`
-          )
-          .run(f.requestId)
-      ).toThrow(/readonly/i);
-      const gate = new Int32Array(new SharedArrayBuffer(24));
-      recoveryInspectionObservation.posts = [];
-      recoveryInspectionObservation.replies = [];
-      recoveryInspectionObservation.shutdownReplies = [];
-      recoveryInspectionObservation.workerEntries = 0;
-      recoveryInspectionObservation.privateNative = [];
-      recoveryInspectionObservation.boundaries = [];
-      recoveryInspectionObservation.native = {
-        corePath: coreDbPath(f.dataRoot),
-        inspectedPath: selectedPath,
-        inspectedInode: selectedInode,
-        inputs: q05InputBinding(selectedPath)!.inputs,
-        admissionId: f.requestId,
+  it('verifies the byte-exact private backup before posting W1 and keeps its source read-only', async () => {
+    const f = await fixture();
+    await archiveRestorePredecessor(f);
+    const archived = workspaceDbPath(f.dataRoot, workspaceId);
+    const portable = join(f.bundleRoot, 'db/workspace.sqlite');
+    const source = q05InputBinding(portable)!;
+    const retained = q05RetainedRows(f.root, portable, 'w1-bundle');
+    const stage = workspaceRestoreStagePath(f.dataRoot, workspaceId, 2);
+    const main = q05ObserveMain(portable, workspaceDbPath(stage, workspaceId));
+    const original = Worker.prototype.postMessage;
+    let checkedAtPost = 0;
+    let stagedAtPost: typeof main.stagedInspections = [];
+    let selectorAtPost: string | undefined;
+    const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+      this: Worker,
+      ...args: Parameters<Worker['postMessage']>
+    ) {
+      const [message] = args;
+      if (
+        message.operation === 'write' &&
+        message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
+          parameters?.includes(f.requestId)
+        )
+      ) {
+        checkedAtPost = main.privateInspections.length;
+        stagedAtPost = [...main.stagedInspections];
+        selectorAtPost = workspaceDbPath(f.dataRoot, workspaceId);
+      }
+      return original.apply(this, args);
+    });
+    const corePath = coreDbPath(f.dataRoot);
+    const members = rows(corePath, 'workspace_members');
+    try {
+      await main.calibrate(f.root);
+      main.start();
+      await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
+        disposition: 'restored',
         workspaceId,
-        gate: gate.buffer as SharedArrayBuffer,
-      };
-      const main = q05ObserveMain(selectedPath, selectedInode, placed, gate);
-      let authorityChecks = 0;
-      let completed = false;
-      let nativeRegistrationVerified = false;
-      let retainedRowsVerified = false;
-      try {
-        await main.calibrate(f.root);
-        const owner = {
-          ...f.owner,
-          currentAuthority: () => {
-            authorityChecks += 1;
-            // Match the live recovery fixture's actual Kernel administrator operation.
-            requireAdministratorOperation(core, f.owner.actor, 'api.call');
-          },
-        };
-        const selection = { kind: 'admission' as const, requestId: f.requestId };
-        main.start();
-        let result: Awaited<ReturnType<typeof finishWorkspaceRecoveryAtCore>>;
-        try {
-          // This is the admitted live interface, never finishWorkspaceRecovery/CLI.
-          result = await finishWorkspaceRecoveryAtCore(
-            owner,
-            {
-              dataRoot: f.dataRoot,
-              workspaceId,
-              selection,
-              expectedRelease: f.manifest.release,
-            },
-            {
-              atBoundary: (point) => {
-                if (point === 'before-target-rename')
-                  recoveryInspectionObservation.boundaries.push({
-                    edge: point,
-                    order: Atomics.add(gate, 3, 1) + 1,
-                    integrityOrder: Atomics.load(gate, 4),
-                  });
-              },
-            }
-          );
-        } finally {
-          main.stop();
-        }
-        completed = true;
-        expect(authorityChecks).toBeGreaterThan(0);
-        expect(result).toMatchObject({
-          command: 'finish',
-          disposition: 'restored',
-          workspaceId,
-          selection,
-          nextAction: 'none',
-        });
-        const finished = readRecoveryExecution(core, f.requestId)!;
-        expect(finished).toMatchObject({
-          admission_id: before.admission_id,
-          workspace_id: workspaceId,
-          state: 'finished',
-          revision: before.revision + 1,
-          candidate_ref: before.candidate_ref,
-        });
-        expect(finished.proof).toEqual({
-          ...before.proof,
-          result: {
-            ...before.proof.result,
-            disposition: 'restored',
-            droppedSourceMemberIds: [],
-            nextAction: 'none',
-          },
-        });
-        expect(existsSync(before.candidate_ref)).toBe(false);
-        const canonicalAfter = statSync(canonical);
-        expect(`${canonicalAfter.dev}:${canonicalAfter.ino}`).toBe(selectedInode);
-        expect(q05RetainedRows(f.root, canonical, 'selected-after')).toEqual(retained);
-        if (predecessor)
-          expect(
-            q05RetainedRows(
-              f.root,
-              join(workspaceRecoveryPredecessorRoot(finished), 'db/workspace.sqlite'),
-              'predecessor-after'
-            )
-          ).toEqual(predecessor);
-        expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(registry);
-        expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual(members);
-        expect(rows(workspaceDbPath(f.dataRoot, f.sibling.id), 'control_workspaces')).toEqual(
-          sibling
-        );
-        retainedRowsVerified = true;
-        expect(
-          getControlStoreWorkerClient().ownsWorkspaceFreeze(f.dataRoot, workspaceId, f.freeze)
-        ).toBe(true);
-        expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-        expect(recoveryInspectionObservation.posts).toHaveLength(1);
-        expect(recoveryInspectionObservation.replies).toEqual([
-          {
-            id: recoveryInspectionObservation.posts[0]!.id,
-            status: 'ok',
-            operation: 'recovery-target-registration',
-          },
-        ]);
-        expect(Atomics.load(gate, 1)).toBeGreaterThan(0);
-        expect(Atomics.load(gate, 2)).toBe(2);
-        expect(recoveryInspectionObservation.workerEntries).toBeGreaterThan(0);
-        nativeRegistrationVerified = true;
-        // Original integrity cannot disappear merely to remove its Main constructor.
-        // A future native inspection can supply this witness without a Main handle.
-        expect(
-          main.inspections.length +
-            Atomics.load(gate, 0) +
-            main.privateInspections.length +
-            Atomics.load(gate, 5)
-        ).toBeGreaterThan(0);
-        expect(recoveryInspectionObservation.privateNative).toHaveLength(Atomics.load(gate, 5));
-        for (const inspection of [
-          ...main.privateInspections,
-          ...recoveryInspectionObservation.privateNative,
-        ]) {
-          expect(inspection.inode).not.toBe(selectedInode);
-          expect(inspection.beforeConstructor.inode).toBe(inspection.inode);
-          expect(inspection.beforeConstructor.inputs).toEqual(main.source.inputs);
-          expect(inspection.sourceBeforeIntegrity).toEqual(main.source);
-          expect(inspection.result).toBe('ok');
-          expect(inspection.inTransaction).toBe(false);
-          expect(inspection.order).toBeGreaterThan(0);
-        }
-        expect(recoveryInspectionObservation.boundaries.map((boundary) => boundary.edge)).toEqual(
-          placed ? ['registration-post'] : ['before-target-rename', 'registration-post']
-        );
-        for (const boundary of recoveryInspectionObservation.boundaries) {
-          expect(boundary.integrityOrder).toBeGreaterThan(0);
-          expect(boundary.integrityOrder).toBeLessThan(boundary.order);
-        }
-        for (const inspection of main.inspections) {
-          expect(inspection.inode).toBe(selectedInode);
-          expect(inspection.result).toBe('ok');
-          expect(inspection.inTransaction).toBe(false);
-          if (inspection.protectedUpdate) expect(inspection.protectedUpdate.rolledBack).toBe(true);
-        }
-        await expect(
-          finishWorkspaceRecoveryAtCore(owner, {
-            dataRoot: f.dataRoot,
-            workspaceId,
-            selection,
-            expectedRelease: f.manifest.release,
-          })
-        ).resolves.toEqual(result);
-        expect(readRecoveryExecution(core, f.requestId)).toEqual(finished);
-        expect(recoveryInspectionObservation.posts).toHaveLength(1);
-      } finally {
-        main.stop();
-        await shutdownControlStoreWorkerClient();
-        console.log(
-          'Q05_ORACLE ' +
-            JSON.stringify({
-              interruption,
-              placed,
-              selectedPath,
-              selectedInode,
-              canonical,
-              canonicalBeforeInode,
-              preparedAdmissionId: before.admission_id,
-              actualLiveNativeOwner: true,
-              authorityChecks,
-              completed,
-              retainedRowsVerified,
-              nativeRegistrationVerified,
-              calibration: main.calibration(),
-              mainConnections: [...main.connections.values()],
-              mainInspections: main.inspections,
-              exactSelectedInputs: main.source,
-              privateMainInspections: main.privateInspections,
-              privateNativeInspections: recoveryInspectionObservation.privateNative,
-              integrityOrdering: recoveryInspectionObservation.boundaries,
-              firstIntegrityOrder: Atomics.load(gate, 4),
-              nativeIntegrity: Atomics.load(gate, 0),
-              nativeRegistrationCommits: Atomics.load(gate, 1),
-              nativeSynchronous: Atomics.load(gate, 2),
-              posts: recoveryInspectionObservation.posts,
-              replies: recoveryInspectionObservation.replies,
-              realShutdownReplies: recoveryInspectionObservation.shutdownReplies,
-            })
-        );
-        main.restore();
-        recoveryInspectionObservation.native = undefined;
+      });
+      main.stop();
+      expect(checkedAtPost).toBeGreaterThan(0);
+      expect(stagedAtPost).toEqual([{ result: 'ok', queryOnly: 1, readonly: true }]);
+      expect(selectorAtPost).toBe(archived);
+      expect(main.connections).toEqual([]);
+      for (const inspection of main.privateInspections.slice(0, checkedAtPost)) {
+        expect(inspection.inode).not.toBe(source.inode);
+        expect(inspection.beforeConstructor.inputs).toEqual(source.inputs);
+        expect(inspection.sourceBeforeIntegrity).toEqual(source);
+        expect(inspection.readonly).toBe(true);
+        expect(inspection.queryOnly).toBe(1);
+        expect(inspection.inTransaction).toBe(false);
+        expect(inspection.result).toBe('ok');
       }
-      expect(recoveryInspectionObservation.shutdownReplies.length).toBeGreaterThan(0);
-      if (placed) {
-        // Core Storage SQLite Layers: no writable Main handle on a published database.
-        // Empty Main observations are valid only with the preceding real integrity,
-        // native FULL/reply, canonical-inode and retained-result witnesses.
-        expect(
-          [...main.connections.values()].filter((connection) => !connection.readonly),
-          'Q05 canonical published Workspace must not acquire a writable Main inspection handle'
-        ).toEqual([]);
-        expect(
-          main.inspections.map(({ readonly, queryOnly }) => ({ readonly, queryOnly }))
-        ).toEqual(main.inspections.map(() => ({ readonly: true, queryOnly: 1 })));
-        for (const connection of main.connections.values()) {
-          expect(connection.queryOnlyAtClose).toBe(1);
-          expect(connection.physicallyClosed).toBe(true);
-        }
-      }
-    },
-    120_000
-  );
+      expect(q05InputBinding(portable)).toEqual(source);
+      expect(q05RetainedRows(f.root, portable, 'w1-bundle-after')).toEqual(retained);
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(selected).not.toBe(archived);
+      const bytes = readFileSync(selected);
+      expect(q05RetainedRows(f.root, selected, 'w1-selected').control_threads).toEqual(
+        retained.control_threads
+      );
+      expect(rows(corePath, 'workspace_members')).toEqual(members);
+      await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({
+        disposition: 'restored',
+        workspaceId,
+      });
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+      expect(readFileSync(selected)).toEqual(bytes);
+    } finally {
+      main.restore();
+      posts.mockRestore();
+    }
+  }, 120_000);
 });
 
 it('S4P FIX-2 closes a cold canonical restore source only for its current prepared request', async () => {
   const f = await fixture();
-  await expect(
-    admitWorkspaceBackup(
-      {
-        command: 'restore',
-        dataRoot: f.dataRoot,
-        bundleRoot: f.bundleRoot,
-        workspaceId,
-        requestId: f.requestId,
-        acknowledgeLostSafety: false,
-        expectedRelease: f.manifest.release,
-      },
-      {
-        atBoundary: (point) => {
-          if (point === 'before-target-rename')
-            throw new Error('Retain prepared restore before placement.');
-        },
-      }
-    )
-  ).rejects.toMatchObject({ code: 'recovery-required' });
+  await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
+    code: 'recovery-required',
+    message: expect.stringContaining('workspace.archive'),
+  });
+  await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
   await shutdownControlStoreWorkerClient();
   const core = openCoreDb(f.dataRoot);
   try {

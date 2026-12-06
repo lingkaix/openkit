@@ -39,6 +39,10 @@ import type { FsStore } from '../lib/store.js';
 import type { ProviderCredentialResolver, ProviderRegistry } from '../providers/registry.js';
 import type { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import {
+  isSuppliedWorkspaceRepositoryRoot,
+  WORKSPACE_REPOSITORY_SOURCE,
+} from '../workspace/repository-source.js';
 import type { IdempotentCommandReceipt } from './idempotent-command.js';
 import type { TurnExecutor, TurnStartRuntimeContext } from './types.js';
 import { assertSupportedWorkspaceSourceInputs } from './workspace-source-admission.js';
@@ -216,10 +220,16 @@ export function workspaceSourceRefsFromAgentManifest(
   workspaceRoots: MaterializedWorkspaceRoot[]
 ): Record<string, string> | undefined {
   assertSupportedWorkspaceSourceInputs(manifest);
+  const inputs = manifest.workspace?.inputs ?? [];
+  if (inputs.length === 0) {
+    const attached = workspaceRoots.find(isSuppliedWorkspaceRepositoryRoot);
+    return attached ? { [attached.id]: WORKSPACE_REPOSITORY_SOURCE } : undefined;
+  }
+
   const rootIds = new Set(workspaceRoots.map((root) => root.id));
   const sourceRefs: Record<string, string> = {};
 
-  for (const workspaceInput of manifest.workspace?.inputs ?? []) {
+  for (const workspaceInput of inputs) {
     const id = typeof workspaceInput.id === 'string' ? workspaceInput.id : null;
     const sourceRef =
       typeof workspaceInput.sourceRef === 'string' ? workspaceInput.sourceRef : null;

@@ -257,6 +257,18 @@ Generated native files are outputs, not the canonical agent setup source.
 
 Core should be able to explain which setup source and resolution inputs produced an AgentSession, even if the runtime-native materialization is adapter-specific.
 
+## Workspace Repository Supply
+
+In this section, "catalog" means the Workspace data source catalog at `config/data-sources.jsonc` under the Workspace scope tree, whose other rules stay in the archived clause `legacy:docs/specs/20260704-workspace_data_source_catalog.md` (root `AGENTS.md` DM-8).
+
+A person with current `workspace.configure` can attach one public GitHub repository in an Active Workspace and refresh its pin. The caller confirms the HTTPS repository and either a named branch or the repository's default branch. NanoCore reads that exact ref without credentials, follows no redirects, and uses only the resulting full commit as the immutable locator. No repository tree is read at attachment. Other hosts, tags, private repositories, and arbitrary Git revisions are outside this operation.
+
+`workspace.repository-supply` owns this reviewed Workspace configuration change. Its compare-and-set revision is the existing catalog file revision, or null for an absent file. It admits an empty catalog or the single entry that it owns. The reserved `workspace-repository` row carries the `openkit.workspace-repository` extension with value 1. The public read projects only the bounded state of this entry to a caller with `workspace.configure`. An existing operator-authored catalog or an attempt to change the attached repository URL requires the operator configuration path. The operation uses the catalog file owner's validation, atomic save and redacted authority Audit. A changed public commit is an audited locator change. Audit can include the new public commit. Before saving an attachment, Core rejects source Policy it cannot prove for future Turns. Core also checks the generic Agent selected by User, Workspace or Server defaults. Without a default, Core requires one unambiguous generic Agent. The effective Agent and Workspace sandbox grants must admit HTTPS Git read on the repository for the Worker Git binary. The preflight recognizes the stock Git read rules, the corresponding repository-specific rules and a REST read-write grant. Only the exact saved catalog is eligible for scoped activation. A save whose Audit or activation cannot be confirmed reports the observed outcomes and requires inspection before resubmission. No automatic retry follows an uncertain outcome.
+
+For Worker admission, an explicit Agent input keeps its existing selection. When a generic Agent has no authored Workspace inputs, the attached entry is its default remote worktree. Admission pins the complete catalog-entry digest in the existing remote root identity. Dispatch must prove the same entry digest, commit, and current source Policy before starting the Worker. A pin advanced while a Turn waits cannot replace its original input. The existing Worker network Policy still controls clone and fetch. Repository supply gives no credential, network grant, or publication authority. If later Policy blocks the attachment, an operator can remove the marked entry in Settings → Configuration and reload configuration. The user can then start new work without the repository.
+
+This is ordinary Workspace configuration, with no Workspace state transition. Under the [lifecycle contract](lifecycle-contract.json), it uses PM1 and L0 for admission and W4–W8 for closure and generations. Any subsequent Worker start remains under T1 and P2.
+
 ## Extension Namespaces
 
 Provider-native and adapter-native fields must live under explicit extension namespaces.

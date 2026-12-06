@@ -31,6 +31,7 @@ import {
   openBootVerifiedWorkspaceDb,
   openCoreDb,
 } from '../storage/db.js';
+import { workspaceDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, listAppliedNativeMigrationIds } from '../storage/migrate.js';
 import { discardAbandonedWorkspaceStaging } from '../storage/workspace-file-records.js';
 import { createApp } from '../test-support/app.js';
@@ -96,7 +97,7 @@ describe('FsStore workspace persistence scope', () => {
 
     writeFileSync(join(workspaceRoot, 'workspace.json'), JSON.stringify(workspace));
     const bytes = readFileSync(join(workspaceRoot, 'workspace.json'));
-    const database = readFileSync(join(workspaceRoot, 'db', 'workspace.sqlite'));
+    const database = readFileSync(workspaceDbPath(dataRoot, workspace.id));
     const entries = readdirSync(workspaceRoot, { recursive: true }).sort();
     const reopened = new FsStore({ dataRoot });
     const refusal = expect.objectContaining({ code: 'recovery_required' });
@@ -107,7 +108,7 @@ describe('FsStore workspace persistence scope', () => {
     const added = await reopened.createThread(healthy.id, 'New sibling history');
     expect(new FsStore({ dataRoot }).getThread(healthy.id, added.id)).toEqual(added);
     expect(readFileSync(join(workspaceRoot, 'workspace.json'))).toEqual(bytes);
-    expect(readFileSync(join(workspaceRoot, 'db', 'workspace.sqlite'))).toEqual(database);
+    expect(readFileSync(workspaceDbPath(dataRoot, workspace.id))).toEqual(database);
     expect(readdirSync(workspaceRoot, { recursive: true }).sort()).toEqual(entries);
     expect(existsSync(join(workspaceRoot, 'workspace-record.json'))).toBe(false);
   });
@@ -268,10 +269,7 @@ describe('FsStore workspace persistence scope', () => {
       createdAt: acceptedAt,
       updatedAt: acceptedAt,
     });
-    const faultDb = new Database(
-      join(dataRoot, 'workspaces', workspace.id, 'db', 'workspace.sqlite'),
-      { fileMustExist: true }
-    );
+    const faultDb = new Database(workspaceDbPath(dataRoot, workspace.id), { fileMustExist: true });
     faultDb.exec(`CREATE TRIGGER refuse_introduction BEFORE INSERT ON control_product_entries
       WHEN NEW.kind='item' BEGIN SELECT RAISE(ABORT,'refuse_introduction'); END`);
     const introduction = {
@@ -678,7 +676,7 @@ describe('fresh Workspace database publication', () => {
         inspected += 1;
         expect(listExistingWorkspaceDatabaseScopes(f.dataRoot)).toEqual([]);
         expect(existsSync(join(from, 'config', 'workspace.jsonc'))).toBe(true);
-        const stagedDatabase = join(from, 'db', 'workspace.sqlite');
+        const stagedDatabase = workspaceGenerationPath(from, basename(to), 1);
         expect(existsSync(stagedDatabase)).toBe(true);
         // Reading only the main file proves schema readiness does not depend on a live WAL sidecar.
         const snapshot = join(f.dataRoot, 'before-publication.sqlite');
@@ -815,7 +813,7 @@ it.each(['general', 'personal', 'stopped-import'] as const)(
     const writer = getControlStoreWorkerClient();
     const open = writer.open.bind(writer);
     const opening = vi.spyOn(writer, 'open').mockImplementation((...args) => {
-      if (args[0].path === join(finalRoot, 'db', 'workspace.sqlite')) {
+      if (finalRoot && args[0].path === workspaceDbPath(f.dataRoot, basename(finalRoot))) {
         finalOpenCount += 1;
         expect(renameCount).toBe(1);
         expect(existsSync(stagedRoot)).toBe(false);
@@ -861,7 +859,7 @@ it.each(['general', 'personal', 'stopped-import'] as const)(
     await expect(f.create()).rejects.toThrow('Interrupted before Workspace rename.');
     expect(captures).toBe(1);
     const staged = join(snapshot, 'workspaces', '.staging', frozenStage);
-    expect(existsSync(join(staged, 'db', 'workspace.sqlite'))).toBe(true);
+    expect(existsSync(workspaceGenerationPath(staged, workspaceId, 1))).toBe(true);
     expect(existsSync(join(snapshot, 'workspaces', workspaceId))).toBe(false);
     expect(listExistingWorkspaceDatabaseScopes(snapshot)).toEqual([]);
     expect(new FsStore({ dataRoot: snapshot }).listWorkspaces()).toEqual([]);
@@ -880,7 +878,7 @@ function workspaceSql<T>(
   read: (db: Database.Database) => T,
   readonly = false
 ): T {
-  const db = new Database(join(dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite'), {
+  const db = new Database(workspaceDbPath(dataRoot, workspaceId), {
     fileMustExist: true,
     readonly,
   });

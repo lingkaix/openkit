@@ -18,10 +18,10 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
@@ -48,12 +48,14 @@ import {
 } from '@openkit/protocol';
 import type { StorageContent } from '@openkit/storage';
 import {
+  assertCanonicalRegularFile,
   copyFileForCut,
   copyVerifiedFile as copyStorageFile,
   ensureCanonicalDirectory,
   materializeWorkspaceBackupInventory,
   publishCanonicalPath,
   publishDurableFile,
+  removePrivateTree,
   retireWorkspaceSnapshotBytes,
   syncCanonicalDirectory,
   syncCanonicalTree,
@@ -134,9 +136,10 @@ import {
   openExistingCoreDbWithIntegrityCheck,
   openServerOwnerReadConnection,
   openWorkspaceReadDb,
+  readWorkspaceLifecycleAtRoot,
   withStoppedServerOwnerReadConnection,
 } from './db.js';
-import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {
@@ -173,6 +176,7 @@ import {
   bindWorkspaceCapturePinOwner,
   captureRecoveryOrigin,
   listRecoveryExecutions,
+  openRecoveryDatabase,
   prepareRecoveryExecution,
   publishRecoveryProof,
   type RecoveryExecution,
@@ -490,10 +494,15 @@ function readWorkspaceBlockerFacts(
       selected?.proof.input.command === 'restore' && !existsSync(canonical)
         ? workspaceRecoveryPredecessorRoot(selected)
         : canonical;
-    const reader = getWorkspaceProductReadHandle(join(root, 'db/workspace.sqlite'), {
-      kind: 'workspace',
-      workspaceId,
-    });
+    const reader = getWorkspaceProductReadHandle(
+      root === canonical
+        ? workspaceDbPath(coreDb.dataRoot, workspaceId)
+        : join(root, 'db/workspace.sqlite'),
+      {
+        kind: 'workspace',
+        workspaceId,
+      }
+    );
     const db = reader.sqlite;
     const targetDb = bindWorkspaceSqlite(db, coreDb.dataRoot, workspaceId);
     const ids = (sql: string): string[] => db.prepare(sql).pluck().all(workspaceId) as string[];
@@ -1076,10 +1085,13 @@ function assertPortableLedger(db: Database.Database, scope: 'workspace' | 'app')
 /** Checks every captured database's actual schema/identity and saved app definitions, without upgrading it. */
 function databaseFormats(dataRoot: string, workspaceId: string, root: string) {
   const formats: WorkspaceBackupManifest['databaseFormats'] = [];
-  for (const path of files(root).filter((p) => p.endsWith('.sqlite'))) {
+  const selected = workspaceFileDbPath(root, workspaceId);
+  for (const file of files(root).filter((p) => p.endsWith('.sqlite'))) {
+    const physical = join(root, file);
+    const path = physical === selected ? 'db/workspace.sqlite' : file;
     const app = /^light-apps\/([^/]+)\/(data.sqlite|snapshots\/[^/]+.sqlite)$/.exec(path);
     if (path !== 'db/workspace.sqlite' && !app) refuse('unsupported-format');
-    const db = database(join(root, path));
+    const db = database(physical);
     try {
       assertPortableLedger(db, app ? 'app' : 'workspace');
       if (!app) {
@@ -1189,11 +1201,16 @@ function graph(
   requiredFeatures?: readonly string[]
 ) {
   const root = join(dataRoot, 'workspaces', workspaceId);
-  if (!existsSync(join(root, 'db/workspace.sqlite'))) refuse('incomplete-closure');
-  const db = database(join(root, 'db/workspace.sqlite'));
+  const path = workspaceFileDbPath(root, workspaceId);
+  try {
+    assertCanonicalRegularFile(path);
+  } catch {
+    refuse('incomplete-closure');
+  }
+  const db = database(path);
   let capturedRevision: number;
   try {
-    const reader = openControlStoreProductReadHandle(join(root, 'db/workspace.sqlite'), {
+    const reader = openControlStoreProductReadHandle(path, {
       kind: 'workspace',
       workspaceId,
     });
@@ -1319,14 +1336,18 @@ function graph(
   }
 }
 
-/** Removes only empty sidecars made by private read-only inspection, after every handle has closed. */
+/** Removes only empty sidecars made by private inspection after its reader has closed. */
+function closePrivateDatabaseBytes(root: string, path: string): void {
+  const wal = `${join(root, path)}-wal`;
+  if (existsSync(wal) && lstatSync(wal).size !== 0) refuse('invalid-database');
+  rmSync(wal, { force: true });
+  rmSync(`${join(root, path)}-shm`, { force: true });
+}
+
+/** Closes the complete private cut before adding manifest and seal metadata. */
 function closePrivateBytes(root: string): void {
-  for (const path of files(root).filter((p) => p.endsWith('.sqlite'))) {
-    const wal = `${join(root, path)}-wal`;
-    if (existsSync(wal) && lstatSync(wal).size !== 0) refuse('invalid-database');
-    rmSync(wal, { force: true });
-    rmSync(`${join(root, path)}-shm`, { force: true });
-  }
+  for (const path of files(root).filter((p) => p.endsWith('.sqlite')))
+    closePrivateDatabaseBytes(root, path);
 }
 
 /** Recomputes parent inventory authority, in addition to the existing file-set and byte verifier. */
@@ -1447,10 +1468,9 @@ async function capturePinIdentity(path: string): Promise<string> {
 
 /** Opens the existing capture-record owner without migrating or initializing authority. */
 function captureDatabase(dataRoot: string, workspaceId: string) {
-  const sqlite = new Database(join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite'), {
-    fileMustExist: true,
-  });
-  sqlite.pragma('synchronous = FULL');
+  const sqlite = openRecoveryDatabase(
+    workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
+  );
   sqlite.pragma('busy_timeout = 5');
   return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
 }
@@ -1563,10 +1583,10 @@ async function retainWorkspaceSnapshots(input: WorkspaceCaptureWorkerInput): Pro
   const { dataRoot, workspaceId } = input;
   const pool = realDirectory(join(dataRoot, 'server/backups/workspaces', workspaceId));
   const generations = await snapshotGenerations(dataRoot, workspaceId, input);
-  const reader = openControlStoreProductReadHandle(
-    join(dataRoot, 'workspaces', workspaceId, 'db/workspace.sqlite'),
-    { kind: 'workspace', workspaceId }
-  );
+  const reader = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), {
+    kind: 'workspace',
+    workspaceId,
+  });
   const automatic = new Set<string>();
   try {
     const db = bindWorkspaceSqlite(reader.sqlite, dataRoot, workspaceId);
@@ -1746,6 +1766,37 @@ export async function createWorkspaceBackup(
   return captured;
 }
 
+interface ArchivedDeletionCut {
+  checkRetention(open: () => ReturnType<typeof bindWorkspaceSqlite>): void;
+  sealClosure(open: () => ReturnType<typeof bindWorkspaceSqlite>, manifestDigest: string): void;
+}
+
+/** Seals a portable final cut while an Archived generation has no admitted writer. */
+export function captureArchivedWorkspaceForDeletion(
+  input: Omit<WorkspaceBackupCreateInput, 'source' | 'purpose'> & {
+    dataRoot: string;
+    freeze: WorkspaceFrozenAdmission;
+    retention: ArchivedDeletionCut;
+  }
+): Promise<WorkspaceBackupCreateResult> {
+  const { dataRoot, workspaceId, freeze, retention } = input;
+  if (
+    !getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, workspaceId, freeze) ||
+    readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archived'
+  )
+    refuse('workspace-unavailable');
+  return captureWorkspaceBackup(
+    {
+      ...input,
+      source: { kind: 'stopped-data-root', dataRoot },
+      purpose: 'backup',
+    },
+    undefined,
+    undefined,
+    retention
+  );
+}
+
 /** Trusted daily policy on the existing maintenance pass; application composition activates it separately. */
 export async function runWorkspaceSnapshotMaintenance(
   input: Omit<
@@ -1760,7 +1811,7 @@ export async function runWorkspaceSnapshotMaintenance(
   const workspaceIds = (
     input.source.coreDb.sqlite
       .prepare(
-        "SELECT workspace_id FROM workspace_registry WHERE status='active' ORDER BY workspace_id"
+        "SELECT workspace_id FROM workspace_registry WHERE status='active' AND lifecycle_state <> 'deleted' ORDER BY workspace_id"
       )
       .pluck()
       .all() as string[]
@@ -2029,7 +2080,7 @@ async function runWorkspaceCapture(
                     if (blockers.length) return blockers;
                     nativeCaptureClient = getControlStoreWorkerClient();
                     hold = nativeCaptureClient.tryPauseForWorkspaceCapture(
-                      `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
+                      `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`,
                       (claim) => {
                         captureHold = claim;
                       }
@@ -2169,7 +2220,7 @@ async function runWorkspaceCapture(
                 nativeCaptureClient.finishWorkspaceCapturePin(captureBinding, captureHold);
               }
               await nativeCaptureClient?.captureReadBarrier(
-                `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`,
+                `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`,
                 value.phase,
                 value.path
               );
@@ -2184,7 +2235,7 @@ async function runWorkspaceCapture(
                   // Automatic retention takes a second freeze in this same Worker request.
                   // End the completed generation only after ordinary read admission reopens.
                   await nativeCaptureClient?.finishCaptureReads(
-                    `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`
+                    `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`
                   );
                 }
               }
@@ -2321,7 +2372,7 @@ async function runWorkspaceCapture(
     await drained;
     try {
       await nativeCaptureClient?.finishCaptureReads(
-        `workspace:${join(live.dataRoot, 'workspaces', targetWorkspaceId, 'db/workspace.sqlite')}`
+        `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`
       );
       resumeNative?.();
       if (input.purpose === 'move' && captureFreeze) {
@@ -2405,7 +2456,8 @@ async function runWorkspaceCapture(
 async function captureWorkspaceBackup(
   input: CaptureInput,
   phase?: (phase: WorkspaceCapturePhase, path?: string, identity?: string) => number | undefined,
-  prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>
+  prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>,
+  archivedCut?: ArchivedDeletionCut
 ): Promise<WorkspaceBackupCreateResult> {
   let lock: DataRootLock | undefined;
   let staging: ReturnType<typeof privateRoot> | undefined;
@@ -2437,7 +2489,7 @@ async function captureWorkspaceBackup(
     );
     if (!existsSync(sourceRoot)) refuse('source-unavailable');
     realDirectory(sourceRoot);
-    if (input.source.kind === 'stopped-data-root') {
+    if (input.source.kind === 'stopped-data-root' && !archivedCut) {
       try {
         lock = acquireDataRootLock(sourceRoot, { bootId: randomUUID() });
       } catch (error) {
@@ -2471,16 +2523,38 @@ async function captureWorkspaceBackup(
         failure(error, 'source-unavailable');
       }
     }
+    const stoppedLifecycle = lock
+      ? readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId)
+      : undefined;
+    const readOnlyCut =
+      !!archivedCut || (stoppedLifecycle?.state === 'archived' && input.purpose === 'backup');
+    if (lock && !readOnlyCut && stoppedLifecycle?.state !== 'active')
+      refuse('workspace-unavailable');
     const sourceWorkspace = join(sourceRoot, 'workspaces', input.workspaceId);
-    if (!existsSync(join(sourceWorkspace, 'db/workspace.sqlite'))) refuse('workspace-unavailable');
+    const sourceDatabase = workspaceDbPath(sourceRoot, input.workspaceId);
+    const sourceDatabaseEntry = relative(sourceWorkspace, sourceDatabase);
+    if (!(await stat(sourceDatabase).catch(() => null))?.isFile()) refuse('workspace-unavailable');
+    if (readOnlyCut) {
+      for (const [suffix, maximum] of [
+        ['-wal', 0],
+        ['-journal', 0],
+      ] as const) {
+        try {
+          const sidecar = await lstat(`${sourceDatabase}${suffix}`);
+          if (!sidecar.isFile() || sidecar.size > maximum) refuse('recovery-required');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+    }
     const output = resolve(input.bundleRoot);
     if (
       output === sourceRoot ||
-      (!live && output.startsWith(`${sourceRoot}${sep}`)) ||
+      (!live && !archivedCut && output.startsWith(`${sourceRoot}${sep}`)) ||
       sourceRoot.startsWith(`${output}${sep}`)
     )
       refuse('unsafe-path');
-    if (live) {
+    if (live || archivedCut) {
       if (
         output !== join(sourceRoot, 'server/backups/workspaces', input.workspaceId, input.backupId)
       )
@@ -2496,6 +2570,7 @@ async function captureWorkspaceBackup(
       } catch {
         refuse('candidate-conflict');
       }
+      if (archivedCut) refuse('candidate-conflict');
       if (previous.backupId !== input.backupId) refuse('candidate-conflict');
       if (
         previous.workspaceId !== input.workspaceId ||
@@ -2578,7 +2653,7 @@ async function captureWorkspaceBackup(
           accounts: {
             ownerId: sqlite
               .prepare(
-                "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active'"
+                "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active' AND lifecycle_state <> 'deleted'"
               )
               .pluck()
               .get(input.workspaceId) as string,
@@ -2597,7 +2672,17 @@ async function captureWorkspaceBackup(
       }
     }
     phase?.('enumeration');
-    const sourceFiles = files(sourceWorkspace, live ? cutMetadata : undefined);
+    const sourceFiles = files(sourceWorkspace, live ? cutMetadata : undefined).filter(
+      (file) =>
+        file === sourceDatabaseEntry ||
+        (file !== 'db/workspace.sqlite' && !/^db\/ws_.*\.gen_\d+\.sqlite$/.test(file))
+    );
+    if (live) {
+      for (const path of cutMetadata.keys()) {
+        if (/^db\/(?:workspace|ws_.*\.gen_\d+)\.sqlite$/.test(path) && path !== sourceDatabaseEntry)
+          cutMetadata.delete(path);
+      }
+    }
     const total = sourceFiles.reduce(
       (n, p) =>
         n +
@@ -2618,7 +2703,8 @@ async function captureWorkspaceBackup(
     ownedOutput = true;
     if (!live) syncCanonicalDirectory(dirname(output));
     staging ??= privateRoot(dirname(output), input.workspaceId);
-    if (!verifiedParent) {
+    if (readOnlyCut) startedAt = new Date().toISOString();
+    else if (!verifiedParent) {
       if (live) {
         const path = workspaceDbPath(sourceRoot, input.workspaceId);
         const identity = await capturePinIdentity(path);
@@ -2645,7 +2731,7 @@ async function captureWorkspaceBackup(
         }
         phase?.('pin-end');
       } else {
-        const sourceDb = database(join(sourceWorkspace, 'db/workspace.sqlite'));
+        const sourceDb = database(sourceDatabase);
         sourceDb.close();
         captureDb = captureDatabase(sourceRoot, input.workspaceId);
         startedAt = protectCapture(captureDb, input.workspaceId, input.backupId, {
@@ -2656,10 +2742,11 @@ async function captureWorkspaceBackup(
     phase?.('mutable-copy');
     for (const path of sourceFiles) {
       if (!live) reservation.assertAvailable();
-      const destination = join(staging.workspaceRoot, path);
+      const archiveEntry = path === sourceDatabaseEntry ? 'db/workspace.sqlite' : path;
+      const destination = join(staging.workspaceRoot, archiveEntry);
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
       const currentDatabase =
-        path === 'db/workspace.sqlite' || /^light-apps\/[^/]+\/data.sqlite$/.test(path);
+        path === sourceDatabaseEntry || /^light-apps\/[^/]+\/data.sqlite$/.test(path);
       const original = join(sourceWorkspace, path);
       const mode = cutMetadata.get(path)?.mode ?? lstatSync(original).mode & 0o777;
       if (live && /^evidence\/backend\/sha256\/[0-9a-f]{64}$/.test(path)) {
@@ -2670,6 +2757,17 @@ async function captureWorkspaceBackup(
           bytes: cutMetadata.get(path)!.bytes,
           sha256: `sha256:${path.split('/').at(-1)!}`,
           mode,
+        });
+        continue;
+      }
+      if (readOnlyCut && path === sourceDatabaseEntry) {
+        // W5 synced and closed this selected database. A raw read avoids creating
+        // derived WAL or SHM files when the retired source directory is read-only.
+        await copyFileForCut({
+          sourcePath: original,
+          destinationPath: destination,
+          mode,
+          maxBytes: 2_147_483_648,
         });
         continue;
       }
@@ -2701,7 +2799,10 @@ async function captureWorkspaceBackup(
         }
         renameSync(`${destination}.capture`, destination);
         chmodSync(destination, mode);
-        if (live) cutMetadata.set(path, { bytes: lstatSync(destination).size, mode });
+        if (live) {
+          cutMetadata.delete(path);
+          cutMetadata.set(archiveEntry, { bytes: lstatSync(destination).size, mode });
+        }
         phase?.('mutable-copy', original);
       }
     }
@@ -2727,6 +2828,13 @@ async function captureWorkspaceBackup(
       });
       if (copied.bytes !== entry.bytes) refuse('incomplete-closure');
     }
+    const openArchivedCut = () =>
+      bindWorkspaceSqlite(
+        database(join(staging!.workspaceRoot, 'db/workspace.sqlite')),
+        staging!.container,
+        input.workspaceId
+      );
+    archivedCut?.checkRetention(openArchivedCut);
     const facts = graph(staging.container, input.workspaceId);
     if (live) await validateCaptureHistory(staging.container, input.workspaceId, sourceRoot);
     for (const { markers } of facts.formats)
@@ -2926,6 +3034,10 @@ async function captureWorkspaceBackup(
         async () => undefined
       );
     }
+    if (archivedCut) {
+      archivedCut.sealClosure(openArchivedCut, manifestDigest);
+      closePrivateDatabaseBytes(staging.workspaceRoot, 'db/workspace.sqlite');
+    }
     reservation.assertAvailable();
     if (live) {
       await publishDurableFile({ destinationPath: join(output, 'manifest.json'), bytes: metadata });
@@ -2944,6 +3056,8 @@ async function captureWorkspaceBackup(
         // completion retains the seal for inspection; a proved active decision does not.
         captureFinished = finish !== 0;
         if (finish !== 1) refuse('recovery-required');
+      } else if (readOnlyCut) {
+        captureFinished = true;
       } else if (!verifiedParent) {
         const writer = captureDatabase(sourceRoot, input.workspaceId);
         try {
@@ -2999,8 +3113,10 @@ async function captureWorkspaceBackup(
       : { ...common, purpose: 'move', disposition: 'prepared' };
   } catch (error) {
     // An unfinished capture has no transferable marker. A lost finish ACK cannot erase a committed generation.
-    if (ownedOutput && !captureFinished)
-      rmSync(join(input.bundleRoot, 'seal.json'), { force: true });
+    if (ownedOutput && !captureFinished) {
+      if (archivedCut) await removePrivateTree(input.bundleRoot);
+      else rmSync(join(input.bundleRoot, 'seal.json'), { force: true });
+    }
     if (error instanceof OperationError) throw error;
     return failure(error, 'invalid-database');
   } finally {
@@ -3101,6 +3217,20 @@ export async function stageWorkspaceBackup(
   }
 }
 
+/** Revalidates the sanitized private image and inventories the bytes its final records reference. */
+export async function inventorySanitizedWorkspace(dataRoot: string, workspaceId: string) {
+  graph(dataRoot, workspaceId);
+  const root = join(dataRoot, 'workspaces', workspaceId);
+  const inventory = [];
+  for (const path of files(root)) {
+    inventory.push({
+      path,
+      ...(await copyStorageFile({ sourcePath: join(root, path), maxBytes: 2_147_483_648 })),
+    });
+  }
+  return inventory;
+}
+
 /** Proves an H1 cut still equals the stopped source before its first local MOVE ownership binding. */
 export function assertWorkspaceBackupCut(
   dataRoot: string,
@@ -3113,7 +3243,11 @@ export function assertWorkspaceBackupCut(
   const expected = manifest.inventory.filter(
     (entry) => !recurringPaths.some((path) => path === entry.path)
   );
-  if (!isDeepStrictEqual(files(root).sort(), expected.map((entry) => entry.path).sort()))
+  const selected = workspaceDbPath(dataRoot, manifest.workspaceId);
+  const sourceFiles = files(root).map((file) =>
+    join(root, file) === selected ? 'db/workspace.sqlite' : file
+  );
+  if (!isDeepStrictEqual(sourceFiles.sort(), expected.map((entry) => entry.path).sort()))
     refuse('request-conflict');
   const databaseDigest = (path: string) => {
     const db = database(path);
@@ -3145,7 +3279,7 @@ export function assertWorkspaceBackupCut(
     }
   };
   for (const entry of expected) {
-    const path = join(root, entry.path);
+    const path = entry.path === 'db/workspace.sqlite' ? selected : join(root, entry.path);
     if ((lstatSync(path).mode & 0o777) !== entry.mode) refuse('request-conflict');
     const currentDatabase =
       entry.path === 'db/workspace.sqlite' || /^light-apps\/[^/]+\/data.sqlite$/.test(entry.path);
@@ -3326,7 +3460,7 @@ function workspaceSnapshotLocalSource(
       try {
         owned.currentAuthority();
         const reader = getWorkspaceProductReadHandle(
-          join(owned.dataRoot, 'workspaces', input.workspaceId, 'db/workspace.sqlite'),
+          workspaceDbPath(owned.dataRoot, input.workspaceId),
           { kind: 'workspace', workspaceId: input.workspaceId }
         );
         const capture = inspectCapture(

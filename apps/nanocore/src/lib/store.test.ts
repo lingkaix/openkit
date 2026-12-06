@@ -59,9 +59,8 @@ import { commandRequestKey, FsStore } from './store.js';
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
 
 /** Preserves retained bytes and the actual native database's exact schema and undecoded SQL rows. */
-function retainedWorkspaceSnapshot(root: string): Record<string, unknown> {
+function retainedWorkspaceSnapshot(root: string, nativeDatabase: string): Record<string, unknown> {
   const snapshot: Record<string, unknown> = {};
-  const nativeDatabase = join(root, 'db', 'workspace.sqlite');
   const sortKey = (row: unknown) =>
     JSON.stringify(row, (_key, value) =>
       typeof value === 'bigint' ? { sqliteInt64: value.toString() } : value
@@ -890,7 +889,7 @@ describe('FsStore persistence', () => {
     const copiedWorkspaceRoot = join(restartRoot, 'workspaces', workspace.id);
     const copiedScope = nativeProductScope(restartRoot, scope.owner);
     const bytes = readNativeProductEntries(copiedScope, firstInput.turnId, 'item');
-    const retained = retainedWorkspaceSnapshot(copiedWorkspaceRoot);
+    const retained = retainedWorkspaceSnapshot(copiedWorkspaceRoot, copiedScope.path);
     const refused = new FsStore({ dataRoot: restartRoot });
     const refusal = expect.objectContaining({ code: 'recovery_required' });
     expect(() => refused.getWorkspace(workspace.id)).toThrow(refusal);
@@ -900,7 +899,7 @@ describe('FsStore persistence', () => {
     const added = await refused.createThread(healthy.id, 'New sibling history');
     expect(new FsStore({ dataRoot: restartRoot }).getThread(healthy.id, added.id)).toEqual(added);
     expect(readNativeProductEntries(copiedScope, firstInput.turnId, 'item')).toEqual(bytes);
-    expect(retainedWorkspaceSnapshot(copiedWorkspaceRoot)).toEqual(retained);
+    expect(retainedWorkspaceSnapshot(copiedWorkspaceRoot, copiedScope.path)).toEqual(retained);
 
     await shutdownControlStoreWorkerClient();
     const repairedDb = openWorkspaceDb(dataRoot, workspace.id);

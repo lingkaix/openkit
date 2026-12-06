@@ -34,9 +34,10 @@ import {
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import { openWorkspaceReadDb } from './storage/db.js';
-import { coreDbPath } from './storage/fs-layout.js';
+import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
 import { nativeProductScope, readNativeProduct } from './storage/workspace-file-records.js';
+import { readWorkspaceLifecycleReceipt } from './storage/workspace-lifecycle.js';
 import { readRecoveryExecution } from './storage/workspace-recovery-journal.js';
 import {
   openAdmittedTestNanoHost,
@@ -74,6 +75,13 @@ async function request(
     },
     body: JSON.stringify(body),
   });
+}
+
+/** Selects the B1 Archived predecessor through the public API. */
+async function archiveForRestore(app: Parameters<typeof request>[0]): Promise<void> {
+  const response = await request(app, 'workspace.archive', { workspaceId });
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(await response.json()).toMatchObject({ workspaceId, state: 'archived' });
 }
 
 /** Builds real local authority and a native Workspace; no credential or durable row is fabricated. */
@@ -419,7 +427,7 @@ describe('C-a composed snapshot App API', () => {
         f.store.createThread(workspaceId, 'The rejected App cannot replace the Store owner')
       ).rejects.toMatchObject({ code: 'workspace_frozen' });
       const post = vi.spyOn(Worker.prototype, 'postMessage');
-      const database = `workspace:${join(f.dataRoot, 'workspaces', workspaceId, 'db', 'workspace.sqlite')}`;
+      const database = `workspace:${workspaceDbPath(f.dataRoot, workspaceId)}`;
       await expect(firstClient.checkpoint(database)).rejects.toMatchObject({
         code: 'workspace_frozen',
       });
@@ -1317,15 +1325,12 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
-  it.each(['finish', 'abandon'] as const)(
-    'explicitly %s a real interrupted restore through its original selected admission',
+  it.each(['retry', 'reopen'] as const)(
+    'can %s after interrupted generation publication without losing the predecessor',
     async (decision) => {
       const f = await fixture();
-      const final = join(f.dataRoot, 'workspaces', workspaceId);
-      const configPath = join(final, 'config/workspace.jsonc');
-      const rename = nodeFs.renameSync;
-      let reachedPlacement = false;
-      let newer: { backupId: string; manifestDigest: string } | undefined;
+      const root = join(f.dataRoot, 'workspaces', workspaceId);
+      const configPath = join(root, 'config/workspace.jsonc');
       try {
         const sibling = await f.store.createWorkspace('Healthy sibling of selected recovery');
         recordWorkspaceOwnerMembership({
@@ -1343,7 +1348,8 @@ describe('C-a composed snapshot App API', () => {
           purpose: 'backup',
         });
         expect(captured.status, await captured.clone().text()).toBe(200);
-        if (decision === 'finish') {
+        let newer: { backupId: string; manifestDigest: string } | undefined;
+        if (decision === 'retry') {
           const newerId = allocateEntityId('wsbak');
           const later = await request(f.app, 'workspace.backup-capture', {
             workspaceId,
@@ -1361,52 +1367,56 @@ describe('C-a composed snapshot App API', () => {
           name: 'Preserved predecessor history',
         });
         const configBefore = readFileSync(configPath);
+        await archiveForRestore(f.app);
+        const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+        const predecessorBytes = readFileSync(predecessor);
+        const candidate = workspaceGenerationPath(root, workspaceId, 2);
         const requestId = randomUUID();
-        roots.push(`${f.dataRoot}.workspace-recovery-${requestId}`);
+        const input = { workspaceId, backupId, requestId, acknowledgeLostSafety: false };
+        const publish = durableBytes.publishCanonicalPath;
+        let reachedPlacement = false;
+        let unselectedPlacement: { candidateExists: boolean; selection: string } | undefined;
         const intercept = vi
-          .spyOn(nodeFs, 'renameSync')
+          .spyOn(durableBytes, 'publishCanonicalPath')
           .mockImplementation((source, destination) => {
-            if (String(destination) === final && String(source) !== final) {
+            if (destination === candidate) {
               reachedPlacement = true;
-              throw new Error(
-                'Interrupt the real prepared candidate after predecessor preservation.'
-              );
+              if (decision === 'reopen') {
+                publish(source, destination);
+                unselectedPlacement = {
+                  candidateExists: existsSync(candidate),
+                  selection: workspaceDbPath(f.dataRoot, workspaceId),
+                };
+              }
+              throw new Error('Interrupt publication before selecting the new generation.');
             }
-            return rename(source, destination);
+            return publish(source, destination);
           });
-        syncBuiltinESMExports();
-        const interrupted = await request(f.app, 'workspace.backup-restore', {
-          workspaceId,
-          backupId,
-          requestId,
-          acknowledgeLostSafety: false,
-        });
-        expect(reachedPlacement).toBe(true);
-        expect(interrupted.ok).toBe(false);
+        const interrupted = await request(f.app, 'workspace.backup-restore', input);
         intercept.mockRestore();
-        syncBuiltinESMExports();
-        const owned = readRecoveryExecution(f.coreDb, requestId)!;
-        expect(owned).toMatchObject({
-          admission_id: requestId,
-          workspace_id: workspaceId,
-          state: 'prepared',
-        });
-        expect(owned.proof.candidateDigest).toBeDefined();
-        expect(existsSync(owned.candidate_ref)).toBe(true);
-        restoreWorkspaceRecoveryAdmission(f.coreDb);
-        expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
+        expect(reachedPlacement).toBe(true);
+        if (decision === 'reopen')
+          expect(unselectedPlacement).toEqual({ candidateExists: true, selection: predecessor });
+        expect(interrupted.ok).toBe(false);
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+        expect(readFileSync(predecessor)).toEqual(predecessorBytes);
+        expect(existsSync(candidate)).toBe(false);
+        expect(f.store.getThread(workspaceId, DEMO_THREAD_ID).name).toBe(
+          'Preserved predecessor history'
+        );
+        expect(readFileSync(configPath)).toEqual(configBefore);
+
         const selection = { kind: 'admission', requestId };
-        const operation = `workspace.recovery-${decision}`;
-        // A sibling, unknown request and wrong selector cannot acquire this prepared candidate.
-        for (const input of [
+        // Selectors cannot publish the failed, unowned candidate.
+        for (const target of [
           { workspaceId: sibling.id, selection },
           { workspaceId, selection: { kind: 'admission', requestId: randomUUID() } },
-          { workspaceId, selection: { kind: 'capture', backupId } },
+          { workspaceId, selection },
         ]) {
-          const refused = await request(f.app, operation, input);
+          const refused = await request(f.app, 'workspace.recovery-finish', target);
           expect(refused.status, await refused.clone().text()).toBe(409);
           ApiErrorSchema.parse(await refused.json());
-          expect(readRecoveryExecution(f.coreDb, requestId)).toEqual(owned);
+          expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
         }
         const issued = accessTokens.createOpenKitAccessTokenRecord(f.coreDb, {
           ownerUserId: f.ownerId,
@@ -1418,73 +1428,28 @@ describe('C-a composed snapshot App API', () => {
         expect(accessTokens.revokeOpenKitAccessTokenRecord(f.coreDb, issued.tokenId)?.status).toBe(
           'revoked'
         );
-        const denied = await server.request(`/api/app/operations/${operation}`, {
+        const denied = await server.request('/api/app/operations/workspace.backup-restore', {
           method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${issued.secret}` },
-          body: JSON.stringify({ workspaceId, selection }),
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${issued.secret}`,
+            'x-openkit-request-id': requestId,
+          },
+          body: JSON.stringify({ workspaceId, backupId, acknowledgeLostSafety: false }),
         });
         expect([401, 403]).toContain(denied.status);
-        expect(readRecoveryExecution(f.coreDb, requestId)).toEqual(owned);
-        if (decision === 'abandon') {
-          const candidateConfig = join(owned.candidate_ref, 'config/workspace.jsonc');
-          const retainedConfig = readFileSync(candidateConfig);
-          let reachedRetirement = false;
-          const retirement = vi
-            .spyOn(nodeFs, 'renameSync')
-            .mockImplementation((source, destination) => {
-              if (String(source) === owned.candidate_ref) {
-                reachedRetirement = true;
-                throw new Error(
-                  'Interrupt candidate retirement after closing its publication right.'
-                );
-              }
-              return rename(source, destination);
-            });
-          syncBuiltinESMExports();
-          const incomplete = await request(f.app, operation, { workspaceId, selection });
-          expect(reachedRetirement).toBe(true);
-          expect(incomplete.ok).toBe(false);
-          retirement.mockRestore();
-          syncBuiltinESMExports();
-          // Target Admission closes finish rights before retirement; restart must permit the same decision.
-          expect(readRecoveryExecution(f.coreDb, requestId)).toMatchObject({
-            state: 'abandoned',
-            proof: { result: { disposition: 'quarantined' } },
-          });
-          expect(readFileSync(candidateConfig)).toEqual(retainedConfig);
-          expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-          expect(
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)
-          ).toBe(true);
-          await shutdownControlStoreWorkerClient();
-          restoreWorkspaceRecoveryAdmission(f.coreDb);
-          const nanoHostStorage = await openAdmittedTestNanoHost(f.coreDb);
-          f.store = new FsStore({ dataRoot: f.dataRoot });
-          f.appOptions = {
-            ...f.appOptions,
-            store: f.store,
-            nanoHostStorage,
-          };
-          f.app = createAppWithLocalIdentity(f.appOptions);
-          expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(false);
-          expect(
-            getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)
-          ).toBe(true);
-        }
-        const response = await request(f.app, operation, { workspaceId, selection });
+
+        const response =
+          decision === 'retry'
+            ? await request(f.app, 'workspace.backup-restore', input)
+            : await request(f.app, 'workspace.unarchive', { workspaceId });
         expect(response.status, await response.clone().text()).toBe(200);
-        const report = WorkspaceSnapshotReportSchema.parse(await response.json());
-        expect(report).toMatchObject({
-          command: decision,
-          disposition: decision === 'finish' ? 'restored' : 'abandoned',
-          workspaceId,
-          selection,
-          nextAction: 'none',
-        });
-        const terminal = readRecoveryExecution(f.coreDb, requestId)!;
-        expect(terminal.state).toBe(decision === 'finish' ? 'finished' : 'abandoned');
+        const result = await response.json();
+        expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(
+          decision === 'retry' ? candidate : predecessor
+        );
         expect(f.store.getThread(workspaceId, DEMO_THREAD_ID).name).toBe(
-          decision === 'finish' ? 'Captured target history' : 'Preserved predecessor history'
+          decision === 'retry' ? 'Captured target history' : 'Preserved predecessor history'
         );
         expect(readFileSync(configPath)).toEqual(configBefore);
         expect(isScopeAdmitted(f.dataRoot, 'workspace', workspaceId)).toBe(true);
@@ -1495,7 +1460,6 @@ describe('C-a composed snapshot App API', () => {
           getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, sibling.id)
         ).toBe(false);
         if (newer) {
-          // Online Snapshot Policy makes a sealed generation independent of the restored source cut.
           const verified = await request(f.app, 'workspace.backup-verify', {
             workspaceId,
             backupId: newer.backupId,
@@ -1507,11 +1471,10 @@ describe('C-a composed snapshot App API', () => {
         }
         const opposite = await request(
           f.app,
-          `workspace.recovery-${decision === 'finish' ? 'abandon' : 'finish'}`,
+          `workspace.recovery-${decision === 'retry' ? 'abandon' : 'finish'}`,
           { workspaceId, selection }
         );
         expect(opposite.status, await opposite.clone().text()).toBe(409);
-        expect(readRecoveryExecution(f.coreDb, requestId)).toEqual(terminal);
         const fresh = await request(f.app, 'thread.create', {
           workspaceId,
           name: 'Fresh admission after explicit recovery',
@@ -1520,20 +1483,114 @@ describe('C-a composed snapshot App API', () => {
         });
         expect(fresh.status, await fresh.clone().text()).toBe(200);
         const freshId = ((await fresh.json()) as { id: string }).id;
-        const replay = await request(f.app, operation, { workspaceId, selection });
-        expect(replay.status, await replay.clone().text()).toBe(200);
-        expect(WorkspaceSnapshotReportSchema.parse(await replay.json())).toEqual(report);
+        if (decision === 'retry') {
+          const replay = await request(f.app, 'workspace.backup-restore', input);
+          expect(replay.status, await replay.clone().text()).toBe(200);
+          expect(WorkspaceSnapshotReportSchema.parse(await replay.json())).toEqual(result);
+        }
         expect(f.store.getThread(workspaceId, freshId).name).toBe(
           'Fresh admission after explicit recovery'
         );
       } finally {
         vi.restoreAllMocks();
-        syncBuiltinESMExports();
         closeTestCoreDb(f.coreDb);
       }
     },
     120_000
   );
+
+  it('replays an atomic W1 commit after the native host loses its reply', async () => {
+    const f = await fixture();
+    const requestId = randomUUID();
+    const backupId = allocateEntityId('wsbak');
+    try {
+      await f.store.updateThread(workspaceId, DEMO_THREAD_ID, { name: 'History in the backup' });
+      const captured = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId,
+        purpose: 'backup',
+      });
+      expect(captured.status, await captured.clone().text()).toBe(200);
+      await f.store.updateThread(workspaceId, DEMO_THREAD_ID, { name: 'Archived predecessor' });
+      await archiveForRestore(f.app);
+      const root = join(f.dataRoot, 'workspaces', workspaceId);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(
+        workspaceGenerationPath(root, workspaceId, 1)
+      );
+      const input = { workspaceId, backupId, requestId, acknowledgeLostSafety: false };
+      const client = getControlStoreWorkerClient() as unknown as {
+        receive(value: unknown, host: { worker: Worker }): void;
+      };
+      const receive = client.receive.bind(client);
+      const postMessage = Worker.prototype.postMessage;
+      let writeId: unknown;
+      let lostCommitReply = false;
+      let closedHost: Promise<number> | undefined;
+      const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
+        this: Worker,
+        ...args: Parameters<Worker['postMessage']>
+      ) {
+        const [command] = args as [
+          {
+            id?: unknown;
+            operation?: string;
+            statements?: { parameters?: readonly unknown[] }[];
+          },
+        ];
+        if (
+          command.operation === 'write' &&
+          command.statements?.some(({ parameters }) => parameters?.includes(requestId))
+        )
+          writeId = command.id;
+        return postMessage.apply(this, args);
+      });
+      const replies = vi.spyOn(client, 'receive').mockImplementation((value, host) => {
+        const reply = value as { id?: unknown; operation?: string; status?: string };
+        if (
+          writeId !== undefined &&
+          reply.id === writeId &&
+          reply.operation === 'write' &&
+          reply.status === 'ok'
+        ) {
+          lostCommitReply = true;
+          closedHost = host.worker.terminate();
+        } else receive(value, host);
+      });
+      try {
+        const interrupted = await request(f.app, 'workspace.backup-restore', input);
+        expect(lostCommitReply).toBe(true);
+        expect(interrupted.ok).toBe(false);
+      } finally {
+        posts.mockRestore();
+        replies.mockRestore();
+        await closedHost;
+      }
+      const receipt = () =>
+        readWorkspaceLifecycleReceipt(
+          { coreDb: f.coreDb, workspaceId },
+          'workspace.backup-restore',
+          requestId
+        );
+      const original = receipt();
+      expect(original).toEqual(expect.any(String));
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(selected).toBe(workspaceGenerationPath(root, workspaceId, 2));
+      const selectedBytes = readFileSync(selected);
+      await shutdownControlStoreWorkerClient();
+      const nanoHostStorage = await reopenAdmittedTestNanoHost(f.coreDb);
+      const store = new FsStore({ dataRoot: f.dataRoot });
+      const restarted = createAppWithLocalIdentity({ ...f.appOptions, store, nanoHostStorage });
+      const replay = await request(restarted, 'workspace.backup-restore', input);
+      expect(replay.status, await replay.clone().text()).toBe(200);
+      expect(await replay.json()).toEqual(JSON.parse(original!));
+      expect(receipt()).toBe(original);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
+      expect(readFileSync(selected)).toEqual(selectedBytes);
+      expect(store.getThread(workspaceId, DEMO_THREAD_ID).name).toBe('History in the backup');
+    } finally {
+      closeTestCoreDb(f.coreDb);
+    }
+  }, 120_000);
 
   it('inspects the original target admission created by real public restore and refuses an unknown request', async () => {
     const f = await fixture();
@@ -1545,6 +1602,8 @@ describe('C-a composed snapshot App API', () => {
         purpose: 'backup',
       });
       expect(captured.status, await captured.clone().text()).toBe(200);
+      await archiveForRestore(f.app);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
       const requestId = randomUUID();
       const restored = await request(f.app, 'workspace.backup-restore', {
         workspaceId,
@@ -1554,12 +1613,8 @@ describe('C-a composed snapshot App API', () => {
       });
       expect(restored.status, await restored.clone().text()).toBe(200);
       const original = WorkspaceSnapshotReportSchema.parse(await restored.json());
-      const owned = readRecoveryExecution(f.coreDb, requestId);
-      expect(owned).toMatchObject({
-        admission_id: requestId,
-        workspace_id: workspaceId,
-        state: 'finished',
-      });
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(selected).not.toBe(predecessor);
       const selection = { kind: 'admission', requestId };
       const response = await request(f.app, 'workspace.recovery-inspect', {
         workspaceId,
@@ -1574,7 +1629,7 @@ describe('C-a composed snapshot App API', () => {
         selection,
         nextAction: 'none',
       });
-      expect(readRecoveryExecution(f.coreDb, requestId)).toEqual(owned);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
       const refused = await request(f.app, 'workspace.recovery-inspect', {
         workspaceId,
         selection: { kind: 'admission', requestId: randomUUID() },
@@ -1652,8 +1707,8 @@ describe('C-a composed snapshot App API', () => {
         requestId: randomUUID(),
         acknowledgeLostSafety: false,
       };
+      await archiveForRestore(f.app);
       const restored = await request(f.app, 'workspace.backup-restore', input);
-      // The current uncomposed operation must fail here, rather than count as a valid refusal.
       expect(restored.status, await restored.clone().text()).toBe(200);
       const report = WorkspaceSnapshotReportSchema.parse(await restored.json());
       expect(report).toMatchObject({
@@ -1766,23 +1821,11 @@ describe('C-a composed snapshot App API', () => {
         ]);
         expect(response.status, await response.clone().text()).toBe(409);
         const frozen = blocker === 'current freeze';
-        const error = ApiErrorSchema.parse(await response.json());
-        expect(error).toMatchObject({
-          code: frozen ? 'workspace_frozen' : 'workspace_blocked',
-          details: { workspaceId, operation: 'restore', retryable: frozen },
+        expect(ApiErrorSchema.parse(await response.json())).toMatchObject({
+          code: 'workspace_lifecycle_conflict',
+          message: expect.stringContaining('workspace.archive'),
         });
-        expect(error.details).toMatchObject({ blockers: expect.any(Array) });
-        expect((error.details as { blockers: unknown[] }).blockers.length).toBeGreaterThan(0);
         if (turn) {
-          expect(error.details).toMatchObject({
-            blockers: expect.arrayContaining([
-              expect.objectContaining({
-                kind: 'turn',
-                reason: 'active-work',
-                reference: { threadId: DEMO_THREAD_ID, turnId: turn.id },
-              }),
-            ]),
-          });
           expect(f.store.getTurnById(turn.id)).toEqual(turn);
         }
         expect(f.store.listThreads(workspaceId)).toEqual(before);
@@ -1828,6 +1871,7 @@ describe('C-a composed snapshot App API', () => {
       const before = f.store.listThreads(workspaceId);
       const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
       const configBefore = readFileSync(configPath);
+      await archiveForRestore(f.app);
       const issued = accessTokens.createOpenKitAccessTokenRecord(f.coreDb, {
         ownerUserId: f.ownerId,
         scope: 'server-admin',
@@ -1887,13 +1931,100 @@ describe('C-a composed snapshot App API', () => {
         'revoked'
       );
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-        false
+        true
       );
+      expect(
+        getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId, 'capture')
+      ).toBe(false);
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, sibling.id)).toBe(
         false
       );
     } finally {
       release();
+      if (restoring) await restoring;
+      vi.restoreAllMocks();
+      closeTestCoreDb(f.coreDb);
+    }
+  }, 120_000);
+
+  it('refuses W1 when the administrator credential is revoked at the deferred Core post', async () => {
+    const f = await fixture();
+    const client = getControlStoreWorkerClient();
+    let restoring: Promise<Response> | undefined;
+    let resume: (() => void) | undefined;
+    try {
+      const backupId = allocateEntityId('wsbak');
+      const capture = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId,
+        purpose: 'backup',
+      });
+      expect(capture.status, await capture.clone().text()).toBe(200);
+      await archiveForRestore(f.app);
+      const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+      const bytes = readFileSync(predecessor);
+      const issued = accessTokens.createOpenKitAccessTokenRecord(f.coreDb, {
+        ownerUserId: f.ownerId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+      const server = createAppWithLocalIdentity({ ...f.appOptions, mode: 'server' });
+      const requestId = randomUUID();
+      const queued = Promise.withResolvers<() => void>();
+      const write = client.write.bind(client);
+      vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+        if (!args[1].some(({ parameters }) => parameters?.includes(requestId)))
+          return write(...args);
+        const release = await client.pauseForDataRootBackup(args[0]);
+        const pending = write(...args);
+        queued.resolve(release);
+        return pending;
+      });
+      const posts = vi.spyOn(Worker.prototype, 'postMessage');
+      const postedW1 = () =>
+        posts.mock.calls.some(
+          ([message]) =>
+            message.operation === 'write' &&
+            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
+              parameters?.includes(requestId)
+            )
+        );
+      restoring = server.request('/api/app/operations/workspace.backup-restore', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${issued.secret}`,
+          'x-openkit-request-id': requestId,
+        },
+        body: JSON.stringify({ workspaceId, backupId, requestId, acknowledgeLostSafety: false }),
+      });
+      resume = await Promise.race([
+        queued.promise,
+        restoring.then((response) => {
+          throw new Error(`Restore did not reach the deferred W1 post: ${response.status}`);
+        }),
+      ]);
+      expect(postedW1()).toBe(false);
+      expect(accessTokens.revokeOpenKitAccessTokenRecord(f.coreDb, issued.tokenId)?.status).toBe(
+        'revoked'
+      );
+      resume();
+      const response = await restoring;
+      expect([401, 403]).toContain(response.status);
+      ApiErrorSchema.parse(await response.json());
+      expect(postedW1()).toBe(false);
+      expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(predecessor);
+      expect(readFileSync(predecessor)).toEqual(bytes);
+      expect(
+        readWorkspaceLifecycleReceipt(
+          { coreDb: f.coreDb, workspaceId },
+          'workspace.backup-restore',
+          requestId
+        )
+      ).toBeUndefined();
+    } finally {
+      resume?.();
       if (restoring) await restoring;
       vi.restoreAllMocks();
       closeTestCoreDb(f.coreDb);

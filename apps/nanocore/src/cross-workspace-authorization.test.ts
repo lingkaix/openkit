@@ -134,6 +134,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.create', 'no-scoped-identifier'],
   ['workspace.read', 'covered'],
   ['workspace.update', 'covered'],
+  ['workspace.repository-supply', 'covered'],
   ['workspace.dashboard', 'covered'],
   ['workspace.list', 'no-scoped-identifier'],
   ['workspace.resources', 'covered'],
@@ -159,6 +160,8 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.access-recover', 'skipped', 'fixture too heavy for slice 1'],
   ['user.disable', 'no-scoped-identifier'],
   ['workspace.retire-quarantined', 'skipped', 'fixture too heavy for slice 1'],
+  ['workspace.archive', 'covered'],
+  ['workspace.unarchive', 'covered'],
   ['workspace.delete', 'skipped', 'fixture too heavy for slice 1'],
   ['workspace.deleted-recover', 'skipped', 'fixture too heavy for slice 1'],
   ['thread.list', 'covered'],
@@ -490,12 +493,17 @@ const COVERED_CASES = [
   ),
   covered('kernel.snapshots.list', denied, (f) => direct(f, { appId: f.lightAppB.appId })),
   covered('workspace.read', denied, (f) => direct(f)),
+  covered('workspace.archive', denied, (f) => direct(f)),
+  covered('workspace.unarchive', denied, (f) => direct(f)),
   covered('workspace.dashboard', denied, (f) => direct(f)),
   covered('workspace.resources', denied, (f) => direct(f)),
   covered('workspace.member-list', denied, (f) => direct(f)),
   covered('workspace.invitation-list', denied, (f) => direct(f)),
   covered('workspace.update', denied, (f) =>
     direct(f, { requestId: requestId(), name: 'Boundary write attempt' })
+  ),
+  covered('workspace.repository-supply', denied, (f) =>
+    direct(f, { url: 'https://github.com/example/project.git', expectedRevision: null })
   ),
   covered('thread.list', denied, (f) => direct(f)),
   covered('thread.create', denied, (f) =>

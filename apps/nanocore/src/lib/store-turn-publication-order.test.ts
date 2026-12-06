@@ -22,6 +22,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { nativeProductScope, readNativeProduct } from '../storage/workspace-file-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -756,8 +757,7 @@ for (const pressure of [
             ? (owned[0] as Item)
             : undefined;
         const selected = preview
-          ? database ===
-            `workspace:${join(f.root, 'workspaces', f.workspace.id, 'db', 'workspace.sqlite')}`
+          ? database === `workspace:${workspaceDbPath(f.root, f.workspace.id)}`
             ? preview.item
             : undefined
           : caller;
@@ -1123,7 +1123,7 @@ it('releases only unallocated progress booking after a genuine lost Item ACK and
     createdAt: stamp,
     completedAt: stamp,
   });
-  const database = `workspace:${join(f.root, 'workspaces', f.workspace.id, 'db', 'workspace.sqlite')}`;
+  const database = `workspace:${workspaceDbPath(f.root, f.workspace.id)}`;
   const client = getControlStoreWorkerClient();
   const state = client as unknown as {
     backing: Map<string, { inputBytes: number }>;

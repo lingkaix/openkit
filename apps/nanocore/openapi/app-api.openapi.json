@@ -100,9 +100,12 @@
     "workspace.create": "release-coupled",
     "workspace.read": "release-coupled",
     "workspace.update": "release-coupled",
+    "workspace.archive": "release-coupled",
+    "workspace.unarchive": "release-coupled",
     "workspace.dashboard": "settled",
     "workspace.list": "settled",
     "workspace.resources": "settled",
+    "workspace.repository-supply": "release-coupled",
     "workspace.resource-access-request": "settled",
     "workspace.resource-access-apply": "settled",
     "workspace.export": "release-coupled",
@@ -5302,6 +5305,106 @@
         }
       }
     },
+    "/api/app/operations/workspace.archive": {
+      "post": {
+        "operationId": "workspace.archive",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Close Workspace admission and drain it. Optionally delete it after archive.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.archive.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Close Workspace admission and drain it. Optionally delete it after archive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.archive.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.unarchive": {
+      "post": {
+        "operationId": "workspace.unarchive",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Reopen an archived Workspace or cancel its outstanding archive drain.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.unarchive.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Reopen an archived Workspace or cancel its outstanding archive drain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.unarchive.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/app/operations/workspace.dashboard": {
       "post": {
         "operationId": "workspace.dashboard",
@@ -5435,6 +5538,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.resources.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.repository-supply": {
+      "post": {
+        "operationId": "workspace.repository-supply",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Attach or refresh one public Git repository for new Workspace Worker runs.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.repository-supply.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Attach or refresh one public Git repository for new Workspace Worker runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.repository-supply.output"
                 }
               }
             }
@@ -6430,7 +6583,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Delete the Workspace or resume the exact recorded deletion request.",
+        "summary": "Delete an Archived Workspace or finish reaping its exact retired generation.",
         "security": [
           {
             "bearerAuth": []
@@ -6462,7 +6615,7 @@
         },
         "responses": {
           "200": {
-            "description": "Delete the Workspace or resume the exact recorded deletion request.",
+            "description": "Delete an Archived Workspace or finish reaping its exact retired generation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18780,7 +18933,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Restore the original Workspace identity from a verified local backup, freezing only that target.",
+        "summary": "Publish a fresh database generation for an Archived Workspace from its verified local backup.",
         "security": [
           {
             "bearerAuth": []
@@ -18812,7 +18965,7 @@
         },
         "responses": {
           "200": {
-            "description": "Restore the original Workspace identity from a verified local backup, freezing only that target.",
+            "description": "Publish a fresh database generation for an Archived Workspace from its verified local backup.",
             "content": {
               "application/json": {
                 "schema": {
@@ -40548,6 +40701,74 @@
           "updatedAt": {
             "type": "string",
             "minLength": 1
+          },
+          "repositorySupply": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "configured"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "active": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "state",
+                  "url",
+                  "revision",
+                  "active"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "empty"
+                  },
+                  "revision": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "revision"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "unavailable"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
@@ -40582,13 +40803,6 @@
               "operations",
               "general",
               "personal"
-            ]
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "active",
-              "archived"
             ]
           },
           "workspaceId": {
@@ -40703,6 +40917,85 @@
           "counts",
           "createdAt",
           "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.archive.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "deleteAfter": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.archive.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archiving",
+              "archived",
+              "deleted"
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.unarchive.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.unarchive.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archiving",
+              "archived",
+              "deleted"
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "state"
         ],
         "additionalProperties": false
       },
@@ -41793,6 +42086,71 @@
           "skills",
           "agents",
           "models"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.repository-supply.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "expectedRevision": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "url",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.repository-supply.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "const": "configured"
+          },
+          "url": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "url",
+          "revision",
+          "active"
         ],
         "additionalProperties": false
       },
@@ -184236,5 +184594,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:a4ccac1e6ea0c5f9241d8758b03cd222019f9655d96a5eaabf91b8d49cf71fdf"
+  "x-openkit-source-digest": "sha256:792fd3b1056c7a7555870aba69e079c9d742c41f28e62e1fa6a3228326fa7ed3"
 }

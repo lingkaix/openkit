@@ -967,7 +967,8 @@ function restoreDatabaseBinding(
 ): { scope: StorageMigrationScope } | { owner: SplitStorageOwner } | undefined {
   if (path === 'server/db/core.sqlite') return { scope: 'core' };
   if (/^users\/[^/]+\/db\/user\.sqlite$/.test(path)) return { scope: 'user' };
-  if (/^workspaces\/[^/]+\/db\/workspace\.sqlite$/.test(path)) return { scope: 'workspace' };
+  if (/^workspaces\/([^/]+)\/db\/ws_\1\.gen_[1-9]\d*\.sqlite$/.test(path))
+    return { scope: 'workspace' };
   if (
     /^workspaces\/[^/]+\/light-apps\/[^/]+\/(?:data\.sqlite|snapshots\/[^/]+\.sqlite)$/.test(path)
   )

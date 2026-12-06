@@ -50,9 +50,9 @@ describe('workspace reconciliation records', () => {
     async (receiptKind) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-capture-receipt-'));
       const coreDb = openCoreDb(dataRoot);
+      applyMigrations(coreDb);
       const db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       try {
-        applyMigrations(coreDb);
         applyScopedMigrations(db);
         const packageSnapshotId = 'package';
         const packageDigest = createHash('sha256').update(packageSnapshotId).digest('hex');

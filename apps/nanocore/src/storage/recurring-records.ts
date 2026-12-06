@@ -171,10 +171,29 @@ export function readRecurringSchedule(json: string): AutomationRecord {
   return record;
 }
 
-/** Removes the exact Workspace's recurring children within the Core deletion transaction. */
-export function deleteWorkspaceRecurringChildren(db: CoreDb, workspaceId: string): void {
-  if (!db.sqlite.inTransaction)
-    throw new Error('Recurring cleanup requires the owning Core transaction.');
-  for (const table of ['recurring_occurrences', 'recurring_expired_ranges', 'recurring_schedules'])
-    db.sqlite.prepare(`DELETE FROM ${table} WHERE workspace_id = ?`).run(workspaceId);
+/** SQL owned by recurring records and used inside either Core terminal deletion transaction. */
+const deleteWorkspaceRecurringOccurrencesSql =
+  'DELETE FROM recurring_occurrences WHERE workspace_id = ?';
+const deleteWorkspaceRecurringRangesSql =
+  'DELETE FROM recurring_expired_ranges WHERE workspace_id = ?';
+const deleteWorkspaceRecurringSchedulesSql =
+  'DELETE FROM recurring_schedules WHERE workspace_id = ?';
+
+/** Removes the exact recurring children, or supplies their writes to the covering Core batch. */
+export function deleteWorkspaceRecurringChildren(
+  db: CoreDb | undefined,
+  workspaceId: string
+): { mode: 'run'; sql: string; parameters: [string] }[] {
+  if (db) {
+    if (!db.sqlite.inTransaction)
+      throw new Error('Recurring cleanup requires the owning Core transaction.');
+    db.sqlite.prepare(deleteWorkspaceRecurringOccurrencesSql).run(workspaceId);
+    db.sqlite.prepare(deleteWorkspaceRecurringRangesSql).run(workspaceId);
+    db.sqlite.prepare(deleteWorkspaceRecurringSchedulesSql).run(workspaceId);
+  }
+  return [
+    { mode: 'run', sql: deleteWorkspaceRecurringOccurrencesSql, parameters: [workspaceId] },
+    { mode: 'run', sql: deleteWorkspaceRecurringRangesSql, parameters: [workspaceId] },
+    { mode: 'run', sql: deleteWorkspaceRecurringSchedulesSql, parameters: [workspaceId] },
+  ];
 }

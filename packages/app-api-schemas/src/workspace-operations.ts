@@ -22,6 +22,21 @@ const publicCredentials = [
 ] as const;
 
 const workspaceSelector = { workspaceId: WorkspaceIdSchema };
+const lifecycleCommand = {
+  stability: 'release-coupled',
+  binding: 'json',
+  returnsOneTimeSecret: false,
+  successStatus: 200,
+  outputSchema: z.strictObject({
+    ...workspaceSelector,
+    state: z.enum(['active', 'archiving', 'archived', 'deleted']),
+  }),
+  credentials: publicCredentials,
+  scope: { kind: 'body-workspace', field: 'workspaceId' },
+  target: { kind: 'workspace' },
+  policyOperation: 'workspace.lifecycle',
+  mutating: true,
+} as const;
 
 /** Workspace commands, viewer reads and candidate-first discovery retain their existing owners. */
 export const WORKSPACE_OPERATION_DEFINITIONS = {
@@ -59,13 +74,25 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Update one Workspace with exact command replay.',
-    inputSchema: UpdateWorkspaceRequestSchema.extend(workspaceSelector).strict(),
+    inputSchema: UpdateWorkspaceRequestSchema.omit({ status: true })
+      .extend(workspaceSelector)
+      .strict(),
     outputSchema: WorkspaceRecordSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
     policyOperation: 'workspace.lifecycle',
     mutating: true,
+  },
+  'workspace.archive': {
+    ...lifecycleCommand,
+    description: 'Close Workspace admission and drain it. Optionally delete it after archive.',
+    inputSchema: z.strictObject({ ...workspaceSelector, deleteAfter: z.boolean().optional() }),
+  },
+  'workspace.unarchive': {
+    ...lifecycleCommand,
+    description: 'Reopen an archived Workspace or cancel its outstanding archive drain.',
+    inputSchema: z.strictObject(workspaceSelector),
   },
   'workspace.dashboard': {
     stability: 'settled',

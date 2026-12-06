@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { readRetainedV1 } from '@openkit/protocol';
 import { assertCanonicalDirectory, assertCanonicalRegularFile } from '@openkit/storage';
 import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import {
   type DurableCommandRequestRead,
   inspectServerWorkReceipt,
+  readCommandRequestRecordsFromSqlite,
   readDurableCommandRequestRecords,
 } from '../storage/command-request-records.js';
 import { clearWorkerCheckpointIfUnchanged } from '../storage/control-store-checkpoints.js';
@@ -24,7 +25,11 @@ import {
   type WorkspaceDb,
   withStoppedServerOwnerReadConnection,
 } from '../storage/db.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceDbPath,
+  workspaceGenerationPath,
+} from '../storage/fs-layout.js';
 import { loadServerThreadRecords } from '../storage/server-thread-records.js';
 import { readStagedServerWork } from '../storage/server-work-intents.js';
 import {
@@ -34,17 +39,16 @@ import {
   nativeProductScope,
   readNativeProduct,
   readNativeTurnEvents,
-  readPublishedAgentSessionIds,
-  readPublishedTurnFileRecords,
+  readNativeTurnHistory,
+  verifyTurnFileInputs,
 } from '../storage/workspace-file-records.js';
 import { listWorkspaceRecoveryPredecessors } from '../storage/workspace-recovery-journal.js';
-import { listExportableAgentEnvironmentPackageSnapshots } from './aep-snapshot-ledger.js';
 import {
-  listSchedulerExecutionAttemptsForTurn,
-  type SchedulerExecutionAttemptRecord,
-} from './execution-attempt-records.js';
-import { getWorkerCheckpoint, type WorkerCheckpointRecord } from './worker-checkpoints.js';
-import { isTerminalWorkerTurnStage } from './worker-stage.js';
+  classifyCheckpointExecution,
+  listLeasesForTurn,
+  prepareNativeExecutionEvidence,
+} from './execution-attempt-checkpoint-proof.js';
+import { getWorkerCheckpoint } from './worker-checkpoints.js';
 
 /** Explicit checkpoint identity selected by the operator. */
 export interface CancelledAdmissionCheckpointIdentity {
@@ -58,6 +62,8 @@ export interface CancelledAdmissionCheckpointCleanupRow
   extends CancelledAdmissionCheckpointIdentity {
   readonly decision: 'absent' | 'removable' | 'removed' | 'refused';
   readonly reason: string;
+  /** Exit for a checkpoint retained because an old published generation was reaped. */
+  readonly nextAction?: 'workspace.archive then workspace.delete';
 }
 
 /** Result of one stopped-server checkpoint cleanup invocation. */
@@ -87,6 +93,12 @@ type Classification = {
   readonly decision: 'absent' | 'removable' | 'refused';
   readonly reason: string;
 };
+
+const unprovedPredecessor = {
+  decision: 'refused',
+  reason: 'predecessor-history-unproved',
+  nextAction: 'workspace.archive then workspace.delete',
+} as const;
 
 /**
  * Reports or deletes explicit failed Task checkpoints whose product Turns were never persisted.
@@ -176,6 +188,15 @@ export async function cleanCancelledAdmissionTaskCheckpoints(
     if (classified.some((row) => row.reason === 'unreadable-history')) {
       return blocked(input.checkpoints, 'unreadable-history');
     }
+    if (classified.some((row) => row.reason === unprovedPredecessor.reason)) {
+      return {
+        applied: false,
+        backupRoot: null,
+        outcome: 'blocked',
+        removedCount: 0,
+        rows: classified,
+      };
+    }
     if (!apply) {
       return {
         applied: false,
@@ -241,6 +262,10 @@ export async function cleanCancelledAdmissionTaskCheckpoints(
         receipts: againReceipts.records,
         workspaceDb,
       });
+      if (again.reason === unprovedPredecessor.reason) {
+        rows.push({ ...row, ...unprovedPredecessor });
+        continue;
+      }
       if (again.decision !== 'removable' || again.reason !== row.reason) {
         rows.push({ ...row, decision: 'refused', reason: 'changed-before-delete' });
         continue;
@@ -382,6 +407,7 @@ type CleanupHistoryRead =
       readonly turns: readonly CleanupTurnIdentity[];
       readonly receipts: ReadableReceipts;
       readonly nativeEvidence: ReadonlySet<string>;
+      readonly missingPredecessor: boolean;
     }
   | { readonly status: 'unreadable' };
 
@@ -451,42 +477,13 @@ async function readCleanupHistory(
       lock,
       (sqlite) =>
         sqlite.transaction(() => {
-          // The Native session carries the original route hashes and liveness.
-          // A row for the exact attempt defeats absence even if the retained Turn link disagrees.
-          const evidence = sqlite.prepare(`
-            SELECT 1 FROM worker_backend_sessions
-              WHERE turn_id = @turn OR (@lease IS NOT NULL AND attempt_id = @lease)
-            UNION ALL SELECT 1 FROM worker_control_records
-              WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-            UNION ALL SELECT 1 FROM worker_control_rejected_evidence
-              WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-            UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
-              WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-            UNION ALL SELECT 1 FROM agent_session_runtime_bindings
-              WHERE current_turn_id = @turn
-                 OR (@session IS NOT NULL AND agent_session_id = @session)
-                 OR (@lease IS NOT NULL AND current_attempt_id = @lease)
-            UNION ALL SELECT 1 FROM sandbox_runtime_records
-              WHERE @binding IS NOT NULL AND sandbox_binding_ref = @binding
-            LIMIT 1`);
+          const hasEvidence = prepareNativeExecutionEvidence(sqlite);
           const hits = new Set<string>();
           for (const turn of new Set(selectedTurnIds)) {
             const leases = listLeasesForTurn(coreDb, turn);
             if (leases === 'unreadable')
               throw new Error('NanoHost checkpoint lineage is unreadable.');
-            for (const lease of leases.length === 0 ? [undefined] : leases) {
-              if (
-                evidence.get({
-                  turn,
-                  binding: lease?.bindingRef ?? null,
-                  lease: lease?.attemptId ?? null,
-                  session: lease?.agentSessionId ?? null,
-                })
-              ) {
-                hits.add(turn);
-                break;
-              }
-            }
+            if (hasEvidence(turn, leases)) hits.add(turn);
           }
           return hits;
         })()
@@ -495,8 +492,10 @@ async function readCleanupHistory(
       (id) => id !== '.staging'
     );
     const retained = coreDb.sqlite
-      .prepare("SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted'")
-      .all() as { workspace_id: string }[];
+      .prepare(
+        "SELECT workspace_id, active_db_generation FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'"
+      )
+      .all() as { workspace_id: string; active_db_generation: number | null }[];
     if (retained.some((row) => !workspaceIds.includes(row.workspace_id)))
       return { status: 'unreadable' };
     const predecessors = listWorkspaceRecoveryPredecessors(coreDb);
@@ -506,12 +505,37 @@ async function readCleanupHistory(
       if (read.status === 'unreadable') return { status: 'unreadable' };
       receipts.push(...read.records);
     }
-    for (const { workspaceId, dataRoot: historyRoot } of [
+    let missingPredecessor = false;
+    const sources = [
       ...workspaceIds.map((workspaceId) => ({ workspaceId, dataRoot })),
       ...predecessors,
-    ]) {
+    ].map(({ workspaceId, dataRoot: historyRoot }) => {
       assertSafeWorkspacePathSegment(workspaceId, 'Workspace id');
-      const scope = nativeProductScope(historyRoot, { kind: 'workspace', workspaceId });
+      return {
+        workspaceId,
+        scope: nativeProductScope(historyRoot, { kind: 'workspace', workspaceId }),
+        isGenerationPredecessor: false,
+      };
+    });
+    for (const { workspace_id: workspaceId, active_db_generation: current } of retained) {
+      if (current === null || current === 1) continue;
+      if (!Number.isSafeInteger(current) || current < 1) return { status: 'unreadable' };
+      const root = join(dataRoot, 'workspaces', workspaceId);
+      const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+      assertCanonicalDirectory(root);
+      assertCanonicalDirectory(dirname(scope.path));
+      let found = 0;
+      for (const name of await readdir(dirname(scope.path))) {
+        const generation = Number(/\.gen_([1-9][0-9]*)\.sqlite$/.exec(name)?.[1]);
+        if (!Number.isSafeInteger(generation) || generation >= current) continue;
+        const path = workspaceGenerationPath(root, workspaceId, generation);
+        if (basename(path) !== name) continue;
+        found++;
+        sources.push({ workspaceId, scope: { ...scope, path }, isGenerationPredecessor: true });
+      }
+      if (found !== current - 1) missingPredecessor = true;
+    }
+    for (const { workspaceId, scope, isGenerationPredecessor } of sources) {
       assertCanonicalDirectory(dirname(dirname(scope.path)));
       assertCanonicalDirectory(dirname(scope.path));
       assertCanonicalRegularFile(scope.path);
@@ -520,6 +544,8 @@ async function readCleanupHistory(
       try {
         if (reader.sqlite.prepare('PRAGMA foreign_key_check(control_product_entries)').get())
           return { status: 'unreadable' };
+        if (isGenerationPredecessor)
+          receipts.push(...readCommandRequestRecordsFromSqlite(reader.sqlite));
       } finally {
         reader.close();
       }
@@ -528,13 +554,14 @@ async function readCleanupHistory(
         const turnId = row.record.id as string;
         const threadId = row.record.threadId as string;
         if (!threads.has(threadId)) return { status: 'unreadable' };
-        const history = readPublishedTurnFileRecords(historyRoot, workspaceId, threadId, turnId);
-        if (!history) return { status: 'unreadable' };
+        const history = readNativeTurnHistory(scope, turnId);
+        if (!history || history.turn.threadId !== threadId) return { status: 'unreadable' };
+        verifyTurnFileInputs(dirname(dirname(scope.path)), history.turn);
         readNativeTurnEvents(scope, history.turn);
         turns.push({ owner: scope.owner, threadId, turnId });
       }
     }
-    return { status: 'readable', turns, receipts, nativeEvidence };
+    return { status: 'readable', turns, receipts, nativeEvidence, missingPredecessor };
   } catch {
     return { status: 'unreadable' };
   }
@@ -552,7 +579,7 @@ function openSelectedWorkspace(
     const root = join(dataRoot, 'workspaces', workspaceId);
     assertCanonicalDirectory(root);
     assertCanonicalDirectory(join(root, 'db'));
-    assertCanonicalRegularFile(join(root, 'db', 'workspace.sqlite'));
+    assertCanonicalRegularFile(workspaceDbPath(dataRoot, workspaceId));
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
     if (!readNativeProduct(scope, 'workspace', workspaceId)) return null;
   } catch {
@@ -590,80 +617,40 @@ function classifyCheckpoint(input: {
   if (!checkpoint) {
     return { decision: 'absent', reason: 'absent' };
   }
-  const shape = classifyShape(checkpoint);
-  if (shape) return shape;
-  const turn = classifyTurnAbsence(input.history.turns, input.checkpoint);
-  if (turn) return turn;
-  const leases = listLeasesForTurn(input.coreDb, checkpoint.turnId);
-  if (leases === 'unreadable') {
-    return { decision: 'refused', reason: 'unreadable-history' };
-  }
-  if (leases.some((lease) => lease.phase !== 'closed')) {
-    return { decision: 'refused', reason: 'live-lease' };
-  }
-  if (leases.length > 1) {
-    return { decision: 'refused', reason: 'multiple-leases' };
-  }
-  if (leases.some((lease) => !leaseMatches(lease, checkpoint))) {
-    return { decision: 'refused', reason: 'missing-provenance' };
-  }
-  if (input.history.nativeEvidence.has(checkpoint.turnId))
-    return { decision: 'refused', reason: 'runtime-evidence' };
-  const evidence = classifyExecutionEvidence({
+  const { history } = input;
+  const proof = classifyCheckpointExecution(
+    input.coreDb,
+    input.workspaceDb,
     checkpoint,
-    dataRoot: input.dataRoot,
-    lease: leases[0],
-    receipts: [...input.receipts, ...input.history.receipts],
-    workspaceDb: input.workspaceDb,
-  });
-  if (evidence) return evidence;
-  return classifyProof(input.coreDb, checkpoint, leases[0]);
-}
-
-function classifyShape(checkpoint: WorkerCheckpointRecord): Classification | null {
-  if (checkpoint.goalId !== null || checkpoint.taskId !== null) {
-    return { decision: 'refused', reason: 'goal-ownership' };
-  }
-  if (!isTerminalWorkerTurnStage(checkpoint.stage)) {
-    return { decision: 'refused', reason: 'nonterminal-checkpoint' };
-  }
-  if (checkpoint.stage !== 'failed' || checkpoint.stopReason !== 'error') {
-    return { decision: 'refused', reason: 'missing-provenance' };
-  }
-  if (checkpoint.workerSessionId !== null) {
-    return { decision: 'refused', reason: 'non-null-session' };
-  }
-  if (checkpoint.iteration !== 0) {
-    return { decision: 'refused', reason: 'missing-provenance' };
-  }
-  const diagnostics = classifyDiagnostics(checkpoint.diagnosticsSummary);
-  if (diagnostics === 'unreadable') {
-    return { decision: 'refused', reason: 'unreadable-history' };
-  }
-  if (checkpoint.contextDigest !== null || diagnostics === 'evidence') {
-    return { decision: 'refused', reason: 'runtime-evidence' };
-  }
-  return null;
+    () => [...input.receipts, ...history.receipts],
+    {
+      turnConflict: classifyTurnAbsence(history.turns, checkpoint),
+      readNativeEvidence: (turnId) => history.nativeEvidence.has(turnId),
+    }
+  );
+  return proof.decision === 'removable' && input.history.missingPredecessor
+    ? unprovedPredecessor
+    : proof;
 }
 
 function classifyTurnAbsence(
   turns: readonly CleanupTurnIdentity[],
   identity: CancelledAdmissionCheckpointIdentity
-): Classification | null {
+): string | undefined {
   const verdict = turnFileVerdict(
     turns.filter((hit) => hit.turnId === identity.turnId),
     identity
   );
   if (verdict === 'unreadable') {
-    return { decision: 'refused', reason: 'unreadable-history' };
+    return 'unreadable-history';
   }
   if (verdict === 'mismatched') {
-    return { decision: 'refused', reason: 'mismatched-turn-lineage' };
+    return 'mismatched-turn-lineage';
   }
   if (verdict === 'present') {
-    return { decision: 'refused', reason: 'missing-provenance' };
+    return 'missing-provenance';
   }
-  return null;
+  return undefined;
 }
 
 function turnFileVerdict(
@@ -680,163 +667,6 @@ function turnFileVerdict(
     : 'mismatched';
 }
 
-function classifyExecutionEvidence(input: {
-  readonly checkpoint: WorkerCheckpointRecord;
-  readonly dataRoot: string;
-  readonly lease: SchedulerExecutionAttemptRecord | undefined;
-  readonly receipts: ReadableReceipts;
-  readonly workspaceDb: WorkspaceDb;
-}): Classification | null {
-  const { checkpoint, dataRoot, lease, receipts, workspaceDb } = input;
-  try {
-    const runtime = workspaceDb.sqlite
-      .prepare(
-        `SELECT 1 AS found FROM runtime_evidence WHERE turn_id = ?
-         UNION ALL SELECT 1 FROM evidence_bundles WHERE turn_id = ?
-         LIMIT 1`
-      )
-      .get(checkpoint.turnId, checkpoint.turnId) as { found: number } | undefined;
-    const snapshots = listExportableAgentEnvironmentPackageSnapshots(
-      workspaceDb,
-      checkpoint.workspaceId
-    );
-    const packageHit = snapshots.some(
-      (snapshot) =>
-        snapshot.turnId === checkpoint.turnId ||
-        (lease !== undefined && snapshot.agentSessionId === lease.agentSessionId)
-    );
-    const sessions = readPublishedAgentSessionIds(dataRoot, checkpoint.workspaceId);
-    if (sessions.status === 'unreadable') {
-      return { decision: 'refused', reason: 'unreadable-history' };
-    }
-    const sessionHit =
-      lease !== undefined &&
-      lease.agentSessionId !== null &&
-      sessions.sessionIds.includes(lease.agentSessionId);
-    if (runtime || packageHit || sessionHit) {
-      return { decision: 'refused', reason: 'runtime-evidence' };
-    }
-  } catch {
-    return { decision: 'refused', reason: 'unreadable-history' };
-  }
-
-  const receiptHit = receipts.some((record) => {
-    const responseId = 'id' in record.response ? record.response.id : null;
-    return record.requestId === checkpoint.requestId || responseId === checkpoint.turnId;
-  });
-  if (receiptHit) {
-    return { decision: 'refused', reason: 'missing-provenance' };
-  }
-  return null;
-}
-
-/** Requires a complete cancelled entry or an exact closed no-effect attempt; absence never substitutes for execution proof. */
-function classifyProof(
-  coreDb: CoreDb,
-  checkpoint: WorkerCheckpointRecord,
-  attempt: SchedulerExecutionAttemptRecord | undefined
-): Classification {
-  const admissions = listAdmissions(coreDb, checkpoint);
-  if (admissions === 'unreadable') return { decision: 'refused', reason: 'unreadable-history' };
-  const admission = admissions.length === 1 ? admissions[0] : undefined;
-  if (
-    !admission ||
-    admission.requestId !== checkpoint.requestId ||
-    admission.workspaceId !== checkpoint.workspaceId ||
-    admission.threadId !== checkpoint.threadId ||
-    admission.turnId !== checkpoint.turnId
-  )
-    return { decision: 'refused', reason: 'missing-provenance' };
-  if (!attempt)
-    return admission.status === 'cancelled'
-      ? { decision: 'removable', reason: 'cancelled-admission' }
-      : { decision: 'refused', reason: 'missing-provenance' };
-  if (
-    attempt.queueEntryId !== admission.queueEntryId ||
-    attempt.phase !== 'closed' ||
-    attempt.disposition !== 'not_accepted' ||
-    attempt.operationId !== null ||
-    attempt.terminalCause !== 'turn-start-failed'
-  )
-    return { decision: 'refused', reason: 'missing-provenance' };
-  return { decision: 'removable', reason: 'turn-start-failed' };
-}
-
-function listLeasesForTurn(
-  coreDb: CoreDb,
-  turnId: string
-): readonly SchedulerExecutionAttemptRecord[] | 'unreadable' {
-  try {
-    const rows = coreDb.sqlite
-      .prepare(
-        `SELECT DISTINCT workspace_id AS workspaceId, thread_id AS threadId
-         FROM scheduler_execution_attempts WHERE turn_id = ?`
-      )
-      .all(turnId) as { readonly threadId: string; readonly workspaceId: string }[];
-    const leases: SchedulerExecutionAttemptRecord[] = [];
-    for (const row of rows) {
-      leases.push(
-        ...listSchedulerExecutionAttemptsForTurn(coreDb, {
-          threadId: row.threadId,
-          turnId,
-          workspaceId: row.workspaceId,
-        })
-      );
-    }
-    return leases;
-  } catch {
-    return 'unreadable';
-  }
-}
-
-function leaseMatches(
-  lease: SchedulerExecutionAttemptRecord,
-  checkpoint: WorkerCheckpointRecord
-): boolean {
-  return (
-    lease.workspaceId === checkpoint.workspaceId &&
-    lease.threadId === checkpoint.threadId &&
-    lease.turnId === checkpoint.turnId
-  );
-}
-
-function listAdmissions(
-  coreDb: CoreDb,
-  checkpoint: WorkerCheckpointRecord
-):
-  | readonly {
-      readonly queueEntryId: string;
-      readonly requestId: string | null;
-      readonly status: string;
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly workspaceId: string;
-    }[]
-  | 'unreadable' {
-  try {
-    return coreDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion, queue_entry_id AS queueEntryId, request_id AS requestId, status,
-                workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId
-         FROM scheduler_admission_entries
-         WHERE turn_id = ? OR request_id = ?
-         ORDER BY queue_entry_id ASC`
-      )
-      .all(checkpoint.turnId, checkpoint.requestId)
-      .map((row) => readRetainedV1(row, () => row)) as {
-      readonly queueEntryId: string;
-      readonly requestId: string | null;
-      readonly status: string;
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly workspaceId: string;
-    }[];
-  } catch {
-    return 'unreadable';
-  }
-}
-
-/** Resolves exact selected ownership through the existing read-only native metadata owner. */
 function readWorkspaceThreadOwner(
   dataRoot: string,
   identity: CancelledAdmissionCheckpointIdentity
@@ -856,36 +686,6 @@ function readWorkspaceThreadOwner(
   } catch {
     return 'unreadable-history';
   }
-}
-
-function classifyDiagnostics(
-  diagnosticsSummary: string | null
-): 'none' | 'evidence' | 'unreadable' {
-  if (diagnosticsSummary === null || diagnosticsSummary.trim() === '') return 'none';
-  const looksStructured =
-    diagnosticsSummary.trim().startsWith('{') || diagnosticsSummary.trim().startsWith('[');
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(diagnosticsSummary);
-  } catch {
-    return looksStructured ? 'unreadable' : 'none';
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return 'unreadable';
-  }
-  const record = parsed as Record<string, unknown>;
-  if ('itemIds' in record && !Array.isArray(record.itemIds)) return 'unreadable';
-  if ('artifactIds' in record && !Array.isArray(record.artifactIds)) return 'unreadable';
-  if ('contextAssembly' in record) return 'evidence';
-  const itemIds = record.itemIds;
-  const artifactIds = record.artifactIds;
-  if (
-    (Array.isArray(itemIds) && itemIds.length > 0) ||
-    (Array.isArray(artifactIds) && artifactIds.length > 0)
-  ) {
-    return 'evidence';
-  }
-  return 'none';
 }
 
 function checkpointKey(identity: CancelledAdmissionCheckpointIdentity): string {

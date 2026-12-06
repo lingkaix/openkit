@@ -469,5 +469,17 @@
       "fixtureSources": "C/storage/fresh-baseline.test.ts; C/storage/migrate.test.ts; C/storage/db.test.ts",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
     }
+  ],
+  "workspaceRepositorySupply": [
+    {
+      "family": "Workspace repository supply",
+      "predecessorLocation": "App API `workspace.repository-supply` and optional `workspace.read.repositorySupply`; `W/config/data-sources.jsonc`; existing remote Git Workspace root ID",
+      "predecessorOwner": "docs/core/agent-supply.md#workspace-repository-supply",
+      "class": "release-coupled wire; canonical source catalog and pinned root lineage",
+      "versionMarkerOrIdentity": "existing schemaVersion 1, `extensions[\"openkit.workspace-repository\"] = 1`, bound root ID `workspace-repository-<catalog entry digest hex>`",
+      "readerBoundary": "The Workspace configuration owner saves the existing catalog. Dispatch joins the exact captured root and commit to its current marked entry before Worker materialization. No new record, migration, or secondary authority.",
+      "fixtureSources": "C/workspace/repository-supply.test.ts; C/runtime/turn-workspace-context.test.ts",
+      "gapOrLimit": "Existing authored manifest references retain precedence."
+    }
   ]
 }
