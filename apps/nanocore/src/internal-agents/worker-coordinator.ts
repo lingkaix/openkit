@@ -1,3 +1,5 @@
+import { formatReferenceUri, type RetrievalTraceReference } from '@openkit/protocol';
+
 import {
   createStructuredWorkerDelegationRequest,
   createWorkerDelegationDraft,
@@ -70,6 +72,10 @@ export interface WorkerCoordinatorInput {
   readonly workspaceSummary: WorkerCoordinatorWorkspaceSummary;
   /** Source context references prepared before worker delegation. */
   readonly contextRefs?: readonly DelegationContextRef[];
+  /** Authorized Knowledge selection prepared by the owning workflow boundary, or null when none was selected. */
+  readonly knowledgeSelectionInput?: {
+    readonly retrievalTraceRef: RetrievalTraceReference;
+  } | null;
   /** Authorized request facts that Coordinator must compose with objective and context refs. */
   readonly workerRequestDetails?: Omit<
     StructuredWorkerDelegationRequestInput,
@@ -116,10 +122,21 @@ export function createWorkerCoordinatorDecision(
     return blockedDecision('No ready worker candidate is available.');
   }
 
+  const additionalContextRefs = [
+    ...(input.knowledgeSelectionInput
+      ? [
+          {
+            kind: 'knowledge' as const,
+            id: formatReferenceUri(input.knowledgeSelectionInput.retrievalTraceRef),
+          },
+        ]
+      : []),
+    ...(input.contextRefs ?? []),
+  ];
   const contextRefs = [
     { kind: 'workspace' as const, id: input.workspaceSummary.workspaceId },
     { kind: 'thread' as const, id: input.threadState.threadId },
-    ...(input.contextRefs ?? []),
+    ...additionalContextRefs,
   ];
   const workerRequestDetails = input.workerRequestDetails ?? {
     acceptanceCriteria: [
@@ -169,7 +186,7 @@ export function createWorkerCoordinatorDecision(
       workspaceId: input.workspaceSummary.workspaceId,
       threadId: input.threadState.threadId,
       target: selected,
-      ...(input.contextRefs ? { contextRefs: input.contextRefs } : {}),
+      ...(additionalContextRefs.length > 0 ? { contextRefs: additionalContextRefs } : {}),
     }),
     workerRequest: createStructuredWorkerDelegationRequest({
       ...workerRequestDetails,
