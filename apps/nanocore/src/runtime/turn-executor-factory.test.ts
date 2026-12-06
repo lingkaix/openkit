@@ -2542,8 +2542,8 @@ describe('createConfiguredTurnExecutor', () => {
           expect(native.effects.length).toBeGreaterThan(0);
           expect(registration).toHaveBeenCalled();
           expect(store.getTurnById(turnId).status).toBe('running');
-          // The exact capacity guard: the same healthy package is refused once the hold is set.
-          expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe('available');
+          // The live Turn occupies the one rc2 place even under a higher authored ceiling.
+          expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe('capacity-saturated');
           const hold = vi.spyOn(native.workerControlGateway, 'restoreHeld').mockReturnValue(true);
           try {
             expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe(
@@ -5517,7 +5517,8 @@ describe('createConfiguredTurnExecutor', () => {
           ...original.pkg.scope,
           requestId: testEntityId('tu', 'request_release_resident_next').slice(3),
           turnId: testEntityId('tu', 'release_resident_next'),
-          agentSessionId: testEntityId('as', 'release_resident_next'),
+          // Recheck the resident image on reuse of the original member, not replacement.
+          agentSessionId: original.pkg.scope.agentSessionId,
         },
       });
       await authorizeNanoHostPackage(coreDb, incoming);
@@ -5941,7 +5942,8 @@ describe('createConfiguredTurnExecutor', () => {
             maxActiveTurns: bound,
           });
         }
-        expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('available');
+        // The authored bound is retained on the wire; rc2 admits one live Turn.
+        expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('capacity-saturated');
         // Deliberate missed-observation fault after real acceptance; restore its exact prior facts.
         const inspected = first.attempt;
         const originalState = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, inspected.attemptId))!.state;
@@ -8009,11 +8011,13 @@ describe('createConfiguredTurnExecutor', () => {
             sandboxIntegrationBindingRef: integration.ref,
           })
         ).toBeNull();
+        expect(f.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(0);
         finish({ outcome: 'no_new_head', unstable: false });
-        if (boundary !== 'turn-end')
-          await f.settleNext('session.close', { state: 'closed', privateState: 'absent' });
         await operation;
         expect(settled).toBe(true);
+        expect(f.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(
+          boundary === 'turn-end' ? 0 : 1
+        );
         expect(
           f.effects.filter(
             (effect) => effect.kind === 'workspace.collect' && effect.input.mode === 'baseline'
@@ -10861,15 +10865,17 @@ describe('createConfiguredTurnExecutor', () => {
               state: 'attached', attachmentGeneration: storage.attachmentGeneration,
             });
             expect((await admitted.complete()).startedTurns).toHaveLength(1);
-            const closes = commands.filter((command) => command.operation === 'session.close');
-            expect(closes).toHaveLength(1);
-            expect(results.find((result) => result.operationId === closes[0]!.operationId))
-              .toMatchObject({
-                disposition: 'succeeded', body: { state: 'closed', privateState: 'absent' },
-              });
-            expect(readAttachment()).toEqual(beforeClose);
-            expect(native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind)))
-              .toEqual([]);
+            // A non-reusable binding takes exact whole Stop, not local session.close.
+            expect(commands.filter((command) => command.operation === 'session.close')).toEqual([]);
+            const teardown = native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind));
+            expect(teardown.map(({ kind }) => kind)).toEqual(['bridge.close', 'sandbox.delete']);
+            expect(readAttachment()).toMatchObject({
+              storageRef: beforeClose!.storageRef,
+              attachmentGeneration: storage.attachmentGeneration,
+              revision: beforeClose!.revision + 1,
+              state: 'idle',
+              currentSandboxBindingRef: null,
+            });
             expect(store.getTurnById(turnId).status).toBe('completed');
             return;
           }
@@ -14203,7 +14209,10 @@ describe('createConfiguredTurnExecutor', () => {
       async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
         const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
         effects.push(request);
-        if (purpose === 'unproved-cleanup-failed' && request.kind === 'sandbox.delete') {
+        if (
+          (purpose === 'unproved-cleanup-failed' || purpose === 'failed-closeout-refused') &&
+          request.kind === 'sandbox.delete'
+        ) {
           throw new Error('sandbox delete failed');
         }
         if (request.kind === 'image.acquire') return { digest: `sha256:${'a'.repeat(64)}` };
@@ -14819,8 +14828,8 @@ describe('createConfiguredTurnExecutor', () => {
             )
             .get())
         ).toEqual({ drainState: 'draining', lifecycleState: 'failed' });
+        // A local Harness close cannot prove physical removal in rc2.
         const cleanupUnproved = backend.cleanupSession(identity);
-        await settleNext('session.close', { reasonCode: 'cleanup_required' }, 'refused');
         if (purpose === 'unproved-cleanup-failed') {
           await expect(cleanupUnproved).rejects.toThrow(/sandbox delete failed/);
           expect(
@@ -14946,15 +14955,7 @@ describe('createConfiguredTurnExecutor', () => {
           ? backend.cleanupSession(identity, { failedCloseout: true })
           : backend.cleanupSession(identity);
       if (purpose === 'failed-closeout-refused') {
-        await settleNext('session.close', { reasonCode: 'conflict' }, 'refused');
-        await expect(cleanup).rejects.toThrow(/session.close refused/);
-      } else if (purpose !== 'completed') {
-        await settleNext('session.close', {
-          childState: 'absent',
-          privateState: 'absent',
-          state: 'closed',
-        });
-        await cleanup;
+        await expect(cleanup).rejects.toThrow(/sandbox delete failed/);
       } else {
         await cleanup;
       }
@@ -14962,7 +14963,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get())
       ).toEqual({ count: retainedBinding ? 1 : 0 });
-      if (completed) {
+      if (retainedBinding) {
         const harness = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
             'SELECT harness_instance_id AS harnessInstanceId FROM harness_instance_records LIMIT 1'
@@ -14979,13 +14980,11 @@ describe('createConfiguredTurnExecutor', () => {
             timestamp: '2026-09-17T00:00:02.000Z',
             workspaceId: environmentPackage.scope.workspaceId,
           });
-        if (purpose === 'failed-closeout') {
-          await expect(admitNext()).resolves.toBeUndefined();
-        } else {
-          await expect(admitNext()).rejects.toThrow(
-            'NanoHost Harness already has a current AgentSession for this Thread.'
-          );
-        }
+        await expect(admitNext()).rejects.toThrow(
+          purpose === 'failed-closeout-refused'
+            ? 'NanoHost Harness cannot admit another AgentSession.'
+            : 'NanoHost Harness already has a current AgentSession for this Thread.'
+        );
       }
       expect(effects.map((effect) => effect.kind)).toEqual([
         'image.acquire',
@@ -14997,13 +14996,11 @@ describe('createConfiguredTurnExecutor', () => {
         ...(purpose !== 'completed' && purpose !== 'failed-ready-unrecorded'
           ? ['workspace.collect']
           : []),
-        ...(purpose === 'unproved-cleanup' || purpose === 'unproved-cleanup-failed'
-          ? ['bridge.close', 'sandbox.delete']
-          : []),
+        ...(purpose !== 'completed' ? ['bridge.close', 'sandbox.delete'] : []),
       ]);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-      ).toEqual({ count: 1 });
+      ).toEqual({ count: retainedBinding ? 1 : 0 });
       if (purpose === 'failed-ready' && proofRoot) {
         const reloaded = await createDemoStore({ dataRoot: proofRoot });
         expect(

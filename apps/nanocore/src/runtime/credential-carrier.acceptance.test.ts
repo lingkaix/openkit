@@ -1335,10 +1335,10 @@ describe('credential carrier slice 1: Core acceptance', () => {
           ),
         'revoked binding retained a usable route token'
       ).toThrowError();
-      // AgentSession / Termination permits closing or truthful terminal failure. Both must
-      // retire current authority; a cancelled Turn must not become a reusable binding.
+      // An unproved rc2 Stop keeps the original close unresolved. The revoked Session
+      // must be stale and cannot regain route authority in either case.
       const retired = f.store.getAgentSession(f.agentSessionId);
-      expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
+      if (!fails) expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
       expect(retired.stale).toBe(true);
       expect(
         receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)

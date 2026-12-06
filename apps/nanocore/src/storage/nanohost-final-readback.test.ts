@@ -3208,13 +3208,13 @@ describe('K8b accepted-final readback', () => {
     ] as const) {
       setPlacement(epoch, deployment);
       expect(readback()).toEqual({ state: 'held', reason: 'conflict' });
-      // Selection: Boot inspection holds before closeout.
+      // Selection refuses the contradictory Native record before it yields a recovery candidate.
       await expect(runNanoHostAttemptRecoveryMaintenance(coreDb, recovery)).rejects.toThrow(
-        'Native attempt recovery failed.'
+        'NanoHost recovery owner is unavailable.'
       );
       expect(closeout).not.toHaveBeenCalled();
-      // Handoff: the guarded closeout read holds the original commitment.
-      await expect(cold.runtime.reconcileAcceptedFinalStatus(session(), original)).rejects.toThrow(
+      // Handoff rechecks current storage even with the original valid placement in hand.
+      await expect(cold.runtime.reconcileAcceptedFinalStatus(placed, original)).rejects.toThrow(
         'Restart closeout final proof changed after recovery inspection.'
       );
       setPlacement(placed.originPhysicalEpoch, placed.deploymentId);

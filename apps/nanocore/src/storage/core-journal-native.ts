@@ -1603,7 +1603,8 @@ export function inspectAcceptedNanoHostFinalInDb(
     // One deferred Native read transaction pins every Native record and receipt of this readback.
     return sqlite.inTransaction ? inspect() : sqlite.transaction(inspect).deferred();
   } catch (error) {
-    if (error instanceof WorkerFinalStatusRefusal) return held('conflict');
+    if (error instanceof WorkerFinalStatusRefusal || error instanceof BackendSessionRefusal)
+      return held('conflict');
     return held('unknown');
   }
 }

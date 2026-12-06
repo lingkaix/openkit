@@ -3880,9 +3880,6 @@ describe('C-a independent sealed generations', () => {
 
   it('retains MOVE admission closure after the active capture pin commits but its acknowledgement is lost', async () => {
     const f = await fixture();
-    // The exact commit observer is installed when the owning native Worker opens.
-    await shutdownControlStoreWorkerClient();
-    await reopenAdmittedTestNanoHost(f.coreDb);
     const input = { ...f.input(), purpose: 'move' as const };
     let calls = 0;
     const client = getControlStoreWorkerClient();

@@ -4032,7 +4032,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         // Keep capture and routing evidence if the original cannot take the exact whole Stop.
         retainUnrecordedProof = true;
         recheckSoleParticipant = () =>
-          this.requireRc2SoleParticipantStop(member, resident.sandboxBindingRef);
+          this.requireRc2SoleParticipantStop(
+            member,
+            resident.sandboxBindingRef,
+            !session.turnStarted
+          );
         recheckSoleParticipant();
         await drainNanoHostSandboxAdmission(this.harnessWriter(), {
           sandboxBindingRef: resident.sandboxBindingRef,
@@ -4936,8 +4940,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** A member-specific request cannot cause the whole Stop to close a sibling. */
-  private requireRc2SoleParticipantStop(agentSessionId: string, sandboxBindingRef: string): void {
+  private requireRc2SoleParticipantStop(
+    agentSessionId: string,
+    sandboxBindingRef: string,
+    allowBeforeLaunch = false
+  ): void {
     const retained = this.retainedSandboxAgentSessions(sandboxBindingRef);
+    // The live Create owner can stop its own incarnation before any member opens.
+    // Empty residency is not a receipt; the caller still needs exact whole Stop proof.
+    if (allowBeforeLaunch && retained.length === 0) return;
     if (retained.length !== 1 || retained[0] !== agentSessionId)
       throw new OperationError(
         'cleanup_unresolved',

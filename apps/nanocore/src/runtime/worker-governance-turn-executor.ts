@@ -3683,6 +3683,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       })
     );
     for (const [planId, binding] of bindingRevocations) {
+      // A joined Turn may already have consumed the whole Stop for this exact placement.
+      // Absent residency alone is not proof and does not let another command replace the Stop.
+      const provedRemoval = requireNanoHostObservation(
+        coreDb,
+        (sqlite) => {
+          const placement = getWorkerBackendSession({ sqlite }, binding.attemptId);
+          if (!placement) return false;
+          const resident = sqlite
+            .prepare(
+              'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
+            )
+            .get(placement.sandboxBindingRef, placement.originPhysicalEpoch);
+          return !resident && this.hasConsumedGrantRemovalDelete(coreDb, placement);
+        },
+        this.readNanoHostEnvironment
+      );
+      if (provedRemoval) continue;
       if (!this.executionBackend.revokeCredentialBinding)
         throw new Error('Placement credential revocation is unavailable.');
       const result = await this.executionBackend.revokeCredentialBinding({

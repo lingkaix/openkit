@@ -1024,8 +1024,9 @@ describe('Worker environment App composition', () => {
       } finally {
         policyDb.sqlite.close();
       }
+      // The exact whole Stop detaches the old binding before successor admission.
       expect(successorAdmission?.workerStorageChoice).toMatchObject({
-        expectedRevision: attached.revision,
+        expectedRevision: attached.revision + 1,
         kind: 'selected',
         storageRef: attached.storageRef,
       });
