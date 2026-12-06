@@ -807,6 +807,8 @@ export function closeSchedulerExecutionAttemptWithoutEffects(
     readonly cause: string;
     readonly requeue?: boolean;
     readonly now?: () => string;
+    /** Stop predicates inside this write. A miss writes nothing and returns the current row. */
+    readonly matchOpenUnsubmitted?: { readonly agentSessionId: string | null };
   }
 ): SchedulerExecutionAttemptRecord {
   return coreDb.sqlite
@@ -816,6 +818,29 @@ export function closeSchedulerExecutionAttemptWithoutEffects(
         throw new ExecutionAttemptRefusal(
           'Attempt closure requires definite whole-attempt no-effect proof.'
         );
+      if (input.matchOpenUnsubmitted) {
+        const expectedSession = input.matchOpenUnsubmitted.agentSessionId;
+        if (
+          attempt.phase !== 'open' ||
+          attempt.operationId !== null ||
+          attempt.agentSessionId !== expectedSession
+        )
+          return attempt;
+        if (attempt.disposition === 'accepted')
+          throw new ExecutionAttemptRefusal('Accepted effects require the proved release fence.');
+        const closed = coreDb.sqlite
+          .prepare(
+            `UPDATE scheduler_execution_attempts SET phase = 'closed', disposition = 'not_accepted', terminal_cause = COALESCE(terminal_cause, ?)
+             WHERE attempt_id = ? AND phase = 'open' AND operation_id IS NULL AND agent_session_id IS ?`
+          )
+          .run(input.cause, attempt.attemptId, expectedSession);
+        if (closed.changes !== 1)
+          return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+        const timestamp = input.now?.() ?? new Date().toISOString();
+        revokeRunBoundAccessTokensInDb(coreDb, input.attemptId);
+        recordLifecycle(coreDb, attempt, { kind: 'release', timestamp, closed: true });
+        return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+      }
       if (attempt.phase === 'closed') return attempt;
       if (attempt.disposition === 'accepted')
         throw new ExecutionAttemptRefusal('Accepted effects require the proved release fence.');

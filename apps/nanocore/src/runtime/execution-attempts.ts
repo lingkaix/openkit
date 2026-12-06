@@ -159,6 +159,14 @@ export async function markSchedulerExecutionAttemptClosing(
   );
 }
 
+/** Stop close on this connection. Its predicates are inside the immediate write. */
+export function closeUnsubmittedStopAttempt(
+  db: CoreDb,
+  input: Parameters<typeof records.closeSchedulerExecutionAttemptWithoutEffects>[1]
+) {
+  return records.closeSchedulerExecutionAttemptWithoutEffects(db, input);
+}
+
 /** Commits the original close-without-effects tuple before its dependent effect or handoff. */
 export async function closeSchedulerExecutionAttemptWithoutEffects(
   db: CoreDb,

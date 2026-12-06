@@ -21,10 +21,9 @@ import {
   reconcileInterruptedConversationWorkerClaim,
 } from './runtime/conversation-worker-claim.js';
 import {
-  closeSchedulerExecutionAttemptWithoutEffects,
+  closeUnsubmittedStopAttempt,
   listSchedulerExecutionAttemptsForTurn,
   markSchedulerAttemptForTerminalTurn,
-  markSchedulerExecutionAttemptClosing,
 } from './runtime/execution-attempts.js';
 import {
   commandInputHash,
@@ -39,7 +38,10 @@ import {
 } from './runtime/product-turn-start.js';
 import type { TurnCommandRuntimeContext, TurnExecutor } from './runtime/types.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
-import { listSchedulerAdmissionEntriesForWorkspace } from './scheduler-records.js';
+import {
+  listSchedulerAdmissionEntriesForWorkspace,
+  SchedulerAdmissionTransitionError,
+} from './scheduler-records.js';
 import { admitCoreScheduler } from './storage/control-store-admission.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { projectProductTurn } from './turn-error-presentation.js';
@@ -49,6 +51,90 @@ type TurnReadModel = z.infer<typeof TurnSchema>;
 
 // Core database identity scopes process-local execution ownership to this App.
 const activeTurnCloseouts = new WeakMap<CoreDb, Map<string, Promise<void>>>();
+
+/** Reads scheduler admission and attempt facts once for Stop/Cancel routing. */
+export function readInterruptSchedulerState(
+  coreDb: CoreDb,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+) {
+  return coreDb.sqlite
+    .transaction(() => {
+      const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId,
+        statuses: ['queued', 'denied', 'admitted'],
+      }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+      const allAdmissions = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId,
+        statuses: ['queued', 'denied', 'admitted', 'cancelled', 'expired'],
+      }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+      const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
+        workspaceId,
+        threadId,
+        turnId,
+      });
+      const attempt = attempts.find((candidate) => candidate.phase !== 'closed');
+      const admission = entries.length === 1 ? entries[0]! : undefined;
+      return {
+        entries,
+        allAdmissions,
+        attempt,
+        attemptCount: attempts.length,
+        admission,
+      };
+    })
+    .deferred();
+}
+
+/** Bounds a Stop whose conditional close or cancel keeps losing to a fresh snapshot. */
+const INTERRUPT_STOP_PASSES = 8;
+
+type InterruptCommand = NonNullable<Parameters<typeof terminalizeGovernedWorkerTurn>[0]['command']>;
+
+/** Cancels a queued admission that landed while interruptTurn ran. The cancel's status check is the predicate. */
+async function cancelAdmissionRequeuedDuringInterrupt(input: {
+  readonly command: InterruptCommand;
+  readonly coreDb: CoreDb;
+  readonly store: FsStore;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly workspaceId: string;
+}): Promise<boolean> {
+  const { command, coreDb, store, threadId, turnId, workspaceId } = input;
+  const snapshot = readInterruptSchedulerState(coreDb, workspaceId, threadId, turnId);
+  const admission = snapshot.admission;
+  if (
+    snapshot.attempt ||
+    !admission ||
+    (admission.status !== 'queued' && admission.status !== 'denied')
+  )
+    return false;
+  try {
+    await admitCoreScheduler(coreDb, {
+      mode: 'cancel',
+      queueEntryId: admission.queueEntryId,
+      workspaceId,
+    });
+  } catch (error) {
+    if (error instanceof SchedulerAdmissionTransitionError) return false;
+    throw error;
+  }
+  if (!isSealedTurnTerminal(store.getTurn(workspaceId, threadId, turnId).status)) {
+    await terminalizeGovernedWorkerTurn({
+      store,
+      turnId,
+      agentSessionId: null,
+      requestId: admission.requestId,
+      completedAt: new Date().toISOString(),
+      outcome: 'cancelled',
+      command,
+      errorCode: 'turn_cancelled',
+      message: 'Queued Turn was cancelled before preparation.',
+    });
+  }
+  return true;
+}
 
 /**
  * Projects one durable Turn onto the ordinary product-safe response shape.
@@ -340,10 +426,8 @@ export async function interruptProductTurn(input: {
       }
 
       if (coreDb) {
-        const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-          workspaceId,
-          statuses: ['queued', 'denied', 'admitted'],
-        }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+        const initial = readInterruptSchedulerState(coreDb, workspaceId, threadId, turnId);
+        const entries = initial.entries;
         if (
           entries.length === 0 &&
           currentTurn.status === 'pending' &&
@@ -352,10 +436,7 @@ export async function interruptProductTurn(input: {
           currentTurn.triggerSource?.kind === 'handoff'
         ) {
           const claimRequestId = store.readConversationWorkerClaimRequest(currentTurn);
-          const allAdmissions = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-            workspaceId,
-            statuses: ['queued', 'denied', 'admitted', 'cancelled', 'expired'],
-          }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+          const allAdmissions = initial.allAdmissions;
           if (
             claimRequestId &&
             allAdmissions.length === 0 &&
@@ -366,8 +447,7 @@ export async function interruptProductTurn(input: {
               threadId,
               claimRequestId
             ) === turnId &&
-            listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId, threadId, turnId })
-              .length === 0
+            initial.attemptCount === 0
           ) {
             try {
               const completedAt = new Date().toISOString();
@@ -427,64 +507,89 @@ export async function interruptProductTurn(input: {
             }
           }
         }
-        if (entries.length !== 1)
+        let handToExecutor = false;
+        for (let pass = 0; pass < INTERRUPT_STOP_PASSES; pass += 1) {
+          const snapshot =
+            pass === 0
+              ? initial
+              : readInterruptSchedulerState(coreDb, workspaceId, threadId, turnId);
+          if (snapshot.entries.length !== 1)
+            throw new TurnStartValidationError(
+              'recovery_required',
+              'Turn cancellation has no exact admission owner.',
+              409
+            );
+          const admission = snapshot.entries[0]!;
+          const attempt = snapshot.attempt;
+          if (!attempt && (admission.status === 'queued' || admission.status === 'denied')) {
+            try {
+              await admitCoreScheduler(coreDb, {
+                mode: 'cancel',
+                queueEntryId: admission.queueEntryId,
+                workspaceId,
+              });
+            } catch (error) {
+              if (error instanceof SchedulerAdmissionTransitionError) continue;
+              throw error;
+            }
+            await terminalizeGovernedWorkerTurn({
+              store,
+              turnId,
+              agentSessionId: null,
+              requestId: admission.requestId,
+              completedAt: new Date().toISOString(),
+              outcome: 'cancelled',
+              command,
+              errorCode: 'turn_cancelled',
+              message: 'Queued Turn was cancelled before preparation.',
+            });
+            return acceptedTurn();
+          }
+          if (attempt?.phase === 'open' && attempt.operationId === null) {
+            const closed = closeUnsubmittedStopAttempt(coreDb, {
+              attemptId: attempt.attemptId,
+              noOutstandingEffects: true,
+              cause: 'turn-cancelled',
+              matchOpenUnsubmitted: { agentSessionId: attempt.agentSessionId },
+            });
+            if (
+              closed.phase === 'closed' &&
+              closed.operationId === null &&
+              closed.terminalCause === 'turn-cancelled' &&
+              closed.agentSessionId === attempt.agentSessionId
+            ) {
+              await terminalizeGovernedWorkerTurn({
+                store,
+                turnId,
+                agentSessionId: closed.agentSessionId,
+                requestId: admission.requestId,
+                completedAt: new Date().toISOString(),
+                outcome: 'cancelled',
+                command,
+                errorCode: 'turn_cancelled',
+                message: 'Turn was cancelled before any backend effect.',
+              });
+              return acceptedTurn();
+            }
+            if (closed.operationId !== null) {
+              handToExecutor = true;
+              break;
+            }
+            continue;
+          }
+          if (attempt?.phase === 'closing')
+            throw new TurnStartValidationError(
+              'recovery_required',
+              'Original cancellation or cleanup is still unresolved.',
+              409
+            );
+          handToExecutor = true;
+          break;
+        }
+        if (!handToExecutor)
           throw new TurnStartValidationError(
             'recovery_required',
-            'Turn cancellation has no exact admission owner.',
-            409
-          );
-        const admission = entries[0]!;
-        const attempt = listSchedulerExecutionAttemptsForTurn(coreDb, {
-          workspaceId,
-          threadId,
-          turnId,
-        }).find((candidate) => candidate.phase !== 'closed');
-        if (!attempt && (admission.status === 'queued' || admission.status === 'denied')) {
-          await admitCoreScheduler(coreDb, {
-            mode: 'cancel',
-            queueEntryId: admission.queueEntryId,
-            workspaceId,
-          });
-          await terminalizeGovernedWorkerTurn({
-            store,
-            turnId,
-            agentSessionId: null,
-            requestId: admission.requestId,
-            completedAt: new Date().toISOString(),
-            outcome: 'cancelled',
-            command,
-            errorCode: 'turn_cancelled',
-            message: 'Queued Turn was cancelled before preparation.',
-          });
-          return acceptedTurn();
-        }
-        if (attempt?.phase === 'open' && attempt.operationId === null) {
-          await markSchedulerExecutionAttemptClosing(coreDb, {
-            attemptId: attempt.attemptId,
-            cause: 'turn-cancelled',
-          });
-          await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-            attemptId: attempt.attemptId,
-            noOutstandingEffects: true,
-            cause: 'turn-cancelled',
-          });
-          await terminalizeGovernedWorkerTurn({
-            store,
-            turnId,
-            agentSessionId: attempt.agentSessionId,
-            requestId: admission.requestId,
-            completedAt: new Date().toISOString(),
-            outcome: 'cancelled',
-            command,
-            errorCode: 'turn_cancelled',
-            message: 'Turn was cancelled before any backend effect.',
-          });
-          return acceptedTurn();
-        }
-        if (attempt?.phase === 'closing')
-          throw new TurnStartValidationError(
-            'recovery_required',
-            'Original cancellation or cleanup is still unresolved.',
+            'Turn cancellation observed a conflicting scheduler update. Retry this interruption request.',
             409
           );
       }
@@ -497,10 +602,35 @@ export async function interruptProductTurn(input: {
         );
       }
 
-      await turnExecutor.interruptTurn(store, turnId, {
-        requestId: requestId,
-        command,
-      });
+      try {
+        await turnExecutor.interruptTurn(store, turnId, {
+          requestId: requestId,
+          command,
+        });
+      } catch (error) {
+        if (
+          coreDb &&
+          (await cancelAdmissionRequeuedDuringInterrupt({
+            command,
+            coreDb,
+            store,
+            threadId,
+            turnId,
+            workspaceId,
+          }))
+        )
+          return acceptedTurn();
+        throw error;
+      }
+      if (coreDb)
+        await cancelAdmissionRequeuedDuringInterrupt({
+          command,
+          coreDb,
+          store,
+          threadId,
+          turnId,
+          workspaceId,
+        });
       return acceptedTurn();
     },
     replay: async (record) => {

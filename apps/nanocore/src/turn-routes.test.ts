@@ -25,6 +25,14 @@ import { SimulatedTurnExecutor } from './lib/simulator.js';
 import type { FsStore } from './lib/store.js';
 import { ProviderRegistry } from './providers/registry.js';
 import {
+  bindSchedulerExecutionAttemptSession as bindAttemptOnConnection,
+  closeSchedulerExecutionAttemptWithoutEffects as closeAttemptOnConnection,
+  createSchedulerExecutionAttempt,
+  recordSchedulerExecutionOperation as recordOperationOnConnection,
+  requireSchedulerExecutionAttempt,
+} from './runtime/execution-attempt-records.js';
+import * as executionAttempts from './runtime/execution-attempts.js';
+import {
   acceptSchedulerExecutionObservation,
   closeSchedulerExecutionAttemptWithFence,
   listSchedulerExecutionAttemptsForTurn,
@@ -62,7 +70,9 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { disposeTestStore } from './test-support/store.js';
+import { interruptProductTurn } from './turn-routes.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
@@ -2083,6 +2093,281 @@ describe('Core Turn fast terminal admission', () => {
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Stop scheduler snapshot', () => {
+  async function withAttempt(
+    ids: readonly [string, string, string],
+    run: (fx: {
+      readonly store: Awaited<ReturnType<typeof createDemoStore>>;
+      readonly coreDb: CoreDb;
+      readonly writer: CoreDb;
+      readonly turn: Awaited<ReturnType<Awaited<ReturnType<typeof createDemoStore>>['createTurn']>>;
+      readonly attemptId: string;
+      readonly queueEntryId: string;
+      readonly stopRequestId: string;
+    }) => Promise<void>
+  ) {
+    const [queueEntryId, admissionRequestId, stopRequestId] = ids;
+    const dataRoot = mkdtempSync(join(tmpdir(), `openkit-turn-interrupt-${queueEntryId}-`));
+    const store = await createDemoStore({ dataRoot });
+    const coreDb = openCoreDb(dataRoot);
+    const writer = openCoreDb(dataRoot);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const threadId = DEMO_THREAD_ID;
+    ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: LOCAL_ACTOR.id, workspaceId });
+    const turn = await store.createTurn(workspaceId, threadId, queueEntryId, LOCAL_ACTOR);
+    const entry = schedulerOwners.createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId,
+      requestId: admissionRequestId,
+      workspaceId,
+      threadId,
+      turnId: turn.id,
+      inputRef: schedulerFixtureInput(workspaceId, turn.id, queueEntryId),
+      requestedAgentId: 'agent_codex_host',
+      triggerActor: LOCAL_ACTOR,
+      now: () => '2026-12-06T00:00:00.000Z',
+    });
+    const attempt = createSchedulerExecutionAttempt(coreDb, {
+      entry,
+      preparationInput: { admission: entry },
+      now: () => '2026-12-06T00:00:00.000Z',
+    });
+    try {
+      await run({
+        store,
+        coreDb,
+        writer,
+        turn,
+        attemptId: attempt.attemptId,
+        queueEntryId,
+        stopRequestId,
+      });
+    } finally {
+      writer.sqlite.close();
+      coreDb.sqlite.close();
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(dataRoot);
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  }
+
+  /** Commits once, on the first Stop write r2 or r3 reaches. `closeOnly` skips the mark hook. */
+  function armStopWrite(closeOnly: boolean, commit: () => void): Array<{ mockRestore(): void }> {
+    let raced = false;
+    const once = () => {
+      if (raced) return;
+      raced = true;
+      commit();
+    };
+    const originalMark = executionAttempts.markSchedulerExecutionAttemptClosing;
+    const originalWrappedClose = executionAttempts.closeSchedulerExecutionAttemptWithoutEffects;
+    const originalStopClose = executionAttempts.closeUnsubmittedStopAttempt;
+    const spies = [];
+    if (!closeOnly)
+      spies.push(
+        vi
+          .spyOn(executionAttempts, 'markSchedulerExecutionAttemptClosing')
+          .mockImplementationOnce(async (db, input) => {
+            once();
+            return originalMark(db, input);
+          })
+      );
+    spies.push(
+      vi
+        .spyOn(executionAttempts, 'closeSchedulerExecutionAttemptWithoutEffects')
+        .mockImplementationOnce(async (db, input) => {
+          once();
+          return originalWrappedClose(db, input);
+        })
+    );
+    if (originalStopClose)
+      spies.push(
+        vi
+          .spyOn(executionAttempts, 'closeUnsubmittedStopAttempt')
+          .mockImplementationOnce((db, input) => {
+            once();
+            return originalStopClose(db, input);
+          })
+      );
+    return spies;
+  }
+
+  function publishingExecutor(): RecordingTurnExecutor {
+    const executor = new RecordingTurnExecutor();
+    executor.interruptTurn = async (store, turnId, context) => {
+      executor.interruptCalls += 1;
+      await store.completeTurn(
+        turnId,
+        {
+          completedAt: new Date().toISOString(),
+          error: { code: 'turn_cancelled', message: 'Stopped after submission.' },
+          status: 'interrupted',
+        },
+        { command: context.command, requestId: context.requestId, stopReason: 'aborted' }
+      );
+    };
+    return executor;
+  }
+
+  async function stop(
+    fx: {
+      readonly store: Awaited<ReturnType<typeof createDemoStore>>;
+      readonly coreDb: CoreDb;
+      readonly turn: { readonly id: string };
+      readonly stopRequestId: string;
+    },
+    turnExecutor: RecordingTurnExecutor = new RecordingTurnExecutor()
+  ) {
+    return interruptProductTurn({
+      store: fx.store,
+      inflightCommands: new WeakMap(),
+      coreDb: fx.coreDb,
+      turnExecutor,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: DEMO_THREAD_ID,
+      turnId: fx.turn.id,
+      requestId: fx.stopRequestId,
+    });
+  }
+
+  it('cancels the Turn and its admission when a backend-busy requeue commits between the Stop reads', async () => {
+    await withAttempt(
+      [
+        'queue_interrupt_snapshot',
+        '00000000-0000-4000-8000-000000009899',
+        '00000000-0000-4000-8000-000000009890',
+      ],
+      async (fx) => {
+        const readAttempts = executionAttempts.listSchedulerExecutionAttemptsForTurn;
+        const interleave = vi.spyOn(executionAttempts, 'listSchedulerExecutionAttemptsForTurn');
+        interleave.mockImplementationOnce((_db, lineage) => {
+          closeAttemptOnConnection(fx.writer, {
+            attemptId: fx.attemptId,
+            noOutstandingEffects: true,
+            cause: 'backend_busy',
+            requeue: true,
+          });
+          return readAttempts(fx.coreDb, lineage);
+        });
+        try {
+          expect((await stop(fx)).status).toBe('cancelled');
+          expect(
+            schedulerOwners.requireSchedulerAdmissionEntry(fx.coreDb, fx.queueEntryId).status
+          ).toBe('cancelled');
+          expect(requireSchedulerExecutionAttempt(fx.coreDb, fx.attemptId).terminalCause).toBe(
+            'backend_busy'
+          );
+          expect(interleave).toHaveBeenCalled();
+        } finally {
+          interleave.mockRestore();
+        }
+      }
+    );
+  });
+
+  it('hands a submitted attempt to interruptTurn when submission lands before the unsubmitted close', async () => {
+    await withAttempt(
+      [
+        'queue_interrupt_submit',
+        '00000000-0000-4000-8000-000000009891',
+        '00000000-0000-4000-8000-000000009892',
+      ],
+      async (fx) => {
+        const races = armStopWrite(false, () => {
+          recordOperationOnConnection(fx.writer, {
+            attemptId: fx.attemptId,
+            operationId: 'op_submitted_race',
+            submission: false,
+          });
+        });
+        const executor = publishingExecutor();
+        try {
+          const stopped = await stop(fx, executor);
+          const row = requireSchedulerExecutionAttempt(fx.coreDb, fx.attemptId);
+          expect(executor.interruptCalls).toBe(1);
+          expect(stopped.status).toBe('interrupted');
+          expect(row.operationId).toBe('op_submitted_race');
+          expect(row.terminalCause).not.toBe('turn-cancelled');
+          expect(row.phase).not.toBe('closed');
+          expect(
+            schedulerOwners.requireSchedulerAdmissionEntry(fx.coreDb, fx.queueEntryId).status
+          ).toBe('admitted');
+        } finally {
+          for (const race of races) race.mockRestore();
+        }
+      }
+    );
+  });
+
+  it('keeps backend_busy when a requeue lands before the unsubmitted close', async () => {
+    await withAttempt(
+      [
+        'queue_interrupt_requeue',
+        '00000000-0000-4000-8000-000000009893',
+        '00000000-0000-4000-8000-000000009894',
+      ],
+      async (fx) => {
+        const races = armStopWrite(true, () => {
+          closeAttemptOnConnection(fx.writer, {
+            attemptId: fx.attemptId,
+            noOutstandingEffects: true,
+            cause: 'backend_busy',
+            requeue: true,
+          });
+        });
+        try {
+          expect((await stop(fx)).status).toBe('cancelled');
+          const row = requireSchedulerExecutionAttempt(fx.coreDb, fx.attemptId);
+          expect(
+            schedulerOwners.requireSchedulerAdmissionEntry(fx.coreDb, fx.queueEntryId).status
+          ).toBe('cancelled');
+          expect(row.phase).toBe('closed');
+          expect(row.terminalCause).toBe('backend_busy');
+        } finally {
+          for (const race of races) race.mockRestore();
+        }
+      }
+    );
+  });
+
+  it('terminalizes the bound AgentSession when a session bind lands before the unsubmitted close', async () => {
+    const agentSessionId = 'as_00000000-0000-7000-8000-000000009895';
+    await withAttempt(
+      [
+        'queue_interrupt_session',
+        '00000000-0000-4000-8000-000000009896',
+        '00000000-0000-4000-8000-000000009897',
+      ],
+      async (fx) => {
+        const timestamp = fx.turn.startedAt ?? '2026-12-06T00:00:00.000Z';
+        await fx.store.createAgentSession({
+          id: agentSessionId,
+          agentId: 'agent_codex_host',
+          workspaceId: DEMO_WORKSPACE_ID,
+          threadId: DEMO_THREAD_ID,
+          status: 'ready',
+          message: null,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        });
+        const races = armStopWrite(false, () => {
+          bindAttemptOnConnection(fx.writer, { attemptId: fx.attemptId, agentSessionId });
+        });
+        try {
+          expect((await stop(fx)).status).toBe('cancelled');
+          expect(fx.store.getAgentSession(agentSessionId).status).toBe('interrupted');
+          expect(requireSchedulerExecutionAttempt(fx.coreDb, fx.attemptId).agentSessionId).toBe(
+            agentSessionId
+          );
+        } finally {
+          for (const race of races) race.mockRestore();
+        }
+      }
+    );
   });
 });
 
