@@ -6,8 +6,9 @@
  * configuration and mediated credential. OpenShell native egress is create-time physical envelope:
  * it never changes on a warm switch, and a change to it recycles the Sandbox. W5 (card INV-06,
  * build step 2) refuses (W5a) or times out (W5b) A's member close acknowledgement and requires
- * immediate Draining with no turnover. These witnesses drive real native admission through the
- * existing native task fixture; only placement effects are modeled.
+ * immediate Draining with no turnover. W5b also requires Core to refuse the late carriage of the
+ * expired close. These witnesses drive real native admission through the existing native task
+ * fixture; only placement effects are modeled.
  */
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
@@ -472,10 +473,11 @@ describe('custody warm participant switch witnesses', () => {
     }
   }, 60_000);
 
-  it('W5b a timed-out member close drains the warm incarnation at once and admits no successor on it', async () => {
+  it('W5b a timed-out member close drains the warm incarnation at once, admits no successor on it and refuses its late carriage', async () => {
     const fixture = await createWarmSwitchFixture('w5b');
     const closeHeld = Promise.withResolvers<void>();
     const releaseClose = Promise.withResolvers<void>();
+    const lateCarriage = Promise.withResolvers<'carried' | 'refused'>();
     // Core arms its close result budget before the peer sees the close, and a global fake clock
     // stops this fixture's admission before that close. So every real timer is kept, and each long
     // timer armed after B's request is also recorded. Expiry fires those due within the budget, in
@@ -504,6 +506,9 @@ describe('custody warm participant switch witnesses', () => {
         });
       return handle;
     }) as typeof setTimeout);
+    // Only a close whose result budget the test expired is late. If the test stops before expiry,
+    // the held close takes ordinary delivery, so teardown cannot replace the deciding failure.
+    let expired = false;
     let peer: { mockRestore(): void } | undefined;
     try {
       const a = await fixture.admit('a', A);
@@ -520,6 +525,21 @@ describe('custody warm participant switch witnesses', () => {
           ) {
             closeHeld.resolve();
             await releaseClose.promise;
+            if (!expired) return accept(command, signal);
+            // Expiry made this close acknowledgement unknown (runtime model: an unknown
+            // acknowledgement starts Draining), and Integration carries a request only within its
+            // remaining budget (NanoHost transport, private Harness reset recovery). So Core must
+            // reject this late carriage. The outcome is asserted in the test body, because the
+            // fixture peer catches a failure thrown here. A rejected command was never carried,
+            // so the peer has no reply to give.
+            try {
+              const wire = await accept(command, signal);
+              lateCarriage.resolve('carried');
+              return wire;
+            } catch {
+              lateCarriage.resolve('refused');
+              return null;
+            }
           }
           return accept(command, signal);
         });
@@ -547,10 +567,14 @@ describe('custody warm participant switch witnesses', () => {
       expect(
         armed.some((timer) => timer.delay > NANO_HOST_HARNESS_RESULT_BUDGET_MS - LONG_TIMER_MS)
       ).toBe(true);
+      expired = true;
       for (const timer of armed.sort((left, right) => left.delay - right.delay)) timer.expire();
 
       await expect(b).rejects.toThrow();
       expectDrainedWithoutTurnover(fixture, a, incarnation);
+      // The peer now offers the held close after expiry.
+      releaseClose.resolve();
+      expect(await lateCarriage.promise).toBe('refused');
     } finally {
       releaseClose.resolve();
       timers.mockRestore();
