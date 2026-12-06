@@ -41,6 +41,10 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import {
+  applyWorkerRetirementCoverage,
+  readWorkerRetirementCoverRequest,
+} from './worker-retirement-coverage-native.js';
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
@@ -85,6 +89,45 @@ export function applyControlHarnessLifecycle(
           }
           return null;
         })();
+      }
+      case 'worker-retirement.cover': {
+        if (owner.scope === 'core' || !admitted) break;
+        const core = admitted.coreDb;
+        const read = () =>
+          readWorkerRetirementCoverRequest(core, input.attemptId, input.expectedRevision);
+        const request = read();
+        if (!request || commandInputHash(request) !== input.requestDigest)
+          throw new ControlProductPreconditionError();
+        applyWorkerRetirementCoverage(
+          owner,
+          request,
+          {
+            verifyRelease: (kind) => {
+              if (!isDeepStrictEqual(read(), request)) throw new ControlProductPreconditionError();
+              if (kind === 'replay') return;
+              const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+              const session = getWorkerBackendSession(owner, attempt.attemptId);
+              if (
+                attempt.phase !== 'closing' ||
+                !attempt.backendId ||
+                !session ||
+                nonClosedSandboxAttempts(
+                  core,
+                  attempt.backendId,
+                  { scope: attempt, snapshotId: session.packageSnapshotId },
+                  session.runtimeTargetId,
+                  session.originPhysicalEpoch,
+                  request.proof.stop.incarnationId,
+                  owner
+                ).some((peer) => peer.attemptId !== attempt.attemptId)
+              )
+                throw new ControlProductPreconditionError();
+            },
+            ...(input.storageInspection ? { inspectDetachedBytes: input.storageInspection } : {}),
+          },
+          input.timestamp
+        );
+        return null;
       }
       case 'sandbox.seal-stopped-ingress':
         if (owner.scope === 'core' || !admitted) break;

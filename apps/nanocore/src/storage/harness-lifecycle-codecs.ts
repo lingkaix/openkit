@@ -138,6 +138,39 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z.object({ kind: z.literal('sandbox.restore-admission'), sandboxRuntimeId: identity }).strict(),
   z.strictObject({
+    kind: z.literal('worker-retirement.cover'),
+    attemptId: identity,
+    expectedRevision: z.number().int().positive().safe(),
+    requestDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    timestamp,
+    storageInspection: z
+      .strictObject({
+        storageRef: identity,
+        state: z.enum([
+          'missing',
+          'initializing',
+          'available',
+          'attached',
+          'incomplete',
+          'unknown',
+          'conflicted',
+        ]),
+        layoutDigest: identity.nullable(),
+        scopeDigest: identity.nullable(),
+        attachment: z
+          .strictObject({ generation: z.number().int().positive().safe(), sandboxId: identity })
+          .nullable(),
+        capacity: z.strictObject({
+          availableBytes: z.number().int().nonnegative().safe(),
+          totalBytes: z.number().int().nonnegative().safe(),
+        }),
+        targets: z.array(
+          z.strictObject({ target: identity, volumeRef: identity, initialized: z.boolean() })
+        ),
+      })
+      .optional(),
+  }),
+  z.strictObject({
     kind: z.literal('sandbox.seal-stopped-ingress'),
     attemptId: identity,
     fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),

@@ -266,6 +266,17 @@ CREATE TABLE `worker_image_settlements` (
       OR (`outcome` = 'failure' AND `image_digest` IS NULL AND `failure_code` = 'effect_failed'))
 );
 --> statement-breakpoint
+CREATE TABLE `worker_retirement_coverage` (
+	`retirement_ref` text NOT NULL,
+	`member_key` text NOT NULL,
+	`physical_key` text NOT NULL,
+	`record_json` text NOT NULL,
+	`schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+	PRIMARY KEY (`retirement_ref`, `member_key`)
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_retirement_coverage_original` ON `worker_retirement_coverage` (`physical_key`) WHERE `member_key` = 'original';
+--> statement-breakpoint
 CREATE TABLE `worker_storage_bindings` (
 	`storage_ref` text PRIMARY KEY NOT NULL,
 	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE RESTRICT,

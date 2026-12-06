@@ -776,7 +776,10 @@ export interface NanoHostOwnerBinding
   harnessLifecycle(
     input:
       | Extract<NanoHostOwnerMutation, { kind: 'harness-lifecycle' }>['input']
-      | Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.seal-stopped-ingress' }>
+      | Extract<
+          ControlHarnessLifecycleInput,
+          { kind: 'sandbox.seal-stopped-ingress' | 'worker-retirement.cover' }
+        >
   ): Promise<void>;
   readonly harnessTurnLifecycle: AdmittedNanoHostHarnessTurnLifecycle;
   readonly releaseRefusal: import('./nanohost-transport-owner.js').NanoHostReleaseRefusal;
@@ -5011,7 +5014,8 @@ class ControlStoreWorkerClient {
             if (
               input.kind === 'session-binding.open' ||
               input.kind === 'runtime.create' ||
-              input.kind === 'sandbox.seal-stopped-ingress'
+              input.kind === 'sandbox.seal-stopped-ingress' ||
+              input.kind === 'worker-retirement.cover'
             )
               await writeHarnessTurn(input);
             else await write({ kind: 'harness-lifecycle', input });
