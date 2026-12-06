@@ -61,7 +61,8 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(14);
+        // U2's participant claim and the S5-M6-REP original/member cover are distinct tables.
+        expect(tables).toHaveLength(16);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -92,7 +93,13 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(27);
+        expect(indexes).toHaveLength(28);
+        expect(indexes).toContainEqual(
+          expect.objectContaining({
+            name: 'worker_retirement_coverage_original',
+            sql: expect.stringMatching(/CREATE UNIQUE INDEX[\s\S]+WHERE `member_key` = 'original'/),
+          })
+        );
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);

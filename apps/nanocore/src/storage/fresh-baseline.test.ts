@@ -56,12 +56,14 @@ const k8Tables = {
     'nanohost_integration_identities',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',
+    'sandbox_participants', // U2 rc2 exact participant claim.
     'sandbox_runtime_records',
     'worker_backend_sessions',
     'worker_control_records',
     'worker_control_rejected_evidence',
     'worker_control_sequence_fingerprints',
     'worker_image_settlements',
+    'worker_retirement_coverage', // S5-M6-REP retains original and member receipts.
     'worker_storage_bindings',
     'worker_storage_contributors',
   ],
