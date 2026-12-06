@@ -284,4 +284,41 @@ describe('boot phase runner', () => {
       reasons: [degraded, informational],
     });
   });
+
+  it('keeps a completed index rebuild visible when a later storage phase fails', async () => {
+    const informational = {
+      code: 'storage.index-rebuilt',
+      message: 'Rebuilt 1 workspace index set(s).',
+      blocks: [],
+    };
+    const failed = {
+      code: 'storage.server_work_unavailable',
+      message: 'Server work storage is unavailable: closed.',
+      blocks: ['product_work'],
+    };
+    const result = await runBootPhases({
+      bootId: 'boot_index_then_failed',
+      phases: [
+        {
+          name: 'migrations',
+          subsystem: 'storage',
+          critical: true,
+          run: () => ({ status: 'ok', reasons: [informational] }),
+        },
+        {
+          name: 'server-work',
+          subsystem: 'storage',
+          critical: false,
+          run: () => ({ status: 'failed', reason: failed }),
+        },
+      ],
+    });
+
+    expect(result.readiness.overall).toBe('failed');
+    expect(result.readiness.acceptingProductWork).toBe(false);
+    expect(result.readiness.subsystems.storage).toEqual({
+      state: 'failed',
+      reasons: [informational, failed],
+    });
+  });
 });
