@@ -1,4 +1,9 @@
-import { formatReferenceUri, type RetrievalTraceReference } from '@openkit/protocol';
+import {
+  formatReferenceUri,
+  parseReferenceScope,
+  type RetrievalTraceReference,
+  RetrievalTraceReferenceSchema,
+} from '@openkit/protocol';
 
 import {
   createStructuredWorkerDelegationRequest,
@@ -122,15 +127,31 @@ export function createWorkerCoordinatorDecision(
     return blockedDecision('No ready worker candidate is available.');
   }
 
+  let knowledgeContextRef: DelegationContextRef | null = null;
+  if (input.knowledgeSelectionInput) {
+    const retrievalTraceRef = RetrievalTraceReferenceSchema.safeParse(
+      input.knowledgeSelectionInput.retrievalTraceRef
+    );
+    const scope = retrievalTraceRef.success
+      ? parseReferenceScope(retrievalTraceRef.data.scopeId)
+      : null;
+    if (
+      !retrievalTraceRef.success ||
+      scope?.family !== 'retrieval-trace' ||
+      scope.workspaceId !== input.workspaceSummary.workspaceId ||
+      scope.threadId !== input.threadState.threadId
+    ) {
+      throw new Error(
+        'Invalid Knowledge retrieval trace reference for Workflow Coordinator input.'
+      );
+    }
+    knowledgeContextRef = {
+      kind: 'knowledge' as const,
+      id: formatReferenceUri(retrievalTraceRef.data),
+    };
+  }
   const additionalContextRefs = [
-    ...(input.knowledgeSelectionInput
-      ? [
-          {
-            kind: 'knowledge' as const,
-            id: formatReferenceUri(input.knowledgeSelectionInput.retrievalTraceRef),
-          },
-        ]
-      : []),
+    ...(knowledgeContextRef ? [knowledgeContextRef] : []),
     ...(input.contextRefs ?? []),
   ];
   const contextRefs = [
