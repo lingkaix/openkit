@@ -20,10 +20,25 @@ const timestamp = z.iso
       Number.isFinite(Date.parse(value)) &&
       new Date(value).toISOString() === value
   );
+const departureProof = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('session.close'),
+    clockSource: z.literal('harness-result'),
+    completedAt: timestamp,
+  }),
+  z.strictObject({
+    kind: z.literal('whole-stop'),
+    clockSource: z.literal('workspace-stop-result'),
+    completedAt: timestamp,
+  }),
+]);
+export type NativeThreadLoginDeparture = z.infer<typeof departureProof>;
+
 /** No account, grant, material generation or provider payload belongs to Thread affinity. */
 export const NativeThreadLoginSchema = z
   .object({
     referenceId: VaultReferenceIdSchema.nullable(),
+    lastDeparture: departureProof.optional(),
     lastLeftAt: z
       .record(VaultReferenceIdSchema, timestamp)
       .refine((value) => Object.keys(value).length <= 256),
@@ -58,10 +73,23 @@ export function registerNativeThreadLoginValidity(sqlite: Database.Database): vo
 export function nextNativeThreadLogin(
   previous: NativeThreadLogin | undefined,
   referenceId: string | null,
-  now: string
+  now: string,
+  departure?: NativeThreadLoginDeparture
 ): NativeThreadLogin {
   timestamp.parse(now);
   if (referenceId !== null) VaultReferenceIdSchema.parse(referenceId);
+  const lastDeparture = departure ?? previous?.lastDeparture;
+  if (
+    (departure &&
+      (referenceId !== null ||
+        departure.completedAt !== now ||
+        (previous?.lastDeparture && now < previous.lastDeparture.completedAt))) ||
+    (referenceId !== null &&
+      previous?.referenceId !== referenceId &&
+      lastDeparture &&
+      now <= lastDeparture.completedAt)
+  )
+    throw new Error('Thread Login departure clock conflicts.');
   const lastLeftAt = { ...previous?.lastLeftAt };
   if (
     previous?.referenceId !== referenceId &&
@@ -79,5 +107,9 @@ export function nextNativeThreadLogin(
       throw new Error('Thread Login departure capacity is unavailable.');
     lastLeftAt[previous.referenceId] = now;
   }
-  return NativeThreadLoginSchema.parse({ referenceId, lastLeftAt });
+  return NativeThreadLoginSchema.parse({
+    referenceId,
+    lastLeftAt,
+    ...(lastDeparture ? { lastDeparture } : {}),
+  });
 }

@@ -7770,8 +7770,17 @@ class ControlStoreWorkerClient {
   }
 
   /** Mutates the existing Workspace journal and returns only after the outer FULL commit. */
-  async journal(database: string, input: ControlExecutionJournalInput): Promise<string> {
-    const reply = await this.request({ operation: 'journal', database, input });
+  async journal(
+    database: string,
+    input: ControlExecutionJournalInput,
+    dataRoot?: string
+  ): Promise<string> {
+    const reply =
+      input.kind === 'settle' && input.stopLogin
+        ? await this.postWithNanoHostProof(database, dataRoot, (nanoHostPeers) =>
+            this.request({ operation: 'journal', database, input, nanoHostPeers })
+          )
+        : await this.request({ operation: 'journal', database, input });
     return (reply as Extract<Success, { operation: 'journal' }>).resultJson;
   }
 

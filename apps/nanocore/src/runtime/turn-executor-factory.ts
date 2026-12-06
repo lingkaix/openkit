@@ -9927,7 +9927,34 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const workspaceScope = admittedDb
       ? { dataRoot: admittedDb.dataRoot, workspaceId: admittedDb.workspaceId }
       : null;
-    admittedDb?.sqlite.close();
+    // Freeze the actual Login and Thread revision before Stop can leave the Core. The
+    // Workspace writer rechecks this under the pinned Harness, never after the cascade.
+    const loginSession =
+      operation === 'sandbox.delete' && cleanupTarget
+        ? this.sessions.get(identity.packageSnapshotId)
+        : undefined;
+    const stopLogin = (() => {
+      try {
+        if (!admittedDb || !loginSession || loginSession.attemptId !== attemptId) return undefined;
+        const thread = readProduct(
+          admittedDb.sqlite,
+          { kind: 'workspace', workspaceId: attempt.workspaceId },
+          'thread',
+          attempt.threadId
+        );
+        const projection = NativeThreadLoginSchema.safeParse(thread?.record.login);
+        if (!thread || !projection.success || !projection.data.referenceId) return undefined;
+        return {
+          referenceId: projection.data.referenceId,
+          threadRevision: thread.revision,
+          harnessInstanceId: loginSession.harnessInstanceId,
+          bindingId: loginSession.agentSessionRuntimeBindingId,
+          targetId: identity.runtimeTargetId,
+        };
+      } finally {
+        admittedDb?.sqlite.close();
+      }
+    })();
     const deadlineUnixMs = Math.min(
       Date.now() +
         (operation === 'image.acquire' || operation === 'image.build' ? 900_000 : 300_000),
@@ -10292,6 +10319,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         candidateDigest = value.sha256;
       }
       const outputRefs = [actual, ...(candidateDigest === undefined ? [] : [candidateDigest])];
+      // Transport already authenticated this result against the original request.
+      // Its normalized body excludes requestId to preserve the existing result digest.
+      const stop =
+        stopLogin &&
+        SandboxPhysicalStopResultSchema.safeParse({ requestId: request.requestId, ...core });
+      const departure =
+        stop && stop.success && stop.data.state === 'deleted' && stop.data.proofKind === 'exact'
+          ? { ...stopLogin, receipt: stop.data }
+          : undefined;
       if (fingerprint !== undefined && fingerprint !== actual)
         throw new Error('NanoHost fixed-effect result replay conflicts with its original receipt.');
       fingerprint = actual;
@@ -10316,7 +10352,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             journal,
             outcome,
             outputRefs,
-            consume
+            consume,
+            departure
           );
         } else if (prior.state === 'unknown' && prior.control.outputRefs.length === 0) {
           await store.writeWorkspaceExecutionJournalIntent(workspaceScope.workspaceId, consume);

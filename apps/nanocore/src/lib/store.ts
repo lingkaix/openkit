@@ -4836,12 +4836,14 @@ export class FsStore {
   public async settleWorkspaceExecutionJournalStep(
     workspaceId: string,
     input: ExecutionJournalSettlement,
-    consumeIntent?: ExecutionJournalIntent
+    consumeIntent?: ExecutionJournalIntent,
+    stopLogin?: import('../runtime/execution-journal.js').StopLoginDeparture
   ): Promise<EndedExecutionStep> {
     const result = await this.writeWorkspaceExecutionJournal(workspaceId, {
       kind: 'settle',
       inputJson: encodeExecutionJournalValue(input),
       ...(consumeIntent ? { consumeIntentJson: encodeExecutionJournalValue(consumeIntent) } : {}),
+      ...(stopLogin ? { stopLogin } : {}),
     });
     return decodeEndedExecutionStep(result);
   }
@@ -4863,7 +4865,7 @@ export class FsStore {
       productOwner: scope.owner,
       contentMount: scope.contentMount,
     });
-    return client.journal(database, input);
+    return client.journal(database, input, this.dataRoot!);
   }
 
   /** Discovers opaque identities from native indexed selectors, not cached bodies or a new registry. */

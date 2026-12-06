@@ -7983,7 +7983,10 @@ describe('createConfiguredTurnExecutor', () => {
             settled = true;
           }
         );
-        await entered;
+        await Promise.race([
+          entered,
+          operation.then(() => { throw new Error(`The ${boundary} returned before its collection.`); }),
+        ]);
         expect(settled).toBe(false);
         const integration = readAdmittedTestNanoHost(f.coreDb, (sqlite) => sqlite
           .prepare('SELECT sandbox_integration_binding_ref AS ref FROM sandbox_runtime_records')
@@ -7995,6 +7998,12 @@ describe('createConfiguredTurnExecutor', () => {
         ).toBeNull();
         expect(f.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(0);
         finish({ outcome: 'no_new_head', unstable: false });
+        // The closed idle predecessor still owns its idle continuity exchange;
+        // U2 replaced the active Turn's local disposal, not this idle receipt.
+        if (boundary === 'successor') await Promise.race([
+          f.settleNext('session.close', { state: 'closed', privateState: 'absent' }),
+          operation,
+        ]);
         await operation;
         expect(settled).toBe(true);
         expect(f.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(
@@ -28652,6 +28661,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'physical-loss-before-complete',
     'departure-ordinary',
     'departure-ordinary-collected',
+    'departure-ordinary-collected-foreign-target',
     'departure-idle',
     'departure-prepublication',
     'departure-lost-ack',
@@ -28727,7 +28737,8 @@ describe('inert initial private Login exchange through the concrete backend sess
       const startEntered = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
       const stopStart = Promise.withResolvers<void>();
       const departure = ending.startsWith('departure-');
-      const collectedDeparture = ending === 'departure-ordinary-collected';
+      const foreignStopTarget = ending === 'departure-ordinary-collected-foreign-target';
+      const collectedDeparture = ending === 'departure-ordinary-collected' || foreignStopTarget;
       const liveDeparture = ending === 'departure-ordinary' || collectedDeparture;
       const removalEntered = Promise.withResolvers<void>();
       const releaseRemoval = Promise.withResolvers<void>();
@@ -28757,6 +28768,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         promise: Promise<Awaited<ReturnType<typeof schedulerOwners.runSchedulerDispatchLoop>>>;
       } | undefined;
       let replacementEffectSpy: { mockRestore(): void } | undefined;
+      let stopLoginJournalSpy: { mockRestore(): void } | undefined;
       const replacementDiagnosticSpies: Array<{ mockRestore(): void }> = [];
       let replacementCompleted = false;
       let replacementTurnId: string | undefined;
@@ -32002,6 +32014,41 @@ describe('inert initial private Login exchange through the concrete backend sess
             native.peerFaults.failedFinal = true;
             native.peerFaults.failFileExport = !collectedDeparture;
           }
+          let stopLoginWrites = 0;
+          if (collectedDeparture) {
+            const worker = getControlStoreWorkerClient();
+            const journal = worker.journal.bind(worker);
+            stopLoginJournalSpy = vi.spyOn(worker, 'journal').mockImplementation(async (...args) => {
+              const [database, input, dataRoot] = args;
+              if (input.kind !== 'settle' || !input.stopLogin) return journal(...args);
+              stopLoginWrites++;
+              expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(login.referenceId);
+              const currentHarness = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+                'SELECT 1 FROM harness_instance_records WHERE harness_instance_id = ?'
+              ).get(input.stopLogin!.harnessInstanceId));
+              expect(currentHarness).toBeDefined();
+              const result = await journal(database, foreignStopTarget
+                ? { ...input, stopLogin: { ...input.stopLogin, targetId: 'foreign-target' } }
+                : input, dataRoot);
+              expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
+                foreignStopTarget ? login.referenceId : null
+              );
+              return result;
+            });
+            const dispatch = native.sessionDispatch;
+            const effect = dispatch.effect.bind(dispatch);
+            replacementEffectSpy = vi.spyOn(dispatch, 'effect').mockImplementation(async (
+              original: object, carried?: NanoHostSessionEffectRequest
+            ) => {
+              const request = carried ?? original as NanoHostSessionEffectRequest;
+              const result = carried ? await effect(original, carried) : await effect(request);
+              if (request.kind === 'sandbox.delete') {
+                warmReplayDelete.resolve();
+                await releaseWarmReplayDelete.promise;
+              }
+              return result;
+            });
+          }
           native.executor.completion.resolve();
           let closeout: Promise<unknown>;
           if (liveDeparture) {
@@ -32053,7 +32100,47 @@ describe('inert initial private Login exchange through the concrete backend sess
             .finally(() => {
               closeoutSettled = true;
             });
-          if (ending === 'departure-ordinary') {
+          if (collectedDeparture) {
+            // U2-G6-CLOCK: the exact Stop result commit, not dispatch or a local close,
+            // owns affinity departure while the original Harness is still pinned.
+            expect(await Promise.race([
+              warmReplayDelete.promise.then(() => 'stop-held'),
+              outcome.then(({ kind }) => kind),
+            ])).toBe('stop-held');
+            expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(login.referenceId);
+            const placement = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId));
+            if (!placement) throw new Error('Departure lost the original Workspace collection.');
+            expect(placement).toMatchObject({ turnId: turn.id, packageSnapshotId: pkg.snapshotId });
+            expect(await hasCompletedWorkerTurnCollection(db, placement)).toBe(true);
+            const exports = native.effects.filter(({ kind, input }) =>
+              kind === 'file.export' && input.packageSnapshotId === pkg.snapshotId && input.presence === 'required');
+            for (const file of ['events.jsonl', 'items.jsonl'])
+              expect(exports.some(({ input }) => String(input.relativePath).endsWith(`/${file}`))).toBe(true);
+            releaseWarmReplayDelete.resolve();
+            expect((await outcome).kind).toBe('succeeded');
+            expect(acceptStart.mock.calls.some(([command]) => command.operation === 'session.close')).toBe(false);
+            expect(removalCalls).toBe(0);
+            expect(stopLoginWrites).toBe(1);
+            expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+            expect(native.executor.releaseResults.filter(({ state }) => state === 'released')).toHaveLength(1);
+            const projection = NativeThreadLoginSchema.parse(privateThread().login);
+            if (foreignStopTarget) {
+              expect(projection).toMatchObject({ referenceId: login.referenceId, lastLeftAt: {} });
+              expect(projection.lastDeparture).toBeUndefined();
+              return;
+            }
+            expect(projection).toEqual({
+              referenceId: null,
+              lastLeftAt: { [login.referenceId]: projection.lastDeparture?.completedAt },
+              lastDeparture: { kind: 'whole-stop', clockSource: 'workspace-stop-result', completedAt: expect.any(String) },
+            });
+            const stops = db.sqlite.prepare(`SELECT span_json AS span FROM control_execution_steps
+              WHERE state='completed' AND json_extract(control_json,'$.kind')='inspect-cleanup'
+              AND json_extract(invocation_json,'$.carriage.operation')='sandbox.delete'`).all() as { span: string }[];
+            expect(stops).toHaveLength(1);
+            const span = JSON.parse(stops[0]!.span) as { endTimeUnixNano: string };
+            expect(projection.lastDeparture?.completedAt).toBe(new Date(Number(BigInt(span.endTimeUnixNano) / 1_000_000n)).toISOString());
+          } else if (ending === 'departure-ordinary') {
             expect((await outcome).kind).toBe('refused');
             expect(native.peerFaults.failedExportPaths).toHaveLength(1);
             const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -32094,7 +32181,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(
               await Promise.race([
                 removalEntered.promise.then(() => 'removal-entered'),
-                outcome.then(({ kind }) => `returned:${kind}:${native.effects.map(({ kind }) => kind).join(',')}`),
+                outcome.then(() => 'returned'),
               ])
             ).toBe('removal-entered');
             if (!closeResult || closeSettlement?.disposition !== 'settled')
@@ -32110,7 +32197,6 @@ describe('inert initial private Login exchange through the concrete backend sess
                 : ['agentSessionId', 'agentSessionRuntimeBindingId', 'threadId', 'workspaceId']
             );
             if (
-              collectedDeparture ||
               ending === 'departure-prepublication' ||
               ending === 'departure-warm-replay' ||
               ending === 'departure-timer'
@@ -32119,28 +32205,6 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
                 login.referenceId
               );
-              if (collectedDeparture) {
-                const session = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                  getWorkerBackendSession({ sqlite }, attemptId)
-                );
-                if (!session) throw new Error('Departure lost the original Workspace collection.');
-                expect(session).toMatchObject({
-                  turnId: turn.id,
-                  packageSnapshotId: pkg.snapshotId,
-                });
-                expect(await hasCompletedWorkerTurnCollection(db, session)).toBe(true);
-                const exports = native.effects.filter(
-                  ({ kind, input }) =>
-                    kind === 'file.export' &&
-                    input.packageSnapshotId === pkg.snapshotId &&
-                    input.presence === 'required'
-                );
-                for (const file of ['events.jsonl', 'items.jsonl'])
-                  expect(
-                    exports.some(({ input }) => String(input.relativePath).endsWith(`/${file}`))
-                  ).toBe(true);
-                expect(removalCalls).toBe(1);
-              }
               if (ending === 'departure-timer') {
                 await vi.advanceTimersByTimeAsync(
                   harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS
@@ -32186,6 +32250,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(NativeThreadLoginSchema.parse(privateThread().login)).toEqual({
                 referenceId: null,
                 lastLeftAt: { [login.referenceId]: closeSettlement.completedAt },
+                lastDeparture: { kind: 'session.close', clockSource: 'harness-result', completedAt: closeSettlement.completedAt },
               });
               expect(closeoutSettled).toBe(false);
               releaseRemoval.resolve();
@@ -32209,15 +32274,10 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(NativeThreadLoginSchema.parse(privateThread().login)).toEqual({
                 referenceId: null,
                 lastLeftAt: { [login.referenceId]: closeSettlement.completedAt },
+                lastDeparture: { kind: 'session.close', clockSource: 'harness-result', completedAt: closeSettlement.completedAt },
               });
             }
             expect(removalCalls).toBe(1);
-            if (collectedDeparture) {
-              const cleared = privateThread();
-              await expect(replayClose()).resolves.toBeUndefined();
-              expect(removalCalls).toBe(1);
-              expect(privateThread()).toEqual(cleared);
-            }
           }
         }
       } finally {
@@ -32231,6 +32291,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         await replacementDispatchJob?.catch(() => undefined);
         await Promise.allSettled(replacementDispatchJobs);
         replacementEffectSpy?.mockRestore();
+        stopLoginJournalSpy?.mockRestore();
         for (const diagnostic of replacementDiagnosticSpies) diagnostic.mockRestore();
         if (departureTimers) vi.useRealTimers();
         releaseRemoval.resolve();

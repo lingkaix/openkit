@@ -9,6 +9,8 @@ import {
   PermissionDecisionIdSchema,
   PolicyDigestV1Schema,
   type PolicyGrantV1Schema,
+  SandboxPhysicalStopResultSchema,
+  VaultReferenceIdSchema,
   type WorkOwner,
   WorkOwnerSchema,
 } from '@openkit/protocol';
@@ -518,6 +520,17 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
   return spanSchema.parse(value);
 }
 
+/** Private input to the existing Workspace writer, not a new Stop receipt. */
+export const StopLoginDepartureSchema = z.strictObject({
+  receipt: SandboxPhysicalStopResultSchema,
+  harnessInstanceId: z.string().min(1),
+  bindingId: z.string().min(1),
+  targetId: z.string().min(1),
+  threadRevision: z.number().int().positive().safe(),
+  referenceId: VaultReferenceIdSchema,
+});
+export type StopLoginDeparture = z.infer<typeof StopLoginDepartureSchema>;
+
 /** Closed native transport for the existing journal owner; decimal JSON preserves exact typed integers. */
 export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -531,6 +544,7 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('settle'),
       inputJson: z.string().min(1),
       consumeIntentJson: z.string().min(1).optional(),
+      stopLogin: StopLoginDepartureSchema.optional(),
     })
     .strict(),
 ]);

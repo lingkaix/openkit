@@ -8027,7 +8027,8 @@ export async function endWorkerTurnJournalStep(
   intent: ExecutionJournalIntent,
   state: 'completed' | 'failed' | 'unknown' | 'cancelled',
   outputRefs: readonly string[] = [],
-  consumeIntent?: ExecutionJournalIntent
+  consumeIntent?: ExecutionJournalIntent,
+  stopLogin?: import('./execution-journal.js').StopLoginDeparture
 ): Promise<void> {
   const workspaceDb = openAdmittedWorkspaceReadDb(
     workspaceScope.dataRoot,
@@ -8094,7 +8095,8 @@ export async function endWorkerTurnJournalStep(
   await store.settleWorkspaceExecutionJournalStep(
     workspaceScope.workspaceId,
     settlement,
-    consumeIntent
+    consumeIntent,
+    stopLogin
   );
 }
 

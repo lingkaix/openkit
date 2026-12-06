@@ -21,6 +21,8 @@ import { issueRunBoundAccessTokenInDb } from '../auth/run-bound-access-token-nat
 import { OperationError } from '../operation-error.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import type { StopLoginDeparture } from '../runtime/execution-journal.js';
+import type { EndedExecutionStep, ExecutionInvocation } from '../runtime/execution-step-journal.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
 import {
@@ -38,6 +40,7 @@ import {
   vaultEpochMayAuthorizeWriter,
   writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
+import { commandInputHash } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
@@ -47,7 +50,13 @@ import {
   assertControlProductWriter,
   writeControlThreadLoginProjection,
 } from './control-store-products.js';
-import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import {
+  bindCoreSqlite,
+  bindWorkspaceSqlite,
+  type CoreDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
@@ -1924,10 +1933,103 @@ function applyHarnessLoginRemoval(
       expectedReferenceId: input.record.expectedReferenceId,
       referenceId: null,
       now,
+      departure: { kind: 'session.close', clockSource: 'harness-result', completedAt: now },
     })
   )
     throw new Error('Native Login removal revision changed.');
   return null;
+}
+
+/** Applies Login departure inside the exact Stop result's Workspace transaction. */
+export function applyWholeStopLoginRemoval(
+  db: WorkspaceDb,
+  peers: HarnessLoginPeers,
+  input: StopLoginDeparture,
+  original: ExecutionInvocation,
+  turnId: string,
+  ended: EndedExecutionStep
+): void {
+  const { receipt } = input;
+  if (receipt.state !== 'deleted') return;
+  const { requestId, ...stop } = receipt;
+  if (
+    !db.sqlite.inTransaction ||
+    !peers.native.readonly ||
+    original.state !== 'intent' ||
+    original.carriage.operation !== 'sandbox.delete' ||
+    original.control.kind !== 'inspect-cleanup' ||
+    !original.control.attemptId ||
+    receipt.proofKind !== 'exact' ||
+    receipt.originPhysicalEpoch !== receipt.observingPhysicalEpoch ||
+    original.carriage.requestId !== requestId ||
+    original.control.operationId !== requestId ||
+    ended.state !== 'completed' ||
+    !isDeepStrictEqual(ended.control.outputRefs, [commandInputHash(stop)])
+  )
+    return;
+  const attempt = requireSchedulerExecutionAttempt(peers.core, original.control.attemptId);
+  const selected = readWorkspaceLifecycle(peers.core.sqlite, db.workspaceId);
+  if (
+    attempt.workspaceId !== db.workspaceId ||
+    attempt.bindingRef !== original.carriage.bindingRef ||
+    attempt.turnId !== turnId ||
+    !attempt.agentSessionId ||
+    selected?.state !== 'active' ||
+    selected.generation === null
+  )
+    return;
+  const binding = peers.native
+    .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+    JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+    JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+    JOIN sandbox_participants p ON p.agent_session_runtime_binding_id = b.agent_session_runtime_binding_id
+      AND p.harness_instance_id = h.harness_instance_id AND p.sandbox_incarnation = s.sandbox_runtime_id
+    WHERE b.agent_session_runtime_binding_id = ? AND h.harness_instance_id = ?
+      AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
+      AND s.sandbox_runtime_id = ? AND s.sandbox_binding_ref = ? AND s.origin_physical_epoch = ?
+      AND t.target_id = ? AND t.physical_epoch = s.origin_physical_epoch AND t.ready = 1
+      AND t.predecessor_fenced = 1 AND t.fresh_empty = 1
+      AND p.workspace_id = b.workspace_id AND p.thread_id = b.thread_id AND p.agent_session_id = b.agent_session_id
+      AND p.db_generation = ? AND p.sandbox_id = ? AND p.state = 'claimed'
+      AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings other
+        WHERE other.workspace_id = b.workspace_id AND other.thread_id = b.thread_id
+          AND other.agent_session_runtime_binding_id <> b.agent_session_runtime_binding_id)`)
+    .get(
+      input.bindingId,
+      input.harnessInstanceId,
+      db.workspaceId,
+      attempt.threadId,
+      attempt.agentSessionId,
+      receipt.incarnationId,
+      attempt.bindingRef,
+      receipt.originPhysicalEpoch,
+      input.targetId,
+      selected.generation,
+      receipt.sandboxId
+    );
+  if (!binding) return;
+  const thread = readProduct(
+    db.sqlite,
+    { kind: 'workspace', workspaceId: db.workspaceId },
+    'thread',
+    attempt.threadId
+  );
+  if (thread?.revision !== input.threadRevision) return;
+  const login = NativeThreadLoginSchema.safeParse(thread.record.login);
+  if (!login.success || login.data.referenceId !== input.referenceId) return;
+  const ms = Number(ended.span.endTimeUnixNano / 1_000_000n);
+  if (!Number.isSafeInteger(ms) || ms > Date.now() || ms <= 0) return;
+  const now = new Date(ms).toISOString();
+  if (login.data.lastDeparture && now < login.data.lastDeparture.completedAt) return;
+  writeControlThreadLoginProjection(db, {
+    threadId: attempt.threadId,
+    revision: thread.revision,
+    expectedReferenceId: input.referenceId,
+    referenceId: null,
+    now,
+    departure: { kind: 'whole-stop', clockSource: 'workspace-stop-result', completedAt: now },
+  });
 }
 
 /**

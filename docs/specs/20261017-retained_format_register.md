@@ -48,7 +48,7 @@ The named fresh-root cutover freezes the target below. Compare the predecessor a
 | Workspace, Thread, Turn, AgentSession, Item revision and stream-event product `schemaVersion` and SQL `schema_version` | 1 | 1 | Workspace owns Workspace metadata and AgentSession product records. Workspace and Server work each own their respective Thread, Turn, Item, event and body records. |
 | Workspace metadata and immutable work-body descriptor markers | `schemaVersion` / `schema_version` 1 | 1 | Workspace owns Workspace metadata. Workspace and Server work each own their respective body records. |
 | Thread entry and audience features | `openkit.thread-entry.v1`, `openkit.thread-visibility.v1` | Same strings | Thread product owner and Thread Visibility |
-| Private Thread Login affinity | `openkit.thread-login.v1` | Same string | Native Thread owner and Vault Login |
+| Private Thread Login affinity | `openkit.thread-login.v1` | Same string | Native Thread owner and Vault Login. New departures record the proof kind and its clock source; older affinity records may omit this metadata. |
 | Registered Server work feature | `openkit.server-threads.v1` | Same string | Schema Evolution and Server work |
 | Artifact head and immutable version descriptor | `schemaVersion` 1 | 1 | Work Resource Interaction |
 | Conversation file-input inventory | Turn `schemaVersion` 1 | 1 | Workspace Turn owner |

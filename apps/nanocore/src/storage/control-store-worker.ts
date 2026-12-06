@@ -103,6 +103,7 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import {
   applyControlExecutionJournal,
+  decodeEndedExecutionStep,
   decodeExecutionJournalIntent,
   decodeExecutionJournalSettlement,
   encodeExecutionJournalValue,
@@ -462,6 +463,7 @@ import {
 import { applyControlThreadReadReceipt } from './thread-read-membership-native.js';
 import {
   applyControlVault,
+  applyWholeStopLoginRemoval,
   fenceNanoHostEpochInDb,
   reserveVaultEpochFenceInDb,
 } from './vault-native.js';
@@ -4091,7 +4093,38 @@ function flush(owner: OwnedDatabase): void {
                       }
                     );
                   })()
-                : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+                : input.kind === 'settle' && input.stopLogin
+                  ? (() => {
+                      if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+                      const departure = input.stopLogin;
+                      return withWorkspaceNanoHostProof(
+                        workspace,
+                        request.nanoHostPeers,
+                        (peers) => {
+                          const { ref } = decodeExecutionJournalSettlement(input.inputJson);
+                          const original = readExecutionJournalInvocation(workspace, ref);
+                          const result = applyControlExecutionJournal(
+                            workspace,
+                            input,
+                            requireOriginalWorkspaceTurnOwner
+                          );
+                          applyWholeStopLoginRemoval(
+                            workspace,
+                            peers,
+                            departure,
+                            original,
+                            readExecutionJournalRoot(workspace, ref.execution).workId,
+                            decodeEndedExecutionStep(result)
+                          );
+                          return result;
+                        }
+                      );
+                    })()
+                  : applyControlExecutionJournal(
+                      workspace,
+                      input,
+                      requireOriginalWorkspaceTurnOwner
+                    );
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,

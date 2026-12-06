@@ -4160,7 +4160,9 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         value.operation === 'journal' &&
         typeof value.input === 'object' &&
         value.input !== null &&
-        Reflect.get(value.input, 'kind') === 'cancel-untouched-preparation';
+        (Reflect.get(value.input, 'kind') === 'cancel-untouched-preparation' ||
+          (Reflect.get(value.input, 'kind') === 'settle' &&
+            Object.hasOwn(value.input, 'stopLogin')));
       return (
         exactFields(value, [...scoped, 'input', ...(guardedJournal ? ['nanoHostPeers'] : [])]) &&
         (!guardedJournal || nanoHostProofPeers.safeParse(value.nanoHostPeers).success) &&
