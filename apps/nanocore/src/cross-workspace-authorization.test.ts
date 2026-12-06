@@ -134,6 +134,7 @@ const ROWS: readonly (readonly [string, RowKind] | readonly [string, RowKind, st
   ['workspace.create', 'no-scoped-identifier'],
   ['workspace.read', 'covered'],
   ['workspace.update', 'covered'],
+  ['workspace.repository-supply', 'covered'],
   ['workspace.dashboard', 'covered'],
   ['workspace.list', 'no-scoped-identifier'],
   ['workspace.resources', 'covered'],
@@ -500,6 +501,9 @@ const COVERED_CASES = [
   covered('workspace.invitation-list', denied, (f) => direct(f)),
   covered('workspace.update', denied, (f) =>
     direct(f, { requestId: requestId(), name: 'Boundary write attempt' })
+  ),
+  covered('workspace.repository-supply', denied, (f) =>
+    direct(f, { url: 'https://github.com/example/project.git', expectedRevision: null })
   ),
   covered('thread.list', denied, (f) => direct(f)),
   covered('thread.create', denied, (f) =>
