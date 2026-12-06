@@ -551,6 +551,7 @@ async function createCheckpointCloseoutFixture(
           operationId: command.operationId,
           schemaVersion: 2 as const,
           sequence: command.sequence,
+          ...(command.dbGeneration === undefined ? {} : { dbGeneration: command.dbGeneration }),
         };
         await settleNanoHostHarnessOperation(
           coreDb,

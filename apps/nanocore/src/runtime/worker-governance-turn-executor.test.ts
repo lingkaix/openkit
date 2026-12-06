@@ -18892,6 +18892,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
           operationId: command.operationId,
           schemaVersion: 2 as const,
           sequence: command.sequence,
+          ...(command.dbGeneration === undefined ? {} : { dbGeneration: command.dbGeneration }),
         };
         const completedAt = new Date().toISOString();
         const settlement = await harness.settle({
