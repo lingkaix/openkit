@@ -477,10 +477,10 @@ export async function retainCreateEpochHold(
     ...schedulerExecutionCorrelation(current),
     disposition: current.disposition,
     execution: 'unknown',
-    fenceRef: fence.receiptDigest,
+    fenceRef: fence.receipt.receiptDigest,
     outcomeRef: null,
   });
-  if (recordedFence?.fenceRef !== fence.receiptDigest)
+  if (recordedFence?.fenceRef !== fence.receipt.receiptDigest)
     throw new Error('NanoHost Create attempt fence could not be read back.');
 }
 

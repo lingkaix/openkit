@@ -245,6 +245,7 @@ describe('native no-Turn epoch fence', () => {
       'covered-close-ack-loss',
       'S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost',
     ],
+    ['covered-close-conflict', 'S5-CLOSE-ACK refuses a conflicting write-once acknowledgement'],
   ])('%s: %s', async (scenario) => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-nanohost-epoch-fence-'));
     const databasePath = join(root, 'state.sqlite');
@@ -509,7 +510,7 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(row(), before);
           };
           try {
-            if (scenario === 'covered-close-ack-loss') {
+            if (scenario === 'covered-close-ack-loss' || scenario === 'covered-close-conflict') {
               // Start with an exact, already-applied old fence, and authenticate readiness at h.
               const allocate = capture(allocation);
               begin(); stage(); settle(receipt);
@@ -520,6 +521,34 @@ describe('native no-Turn epoch fence', () => {
               const closing = { ...placement, generation: '9' };
               assert.deepEqual(restart.retirement, closing);
               const close = { kind: 'covered-close', placement: closing, receipt };
+              if (scenario === 'covered-close-conflict') {
+                begin(closing);
+                const insert = db.prepare('INSERT INTO nanohost_covered_close_acks VALUES (?, ?, ?, ?, 1, ?, ?)');
+                insert.run(closing.deploymentId, closing.runtimeTargetId, closing.physicalEpoch, 9,
+                  receipt.intent.requestId, 'foreign-digest');
+                const staged = row();
+                const settleCovered = () => write(() => settleNanoHostEpochInvalidation(db, receipt, closing));
+                assert.throws(settleCovered, /covered close acknowledgement conflicts/);
+                assert.deepEqual(row(), staged);
+                assert.equal(db.prepare('SELECT fence_receipt_digest FROM nanohost_covered_close_acks').pluck().get(),
+                  'foreign-digest');
+                // Remove only the deliberately contradictory fixture. A valid close writes once.
+                db.prepare('DELETE FROM nanohost_covered_close_acks').run();
+                settleCovered();
+                const ack = db.prepare('SELECT * FROM nanohost_covered_close_acks').get();
+                assert.deepEqual(ack, {
+                  deployment_id: closing.deploymentId, runtime_target_id: closing.runtimeTargetId,
+                  physical_epoch: closing.physicalEpoch, closed_generation: 9, schema_version: 1,
+                  fence_request_id: receipt.intent.requestId, fence_receipt_digest: receipt.receiptDigest,
+                });
+                const changes = db.prepare('SELECT total_changes()').pluck().get();
+                settleCovered();
+                assert.equal(db.prepare('SELECT total_changes()').pluck().get(), changes);
+                db.pragma('foreign_keys = ON');
+                db.prepare('DELETE FROM nanohost_runtime_targets WHERE target_id=?').run(closing.runtimeTargetId);
+                assert.deepEqual(db.prepare('SELECT * FROM nanohost_covered_close_acks').all(), []);
+                return;
+              }
               let loseAck = true;
               const admitted = {
                 ...store,

@@ -415,6 +415,7 @@ import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
+  pruneNanoHostCoveredCloseAcks,
   settleNanoHostEpochInvalidation,
   stageNanoHostEpochInvalidation,
   verifyNanoHostRetiringPlacement,
@@ -2247,8 +2248,54 @@ function applySandboxReleaseRefusalDrain(
     .immediate();
 }
 
-/** Applies one local tuple inside the existing owner transaction and savepoint. */
+/** Only settlement writers can remove a dependency on a covered Epoch close. */
+function canEndNanoHostCoveredCloseUse(mutation: NanoHostOwnerMutation): boolean {
+  switch (mutation.kind) {
+    case 'settle-invalidation':
+      return mutation.coveredPlacement !== undefined;
+    case 'harness-lifecycle':
+      return (
+        mutation.input.kind === 'sandbox.remove-for-harness' ||
+        mutation.input.kind === 'sandbox.remove-by-binding'
+      );
+    case 'harness-turn-lifecycle':
+      return mutation.input.kind === 'worker-retirement.cover';
+    case 'backend-session':
+      return (
+        mutation.input.kind === 'transition' &&
+        (mutation.input.toState === 'physical-cleaned' || mutation.input.toState === 'cleaned')
+      );
+    case 'recovery-classification': {
+      const input = mutation.input.classification;
+      return (
+        input.kind === 'retire-orphan' ||
+        input.kind === 'finish-cleanup' ||
+        (input.kind === 'transition' && input.toState === 'physical-cleaned')
+      );
+    }
+    case 'cleanup-only-classification':
+    case 'sandbox-release-refusal-detach':
+    case 'worker-storage-purge':
+      return true;
+    case 'worker-storage-binding':
+      return mutation.reservation === undefined;
+    default:
+      return false;
+  }
+}
+
+/** Applies one local tuple and settles its close dependency in the same savepoint. */
 function applyNanoHostOwnerMutation(
+  owner: OwnedDatabase,
+  openingRequestId: number,
+  mutation: NanoHostOwnerMutation
+): NanoHostOwnerMutationResult {
+  const result = applyNanoHostOwnerMutationBody(owner, openingRequestId, mutation);
+  if (canEndNanoHostCoveredCloseUse(mutation)) pruneNanoHostCoveredCloseAcks(owner.sqlite);
+  return result;
+}
+
+function applyNanoHostOwnerMutationBody(
   owner: OwnedDatabase,
   openingRequestId: number,
   mutation: NanoHostOwnerMutation

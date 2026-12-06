@@ -12160,9 +12160,9 @@ describe('nanocore server', () => {
         minimumGeneration: 1,
       };
       const applied = readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, null);
-      expect(applied).toMatchObject({ disposition: 'applied' });
+      expect(applied).toMatchObject({ receipt: { disposition: 'applied' } });
       expect(
-        readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, applied!.receiptDigest)
+        readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, applied!.receipt.receiptDigest)
       ).toEqual(applied);
       expect(
         readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, 'f'.repeat(64))

@@ -666,8 +666,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_records",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 208,
-          "lineEnd": 208
+          "lineStart": 219,
+          "lineEnd": 219
         }
       ],
       "tests": [
@@ -696,8 +696,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_rejected_evidence",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 223,
-          "lineEnd": 223
+          "lineStart": 234,
+          "lineEnd": 234
         }
       ],
       "tests": [
@@ -726,8 +726,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_sequence_fingerprints",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 239,
-          "lineEnd": 239
+          "lineStart": 250,
+          "lineEnd": 250
         }
       ],
       "tests": [
@@ -881,8 +881,8 @@
         {
           "heading": "SQLite Authority Families",
           "path": "docs/specs/20261017-retained_format_register.md",
-          "lineStart": 191,
-          "lineEnd": 217
+          "lineStart": 192,
+          "lineEnd": 218
         }
       ],
       "schemaTypes": [
@@ -1786,6 +1786,42 @@
       ]
     },
     {
+      "id": "nanohost_covered_close_acks",
+      "name": "Native covered-close acknowledgement",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "S5-EPOCH-G1",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1702,
+        "lineEnd": 1702
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "nanohost_covered_close_acks",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 92,
+          "lineEnd": 92
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6316,
+          "lineEnd": 6316,
+          "name": "second successor after exact fence before cover (S5-CLOSE-ACK)"
+        },
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 248,
+          "lineEnd": 248,
+          "name": "S5-CLOSE-ACK refuses a conflicting write-once acknowledgement"
+        }
+      ]
+    },
+    {
       "id": "nanohost_epoch_vault_fence_receipt",
       "name": "NanoHost epoch Vault fence receipt",
       "kind": "wire-concept",
@@ -1818,6 +1854,12 @@
           "lineStart": 2319,
           "lineEnd": 2319,
           "name": "S5-EPOCH-G1 applies the real restart twice"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6315,
+          "lineEnd": 6315,
+          "name": "cross-Epoch after exact fence before cover (FIXR1-1)"
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
@@ -1953,8 +1995,8 @@
           "kind": "sqlite-schema",
           "symbol": "worker_retirement_coverage",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 269,
-          "lineEnd": 269
+          "lineStart": 280,
+          "lineEnd": 280
         }
       ],
       "tests": [

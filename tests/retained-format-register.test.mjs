@@ -23,7 +23,7 @@ function sqliteRows() {
 }
 
 test('the retained-format register places every NanoHost baseline table in the NanoHost journal', () => {
-  assert.equal(tables.length, 14);
+  assert.equal(tables.length, 17);
   assert.deepEqual(
     journal.entries.map((entry) => [entry.idx, entry.tag]),
     [[0, '0000_baseline']]

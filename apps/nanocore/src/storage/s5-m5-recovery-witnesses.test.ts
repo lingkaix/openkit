@@ -840,7 +840,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             minimumGeneration: 1,
           },
           null
-        );
+        )?.receipt;
         expect(receipt?.disposition).toBe('applied');
         expect(cold.readAttempt(attempt.attemptId)).toMatchObject({
           phase: 'closing',
@@ -2103,7 +2103,8 @@ function s5RedWitness<Context>(
   name: string,
   setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
   decide: (context: Context) => Promise<void> | void,
-  declaredSkip?: string
+  declaredSkip?: string,
+  qualified = false
 ): void {
   const suite = declaredSkip ? describe.skip : describe;
   suite(declaredSkip ? `${name} [DECLARED SKIP: ${declaredSkip}]` : name, () => {
@@ -2119,7 +2120,7 @@ function s5RedWitness<Context>(
         await fn();
       }
     }, 30_000);
-    const check = declaredSkip ? it : it.fails;
+    const check = declaredSkip || qualified ? it : it.fails;
     check(
       'satisfies the S5 deciding invariant',
       async () => {
@@ -2614,7 +2615,9 @@ async function createS5LiveCoreFixture(
         // the attempt must stay held (recovery-required), never opening the removed gate.
         expect(cold.readStorageBindings()[0]?.state).not.toBe('idle');
         expect(cold.readAttempt(attemptId).phase).not.toBe('closed');
-      }
+      },
+      undefined,
+      true // S5 requires authenticated physical writer detachment, not the fence alone.
     );
 
     // ---------------------------------------------------------------------------

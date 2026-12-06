@@ -5,6 +5,7 @@ export const nanoHostStoreDescriptor = {
     'agent_session_runtime_binding_image_digests',
     'agent_session_runtime_bindings',
     'harness_instance_records',
+    'nanohost_covered_close_acks',
     'nanohost_integration_identities',
     'nanohost_runtime_targets',
     'nanohost_transport_tokens',

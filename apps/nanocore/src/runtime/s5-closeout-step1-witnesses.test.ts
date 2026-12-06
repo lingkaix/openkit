@@ -109,7 +109,8 @@ function initializedTargetsOf(
 function s5Step1Witness<Context>(
   name: string,
   setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
-  decide: (context: Context) => Promise<void> | void
+  decide: (context: Context) => Promise<void> | void,
+  qualified = false
 ): void {
   describe(name, () => {
     let context: Context;
@@ -124,9 +125,14 @@ function s5Step1Witness<Context>(
         await fn();
       }
     }, 30_000);
-    it.fails('satisfies the S5 deciding invariant', async () => {
-      await decide(context);
-    }, 60_000);
+    const check = qualified ? it : it.fails;
+    check(
+      'satisfies the S5 deciding invariant',
+      async () => {
+        await decide(context);
+      },
+      60_000
+    );
   });
 }
 
@@ -941,6 +947,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
           retained: [],
         })
       ).toEqual({ status: 204, body: '' });
-    }
+    },
+    true // S6 canonical Epochs now qualify the original transport witness.
   );
 });

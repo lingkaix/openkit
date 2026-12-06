@@ -69,6 +69,14 @@ export interface WorkerEnvironmentStorageInspection {
   }[];
 }
 
+/** Admitted read-only inspection of one exact Core storage association. */
+export type WorkerStorageInspector = (input: {
+  readonly authorize: () => boolean;
+  readonly binding: WorkerStorageBinding;
+  readonly commandRequestId: string;
+  readonly signal?: AbortSignal;
+}) => Promise<WorkerEnvironmentStorageInspection>;
+
 /** Existing fixed NanoHost effects exposed to the bounded environment operation owner. */
 export interface WorkerEnvironmentRuntimeEffects {
   /** Acquires/builds and inspects one exact authored image without mounting or draining work. */
@@ -93,13 +101,7 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly image: AgentEnvironmentPackage['runtime']['image'];
     readonly operation: 'image.acquire' | 'image.build';
   }): Promise<unknown>;
-  /** Inspects one already-authorized exact Core association. */
-  inspectStorage(input: {
-    readonly authorize: () => boolean;
-    readonly binding: WorkerStorageBinding;
-    readonly commandRequestId: string;
-    readonly signal?: AbortSignal;
-  }): Promise<WorkerEnvironmentStorageInspection>;
+  readonly inspectStorage: WorkerStorageInspector;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
     readonly authorize: () => boolean;
