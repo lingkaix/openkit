@@ -26174,6 +26174,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         ] as const) {
           let observed = false;
           const beforeAnchor = readAdmittedTestNanoHost(currentDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId));
+          const { placementJson } = readAdmittedTestNanoHost(currentDb, (sqlite) => sqlite.prepare(
+            'SELECT original_placement_json AS placementJson FROM worker_backend_sessions WHERE attempt_id = ?'
+          ).get(attemptId)) as { placementJson: string };
+          expect(beforeAnchor?.originalPlacement?.originalEpoch).toBe(anchor.originPhysicalEpoch);
           const beforeTarget = readAdmittedTestNanoHost(currentDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId));
           const originalTarget = readAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
             .prepare(
@@ -26235,16 +26239,16 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                   expect(removedFence).toBe(true);
                   expect(attempts.requireSchedulerExecutionAttempt(currentDb, attemptId).fenceRef).toBeNull();
                 }
-                else if (fact === 'anchor-origin')
-                  mutateAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
-                    .prepare(
-                      'UPDATE worker_backend_sessions SET origin_physical_epoch = ? WHERE attempt_id = ?'
-                    )
-                    .run(
-                      'hepoch_019af584-0001-7abc-8123-456789abcdef',
-                      attemptId
-                    ));
-                else if (fact === 'current-epoch')
+                else if (fact === 'anchor-origin') {
+                  // S5-ORIGINAL-CENSUS: a decodable foreign anchor is distinct from a corrupt pin.
+                  const foreignEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+                  mutateAdmittedTestNanoHost(currentDb, (sqlite) => {
+                    expect(sqlite.prepare(`UPDATE worker_backend_sessions
+                      SET origin_physical_epoch = ?, original_placement_json = ? WHERE attempt_id = ?`)
+                      .run(foreignEpoch, JSON.stringify({ ...JSON.parse(placementJson), originalEpoch: foreignEpoch }), attemptId).changes)
+                      .toBe(1);
+                  });
+                } else if (fact === 'current-epoch')
                   mutateAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
                     .prepare(
                       'UPDATE nanohost_runtime_targets SET physical_epoch = ? WHERE target_id = ?'
@@ -26285,9 +26289,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                 } else if (fact === 'anchor-origin')
                   mutateAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
                     .prepare(
-                      'UPDATE worker_backend_sessions SET origin_physical_epoch = ? WHERE attempt_id = ?'
+                      'UPDATE worker_backend_sessions SET origin_physical_epoch = ?, original_placement_json = ? WHERE attempt_id = ?'
                     )
-                    .run(anchor.originPhysicalEpoch, attemptId));
+                    .run(anchor.originPhysicalEpoch, placementJson, attemptId));
                 else if (fact === 'current-epoch')
                   mutateAdmittedTestNanoHost(currentDb, (sqlite) => sqlite
                     .prepare(
