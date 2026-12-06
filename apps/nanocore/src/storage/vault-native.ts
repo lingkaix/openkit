@@ -1964,6 +1964,7 @@ export function applyWholeStopLoginRemoval(
     original.carriage.requestId !== requestId ||
     original.control.operationId !== requestId ||
     ended.state !== 'completed' ||
+    ended.span.endTimeUnixNano < original.clock.admittedUnixNano ||
     !isDeepStrictEqual(ended.control.outputRefs, [commandInputHash(stop)])
   )
     return;
@@ -1986,6 +1987,7 @@ export function applyWholeStopLoginRemoval(
     JOIN sandbox_participants p ON p.agent_session_runtime_binding_id = b.agent_session_runtime_binding_id
       AND p.harness_instance_id = h.harness_instance_id AND p.sandbox_incarnation = s.sandbox_runtime_id
     WHERE b.agent_session_runtime_binding_id = ? AND h.harness_instance_id = ?
+      AND b.schema_version = 1 AND h.schema_version = 1 AND p.schema_version = 1
       AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
       AND s.sandbox_runtime_id = ? AND s.sandbox_binding_ref = ? AND s.origin_physical_epoch = ?
       AND t.target_id = ? AND t.physical_epoch = s.origin_physical_epoch AND t.ready = 1
@@ -2021,7 +2023,15 @@ export function applyWholeStopLoginRemoval(
   const ms = Number(ended.span.endTimeUnixNano / 1_000_000n);
   if (!Number.isSafeInteger(ms) || ms > Date.now() || ms <= 0) return;
   const now = new Date(ms).toISOString();
-  if (login.data.lastDeparture && now < login.data.lastDeparture.completedAt) return;
+  const left = login.data.lastLeftAt[input.referenceId];
+  if (
+    (login.data.lastDeparture && now < login.data.lastDeparture.completedAt) ||
+    (left && now < left) ||
+    (!left &&
+      Object.values(login.data.lastLeftAt).filter((time) => ms - Date.parse(time) < 60_000)
+        .length >= 256)
+  )
+    return;
   writeControlThreadLoginProjection(db, {
     threadId: attempt.threadId,
     revision: thread.revision,

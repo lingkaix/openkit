@@ -359,7 +359,8 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
-      retiringSandboxId: firstTurn.sandboxId,
+      // Keep one independently reusable Sandbox for the real successor-Epoch check.
+      keepResidentForRestart: true,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
@@ -584,7 +585,7 @@ async function runPublicWorkerMcpTurn(input: {
     wait(sequence: number): Promise<void>;
   };
   priorArtifact?: { artifactId: string; turnId: string };
-  retiringSandboxId?: string;
+  keepResidentForRestart?: boolean;
   startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
 }) {
@@ -618,28 +619,6 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.retiringSandboxId) {
-    for (const [operation, state] of [
-      ['bridge.close', 'closed'],
-      ['sandbox.delete', 'deleted'],
-    ]) {
-      const { command } = await waitForEffect(h2, operation, () => taskFailure);
-      assert.equal(command.sandboxId, input.retiringSandboxId);
-      await settleJsonEffect(h2, operation, {
-        requestId: command.requestId,
-        sandboxId: command.sandboxId,
-        state,
-        ...(operation === 'sandbox.delete'
-          ? {
-              proofKind: 'exact',
-              incarnationId: command.incarnationId,
-              originPhysicalEpoch: input.physicalEpoch,
-              observingPhysicalEpoch: input.physicalEpoch,
-            }
-          : {}),
-      });
-    }
-  }
   if (input.startupPredecessor) {
     const { command, response } = await waitForEffect(h2, 'sandbox.delete', () => taskFailure);
     const original = input.startupPredecessor;
@@ -1016,15 +995,17 @@ async function runPublicWorkerMcpTurn(input: {
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
     cleanupState: 'clean',
-    nativeHandleDigest: null,
-    nativeHandleState: 'pending',
+    nativeHandleDigest: input.keepResidentForRestart ? 'a'.repeat(64) : null,
+    nativeHandleState: input.keepResidentForRestart ? 'ready' : 'pending',
     state: 'open',
   });
 
   const exports: Array<{ presence: string; relativePath: string }> = [];
-  let closed = false;
+  let stopped = false;
+  let bridgeClosed = false;
+  let warmCompleted = false;
   const closeDeadline = Date.now() + 30_000;
-  while (!closed && Date.now() < closeDeadline) {
+  while (!stopped && !warmCompleted && Date.now() < closeDeadline) {
     throwIfFailed(taskFailure);
     const exported = await pollEffect(h2, 'file.export');
     if (exported.status === 200) {
@@ -1054,28 +1035,57 @@ async function runPublicWorkerMcpTurn(input: {
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
     const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
-    if (nextHarness.status === 200) {
-      const command = parseJson(nextHarness, 'session.close command');
-      assert.equal(command.operation, 'session.close');
-      harnessOperations.push(command.operation);
-      await settleHarness(h2, integrationBindingRef, command, {
-        childState: 'absent',
-        privateState: 'absent',
+    assert.equal(
+      nextHarness.status,
+      204,
+      'U2 rc2 does not dispatch local close for an active Turn.'
+    );
+    const bridge = await pollEffect(h2, 'bridge.close');
+    if (bridge.status === 200) {
+      assert.equal(input.keepResidentForRestart, undefined);
+      const command = parseJson(bridge, 'bridge.close command');
+      assert.equal(command.sandboxId, sandboxId);
+      assert.equal(command.incarnationId, incarnationId);
+      await settleJsonEffect(h2, 'bridge.close', {
+        requestId: command.requestId,
+        sandboxId,
         state: 'closed',
       });
-      closed = true;
+      bridgeClosed = true;
+      continue;
+    }
+    assert.equal(bridge.status, 204, responseFailure('bridge.close poll', bridge));
+    const stop = await pollEffect(h2, 'sandbox.delete');
+    if (stop.status === 200) {
+      assert.equal(input.keepResidentForRestart, undefined);
+      assert.equal(bridgeClosed, true);
+      const command = parseJson(stop, 'whole Stop command');
+      assert.equal(command.sandboxId, sandboxId);
+      assert.equal(command.incarnationId, incarnationId);
+      await settleJsonEffect(h2, 'sandbox.delete', {
+        requestId: command.requestId,
+        sandboxId,
+        incarnationId,
+        state: 'deleted',
+        proofKind: 'exact',
+        originPhysicalEpoch: input.physicalEpoch,
+        observingPhysicalEpoch: input.physicalEpoch,
+      });
+      stopped = true;
     } else {
-      assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
-      await sleep(10);
+      assert.equal(stop.status, 204, responseFailure('whole Stop poll', stop));
+      if (input.keepResidentForRestart) {
+        const observed = await publicOperation(app, 'task.start', taskInput, 202);
+        warmCompleted = StartTaskModeResponseSchema.parse(observed).state === 'completed';
+      }
+      if (!warmCompleted) await sleep(10);
     }
   }
-  assert.ok(closed, 'NanoHost Harness session.close was not dispatched.');
-  assert.deepEqual(harnessOperations, [
-    'session.open',
-    'turn.start',
-    'session.inspect',
-    'session.close',
-  ]);
+  assert.ok(
+    input.keepResidentForRestart ? warmCompleted : stopped,
+    'The original Turn did not reach its expected closeout.'
+  );
+  assert.deepEqual(harnessOperations, ['session.open', 'turn.start', 'session.inspect']);
   const captureRelativeRoot = `${environmentPackage.scope.threadId}/codex/capture/${environmentPackage.scope.turnId}/`;
   assert.deepEqual(exports, [
     { presence: 'required', relativePath: `${captureRelativeRoot}events.jsonl` },
@@ -1142,7 +1152,10 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(artifact.origin.turnId, task.turn.id);
   }
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
-  assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
+  assert.deepEqual(
+    collections,
+    input.keepResidentForRestart ? ['baseline', 'capture'] : ['baseline', 'capture', 'capture']
+  );
   assert.ok(importCount >= 1);
   return {
     turnId: task.turn.id,
