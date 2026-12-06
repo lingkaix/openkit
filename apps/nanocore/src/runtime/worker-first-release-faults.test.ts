@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, constants, createServer } from 'node:http2';
@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -21,7 +21,10 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  currentWorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
 import { loadRuntimeConfig } from '../config/runtime-config.js';
@@ -74,6 +77,9 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
+import { createVaultReference } from '../vault/vault-references.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
@@ -125,7 +131,11 @@ import {
   getSchedulerPreparationClaims,
   runSchedulerDispatchLoop,
 } from './scheduler-dispatch-loop.js';
-import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
+import { steerTask } from './task-steer.js';
+import {
+  createConfiguredWorkerLifecycleRuntime,
+  QUALIFIED_STEER_PINS,
+} from './turn-executor-factory.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import {
   getWorkerControlAcceptedFinalStatus,
@@ -341,6 +351,37 @@ function onNative<Value>(
   return readAdmittedTestNanoHost(coreDb, (sqlite) => read({ sqlite }));
 }
 
+/** Admits an independent human to the fixture Workspace through its actual membership writer. */
+function addHarnessFixtureMember(
+  coreDb: CoreDb,
+  workspaceId: string,
+  ownerId: string,
+  memberId: string,
+  email: string
+) {
+  seedVerifiedTestUser(coreDb, memberId, email);
+  coreDb.sqlite
+    .transaction(() => {
+      const invitation = createWorkspaceInvitation({
+        authorization: workspaceMembershipDecisionFixture(coreDb, ownerId, workspaceId),
+        coreDb,
+        inviterUserId: ownerId,
+        inviteeEmail: email,
+        workspaceId,
+      });
+      if (invitation.kind !== 'created')
+        throw new Error('Harness fixture invitation was not created.');
+      const joined = acceptWorkspaceInvitation({
+        coreDb,
+        inviteeUserId: memberId,
+        invitationId: invitation.invitation.invitationId,
+        expectedRevision: invitation.invitation.revision,
+      });
+      if (joined.kind !== 'accepted') throw new Error('Harness fixture member did not join.');
+    })
+    .immediate();
+}
+
 /** Composes real scheduler, Core attempt, control routes, private poll/result routes and Turn closeout over the existing external-effect double. */
 async function faultFixture({
   alignFixtureWall = false,
@@ -353,6 +394,8 @@ async function faultFixture({
   afterStorageReserve,
   omitOriginalReservation = false,
   launchAsMember = false,
+  launchWithVaultGrant = false,
+  qualifiedSteerTurn = false,
   receiptStoreId,
   wireCreate = false,
   priorVolume = false,
@@ -370,6 +413,10 @@ async function faultFixture({
   /** Models a V1 binding reservation with no original Sandbox authority. */
   omitOriginalReservation?: boolean;
   launchAsMember?: boolean;
+  /** Supplies one real revocable grant with synthetic material to the launch. */
+  launchWithVaultGrant?: boolean;
+  /** Publishes the ordinary Turn identity and the qualified adapter pin for real steering. */
+  qualifiedSteerTurn?: boolean;
   /** S3 readiness attestation of the Host receipt store (design section 4); omitted keeps today's body. */
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
@@ -384,7 +431,9 @@ async function faultFixture({
   const coreDb = openCoreDb(dataRoot);
   // Register before awaited setup so failure cannot remove a live native writer's root.
   let finalizeFixture: (() => Promise<void>) | undefined;
+  let vault: ReturnType<typeof createVaultUnlockState> | undefined;
   const cleanup = async () => {
+    vault?.lock();
     await shutdownControlStoreWorkerClient();
     if (coreDb.sqlite.open) coreDb.sqlite.close();
     rmSync(dataRoot, { recursive: true, force: true });
@@ -410,31 +459,71 @@ async function faultFixture({
   });
   const faultWorkspace = 'ws_00000000-0000-7000-8000-000000000001';
   const launchUser = launchAsMember ? testEntityId('usr', 'u2-launch-member') : faultOwner;
-  if (launchAsMember) {
-    const email = 'u2-launch-member@example.invalid';
-    seedVerifiedTestUser(coreDb, launchUser, email);
-    coreDb.sqlite
-      .transaction(() => {
-        const invitation = createWorkspaceInvitation({
-          authorization: workspaceMembershipDecisionFixture(coreDb, faultOwner, faultWorkspace),
-          coreDb,
-          inviterUserId: faultOwner,
-          inviteeEmail: email,
-          workspaceId: faultWorkspace,
-        });
-        if (invitation.kind !== 'created')
-          throw new Error('U2 fixture invitation was not created.');
-        const joined = acceptWorkspaceInvitation({
-          coreDb,
-          inviteeUserId: launchUser,
-          invitationId: invitation.invitation.invitationId,
-          expectedRevision: invitation.invitation.revision,
-        });
-        if (joined.kind !== 'accepted') throw new Error('U2 fixture member did not join.');
-      })
-      .immediate();
+  const turnId = qualifiedSteerTurn
+    ? deriveEntityId('tu', [
+        JSON.stringify({ kind: 'user', id: launchUser }),
+        faultWorkspace,
+        'th_00000000-0000-7000-8000-000000000001',
+        requestId,
+        null,
+      ])
+    : testEntityId('tu', 'fault-turn');
+  if (launchAsMember)
+    addHarnessFixtureMember(
+      coreDb,
+      faultWorkspace,
+      faultOwner,
+      launchUser,
+      'u2-launch-member@example.invalid'
+    );
+  const launchGrantId = launchWithVaultGrant
+    ? testEntityId('grant', 'held-harness-launch-grant')
+    : undefined;
+  if (launchGrantId) {
+    const referenceId = testEntityId('vault', 'held-harness-launch-material');
+    vault = createVaultUnlockState({
+      backendKind: 'encrypted-file',
+      storeDir: join(dataRoot, 'test-vault'),
+    });
+    vault.unlock({ masterKey: randomBytes(32) });
+    vault.backend().store({
+      referenceId,
+      material: 'synthetic-held-launch',
+      metadata: { ownerScope: 'server' },
+    });
+    await createVaultReference(coreDb, {
+      referenceId,
+      ownerScope: 'server',
+      displayName: 'Held launch fixture',
+      secretKind: 'mcp-credential',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://server/vault/${referenceId}`,
+    });
+    await createVaultGrant(coreDb, {
+      grantId: launchGrantId,
+      vaultReferenceId: referenceId,
+      ownerScope: 'server',
+      lifetime: 'agent-session',
+      targetAgentSessionId: testEntityId('as', 'fault-session'),
+      allowedInjectionPaths: ['runtime-env'],
+    });
   }
-  const setup = createTestAgentSetup({ requiredCapabilities: ['trusted-worker-inference-relay'] });
+  const setup = createTestAgentSetup({
+    requiredCapabilities: ['trusted-worker-inference-relay'],
+    ...(launchGrantId
+      ? {
+          credentialDeclarations: [
+            {
+              id: 'held_launch',
+              visibility: 'runtime-env' as const,
+              vaultGrantId: launchGrantId,
+              targetEnvVarName: 'OPENKIT_TEST_LAUNCH',
+            },
+          ],
+        }
+      : {}),
+  });
+  if (qualifiedSteerTurn) setup.manifest.runtime.version = QUALIFIED_STEER_PINS.codex;
   // The fixture joins the admitted NanoHost owner of its root the way the App does (`app.ts`).
   const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
   // A virtual-time case carries its clock to the owner as the caller-supplied `acceptedAt`; the real
@@ -497,6 +586,7 @@ async function faultFixture({
     env: {},
     store,
     workerControlGateway: gateway,
+    ...(vault ? { vaultBackend: () => vault!.backend() } : {}),
     nanoHostSessionDispatch: runtimeDispatch,
     nanoHostRecovery:
       beforeStorageAttachment || afterStorageReserve
@@ -736,10 +826,13 @@ async function faultFixture({
     { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     null,
     {
-      turnId: testEntityId('tu', 'fault-turn'),
+      turnId,
       agentId: setup.manifest.id,
       status: 'pending',
       executorKind: 'worker',
+      ...(qualifiedSteerTurn
+        ? { triggerSource: { kind: 'user-input' as const, summary: 'Ordinary fixture Turn' } }
+        : {}),
       commandReceipt: {
         key: commandRequestKey('turn.start', requestId, scope),
         command: 'turn.start',
@@ -792,7 +885,7 @@ async function faultFixture({
     requestId,
     requestedAgentId: setup.manifest.id,
     threadId: 'th_00000000-0000-7000-8000-000000000001',
-    turnId: testEntityId('tu', 'fault-turn'),
+    turnId,
     text: 'Exercise a bounded worker fault',
     triggerActor: { kind: 'user', id: launchUser },
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -808,6 +901,7 @@ async function faultFixture({
   const enqueued = {
     'session.open': enqueueSignal(),
     'turn.start': enqueueSignal(),
+    'turn.steer': enqueueSignal(),
     'session.inspect': enqueueSignal(),
     'session.close': enqueueSignal(),
     'turn.interrupt': enqueueSignal(),
@@ -836,13 +930,13 @@ async function faultFixture({
   const startObserver = vi
     .spyOn(runtime.turnExecutor, 'startTurn')
     .mockImplementation((...args) => {
-      if (!originalTask && args[0] === store && args[1] === testEntityId('tu', 'fault-turn')) {
+      if (!originalTask && args[0] === store && args[1] === turnId) {
         // This exact existing claim outlives the public early acknowledgement and executor rejection.
         originalClaim = getSchedulerPreparationClaims(coreDb).get('fault-queue');
         void originalClaim?.catch(() => undefined);
       }
       const task = startOriginal(...args);
-      if (!originalTask && args[0] === store && args[1] === testEntityId('tu', 'fault-turn')) {
+      if (!originalTask && args[0] === store && args[1] === turnId) {
         originalTask = task;
         originalEntered.resolve({ task });
       }
@@ -946,7 +1040,7 @@ async function faultFixture({
       lineage: {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: testEntityId('tu', 'fault-turn'),
+        turnId,
         agentSessionId: testEntityId('as', 'fault-session'),
         packageSnapshotId: String(command.body.packageSnapshotId),
         requestId,
@@ -1006,6 +1100,7 @@ async function faultFixture({
     coreDb,
     store,
     requestId,
+    launchGrantId,
     schedulerClaim: () => originalClaim!,
     nativeOwner: nanoHostStorage.value.owner,
     integration: () => {
@@ -1220,7 +1315,7 @@ async function faultFixture({
           lineage: {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
-            turnId: testEntityId('tu', 'fault-turn'),
+            turnId,
             agentSessionId: testEntityId('as', 'fault-session'),
             packageSnapshotId: String(command.body.packageSnapshotId),
             requestId,
@@ -4212,6 +4307,168 @@ it.each([
     release.resolve();
     await polled?.catch(() => undefined);
     await closeReleaseRefusalFixture(f);
+  }
+});
+
+it.each(['session.open', 'turn.start'] as const)(
+  'refuses a held %s after the original Vault grant is revoked',
+  async (operation) => {
+    const f = await faultFixture({ launchWithVaultGrant: true, orderReleaseRefusalRecycle: true });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let polled: ReturnType<typeof f.poll> | undefined;
+    try {
+      if (operation === 'turn.start') {
+        const opened = await f.dispatch('session.open');
+        await f.result(opened, {
+          ...ready,
+          state: 'open',
+          maxActiveTurns: opened.body.maxActiveTurns,
+        });
+      }
+      await f.waitQueued(operation);
+      f.holdNextHarnessCarriage(entered.resolve, release.promise);
+      polled = f.poll();
+      await Promise.race([
+        entered.promise,
+        polled.then((response) => {
+          throw new Error(`Poll ended before the held handoff: ${response.status}`);
+        }),
+      ]);
+      const grantId = f.launchGrantId!;
+      expect(getVaultGrant(f.coreDb, grantId)?.status).toBe('active');
+      await revokeVaultGrant(f.coreDb, { grantId });
+      expect(getVaultGrant(f.coreDb, grantId)?.status).toBe('revoked');
+      const original = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
+      expect(
+        currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, original, 'runtime.launch', true)
+      ).not.toBeNull();
+      release.resolve();
+      const { status, body } = await polled;
+      expect({ status, empty: body.length === 0 }).toEqual({ status: 204, empty: true });
+    } finally {
+      release.resolve();
+      await polled?.catch(() => undefined);
+      await closeReleaseRefusalFixture(f);
+    }
+  }
+);
+
+it('refuses a held steer after withdrawing the steering member, not the original launcher', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true, qualifiedSteerTurn: true });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let polled: ReturnType<typeof f.poll> | undefined;
+  let steering: ReturnType<typeof steerTask> | undefined;
+  try {
+    const open = await f.dispatch('session.open');
+    await f.result(open, { ...ready, state: 'open', maxActiveTurns: open.body.maxActiveTurns });
+    const start = await f.dispatch('turn.start');
+    await f.result(start, { ...ready, state: 'started' });
+    const control = f.controlClient(start);
+    await control.recordHeartbeat({ status: 'starting' });
+    await control.recordHeartbeat({ status: 'running' });
+    const admission = requireSchedulerAdmissionEntry(f.coreDb, 'fault-queue');
+    const { workspaceId, threadId, turnId } = admission;
+    const owner = admission.triggerActor.id;
+    const member = testEntityId('usr', 'u2-steering-member');
+    const actor = { kind: 'local' as const, userId: member };
+    const actorRef = { kind: 'user' as const, id: member };
+    addHarnessFixtureMember(f.coreDb, workspaceId, owner, member, 'u2-steering@example.invalid');
+    const authority = () =>
+      currentWorkspaceAuthority(f.coreDb, workspaceId, actorRef, 'turn.run', true, actor);
+    expect(authority()).not.toBeNull();
+    steering = steerTask(
+      { store: f.store, turnExecutor: f.turnExecutor, inflightCommands: new WeakMap() },
+      {
+        workspaceId,
+        threadId,
+        turnId,
+        input: 'Read the held test message',
+        requestId: randomUUID(),
+      },
+      {
+        kind: 'public',
+        actor,
+        actorRef,
+        scope: { kind: 'workspace', workspaceId },
+        recheckAdmission: async () => {
+          if (!authority()) throw new Error('Steering membership is no longer current.');
+        },
+      }
+    );
+    void steering.catch(() => undefined);
+    await Promise.race([
+      f.waitQueued('turn.steer'),
+      steering.then(() => {
+        throw new Error('Steer returned before carriage.');
+      }),
+    ]);
+    f.holdNextHarnessCarriage(entered.resolve, release.promise);
+    polled = f.poll();
+    await Promise.race([
+      entered.promise,
+      polled.then((response) => {
+        throw new Error(`Poll ended before held steer: ${response.status}`);
+      }),
+    ]);
+    const membership = getWorkspaceMember(f.coreDb, workspaceId, member);
+    expect(membership?.status).toBe('active');
+    expect(
+      f.coreDb.sqlite
+        .transaction(() =>
+          removeWorkspaceMember({
+            coreDb: f.coreDb,
+            actorUserId: owner,
+            memberUserId: member,
+            workspaceId,
+            authorization: workspaceMembershipDecisionFixture(f.coreDb, owner, workspaceId),
+            expectedRevision: membership!.revision,
+          })
+        )
+        .immediate()
+    ).toMatchObject({ kind: 'removed' });
+    expect(authority()).toBeNull();
+    expect(
+      currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true)
+    ).not.toBeNull();
+    release.resolve();
+    const { status, body } = await polled;
+    if (status === 200) {
+      // Join the unexpected send in the red control; do not strand the original test Worker.
+      const sent: NanoHostHarnessCommand = JSON.parse(body);
+      await f.result(sent, {
+        state: 'accepted',
+        turnId,
+        inputItemId: sent.body.inputItemId,
+        inputDigest: sent.body.inputDigest,
+      });
+    }
+    const steerResolved = await steering.then(
+      () => true,
+      () => false
+    );
+    f.sealTranscript(start);
+    await control.recordFinalStatus({ sequence: 1, status: 'completed', stopReason: 'completed' });
+    if (status === 200) {
+      await vi.advanceTimersByTimeAsync(100);
+      await f.result(await f.dispatch('session.inspect'), {
+        ...ready,
+        state: 'open',
+        childState: 'running',
+        cleanupState: 'clean',
+      });
+    }
+    expect({ status, empty: body.length === 0, steerResolved }).toEqual({
+      status: 204,
+      empty: true,
+      steerResolved: false,
+    });
+  } finally {
+    release.resolve();
+    await polled?.catch(() => undefined);
+    await closeReleaseRefusalFixture(f);
+    await steering?.catch(() => undefined);
   }
 });
 
