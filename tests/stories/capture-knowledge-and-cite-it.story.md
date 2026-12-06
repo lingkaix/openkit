@@ -1,5 +1,11 @@
 ---
 id: capture-knowledge-and-cite-it
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Save a source and cite it in an answer
 persona: User who wants an answer grounded in something they saved
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
-contracts: legacy:docs/specs/20260702-knowledge_store_governance_rules.md, legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md, legacy:docs/specs/20260703-knowledge_store_implementation.md, legacy:docs/specs/20260704-chat_mode_assistant.md, legacy:docs/specs/20260909-knowledge_notebook_editing.md
+anchors:
+  - legacy:docs/specs/20260702-knowledge_store_governance_rules.md
+  - legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md
+  - legacy:docs/specs/20260703-knowledge_store_implementation.md
+  - legacy:docs/specs/20260704-chat_mode_assistant.md
+  - legacy:docs/specs/20260909-knowledge_notebook_editing.md
 ---
 
 ## Intent

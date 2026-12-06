@@ -1,5 +1,11 @@
 ---
 id: provider-credential-subscription-reply
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Configure one provider and receive one reply
 persona: Operator setting up a model for ordinary chat
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 600
 requires_real_provider: true
 requires_real_codex: false
-contracts: legacy:docs/specs/20260721-provider_subscription_accounts.md, docs/core/vault.md, legacy:docs/specs/20260526-llm_gateway_responses_api.md, legacy:docs/specs/20260704-chat_mode_assistant.md, legacy:docs/specs/20260703-audit_usage_evidence_records.md
+anchors:
+  - legacy:docs/specs/20260721-provider_subscription_accounts.md
+  - unresolved:docs/core/vault.md
+  - legacy:docs/specs/20260526-llm_gateway_responses_api.md
+  - legacy:docs/specs/20260704-chat_mode_assistant.md
+  - legacy:docs/specs/20260703-audit_usage_evidence_records.md
 ---
 
 ## Intent

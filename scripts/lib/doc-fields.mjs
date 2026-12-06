@@ -50,6 +50,57 @@ const optionalStatusFields = z.strictObject({
  *
  * @type {Record<string, import('zod').ZodObject>}
  */
+const truthKindValues = [
+  'principle',
+  'rule',
+  'anchor',
+  'contract',
+  'story',
+  'test',
+  'decision',
+  'premise',
+  'playbook',
+  'finding',
+  'projection',
+];
+const truthStatusPattern = /^(?:active|pending|retired|superseded-by:.+)$/u;
+const stringList = z.array(nonEmptyText);
+
+/** Canonical truth envelope shared by every truth-unit carrier. */
+export const truthEnvelopeSchema = z.strictObject({
+  id: nonEmptyText,
+  kind: z.enum(truthKindValues),
+  owner: nonEmptyText,
+  level: z.enum(['L0', 'L1', 'L2']),
+  enforced_by: stringList,
+  traces: stringList,
+  premises: stringList,
+  status: z.string().regex(truthStatusPattern),
+});
+
+/**
+ * Authored Story metadata. `anchors` is the sole authored upward trace; the
+ * generator derives canonical `traces` from its resolvable IDs, so `traces` is
+ * deliberately absent from this closed carrier schema.
+ */
+export const storyFrontmatterSchema = z.strictObject({
+  id: nonEmptyText,
+  kind: z.literal('story'),
+  owner: nonEmptyText,
+  level: z.enum(['L0', 'L1', 'L2']),
+  enforced_by: stringList,
+  premises: stringList,
+  status: z.string().regex(truthStatusPattern),
+  title: nonEmptyText,
+  persona: nonEmptyText,
+  entrypoint: nonEmptyText,
+  default_tool: nonEmptyText,
+  timeout_seconds: z.number().int().min(0),
+  requires_real_provider: z.boolean(),
+  requires_real_codex: z.boolean(),
+  anchors: z.array(nonEmptyText).min(1),
+});
+
 export const fieldSchemas = {
   audit: optionalStatusFields,
   cookbook: optionalStatusFields,

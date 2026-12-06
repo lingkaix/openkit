@@ -1,5 +1,11 @@
 ---
 id: supply-a-workspace-repository
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: pending
 title: Give a workspace a public Git repository
 persona: Workspace member asking a prepared Worker to inspect a public project
 entrypoint: web
@@ -7,7 +13,10 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
-contracts: docs/core/agent-supply.md, legacy:docs/specs/20260704-workspace_data_source_catalog.md, legacy:docs/specs/20260704-task_mode_worker_delegation.md
+anchors:
+  - unresolved:docs/core/agent-supply.md
+  - legacy:docs/specs/20260704-workspace_data_source_catalog.md
+  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
 ---
 
 ## Intent

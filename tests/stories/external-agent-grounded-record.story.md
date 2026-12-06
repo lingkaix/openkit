@@ -1,5 +1,11 @@
 ---
 id: external-agent-grounded-record
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Explain a recorded result through the remote connection
 persona: Team member using an outside agent to understand work on this deployment
 entrypoint: remote-mcp
@@ -7,7 +13,14 @@ default_tool: cursor-cli
 timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
-contracts: legacy:docs/specs/20261002-remote_mcp_interface.md, legacy:docs/specs/20260909-persistent_deployment_acceptance.md, legacy:docs/specs/20260704-chat_mode_assistant.md, legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md, docs/core/protocol.md, legacy:docs/specs/20260703-storage_layout_record_ownership.md, legacy:docs/specs/20260909-thread_visibility_and_sharing.md
+anchors:
+  - legacy:docs/specs/20261002-remote_mcp_interface.md
+  - legacy:docs/specs/20260909-persistent_deployment_acceptance.md
+  - legacy:docs/specs/20260704-chat_mode_assistant.md
+  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
+  - unresolved:docs/core/protocol.md
+  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
+  - legacy:docs/specs/20260909-thread_visibility_and_sharing.md
 ---
 
 ## Intent

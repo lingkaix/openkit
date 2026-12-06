@@ -1,5 +1,11 @@
 ---
 id: review-diagnostics-and-health
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Review health and diagnostics
 persona: Operator checking whether the deployment is fit to use
 entrypoint: skill
@@ -7,7 +13,12 @@ default_tool: openkit
 timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
-contracts: legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md, legacy:docs/specs/20260802-nanohost_runtime_and_transport.md, legacy:docs/specs/20260708-container_image_packaging.md, docs/core/vault.md, legacy:docs/specs/20260628-web_product_surface_projection.md
+anchors:
+  - legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md
+  - legacy:docs/specs/20260802-nanohost_runtime_and_transport.md
+  - legacy:docs/specs/20260708-container_image_packaging.md
+  - unresolved:docs/core/vault.md
+  - legacy:docs/specs/20260628-web_product_surface_projection.md
 ---
 
 ## Intent

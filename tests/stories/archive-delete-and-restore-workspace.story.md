@@ -1,5 +1,11 @@
 ---
 id: archive-delete-and-restore-workspace
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: pending
 title: Archive, restore, and delete a workspace
 persona: Workspace owner retiring one inactive project workspace without losing its saved history
 entrypoint: web
@@ -7,7 +13,16 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/core/storage.md, legacy:docs/specs/20260703-storage_layout_record_ownership.md, legacy:docs/specs/20260704-workspace_backup_export_import.md
+anchors:
+  - C-W4
+  - C-W5
+  - C-W8
+  - C-W7
+  - C-W1
+  - C-L0
+  - unresolved:docs/core/storage.md
+  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
+  - legacy:docs/specs/20260704-workspace_backup_export_import.md
 ---
 
 ## Intent

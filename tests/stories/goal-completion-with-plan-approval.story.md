@@ -1,5 +1,11 @@
 ---
 id: goal-completion-with-plan-approval
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Finish one goal with an approved plan and one worker task
 persona: Person responsible for one small piece of work
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 1200
 requires_real_provider: true
 requires_real_codex: false
-contracts: legacy:docs/specs/20261002-goal.md, legacy:docs/specs/20260930-pending_requests.md, legacy:docs/specs/20260704-task_mode_worker_delegation.md, docs/core/protocol.md, legacy:docs/specs/20260713-work_resource_interaction_model.md
+anchors:
+  - legacy:docs/specs/20261002-goal.md
+  - legacy:docs/specs/20260930-pending_requests.md
+  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
+  - unresolved:docs/core/protocol.md
+  - legacy:docs/specs/20260713-work_resource_interaction_model.md
 ---
 
 ## Intent

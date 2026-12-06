@@ -1,5 +1,11 @@
 ---
 id: accounted-outcome-during-restart-or-update
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Finish work that is interrupted by a restart or an update
 persona: Maintainer posting one note on a designated issue
 entrypoint: web
@@ -7,7 +13,12 @@ default_tool: playwright
 timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
-contracts: legacy:docs/specs/20260531-worker_turn_reliability_envelope.md, legacy:docs/specs/20260910-app_update_delivery.md, legacy:docs/specs/20260930-pending_requests.md, legacy:docs/specs/20260704-worker_mcp_tool_supply.md, legacy:docs/specs/20260703-worker_agent_capability.md
+anchors:
+  - legacy:docs/specs/20260531-worker_turn_reliability_envelope.md
+  - legacy:docs/specs/20260910-app_update_delivery.md
+  - legacy:docs/specs/20260930-pending_requests.md
+  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
+  - legacy:docs/specs/20260703-worker_agent_capability.md
 ---
 
 ## Intent

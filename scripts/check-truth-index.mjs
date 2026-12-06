@@ -4,7 +4,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const inputArgument = process.argv[2] ?? 'docs/core/truth-index.json';
+const inputArgument = process.argv[2] ?? 'docs/core/convergence-inventory.json';
 const inputPath = isAbsolute(inputArgument) ? inputArgument : resolve(repoRoot, inputArgument);
 
 function fail(message) {

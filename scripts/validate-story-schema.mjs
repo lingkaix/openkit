@@ -182,7 +182,9 @@ function toRepositoryPath(repoRoot, path) {
 
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
-  const repoRoot = resolve(dirname(scriptPath), '..');
+  const rootIndex = process.argv.indexOf('--root');
+  const repoRoot =
+    rootIndex === -1 ? resolve(dirname(scriptPath), '..') : resolve(process.argv[rootIndex + 1]);
   const errors = validateStorySchema(repoRoot);
 
   if (errors.length > 0) {

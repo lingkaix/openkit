@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Truth-Source Index
 
-This document is the human-readable projection of `docs/core/truth-index.json`. It records the current truth sources for core object, wire, and receipt concepts at the indexed repository head. It is an inventory for convergence work, not a new behavioral authority and not a twenty-second Core aspect. Archived specification, change, and pre-reset decision citations carry `legacy:` markers; they are review gaps, not current in-repository truth.
+This document is the human-readable projection of `docs/core/convergence-inventory.json`. It records the current truth sources for core object, wire, and receipt concepts at the indexed repository head. It is an inventory for convergence work, not a new behavioral authority and not a twenty-second Core aspect. Archived specification, change, and pre-reset decision citations carry `legacy:` markers; they are review gaps, not current in-repository truth.
 
 This document does not own concept semantics, module design, lifecycle design, test policy, or documentation precedence. The cited Core documents keep their existing authority. When sources disagree, the disagreement is recorded as a finding rather than resolved here.
 

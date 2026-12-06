@@ -1,5 +1,11 @@
 ---
 id: issue-and-revoke-workspace-access
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Issue workspace access and then revoke it
 persona: Operator granting an outside helper access to one workspace
 entrypoint: skill
@@ -7,7 +13,12 @@ default_tool: openkit
 timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
-contracts: legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md, legacy:docs/specs/20261002-remote_mcp_interface.md, docs/core/protocol.md, legacy:docs/specs/20260703-storage_layout_record_ownership.md, legacy:docs/specs/20260909-thread_visibility_and_sharing.md
+anchors:
+  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
+  - legacy:docs/specs/20261002-remote_mcp_interface.md
+  - unresolved:docs/core/protocol.md
+  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
+  - legacy:docs/specs/20260909-thread_visibility_and_sharing.md
 ---
 
 ## Intent

@@ -1,5 +1,11 @@
 ---
 id: persistent-deployment-prerelease-update
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Update a persistent deployment to the published release
 persona: Operator updating a deployment that already has real work
 entrypoint: skill
@@ -7,7 +13,16 @@ default_tool: openkit
 timeout_seconds: 1800
 requires_real_provider: false
 requires_real_codex: false
-contracts: legacy:docs/specs/20260910-app_update_delivery.md, legacy:docs/specs/20260829-release_management.md, legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md, legacy:docs/specs/20260802-nanohost_runtime_and_transport.md, legacy:docs/specs/20260708-container_image_packaging.md, legacy:docs/specs/20260715-multi_user_workspace_system.md, docs/core/contract-evolution.md, legacy:docs/specs/20260713-work_resource_interaction_model.md, legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
+anchors:
+  - legacy:docs/specs/20260910-app_update_delivery.md
+  - legacy:docs/specs/20260829-release_management.md
+  - legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md
+  - legacy:docs/specs/20260802-nanohost_runtime_and_transport.md
+  - legacy:docs/specs/20260708-container_image_packaging.md
+  - legacy:docs/specs/20260715-multi_user_workspace_system.md
+  - unresolved:docs/core/contract-evolution.md
+  - legacy:docs/specs/20260713-work_resource_interaction_model.md
+  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
 ---
 
 ## Intent

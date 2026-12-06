@@ -1,5 +1,11 @@
 ---
 id: issue-to-reviewed-merge
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Fix a designated issue and merge the reviewed pull request
 persona: Maintainer who wants one designated issue fixed and merged
 entrypoint: skill
@@ -7,7 +13,12 @@ default_tool: openkit
 timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
-contracts: legacy:docs/specs/20260704-task_mode_worker_delegation.md, legacy:docs/specs/20260930-pending_requests.md, legacy:docs/specs/20260704-worker_mcp_tool_supply.md, legacy:docs/specs/20260703-audit_usage_evidence_records.md, legacy:docs/specs/20260703-worker_agent_capability.md
+anchors:
+  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
+  - legacy:docs/specs/20260930-pending_requests.md
+  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
+  - legacy:docs/specs/20260703-audit_usage_evidence_records.md
+  - legacy:docs/specs/20260703-worker_agent_capability.md
 ---
 
 ## Intent

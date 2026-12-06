@@ -23,6 +23,12 @@ Each story must start with scalar front matter that the schema validator can par
 ```yaml
 ---
 id: story-web-local-turn
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: active
 title: Inspect a local workspace from the Web UI
 persona: Product evaluator using a clean local OpenKit workspace
 entrypoint: web
@@ -30,17 +36,19 @@ default_tool: playwright
 timeout_seconds: 300
 requires_real_provider: false
 requires_real_codex: false
-contracts: legacy:docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
+anchors:
+  - legacy:docs/specs/20260628-web_product_surface_projection.md
+  - unresolved:docs/core/vault.md
 ---
 ```
 
-`contracts` is one comma-separated scalar line naming the owning Core and specification documents whose behavior the story accepts.
+`anchors` is the sole authored upward trace. Exact `A-*` and `C-*` entries name owning truth IDs. `legacy:<archived-spec>` keeps an archived citation visible as a gap; `unresolved:<core-path>` keeps a whole-Core citation visible as the same gap class. The generated truth registry derives Story `traces` only from exact IDs; authors do not write `traces` in Story front matter.
 
-When a listed contract changes, the change reviewer reviews the affected story and updates it if its accepted behavior changed. The schema validator checks contract existence; it does not mark stories for review.
+When an exact owning contract member changes, the change reviewer reviews the affected story and updates it if its accepted behavior changed. The schema validator checks exact owning IDs and gap marker shape; it does not mark stories for review.
 
 There is no `mode` or `runner` field. Every L6 story is agent-first by definition, so the mode would restate the layer and a per-story runner would prescribe its trajectory.
 
-The front matter is scalar key-value lines with a closed field set, not YAML. The L6 specification owns the one-step switch trigger to a real YAML parser; do not add partial YAML syntax to the scalar parser.
+The front matter is YAML with a closed field set. `scripts/lib/doc-fields.mjs` owns the one metadata reader and schema; do not add a second parser or a `contracts` compatibility form.
 
 The body section list is normative and owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
 
@@ -64,7 +72,7 @@ Stories are not part of the mechanical test suite. There is no per-story runner,
 
 Use the existing public clients and shared setup/collection support. A one-off script may remain disposable; repeated generic preparation or evidence collection may be maintained under its existing support owner without prescribing the Actor's solution or creating private state. Ordinary L6 defaults to the persistent-deployment modes; a distinct cold/destructive condition selects its own fixture. See `docs/cookbooks/persistent-live-acceptance.md`.
 
-Story documents are still validated mechanically. `pnpm -w check:repo` runs `scripts/validate-story-schema.mjs` over every story: the two on-disk shapes, the closed front matter field set, contract-reference existence, repository-unique ids, the body section list, the no-fenced-code rule, and the no-committed-executable rule for asset directories.
+Story documents are still validated mechanically. `pnpm -w check:repo` runs `scripts/validate-story-schema.mjs` over every story: the two on-disk shapes, the closed front matter field set, owning-ID and gap-marker validation, repository-unique ids, the body section list, the no-fenced-code rule, and the no-committed-executable rule for asset directories.
 
 ## Authoring Rules
 
