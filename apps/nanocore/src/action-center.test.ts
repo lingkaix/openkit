@@ -3,18 +3,22 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  HumanAttentionActionKindSchema,
+  HumanAttentionKindSchema,
   ListHumanAttentionResponseSchema,
   type WorkspaceSyncReviewItem,
 } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { readHumanAttention } from './action-center.js';
 import { createArtifactReview, decideArtifactReview } from './artifact-reviews.js';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
 import { readWorkspaceNotebookSelection } from './knowledge/notebook-workspace-selection.js';
 import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import { upsertWorkerCheckpoint } from './runtime/worker-checkpoints.js';
+import * as workerRecovery from './runtime/worker-recovery.js';
 import { recordWorkspaceReconciliationRecord } from './runtime/workspace-reconciliation-records.js';
 import {
   recordWorkspaceSyncReview,
@@ -2331,6 +2335,304 @@ describe('action center app API', () => {
     } finally {
       coreDb.sqlite.close();
     }
+  });
+
+  it('agrees produced human attention output with the public schema', async () => {
+    const coreDb = createCoreDb();
+    onTestFinished(async () => {
+      await shutdownControlStoreWorkerClient();
+      closeWorkspaceProductReadHandles(coreDb.dataRoot);
+      if (coreDb.sqlite.open) coreDb.sqlite.close();
+      rmSync(coreDb.dataRoot, { recursive: true, force: true });
+    });
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const userId = 'usr_00000000-0000-7000-8000-000000000001';
+    const actor = { kind: 'user' as const, id: userId };
+    const thread = await store.createThread(workspaceId, 'Produced attention');
+    const approvalTurn = await store.createTurn(workspaceId, thread.id, 'Approve work', actor);
+    const approval = store.createApproval({
+      id: 'ap_produced_attention',
+      workspaceId,
+      threadId: thread.id,
+      turnId: approvalTurn.id,
+      kind: 'permission',
+      status: 'pending',
+      title: 'Approve command',
+      description: 'Allow the worker to continue.',
+      createdAt: timestamp,
+      resolvedAt: null,
+    });
+    const approvalDb = openTestWorkspaceDb(coreDb, workspaceId);
+    try {
+      await raiseRecordedPendingRequest(store, approvalDb.sqlite, {
+        requestId: approval.id,
+        workspaceId,
+        threadId: thread.id,
+        raisingTurnId: approvalTurn.id,
+        requestItemId: 'it_00000000-0000-7a4e-a3f7-f8716b2eab60',
+        kind: 'approval',
+        requesterKind: 'worker',
+        agentId: 'agent_demo',
+        responsibleUserId: userId,
+        approval: { kind: 'permission', title: approval.title, description: approval.description },
+        now: timestamp,
+      });
+    } finally {
+      approvalDb.sqlite.close();
+    }
+    await store.completeTurn(approvalTurn.id, { status: 'completed', completedAt: timestamp });
+    const questionTurn = await store.createTurn(workspaceId, thread.id, 'Ask a question', actor);
+    const questionItem = await store.createItem({
+      id: 'it_00000000-0000-786f-8510-7bf50e243b96',
+      owner: { kind: 'workspace', workspaceId },
+      threadId: thread.id,
+      turnId: questionTurn.id,
+      type: 'user-input-request',
+      status: 'completed',
+      responsibleUserId: userId,
+      userInputRequestId: 'ui_produced_attention',
+      prompt: 'Choose a path.',
+      questions: [
+        {
+          id: 'path',
+          header: 'Path',
+          question: 'Which path should the worker use?',
+          options: null,
+          isOther: true,
+          isSecret: false,
+        },
+      ],
+      createdAt: timestamp,
+      completedAt: timestamp,
+    });
+    const questionDb = openTestWorkspaceDb(coreDb, workspaceId);
+    try {
+      await raiseRecordedPendingRequest(
+        store,
+        questionDb.sqlite,
+        {
+          requestId: questionItem.userInputRequestId,
+          workspaceId,
+          threadId: thread.id,
+          raisingTurnId: questionTurn.id,
+          requestItemId: questionItem.id,
+          kind: 'user-input',
+          requesterKind: 'assistant',
+          responsibleUserId: userId,
+          questions: questionItem.questions,
+          questionDigest: 'digest-produced-attention',
+          now: timestamp,
+        },
+        questionItem
+      );
+    } finally {
+      questionDb.sqlite.close();
+    }
+    await store.completeTurn(questionTurn.id, { status: 'completed', completedAt: timestamp });
+    const reviewTurn = await store.createTurn(workspaceId, thread.id, 'Review output', actor);
+    await store.updateTurn(reviewTurn.id, { agentId: 'agent_codex_host' });
+    const content = '# Produced output';
+    const contentDigest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
+    const artifact = await store.createArtifact({
+      id: testEntityId('ar', 'produced_attention_review'),
+      workspaceId,
+      threadId: thread.id,
+      turnId: reviewTurn.id,
+      kind: 'report',
+      title: 'Produced output',
+      status: 'ready',
+      summary: 'Review the produced Artifact version.',
+      version: 1,
+      content: { format: 'markdown', body: content },
+      contentDigest,
+      lastMutationRequestId: 'produced-artifact-1',
+      origin: {
+        kind: 'turn-output',
+        threadId: thread.id,
+        turnId: reviewTurn.id,
+        requestId: 'produced-artifact-1',
+      },
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    await store.completeTurn(reviewTurn.id, { status: 'completed', completedAt: timestamp });
+    const patchText = 'diff --git a/docs/loop.md b/docs/loop.md\n';
+    const patchDigest = `sha256:${createHash('sha256').update(patchText).digest('hex')}`;
+    const workspaceDb = openTestWorkspaceDb(coreDb, workspaceId);
+    try {
+      createArtifactReview(workspaceDb, {
+        artifactId: artifact.id,
+        artifactVersion: artifact.version,
+        contentDigest: artifact.contentDigest,
+        sourceThreadId: thread.id,
+        sourceTurnId: reviewTurn.id,
+        sourceAgentId: 'agent_codex_host',
+        materialProposal: null,
+        createdAt: timestamp,
+      });
+      recordTestWorkspaceSyncReview(workspaceDb, {
+        item: {
+          artifactId: 'ar_00000000-0000-7ffd-89dd-fe01edeec5d0',
+          changeSet: {
+            id: 'wcs_produced_attention',
+            materializationRecordId: 'wmr_produced_attention',
+            inputSnapshotId: 'wis_produced_attention',
+            workspaceId,
+            resourceId: 'repo_default',
+            strategy: 'git',
+            base: { commit: 'abc123', contentDigest: null },
+            head: { commit: 'def456', contentDigest: null },
+            changedPaths: [{ path: 'docs/loop.md', status: 'modified', binary: false }],
+            patch: {
+              ref: 'artifact://patch',
+              digest: patchDigest,
+              bytes: Buffer.byteLength(patchText, 'utf8'),
+            },
+            bundle: null,
+            artifactIds: ['ar_00000000-0000-7ffd-89dd-fe01edeec5d0'],
+            evidenceRefs: [{ kind: 'worker', ref: reviewTurn.id }],
+            redaction: { status: 'redacted', notes: [] },
+            createdAt: timestamp,
+          },
+          patchPayload: {
+            mediaType: 'text/x-diff',
+            text: patchText,
+            digest: patchDigest,
+            bytes: Buffer.byteLength(patchText, 'utf8'),
+          },
+          review: {
+            id: 'swr_produced_attention',
+            changeSetId: 'wcs_produced_attention',
+            workspaceId,
+            status: 'pending',
+            staging: {
+              strategy: 'git_worktree',
+              ref: 'staging://workspace/wcs_produced_attention',
+              branch: 'openkit/review/swr_produced_attention',
+            },
+            diffSummary: { filesChanged: 1, additions: 0, deletions: 0 },
+            riskSummary: '1 changed path staged for human review.',
+            validation: [{ command: 'worker', status: 'passed', ref: reviewTurn.id }],
+            actionCenterRowId: 'workspace-review:swr_produced_attention',
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      });
+      recordWorkspaceReconciliationRecord(workspaceDb, {
+        id: 'wrr_produced_attention',
+        workspaceId,
+        triggerReason: 'restart',
+        affectedRecordIds: ['wmr_produced_attention'],
+        backendHandleSummary: {},
+        backendReachability: { status: 'unavailable', checkedAt: timestamp, detail: null },
+        collectedOutputManifestIds: [],
+        evidenceBundleIds: ['evb_produced_attention'],
+        stateBefore: 'ready',
+        stateAfter: 'requires-human',
+        quarantineRefs: [],
+        requiredHumanDecision: 'inspect_recovery',
+        retentionDecision: 'retain-backend',
+        startedAt: timestamp,
+        finishedAt: null,
+      });
+    } finally {
+      workspaceDb.sqlite.close();
+    }
+
+    createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      triggerActor: actor,
+      queueEntryId: 'queue_produced_attention',
+      workspaceId,
+      threadId: thread.id,
+      turnId: approvalTurn.id,
+      inputRef: schedulerFixtureInput(workspaceId, approvalTurn.id, 'Queue produced attention.'),
+      requestedAgentId: 'agent_codex_host',
+      profileRef: 'agent_codex_host',
+      now: () => timestamp,
+    });
+    createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      triggerActor: actor,
+      queueEntryId: 'queue_denied_produced_attention',
+      workspaceId,
+      threadId: thread.id,
+      turnId: questionTurn.id,
+      inputRef: schedulerFixtureInput(workspaceId, questionTurn.id, 'Deny produced attention.'),
+      requestedAgentId: 'agent_codex_host',
+      profileRef: 'agent_codex_host',
+      now: () => timestamp,
+    });
+    denySchedulerAdmissionEntry(coreDb, {
+      queueEntryId: 'queue_denied_produced_attention',
+      denialReason: 'authority-denied',
+    });
+    await createKnowledgeProposalFixture(
+      store,
+      workspaceId,
+      'produced-attention',
+      'Review this page.'
+    );
+    projectFailedAgentHealth(store, {
+      message: 'Shared runtime status remains visible.',
+      checkedAt: timestamp,
+    });
+    ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
+
+    // Eligible checkpoint closeout belongs to the worker-release owner. This supplies that
+    // owner's interrupted state so the Action Center branch can emit its real row and action.
+    const materialized = vi
+      .spyOn(workerRecovery, 'materializeInterruptedWorkerStates')
+      .mockReturnValue([
+        {
+          kind: 'interrupted_worker_state',
+          checkpointId: 'checkpoint_produced_attention',
+          workspaceId,
+          threadId: thread.id,
+          turnId: approvalTurn.id,
+          goalId: null,
+          taskId: null,
+          stage: 'running_worker',
+          iteration: 1,
+          workerSessionId: testEntityId('as', 'produced_attention_session'),
+          contextDigest: null,
+          contextAssembly: null,
+          stopReason: null,
+          diagnosticsSummary: null,
+          replayInstruction: false,
+          choices: [{ kind: 'retry', label: 'Retry interrupted worker turn' }],
+          materializedAt: timestamp,
+          sourceUpdatedAt: timestamp,
+        } as ReturnType<typeof workerRecovery.materializeInterruptedWorkerStates>[number],
+      ]);
+    onTestFinished(() => materialized.mockRestore());
+
+    const rows = readHumanAttention({
+      actor: { kind: 'local', userId },
+      administratorEligible: true,
+      coreDb,
+      repositoryWorkspaceDb: (id) => openWorkspaceDb(coreDb.dataRoot, id),
+      store,
+      workspaceId,
+    }).items;
+    const emittedKinds = new Set(rows.map((row) => row.kind));
+    const emittedActions = new Set(rows.flatMap((row) => row.actions.map((action) => action.kind)));
+    const reservedRowKinds = new Set<string>();
+    const reservedActionKinds = new Set<string>();
+
+    expect([...emittedKinds].sort()).toEqual(
+      [...HumanAttentionKindSchema.options].filter((kind) => !reservedRowKinds.has(kind)).sort()
+    );
+    expect([...emittedActions].sort()).toEqual(
+      [...HumanAttentionActionKindSchema.options]
+        .filter((kind) => !reservedActionKinds.has(kind))
+        .sort()
+    );
+    for (const kind of reservedRowKinds) expect(emittedKinds.has(kind)).toBe(false);
+    for (const kind of reservedActionKinds) expect(emittedActions.has(kind)).toBe(false);
   });
 });
 
