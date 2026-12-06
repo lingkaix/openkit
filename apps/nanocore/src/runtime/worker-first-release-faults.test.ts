@@ -2679,10 +2679,7 @@ describe('first-release worker faults (real Core crossings)', () => {
   it.each([
     ['Epoch retirement', 'NanoHost current physical Epoch authority is unavailable.'],
     ['lost collection ACK', 'NanoHost terminal inspection is unavailable.'],
-    [
-      'binding close timeout',
-      'NanoHost Harness session.close result outage budget expired: dispatched-awaiting-result.',
-    ],
+    ['binding close timeout', 'NanoHost whole Stop result timeout before acknowledgement.'],
     [
       'turnStopSettlement timeout',
       'NanoHost Harness turn.interrupt result outage budget expired: dispatched-awaiting-result.',
@@ -2694,7 +2691,19 @@ describe('first-release worker faults (real Core crossings)', () => {
       const { readStoppedTestNanoHost } = await import('../test-support/admitted-nanohost.js');
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true });
+      const stopResult = Promise.withResolvers<void>();
+      void stopResult.promise.catch(() => undefined);
+      const stopSent = Promise.withResolvers<NanoHostSessionEffectRequest>();
+      const f = await faultFixture({
+        alignFixtureWall: true,
+        beforeEffect: (kind, request) => {
+          if (fault === 'binding close timeout' && kind === 'sandbox.delete') {
+            stopSent.resolve(request);
+            return stopResult.promise;
+          }
+          return undefined;
+        },
+      });
       const attemptId = testEntityId('attempt', 'fault-lease');
       const turnId = testEntityId('tu', 'fault-turn');
       let collectionStep: string | undefined;
@@ -2747,9 +2756,9 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(await control.recordFinalStatus({ sequence: 1, ...final })).toMatchObject({
           accepted: true,
         });
-        const turn = f.store.getTurnById(turnId);
+        let turn = f.store.getTurnById(turnId);
         expect(turn.status).toBe('running');
-        const attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+        let attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
         const execution = { owner: { kind: 'server' as const }, executionId: attemptId };
         const exclusions = readExecutionJournalRoot(f.coreDb, execution).exclusionRefs;
         expect(exclusions).toContain(`workspace:${lineage.workspaceId}`);
@@ -2764,7 +2773,24 @@ describe('first-release worker faults (real Core crossings)', () => {
               nativeHandleState: 'absent',
               nativeHandleDigest: null,
             });
-            await f.dispatch('session.close');
+            // S5-5-ROW-D: at N=1 the physical result belongs to whole Stop, not a local close.
+            const sent = await Promise.race([
+              stopSent.promise,
+              f.running.then(() => {
+                throw new Error('Worker finished before carrying the original whole Stop.');
+              }),
+            ]);
+            expect(sent.kind).toBe('sandbox.delete');
+            expect(sent.input.incarnationId).toBe(
+              nanoHostIncarnationIdFromBackendSessionId(lineage.backendSessionId)
+            );
+            expect(
+              f.dispatchedCommands.some(({ operation }) => operation === 'session.close')
+            ).toBe(false);
+            turn = f.store.getTurnById(turnId);
+            attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+            expect(attempt.phase).not.toBe('closed');
+            stopResult.reject(new Error(expectedCause));
           }
         }
         if (fault !== 'Epoch retirement') await vi.advanceTimersByTimeAsync(300_000);
@@ -2780,7 +2806,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(collectionStep).toEqual(expect.any(String));
         await shutdownControlStoreWorkerClient();
         const cold = new FsStore({ dataRoot: f.coreDb.dataRoot });
-        // K8b T3 keeps the original Turn until evidence permits publishing its final outcome.
+        // Failure cannot replace the original or its evidence already published before Stop.
         expect(cold.getTurnById(turnId)).toEqual(turn);
         expect(
           cold
@@ -2788,7 +2814,7 @@ describe('first-release worker faults (real Core crossings)', () => {
             .filter(
               (event) => event.event === 'turn.completed' || event.event === 'turn.interrupted'
             )
-        ).toEqual([]);
+        ).toHaveLength(turn.status === 'completed' || turn.status === 'interrupted' ? 1 : 0);
         expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toEqual(attempt);
         expect(readExecutionJournalRoot(f.coreDb, execution).exclusionRefs).toEqual(exclusions);
         expect(
@@ -2796,7 +2822,9 @@ describe('first-release worker faults (real Core crossings)', () => {
             getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
           )
         ).toMatchObject(final);
-        expect(f.effects.map(({ kind }) => kind)).not.toContain('sandbox.delete');
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(
+          fault === 'binding close timeout' ? 1 : 0
+        );
         expect(f.dispatchedCommands.some(({ operation }) => operation === 'session.inspect')).toBe(
           !stopping && fault !== 'Epoch retirement'
         );
@@ -2810,6 +2838,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           );
         }
       } finally {
+        stopResult.resolve();
         if (!f.isSettled()) await vi.advanceTimersByTimeAsync(600_000);
         await f.close();
         vi.useRealTimers();
