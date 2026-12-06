@@ -1465,6 +1465,70 @@ async function observeFactoryPriorEpochStop(
   }
 }
 
+/** Retains one coherent historical Create and its immutable original writer pin (S5-ORIGINAL-CENSUS). */
+async function retainFixtureOriginalCreate(
+  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
+  attemptId: string,
+  incarnationId: string,
+  storage: NonNullable<ReturnType<typeof getWorkerStorageBinding>>,
+  connectionGeneration: number,
+  originPhysicalEpoch: string
+) {
+  const { nanoHostCreateReservationRef } = await import('./execution-journal.js');
+  const { pinNanoHostOriginalReservation } = await import('./worker-backend-session-records.js');
+  const { readCreateReceiptSubject } = await import('./nanohost-create-settlement.js');
+  const bindingRef = storage.currentSandboxBindingRef!;
+  expect(bindingRef).toBe('sandbox-binding-capacity-guard');
+  coreDb.sqlite.prepare('UPDATE scheduler_execution_attempts SET binding_ref=? WHERE attempt_id=?')
+    .run(bindingRef, attemptId);
+  const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+  const packageSnapshotId = attempt.inputRef!;
+  const backendSessionId = nanoHostBackendSessionId(incarnationId, packageSnapshotId);
+  const sandboxId = nanoHostSandboxId(incarnationId);
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    sqlite.prepare('UPDATE worker_backend_sessions SET backend_session_id=?, sandbox_binding_ref=? WHERE attempt_id=?')
+      .run(backendSessionId, bindingRef, attemptId);
+    pinNanoHostOriginalReservation({ sqlite }, coreDb, {
+      attemptId, workspaceId: attempt.workspaceId, threadId: attempt.threadId,
+      agentSessionId: attempt.agentSessionId!, runtimeTargetId: storage.runtimeTargetId,
+      incarnationId, sandboxId,
+      attachment: {
+        kind: 'attached', storageRef: storage.storageRef, volumeId: storage.storageRef,
+        attachmentGeneration: storage.attachmentGeneration, volumeGeneration: storage.attachmentGeneration,
+      },
+    });
+  });
+  const { requestId } = createNanoHostEffectRequest({ packageSnapshotId, backendSessionId }, attemptId,
+    'sandbox.create', {
+      incarnationId, sandboxId,
+      storage: {
+        storageRef: storage.storageRef, scopeDigest: storage.scopeDigest,
+        attachmentGeneration: storage.attachmentGeneration,
+      },
+    });
+  const store = new FsStore({ dataRoot: coreDb.dataRoot });
+  const reservation = (state: 'prepared' | 'requested') =>
+    nanoHostCreateReservationRef(requestId!, storage.attachmentGeneration, state);
+  const intent = await beginWorkerTurnJournalStep(store,
+    { dataRoot: coreDb.dataRoot, workspaceId: attempt.workspaceId }, attempt.turnId, 'materialize',
+    { operation: 'sandbox.create', requestId, sequence: null, bindingRef },
+    { attemptId, operationId: requestId, deadline: null,
+      additionalAuthorityRef: reservation('prepared'),
+      target: { backendKind: 'nanohost', targetId: storage.runtimeTargetId, allocationRef: bindingRef },
+      inputRefs: [attempt.turnId, packageSnapshotId, storage.storageRef, String(storage.attachmentGeneration),
+        'identity_capacity_guard', String(connectionGeneration), originPhysicalEpoch],
+    });
+  await store.writeWorkspaceExecutionJournalIntent(attempt.workspaceId, {
+    ...intent,
+    control: { ...intent.control, authorityRefs: intent.control.authorityRefs.map((ref) =>
+      ref === reservation('prepared') ? reservation('requested') : ref) },
+  });
+  const subject = readCreateReceiptSubject(coreDb, attempt, (read) => readAdmittedTestNanoHost(coreDb, read), {
+    identityId: 'identity_capacity_guard', deploymentId: storage.deploymentId, targetId: storage.runtimeTargetId,
+  }, true);
+  expect(subject?.create.requestId).toBe(requestId);
+}
+
 /** Records NanoHost effects while optionally mutating authority during image.inspect. */
 function createFactoryNanoHostDispatch(
   effects: NanoHostSessionEffectRequest[],
@@ -22197,40 +22261,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .prepare('SELECT attempt_id AS id FROM scheduler_execution_attempts WHERE input_ref=?')
           .get(residentPackage.snapshotId) as { id: string }
       ).id;
-      if (!older) {
-        const { nanoHostCreateReservationRef } = await import('./execution-journal.js');
-        const lease = attempts.requireSchedulerExecutionAttempt(coreDb, residentAttemptId);
-        const fixtureStore = new FsStore({ dataRoot: coreDb.dataRoot });
-        const packageSnapshotId = residentPackage.snapshotId;
-        const backendSessionId = nanoHostBackendSessionId(residentIncarnation, packageSnapshotId);
-        const create = createNanoHostEffectRequest({ packageSnapshotId, backendSessionId }, residentAttemptId,
-          'sandbox.create', {
-            incarnationId: residentIncarnation,
-            sandboxId: nanoHostSandboxId(residentIncarnation),
-            storage: {
-              storageRef: retainedStorage.storageRef,
-              scopeDigest: retainedStorage.scopeDigest,
-              attachmentGeneration: retainedStorage.attachmentGeneration,
-            },
-          });
-        const q = create.requestId!;
-        const ref = (state: 'prepared' | 'requested') =>
-          nanoHostCreateReservationRef(q, retainedStorage.attachmentGeneration, state);
-        const createIntent = await beginWorkerTurnJournalStep(fixtureStore,
-          { dataRoot: coreDb.dataRoot, workspaceId: lease.workspaceId }, lease.turnId, 'materialize',
-          { operation: 'sandbox.create', requestId: q, sequence: null, bindingRef: lease.bindingRef },
-          { attemptId: lease.attemptId, operationId: q, deadline: null,
-            additionalAuthorityRef: ref('prepared'),
-            target: { backendKind: 'nanohost', targetId: 'target_capacity_guard', allocationRef: lease.bindingRef },
-            inputRefs: [lease.turnId, packageSnapshotId, retainedStorage.storageRef,
-              String(retainedStorage.attachmentGeneration), 'identity_capacity_guard', '83', origin],
-          });
-        await fixtureStore.writeWorkspaceExecutionJournalIntent(lease.workspaceId, {
-          ...createIntent,
-          control: { ...createIntent.control, authorityRefs: createIntent.control.authorityRefs.map((value) =>
-            value === ref('prepared') ? ref('requested') : value) },
-        });
-      }
+      if (!older)
+        await retainFixtureOriginalCreate(coreDb, residentAttemptId, residentIncarnation, retainedStorage, 83, origin);
       // The resident anchor never launched a Native lease, so it closes without effects (the
       // retired operation-id submission record is refused by production).
       await closeFactoryAttempt(coreDb, residentAttemptId);
@@ -23007,6 +23039,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const backend = (
           runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend }
         ).backend;
+        let originalAttemptId: string | undefined;
         if (originPhysicalEpoch !== 'pre-witness') {
           const residentPackage = await completeNanoHostPackage({
             scope: {
@@ -23019,19 +23052,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           });
           await authorizeNanoHostPackage(coreDb, residentPackage);
           await anchorNanoHostMaterialization(coreDb, backend, residentPackage);
-          const originalAttemptId = coreDb.sqlite
+          originalAttemptId = coreDb.sqlite
             .prepare('SELECT attempt_id FROM scheduler_execution_attempts WHERE input_ref = ?')
             .pluck()
             .get(residentPackage.snapshotId) as string;
-          await closeFactoryAttempt(coreDb, originalAttemptId);
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare(`UPDATE worker_backend_sessions
-              SET backend_session_id = ?, sandbox_binding_ref = 'sandbox-binding-capacity-guard',
-                state = 'cleaned', workspace_handoff_state = 'complete',
-                physical_cleaned_at = '2026-09-06T00:01:00.000Z'
-              WHERE attempt_id = ?`)
-              .run(nanoHostBackendSessionId(residentId, residentPackage.snapshotId), originalAttemptId)
-          );
         }
         const desiredPackage = await completeNanoHostPackage({
           runtime: {
@@ -23057,6 +23081,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             })
           : null;
         if (originPhysicalEpoch !== 'pre-witness') {
+          if (!retainedStorage || !originalAttemptId) throw new Error('Missing original writer fixture.');
+          await retainFixtureOriginalCreate(coreDb, originalAttemptId, residentId, retainedStorage, 1, originalEpoch);
+          await closeFactoryAttempt(coreDb, originalAttemptId);
+          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(`UPDATE worker_backend_sessions
+            SET state = 'cleaned', workspace_handoff_state = 'complete',
+              physical_cleaned_at = '2026-09-06T00:01:00.000Z' WHERE attempt_id = ?`).run(originalAttemptId));
           const successor = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
             deploymentId,
             identityId: 'identity_capacity_guard',
