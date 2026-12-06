@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 /**
- * Custody re-cut witnesses W1-W3 (rc2 card sections 1 and 4, Astra card check edits 1, 2 and 6,
+ * Custody re-cut witnesses W1-W3 (rc2 card sections 1 and 4, Astra card check edits 1, 2, 4 and 6,
  * supervisor ruling on native egress). A sequential successor B on the same Thread takes over the
  * warm NanoHost Sandbox that A used, with changed Core/Gateway permission, MCP configuration and
  * mediated credential. OpenShell native egress is create-time physical envelope: it never changes
@@ -411,6 +411,13 @@ describe('custody warm participant switch witnesses', () => {
         storage_ref: aRow?.storage_ref,
         attachment_generation: Number(aRow?.attachment_generation) + 1,
       });
+      // The physical Stop that released the writer also ends every claim on the original incarnation:
+      // B's live claim and A's earlier disposal stay out of the Native charge.
+      for (const member of [a, b])
+        expect(fixture.participant(member.agentSessionId)).toMatchObject({
+          sandbox_incarnation: incarnation,
+          state: 'disposed',
+        });
     } finally {
       await fixture.dispose();
     }
