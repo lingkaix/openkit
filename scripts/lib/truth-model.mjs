@@ -194,9 +194,9 @@ export function collectTruthModel(repoRoot) {
   }
 
   const ruleFiles = [
-    existsSync(join(repoRoot, 'AGENTS.md')) ? 'AGENTS.md' : null,
+    ...walk(repoRoot, '').filter((file) => file.endsWith('AGENTS.md')),
     ...walk(repoRoot, 'docs/roles').filter((file) => file.endsWith('.md')),
-  ].filter(Boolean);
+  ];
   for (const file of ruleFiles) {
     for (const { cells, line } of rows(read(repoRoot, file))) {
       const [id, , enforcedBy, traces] = cells;

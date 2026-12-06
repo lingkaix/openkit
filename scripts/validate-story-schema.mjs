@@ -8,8 +8,8 @@ import { parseStoryDocument, validateStoryDocument } from './lib/story-metadata.
  * Validates every committed L6 story artifact against the normative schema.
  *
  * The schema is owned by `docs/core/story-acceptance.json` and this validator:
- * scalar front matter with the closed field set, one comma-separated
- * `contracts` line whose documents exist in the repository, the normative
+ * YAML front matter with the closed field set, an `anchors` array whose
+ * exact owning IDs resolve and whose gap markers stay visible, the normative
  * body section list, no fenced code block, path-derived story ids, and
  * repository-unique story ids.
  * Parsing and section rules are owned by `scripts/lib/story-metadata.mjs`;

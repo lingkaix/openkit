@@ -1407,6 +1407,110 @@
       "traces": "D-P6, D-P9, FLOW"
     },
     {
+      "id": "HM-1",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:7",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P6, D-P13"
+    },
+    {
+      "id": "HM-10",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:16",
+      "projection": true,
+      "enforcedBy": "check:tests/host-manifest-runtime.test.mjs (pre-credential refusals; credential cleanup on assertion failure, readiness timeout, and each named bring-up exit) + check:scripts/check-secrets.mjs (staged and committed content only, not what a running fixture consumes) + judgment (static-evidence refusal, deployment-credential exception)",
+      "traces": "D-P15"
+    },
+    {
+      "id": "HM-11",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:17",
+      "projection": true,
+      "enforcedBy": "check:tests/host-manifest.test.mjs (alias validator, partial) + judgment",
+      "traces": "D-P15"
+    },
+    {
+      "id": "HM-12",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:18",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P15, WCW"
+    },
+    {
+      "id": "HM-13",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:19",
+      "projection": true,
+      "enforcedBy": "check:tests/host-manifest-runtime.test.mjs + judgment",
+      "traces": "D-P13, D-P15"
+    },
+    {
+      "id": "HM-2",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:8",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13, D-P14"
+    },
+    {
+      "id": "HM-3",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:9",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13"
+    },
+    {
+      "id": "HM-4",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:10",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P5, D-P13"
+    },
+    {
+      "id": "HM-5",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:11",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13, D-P15"
+    },
+    {
+      "id": "HM-6",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:12",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P6, D-P13"
+    },
+    {
+      "id": "HM-7",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:13",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13"
+    },
+    {
+      "id": "HM-8",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:14",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13"
+    },
+    {
+      "id": "HM-9",
+      "kind": "rule",
+      "source": "tests/support/host/AGENTS.md:15",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P5, D-P13"
+    },
+    {
       "id": "K-1",
       "kind": "rule",
       "source": "AGENTS.md:168",
@@ -3359,6 +3463,132 @@
       "from": "H-9",
       "to": "FLOW",
       "source": "AGENTS.md:49"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-1",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:7"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-1",
+      "to": "D-P6",
+      "source": "tests/support/host/AGENTS.md:7"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-10",
+      "to": "D-P15",
+      "source": "tests/support/host/AGENTS.md:16"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-11",
+      "to": "D-P15",
+      "source": "tests/support/host/AGENTS.md:17"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-12",
+      "to": "D-P15",
+      "source": "tests/support/host/AGENTS.md:18"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-12",
+      "to": "WCW",
+      "source": "tests/support/host/AGENTS.md:18"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-13",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:19"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-13",
+      "to": "D-P15",
+      "source": "tests/support/host/AGENTS.md:19"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-2",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:8"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-2",
+      "to": "D-P14",
+      "source": "tests/support/host/AGENTS.md:8"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-3",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:9"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-4",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:10"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-4",
+      "to": "D-P5",
+      "source": "tests/support/host/AGENTS.md:10"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-5",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:11"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-5",
+      "to": "D-P15",
+      "source": "tests/support/host/AGENTS.md:11"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-6",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:12"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-6",
+      "to": "D-P6",
+      "source": "tests/support/host/AGENTS.md:12"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-7",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:13"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-8",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:14"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-9",
+      "to": "D-P13",
+      "source": "tests/support/host/AGENTS.md:15"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "HM-9",
+      "to": "D-P5",
+      "source": "tests/support/host/AGENTS.md:15"
     },
     {
       "kind": "rule-trace",

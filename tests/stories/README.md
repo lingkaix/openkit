@@ -18,7 +18,7 @@ tests/stories/<name>/fake-accounts.json
 
 The Markdown document is always the story. A directory only holds the fixtures, sample inputs, or fake data that one story needs; it holds no committed executable, and nothing in it overrides the document. `scripts/validate-story-schema.mjs` enforces both shapes.
 
-Each story must start with scalar front matter that the schema validator can parse without a YAML dependency:
+Each story must start with YAML front matter in the closed schema owned by `scripts/lib/doc-fields.mjs`:
 
 ```yaml
 ---
