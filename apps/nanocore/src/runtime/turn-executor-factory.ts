@@ -26,7 +26,7 @@ import {
   type WorkOwner,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
   parseHarnessResultBody,
@@ -10028,7 +10028,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!thread || !projection.success || !projection.data.referenceId) return undefined;
         return {
           referenceId: projection.data.referenceId,
-          affinityDigest: commandInputHash(projection.data),
+          affinityDigest: `sha256:${sha256CanonicalJson(projection.data)}`,
           harnessInstanceId: loginSession.harnessInstanceId,
           bindingId: loginSession.agentSessionRuntimeBindingId,
           targetId: identity.runtimeTargetId,

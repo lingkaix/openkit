@@ -41,7 +41,6 @@ import {
   vaultEpochMayAuthorizeWriter,
   writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
-import { commandInputHash } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
@@ -1992,7 +1991,7 @@ export function applyWholeStopLoginRemoval(
   if (
     !login.success ||
     login.data.referenceId !== input.referenceId ||
-    commandInputHash(login.data) !== input.affinityDigest
+    `sha256:${sha256CanonicalJson(login.data)}` !== input.affinityDigest
   )
     return;
   const ms = Number(settled.endTimeUnixNano / 1_000_000n);
