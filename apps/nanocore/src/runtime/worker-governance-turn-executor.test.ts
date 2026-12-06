@@ -24881,6 +24881,15 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(liveValues.includes(password)).toBe(true);
       expect(wire.length).toBe(1);
       expect(wire[0]?.control && wire[0]?.exactBody).toBe(true);
+      expect(listVaultInjectionReceipts(fixture.coreDb)).toContainEqual(
+        expect.objectContaining({
+          receiptId: JSON.parse(first.body).receiptId,
+          attemptId: fixture.attemptId,
+          agentSessionId: fixture.agentSessionId,
+          exposureClass: 'guest-direct-bytes',
+          custodyReleasedAt: null,
+        })
+      );
       const added = listVaultUseRecords(workspaceDb).filter((use) => !before.has(use.useId));
       expect(added.length).toBe(1);
       const use = added[0];

@@ -4848,9 +4848,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             this.currentTime()
           );
           const fileReceipt = realized.find((proof) => proof.receiptId === receipt.receiptId);
+          const carried = [...runtimeEnvCredentials, ...runtimeFileCredentials].find(
+            (value) => value.receiptId === receipt.receiptId
+          );
           await getControlStoreWorkerClient().vault(this.coreDb!, 'receipt-create', {
             ...receipt,
+            ...(completionLeaseId
+              ? {
+                  attemptId: completionLeaseId,
+                  exposureClass: 'guest-direct-bytes' as const,
+                }
+              : {}),
             workerAuthority: {
+              ...(carried?.materialVersion === undefined
+                ? {}
+                : { materialVersion: carried.materialVersion }),
               consumer: {
                 snapshotId: environmentPackage.snapshotId,
                 scope: environmentPackage.scope,

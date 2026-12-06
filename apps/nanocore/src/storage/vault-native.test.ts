@@ -951,6 +951,9 @@ it('joins Provider receipt generations at the actual sequential native decision'
       planId: originalPlan.planId,
       grantId: grant.grantId,
       agentSessionId,
+      attemptId: null,
+      exposureClass: null,
+      custodyReleasedAt: null,
       revocationStatus: 'active',
     });
     expect(getVaultInjectionReceipt(f.db, receipt.receiptId)).toEqual(firstCurrent.value);

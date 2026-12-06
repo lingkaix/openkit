@@ -780,7 +780,8 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
   readonly harnessCommandDispatched?:
     | ((
         command: NanoHostHarnessCommand,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        setLaunchCheck?: (check: () => void) => void
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
     | undefined;
   /** Live runtime owner that advances the exact settled Harness operation. */
@@ -3514,13 +3515,20 @@ export function registerNanoHostSessionSemanticRoutes(
                   sandboxBindingRef,
                 }));
           const committedAt = performance.now();
+          const launch: { check?: () => void } = {};
           if (command) {
             if (!input.harnessCommandDispatched)
               throw new Error('NanoHost Harness native delivery admission is unavailable.');
             // Repeated carriage uses the same exact invocation and cannot renew its allowance.
             const selectedCommand = command;
             try {
-              command = await input.harnessCommandDispatched(selectedCommand, request.signal);
+              command = await input.harnessCommandDispatched(
+                selectedCommand,
+                request.signal,
+                (check) => {
+                  launch.check = check;
+                }
+              );
             } catch (error) {
               if (
                 selectedCommand.operation === 'turn.steer' &&
@@ -3541,6 +3549,12 @@ export function registerNanoHostSessionSemanticRoutes(
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
               return context.body(null, 204);
             if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
+            try {
+              launch.check?.();
+            } catch {
+              // This writer emitted no bytes. An earlier carriage, if any, remains unknown.
+              return context.body(null, 204);
+            }
             const wire = JSON.stringify(handed);
             if (delivery && delivery.wire !== wire)
               throw new Error('NanoHost Harness repeated carriage changed its exact handed.');

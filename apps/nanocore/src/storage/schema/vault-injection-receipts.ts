@@ -1,4 +1,6 @@
-import { index, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import type { VaultCredentialExposureClass } from '@openkit/app-api-schemas';
+import { sql } from 'drizzle-orm';
+import { check, index, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable injection receipt revocation statuses. */
 export type VaultInjectionReceiptRevocationStatus =
@@ -35,8 +37,18 @@ export const vaultInjectionReceipts = sqliteTable(
       .notNull(),
     /** Linked audit event id when available. */
     auditEventId: text('audit_event_id'),
+    /** Attempt authorized to receive the material. Older receipts have no attempt link. */
+    attemptId: text('attempt_id'),
+    /** Authority that the delivery exposes to its recipient. */
+    exposureClass: text('exposure_class').$type<VaultCredentialExposureClass>(),
+    /** Time custody ended, distinct from the material expiry. */
+    custodyReleasedAt: text('custody_released_at'),
   },
   (table) => [
+    check(
+      'vault_injection_receipts_exposure_class_check',
+      sql`${table.exposureClass} IN ('mediated-handle', 'short-lived-token', 'guest-direct-bytes')`
+    ),
     index('vault_injection_receipts_plan_idx').on(table.planId, table.revocationStatus),
     index('vault_injection_receipts_grant_idx').on(table.grantId, table.revocationStatus),
     index('vault_injection_receipts_session_idx').on(table.agentSessionId, table.revocationStatus),

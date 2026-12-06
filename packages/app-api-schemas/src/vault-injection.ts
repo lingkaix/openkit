@@ -2,6 +2,7 @@ import {
   AgentSessionIdSchema,
   AuditEventIdSchema,
   CapabilityCallIdSchema,
+  ExecutionAttemptIdSchema,
   PermissionDecisionIdSchema,
   VaultGrantIdSchema,
   VaultReferenceIdSchema,
@@ -68,6 +69,16 @@ export const WorkspaceVaultInjectionPlanSchema = z
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 
+/** Closed classes of authority transferred by a credential delivery. */
+export const VaultCredentialExposureClassSchema = z.enum([
+  'mediated-handle',
+  'short-lived-token',
+  'guest-direct-bytes',
+]);
+
+/** Class of authority transferred by a credential delivery. */
+export type VaultCredentialExposureClass = z.infer<typeof VaultCredentialExposureClassSchema>;
+
 /** Non-secret workspace injection receipt metadata exposed through the App API. */
 export const WorkspaceVaultInjectionReceiptSchema = z
   .object({
@@ -79,6 +90,9 @@ export const WorkspaceVaultInjectionReceiptSchema = z
     backendSummary: z.string().min(1),
     injectedAt: z.string().datetime(),
     expiresAt: z.string().datetime().nullable(),
+    attemptId: ExecutionAttemptIdSchema.nullish(),
+    exposureClass: VaultCredentialExposureClassSchema.nullish(),
+    custodyReleasedAt: z.string().datetime().nullish(),
     revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
     auditEventId: AuditEventIdSchema.nullable(),
   })

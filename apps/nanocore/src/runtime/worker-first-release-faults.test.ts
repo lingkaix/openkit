@@ -49,6 +49,7 @@ import {
 import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { vaultInjectionReceipts } from '../storage/schema/vault-injection-receipts.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -73,6 +74,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   markSchedulerAttemptForTerminalTurn,
@@ -504,9 +506,10 @@ async function faultFixture({
     nativeHarnessLifecycle: nanoHostStorage.value.owner.harnessTurnLifecycle,
     nanoHostConfig: target,
     dispatch: sessionDispatch,
-    harnessCommandDispatched: async (command) => {
+    harnessCommandDispatched: async (command, signal, setLaunchCheck) => {
       // Physical delivery starts only after the real Factory accepts its native invocation proof.
-      const accepted = await runtime.acceptNanoHostHarnessCommand(command);
+      const accepted = await runtime.acceptNanoHostHarnessCommand(command, signal, setLaunchCheck);
+      if (!accepted) return null;
       // Cached redelivery repeats the proof gate; only a distinct operation is a new dispatch.
       if (
         !dispatchedCommands.some(
@@ -3350,6 +3353,61 @@ it('deduplicates racing bound refusals and fences a compatible poll already in c
   } finally {
     release.resolve();
     await compatible?.catch(() => undefined);
+    await closeReleaseRefusalFixture(f);
+  }
+});
+
+it('emits no launch bytes when the original Turn closes at final carriage', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let poll: ReturnType<typeof f.poll> | undefined;
+  try {
+    await f.waitQueued('session.open');
+    f.holdNextHarnessCarriage(entered.resolve, release.promise);
+    poll = f.poll();
+    await Promise.race([
+      entered.promise,
+      poll.then(() => {
+        throw new Error('Harness launch missed the final carriage barrier.');
+      }),
+    ]);
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const { agentSessionId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    expect(agentSessionId).not.toBeNull();
+    const issued = new Date().toISOString();
+    // Seed completed receipts from the three exposure histories; the test exercises the attempt writer, not delivery.
+    const seed = {
+      agentSessionId,
+      attemptId,
+      injectedAt: issued,
+      backendSummary: 'fixture',
+      planId: 'plan_fixture',
+      grantId: testEntityId('grant', 'fixture'),
+      revocationStatus: 'active' as const,
+    };
+    f.coreDb.db
+      .insert(vaultInjectionReceipts)
+      .values([
+        { ...seed, receiptId: 'mediated', exposureClass: 'mediated-handle' },
+        { ...seed, receiptId: 'guest', exposureClass: 'guest-direct-bytes' },
+        { ...seed, receiptId: 'legacy', attemptId: null },
+      ])
+      .run();
+    const released = new Date().toISOString();
+    await executionAttempts.markSchedulerExecutionAttemptClosing(f.coreDb, {
+      attemptId,
+      cause: 'turn-cancelled',
+      now: () => released,
+    });
+    release.resolve();
+    expect(await poll).toEqual({ status: 204, body: '' });
+    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.custodyReleasedAt).toBe(released);
+    expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.custodyReleasedAt).toBeNull();
+    expect(getVaultInjectionReceipt(f.coreDb, 'legacy')?.custodyReleasedAt).toBeNull();
+  } finally {
+    release.resolve();
+    await poll?.catch(() => undefined);
     await closeReleaseRefusalFixture(f);
   }
 });

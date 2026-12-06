@@ -289,7 +289,11 @@ CREATE TABLE `vault_injection_receipts` (
 	`injected_at` text NOT NULL,
 	`expires_at` text,
 	`revocation_status` text NOT NULL,
-	`audit_event_id` text
+	`audit_event_id` text,
+	`attempt_id` text,
+	`exposure_class` text,
+	`custody_released_at` text,
+	CONSTRAINT `vault_injection_receipts_exposure_class_check` CHECK (`exposure_class` IN ('mediated-handle', 'short-lived-token', 'guest-direct-bytes'))
 );
 --> statement-breakpoint
 CREATE TABLE `vault_references` (

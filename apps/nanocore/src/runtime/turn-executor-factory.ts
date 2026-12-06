@@ -552,10 +552,11 @@ export interface ConfiguredWorkerLifecycleRuntime {
     values: readonly string[],
     signal?: AbortSignal
   ) => Promise<void>;
-  /** Binds private Turn route tokens and returns `session.open` with its ephemeral Vault values. */
+  /** Binds private Turn route tokens and supplies the original launch check for final carriage. */
   readonly acceptNanoHostHarnessCommand: (
     command: NanoHostHarnessCommand,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    setLaunchCheck?: (check: () => void) => void
   ) => Promise<NanoHostHarnessCommand | null>;
   /** Advances one exact live producer after its durable Harness result settles. */
   readonly acceptNanoHostHarnessResult: (
@@ -946,8 +947,8 @@ function createNanoHostWorkerLifecycleRuntime(
     awaitPreparedBackendCleanup: (identity) => backend.awaitCleanupRecoveryResult(identity),
     isTurnExecutionActive: (turnId) => turnExecutor.isTurnExecutionActive(turnId),
     prepareBackendCleanup: (identity) => backend.prepareCleanupRecovery(identity),
-    acceptNanoHostHarnessCommand: (command, signal) =>
-      backend.acceptHarnessCommand(command, signal),
+    acceptNanoHostHarnessCommand: (command, signal, setLaunchCheck) =>
+      backend.acceptHarnessCommand(command, signal, setLaunchCheck),
     acceptNanoHostHarnessResult: (result, settlement) =>
       backend.acceptHarnessResult(result, settlement),
     failNanoHostHarnessDelivery: (command, failure) =>
@@ -1690,10 +1691,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return Math.min(1, sandbox.maxActiveTurns, harnesses[0]!.maxActiveTurns);
   }
 
-  /** Binds dispatched Turn route tokens and adds Vault values only to private wire bytes. */
+  /** Binds dispatched tokens and supplies a synchronous check that keeps the original allowance. */
   public async acceptHarnessCommand(
     command: NanoHostHarnessCommand,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    setLaunchCheck?: (check: () => void) => void
   ): Promise<NanoHostHarnessCommand | null> {
     const bindingId = command.body.agentSessionRuntimeBindingId;
     const session = [...this.sessions.values()].find(
@@ -1840,6 +1842,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         pending.deadlineMonotonicMs - performance.now()
       );
       if (
+        !Number.isFinite(remaining) ||
         remaining <= 0 ||
         Date.now() < pending.admittedUnixMs ||
         (session?.pendingHarnessOperation !== pending && closeOwner?.pending !== pending) ||
@@ -1853,18 +1856,44 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       }
     };
-    await this.afterWorkerControlAcknowledgement(() => {
+    const mayLaunch = command.operation === 'turn.start' || command.operation === 'session.open';
+    const requireCurrentCommand = () => {
       requireCurrentInvocation();
-      if (session && (command.operation === 'turn.start' || command.operation === 'session.open')) {
-        this.requireRc2ParticipantAdmission(session, true, command);
+      if (session && mayLaunch) {
+        this.requireRc2ParticipantAdmission(session, true, prepared.command);
         this.workspaceCollectionIdentity(session, 'baseline');
-        // Native journal admission can yield after resolution; current Vault authority still owns contact.
-        assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
+        const { environmentPackage } = session;
+        assertCurrentWorkerCredentialAuthority(this.coreDb, environmentPackage);
+        for (const declaration of environmentPackage.credentials.declarations) {
+          if (declaration.visibility !== 'runtime-env' && declaration.visibility !== 'runtime-file')
+            continue;
+          const carried = session.runtimeCheckVersions?.findLast(
+            (item) =>
+              item.grantId === declaration.vaultGrantId &&
+              (declaration.visibility === 'runtime-env'
+                ? item.targetEnvVarName === declaration.targetEnvVarName
+                : item.targetPath === declaration.targetPath)
+          );
+          const { reference } = assertCurrentWorkerCredentialAuthority(
+            this.coreDb,
+            environmentPackage,
+            () => new Date().toISOString(),
+            declaration
+          );
+          if (
+            carried?.vaultReferenceId !== reference.referenceId ||
+            carried.materialVersion !== reference.currentVersion
+          )
+            throw new Error('NanoHost launch credential material changed before carriage.');
+        }
+        for (const binding of session.providerBindings)
+          this.assertProviderBindingAuthority(environmentPackage, binding);
         const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
         if (
           session.turnStopSettlement !== null ||
           attempt.phase !== 'open' ||
-          (attempt.deadline !== null && Date.parse(attempt.deadline) <= Date.now())
+          attempt.bindingRef !== session.sharedHarness.sandbox.sandboxBindingRef ||
+          (attempt.deadline !== null && !(Date.parse(attempt.deadline) > Date.now()))
         )
           throw new Error('NanoHost dispatched execution no longer has its live attempt.');
         if (command.operation === 'turn.start') {
@@ -1926,7 +1955,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           currentBinding.sandboxCleanup !== 'clean')
       )
         throw new Error('NanoHost dispatched execution no longer has current resident admission.');
-    }, signal);
+    };
+    await this.afterWorkerControlAcknowledgement(requireCurrentCommand, signal);
+    if (mayLaunch) setLaunchCheck?.(requireCurrentCommand);
     command = { ...command, body: journal.prepared.wireBody };
     if (command.operation === 'session.open' && session?.runtimeCredentialValues === null) {
       throw new Error('NanoHost AgentSession credential material is unavailable.');

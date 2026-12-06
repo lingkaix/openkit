@@ -691,9 +691,11 @@ function createVaultInjectionReceipt(
         backend_summary,
         injected_at,
         expires_at,
+        attempt_id,
+        exposure_class,
         revocation_status,
         audit_event_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       input.receiptId,
@@ -704,6 +706,8 @@ function createVaultInjectionReceipt(
       input.backendSummary,
       input.injectedAt,
       input.expiresAt ?? null,
+      input.attemptId ?? null,
+      input.exposureClass ?? null,
       input.revocationStatus,
       input.auditEventId ?? null
     );
@@ -718,6 +722,8 @@ function createVaultInjectionReceipt(
     stored.backendSummary !== input.backendSummary ||
     stored.injectedAt !== input.injectedAt ||
     stored.expiresAt !== (input.expiresAt ?? null) ||
+    stored.attemptId !== (input.attemptId ?? null) ||
+    stored.exposureClass !== (input.exposureClass ?? null) ||
     stored.auditEventId !== (input.auditEventId ?? null)
   ) {
     throw new Error('Vault injection receipt identity conflict.');
@@ -1448,6 +1454,7 @@ export function applyControlVault(
         break;
       case 'receipt-create': {
         const plan = getVaultInjectionPlan(db, request.record.planId);
+        const loginBinding = request.record.loginBinding;
         if (plan && (plan.injectionVisibility === 'runtime-token' || request.record.loginBinding)) {
           const grant = getVaultGrant(db, plan.grantId);
           const reference = grant ? getVaultReference(db, grant.vaultReferenceId) : null;
@@ -1493,6 +1500,43 @@ export function applyControlVault(
             credentials: { declarations: authority.declarations },
           };
           assertCurrentWorkerCredentialAuthority(db, consumer, () => new Date().toISOString());
+          if (request.record.attemptId && !loginBinding) {
+            const attempt = requireSchedulerExecutionAttempt(db, request.record.attemptId);
+            const declarations = authority.declarations.filter(
+              (declaration) =>
+                declaration.vaultGrantId === plan?.grantId &&
+                `plan_${consumer.snapshotId}_${declaration.id}` === plan.planId
+            );
+            const declaration = declarations.length === 1 ? declarations[0] : undefined;
+            const ssh = declaration?.visibility === 'external-handle';
+            const helper =
+              ssh ||
+              (declaration?.visibility === 'runtime-token' &&
+                declaration.consumer === 'credential-helper');
+            if (
+              !declaration ||
+              attempt.workspaceId !== consumer.scope.workspaceId ||
+              attempt.threadId !== consumer.scope.threadId ||
+              attempt.turnId !== consumer.scope.turnId ||
+              attempt.agentSessionId !== consumer.scope.agentSessionId ||
+              attempt.inputRef !== consumer.snapshotId ||
+              request.record.agentSessionId !== attempt.agentSessionId ||
+              request.record.exposureClass !== (ssh ? 'mediated-handle' : 'guest-direct-bytes') ||
+              (helper &&
+                (attempt.phase !== 'open' ||
+                  !attempt.deadline ||
+                  !(Date.parse(attempt.deadline) > Date.now())))
+            )
+              throw new ControlProductPreconditionError();
+            const { reference } = assertCurrentWorkerCredentialAuthority(
+              db,
+              consumer,
+              () => new Date().toISOString(),
+              declaration
+            );
+            if (reference.currentVersion !== authority.materialVersion)
+              throw new ControlProductPreconditionError();
+          }
           if (plan?.injectionVisibility === 'backend-provider') {
             if (
               plan.packageSnapshotId !== consumer.snapshotId ||
@@ -1517,12 +1561,24 @@ export function applyControlVault(
               throw new ControlProductPreconditionError();
           }
         }
+        if (request.record.attemptId && !loginBinding && !request.record.workerAuthority)
+          throw new ControlProductPreconditionError();
         activateVaultCredentialWriter(db, request.record);
         result = {
           kind: request.kind,
-          value: createVaultInjectionReceipt(db, definedFields(request.record)),
+          value: createVaultInjectionReceipt(
+            db,
+            definedFields(
+              loginBinding
+                ? {
+                    ...request.record,
+                    attemptId: loginBinding.attemptId,
+                    exposureClass: 'guest-direct-bytes' as const,
+                  }
+                : request.record
+            )
+          ),
         };
-        const loginBinding = request.record.loginBinding;
         const previous =
           loginBinding?.replacement?.previousReceiptId ?? loginBinding?.previousReceiptId;
         if (previous !== undefined) {

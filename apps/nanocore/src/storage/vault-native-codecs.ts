@@ -1,10 +1,16 @@
-import { InjectionVisibilitySchema, VAULT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import {
+  InjectionVisibilitySchema,
+  VAULT_OPERATION_DEFINITIONS,
+  type VaultCredentialExposureClass,
+  VaultCredentialExposureClassSchema,
+} from '@openkit/app-api-schemas';
 import {
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
 import {
   ActorRefSchema,
+  ExecutionAttemptIdSchema,
   isEntityId,
   KernelAuditEventSchema,
   NanoHostPhysicalEpochSchema,
@@ -1303,6 +1309,12 @@ export interface VaultInjectionReceiptRecord {
   readonly injectedAt: string;
   /** ISO timestamp when injected material expires. */
   readonly expiresAt: string | null;
+  /** Attempt that received the authority, if recorded at delivery. */
+  readonly attemptId: string | null;
+  /** Authority transferred by the delivery, if classified at delivery. */
+  readonly exposureClass: VaultCredentialExposureClass | null;
+  /** Actual local release time, not the issuer's expiry time. */
+  readonly custodyReleasedAt: string | null;
   /** Revocation status projection. */
   readonly revocationStatus: VaultInjectionReceiptRevocationStatus;
   /** Linked audit event id when available. */
@@ -1319,6 +1331,9 @@ export interface VaultInjectionReceiptRow {
   readonly backend_summary: string;
   readonly injected_at: string;
   readonly expires_at: string | null;
+  readonly attempt_id: string | null;
+  readonly exposure_class: VaultCredentialExposureClass | null;
+  readonly custody_released_at: string | null;
   readonly revocation_status: VaultInjectionReceiptRevocationStatus;
   readonly audit_event_id: string | null;
 }
@@ -1341,6 +1356,10 @@ export interface CreateVaultInjectionReceiptInput {
   readonly injectedAt: string;
   /** ISO timestamp when injected material expires. */
   readonly expiresAt?: string | null;
+  /** Original attempt selected by the consuming authority. */
+  readonly attemptId?: string | null;
+  /** Class observed by the delivery owner. */
+  readonly exposureClass?: VaultCredentialExposureClass | null;
   /** Revocation status projection. */
   readonly revocationStatus: VaultInjectionReceiptRevocationStatus;
   /** Linked audit event id when available. */
@@ -1469,6 +1488,9 @@ export function vaultInjectionReceiptSelectSql(): string {
     backend_summary,
     injected_at,
     expires_at,
+    attempt_id,
+    exposure_class,
+    custody_released_at,
     revocation_status,
     audit_event_id
     FROM vault_injection_receipts`;
@@ -1489,6 +1511,9 @@ export function mapVaultInjectionReceiptRow(
     backendSummary: row.backend_summary,
     capabilityCallId: row.capability_call_id,
     expiresAt: row.expires_at,
+    attemptId: row.attempt_id,
+    exposureClass: VaultCredentialExposureClassSchema.nullable().parse(row.exposure_class),
+    custodyReleasedAt: row.custody_released_at,
     grantId: row.grant_id,
     injectedAt: row.injected_at,
     planId: row.plan_id,
@@ -1675,6 +1700,8 @@ export const receiptFields = {
   backendSummary: z.string(),
   injectedAt: z.string(),
   expiresAt: optionalString,
+  attemptId: ExecutionAttemptIdSchema.nullish(),
+  exposureClass: VaultCredentialExposureClassSchema.nullish(),
   revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
   auditEventId: optionalString,
 };
@@ -1773,6 +1800,9 @@ export const VaultInjectionReceiptRecordSchema = z.object({
   agentSessionId: nullableString,
   capabilityCallId: nullableString,
   expiresAt: nullableString,
+  attemptId: ExecutionAttemptIdSchema.nullable(),
+  exposureClass: VaultCredentialExposureClassSchema.nullable(),
+  custodyReleasedAt: z.string().datetime().nullable(),
   auditEventId: nullableString,
 }) satisfies z.ZodType<VaultInjectionReceiptRecord>;
 
