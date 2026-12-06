@@ -169,12 +169,17 @@ export function readCreateReceiptSubject(
       )
         return null;
     }
-    const pkg = findNamedAgentEnvironmentPackageSnapshot(
-      workspace,
-      workspace.workspaceId,
-      anchor.agentSessionId,
-      anchor.packageSnapshotId
-    )?.snapshot;
+    // A submitted Turn cannot be pre-grant. Its exact historical Create and placement
+    // still prove the Stop subject without decoding its old package as a current input.
+    const pkg =
+      attempt.deadline === null
+        ? findNamedAgentEnvironmentPackageSnapshot(
+            workspace,
+            workspace.workspaceId,
+            anchor.agentSessionId,
+            anchor.packageSnapshotId
+          )?.snapshot
+        : undefined;
     const laterEffect = workspace.sqlite
       .prepare(`
       SELECT 1 FROM control_execution_steps
