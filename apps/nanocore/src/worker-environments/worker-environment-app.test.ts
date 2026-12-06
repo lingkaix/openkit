@@ -1024,8 +1024,10 @@ describe('Worker environment App composition', () => {
       } finally {
         policyDb.sqlite.close();
       }
+      // S5-ORDINARY-RELEASE: the public activation retains the requested revision above.
+      // Its admitted successor uses the exact one-revision advance from the predecessor's release.
       expect(successorAdmission?.workerStorageChoice).toMatchObject({
-        expectedRevision: attached.revision,
+        expectedRevision: attached.revision + 1,
         kind: 'selected',
         storageRef: attached.storageRef,
       });
