@@ -39,6 +39,15 @@ const RuntimeEnvCheckVersionInputSchema = RuntimeEnvCheckVersionCoreSchema.stric
   (value) =>
     Number(value.targetEnvVarName !== undefined) + Number(value.targetPath !== undefined) === 1
 );
+export type RuntimeEnvCheckVersionInput = z.input<typeof RuntimeEnvCheckVersionInputSchema>;
+
+const sessionBindingEnvironment = z.strictObject({
+  agentId: identity,
+  imageDigest: identity,
+  defaultsDigest: identity,
+  values: z.record(z.string(), z.string()),
+});
+
 /** Retained descriptive additions remain in the original value; validation never rewrites existing entries. */
 const retainedRuntimeEnvCheckVersionSchema = RuntimeEnvCheckVersionCoreSchema.passthrough().refine(
   (value) =>
@@ -157,15 +166,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('session-binding.open'),
-      nativeEnvironment: z
-        .object({
-          agentId: identity,
-          imageDigest: identity,
-          defaultsDigest: identity,
-          values: z.record(z.string(), z.string()),
-        })
-        .strict()
-        .optional(),
+      nativeEnvironment: sessionBindingEnvironment.optional(),
       agentSessionCompatibilityKey: identity,
       agentSessionId: identity,
       agentSessionRuntimeBindingId: identity,
@@ -193,6 +194,8 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
           agentId: identity,
           packageSnapshotId: identity,
           exposureDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+          nativeEnvironment: sessionBindingEnvironment.optional(),
+          runtimeCheckVersions: z.array(RuntimeEnvCheckVersionInputSchema).nullable(),
         })
         .optional(),
       prepared: z.object({ command, wireBody: body }).strict(),

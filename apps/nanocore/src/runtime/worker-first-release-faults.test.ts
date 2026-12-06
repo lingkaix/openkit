@@ -391,6 +391,7 @@ async function faultFixture({
   orderReleaseRefusalRecycle = false,
   useLayoutDeploymentId = false,
   beforeEffect,
+  beforeHarnessQueue,
   beforeStorageAttachment,
   afterStorageReserve,
   omitOriginalReservation = false,
@@ -408,6 +409,8 @@ async function faultFixture({
   orderReleaseRefusalRecycle?: boolean;
   useLayoutDeploymentId?: boolean;
   beforeEffect?: Parameters<typeof operationDouble>[3];
+  /** Observes the Native state immediately before the launch queue commit. */
+  beforeHarnessQueue?: (coreDb: CoreDb) => void;
   /** Optional pre-commit hook on M6 `writeStorageAttachment` before `withCoreHold` is acquired. */
   beforeStorageAttachment?: (input: { readonly kind: string }) => Promise<void> | undefined;
   afterStorageReserve?: (coreDb: CoreDb, attemptId: string) => void;
@@ -921,6 +924,7 @@ async function faultFixture({
     .spyOn(harnessRecords, 'queueNanoHostHarnessOperation')
     .mockImplementation(async (db, input, ...admitted) => {
       // Forward the admitted Native lifecycle too; without it the writer falls back to Core.
+      if (db === coreDb && input.operation === 'session.open') beforeHarnessQueue?.(db);
       const sequence = await queueOperation(db, input, ...admitted);
       if (db === coreDb && input.operation in enqueued) {
         enqueued[input.operation as keyof typeof enqueued].resolve();
@@ -4406,6 +4410,38 @@ it.each([
   } finally {
     release.resolve();
     await polled?.catch(() => undefined);
+    await closeReleaseRefusalFixture(f);
+  }
+});
+
+it('U2 B3 publishes the open binding and charged participant in the launch queue commit', async () => {
+  const readOccupancy = (coreDb: CoreDb) =>
+    onNative(coreDb, ({ sqlite }) => ({
+      bindings: sqlite
+        .prepare(
+          'SELECT agent_session_runtime_binding_id AS id FROM agent_session_runtime_bindings'
+        )
+        .all(),
+      claims: sqlite
+        .prepare(
+          "SELECT agent_session_runtime_binding_id AS id FROM sandbox_participants WHERE state='claimed'"
+        )
+        .all(),
+    }));
+  let before: ReturnType<typeof readOccupancy> | undefined;
+  const f = await faultFixture({
+    orderReleaseRefusalRecycle: true,
+    beforeHarnessQueue: (coreDb) => {
+      before = readOccupancy(coreDb);
+    },
+  });
+  try {
+    await f.waitQueued('session.open');
+    const after = readOccupancy(f.coreDb);
+    expect(before).toEqual({ bindings: [], claims: [] });
+    expect(after.claims).toHaveLength(1);
+    expect(after.bindings).toEqual(after.claims);
+  } finally {
     await closeReleaseRefusalFixture(f);
   }
 });

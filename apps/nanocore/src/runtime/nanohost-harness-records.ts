@@ -28,6 +28,7 @@ import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-r
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
+import type { RuntimeEnvCheckVersionInput } from '../storage/harness-lifecycle-codecs.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   applyNanoHostWorkerSubmission,
@@ -473,6 +474,8 @@ export interface PrepareNanoHostHarnessOperationInput {
   readonly harnessInstanceId: string;
   readonly operation: NanoHostHarnessOperation;
   readonly timestamp: string;
+  /** This session.open inserts its binding and rc2 claim in the Native queue commit. */
+  readonly initialParticipant?: true;
   /** Test seam for the three turn.start route tokens. */
   readonly routeToken?: () => string;
   /** Test seam for the two session.open loopback credentials. */
@@ -487,6 +490,8 @@ export interface QueueNanoHostHarnessOperationInput {
         readonly agentId: string;
         readonly packageSnapshotId: string;
         readonly exposureDigest: string;
+        readonly nativeEnvironment?: OpenNanoHostAgentSessionBindingInput['nativeEnvironment'];
+        readonly runtimeCheckVersions: RuntimeEnvCheckVersionInput[] | null;
       }
     | undefined;
   readonly prepared: PreparedNanoHostHarnessOperation;
@@ -1324,7 +1329,8 @@ export function prepareNanoHostHarnessOperation(
         throw new Error('NanoHost Harness steer slot is busy.');
       requireConsumedHarnessResult(coreDb, harness);
     }
-    requireOperationLineage(coreDb, harness, input.operation, body, native);
+    if (!(input.operation === 'session.open' && input.initialParticipant))
+      requireOperationLineage(coreDb, harness, input.operation, body, native);
     return harness;
   };
   const harness = owner ? inspect(owner.sqlite) : requireNanoHostObservation(coreDb, inspect);
@@ -1386,7 +1392,6 @@ export function queueNanoHostHarnessOperation(
     ) {
       throw new Error('NanoHost Harness is not accepting new work.');
     }
-    requireOperationLineage(coreDb, harness, input.operation, body, owner);
     const command = input.prepared.command;
     const durableBody = redactHarnessWireBody(input.operation, input.prepared.wireBody);
     const commandBodyJson = canonicalJson(durableBody);
@@ -1408,8 +1413,9 @@ export function queueNanoHostHarnessOperation(
     if (input.participantClaim) {
       if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)
         throw new Error('Participant claim requires the original Native launch transaction.');
-      claimRc2SandboxParticipant(coreDb, owner, harness, command, input.participantClaim);
+      claimRc2SandboxParticipant(coreDb, owner, harness, command, input);
     }
+    requireOperationLineage(coreDb, harness, input.operation, body, owner);
     const update = owner.sqlite
       .prepare(
         `UPDATE harness_instance_records
@@ -1442,19 +1448,24 @@ function claimRc2SandboxParticipant(
   owner: NanoHostHarnessDb,
   harness: HarnessRow,
   command: NanoHostHarnessCommand,
-  claim: NonNullable<QueueNanoHostHarnessOperationInput['participantClaim']>
+  input: QueueNanoHostHarnessOperationInput
 ): void {
+  const claim = input.participantClaim!;
+  const launch = HarnessQueuedCommandBodySchemas['session.open'].parse(input.body);
   const attempt = requireSchedulerExecutionAttempt(coreDb, claim.attemptId);
   const backend = getWorkerBackendSession(owner, attempt.attemptId);
   const incarnationId = harness.sandbox_runtime_id;
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
-  const bindingId = command.body.agentSessionRuntimeBindingId;
+  const bindingId = launch.agentSessionRuntimeBindingId;
   if (
     !backend ||
     !isEntityId('sbxi', incarnationId) ||
     attempt.phase !== 'open' ||
     !attempt.agentSessionId ||
-    attempt.agentSessionId !== command.body.agentSessionId ||
+    attempt.agentSessionId !== launch.agentSessionId ||
+    attempt.workspaceId !== launch.workspaceId ||
+    attempt.threadId !== launch.threadId ||
+    (claim.nativeEnvironment && claim.nativeEnvironment.agentId !== claim.agentId) ||
     attempt.inputRef !== claim.packageSnapshotId ||
     backend.packageSnapshotId !== claim.packageSnapshotId ||
     backend.agentSessionId !== attempt.agentSessionId ||
@@ -1463,10 +1474,32 @@ function claimRc2SandboxParticipant(
     backend.turnId !== attempt.turnId ||
     nanoHostIncarnationIdFromBackendSessionId(backend.backendSessionId) !== incarnationId ||
     workspace?.state !== 'active' ||
-    workspace.generation === null ||
-    typeof bindingId !== 'string'
+    workspace.generation === null
   )
     throw new Error('Participant claim has no exact live launch authority.');
+  const binding = {
+    agentSessionRuntimeBindingId: bindingId,
+    harnessInstanceId: harness.harness_instance_id,
+    agentSessionId: launch.agentSessionId,
+  };
+  openNanoHostAgentSessionBinding(owner, {
+    ...binding,
+    nativeEnvironment: claim.nativeEnvironment,
+    agentSessionCompatibilityKey: launch.agentSessionCompatibilityKey,
+    workspaceId: launch.workspaceId,
+    threadId: launch.threadId,
+    effectiveSetupGeneration: launch.effectiveSetupGeneration,
+    timestamp: input.timestamp,
+  });
+  if (
+    claim.runtimeCheckVersions !== null &&
+    !writeHarnessEnvCheckVersions(
+      owner,
+      { ...binding, expectedVersionsJson: null },
+      JSON.stringify(claim.runtimeCheckVersions)
+    )
+  )
+    throw new Error('Participant claim has no original credential binding.');
   const residentBindings = owner.sqlite
     .prepare(`SELECT b.agent_session_runtime_binding_id AS id
     FROM agent_session_runtime_bindings b JOIN harness_instance_records h
@@ -1514,9 +1547,9 @@ function claimRc2SandboxParticipant(
     throw new Error('Participant claim has no original attached placement.');
   if (
     owner.sqlite
-      .prepare(`SELECT 1 FROM sandbox_participants WHERE workspace_id = ?
-    AND db_generation = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing') LIMIT 1`)
-      .get(attempt.workspaceId, workspace.generation, incarnationId)
+      .prepare(`SELECT 1 FROM sandbox_participants
+    WHERE sandbox_incarnation = ? AND state IN ('claimed', 'closing') LIMIT 1`)
+      .get(incarnationId)
   )
     throw new Error('NanoHost rc2 already has a charged participant.');
 
