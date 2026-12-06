@@ -108,6 +108,7 @@ import {
 import {
   claimIdleSandboxDrainRecords,
   expireNanoHostSealedInspectionSlot,
+  readIdleSandboxHarnesses,
   readNanoHostReadyBindingCleanup,
   sealRc2SandboxHarnessIngress,
   transitionNanoHostParticipantClaims,
@@ -4342,6 +4343,12 @@ export function reserveCoreIdleCleanupInDb(
     read: (query) => ({ state: 'ready', value: query(native) }),
   });
   const originalDrain = refusal ? nativeRead.readResident(input.sandboxBindingRef) : undefined;
+  const idleCohort =
+    cleanup && resident?.drain === 'draining'
+      ? readIdleSandboxHarnesses({ sqlite: native }, resident.id)
+      : [];
+  const warmClose =
+    idleCohort.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId ?? null;
   if (
     !resident ||
     (cleanup && resident.drain !== 'draining') ||
@@ -4360,12 +4367,12 @@ export function reserveCoreIdleCleanupInDb(
       native
         .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
         AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-          OR h.operation_state NOT IN ('idle', 'settled')
+          OR (h.harness_instance_id IS NOT ? AND h.operation_state NOT IN ('idle', 'settled'))
           OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
             WHERE b.harness_instance_id = h.harness_instance_id
             AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
               OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id))
+        .get(resident.id, warmClose))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 

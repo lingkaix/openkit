@@ -1671,14 +1671,23 @@ export function readWarmClosingParticipant(
   body: Readonly<Record<string, unknown>>
 ) {
   return owner.sqlite
-    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId,
+      s.sandbox_binding_ref AS sandboxBindingRef, s.origin_physical_epoch AS originPhysicalEpoch,
+      h.operation_id AS operationId, h.operation_state AS operationState
     FROM sandbox_participants p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id AND s.sandbox_runtime_id=p.sandbox_incarnation
     WHERE h.harness_instance_id=? AND p.agent_session_id=? AND p.agent_session_runtime_binding_id=?
     AND p.state='closing' AND p.schema_version=1 AND h.drain_state='draining' AND h.active_turn_count=0
     AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`)
     .get(harnessId, body.agentSessionId, body.agentSessionRuntimeBindingId) as
-    | { id: string; incarnationId: string }
+    | {
+        id: string;
+        incarnationId: string;
+        sandboxBindingRef: string;
+        originPhysicalEpoch: string;
+        operationId: string | null;
+        operationState: string;
+      }
     | undefined;
 }
 
@@ -2118,7 +2127,17 @@ export function expireNanoHostHarnessQueuedOperation(
     if (harness.operation_state !== 'queued') {
       throw new Error('NanoHost Harness enqueue expiry does not match a queued operation.');
     }
-    if (isRc2SandboxIngressSealed(owner, harness.sandbox_runtime_id))
+    if (
+      isRc2SandboxIngressSealed(owner, harness.sandbox_runtime_id) &&
+      !(
+        harness.operation === 'session.close' &&
+        readWarmClosingParticipant(
+          owner,
+          harness.harness_instance_id,
+          requireHarnessCloseCommand(harness)
+        )
+      )
+    )
       throw new Error(
         'Sealed NanoHost Harness expiry requires the original Workspace no-send acknowledgement.'
       );
@@ -3893,6 +3912,10 @@ function setHarnessUnknown(
   fromState: 'queued' | 'dispatched' = 'dispatched'
 ): void {
   const harness = requireHarness(owner, harnessInstanceId);
+  const warm =
+    harness.operation === 'session.close'
+      ? readWarmClosingParticipant(owner, harnessInstanceId, requireHarnessCloseCommand(harness))
+      : undefined;
   const update = owner.sqlite
     .prepare(
       `UPDATE harness_instance_records
@@ -3904,10 +3927,13 @@ function setHarnessUnknown(
   if (update.changes !== 1) {
     throw new Error('NanoHost Harness unknown cleanup transition changed concurrently.');
   }
-  fenceNanoHostSandboxRuntimeInTransaction(owner, {
-    harnessBindingRef: harness.harness_binding_ref,
-    timestamp,
-  });
+  // An unknown member close stops admission, but no physical cleanup was sent by the close.
+  if (warm) drainNanoHostSandboxAdmission(owner, warm);
+  else
+    fenceNanoHostSandboxRuntimeInTransaction(owner, {
+      harnessBindingRef: harness.harness_binding_ref,
+      timestamp,
+    });
 }
 
 /** Applies one Sandbox/Harness fence inside the caller's write transaction. */
@@ -4163,25 +4189,96 @@ export function restoreIdleSandboxDrainRecords(
       .run(sandboxRuntimeId);
 }
 
+/** Reads the existing idle cohort and the exact member close that can widen to physical cleanup. */
+export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntimeId: string) {
+  const rows = owner.sqlite
+    .prepare(`SELECT h.harness_instance_id AS harnessInstanceId,
+      h.harness_binding_ref AS harnessBindingRef, h.harness_compatibility_key AS harnessCompatibilityKey,
+      h.schema_version AS schemaVersion, h.lifecycle_state AS lifecycleState, h.drain_state AS drainState,
+      h.active_turn_count AS activeTurnCount, h.operation_state AS operationState,
+      h.max_active_turns AS maxActiveTurns, h.open_session_count AS openSessionCount,
+      h.max_open_sessions AS maxOpenSessions, h.operation, h.operation_id AS operationId,
+      json_extract(h.result_json, '$.disposition') AS disposition,
+      json_extract(h.result_json, '$.body.reasonCode') AS reason,
+      EXISTS(SELECT 1 FROM agent_session_runtime_bindings b
+        WHERE b.harness_instance_id=h.harness_instance_id
+        AND b.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
+        AND b.agent_session_runtime_binding_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')) AS bound,
+      EXISTS(SELECT 1 FROM sandbox_participants p
+        WHERE p.sandbox_incarnation=h.sandbox_runtime_id AND p.harness_instance_id=h.harness_instance_id
+        AND p.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
+        AND p.agent_session_runtime_binding_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')
+        AND p.schema_version=1 AND p.state='closing'
+        AND NOT EXISTS(SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
+          AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))) AS warmMember
+      FROM harness_instance_records h WHERE h.sandbox_runtime_id=? ORDER BY h.harness_instance_id`)
+    .all(sandboxRuntimeId) as Array<{
+    harnessInstanceId: string;
+    harnessBindingRef: string;
+    harnessCompatibilityKey: string;
+    schemaVersion: unknown;
+    lifecycleState: string;
+    drainState: string;
+    activeTurnCount: number;
+    operationState: string;
+    maxActiveTurns: number;
+    openSessionCount: number;
+    maxOpenSessions: number;
+    operation: string | null;
+    operationId: string | null;
+    disposition: string | null;
+    reason: string | null;
+    bound: number;
+    warmMember: number;
+  }>;
+  return rows.map((row) =>
+    readRetainedV1(row, () => {
+      const failedClose =
+        row.lifecycleState === 'failed' &&
+        row.drainState === 'draining' &&
+        row.operation === 'session.close' &&
+        /^[0-9a-f]{64}$/.test(row.operationId ?? '') &&
+        row.bound === 1;
+      const refused = row.operationState === 'settled' && row.disposition === 'refused';
+      const warmCloseCleanup =
+        rows.length === 1 &&
+        row.openSessionCount === 1 &&
+        failedClose &&
+        row.warmMember === 1 &&
+        (refused || row.operationState === 'unknown');
+      return {
+        ...row,
+        warmCloseCleanup,
+        closeCleanupRequired:
+          warmCloseCleanup || (failedClose && refused && row.reason === 'cleanup_required'),
+      };
+    })
+  );
+}
+
 /** Claims the current Sandbox and its exact idle Harness cohort under the existing Native transaction. */
 export function claimIdleSandboxDrainRecords(
   owner: { readonly sqlite: Database.Database },
   sandboxRuntimeId: string,
   timestamp: string,
-  physicalAbsent: boolean
+  physicalAbsent: boolean,
+  warmCloseHarnessId?: string
 ): boolean {
   const absent = Number(physicalAbsent);
+  const warm = warmCloseHarnessId ?? null;
   const sandboxUpdate = owner.sqlite
     .prepare(`UPDATE sandbox_runtime_records SET drain_state='draining',updated_at=?
-    WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready' AND drain_state='accepting' AND cleanup_state='clean'))`)
-    .run(timestamp, sandboxRuntimeId, absent);
+    WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready'
+      AND cleanup_state='clean' AND drain_state=CASE WHEN ? IS NULL THEN 'accepting' ELSE 'draining' END))`)
+    .run(timestamp, sandboxRuntimeId, absent, warm);
   const harnessUpdate = owner.sqlite
     .prepare(`UPDATE harness_instance_records SET drain_state='draining',updated_at=?
-    WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (operation_state IN ('idle','settled') OR ?=1)
-    AND (?=1 OR (lifecycle_state='open' AND drain_state='accepting') OR (lifecycle_state='failed' AND drain_state='draining'
-    AND operation='session.close' AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
-    AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'))`)
-    .run(timestamp, sandboxRuntimeId, absent, absent);
+    WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (?=1 OR harness_instance_id=? OR (
+      operation_state IN ('idle','settled') AND ((lifecycle_state='open' AND drain_state='accepting')
+      OR (lifecycle_state='failed' AND drain_state='draining' AND operation='session.close'
+      AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
+      AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'))))`)
+    .run(timestamp, sandboxRuntimeId, absent, warm);
   return sandboxUpdate.changes === 1 && (physicalAbsent || harnessUpdate.changes >= 1);
 }
 

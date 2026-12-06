@@ -243,6 +243,7 @@ import {
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
   readConsumedNanoHostHarnessResult,
+  readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostThreadAgentSessionBinding,
@@ -5343,67 +5344,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !priorEpoch &&
       this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey)?.sandboxRuntimeId ===
         sandbox.sandboxRuntimeId;
+    const harnesses = this.readNanoHost((owner) =>
+      readIdleSandboxHarnesses(owner, sandbox.sandboxRuntimeId)
+    );
+    const warmCloseCleanup = harnesses.some((harness) => harness.warmCloseCleanup);
     if (
       !priorEpoch &&
       (sandbox.lifecycleState !== 'open' ||
         sandbox.healthState !== 'ready' ||
-        sandbox.drainState !== 'accepting' ||
-        sandbox.cleanupState !== 'clean')
+        sandbox.drainState !== (warmCloseCleanup ? 'draining' : 'accepting') ||
+        sandbox.cleanupState !== 'clean' ||
+        harnesses.some(
+          (harness) =>
+            (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
+            !harness.closeCleanupRequired
+        ))
     ) {
       return 'capacity-saturated';
     }
-    const harnesses = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT harness_instance_id AS harnessInstanceId,
-                harness_binding_ref AS harnessBindingRef,
-                lifecycle_state AS lifecycleState, drain_state AS drainState,
-                active_turn_count AS activeTurnCount, operation_state AS operationState,
-                harness_compatibility_key AS harnessCompatibilityKey,
-                max_active_turns AS maxActiveTurns,
-                open_session_count AS openSessionCount, max_open_sessions AS maxOpenSessions,
-                (lifecycle_state = 'failed' AND drain_state = 'draining'
-                 AND operation = 'session.close' AND operation_state = 'settled'
-                 AND json_extract(result_json, '$.disposition') = 'refused'
-                 AND json_extract(result_json, '$.body.reasonCode') = 'cleanup_required'
-                 AND EXISTS (
-                   SELECT 1 FROM agent_session_runtime_bindings b
-                   WHERE b.harness_instance_id = harness_instance_records.harness_instance_id
-                     AND b.agent_session_id = json_extract(command_body_json, '$.agentSessionId')
-                     AND b.agent_session_runtime_binding_id = json_extract(command_body_json, '$.agentSessionRuntimeBindingId')
-                 )) AS closeCleanupRequired
-         FROM harness_instance_records
-         WHERE sandbox_runtime_id = ?
-         ORDER BY harness_instance_id`
-        )
-        .all(sandbox.sandboxRuntimeId)
-    ) as Array<{
-      readonly activeTurnCount: number;
-      readonly harnessCompatibilityKey: string;
-      readonly maxActiveTurns: number;
-      readonly openSessionCount: number;
-      readonly maxOpenSessions: number;
-      readonly closeCleanupRequired: number | null;
-      readonly drainState: string;
-      readonly harnessBindingRef: string;
-      readonly harnessInstanceId: string;
-      readonly lifecycleState: string;
-      readonly operationState: string;
-    }>;
-    if (
-      !priorEpoch &&
-      harnesses.some(
-        (harness) =>
-          (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
-          harness.closeCleanupRequired !== 1
-      )
-    ) {
-      return 'capacity-saturated';
-    }
-    // A settled refused local close is cleanup work, never spare residency capacity.
-    // Retire its complete idle Sandbox through the old resident's deletion owner without replay.
-    const widenCleanup =
-      !priorEpoch && harnesses.some((harness) => harness.closeCleanupRequired === 1);
+    // A failed idle member close grants only the original physical cleanup path, never reuse.
+    const widenCleanup = !priorEpoch && harnesses.some((harness) => harness.closeCleanupRequired);
     const liveSessions = [...this.sessions.values()].filter(
       (session) =>
         session.sharedHarness.sandbox.sandboxBindingRef === sandbox.sandboxBindingRef &&
@@ -5495,7 +5455,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       harnesses.some(
         (harness) =>
           harness.activeTurnCount !== 0 ||
-          (!priorEpoch && !['idle', 'settled'].includes(harness.operationState))
+          (!priorEpoch &&
+            !warmCloseCleanup &&
+            !['idle', 'settled'].includes(harness.operationState))
       )
     ) {
       return 'capacity-saturated';
@@ -5672,16 +5634,20 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       this.unavailableNanoHostRuntime();
 
-    const predecessor = this.readNanoHost((owner) =>
-      readNanoHostThreadAgentSessionBinding(owner, input)?.agentSessionId === input.agentSessionId
-        ? inspectNanoHostAgentSessionContinuity(this.coreDb, input, owner)
-        : null
-    );
-    if (!predecessor?.nativeHandleDigest) this.unavailableNanoHostRuntime();
     const resident = this.inspectIncompatibleIdleSandbox(environmentPackage, true);
+    if (!resident || resident === 'capacity-saturated') this.unavailableNanoHostRuntime();
+    const predecessor = this.readNanoHost((owner) => {
+      if (
+        readNanoHostThreadAgentSessionBinding(owner, input)?.agentSessionId !== input.agentSessionId
+      )
+        return null;
+      // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
+      return resident.closeCleanupRequired
+        ? resident.bindings.find((binding) => binding.agentSessionId === input.agentSessionId)
+        : inspectNanoHostAgentSessionContinuity(this.coreDb, input, owner);
+    });
     if (
-      !resident ||
-      resident === 'capacity-saturated' ||
+      !predecessor?.nativeHandleDigest ||
       !resident.bindings.some(
         (binding) =>
           binding.agentSessionRuntimeBindingId === predecessor.agentSessionRuntimeBindingId &&
@@ -5692,7 +5658,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       this.unavailableNanoHostRuntime();
 
-    const proof = this.recognizeDurableAgentSessionProof(predecessor);
+    const proof = this.recognizeDurableAgentSessionProof(
+      predecessor,
+      resident.closeCleanupRequired ? resident : undefined
+    );
     const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
     const original = store.getAgentSession(predecessor.agentSessionId);
     if (
@@ -12253,13 +12222,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           `NanoHost Harness ${pending.operation} result outage budget expired: ${phase}.`
         );
         try {
+          // Native can dispatch the exact warm close before the live consumer observes its command.
+          // The in-memory absence of an operation ID does not prove that it stayed queued.
+          const preparedWarm =
+            !retainedResult && !pending.operationId && pending.coreIdleClose?.memberTurnover
+              ? pending.coreIdleClose.prepared?.command
+              : undefined;
+          const warm =
+            preparedWarm &&
+            this.readNanoHost((owner) =>
+              readWarmClosingParticipant(owner, preparedWarm.harnessInstanceId, preparedWarm.body)
+            );
+          if (warm && warm.operationId !== preparedWarm?.operationId)
+            throw new Error('NanoHost warm close expiry does not match the original command.');
+          const dispatchedId =
+            pending.operationId ??
+            (warm?.operationState === 'dispatched' ? warm.operationId : null);
           if (retainedResult) {
             // The exact Core result stays available for result-only recovery. Expiry
             // ends this caller's wait; it cannot turn observed execution into non-execution.
-          } else if (pending.operationId) {
+          } else if (dispatchedId) {
             await markNanoHostHarnessOperationUnknown(this.harnessWriter(), {
               harnessBindingRef,
-              operationId: pending.operationId,
+              operationId: dispatchedId,
               timestamp: new Date().toISOString(),
             });
           } else if (pending.sequence !== null) {

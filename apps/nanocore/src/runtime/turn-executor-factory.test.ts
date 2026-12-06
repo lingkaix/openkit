@@ -19756,6 +19756,126 @@ describe('createConfiguredTurnExecutor', () => {
     }
   }, 60_000);
 
+  it('retires the original writer after a refused warm member close without replay', async () => {
+    const coreDb = await createFactoryCoreDb();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const ownerUserId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+    const thread = await store.createThread(workspaceId, 'Warm close fallback');
+    const models = ['openai/gpt-5.2', 'openai/gpt-5.4'];
+    let logicalModelId = models[0]!;
+    const readRuntimeConfig = () => {
+      const privateRoute = { providerProfileId: 'agent-openrouter', providerModel: logicalModelId };
+      return createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot),
+        agentManifests: [createTestAgentSetup({ logicalModelId, privateRoute, imageRef: `sha256:${'a'.repeat(64)}`, requiredCapabilities: ['trusted-worker-inference-relay'] }).manifest],
+        gatewayConfig: createTestGatewayConfig({ logicalModelId, privateRoute }),
+        providerRegistry: new ProviderRegistry([
+          { id: 'agent-openrouter', displayName: 'Warm close fallback', kind: 'local', models },
+        ]),
+      });
+    };
+    admitFactoryNativeEnvironment(coreDb, readRuntimeConfig().agentManifests[0]!);
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
+    const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
+    const results = vi.spyOn(native.runtime, 'acceptNanoHostHarnessResult');
+    const enteredDelete = Promise.withResolvers<NanoHostSessionEffectRequest>();
+    const allowDelete = Promise.withResolvers<void>();
+    const effect = native.sessionDispatch.effect.bind(native.sessionDispatch);
+    const holdDelete = vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(async (connection, carried) => {
+      const request = carried ?? (connection as NanoHostSessionEffectRequest);
+      const reply = await (carried ? effect(connection, carried) : effect(request));
+      if (request.kind === 'sandbox.delete') {
+        // The peer has deleted the Sandbox, but the original writer has not received proof.
+        enteredDelete.resolve(request);
+        await allowDelete.promise;
+      }
+      return reply;
+    });
+    const joins: Array<() => Promise<void>> = [];
+    const admit = async (label: string) => {
+      const manifest = readRuntimeConfig().agentManifests[0]!;
+      admitFactoryNativeEnvironment(coreDb, manifest);
+      const attemptId = testEntityId('attempt', `warm_close_fallback_${label}`);
+      const agentSessionId = testEntityId('as', `warm_close_fallback_${label}`);
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost', queueEntryId: `queue:${attemptId}`,
+        requestId: testEntityId('tu', `warm_close_fallback_request_${label}`).slice(3),
+        requestedAgentId: manifest.id, workspaceId, threadId: thread.id,
+        turnId: testEntityId('tu', `warm_close_fallback_turn_${label}`),
+        text: `Run ${label} with the selected model.`, triggerActor: { kind: 'user', id: ownerUserId },
+      });
+      await publishFactoryAdmission(store, entry);
+      const admitted = await native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId });
+      joins.push(admitted.cleanup);
+      return admitted;
+    };
+    let c: ReturnType<typeof admit> | undefined;
+    try {
+      const a = await admit('a');
+      await a.complete();
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, a.attempt.attemptId))!;
+      const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
+      const original = native.effects.find(({ kind }) => kind === 'sandbox.create')!;
+      const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, anchor))!;
+      const claim = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+        'SELECT state FROM sandbox_participants WHERE sandbox_incarnation=? AND agent_session_id=?'
+      ).get(incarnationId, anchor.agentSessionId));
+      const physical = () => native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind));
+      native.peerFaults.closeRefusal = 'conflict';
+      logicalModelId = models[1]!;
+      await expect(admit('b')).rejects.toThrow();
+      expect(physical()).toEqual([]);
+      expect(claim()).toEqual({ state: 'closing' });
+      native.peerFaults.closeRefusal = undefined;
+      logicalModelId = models[0]!;
+      c = admit('c');
+      const cut = await Promise.race([enteredDelete.promise, c.then(() => 'admitted', () => 'refused')]);
+      if (typeof cut === 'string') throw new Error(`C ${cut} before the original physical Delete.`);
+      const close = commands.mock.calls.map(([command]) => command).filter(({ operation }) => operation === 'session.close');
+      expect(close).toHaveLength(1);
+      expect(results.mock.calls.map(([result]) => result)).toContainEqual(expect.objectContaining({
+        operationId: close[0]!.operationId, disposition: 'refused', body: { reasonCode: 'conflict' },
+      }));
+      expect(physical().map(({ kind, input }) => [kind, input.incarnationId, input.sandboxId])).toEqual([
+        ['bridge.close', incarnationId, original.input.sandboxId],
+        ['sandbox.delete', incarnationId, original.input.sandboxId],
+      ]);
+      expect(cut).toMatchObject({ kind: 'sandbox.delete', input: { incarnationId, sandboxId: original.input.sandboxId } });
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+        'SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+      ).get(incarnationId))).toEqual({ drain_state: 'draining' });
+      expect(claim()).toEqual({ state: 'closing' });
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, storage))).toMatchObject({
+        state: 'attached', attachmentGeneration: storage.attachmentGeneration, currentSandboxBindingRef: anchor.sandboxBindingRef,
+      });
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+      allowDelete.resolve();
+      const successor = await c;
+      expect(claim()).toEqual({ state: 'disposed' });
+      expect(successor.attempt.disposition).toBe('accepted');
+      const creates = native.effects.filter(({ kind }) => kind === 'sandbox.create');
+      expect(creates).toHaveLength(2);
+      expect(creates[1]!.input.incarnationId).not.toBe(incarnationId);
+      expect(physical().map(({ kind, input }) => [kind, input.incarnationId, input.sandboxId])).toEqual([
+        ['bridge.close', incarnationId, original.input.sandboxId],
+        ['sandbox.delete', incarnationId, original.input.sandboxId],
+      ]);
+      expect(commands.mock.calls.filter(([command]) => command.operation === 'session.close')).toHaveLength(1);
+    } finally {
+      allowDelete.resolve();
+      await c?.catch(() => undefined);
+      for (const join of joins.reverse()) await join();
+      holdDelete.mockRestore();
+      results.mockRestore();
+      commands.mockRestore();
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      coreDb.sqlite.close();
+    }
+  }, 60_000);
+
   it.each([
     null,
     'predecessor-close-required',

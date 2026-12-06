@@ -383,30 +383,17 @@ function claimIdleSandboxDrain(
     )
       refuse();
   }
-  const harnesses = owner.sqlite
-    .prepare(`SELECT active_turn_count AS active,operation_state AS operationState,
-    lifecycle_state AS lifecycle,drain_state AS drain,
-    (lifecycle_state='failed' AND drain_state='draining' AND operation='session.close' AND operation_state='settled'
-    AND json_extract(result_json,'$.disposition')='refused' AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'
-    AND EXISTS(SELECT 1 FROM agent_session_runtime_bindings b WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-    AND b.agent_session_id=json_extract(command_body_json,'$.agentSessionId')
-    AND b.agent_session_runtime_binding_id=json_extract(command_body_json,'$.agentSessionRuntimeBindingId'))) AS cleanup
-    FROM harness_instance_records WHERE sandbox_runtime_id=?`)
-    .all(input.sandboxRuntimeId) as Array<{
-    active: number;
-    operationState: string;
-    lifecycle: string;
-    drain: string;
-    cleanup: number | null;
-  }>;
+  const harnesses = records.readIdleSandboxHarnesses(owner, input.sandboxRuntimeId);
+  const warmClose = harnesses.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId;
   if (
     (!input.physicalAbsent && harnesses.length === 0) ||
     harnesses.some(
       (h) =>
-        h.active !== 0 ||
+        h.activeTurnCount !== 0 ||
         (!input.physicalAbsent &&
-          (!['idle', 'settled'].includes(h.operationState) ||
-            ((h.lifecycle !== 'open' || h.drain !== 'accepting') && h.cleanup !== 1)))
+          ((h.harnessInstanceId !== warmClose && !['idle', 'settled'].includes(h.operationState)) ||
+            ((h.lifecycleState !== 'open' || h.drainState !== 'accepting') &&
+              !h.closeCleanupRequired)))
     )
   )
     refuse();
@@ -422,7 +409,8 @@ function claimIdleSandboxDrain(
       owner,
       input.sandboxRuntimeId,
       input.timestamp,
-      input.physicalAbsent
+      input.physicalAbsent,
+      warmClose
     )
   )
     refuse();

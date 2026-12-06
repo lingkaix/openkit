@@ -34,6 +34,7 @@ export {
   prepareNanoHostHarnessOperation,
   type QueueNanoHostHarnessOperationInput,
   readConsumedNanoHostHarnessResult,
+  readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostMeasuredHarnessIdentity,
