@@ -2546,7 +2546,11 @@ describe('createConfiguredTurnExecutor', () => {
           expect(native.effects.length).toBeGreaterThan(0);
           expect(registration).toHaveBeenCalled();
           expect(store.getTurnById(turnId).status).toBe('running');
-          // The exact capacity guard: the same healthy package is refused once the hold is set.
+          // S5-FIFO-WAKE: rc2 charges the only slot while the admitted Turn runs.
+          // Release that Turn before isolating the independent Worker Control hold.
+          expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe('capacity-saturated');
+          await admitted.complete();
+          expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
           expect(await backend.inspectMaterializationCapacity?.(admitted.pkg)).toBe('available');
           const hold = vi.spyOn(native.workerControlGateway, 'restoreHeld').mockReturnValue(true);
           try {
