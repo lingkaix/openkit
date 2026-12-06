@@ -37,6 +37,7 @@ import { commandInputHash } from '../runtime/idempotent-command.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { LLM_PROJECTION_EXCLUSION_REASONS } from './projection-policy.js';
 import {
   buildWorkerContextPackageWorkspaceInput,
   createWorkerContextPackageFiles,
@@ -1454,6 +1455,47 @@ describe('worker Context Package owner', () => {
         workspaceRoot,
       })
     ).toThrow(/conflict/);
+  });
+
+  it('maps projection Item exclusions into the retained trace enum', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'openkit-context-projection-exclusion-'));
+    const fixture = await createAcceptedFixture(workspaceRoot);
+    const reasons = [...LLM_PROJECTION_EXCLUSION_REASONS, 'budget_exceeded'] as const;
+    const excludedItems = reasons.map((reason, index) => ({
+      itemId: `it_00000000-0000-7c65-bb19-0a17869cb${index.toString(16).padStart(3, '0')}`,
+      reason,
+    }));
+    const trace = createWorkerContextPackageTrace({
+      agentSessionId: fixture.trace.agentSessionId,
+      excludedItems,
+      goalId: fixture.trace.goalId,
+      knowledgeExclusions: fixture.trace.knowledgeExclusions,
+      knowledgeSelectionInput: fixture.trace.knowledgeSelectionInput,
+      materialExclusions: fixture.trace.materialExclusions,
+      packageFiles: fixture.packageFiles,
+      packageSnapshotId: fixture.trace.packageSnapshotId,
+      requestId: fixture.trace.requestId,
+      taskId: fixture.trace.taskId,
+    });
+    const parsed = parseWorkerContextPackageTrace(trace);
+    const durableReason = (reason: (typeof reasons)[number]) => {
+      if (reason === 'unsupported_item_type') return 'unsupported_type';
+      if (
+        reason === 'sensitive_content' ||
+        reason === 'policy_excluded' ||
+        reason === 'budget_exceeded'
+      )
+        return reason;
+      return 'policy_excluded';
+    };
+    expect(
+      Object.fromEntries(parsed.excludedItems.map((item) => [item.itemId, item.reason]))
+    ).toEqual(
+      Object.fromEntries(excludedItems.map((item) => [item.itemId, durableReason(item.reason)]))
+    );
+    expect(new Set(parsed.excludedItems.map((item) => item.reason))).not.toContain(
+      'unsupported_item_type'
+    );
   });
 
   it('accepts an explicitly excluded restricted Material through immutable trace publication and readback', async () => {
