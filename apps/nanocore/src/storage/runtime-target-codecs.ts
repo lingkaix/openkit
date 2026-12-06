@@ -48,7 +48,7 @@ export const ControlRuntimeTargetResultSchema = z
       .regex(/^[0-9a-f]{64}$/)
       .nullable(),
     observedAt: z.string(),
-    slotCount: z.literal(1),
+    slotCount: z.number().int().positive().safe(),
   })
   .nullable();
 /** Original row after covering FULL acknowledgement. */

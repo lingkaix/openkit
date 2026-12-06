@@ -71,7 +71,8 @@ export interface NanoHostRuntimeTargetRecord {
   /** Timestamp of the current readiness observation. */
   readonly observedAt: string;
   /** Fixed V1 slot count. */
-  readonly slotCount: 1;
+  /** Positive retained count; rc2 allocation and admission still use one slot. */
+  readonly slotCount: number;
 }
 
 /** Fail-closed configured NanoHost RuntimeTarget observation shared by App API and administration. */
@@ -524,10 +525,8 @@ function requireNanoHostRuntimeTarget(
 
 /** Maps one raw configured-target row to its public runtime projection. */
 function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRuntimeTargetRecord {
-  if (row.slot_count !== 1) {
-    throw new RuntimeTargetRefusal(
-      'NanoHost RuntimeTarget slot count is not the configured V1 value.'
-    );
+  if (!Number.isSafeInteger(row.slot_count) || row.slot_count < 1) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget slot count must be a positive integer.');
   }
   if (
     (row.ready === 1 && (!row.physical_epoch || !isEntityId('hepoch', row.physical_epoch))) ||
@@ -549,7 +548,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     physicalEpoch: row.physical_epoch,
     receiptStoreId: row.receipt_store_id,
     observedAt: row.observed_at,
-    slotCount: 1,
+    slotCount: row.slot_count,
   };
 }
 
