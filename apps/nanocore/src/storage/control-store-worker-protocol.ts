@@ -279,6 +279,7 @@ import {
   NanoHostHarnessCloseProofSchema,
   NanoHostUnenqueuedTurnStartSchema,
   NanoHostWorkerRecoveryState,
+  NanoHostWorkerRetirementCoveredSchema,
   NanoHostWorkspaceCleanupProofSchema,
 } from './nanohost-recovery-codecs.js';
 import {
@@ -904,6 +905,7 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
         }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
+        NanoHostWorkerRetirementCoveredSchema,
       ])
       .optional(),
   }),
@@ -948,6 +950,7 @@ const nanoHostRecoveryClassificationInput = z
       Boolean(workspaceIdentity) ===
       (classification.kind === 'transition' &&
         (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+          classification.cleanupResult?.kind === 'worker-retirement-covered' ||
           (classification.toState === 'physical-cleaned' &&
             classification.cleanupResult?.kind === 'harness-close')))
   );

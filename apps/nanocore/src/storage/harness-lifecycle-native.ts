@@ -41,6 +41,8 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
+import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import {
   applyWorkerRetirementCoverage,
   readWorkerRetirementCoverRequest,
@@ -105,6 +107,21 @@ export function applyControlHarnessLifecycle(
             verifyRelease: (kind) => {
               if (!isDeepStrictEqual(read(), request)) throw new ControlProductPreconditionError();
               if (kind === 'replay') return;
+              if (request.proof.stop.proofKind === 'exact') {
+                const lease = readRetainedNanoHostSubmission(core, input.attemptId)?.lease;
+                const occurrence =
+                  lease && readNanoHostRecoveryLease(owner.sqlite, lease).proof.cleanupOccurrence;
+                if (
+                  !occurrence ||
+                  occurrence.deleteRequestId !== request.proof.stop.requestId ||
+                  occurrence.physicalEpoch !== request.proof.stop.originPhysicalEpoch ||
+                  occurrence.connectionGeneration !== request.proof.observer.connectionGeneration ||
+                  occurrence.identityId !== request.proof.observer.identityId ||
+                  occurrence.deploymentId !== request.proof.observer.deploymentId ||
+                  occurrence.targetId !== request.proof.observer.targetId
+                )
+                  throw new ControlProductPreconditionError();
+              }
               const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
               const session = getWorkerBackendSession(owner, attempt.attemptId);
               if (
@@ -345,7 +362,7 @@ function sealStoppedSandboxIngress(
     target.identityId !== placement.hostId ||
     target.deploymentId !== placement.deploymentId ||
     (recorded && target.connectionGeneration > input.observingGeneration
-      ? target.physicalEpoch === stop.originPhysicalEpoch
+      ? stop.proofKind === 'epoch-fenced' && target.physicalEpoch === stop.originPhysicalEpoch
       : target.physicalEpoch !== stop.observingPhysicalEpoch ||
         target.connectionGeneration !== input.observingGeneration) ||
     (stop.proofKind === 'epoch-fenced'

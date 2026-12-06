@@ -9,7 +9,6 @@ import {
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
 import type { ExecutionStepRef } from './execution-step-journal.js';
-import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import { readConsumption, readCreateOccurrence } from './nanohost-create-journal.js';
 import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
 
@@ -17,10 +16,14 @@ export const nanoHostRetirementProofOperation = 'worker.inspect-original-stop';
 const text = z.string().min(1);
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const committedStop = SandboxPhysicalStopResultSchema.refine(
-  (value): value is Extract<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>['proof'] =>
+  (
+    value
+  ): value is Extract<z.output<typeof SandboxPhysicalStopResultSchema>, { state: 'deleted' }> =>
     value.state === 'deleted' &&
-    value.proofKind === 'epoch-fenced' &&
-    value.writerObservation !== undefined
+    value.writerObservation !== undefined &&
+    (value.proofKind === 'exact'
+      ? value.originPhysicalEpoch === value.observingPhysicalEpoch
+      : value.originPhysicalEpoch !== value.observingPhysicalEpoch)
 );
 const claimRef = z.strictObject({
   participantId: text,

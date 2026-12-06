@@ -492,6 +492,7 @@ import { applyControlWorkerHeartbeat } from './worker-control-heartbeat-native.j
 import { ControlWorkerRecordPayloadSchema } from './worker-control-record-codecs.js';
 import { applyControlWorkerRecord } from './worker-control-record-native.js';
 import { applyControlWorkerImage } from './worker-image-native.js';
+import { readOriginalWorkerRetirementCover } from './worker-retirement-coverage-native.js';
 import { applyControlWorkerStorageBinding } from './worker-storage-binding-native.js';
 import { WorkspaceApplyPlanConflictError } from './workspace-apply-plan-codecs.js';
 import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
@@ -2455,6 +2456,29 @@ function applyNanoHostOwnerMutation(
                       }
                     )),
                 readIdleDelete: (session) => readConsumedIdleDelete(core, session),
+                readRetirementCover: (acknowledgement) => {
+                  if (!workspace || !sqlite.inTransaction) return null;
+                  const covered = readOriginalWorkerRetirementCover(
+                    { sqlite },
+                    workspace,
+                    lease.attempt
+                  );
+                  if (!covered || !isDeepStrictEqual(covered.acknowledgement, acknowledgement))
+                    return null;
+                  const { stop, observer } = covered.proof;
+                  if (
+                    stop.proofKind === 'exact' &&
+                    (proof.cleanupOccurrence?.deleteRequestId !== stop.requestId ||
+                      proof.cleanupOccurrence.physicalEpoch !== stop.originPhysicalEpoch ||
+                      proof.cleanupOccurrence.connectionGeneration !==
+                        observer.connectionGeneration)
+                  )
+                    return null;
+                  return {
+                    connectionGeneration: observer.connectionGeneration,
+                    physicalEpoch: stop.observingPhysicalEpoch,
+                  };
+                },
                 verifyWorkspaceCleanup: (proof, exactSession) =>
                   workspace !== undefined &&
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
