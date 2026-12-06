@@ -2862,9 +2862,10 @@ describe('K8b accepted-final readback', () => {
       fixture,
       vi.fn(async () => {})
     );
+    // S5-3-TRANSIENT: a new Epoch with no exact scoped result holds without carrying the old cleanup.
     await expect(
       runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, { ...ports, ...restarted })
-    ).rejects.toBeInstanceOf(AggregateError);
+    ).resolves.toBeUndefined();
     expect(restarted.cleanup).not.toHaveBeenCalled();
     expect(fixture.session()).toEqual(pending);
     expect(fixture.exclusions()).toEqual(exclusions);
@@ -2909,11 +2910,13 @@ describe('K8b accepted-final readback', () => {
       vi.fn(async () => {})
     );
     const acknowledged = vi.spyOn(restarted.admittedNanoHostRecovery.value, 'close');
+    // S5-3-TRANSIENT: the exact close ACK is recovered, but a later Epoch cannot
+    // claim a predecessor's first physical command. The original stays held.
     await expect(
       runNanoHostAttemptRecoveryMaintenance(fixture.coreDb, { ...ports, ...restarted })
-    ).rejects.toBeInstanceOf(AggregateError);
-    expect(restarted.cleanup).toHaveBeenCalledOnce();
-    expect(fixture.session().state).toBe('cleanup-pending');
+    ).resolves.toBeUndefined();
+    expect(restarted.cleanup).not.toHaveBeenCalled();
+    expect(fixture.session()).toMatchObject({ state: 'launching', physicalCleanedAt: null });
     await expect(acknowledged.mock.results[0]!.value).resolves.toMatchObject({
       state: 'ready',
       value: { phase: 'closing', terminalCause: 'native-liveness-expired', fenceRef: null },
@@ -3193,9 +3196,11 @@ describe('K8b accepted-final readback', () => {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
           .prepare(
-            'UPDATE worker_backend_sessions SET origin_physical_epoch=?, deployment_id=? WHERE attempt_id=?'
+            `UPDATE worker_backend_sessions SET origin_physical_epoch=?, deployment_id=?,
+             original_placement_json=json_set(original_placement_json,'$.originalEpoch',?,'$.deploymentId',?) WHERE attempt_id=?`
           )
-          .run(originPhysicalEpoch, deploymentId, attemptId);
+          // Keep the Native tuple internally valid so W14 reaches the independent Core submit digest.
+          .run(originPhysicalEpoch, deploymentId, originPhysicalEpoch, deploymentId, attemptId);
         sqlite
           .prepare('UPDATE nanohost_runtime_targets SET deployment_id=? WHERE target_id=?')
           .run(deploymentId, placed.runtimeTargetId);
