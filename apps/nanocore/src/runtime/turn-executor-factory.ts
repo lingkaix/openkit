@@ -160,6 +160,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readRetainedExecutionJournalIntent,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import { ExecutionReconciler, type IdleCleanupSelection } from './execution-reconciler.js';
 import type {
@@ -2505,8 +2506,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     child: ExecutionJournalIntent,
     fingerprint: string
   ): ExecutionJournalIntent {
+    const { wholeStopLogin: _pin, ...carriage } = child.carriage;
     return {
       ...child,
+      carriage,
       stepId: randomUUID(),
       parentStepId: null,
       parent: null,
@@ -3644,7 +3647,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       occurrence.physicalEpoch !== session.originPhysicalEpoch
     )
       throw new Error('NanoHost cleanup has no admitted original result-only owner.');
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
     // Registration is synchronous for cleanup. The result can arrive only after listen.
     const result = this.sessionDispatch.expectResultOnly([
       {
@@ -3654,17 +3656,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cleanupTarget: occurrence,
         ...(observeUnknown ? { consumeUnknown: observeUnknown } : {}),
         consumeResult: async (result) => {
-          if (
-            result.sandboxId !== sandboxId ||
-            result.incarnationId !==
-              nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
-            result.originPhysicalEpoch !== occurrence.physicalEpoch ||
-            result.observingPhysicalEpoch !== occurrence.physicalEpoch ||
-            result.state !== 'deleted' ||
-            result.proofKind !== 'exact'
-          )
-            throw new Error('NanoHost retained cleanup result contradicts the original request.');
-          await this.settleReopenedCreateCleanup(session, occurrence.deleteRequestId, result);
+          await this.settleReopenedWorkspaceStop(session, occurrence.deleteRequestId, result);
           await accept({ kind: 'deleted', requestId: occurrence.deleteRequestId });
         },
       },
@@ -3673,38 +3665,66 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** Records the result-only Delete on the original Workspace cleanup step before Native ACK. */
-  private async settleReopenedCreateCleanup(
+  private async settleReopenedWorkspaceStop(
     session: WorkerBackendSessionRecord,
     requestId: string,
     result: Readonly<Record<string, unknown>>
   ): Promise<void> {
+    const { resourceSummary: _diagnostic, ...physicalResult } = result;
+    const receipt = SandboxPhysicalStopResultSchema.parse({ ...physicalResult, requestId });
+    if (
+      receipt.state !== 'deleted' ||
+      receipt.proofKind !== 'exact' ||
+      receipt.originPhysicalEpoch !== session.originPhysicalEpoch ||
+      receipt.observingPhysicalEpoch !== session.originPhysicalEpoch ||
+      receipt.incarnationId !==
+        nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
+      receipt.sandboxId !== nanoHostSandboxIdFromBackendSessionId(session.backendSessionId)
+    )
+      throw new Error('NanoHost retained cleanup result contradicts the original request.');
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
-    if (attempt.deadline !== null) return;
     const workspace = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
     const scope = { dataRoot: workspace.dataRoot, workspaceId: workspace.workspaceId };
-    const { resourceSummary: _diagnostic, ...physicalResult } = result;
     const digest = commandInputHash(physicalResult);
     let original: ExecutionInvocation;
     let intent: ExecutionJournalIntent;
     let existing: ExecutionInvocation | null;
     let consume: ExecutionJournalIntent;
     try {
-      const create = readCreateOccurrence(workspace, attempt);
-      if (!create) return;
-      const execution = create.original.ref.execution;
+      const create = attempt.deadline === null ? readCreateOccurrence(workspace, attempt) : null;
+      if (attempt.deadline === null && !create) return;
+      // A reused resident has no Create step in this Turn. The exact submitted attempt and
+      // original request still locate its own Stop intent, never the creator's Turn journal.
       const rows = workspace.sqlite
-        .prepare(`SELECT step_id AS stepId FROM control_execution_steps
-          WHERE execution_id=? AND ordinal>?
-            AND json_extract(control_json,'$.kind')='inspect-cleanup'
-            AND json_extract(control_json,'$.attemptId')=?
-            AND json_extract(invocation_json,'$.carriage.operation')='sandbox.delete'
-            AND json_extract(invocation_json,'$.carriage.requestId')=? LIMIT 2`)
-        .all(execution.executionId, create.ordinal, attempt.attemptId, requestId) as {
-        stepId: string;
-      }[];
+        .prepare(`SELECT s.execution_id AS executionId, s.step_id AS stepId
+          FROM control_execution_steps s JOIN control_executions e ON e.id=s.execution_id
+          WHERE e.work_id=? AND e.definition_version=? AND s.ordinal>?
+            AND (? IS NULL OR e.id=?)
+            AND json_extract(s.control_json,'$.kind')='inspect-cleanup'
+            AND json_extract(s.control_json,'$.attemptId')=?
+            AND json_extract(s.invocation_json,'$.carriage.operation')='sandbox.delete'
+            AND json_extract(s.invocation_json,'$.carriage.requestId')=? LIMIT 2`)
+        .all(
+          attempt.turnId,
+          WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+          create?.ordinal ?? 0,
+          create?.original.ref.execution.executionId ?? null,
+          create?.original.ref.execution.executionId ?? null,
+          attempt.attemptId,
+          requestId
+        ) as { executionId: string; stepId: string }[];
+      // Some submitted recovery paths have only the Native cleanup occurrence, not a Workspace Stop.
+      if (rows.length === 0 && attempt.deadline !== null) return;
       if (rows.length !== 1)
         throw new Error('NanoHost retained Delete has no unique journal step.');
-      const ref = { execution, stepId: rows[0]!.stepId };
+      const { executionId, stepId } = rows[0]!;
+      const ref = {
+        execution: {
+          owner: { kind: 'workspace' as const, workspaceId: workspace.workspaceId },
+          executionId,
+        },
+        stepId,
+      };
       original = readExecutionJournalInvocation(workspace, ref);
       if (
         original.control.operationId !== requestId ||
@@ -3719,9 +3739,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     } finally {
       workspace.sqlite.close();
     }
+    const { wholeStopLogin: _pin, ...originalCarriage } = original.carriage;
     if (
       existing &&
-      (!isDeepStrictEqual(existing.carriage, original.carriage) ||
+      (!isDeepStrictEqual(existing.carriage, originalCarriage) ||
         existing.control.attemptId !== attempt.attemptId ||
         existing.control.operationId !== requestId ||
         existing.control.fingerprint !==
@@ -3734,7 +3755,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost retained Delete conflicts with its receipt consumption.');
     const store = this.sharedStore ?? new FsStore({ dataRoot: scope.dataRoot });
     if (original.state === 'intent') {
-      await endWorkerTurnJournalStep(store, scope, intent, 'completed', [digest], consume);
+      await endWorkerTurnJournalStep(store, scope, intent, 'completed', [digest], consume, {
+        receipt,
+      });
     } else if (original.state === 'unknown' && original.control.outputRefs.length === 0) {
       if (!existing) await store.writeWorkspaceExecutionJournalIntent(scope.workspaceId, consume);
     } else if (
@@ -3744,7 +3767,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost retained Delete conflicts with its original outcome.');
     }
     if (existing?.state !== 'completed')
-      await endWorkerTurnJournalStep(store, scope, consume, 'completed', [digest]);
+      await endWorkerTurnJournalStep(
+        store,
+        scope,
+        consume,
+        'completed',
+        [digest],
+        undefined,
+        original.state === 'unknown' ? { receipt } : undefined
+      );
   }
 
   /** Reads physical absence for one bound incarnation without settling its original cleanup. */
@@ -4534,6 +4565,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return;
     }
     if (!sameEpoch) throw new NanoHostCleanupFencePendingError();
+    await drainNanoHostSandboxAdmission(this.harnessWriter(), {
+      sandboxBindingRef,
+      originPhysicalEpoch,
+      stoppedBackendSessionId: anchor.backendSessionId,
+    });
     this.markProvedSandboxDeletion(sandboxBindingRef, originPhysicalEpoch);
     const storage = this.readNanoHost((owner) =>
       getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef })
@@ -10027,11 +10063,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const projection = NativeThreadLoginSchema.safeParse(thread?.record.login);
         if (!thread || !projection.success || !projection.data.referenceId) return undefined;
         return {
-          referenceId: projection.data.referenceId,
           affinityDigest: `sha256:${sha256CanonicalJson(projection.data)}`,
           harnessInstanceId: loginSession.harnessInstanceId,
           bindingId: loginSession.agentSessionRuntimeBindingId,
-          targetId: identity.runtimeTargetId,
         };
       } finally {
         admittedDb?.sqlite.close();
@@ -10067,10 +10101,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               requestId: request.requestId!,
               sequence: null,
               bindingRef: attempt.bindingRef,
+              ...(stopLogin ? { wholeStopLogin: stopLogin } : {}),
             },
             {
               operationId: request.requestId!,
               deadline: new Date(deadlineUnixMs).toISOString(),
+              ...(operation === 'sandbox.delete'
+                ? {
+                    attemptId,
+                    target: {
+                      backendKind: attempt.backendId,
+                      targetId: identity.runtimeTargetId,
+                      allocationRef: attempt.bindingRef,
+                    },
+                  }
+                : {}),
             }
           )
         : await this.beginIdleCleanupJournal(
@@ -10329,17 +10374,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     let fingerprint: string | undefined;
     let consumption: Promise<void> | undefined;
     let consumeIntent: ExecutionJournalIntent | undefined;
+    const hasExactStop = (value: Readonly<Record<string, unknown>>) =>
+      operation === 'sandbox.delete' &&
+      value.sandboxId === input.sandboxId &&
+      value.incarnationId === request.input.incarnationId &&
+      value.originPhysicalEpoch === originPhysicalEpoch &&
+      value.observingPhysicalEpoch === originPhysicalEpoch &&
+      value.proofKind === 'exact' &&
+      value.state === 'deleted';
     const checkDeleteResult = (value: Readonly<Record<string, unknown>>) => {
-      if (
-        requireMatchingDeletion &&
-        operation === 'sandbox.delete' &&
-        (value.sandboxId !== input.sandboxId ||
-          value.incarnationId !== request.input.incarnationId ||
-          value.originPhysicalEpoch !== originPhysicalEpoch ||
-          value.observingPhysicalEpoch !== originPhysicalEpoch ||
-          value.proofKind !== 'exact' ||
-          value.state !== 'deleted')
-      )
+      if (requireMatchingDeletion && operation === 'sandbox.delete' && !hasExactStop(value))
         throw new Error('NanoHost cleanup result contradicts its original delete command.');
     };
     const consumeResult = async (value: Readonly<Record<string, unknown>>) => {
@@ -10404,11 +10448,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // Transport already authenticated this result against the original request.
       // Its normalized body excludes requestId to preserve the existing result digest.
       const stop =
-        stopLogin &&
+        operation === 'sandbox.delete' &&
         SandboxPhysicalStopResultSchema.safeParse({ requestId: request.requestId, ...core });
       const departure =
         stop && stop.success && stop.data.state === 'deleted' && stop.data.proofKind === 'exact'
-          ? { ...stopLogin, receipt: stop.data }
+          ? { receipt: stop.data }
           : undefined;
       if (fingerprint !== undefined && fingerprint !== actual)
         throw new Error('NanoHost fixed-effect result replay conflicts with its original receipt.');
@@ -10450,7 +10494,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           stepId: consume.stepId,
         });
         if (consumed.state === 'intent')
-          await endWorkerTurnJournalStep(store, workspaceScope, consume, 'completed', [actual]);
+          await endWorkerTurnJournalStep(
+            store,
+            workspaceScope,
+            consume,
+            'completed',
+            [actual],
+            undefined,
+            prior.state === 'unknown' ? departure : undefined
+          );
         else if (
           consumed.state !== 'completed' ||
           !isDeepStrictEqual(consumed.control.outputRefs, [actual])
@@ -10544,6 +10596,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await drainNanoHostSandboxAdmission(this.harnessWriter(), {
         sandboxBindingRef: cleanupTarget.sandboxBindingRef,
         originPhysicalEpoch,
+        ...(hasExactStop(result) ? { stoppedBackendSessionId: identity.backendSessionId } : {}),
       });
     if (recorded && !preparedCreate)
       await acceptSchedulerExecutionObservation(this.coreDb, {
@@ -10571,10 +10624,33 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxId: nanoHostSandboxIdFromBackendSessionId(identity.backendSessionId),
     };
     if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
+    const original = this.readNanoHost((owner) => getWorkerBackendSession(owner, attemptId));
     return this.sessionDispatch.expectResultOnly(
       (['bridge.close', 'sandbox.delete'] as const).map((operation) => {
         const request = createNanoHostEffectRequest(identity, attemptId, operation, cleanupInput);
-        return { kind: operation, originPhysicalEpoch, requestId: request.requestId! };
+        return {
+          kind: operation,
+          originPhysicalEpoch,
+          requestId: request.requestId!,
+          ...(operation === 'sandbox.delete' &&
+          original &&
+          original.originPhysicalEpoch === originPhysicalEpoch &&
+          original.backendSessionId === identity.backendSessionId &&
+          original.packageSnapshotId === identity.packageSnapshotId
+            ? {
+                consumeResult: async (result: Readonly<Record<string, unknown>>) => {
+                  if (result.state === 'deleted' && result.proofKind === 'exact') {
+                    await this.settleReopenedWorkspaceStop(original, request.requestId!, result);
+                    await drainNanoHostSandboxAdmission(this.harnessWriter(), {
+                      sandboxBindingRef: original.sandboxBindingRef,
+                      originPhysicalEpoch,
+                      stoppedBackendSessionId: original.backendSessionId,
+                    });
+                  }
+                },
+              }
+            : {}),
+        };
       })
     );
   }

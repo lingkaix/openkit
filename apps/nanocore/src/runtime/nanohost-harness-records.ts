@@ -782,19 +782,18 @@ export function removeNanoHostSandboxRuntimeForHarness(
   requireIdentity(harnessInstanceId, 'Harness');
   const row = owner.sqlite
     .prepare(
-      'SELECT schema_version AS schemaVersion, sandbox_runtime_id AS sandboxRuntimeId FROM harness_instance_records WHERE harness_instance_id = ?'
+      `SELECT h.schema_version AS schemaVersion, s.sandbox_binding_ref AS sandboxBindingRef
+       FROM harness_instance_records h JOIN sandbox_runtime_records s USING(sandbox_runtime_id)
+       WHERE h.harness_instance_id = ?`
     )
     .get(harnessInstanceId) as
-    | { readonly schemaVersion: unknown; readonly sandboxRuntimeId: string }
+    | { readonly schemaVersion: unknown; readonly sandboxBindingRef: string }
     | undefined;
   if (!row) {
     return;
   }
   readRetainedV1(row, () => row);
-  const removed = owner.sqlite
-    .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-    .run(row.sandboxRuntimeId);
-  if (removed.changes !== 1) {
+  if (deleteNanoHostSandboxProjection(owner, row.sandboxBindingRef) !== 1) {
     throw new Error('NanoHost deleted Sandbox runtime projection changed concurrently.');
   }
 }
@@ -805,9 +804,17 @@ export function removeNanoHostSandboxRuntimeByBinding(
   sandboxBindingRef: string
 ): void {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  owner.sqlite
+  deleteNanoHostSandboxProjection(owner, sandboxBindingRef);
+}
+
+/** Applies the same projection cascade for either selector without asserting disposal. */
+function deleteNanoHostSandboxProjection(
+  owner: NanoHostHarnessDb,
+  sandboxBindingRef: string
+): number {
+  return owner.sqlite
     .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
-    .run(sandboxBindingRef);
+    .run(sandboxBindingRef).changes;
 }
 
 /**
@@ -859,26 +866,48 @@ function drainNanoHostHarnessAdmissionInTransaction(
 }
 
 /**
- * Drains the exact resident and all its Harnesses without claiming unknown cleanup or changing occupancy.
+ * Drains the exact resident and all its Harnesses. Only a verified exact whole Stop discharges the charge.
  *
  * @param owner Existing runtime record owner.
- * @param input Exact original physical Sandbox and Epoch.
+ * @param input Original Sandbox, Epoch and optionally the backend identity covered by the exact Stop.
  */
 export function drainNanoHostSandboxAdmission(
   owner: NanoHostHarnessDb,
-  input: { readonly sandboxBindingRef: string; readonly originPhysicalEpoch: string }
+  input: {
+    readonly sandboxBindingRef: string;
+    readonly originPhysicalEpoch: string;
+    readonly stoppedBackendSessionId?: string | undefined;
+  }
 ): void {
   owner.sqlite
     .transaction(() => {
+      let bindingRef = input.sandboxBindingRef;
+      if (input.stoppedBackendSessionId !== undefined) {
+        const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
+          input.stoppedBackendSessionId
+        );
+        if (!isEntityId('sbxi', incarnationId))
+          throw new Error('Exact Stop has an invalid Sandbox incarnation.');
+        const resident = owner.sqlite
+          .prepare(`SELECT sandbox_binding_ref AS bindingRef, origin_physical_epoch AS epoch
+          FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
+          .get(incarnationId) as { bindingRef: string; epoch: string } | undefined;
+        if (resident && resident.epoch !== input.originPhysicalEpoch)
+          throw new Error('Exact Stop contradicts the original Sandbox Epoch.');
+        // The validated Stop covers the original claim even if a previous cascade removed the live binding.
+        settleRc2ParticipantState(owner, incarnationId, 'disposed', null);
+        if (!resident) return;
+        bindingRef = resident.bindingRef;
+      }
       owner.sqlite
         .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'draining'
       WHERE sandbox_binding_ref = ? AND origin_physical_epoch = ?`)
-        .run(input.sandboxBindingRef, input.originPhysicalEpoch);
+        .run(bindingRef, input.originPhysicalEpoch);
       owner.sqlite
         .prepare(`UPDATE harness_instance_records SET lifecycle_state = 'failed', drain_state = 'draining'
       WHERE sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
         WHERE sandbox_binding_ref = ? AND origin_physical_epoch = ?)`)
-        .run(input.sandboxBindingRef, input.originPhysicalEpoch);
+        .run(bindingRef, input.originPhysicalEpoch);
     })
     .immediate();
 }
@@ -2194,6 +2223,20 @@ export function removeNanoHostAgentSessionBindingProjection(
     throw new Error('NanoHost AgentSession close capacity changed concurrently.');
 }
 
+/** Local close preserves the charge; only the covered original incarnation can discharge it. */
+function settleRc2ParticipantState(
+  owner: NanoHostHarnessDb,
+  incarnationId: string,
+  state: 'closing' | 'disposed',
+  bindingId: string | null
+): void {
+  owner.sqlite
+    .prepare(`UPDATE sandbox_participants SET state=?
+    WHERE sandbox_incarnation=? AND state IN ('claimed','closing')
+      AND (? IS NULL OR agent_session_runtime_binding_id=?)`)
+    .run(state, incarnationId, bindingId, bindingId);
+}
+
 /** Applies a successful authenticated operation to its Native projection. */
 function projectSuccessfulResult(
   owner: NanoHostHarnessDb,
@@ -2232,6 +2275,7 @@ function projectSuccessfulResult(
   if (retainedBinding) readRetainedV1(retainedBinding, () => retainedBinding);
   if (harness.operation === 'session.close') {
     removeNanoHostAgentSessionBindingProjection(owner, bindingId, harness.harness_instance_id);
+    settleRc2ParticipantState(owner, harness.sandbox_runtime_id, 'closing', bindingId);
     return;
   }
   // An interrupt proves cancellation only. The Turn keeps its occupancy and lineage until a

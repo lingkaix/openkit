@@ -28668,6 +28668,9 @@ describe('inert initial private Login exchange through the concrete backend sess
     'departure-ordinary-collected-reused-before-start',
     'departure-ordinary-collected-foreign-target',
     'departure-ordinary-collected-thread-update',
+    'departure-ordinary-collected-absent-pin',
+    'departure-ordinary-collected-unknown',
+    'departure-ordinary-collected-cold',
     'departure-idle',
     'departure-prepublication',
     'departure-lost-ack',
@@ -28746,10 +28749,15 @@ describe('inert initial private Login exchange through the concrete backend sess
       // Gate rule 3: the exact Stop settlement, not local close, owns this Login departure.
       const foreignStopTarget = ending === 'departure-ordinary-collected-foreign-target';
       const updatesThreadDuringStop = ending === 'departure-ordinary-collected-thread-update';
+      const absentStopPin = ending === 'departure-ordinary-collected-absent-pin';
+      const coldStop = ending === 'departure-ordinary-collected-cold';
+      const unknownStop = ending === 'departure-ordinary-collected-unknown';
+      const lateStop = coldStop || unknownStop;
+      const rejectsStopPin = absentStopPin || foreignStopTarget;
       const reuseWithoutBinding = ending === 'departure-ordinary-collected-reused-before-start';
       const reusedDeparture = ending === 'departure-ordinary-collected-reused' || reuseWithoutBinding;
       const collectedDeparture =
-        ending === 'departure-ordinary-collected' || reusedDeparture || foreignStopTarget || updatesThreadDuringStop;
+        ending === 'departure-ordinary-collected' || reusedDeparture || rejectsStopPin || updatesThreadDuringStop || lateStop;
       let requireDeparture = collectedDeparture && !reusedDeparture;
       const liveDeparture = ending === 'departure-ordinary' || collectedDeparture;
       const removalEntered = Promise.withResolvers<void>();
@@ -32170,6 +32178,9 @@ describe('inert initial private Login exchange through the concrete backend sess
           }
           let stopLoginWrites = 0;
           const lostStopCommitAck = new Error('Fixture lost the exact Stop journal commit ACK.');
+          let deliverLateStop: (() => Promise<void>) | undefined;
+          let recoveredStop: Readonly<Record<string, unknown>> | undefined;
+          let recoveredRequestId: string | undefined;
           if (collectedDeparture) {
             const worker = getControlStoreWorkerClient();
             const journal = worker.journal.bind(worker);
@@ -32177,28 +32188,29 @@ describe('inert initial private Login exchange through the concrete backend sess
               .spyOn(worker, 'journal')
               .mockImplementation(async (...args) => {
                 const [database, input, dataRoot] = args;
+                if (input.kind === 'intent' && rejectsStopPin) {
+                  const intent = journalOwners.decodeExecutionJournalIntent(input.inputJson);
+                  if (intent.carriage.operation === 'sandbox.delete') {
+                    const { wholeStopLogin: pin, ...carriage } = intent.carriage;
+                    expect(pin).toBeDefined();
+                    return journal(database, { ...input, inputJson: journalOwners.encodeExecutionJournalValue({
+                      ...intent,
+                      carriage: absentStopPin ? carriage : { ...carriage, wholeStopLogin: { ...pin!, bindingId: 'foreign-resident' } },
+                    }) }, dataRoot);
+                  }
+                }
                 if (input.kind !== 'settle' || !input.stopLogin) return journal(...args);
                 stopLoginWrites++;
                 expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
                   login.referenceId
                 );
-                const currentHarness = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-                  sqlite
-                    .prepare('SELECT 1 FROM harness_instance_records WHERE harness_instance_id = ?')
-                    .get(input.stopLogin!.harnessInstanceId)
-                );
-                expect(currentHarness).toBeDefined();
-                const result = await journal(
-                  database,
-                  foreignStopTarget
-                    ? { ...input, stopLogin: { ...input.stopLogin, targetId: 'foreign-target' } }
-                    : input,
-                  dataRoot
-                );
-                expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
-                  foreignStopTarget ? login.referenceId : null
-                );
-                if (!foreignStopTarget) throw lostStopCommitAck;
+                const result = await journal(...args);
+                if (!lateStop) {
+                  expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
+                    rejectsStopPin ? login.referenceId : null
+                  );
+                }
+                if (!rejectsStopPin && !lateStop) throw lostStopCommitAck;
                 return result;
               });
             const dispatch = native.sessionDispatch;
@@ -32210,11 +32222,17 @@ describe('inert initial private Login exchange through the concrete backend sess
                   const request = carried ?? (original as NanoHostSessionEffectRequest);
                   const result = carried ? await effect(original, carried) : await effect(request);
                   if (request.kind === 'sandbox.delete') {
-                    warmReplayDelete.resolve();
-                    await releaseWarmReplayDelete.promise;
                     const consume = request.consumeResult;
                     if (!consume) throw new Error('Exact Stop has no admitted result consumer.');
-                    if (foreignStopTarget) await consume(result);
+                    if (lateStop) {
+                      recoveredStop = result;
+                      recoveredRequestId = request.requestId;
+                      deliverLateStop = async () => { await consume(result); };
+                    }
+                    warmReplayDelete.resolve();
+                    await releaseWarmReplayDelete.promise;
+                    if (lateStop) throw new Error('The original Stop response did not reach its writer.');
+                    if (rejectsStopPin) await consume(result);
                     else await expect(consume(result)).rejects.toBe(lostStopCommitAck);
                     // The second delivery must read the committed journal after the lost ACK.
                     const row = privateThreadRow();
@@ -32325,6 +32343,68 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(privateThreadRow().revision).toBeGreaterThan(before.revision);
               expect(privateThread().login).toEqual(before.record.login);
             }
+            if (lateStop) {
+              const originalSteps = (state: 'intent' | 'unknown') => db.sqlite.prepare(`SELECT * FROM control_execution_steps
+                WHERE state=? AND json_extract(control_json,'$.kind')='inspect-cleanup'
+                AND json_extract(invocation_json,'$.carriage.operation')='sandbox.delete'`).all(state);
+              if (coldStop) {
+                expect(originalSteps('intent')).toHaveLength(1);
+                const reopened = openCoreDb(coreDb.dataRoot);
+                try {
+                  let registered = false;
+                  const cold = createConfiguredWorkerLifecycleRuntime({
+                    releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+                    coreDb: reopened, store: new FsStore({ dataRoot: coreDb.dataRoot }), readRuntimeConfig: () => (preferenceManager ?? manager).current(),
+                    env: {},
+                    nanoHostSessionDispatch: {
+                      ...createFactoryNanoHostDispatch([]),
+                      async expectResultOnly(expectations) {
+                        registered = true;
+                        const expected = expectations.find((item) => item.kind === 'sandbox.delete');
+                        if (expected?.kind !== 'sandbox.delete' || expected.requestId !== recoveredRequestId || !expected.consumeResult)
+                          throw new Error('Reopened runtime did not register the original Stop consumer.');
+                        await expected.consumeResult(recoveredStop!);
+                        const departed = privateThreadRow();
+                        await expected.consumeResult(recoveredStop!);
+                        expect(privateThreadRow()).toEqual(departed);
+                        return { kind: 'sandbox.delete', result: recoveredStop! };
+                      },
+                    },
+                  });
+                  const identity = { ...placement, backendKind: 'openshell' as const };
+                  expect(cold.prepareBackendCleanup(identity)).toBe(false);
+                  expect(registered).toBe(true);
+                  await cold.awaitPreparedBackendCleanup(identity);
+                } finally {
+                  reopened.sqlite.close();
+                  releaseWarmReplayDelete.resolve();
+                  await outcome;
+                }
+                expect(originalSteps('unknown')).toEqual([]);
+              } else {
+                releaseWarmReplayDelete.resolve();
+                expect((await outcome).kind).toBe('refused');
+                const before = originalSteps('unknown');
+                expect(before).toHaveLength(1);
+                expect(privateThread().login).toMatchObject({ referenceId: login.referenceId });
+                await deliverLateStop!();
+                const departed = privateThreadRow();
+                await deliverLateStop!();
+                expect(privateThreadRow()).toEqual(departed);
+                expect(originalSteps('unknown')).toEqual(before);
+              }
+              const loginAfter = NativeThreadLoginSchema.parse(privateThread().login);
+              expect(loginAfter).toMatchObject({ referenceId: null, lastDeparture: { kind: 'whole-stop', clockSource: 'workspace-stop-result' } });
+              const settled = db.sqlite.prepare(`SELECT span_json AS span FROM control_execution_steps
+                WHERE state='completed' AND json_extract(control_json,'$.kind')=?
+                AND json_extract(invocation_json,'$.carriage.operation')='sandbox.delete'`).all(coldStop ? 'inspect-cleanup' : 'consume-receipt') as { span: string }[];
+              expect(settled).toHaveLength(1);
+              const clock = JSON.parse(settled[0]!.span) as { endTimeUnixNano: string };
+              expect(loginAfter.lastDeparture?.completedAt).toBe(new Date(Number(BigInt(clock.endTimeUnixNano) / 1_000_000n)).toISOString());
+              expect(stopLoginWrites).toBe(1);
+              expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+              return;
+            }
             releaseWarmReplayDelete.resolve();
             expect((await outcome).kind).toBe('succeeded');
             if (updatesThreadDuringStop) expect(privateThread().name).toBe('Name changed during Stop');
@@ -32338,7 +32418,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               native.executor.releaseResults.filter(({ state }) => state === 'released')
             ).toHaveLength(priorReleases + 1);
             const projection = NativeThreadLoginSchema.parse(privateThread().login);
-            if (foreignStopTarget) {
+            if (rejectsStopPin) {
               expect(projection).toMatchObject({ referenceId: login.referenceId, lastLeftAt: {} });
               expect(projection.lastDeparture).toBeUndefined();
               return;

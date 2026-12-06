@@ -4318,6 +4318,12 @@ it.each([
     const attemptId = testEntityId('attempt', 'fault-lease');
     const readOwners = () => ({
       lease: requireNanoHostExecutionAttempt(f.coreDb, attemptId),
+      occupancy: onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT state FROM sandbox_participants WHERE attempt_id=?')
+          .pluck()
+          .get(attemptId)
+      ),
       attachment: onNative(f.coreDb, ({ sqlite }) =>
         sqlite
           .prepare(`SELECT b.*
@@ -4329,6 +4335,7 @@ it.each([
     const before = operation === 'turn.start' ? readOwners() : null;
     if (before) {
       expect(before.lease.phase).toBe('open');
+      expect(before.occupancy).toBe('claimed');
       expect(before.attachment).toBeDefined();
     }
     const userId = admission.triggerActor.id;
@@ -4402,10 +4409,12 @@ it.each([
         fenceRef: null,
       });
       expect(readOwners().attachment).toEqual(before!.attachment);
+      expect(readOwners().occupancy).toBe('claimed');
       expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
     } else if (operation === 'turn.start') {
       expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
       expect(readOwners().lease).toMatchObject({ phase: 'closed', disposition: 'not_accepted' });
+      expect(readOwners().occupancy).toBe('disposed');
     }
   } finally {
     release.resolve();

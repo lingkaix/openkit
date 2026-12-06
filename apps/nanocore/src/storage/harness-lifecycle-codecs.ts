@@ -151,6 +151,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('sandbox.drain'),
       sandboxBindingRef: identity,
       originPhysicalEpoch: identity,
+      stoppedBackendSessionId: identity.optional(),
     })
     .strict(),
   z

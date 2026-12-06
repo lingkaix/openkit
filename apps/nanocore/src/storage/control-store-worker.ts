@@ -108,8 +108,10 @@ import {
   decodeExecutionJournalSettlement,
   encodeExecutionJournalValue,
   readExecutionJournalInvocation,
+  readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
+  readRetainedExecutionJournalIntent,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from '../runtime/execution-journal.js';
 import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
@@ -2461,6 +2463,20 @@ function applyNanoHostOwnerMutation(
                   matchesNanoHostCleanupInspection(workspace, proof, exactSession, 'completed'),
               }
             );
+            if (
+              classification.kind === 'transition' &&
+              classification.toState === 'physical-cleaned' &&
+              (classification.cleanupResult?.kind === 'deleted' ||
+                classification.cleanupResult?.kind === 'idle-deleted')
+            )
+              drainNanoHostSandboxAdmission(
+                { sqlite },
+                {
+                  sandboxBindingRef: session.sandboxBindingRef,
+                  originPhysicalEpoch: session.originPhysicalEpoch,
+                  stoppedBackendSessionId: session.backendSessionId,
+                }
+              );
             if (close?.absence)
               removeNanoHostSandboxRuntimeByBinding({ sqlite }, session.sandboxBindingRef);
             return value;
@@ -2652,18 +2668,25 @@ function applyNanoHostOwnerMutation(
                   )
                 )
                   throw new ControlProductPreconditionError();
-                return {
-                  kind: mutation.kind,
-                  value: applyNanoHostCleanupOnlyMutation(
-                    sqlite,
-                    attempt,
-                    input.classification,
-                    input.target,
-                    input.observedAt,
-                    readyBindingProof,
-                    handoffCleanup !== undefined
-                  ),
-                };
+                const value = applyNanoHostCleanupOnlyMutation(
+                  sqlite,
+                  attempt,
+                  input.classification,
+                  input.target,
+                  input.observedAt,
+                  readyBindingProof,
+                  handoffCleanup !== undefined
+                );
+                if (input.classification.kind === 'result')
+                  drainNanoHostSandboxAdmission(
+                    { sqlite },
+                    {
+                      sandboxBindingRef: session.sandboxBindingRef,
+                      originPhysicalEpoch: session.originPhysicalEpoch,
+                      stoppedBackendSessionId: session.backendSessionId,
+                    }
+                  );
+                return { kind: mutation.kind, value };
               })
               .deferred()
         );
@@ -4102,16 +4125,52 @@ function flush(owner: OwnedDatabase): void {
                         request.nanoHostPeers,
                         (peers) => {
                           const { ref } = decodeExecutionJournalSettlement(input.inputJson);
-                          const original = readExecutionJournalInvocation(workspace, ref);
+                          const observed = readExecutionJournalInvocation(workspace, ref);
+                          const linked =
+                            observed.control.kind === 'consume-receipt'
+                              ? readRetainedExecutionJournalIntent(workspace, ref).inspectedStep
+                              : null;
+                          const original = linked
+                            ? readExecutionJournalInvocation(workspace, linked)
+                            : observed;
+                          const { wholeStopLogin: pin, ...carriage } = original.carriage;
+                          const { requestId, ...stop } = departure.receipt;
+                          const digest = commandInputHash(stop);
+                          // An unknown effect stays immutable. Its first authenticated result instead
+                          // commits on the exact linked consumption, with that commit's own clock.
+                          const first =
+                            observed.state === 'intent' &&
+                            (linked
+                              ? isDeepStrictEqual(linked.execution, ref.execution) &&
+                                original.state === 'unknown' &&
+                                original.control.outputRefs.length === 0 &&
+                                observed.control.attemptId === original.control.attemptId &&
+                                observed.control.operationId === requestId &&
+                                isDeepStrictEqual(observed.carriage, carriage) &&
+                                isDeepStrictEqual(observed.control.inputRefs, [digest]) &&
+                                observed.control.fingerprint ===
+                                  commandInputHash({
+                                    child: original.control.fingerprint,
+                                    result: digest,
+                                  }) &&
+                                !readExecutionJournalLinkedInspections(workspace, linked).some(
+                                  ({ inspection }) =>
+                                    inspection.control.kind === 'consume-receipt' &&
+                                    inspection.state === 'completed'
+                                )
+                              : original.control.kind === 'inspect-cleanup');
                           const result = applyControlExecutionJournal(
                             workspace,
                             input,
                             requireOriginalWorkspaceTurnOwner
                           );
-                          const { requestId, ...stop } = departure.receipt;
                           const ended = decodeEndedExecutionStep(result);
+                          const target = original.control.target;
                           if (
-                            original.state === 'intent' &&
+                            first &&
+                            pin &&
+                            target &&
+                            target.allocationRef === original.carriage.bindingRef &&
                             original.carriage.operation === 'sandbox.delete' &&
                             original.control.kind === 'inspect-cleanup' &&
                             original.control.attemptId &&
@@ -4122,12 +4181,12 @@ function flush(owner: OwnedDatabase): void {
                             original.control.operationId === requestId &&
                             ended.state === 'completed' &&
                             ended.span.endTimeUnixNano >= original.clock.admittedUnixNano &&
-                            isDeepStrictEqual(ended.control.outputRefs, [commandInputHash(stop)])
+                            isDeepStrictEqual(ended.control.outputRefs, [digest])
                           )
                             applyWholeStopLoginRemoval(
                               workspace,
                               peers,
-                              { ...departure, receipt: stop },
+                              { ...pin, targetId: target.targetId, receipt: stop },
                               {
                                 attemptId: original.control.attemptId,
                                 bindingRef: original.carriage.bindingRef,

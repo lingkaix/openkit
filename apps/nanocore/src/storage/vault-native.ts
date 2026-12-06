@@ -1949,7 +1949,6 @@ export function applyWholeStopLoginRemoval(
     bindingId: string;
     targetId: string;
     affinityDigest: string;
-    referenceId: string;
     receipt: { incarnationId: string; originPhysicalEpoch: string; sandboxId: string };
   },
   settled: { attemptId: string; bindingRef: string | null; turnId: string; endTimeUnixNano: bigint }
@@ -1990,7 +1989,7 @@ export function applyWholeStopLoginRemoval(
   // departure changes the canonical Login facts and must not consume this result.
   if (
     !login.success ||
-    login.data.referenceId !== input.referenceId ||
+    !login.data.referenceId ||
     `sha256:${sha256CanonicalJson(login.data)}` !== input.affinityDigest
   )
     return;
@@ -1998,7 +1997,7 @@ export function applyWholeStopLoginRemoval(
   // The authenticated journal committed this result clock. A reader's wall clock is not proof.
   if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 8_640_000_000_000_000) return;
   const now = new Date(ms).toISOString();
-  const left = login.data.lastLeftAt[input.referenceId];
+  const left = login.data.lastLeftAt[login.data.referenceId];
   if (
     (login.data.lastDeparture && now < login.data.lastDeparture.completedAt) ||
     (left && now < left) ||
@@ -2010,7 +2009,7 @@ export function applyWholeStopLoginRemoval(
   writeControlThreadLoginProjection(db, {
     threadId: attempt.threadId,
     revision: thread.revision,
-    expectedReferenceId: input.referenceId,
+    expectedReferenceId: login.data.referenceId,
     referenceId: null,
     now,
     departure: { kind: 'whole-stop', clockSource: 'workspace-stop-result', completedAt: now },

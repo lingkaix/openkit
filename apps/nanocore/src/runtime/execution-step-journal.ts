@@ -108,6 +108,14 @@ export interface ExecutionInvocationCarriage {
   readonly requestId: string;
   readonly sequence: number | null;
   readonly bindingRef: string | null;
+  /** Immutable affinity pin on the original Workspace sandbox.delete intent only. */
+  readonly wholeStopLogin?:
+    | {
+        readonly bindingId: string;
+        readonly harnessInstanceId: string;
+        readonly affinityDigest: string;
+      }
+    | undefined;
   /** Original Work reference and the bounded pre-AEP credential declaration. */
   readonly schedulerPreparation?: SchedulerPreparationClaim | undefined;
   /** Exact original scheduler operation grant retained before effects can begin. */

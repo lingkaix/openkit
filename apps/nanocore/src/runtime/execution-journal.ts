@@ -10,7 +10,6 @@ import {
   PolicyDigestV1Schema,
   type PolicyGrantV1Schema,
   SandboxPhysicalStopResultSchema,
-  VaultReferenceIdSchema,
   type WorkOwner,
   WorkOwnerSchema,
 } from '@openkit/protocol';
@@ -455,6 +454,13 @@ const invocationSchema = z.object({
     requestId: text,
     sequence: count.nullable(),
     bindingRef: text.nullable(),
+    wholeStopLogin: z
+      .strictObject({
+        bindingId: text,
+        harnessInstanceId: text,
+        affinityDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      })
+      .optional(),
     schedulerPreparation: SchedulerPreparationClaimSchema.optional(),
     kernelGrant: KernelGrantStepSchema.optional(),
     repairTerminal: z
@@ -523,11 +529,6 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
 /** Private input to the existing Workspace writer, not a new Stop receipt. */
 export const StopLoginDepartureSchema = z.strictObject({
   receipt: SandboxPhysicalStopResultSchema,
-  harnessInstanceId: z.string().min(1),
-  bindingId: z.string().min(1),
-  targetId: z.string().min(1),
-  affinityDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  referenceId: VaultReferenceIdSchema,
 });
 export type StopLoginDeparture = z.infer<typeof StopLoginDepartureSchema>;
 
@@ -742,13 +743,15 @@ export function applyControlExecutionJournal(
   );
   if (command.consumeIntentJson) {
     const consume = decodeExecutionJournalIntent(command.consumeIntentJson);
+    const { wholeStopLogin: _pin, ...originalCarriage } = storedStep(db, settlement.ref).invocation
+      .carriage;
     if (
       !isDeepStrictEqual(consume.execution.ref, ref) ||
       consume.execution.workId !== workId ||
       consume.control.kind !== 'consume-receipt' ||
       consume.control.operationId !== ended.control.operationId ||
       !isDeepStrictEqual(consume.inspectedStep, settlement.ref) ||
-      !isDeepStrictEqual(consume.carriage, storedStep(db, settlement.ref).invocation.carriage) ||
+      !isDeepStrictEqual(consume.carriage, originalCarriage) ||
       (settlement.observedChild &&
         !matchesObservedChildConsumption(ended.control, settlement.outputRefs[0], consume))
     )
@@ -1409,6 +1412,17 @@ export function writeExecutionJournalIntent(
       input.stepId !== 'claim')
   )
     throw new Error('Attempt preparation is outside its original claim.');
+  if (
+    input.carriage.wholeStopLogin &&
+    (db.scope !== 'workspace' ||
+      admission.definitionVersion !== WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION ||
+      control.kind !== 'inspect-cleanup' ||
+      input.carriage.operation !== 'sandbox.delete' ||
+      control.operationId !== input.carriage.requestId ||
+      !control.attemptId ||
+      !control.target)
+  )
+    throw new Error('Whole Stop Login pin is outside its original Workspace intent.');
   requireKernelExecutionCarriage(admission.definitionVersion, control, input.carriage);
   const rootSpan = spanSchema.parse(admission.span);
   definition.parse(admission.definitionVersion);
