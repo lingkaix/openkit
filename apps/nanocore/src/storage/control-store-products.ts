@@ -124,6 +124,8 @@ export function writeControlThreadLoginProjection(
     expectedReferenceId: string | null;
     referenceId: string | null;
     now: string;
+    /** Reference of the verified direct predecessor, when activating a replacement. */
+    continuedReferenceId?: string;
   }
 ): boolean {
   assertControlProductWriter(db.sqlite);
@@ -139,7 +141,12 @@ export function writeControlThreadLoginProjection(
   if (input.referenceId === input.expectedReferenceId) return true;
   const replacement = {
     ...record,
-    login: nextNativeThreadLogin(previous, input.referenceId, input.now),
+    login: nextNativeThreadLogin(
+      previous,
+      input.referenceId,
+      input.now,
+      input.continuedReferenceId
+    ),
     requiredFeatures: [...THREAD_REQUIRED_FEATURES, NATIVE_THREAD_LOGIN_FEATURE],
   };
   decode('thread', replacement, owner);

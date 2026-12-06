@@ -216,7 +216,7 @@ export interface TurnExecutor {
   commitPreparedAgentSessionForTurn?(
     store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
-  ): Promise<SchedulerWorkerStorageChoice | undefined>;
+  ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined>;
 
   /**
    * Starts executing one turn.
@@ -338,6 +338,13 @@ export interface CommitPreparedAgentSessionForTurnInput {
   readonly prepared: PreparedAgentSessionForTurn;
   /** Original static inputs whose compatibility key must remain unchanged. */
   readonly preparation: PrepareAgentSessionForTurnInput;
+}
+
+/** Carries the original Login proposal after its own predecessor departure ACK. */
+export interface CommittedHarnessLoginPreparation {
+  readonly kind: 'login-departure';
+  readonly harnessLoginSelection: PreparedHarnessLoginSelection;
+  readonly workerStorageChoice: SchedulerWorkerStorageChoice | undefined;
 }
 
 /**

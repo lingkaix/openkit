@@ -166,6 +166,7 @@ export function requireReleasedLoginPredecessor(
   const physical = z
     .object({
       sandboxBindingRef: z.string(),
+      sandboxRuntimeId: z.string(),
       sandboxKey: z.string(),
       harnessKey: z.string(),
       runtimeTargetId: z.string(),
@@ -174,7 +175,8 @@ export function requireReleasedLoginPredecessor(
     .parse(
       native.sqlite
         .prepare(
-          `SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_compatibility_key AS sandboxKey,
+          `SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_runtime_id AS sandboxRuntimeId,
+      s.sandbox_compatibility_key AS sandboxKey,
       h.harness_compatibility_key AS harnessKey, s.runtime_target_id AS runtimeTargetId,
       s.origin_physical_epoch AS originPhysicalEpoch FROM agent_session_runtime_bindings b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
@@ -242,7 +244,24 @@ export function requireReleasedLoginPredecessor(
   const oldKey = nanoHostSandboxCompatibilityKey(original.retainedSnapshot);
   const oldHarnessKey = nanoHostHarnessCompatibilityKey(original.retainedSnapshot);
   const oldIncarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
-  if (oldKey === physical.sandboxKey || oldHarnessKey === physical.harnessKey) refuse();
+  const placement = readNanoHostOriginalPlacementForSandbox(native, {
+    workspaceId: context.workspaceId,
+    runtimeTargetId: anchor.runtimeTargetId,
+    originPhysicalEpoch: anchor.originPhysicalEpoch,
+    incarnationId: oldIncarnationId,
+  });
+  // The creator's admitted allocation is the physical binding. Reuse attempts have their own bindings.
+  const creator = placement && getWorkerBackendSession(native, placement.originalCreatorAttemptId);
+  if (
+    !placement ||
+    !creator ||
+    placement.attachment.kind !== 'attached' ||
+    placement.attachment.storageRef !== retained.storageRef ||
+    placement.attachment.attachmentGeneration !== retained.attachmentGeneration ||
+    physical.sandboxRuntimeId === oldIncarnationId ||
+    physical.sandboxBindingRef === creator.sandboxBindingRef
+  )
+    refuse();
   const attempts = z
     .array(z.object({ attemptId: z.string() }))
     .parse(
@@ -323,8 +342,13 @@ export function requireReleasedLoginPredecessor(
     if (
       native.sqlite
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE runtime_target_id=?
-      AND origin_physical_epoch=? AND sandbox_compatibility_key=? LIMIT 1`)
-        .get(domain.runtimeTargetId, domain.originPhysicalEpoch, oldKey)
+      AND origin_physical_epoch=? AND (sandbox_binding_ref=? OR sandbox_runtime_id=?) LIMIT 1`)
+        .get(
+          domain.runtimeTargetId,
+          domain.originPhysicalEpoch,
+          creator.sandboxBindingRef,
+          oldIncarnationId
+        )
     )
       refuse();
     if (oldTarget.physicalEpoch === domain.originPhysicalEpoch) {

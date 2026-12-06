@@ -30044,6 +30044,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           .startTurn(store, turn.id, 'Prepare initial Login', {
             attemptId,
             agentSessionId,
+            harnessLoginSelection: prepared.harnessLoginSelection!,
             agentSetup: setup,
             workspaceRoots: [],
             workspaceCwd: '/workspace',
