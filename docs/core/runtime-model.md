@@ -235,7 +235,7 @@ An interrupted Turn with no accepted final can retain a terminal record of unava
 
 At capacity one, the [S5-FIFO-WAKE](lifecycle-contract.json) release acknowledgement can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, cleanup, or a terminal Turn alone MUST NOT admit the next request. The enforcers are the ordinary release owner and scheduler admission. [S5 Original Turn Closeout](../decisions/20261206-s5_original_turn_closeout.md) records the ruling.
 
-If grant revocation joins a live Turn that already carried whole Stop, the revocation owner reads the original Delete and linked consumption. An unresolved Delete holds; it does not authorize a second first send. Revocation removes route authority, not the held Turn's outcome or ordinary release obligation.
+NanoCore fences mediated route and helper authority without waiting for a Sandbox Stop. A for-cause cleanup of exposed direct material can join the exact Delete already carried by its original Turn. It requires the linked consumption; an unresolved Delete does not authorize a second first send. Neither the authority fence nor physical cleanup decides the held Turn's outcome or ordinary release obligation.
 
 ## Execution-Substrate Lifecycle
 

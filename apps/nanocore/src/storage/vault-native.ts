@@ -765,11 +765,15 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
          SELECT 1 FROM vault_injection_plans AS plan
          WHERE plan.plan_id = vault_injection_receipts.plan_id
            AND plan.grant_id = vault_injection_receipts.grant_id
-           AND plan.injection_visibility = 'gateway-only'
-       ) THEN 'revoked' ELSE 'stale-session' END
+           AND (plan.injection_visibility = 'gateway-only' OR
+             (plan.backend_capability_requirement = 'worker-control' AND
+              plan.injection_visibility IN ('external-handle','runtime-token')))
+       ) THEN 'revoked' ELSE 'stale-session' END,
+       custody_released_at = CASE WHEN exposure_class='mediated-handle'
+         THEN COALESCE(custody_released_at, ?) ELSE custody_released_at END
        WHERE revocation_status = 'active' AND ${predicate}`
     )
-    .run(byGrant ? target.grantId : target.referenceId);
+    .run(new Date().toISOString(), byGrant ? target.grantId : target.referenceId);
 }
 
 /** Uses one fixed redacted domain refusal for failed writer compare-and-swap predicates. */

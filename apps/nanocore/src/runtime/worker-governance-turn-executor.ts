@@ -3488,7 +3488,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /**
-   * Fences credential-bearing residency, joins its current execution owners and requests exact Sandbox cleanup.
+   * Contains possibly exposed direct material after Core has already fenced use.
    *
    * @param store Existing AgentSession and Turn owner.
    * @param agentSessionIds Sessions selected from the revoked grants' immutable injection lineage.
@@ -3640,7 +3640,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (
         !receipt.agentSessionId ||
         !selectedSessions.has(receipt.agentSessionId) ||
-        receipt.revocationStatus === 'revoked'
+        receipt.revocationStatus === 'revoked' ||
+        receipt.custodyReleasedAt !== null
       )
         continue;
       const plan = getVaultInjectionPlan(coreDb, receipt.planId);
@@ -3748,8 +3749,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     );
     for (const [planId, binding] of bindingRevocations) {
       const attempt = requireSchedulerExecutionAttempt(coreDb, binding.attemptId);
-      // The live N=1 closeout may already have consumed whole Stop while Vault joined it.
-      // Absence alone is not a removal result, and a binding command still owns its own gate.
+      // Only direct material containment can join this original physical cleanup.
+      // Absence alone is not a removal result. Binding commands still own their own gate.
       if (
         scope === 'grant' &&
         attempts.some(
@@ -3766,7 +3767,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               cleanups.get(placement.sandboxBindingRef)?.attemptId !== placement.attemptId
             )
               return 'missing';
-            const result = this.readGrantRemovalDelete(coreDb, placement);
+            const result = this.readConsumedContainmentDelete(coreDb, placement);
             if (result !== 'consumed') return result;
             const resident = sqlite
               .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
@@ -3776,7 +3777,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           this.readNanoHostEnvironment
         );
         if (joined === 'consumed') continue;
-        if (joined === 'unproved') throw new Error('Original grant removal Delete is unproved.');
+        if (joined === 'unproved')
+          throw new Error('Original direct containment Delete is unproved.');
       }
       if (!this.executionBackend.revokeCredentialBinding)
         throw new Error('Placement credential revocation is unavailable.');
@@ -3868,13 +3870,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.readGrantRemovalDelete(coreDb, placement) === 'consumed'
+                  this.readConsumedContainmentDelete(coreDb, placement) === 'consumed'
                 );
               },
               this.readNanoHostEnvironment
             )
           ) {
-            // The grant and physical removal are settled. The original Turn still owns Session close.
+            // Physical containment does not take over the original Turn's Session close.
             continue;
           }
         }
@@ -3891,8 +3893,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
   }
 
-  /** Reads the original Delete without giving grant removal another first send. */
-  private readGrantRemovalDelete(
+  /** Reads the exact original Delete for direct material containment; never authorizes a send. */
+  private readConsumedContainmentDelete(
     coreDb: CoreDb,
     placement: WorkerBackendSessionRecord
   ): 'missing' | 'unproved' | 'consumed' {

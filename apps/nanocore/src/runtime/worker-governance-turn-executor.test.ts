@@ -286,7 +286,7 @@ import { recordTestWorkspaceReviewMaterialization } from '../test-support/worksp
 import { interruptProductTurn } from '../turn-routes.js';
 import * as credentialAuthority from '../vault/codex-login-refresh.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
-import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import { closeRevokedCredentialBindings, createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import {
   advanceActiveVaultReferenceVersion,
   createVaultReference,
@@ -25752,6 +25752,10 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);
       allow = true;
       await revokeVaultGrant(current.coreDb, { grantId: sshData.grantId });
+      // A mediated signing handle needs no resident cleanup owner after grant revocation.
+      await expect(closeRevokedCredentialBindings({ coreDb: current.coreDb }, {
+        grantId: sshData.grantId,
+      })).resolves.toBeUndefined();
       const revokedSign = await run('ssh-add', ['-T', join(root, 'ssh-public')], sshEnv);
       expect(revokedSign.code).toBeGreaterThan(0);
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);

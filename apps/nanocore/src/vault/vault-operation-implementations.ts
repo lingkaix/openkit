@@ -165,10 +165,19 @@ export async function closeRevokedCredentialBindings(
     ]) {
       if (evidence.grantId === null || !grantIds.has(evidence.grantId)) continue;
       const plan = evidence.planId ? getVaultInjectionPlan(coreDb, evidence.planId) : null;
-      // Only exact Gateway-only lineage proves that no runtime material was exposed.
-      if (plan?.grantId === evidence.grantId && plan.injectionVisibility === 'gateway-only') {
-        gatewayExposure = true;
-        continue;
+      if (plan?.grantId === evidence.grantId) {
+        if (plan.injectionVisibility === 'gateway-only') {
+          gatewayExposure = true;
+          continue;
+        }
+        // Core rechecks helper authority on every call. A grant fence stops future calls,
+        // not the use of an already returned bearer outside the custody boundary.
+        if (
+          plan.backendCapabilityRequirement === 'worker-control' &&
+          (plan.injectionVisibility === 'external-handle' ||
+            plan.injectionVisibility === 'runtime-token')
+        )
+          continue;
       }
       const released = evidence.receiptId && getVaultInjectionReceipt(coreDb, evidence.receiptId);
       if (
