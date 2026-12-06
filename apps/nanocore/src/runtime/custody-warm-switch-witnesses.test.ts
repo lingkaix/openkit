@@ -526,10 +526,24 @@ describe('custody warm participant switch witnesses', () => {
 
       recording = true;
       const b = fixture.admit('b', B);
-      void b.catch(() => undefined);
+      let bSettled = false;
+      void b.then(
+        () => {
+          bSettled = true;
+        },
+        () => {
+          bSettled = true;
+        }
+      );
       // The peer holds A's actual close command, so no acknowledgement reaches Core.
       await closeHeld.promise;
       recording = false;
+      await new Promise((resolve) => realSetTimeout(resolve, 250));
+      // Before the budget elapses the incarnation still accepts, A is sealed for its close and B
+      // waits. So only the missed acknowledgement can drain it.
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+      expect(fixture.participant(a.agentSessionId)?.state).toBe('closing');
+      expect(bSettled).toBe(false);
       expect(
         armed.some((timer) => timer.delay > NANO_HOST_HARNESS_RESULT_BUDGET_MS - LONG_TIMER_MS)
       ).toBe(true);
