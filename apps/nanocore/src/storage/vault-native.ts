@@ -9,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
+import { and, eq, isNull } from 'drizzle-orm';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
 import {
@@ -54,6 +55,7 @@ import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidatio
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
+import { vaultInjectionReceipts } from './schema/vault-injection-receipts.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -758,7 +760,8 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
   coreDb.sqlite
     .prepare(
       `UPDATE vault_injection_receipts
-       SET revocation_status = CASE WHEN EXISTS (
+       SET revocation_status = CASE WHEN
+         (exposure_class='guest-direct-bytes' AND custody_released_at IS NOT NULL) OR EXISTS (
          SELECT 1 FROM vault_injection_plans AS plan
          WHERE plan.plan_id = vault_injection_receipts.plan_id
            AND plan.grant_id = vault_injection_receipts.grant_id
@@ -1452,6 +1455,34 @@ export function applyControlVault(
           value: createVaultInjectionPlan(db, withClock(request.record)),
         };
         break;
+      case 'receipt-custody-release': {
+        // The internal placement owner posts only after its original wipe or close acknowledgement.
+        const { receiptId, agentSessionId, releasedAt } = request.record;
+        const receipt = getVaultInjectionReceipt(db, receiptId);
+        if (
+          !receipt ||
+          receipt.agentSessionId !== agentSessionId ||
+          receipt.exposureClass !== 'guest-direct-bytes' ||
+          !receipt.attemptId ||
+          releasedAt < receipt.injectedAt ||
+          releasedAt > new Date().toISOString() ||
+          (receipt.custodyReleasedAt !== null && receipt.custodyReleasedAt !== releasedAt)
+        )
+          throw new ControlProductPreconditionError();
+        if (receipt.custodyReleasedAt === null)
+          db.db
+            .update(vaultInjectionReceipts)
+            .set({ custodyReleasedAt: releasedAt })
+            .where(
+              and(
+                eq(vaultInjectionReceipts.receiptId, receiptId),
+                isNull(vaultInjectionReceipts.custodyReleasedAt)
+              )
+            )
+            .run();
+        result = { kind: request.kind, value: null };
+        break;
+      }
       case 'receipt-create': {
         const plan = getVaultInjectionPlan(db, request.record.planId);
         const loginBinding = request.record.loginBinding;

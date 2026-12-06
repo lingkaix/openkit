@@ -119,27 +119,40 @@ import { readWorkObservations } from './work-observations.js';
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
 const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
 
-/** Fixture observer. Only the real Native writer decides replay and changes storage. */
+/**
+ * Fixture observer. Only the real Native writer decides replay and changes storage.
+ * It reads rows through the admitted reader and asserts outside that reader, because the reader
+ * reports any thrown error, including a failed assertion, as `recovery-required`.
+ * A new cover (Astra edit 4) carries the frozen roster in `proof.membership` and binds one
+ * `memberDigests` entry per frozen member ID. A legacy singleton cover keeps one `memberDigest`.
+ */
 function readWorkerRetirementCoverage(
-  { sqlite }: { sqlite: import('better-sqlite3').Database },
+  coreDb: Parameters<typeof readAdmittedTestNanoHost>[0],
   request: NonNullable<ReturnType<typeof readWorkerRetirementCoverRequest>>
 ) {
-  const rows = sqlite
-    .prepare(`SELECT member_key AS key, physical_key AS physicalKey,
+  const rows = readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(`SELECT member_key AS key, physical_key AS physicalKey,
       schema_version AS schemaVersion, record_json AS recordJson
       FROM worker_retirement_coverage WHERE retirement_ref=? ORDER BY member_key`)
-    .all(canonicalJsonText(request.retirementRef)) as {
-    key: string;
-    physicalKey: string;
-    schemaVersion: number;
-    recordJson: string;
-  }[];
+        .all(canonicalJsonText(request.retirementRef)) as {
+        key: string;
+        physicalKey: string;
+        schemaVersion: number;
+        recordJson: string;
+      }[]
+  );
   if (!rows.length) return null;
+  const { claim, membership } = request.proof;
+  const memberIds = membership?.originalMemberSet ?? [claim.participantId];
+  expect(memberIds).toContain(claim.participantId);
   expect(rows.map(({ key }) => key)).toEqual([
     'original',
-    `participant:${request.proof.claim.participantId}`,
+    ...memberIds.map((id) => `participant:${id}`),
   ]);
-  const { disposition, releaseRevision, memberDigest, ...original } = JSON.parse(
+  const { disposition, releaseRevision, memberDigest, memberDigests, ...original } = JSON.parse(
     rows[0]!.recordJson
   );
   expect(original).toEqual(request);
@@ -155,11 +168,22 @@ function readWorkerRetirementCoverage(
     storageRef: proof.stop.writerObservation.storageRef,
     generation: proof.stop.writerObservation.attachmentGeneration,
   });
-  expect(rows.map((row) => [row.schemaVersion, row.physicalKey])).toEqual([
-    [1, physicalKey],
-    [1, physicalKey],
-  ]);
-  expect(memberDigest).toBe(commandInputHash(JSON.parse(rows[1]!.recordJson)));
+  expect(rows.map((row) => [row.schemaVersion, row.physicalKey])).toEqual(
+    rows.map(() => [1, physicalKey])
+  );
+  const members = rows.slice(1).map((row) => JSON.parse(row.recordJson));
+  expect(members.map((member) => member.participant_id)).toEqual(memberIds);
+  if (membership) {
+    expect(memberDigest).toBeUndefined();
+    expect(memberDigests).toEqual(
+      Object.fromEntries(members.map((member) => [member.participant_id, commandInputHash(member)]))
+    );
+    // Edit 4 requires a disposition per covered member; no accepted owner names its values yet.
+    for (const member of members) expect(member.disposition).toEqual(expect.any(String));
+  } else {
+    expect(memberDigests).toBeUndefined();
+    expect(memberDigest).toBe(commandInputHash(members[0]));
+  }
   expect(['idle', 'detached-unknown']).toContain(disposition);
   expect(releaseRevision).toBe(request.expectedRevision + 1);
   return { retirementRef: request.retirementRef, disposition, releaseRevision };
@@ -937,11 +961,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
               currentWorkSlotRef: null,
               contributors: binding!.contributors,
             });
-            expect(
-              readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-                readWorkerRetirementCoverage({ sqlite }, request)
-              )
-            ).toEqual({
+            expect(readWorkerRetirementCoverage(reopened.coreDb, request)).toEqual({
               ...expectCover(),
               disposition: 'detached-unknown',
             });
@@ -978,11 +998,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
               native.harnessLifecycle({ ...input, storageInspection })
             ).rejects.toThrow();
             expect(cold.readStorageBindings()[0]).toEqual(binding);
-            expect(
-              readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
-                readWorkerRetirementCoverage({ sqlite }, request)
-              )
-            ).toBeNull();
+            expect(readWorkerRetirementCoverage(cold.coreDb, request)).toBeNull();
             expect(
               readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
                 sqlite
@@ -1011,10 +1027,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           await cold.crashCore();
           const reopened = await live.openColdCore(register);
           const reopenedNative = reopened.recovery.admittedNanoHostRecovery.value.owner;
-          const coverage = () =>
-            readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
-              readWorkerRetirementCoverage({ sqlite }, request!)
-            );
+          const coverage = () => readWorkerRetirementCoverage(reopened.coreDb, request!);
           expect(coverage()).toEqual({
             ...expectCover(),
             disposition: selectedQuarantine ? 'detached-unknown' : 'idle',

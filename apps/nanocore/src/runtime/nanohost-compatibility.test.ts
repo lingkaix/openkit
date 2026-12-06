@@ -142,6 +142,46 @@ describe('Sandbox compatibility with unprovable required inputs', () => {
     expect(nanoHostSandboxCompatibilityKey(first)).toBe(nanoHostSandboxCompatibilityKey(next));
   });
 
+  it('keeps the physical key across new grants and mediated permission changes', () => {
+    const first = packageFor('a');
+    const next = structuredClone(first);
+    next.credentials.declarations.push({
+      id: 'successor-secret',
+      vaultGrantId: testEntityId('grant', 'successor'),
+      visibility: 'runtime-env',
+      targetEnvVarName: 'TEST_TOKEN',
+    });
+    next.policy.snapshotId = 'successor-policy';
+    next.policy.inference = { route: 'successor-route' };
+    next.policy.secrets = { credentialUse: 'successor-only' };
+    expect(nanoHostSandboxCompatibilityKey(next)).toBe(nanoHostSandboxCompatibilityKey(first));
+
+    next.policy.network = { rules: [{ host: 'egress.example.invalid' }] };
+    expect(nanoHostSandboxCompatibilityKey(next)).not.toBe(nanoHostSandboxCompatibilityKey(first));
+  });
+
+  it('keeps the mounted file target, not the resolved grant, in the physical key', () => {
+    const first = packageFor('a');
+    const grant = testEntityId('grant', 'initial-file');
+    first.credentials.declarations.push({
+      id: 'old-file',
+      vaultGrantId: grant,
+      visibility: 'runtime-file',
+      targetPath: '/run/openkit/credentials/current',
+    });
+    const next = structuredClone(first);
+    const key = nanoHostSandboxCompatibilityKey(first);
+    next.credentials.declarations[0] = {
+      id: 'new-file',
+      vaultGrantId: testEntityId('grant', 'replacement-file'),
+      visibility: 'runtime-file',
+      targetPath: '/run/openkit/credentials/current',
+    };
+    expect(nanoHostSandboxCompatibilityKey(next)).toBe(key);
+    next.credentials.declarations[0].targetPath = '/run/openkit/credentials/new-target';
+    expect(nanoHostSandboxCompatibilityKey(next)).not.toBe(key);
+  });
+
   it('retains the same binding across ordinary Turn changes', () => {
     const first = packageFor('a');
     const next = structuredClone(first);

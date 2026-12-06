@@ -4707,6 +4707,9 @@ class ControlStoreWorkerClient {
             if (reply.operation !== 'harness-lifecycle' || reply.result !== null)
               throw new ControlStoreWorkerError('integrity', 'unknown');
           }),
+        disposeIdleMembers: async (input) => {
+          await writeHarnessTurn({ ...input, kind: 'sandbox.dispose-idle-members' });
+        },
         claimIdleCaptureDrain: async (input) => {
           const result = await writeHarnessTurn({
             ...input,

@@ -107,6 +107,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('harness.claim-idle-capture-drain'),
+      memberTurnover: z.literal(true).optional(),
       harnessBindingRef: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
@@ -169,6 +170,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
         ),
       })
       .optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('sandbox.dispose-idle-members'),
+    attemptId: identity,
+    expectedRevision: z.number().int().positive().safe(),
   }),
   z.strictObject({
     kind: z.literal('sandbox.seal-stopped-ingress'),

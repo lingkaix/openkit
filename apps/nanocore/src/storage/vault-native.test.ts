@@ -530,6 +530,82 @@ describe('Vault native commit boundaries', () => {
 
 // Core Storage owns these durable metadata transitions; this fixture claims no physical removal.
 describe('Vault native binding withdrawal currentness', () => {
+  it('releases only the acknowledged direct receipt, without revoking the shared grant', async () => {
+    const f = await fixture();
+    await createVaultReference(f.db, { ...createInput(), ownerScope: 'workspace', workspaceId });
+    const grant = await createVaultGrant(f.db, {
+      grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9c',
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['runtime-file'],
+      lifetime: 'workspace',
+      now: () => clock,
+    });
+    const plan = await createVaultInjectionPlan(f.db, {
+      planId: 'plan_native_custody_release',
+      grantId: grant.grantId,
+      injectionVisibility: 'runtime-file',
+      targetPath: '/sandbox/synthetic-custody',
+      expirationBehavior: 'Deny expired use.',
+      revocationBehavior: 'Close the affected binding.',
+      redactionRule: 'Exclude material.',
+      backendCapabilityRequirement: 'runtime-file',
+      now: () => clock,
+    });
+    for (const suffix of ['c', 'd']) {
+      const receipt = await createVaultInjectionReceipt(f.db, {
+        receiptId: `receipt_native_custody_${suffix}`,
+        planId: plan.planId,
+        grantId: grant.grantId,
+        agentSessionId: `as_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        backendSummary: 'Synthetic acknowledged file delivery.',
+        injectedAt: clock,
+        revocationStatus: 'active',
+      });
+      // Model an already accepted delivery; this test owns release, not placement admission.
+      f.fixtureSql(`UPDATE vault_injection_receipts SET attempt_id=?,
+        exposure_class='guest-direct-bytes' WHERE receipt_id=?`).run(
+        `attempt_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        receipt.receiptId
+      );
+    }
+    const [a, b] = listVaultInjectionReceipts(f.db);
+    if (!a || !b) throw new Error('The two direct custody receipts were not admitted.');
+    const client = getControlStoreWorkerClient();
+    const release = {
+      receiptId: a.receiptId,
+      agentSessionId: a.agentSessionId!,
+      releasedAt: new Date().toISOString(),
+    };
+    await expect(
+      client.vault(f.db, 'receipt-custody-release', {
+        ...release,
+        agentSessionId: b.agentSessionId!,
+      })
+    ).rejects.toThrow();
+    expect(listVaultInjectionReceipts(f.db)).toEqual([a, b]);
+    await client.vault(f.db, 'receipt-custody-release', release);
+    await client.vault(f.db, 'receipt-custody-release', release);
+    await expect(
+      client.vault(f.db, 'receipt-custody-release', {
+        ...release,
+        releasedAt: clock,
+      })
+    ).rejects.toThrow();
+    expect(getVaultGrant(f.db, grant.grantId)).toEqual(grant);
+    expect(listVaultInjectionReceipts(f.db)).toEqual([
+      { ...a, custodyReleasedAt: release.releasedAt },
+      b,
+    ]);
+
+    await client.vault(f.db, 'grant-revoke', { grantId: grant.grantId });
+    expect(listVaultInjectionReceipts(f.db)).toEqual([
+      { ...a, custodyReleasedAt: release.releasedAt, revocationStatus: 'revoked' },
+      { ...b, revocationStatus: 'stale-session' },
+    ]);
+  });
+
   it.each(['unchanged', 'requester-disabled', 'competing-receipt'] as const)(
     'decides the original requester and unique active receipt after FIFO predecessors (%s)',
     async (change) => {

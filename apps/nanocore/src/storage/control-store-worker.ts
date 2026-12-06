@@ -2350,7 +2350,9 @@ function applyNanoHostOwnerMutationBody(
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
         const input = mutation.input;
         const value =
-          input.kind === 'sandbox.seal-stopped-ingress' || input.kind === 'worker-retirement.cover'
+          input.kind === 'sandbox.seal-stopped-ingress' ||
+          input.kind === 'worker-retirement.cover' ||
+          input.kind === 'sandbox.dispose-idle-members'
             ? applyOriginalNanoHostRetirement(coreDb, { sqlite }, input)
             : applyControlHarnessLifecycle({ sqlite }, input, { coreDb });
         if (value === undefined) throw new ControlProductPreconditionError();

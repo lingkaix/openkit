@@ -21,7 +21,7 @@ import {
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import type { CoreDb } from './db.js';
+import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
   type ControlHarnessLifecycleInput,
@@ -450,6 +450,35 @@ function claimIdleCaptureDrain(
       .get(input.attemptId, input.agentSessionId, binding.workspaceId, binding.threadId);
   if (!closed || !records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
+  if (!input.memberTurnover) return;
+  const workspace = readWorkspaceLifecycle(coreDb.sqlite, binding.workspaceId);
+  const participant = owner.sqlite
+    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+    FROM sandbox_participants p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+    WHERE s.sandbox_binding_ref=? AND s.origin_physical_epoch=? AND s.drain_state='accepting'
+    AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
+    AND p.workspace_id=? AND p.db_generation=? AND p.thread_id=? AND p.agent_session_id=?
+    AND p.harness_instance_id=? AND p.agent_session_runtime_binding_id=? AND p.state='claimed' AND p.schema_version=1
+    AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
+      AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`)
+    .get(
+      input.sandboxBindingRef,
+      input.originPhysicalEpoch,
+      binding.workspaceId,
+      workspace?.generation ?? null,
+      binding.threadId,
+      input.agentSessionId,
+      input.harnessInstanceId,
+      input.agentSessionRuntimeBindingId
+    ) as { id: string; incarnationId: string } | undefined;
+  if (!participant || workspace?.state !== 'active' || !isEntityId('sp', participant.id))
+    throw new Error('Warm turnover does not match the exact idle participant.');
+  records.transitionNanoHostParticipantClaims(
+    owner,
+    participant.incarnationId,
+    [participant.id],
+    'seal'
+  );
 }
 
 /** Retains the two original environment-lineage stages, exact current value and original binding identities inside the native deciding section. */

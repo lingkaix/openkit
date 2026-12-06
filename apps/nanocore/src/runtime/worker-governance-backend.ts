@@ -298,6 +298,11 @@ export type WorkerGovernanceAgentSessionContinuityDisposition =
   | 'sandbox-replacement-required'
   | 'closed'
   | {
+      /** The attempt keeps the resident binding without changing the physical creator. */
+      readonly disposition: 'closed' | 'reusable';
+      readonly residentBindingRef: string;
+    }
+  | {
       /** The predecessor was closed through one proved whole-Sandbox cleanup. */
       readonly disposition: 'closed';
       /** Exact selected association revision produced by that cleanup. */

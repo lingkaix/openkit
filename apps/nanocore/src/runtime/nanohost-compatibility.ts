@@ -40,14 +40,16 @@ export function nanoHostSandboxCompatibilityKey(
       stableNanoHostEffectJson({
         unprovedCoResidency: { threadId: environmentPackage.scope.threadId },
         backend: environmentPackage.backend,
-        credentials: environmentPackage.credentials,
-        ...(environmentPackage.credentials.declarations.some(
-          (item) => item.visibility === 'runtime-file'
-        )
-          ? { credentialAgentSessionId: environmentPackage.scope.agentSessionId }
-          : {}),
+        staticProviders: environmentPackage.credentials.declarations.filter(
+          (item) => item.visibility === 'sandbox-provider'
+        ),
+        credentialMountTargets: environmentPackage.credentials.declarations
+          .flatMap((item) => (item.visibility === 'runtime-file' ? [item.targetPath] : []))
+          .sort(),
         policy: {
-          ...environmentPackage.policy,
+          // OpenShell enforces these at Sandbox creation. Core-mediated decisions stay on the Turn.
+          network: environmentPackage.policy.network ?? null,
+          process: environmentPackage.policy.process ?? null,
           ...(filesystem
             ? {
                 filesystem: {
@@ -105,7 +107,6 @@ export function nanoHostSandboxCompatibilityKey(
         runtimeImage: environmentPackage.runtime.image,
         runtimeProcess: environmentPackage.runtime.process ?? null,
         schemaVersion: environmentPackage.schemaVersion,
-        vault: environmentPackage.vault,
         workspace: {
           generatedFiles: environmentPackage.workspace.generatedFiles.map((file) => ({
             access: file.access,
@@ -177,6 +178,8 @@ export function nanoHostHarnessCompatibilityKey(
     workerStorage: _workerStorage,
     ...staticOpenkit
   } = openkitRecord ?? {};
+  // Worker MCP is supplied from the current package through Core, not the resident adapter.
+  const { mcpServers: _mcpServers, ...supply } = environmentPackage.supply;
   return createHash('sha256')
     .update(
       stableNanoHostEffectJson({
@@ -188,7 +191,6 @@ export function nanoHostHarnessCompatibilityKey(
         control: sessionStaticControl({
           transcript: environmentPackage.control.transcript ?? null,
         }),
-        credentials: environmentPackage.credentials,
         extensions: { ...extensions, openkit: openkitRecord ? staticOpenkit : openkit },
         resources: environmentPackage.resources,
         runtime: {
@@ -200,8 +202,7 @@ export function nanoHostHarnessCompatibilityKey(
           process: environmentPackage.runtime.process ?? null,
           session: environmentPackage.runtime.session ?? null,
         },
-        supply: environmentPackage.supply,
-        vault: environmentPackage.vault,
+        supply,
       })
     )
     .digest('hex');

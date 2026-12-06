@@ -170,6 +170,16 @@ export async function closeRevokedCredentialBindings(
         gatewayExposure = true;
         continue;
       }
+      const released = evidence.receiptId && getVaultInjectionReceipt(coreDb, evidence.receiptId);
+      if (
+        released &&
+        released.exposureClass === 'guest-direct-bytes' &&
+        released.custodyReleasedAt !== null &&
+        released.planId === evidence.planId &&
+        released.grantId === evidence.grantId &&
+        released.agentSessionId === evidence.agentSessionId
+      )
+        continue;
       if (evidence.agentSessionId) agentSessionIds.add(evidence.agentSessionId);
       else missingSession = true;
     }

@@ -981,51 +981,20 @@ export function bindBootNanoHostAttemptRecovery(
               !['attached', 'unknown'].includes(binding.state)
             )
               return null;
-            const claims = sqlite
-              .prepare(`SELECT participant_id AS participantId,
-              original_launch_ref AS originalLaunchRef, sandbox_incarnation AS sandboxIncarnation,
-              db_generation AS dbGeneration FROM sandbox_participants original WHERE workspace_id=?
-              AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=? AND attempt_id=?
-              AND agent_session_id=? AND thread_id=? AND turn_id=? AND role='worker'
-              AND original_placement_ref=? AND storage_ref=? AND attachment_generation=?
-              AND work_slot_ref=? AND state IN ('claimed','closing') AND schema_version=1
-              AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer
-                WHERE peer.sandbox_incarnation=original.sandbox_incarnation
-                  AND peer.participant_id<>original.participant_id AND peer.state IN ('claimed','closing')) LIMIT 2`)
-              .all(
-                session.workspaceId,
-                placement.dbGeneration,
-                placement.sandboxId,
-                placement.incarnationId,
-                session.attemptId,
-                session.agentSessionId,
-                session.threadId,
-                session.turnId,
-                `worker_backend_sessions:${session.attemptId}`,
-                binding.storageRef,
-                binding.attachmentGeneration,
-                binding.currentWorkSlotRef
-              ) as NanoHostRetirementProof['claim'][];
-            const claim = claims[0];
-            if (
-              claims.length !== 1 ||
-              !claim ||
-              !isEntityId('sp', claim.participantId) ||
-              !/^[0-9a-f]{64}$/.test(claim.originalLaunchRef)
-            )
-              return null;
+            const writer = {
+              state: 'detached' as const,
+              storageRef: binding.storageRef,
+              scopeDigest: binding.scopeDigest,
+              attachmentGeneration: binding.attachmentGeneration,
+            };
+            const pin = readOriginalWorkerRetirementPin({ sqlite }, original.anchor, writer);
+            if (!pin) return null;
             return {
               predecessor,
               receipt: fence.receipt,
-              claim,
+              ...pin,
               createRequestId: original.create.requestId,
-              placementDigest: commandInputHash(placement),
-              writer: {
-                state: 'detached' as const,
-                storageRef: binding.storageRef,
-                scopeDigest: binding.scopeDigest,
-                attachmentGeneration: binding.attachmentGeneration,
-              },
+              writer,
             };
           });
           return read.state === 'ready' ? read.value : null;
@@ -1091,6 +1060,9 @@ export function bindBootNanoHostAttemptRecovery(
           placementDigest: pin.placementDigest,
           fenceRef: pin.receipt.receiptDigest,
           claim: pin.claim,
+          ...(!retainedProof || retainedProof.proof.membership
+            ? { membership: pin.membership }
+            : {}),
           stop: observed.proof,
           observer: observed.observer,
         };
@@ -1312,6 +1284,7 @@ export function bindBootNanoHostAttemptRecovery(
           fenceRef,
           placementDigest: subject.pin.placementDigest,
           claim: subject.pin.claim,
+          membership: subject.pin.membership,
           stop: exact,
           observer: {
             targetId: occurrence.targetId,

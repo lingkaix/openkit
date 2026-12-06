@@ -1388,7 +1388,12 @@ export function queueNanoHostHarnessOperation(
 
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
-    if (isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId))
+    if (
+      isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId, {
+        operation: input.operation,
+        body,
+      })
+    )
       throw new Error('NanoHost Harness is not accepting new work.');
     if (!['idle', 'settled'].includes(harness.operation_state)) {
       throw new Error('NanoHost Harness already has an unsettled operation.');
@@ -1618,15 +1623,57 @@ export function hasRc2SandboxParticipantClaim(
   );
 }
 
-/** The retained sole claim preserves the no-command gate after live rows disappear. */
+/** Disposed history does not seal a warm resident. Whole retirement stays sealed. */
 export function isRc2SandboxIngressSealed(
   owner: NanoHostHarnessDb,
   incarnationId: string
 ): boolean {
   return !!owner.sqlite
-    .prepare(`SELECT 1 FROM sandbox_participants
-    WHERE sandbox_incarnation=? AND state IN ('closing','disposed') LIMIT 1`)
+    .prepare(`SELECT 1 FROM sandbox_participants p
+    WHERE p.sandbox_incarnation=? AND (p.state='closing' OR (p.state='disposed' AND NOT EXISTS (
+      SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
+      AND peer.state='claimed'
+    ) AND NOT EXISTS (
+      SELECT 1 FROM sandbox_runtime_records s WHERE s.sandbox_runtime_id=p.sandbox_incarnation
+      AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'
+    ))) LIMIT 1`)
     .get(incarnationId);
+}
+
+/** Only the exact closing member can receive the final close in an accepting Sandbox. */
+export function readWarmClosingParticipant(
+  owner: NanoHostHarnessDb,
+  harnessId: string,
+  body: Readonly<Record<string, unknown>>
+) {
+  return owner.sqlite
+    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+    FROM sandbox_participants p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
+    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id AND s.sandbox_runtime_id=p.sandbox_incarnation
+    WHERE h.harness_instance_id=? AND p.agent_session_id=? AND p.agent_session_runtime_binding_id=?
+    AND p.state='closing' AND p.schema_version=1 AND h.drain_state='draining' AND h.active_turn_count=0
+    AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`)
+    .get(harnessId, body.agentSessionId, body.agentSessionRuntimeBindingId) as
+    | { id: string; incarnationId: string }
+    | undefined;
+}
+
+/** Advances exactly the participant set admitted by the enclosing Native writer transaction. */
+export function transitionNanoHostParticipantClaims(
+  owner: NanoHostHarnessDb,
+  incarnationId: string,
+  ids: readonly string[],
+  transition: 'seal' | 'dispose'
+): void {
+  if (!owner.sqlite.inTransaction)
+    throw new Error('NanoHost participant transition requires its Native write transaction.');
+  const [from, to] = transition === 'seal' ? ['claimed', 'closing'] : ['closing', 'disposed'];
+  const changed = owner.sqlite
+    .prepare(`UPDATE sandbox_participants SET state=?
+    WHERE sandbox_incarnation=? AND state=? AND participant_id IN (SELECT value FROM json_each(?))`)
+    .run(to, incarnationId, from, JSON.stringify(ids));
+  if (changed.changes !== ids.length)
+    throw new Error('NanoHost participant set changed before transition.');
 }
 
 /** Seals the exact sole claim. The queued slot stays correlated until its Workspace acknowledgement. */
@@ -1645,10 +1692,18 @@ export function sealRc2SandboxHarnessIngress(
     generation: number;
     workSlotRef: string;
     expectedClaim?: { participantId: string; originalLaunchRef: string };
+    /** Exact charged claims selected by the writer from the verified frozen roster. */
+    frozenClaimedIds?: readonly string[];
   }
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost ingress requires its Native write transaction.');
+  const seal = (ids: readonly string[]) =>
+    transitionNanoHostParticipantClaims(owner, input.incarnationId, ids, 'seal');
+  if (input.frozenClaimedIds) {
+    seal(input.frozenClaimedIds);
+    return;
+  }
   const claims = owner.sqlite
     .prepare(`SELECT participant_id AS participantId, state, original_launch_ref AS originalLaunchRef,
     schema_version AS schemaVersion
@@ -1694,12 +1749,7 @@ export function sealRc2SandboxHarnessIngress(
         input.expectedClaim.originalLaunchRef !== claim.originalLaunchRef))
   )
     throw new Error('NanoHost ingress sole participant has foreign lineage.');
-  if (claim.state === 'closing') return;
-  const changed = owner.sqlite
-    .prepare(`UPDATE sandbox_participants SET state='closing'
-    WHERE participant_id=? AND state='claimed'`)
-    .run(claim.participantId);
-  if (changed.changes !== 1) throw new Error('NanoHost original ingress changed before sealing.');
+  if (claim.state === 'claimed') seal([claim.participantId]);
 }
 
 export interface NanoHostSealedInspectionSlot {
@@ -1802,11 +1852,9 @@ function selectNanoHostHarnessDispatch(
   const selected = owner.sqlite
     .prepare(
       `SELECT s.runtime_target_id AS targetId, s.origin_physical_epoch AS physicalEpoch,
-              s.sandbox_binding_ref AS bindingRef,
+              s.sandbox_binding_ref AS bindingRef, s.sandbox_runtime_id AS incarnationId,
               (SELECT h.harness_instance_id FROM harness_instance_records h
                WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.operation_state = 'queued'
-               AND NOT EXISTS (SELECT 1 FROM sandbox_participants p
-                 WHERE p.sandbox_incarnation=s.sandbox_runtime_id AND p.state IN ('closing','disposed'))
                ORDER BY h.updated_at, h.harness_instance_id LIMIT 1) AS queuedHarnessId
        FROM sandbox_runtime_records s WHERE s.sandbox_integration_binding_ref = ?
          AND (? IS NULL OR s.sandbox_binding_ref = ?)`
@@ -1816,11 +1864,24 @@ function selectNanoHostHarnessDispatch(
         readonly targetId: string;
         readonly physicalEpoch: string;
         readonly bindingRef: string;
+        readonly incarnationId: string;
         readonly queuedHarnessId: string | null;
       }
     | undefined;
   if (!selected && sandboxBindingRef === undefined) {
     throw new Error('NanoHost Sandbox Integration binding is missing or stale.');
+  }
+  if (selected?.queuedHarnessId && isRc2SandboxIngressSealed(owner, selected.incarnationId)) {
+    const harness = requireHarness(owner, selected.queuedHarnessId);
+    if (
+      harness.operation !== 'session.close' ||
+      !readWarmClosingParticipant(
+        owner,
+        harness.harness_instance_id,
+        readJsonObject(harness.command_body_json ?? '{}')
+      )
+    )
+      return { ...selected, queuedHarnessId: null };
   }
   return selected;
 }
@@ -2297,6 +2358,12 @@ function projectSuccessfulResult(
     .get(bindingId, harness.harness_instance_id);
   if (retainedBinding) readRetainedV1(retainedBinding, () => retainedBinding);
   if (harness.operation === 'session.close') {
+    const warm = readWarmClosingParticipant(owner, harness.harness_instance_id, command);
+    if (warm) {
+      if (body.childState !== 'absent')
+        throw new Error('Warm member close must prove the original child stopped.');
+      transitionNanoHostParticipantClaims(owner, warm.incarnationId, [warm.id], 'dispose');
+    }
     const removed = owner.sqlite
       .prepare(
         `DELETE FROM agent_session_runtime_bindings
@@ -2312,10 +2379,11 @@ function projectSuccessfulResult(
     const released = owner.sqlite
       .prepare(
         `UPDATE harness_instance_records
-         SET open_session_count = open_session_count - 1, active_turn_count = active_turn_count - ?
+         SET open_session_count = open_session_count - 1, active_turn_count = active_turn_count - ?,
+             drain_state = CASE WHEN ?=1 THEN 'accepting' ELSE drain_state END
          WHERE harness_instance_id = ? AND open_session_count > 0 AND active_turn_count >= ?`
       )
-      .run(releasedTurns, harness.harness_instance_id, releasedTurns);
+      .run(releasedTurns, Number(!!warm), harness.harness_instance_id, releasedTurns);
     if (released.changes !== 1) {
       throw new Error('NanoHost AgentSession close capacity changed concurrently.');
     }
@@ -4014,7 +4082,8 @@ function requireRouteToken(value: string): string {
 export function isNanoHostHarnessIngressClosed(
   core: CoreDb,
   owner: NanoHostHarnessDb,
-  harnessInstanceId: string
+  harnessInstanceId: string,
+  command?: { operation: string | null; body: Readonly<Record<string, unknown>> }
 ): boolean {
   const row = owner.sqlite
     .prepare(`SELECT s.runtime_target_id AS targetId, s.sandbox_runtime_id AS incarnationId,
@@ -4026,7 +4095,11 @@ export function isNanoHostHarnessIngressClosed(
     | undefined;
   return (
     row !== undefined &&
-    (isRc2SandboxIngressSealed(owner, row.incarnationId) ||
+    ((isRc2SandboxIngressSealed(owner, row.incarnationId) &&
+      !(
+        command?.operation === 'session.close' &&
+        readWarmClosingParticipant(owner, harnessInstanceId, command.body)
+      )) ||
       isSandboxReleaseRefusalFenced(
         core,
         sandboxReleaseRefusalExecutionId(row.targetId, row.physicalEpoch, row.bindingRef)

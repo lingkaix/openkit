@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalJsonText, isEntityId, SandboxPhysicalStopResultSchema } from '@openkit/protocol';
+import {
+  canonicalJsonText,
+  isEntityId,
+  SandboxParticipantFrozenCensusKeySchema,
+  SandboxPhysicalStopResultSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkspaceDb } from '../storage/db.js';
@@ -287,20 +292,39 @@ const claimRef = z.strictObject({
   sandboxIncarnation: text,
   dbGeneration: z.number().int().positive().safe(),
 });
-export const NanoHostRetirementProofSchema = z.strictObject({
-  attemptId: text,
-  createRequestId: text,
-  placementDigest: digest,
-  fenceRef: digest,
-  claim: claimRef,
-  stop: committedStop,
-  observer: z.strictObject({
-    targetId: text,
-    identityId: text,
-    deploymentId: text,
-    connectionGeneration: z.number().int().positive().safe(),
-  }),
+/** Roster pinned by the Native owner, independent from the original physical Stop. */
+const RetirementMembershipSchema = SandboxParticipantFrozenCensusKeySchema.pick({
+  membershipRevision: true,
+  originalMemberSet: true,
 });
+
+/** Retains the original creator and Stop, plus the frozen roster for new covers. */
+export const NanoHostRetirementProofSchema = z
+  .strictObject({
+    attemptId: text,
+    createRequestId: text,
+    placementDigest: digest,
+    fenceRef: digest,
+    claim: claimRef,
+    membership: RetirementMembershipSchema.optional(),
+    stop: committedStop,
+    observer: z.strictObject({
+      targetId: text,
+      identityId: text,
+      deploymentId: text,
+      connectionGeneration: z.number().int().positive().safe(),
+    }),
+  })
+  .refine(
+    ({ claim, membership }) =>
+      membership === undefined ||
+      (membership.originalMemberSet.includes(claim.participantId) &&
+        membership.originalMemberSet.length === membership.membershipRevision &&
+        membership.originalMemberSet.every(
+          (id, index, members) => index === 0 || members[index - 1]! < id
+        )),
+    'Frozen membership must name the original creator and every contributor in canonical order.'
+  );
 export type NanoHostRetirementProof = z.output<typeof NanoHostRetirementProofSchema>;
 
 export function readOriginalNanoHostReleaseSubject(

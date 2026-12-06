@@ -2389,6 +2389,14 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
     .object({ kind: z.literal('grant-narrow'), record: z.object(narrowingFields).strict() })
     .strict(),
   z.object({ kind: z.literal('use-create'), record: z.object(useFields).strict() }).strict(),
+  z.strictObject({
+    kind: z.literal('receipt-custody-release'),
+    record: z.strictObject({
+      receiptId: z.string().min(1),
+      agentSessionId: z.string().min(1),
+      releasedAt: z.string().datetime(),
+    }),
+  }),
   z
     .object({
       kind: z.literal('plan-create'),
@@ -2448,6 +2456,7 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
 
 /** Full original rows only after the covering native FULL acknowledgement. */
 export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('receipt-custody-release'), value: z.null() }).strict(),
   z.object({ kind: z.literal('thread-login-remove'), value: z.null() }).strict(),
   z
     .object({ kind: z.literal('reference-login-observe'), value: VaultReferenceRecordSchema })
@@ -2513,6 +2522,7 @@ export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
 export type ControlVaultResult = z.infer<typeof ControlVaultResultSchema>;
 /** The original result selected by each closed stage. */
 export interface ControlVaultResultMap {
+  'receipt-custody-release': null;
   'thread-login-remove': null;
   'reference-login-observe': VaultReferenceRecord;
   'thread-login-activate': null;
@@ -2548,6 +2558,10 @@ type MainVaultClock<Record> = Record extends unknown
 
 /** Existing Main call inputs; their optional clock callbacks are evaluated before private-wire admission. */
 export interface ControlVaultMainInputMap {
+  'receipt-custody-release': Extract<
+    ControlVaultInput,
+    { kind: 'receipt-custody-release' }
+  >['record'];
   'thread-login-remove': Extract<ControlVaultInput, { kind: 'thread-login-remove' }>['record'];
   'reference-login-observe': Omit<
     Extract<ControlVaultInput, { kind: 'reference-login-observe' }>['record'],

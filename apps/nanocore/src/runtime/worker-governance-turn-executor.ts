@@ -1749,16 +1749,25 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         `aepsnap_${input.preparation.turn.id}_${prepared.agentSessionId}`,
       bindingRef: `attempt-binding:${input.attemptId}`,
     };
+    const finalizeInput = async (residentBindingRef?: string) => {
+      if (this.readNanoHostEnvironment)
+        await finalizeSchedulerExecutionAttemptInput(coreDb, {
+          ...preparationBinding,
+          bindingRef: residentBindingRef ?? preparationBinding.bindingRef,
+        });
+    };
     if (this.readNanoHostEnvironment) {
       await bindSchedulerExecutionAttemptSession(coreDb, preparationBinding);
-      await finalizeSchedulerExecutionAttemptInput(coreDb, preparationBinding);
     } else {
       await bindNanoHostAttemptPreparation(coreDb, {
         ...preparationBinding,
         sessionCompatibilityKey: prepared.sessionCompatibilityKey,
       });
     }
-    if (recycle) return recycle.workerStorageChoice;
+    if (recycle) {
+      await finalizeInput();
+      return recycle.workerStorageChoice;
+    }
     // Keep the captured revision; a revalidation must never rebase a caller or prepared choice.
     const workerStorageChoice = this.selectContinuationStorage(
       store,
@@ -1928,7 +1937,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       if (
         typeof disposition === 'object' &&
-        disposition.disposition === 'closed' &&
+        'storageRevisionAdvance' in disposition &&
         workerStorageChoice?.kind === 'selected'
       ) {
         const advance = disposition.storageRevisionAdvance;
@@ -1942,6 +1951,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             'Selected retirement revision contradicts its captured owner.',
             409
           );
+        await finalizeInput();
         return { ...workerStorageChoice, expectedRevision: advance.revision };
       }
       if (workerGovernanceContinuityDisposition(disposition) !== 'absent') {
@@ -1951,6 +1961,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
+      await finalizeInput();
       return workerStorageChoice;
     }
 
@@ -2037,6 +2048,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
+      await finalizeInput(
+        typeof disposition === 'object' && 'residentBindingRef' in disposition
+          ? disposition.residentBindingRef
+          : undefined
+      );
       return workerStorageChoice;
     }
 
@@ -2096,6 +2112,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     let committedWorkerStorageChoice = workerStorageChoice;
+    let residentBindingRef: string | undefined;
     if (workerGovernanceContinuityDisposition(inspected) !== 'absent') {
       const closed = await inspectBackendContinuity(
         current.id,
@@ -2111,7 +2128,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      if (typeof closed !== 'string') {
+      if (typeof closed !== 'string' && 'residentBindingRef' in closed) {
+        residentBindingRef = closed.residentBindingRef;
+      } else if (typeof closed !== 'string') {
         const choice = preparation.workerStorageChoice;
         const advance = closed.storageRevisionAdvance;
         if (
@@ -2179,6 +2198,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     checkPreparation();
+    await finalizeInput(residentBindingRef);
     if (preparation.harnessLoginSelection?.departure)
       return {
         kind: 'login-departure',

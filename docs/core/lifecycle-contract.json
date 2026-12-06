@@ -1670,9 +1670,9 @@
         },
         {
           "id": "S5-M6-REP",
-          "from": "Original writer and sole participant charged",
+          "from": "Original writer and frozen participant roster",
           "to": "Exact original cover committed",
-          "guard": "Complete ingress and Stop proof; atomically dispose original claim, clear attachment and retain member receipt. Only inspected bytes qualify for idle; otherwise quarantine. Exact replay precedes current G lookup.",
+          "guard": "Require the exact creator placement, closed ingress and original Stop. Bind the cover to the original membership revision and member set, including locally disposed contributors. Atomically dispose remaining claims, clear the attachment and retain one keyed disposed receipt per member. Read old singleton covers as recorded. Only inspected bytes qualify for idle; otherwise quarantine. Exact replay precedes current G lookup.",
           "owner": "Core Compute Manager",
           "path": "storage/core-journal-native.ts",
           "symbol": "applyWorkerRetirementCoverage",

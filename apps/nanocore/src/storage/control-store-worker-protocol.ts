@@ -1009,6 +1009,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
         | 'session-binding.open'
         | 'runtime.create'
         | 'sandbox.seal-stopped-ingress'
+        | 'sandbox.dispose-idle-members'
         | 'worker-retirement.cover'
         | 'harness.claim-idle-capture-drain';
     }
@@ -1019,6 +1020,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
     input.kind === 'session-binding.open' ||
     input.kind === 'runtime.create' ||
     input.kind === 'sandbox.seal-stopped-ingress' ||
+    input.kind === 'sandbox.dispose-idle-members' ||
     input.kind === 'worker-retirement.cover' ||
     input.kind === 'harness.claim-idle-capture-drain'
 );

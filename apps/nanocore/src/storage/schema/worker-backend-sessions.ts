@@ -93,7 +93,8 @@ export const workerBackendSessions = sqliteTable(
     uniqueIndex('worker_backend_sessions_package_idx').on(table.packageSnapshotId),
     uniqueIndex('worker_backend_sessions_staging_idx').on(table.stagingDirectoryRef),
     uniqueIndex('worker_backend_sessions_backend_session_idx').on(table.backendSessionId),
-    uniqueIndex('worker_backend_sessions_sandbox_binding_idx')
+    // Sequential attempts can refer to one physical Sandbox. Each attempt keeps its own identity.
+    index('worker_backend_sessions_sandbox_binding_idx')
       .on(table.sandboxBindingRef)
       .where(sql`${table.sandboxBindingRef} IS NOT NULL`),
     uniqueIndex('worker_backend_sessions_transient_provider_idx')

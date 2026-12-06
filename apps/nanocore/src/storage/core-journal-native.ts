@@ -81,6 +81,7 @@ import {
   workerCollectionLossStepId,
   writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
+import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type {
   EndedExecutionStep,
   ExecutionInvocationCarriage,
@@ -105,9 +106,11 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
+  claimIdleSandboxDrainRecords,
   expireNanoHostSealedInspectionSlot,
   readNanoHostReadyBindingCleanup,
   sealRc2SandboxHarnessIngress,
+  transitionNanoHostParticipantClaims,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -119,6 +122,7 @@ import {
   getWorkerBackendSessionByPackage,
   markWorkerBackendWorkspaceHandoffComplete,
   readNanoHostOriginalPlacement,
+  readNanoHostOriginalPlacementForSandbox,
   readNanoHostSubmissionPlacement,
   readNanoHostWorkerLease,
   readNanoHostWorkerRouteBinding,
@@ -5775,7 +5779,79 @@ interface WorkerRetirementCoverRequest {
   readonly expectedRevision: number;
 }
 
-/** Rereads the sole charged original and binding before a qualified Stop can be retained. */
+/** Reads the append-only participant roster for the physical creator's placement. */
+function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecord) {
+  const placement = original.originalPlacement;
+  if (placement?.attachment.kind !== 'attached') return null;
+  const attachment = placement.attachment;
+  const rows = db.sqlite
+    .prepare(`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
+      participant_id, original_launch_ref, original_placement_ref, attempt_id, role, thread_id,
+      turn_id, agent_session_id, work_slot_ref, agent_session_runtime_binding_id, harness_instance_id,
+      harness_sequence, volume_id, volume_generation, storage_ref, attachment_generation,
+      state, schema_version FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`)
+    .all(placement.incarnationId) as {
+    workspace_id: string;
+    db_generation: number;
+    sandbox_id: string;
+    sandbox_incarnation: string;
+    participant_id: string;
+    original_launch_ref: string;
+    original_placement_ref: string;
+    attempt_id: string;
+    role: string;
+    thread_id: string;
+    turn_id: string;
+    agent_session_id: string;
+    work_slot_ref: string;
+    storage_ref: string;
+    attachment_generation: number;
+    volume_id: string;
+    volume_generation: number;
+    schema_version: number;
+    state: 'claimed' | 'closing' | 'disposed';
+  }[];
+  const creator = rows.find((row) => row.attempt_id === original.attemptId);
+  if (
+    !creator ||
+    creator.agent_session_id !== original.agentSessionId ||
+    creator.thread_id !== original.threadId ||
+    creator.turn_id !== original.turnId ||
+    rows.some(
+      (row) =>
+        row.workspace_id !== original.workspaceId ||
+        row.db_generation !== placement.dbGeneration ||
+        row.sandbox_id !== placement.sandboxId ||
+        row.original_placement_ref !== `worker_backend_sessions:${original.attemptId}` ||
+        row.storage_ref !== attachment.storageRef ||
+        row.attachment_generation !== attachment.attachmentGeneration ||
+        row.volume_id !== attachment.volumeId ||
+        row.volume_generation !== attachment.volumeGeneration ||
+        row.role !== 'worker' ||
+        row.schema_version !== 1 ||
+        !isEntityId('sp', row.participant_id) ||
+        !/^[0-9a-f]{64}$/.test(row.original_launch_ref) ||
+        !['claimed', 'closing', 'disposed'].includes(row.state)
+    )
+  )
+    return null;
+  return {
+    rows,
+    claim: {
+      participantId: creator.participant_id,
+      originalLaunchRef: creator.original_launch_ref,
+      sandboxIncarnation: creator.sandbox_incarnation,
+      dbGeneration: creator.db_generation,
+    },
+    membership: {
+      // Participant rows are retained for the incarnation, so each admission advances this revision once.
+      membershipRevision: rows.length,
+      originalMemberSet: rows.map((row) => row.participant_id),
+    },
+  };
+}
+
+/** Rereads the physical creator's pin and frozen membership before retaining the exact Stop. */
 export function readOriginalWorkerRetirementPin(
   db: NativeDb,
   session: WorkerBackendSessionRecord,
@@ -5797,37 +5873,15 @@ export function readOriginalWorkerRetirementPin(
     !['attached', 'unknown'].includes(volume.state)
   )
     return null;
-  const rows = db.sqlite
-    .prepare(`SELECT participant_id AS participantId, original_launch_ref AS originalLaunchRef,
-    sandbox_incarnation AS sandboxIncarnation, db_generation AS dbGeneration FROM sandbox_participants original
-    WHERE workspace_id=? AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=? AND attempt_id=?
-    AND agent_session_id=? AND thread_id=? AND turn_id=? AND role='worker' AND original_placement_ref=?
-    AND storage_ref=? AND attachment_generation=? AND work_slot_ref=? AND state IN ('claimed','closing') AND schema_version=1
-    AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=original.sandbox_incarnation
-      AND peer.participant_id<>original.participant_id AND peer.state IN ('claimed','closing')) LIMIT 2`)
-    .all(
-      session.workspaceId,
-      placement.dbGeneration,
-      placement.sandboxId,
-      placement.incarnationId,
-      session.attemptId,
-      session.agentSessionId,
-      session.threadId,
-      session.turnId,
-      `worker_backend_sessions:${session.attemptId}`,
-      volume.storageRef,
-      volume.attachmentGeneration,
-      volume.currentWorkSlotRef
-    ) as NanoHostRetirementProof['claim'][];
-  const claim = rows[0];
-  if (
-    rows.length !== 1 ||
-    !claim ||
-    !isEntityId('sp', claim.participantId) ||
-    !/^[0-9a-f]{64}$/.test(claim.originalLaunchRef)
-  )
+  const roster = readRetirementMembers(db, session);
+  if (!roster || !roster.rows.some((row) => row.work_slot_ref === volume.currentWorkSlotRef))
     return null;
-  return { placementDigest: commandInputHash(placement), claim, expectedRevision: volume.revision };
+  return {
+    placementDigest: commandInputHash(placement),
+    claim: roster.claim,
+    membership: roster.membership,
+    expectedRevision: volume.revision,
+  };
 }
 
 /** The sole original Workspace owner supplies the closure snapshot, not a live current placement. */
@@ -5914,7 +5968,9 @@ export function readWorkerRetirementCoverRequest(
 }
 
 type StoredOriginal = WorkerRetirementCoverRequest & {
-  readonly memberDigest: string;
+  /** Old singleton readback uses its original digest. New covers bind each member key. */
+  readonly memberDigest?: string;
+  readonly memberDigests?: Readonly<Record<string, string>>;
   readonly disposition: 'idle' | 'detached-unknown';
   readonly releaseRevision: number;
 };
@@ -5953,7 +6009,7 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
   const rows = db.sqlite
     .prepare(`SELECT member_key AS memberKey, physical_key AS physicalKey,
     record_json AS recordJson, schema_version AS schemaVersion FROM worker_retirement_coverage
-    WHERE retirement_ref=? ORDER BY member_key LIMIT 3`)
+    WHERE retirement_ref=? ORDER BY member_key`)
     .all(retirementKey) as {
     memberKey: string;
     physicalKey: string;
@@ -5961,11 +6017,12 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
     schemaVersion: number;
   }[];
   if (rows.length === 0) return null;
-  const [original, member] = rows;
+  const { claim, membership } = request.proof;
+  const memberIds = membership?.originalMemberSet ?? [claim.participantId];
+  const [original, ...members] = rows;
   if (
-    rows.length !== 2 ||
+    members.length !== memberIds.length ||
     original?.memberKey !== 'original' ||
-    member?.memberKey !== `participant:${request.proof.claim.participantId}` ||
     rows.some((row) => row.physicalKey !== physicalKey)
   )
     throw new ControlProductPreconditionError();
@@ -5973,25 +6030,43 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
     original,
     () => JSON.parse(original.recordJson) as StoredOriginal
   );
-  const participant = readRetainedV1(
-    member,
-    () => JSON.parse(member.recordJson) as { readonly work_slot_ref: string }
-  );
-  const { disposition, releaseRevision, memberDigest, ...identity } = retained;
+  const { disposition, releaseRevision, memberDigest, memberDigests, ...identity } = retained;
   if (
     !isDeepStrictEqual(identity, request) ||
-    commandInputHash(participant) !== memberDigest ||
-    typeof participant.work_slot_ref !== 'string' ||
+    (membership
+      ? memberDigest !== undefined ||
+        !memberDigests ||
+        !isDeepStrictEqual(Object.keys(memberDigests).sort(), memberIds)
+      : memberDigests !== undefined) ||
     !['idle', 'detached-unknown'].includes(disposition) ||
     releaseRevision !== request.expectedRevision + 1
   )
     throw new ControlProductPreconditionError();
-  return {
-    retirementRef: request.retirementRef,
-    disposition,
-    releaseRevision,
-    workSlotRef: participant.work_slot_ref,
-  };
+  let workSlotRef: string | undefined;
+  for (const [index, member] of members.entries()) {
+    const id = memberIds[index];
+    const participant = readRetainedV1(
+      member,
+      () =>
+        JSON.parse(member.recordJson) as {
+          participant_id: string;
+          work_slot_ref: string;
+          disposition?: string;
+        }
+    );
+    if (
+      !id ||
+      member.memberKey !== `participant:${id}` ||
+      participant.participant_id !== id ||
+      typeof participant.work_slot_ref !== 'string' ||
+      commandInputHash(participant) !== (membership ? memberDigests?.[id] : memberDigest) ||
+      (membership && participant.disposition !== 'disposed')
+    )
+      throw new ControlProductPreconditionError();
+    if (id === claim.participantId) workSlotRef = participant.work_slot_ref;
+  }
+  if (!workSlotRef) throw new ControlProductPreconditionError();
+  return { retirementRef: request.retirementRef, disposition, releaseRevision, workSlotRef };
 }
 
 /** Joins the committed original receipt, with no lookup of the live Sandbox or the current Volume. */
@@ -6024,6 +6099,7 @@ export function readOriginalWorkerRetirementCover(
     disposition: _disposition,
     releaseRevision: _revision,
     memberDigest: _member,
+    memberDigests: _members,
     ...request
   } = stored;
   const cover = readWorkerRetirementCoverage(db, request);
@@ -6096,45 +6172,25 @@ function applyWorkerRetirementCoverage(
       storage.revision !== request.expectedRevision ||
       storage.attachmentGeneration !== writer.attachmentGeneration ||
       storage.currentSandboxBindingRef !== original.sandboxBindingRef ||
-      storage.currentThreadId !== original.threadId ||
-      storage.currentAgentSessionId !== original.agentSessionId ||
       storage.runtimeTargetId !== original.runtimeTargetId ||
       storage.deploymentId !== original.deploymentId ||
       !['attached', 'unknown'].includes(storage.state)
     )
       throw new ControlProductPreconditionError();
-    const member = db.sqlite
-      .prepare(`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
-      participant_id, original_launch_ref, original_placement_ref, attempt_id, role, thread_id,
-      turn_id, agent_session_id, work_slot_ref, agent_session_runtime_binding_id, harness_instance_id,
-      harness_sequence, volume_id, volume_generation, storage_ref, attachment_generation FROM sandbox_participants p
-      WHERE workspace_id=? AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=?
-      AND participant_id=? AND original_launch_ref=? AND original_placement_ref=? AND attempt_id=?
-      AND agent_session_id=? AND thread_id=? AND turn_id=? AND work_slot_ref=? AND role='worker'
-      AND storage_ref=? AND attachment_generation=? AND volume_id=? AND volume_generation=?
-      AND state='closing' AND schema_version=1
-      AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
-        AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`)
-      .get(
-        workspaceId,
-        proof.claim.dbGeneration,
-        placement.sandboxId,
-        placement.incarnationId,
-        proof.claim.participantId,
-        proof.claim.originalLaunchRef,
-        `worker_backend_sessions:${proof.attemptId}`,
-        proof.attemptId,
-        original.agentSessionId,
-        original.threadId,
-        original.turnId,
-        storage.currentWorkSlotRef,
-        storage.storageRef,
-        storage.attachmentGeneration,
-        placement.attachment.volumeId,
-        placement.attachment.volumeGeneration
-      );
+    const roster = readRetirementMembers(db, original);
     if (
-      !member ||
+      !roster ||
+      !isDeepStrictEqual(roster.claim, proof.claim) ||
+      (proof.membership
+        ? !isDeepStrictEqual(roster.membership, proof.membership)
+        : roster.rows.length !== 1 || roster.rows[0]?.state !== 'closing') ||
+      roster.rows.some((member) => member.state === 'claimed') ||
+      !roster.rows.some(
+        (member) =>
+          member.thread_id === storage.currentThreadId &&
+          member.agent_session_id === storage.currentAgentSessionId &&
+          member.work_slot_ref === storage.currentWorkSlotRef
+      ) ||
       db.sqlite
         .prepare(`SELECT 1 FROM harness_instance_records WHERE sandbox_runtime_id=?
       AND operation_state IN ('queued','dispatched','unknown') LIMIT 1`)
@@ -6173,6 +6229,14 @@ function applyWorkerRetirementCoverage(
         )
       ) &&
       bytes.targets.length === activeTargets.length;
+    transitionNanoHostParticipantClaims(
+      db,
+      placement.incarnationId,
+      roster.rows
+        .filter((member) => member.state === 'closing')
+        .map((member) => member.participant_id),
+      'dispose'
+    );
     if (idle) {
       releaseWorkerStorageAttachment(db, {
         cleanupProved: true,
@@ -6198,13 +6262,6 @@ function applyWorkerRetirementCoverage(
         );
       if (detached.changes !== 1) throw new ControlProductPreconditionError();
     }
-    if (
-      db.sqlite
-        .prepare(`UPDATE sandbox_participants SET state='disposed' WHERE participant_id=?
-      AND sandbox_incarnation=? AND state='closing'`)
-        .run(proof.claim.participantId, placement.incarnationId).changes !== 1
-    )
-      throw new ControlProductPreconditionError();
     db.sqlite
       .prepare(`DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id=?
       AND sandbox_binding_ref=? AND runtime_target_id=? AND origin_physical_epoch=?`)
@@ -6214,21 +6271,31 @@ function applyWorkerRetirementCoverage(
         original.runtimeTargetId,
         original.originPhysicalEpoch
       );
+    const members = roster.rows.map(({ state: _state, schema_version: _version, ...member }) =>
+      proof.membership ? { ...member, disposition: 'disposed' } : member
+    );
     const receipt: StoredOriginal = {
       ...request,
       disposition: idle ? 'idle' : 'detached-unknown',
       releaseRevision: storage.revision + 1,
-      memberDigest: commandInputHash(member),
+      ...(proof.membership
+        ? {
+            memberDigests: Object.fromEntries(
+              members.map((member) => [member.participant_id, commandInputHash(member)])
+            ),
+          }
+        : { memberDigest: commandInputHash(members[0]!) }),
     };
     const insert = db.sqlite.prepare(`INSERT INTO worker_retirement_coverage
       (retirement_ref, member_key, physical_key, record_json, schema_version) VALUES (?, ?, ?, ?, 1)`);
     insert.run(retirementKey, 'original', physicalKey, canonicalJsonText(receipt));
-    insert.run(
-      retirementKey,
-      `participant:${proof.claim.participantId}`,
-      physicalKey,
-      canonicalJsonText(member)
-    );
+    for (const member of members)
+      insert.run(
+        retirementKey,
+        `participant:${member.participant_id}`,
+        physicalKey,
+        canonicalJsonText(member)
+      );
     const readback = readWorkerRetirementCoverage(db, request);
     if (!readback) throw new ControlProductPreconditionError();
     return { kind: 'covered' as const, ...readback };
@@ -6405,6 +6472,19 @@ function sealStoppedSandboxIngress(
     ).some((peer) => peer.attemptId !== attempt.attemptId)
   )
     throw new ControlProductPreconditionError();
+  const frozen = recorded?.membership ? readRetirementMembers(owner, anchor) : null;
+  if (
+    recorded?.membership &&
+    (!frozen ||
+      !isDeepStrictEqual(frozen.membership, recorded.membership) ||
+      !isDeepStrictEqual(frozen.claim, recorded.claim))
+  )
+    throw new ControlProductPreconditionError();
+  if (
+    frozen &&
+    !claimIdleSandboxDrainRecords(owner, placement.incarnationId, input.timestamp, true)
+  )
+    throw new ControlProductPreconditionError();
   sealRc2SandboxHarnessIngress(owner, {
     incarnationId: placement.incarnationId,
     workspaceId: attempt.workspaceId,
@@ -6418,6 +6498,13 @@ function sealStoppedSandboxIngress(
     generation: attachmentGeneration,
     workSlotRef: binding.currentWorkSlotRef,
     ...(recorded ? { expectedClaim: recorded.claim } : {}),
+    ...(frozen
+      ? {
+          frozenClaimedIds: frozen.rows
+            .filter((member) => member.state === 'claimed')
+            .map((member) => member.participant_id),
+        }
+      : {}),
   });
   if (input.noSendInspection && recorded)
     expireNanoHostSealedInspectionSlot(
@@ -6428,17 +6515,107 @@ function sealStoppedSandboxIngress(
     );
 }
 
+/** Disposes the original idle incarnation's claims only after its exact Core Delete consumption. */
+function disposeIdleRetirementMembers(
+  core: CoreDb,
+  owner: NativeDb,
+  input: Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.dispose-idle-members' }>
+): void {
+  const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+  const anchor = getWorkerBackendSession(owner, input.attemptId);
+  if (
+    !anchor ||
+    attempt.phase !== 'closed' ||
+    attempt.bindingRef !== anchor.sandboxBindingRef ||
+    attempt.inputRef !== anchor.packageSnapshotId ||
+    attempt.agentSessionId !== anchor.agentSessionId ||
+    attempt.workspaceId !== anchor.workspaceId ||
+    attempt.threadId !== anchor.threadId ||
+    attempt.turnId !== anchor.turnId ||
+    !readConsumedIdleDelete(core, anchor)
+  )
+    throw new ControlProductPreconditionError();
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
+  const placement = readNanoHostOriginalPlacementForSandbox(owner, {
+    workspaceId: anchor.workspaceId,
+    runtimeTargetId: anchor.runtimeTargetId,
+    originPhysicalEpoch: anchor.originPhysicalEpoch,
+    incarnationId,
+  });
+  const creator = placement && getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
+  const storage =
+    creator &&
+    getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: creator.sandboxBindingRef });
+  const target = getNanoHostRuntimeTarget(owner, anchor.runtimeTargetId);
+  if (
+    !placement ||
+    !creator ||
+    !storage ||
+    storage.revision !== input.expectedRevision ||
+    placement.attachment.kind !== 'attached' ||
+    storage.storageRef !== placement.attachment.storageRef ||
+    storage.attachmentGeneration !== placement.attachment.attachmentGeneration ||
+    storage.workspaceId !== placement.workspaceId ||
+    storage.runtimeTargetId !== placement.targetId ||
+    storage.deploymentId !== placement.deploymentId ||
+    target?.physicalEpoch !== placement.originalEpoch ||
+    target?.identityId !== placement.hostId ||
+    readWorkspaceLifecycle(core.sqlite, anchor.workspaceId)?.generation !== placement.dbGeneration
+  )
+    throw new ControlProductPreconditionError();
+  const roster = readRetirementMembers(owner, creator);
+  if (!roster) {
+    if (
+      owner.sqlite
+        .prepare('SELECT 1 FROM sandbox_participants WHERE sandbox_incarnation=? LIMIT 1')
+        .get(incarnationId)
+    )
+      throw new ControlProductPreconditionError();
+    return;
+  }
+  if (
+    roster.rows.some(
+      (member) => requireSchedulerExecutionAttempt(core, member.attempt_id).phase !== 'closed'
+    )
+  )
+    throw new ControlProductPreconditionError();
+  transitionNanoHostParticipantClaims(
+    owner,
+    incarnationId,
+    roster.rows
+      .filter((member) => member.state === 'claimed')
+      .map((member) => member.participant_id),
+    'seal'
+  );
+  transitionNanoHostParticipantClaims(
+    owner,
+    incarnationId,
+    roster.rows
+      .filter((member) => member.state !== 'disposed')
+      .map((member) => member.participant_id),
+    'dispose'
+  );
+}
+
 /** Decides the original S5 join with the Native writer and its pinned read-only Core peer. */
 export function applyOriginalNanoHostRetirement(
   core: CoreDb,
   owner: NativeDb,
   input: Extract<
     ControlHarnessLifecycleInput,
-    { kind: 'worker-retirement.cover' | 'sandbox.seal-stopped-ingress' }
+    {
+      kind:
+        | 'worker-retirement.cover'
+        | 'sandbox.seal-stopped-ingress'
+        | 'sandbox.dispose-idle-members';
+    }
   >
 ): null {
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
+    case 'sandbox.dispose-idle-members':
+      owner.sqlite.transaction(() => disposeIdleRetirementMembers(core, owner, input))();
+      return null;
     case 'worker-retirement.cover': {
       const read = () =>
         readWorkerRetirementCoverRequest(

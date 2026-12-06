@@ -218,6 +218,8 @@ Files in declared source/output slots follow their synchronization owners. Gener
 
 When a backend cannot change mount paths, working directories, provider-visible process environment, or static filesystem policy after sandbox start, Core must choose a replacement sandbox rather than pretending the running sandbox changed.
 
+Live native egress update is post-rc2; a native policy change recycles the Sandbox.
+
 The sandbox summary may describe stable slot refs and access classes, but it must not expose raw host paths, backend mount handles, upload handles, temporary object-store keys, or provider credential material.
 
 ## Retained Working Volumes
