@@ -113,6 +113,26 @@ function sameBinding(finding, record) {
       JSON.stringify([...record.advisoryIds].sort())
   );
 }
+/**
+ * #850-class rows are engineer-accepted Debian bookworm C findings that are not known exploited.
+ * The class is the existing component purl plus class and exploitation fields. No new register field.
+ */
+function is850ClassAcceptance(record) {
+  const purl = record.component?.purl;
+  return (
+    record.status === 'accepted' &&
+    record.class === 'C' &&
+    record.knownExploited === false &&
+    typeof purl === 'string' &&
+    purl.startsWith('pkg:deb/debian/') &&
+    (purl.includes('distro=bookworm') || purl.includes('distro=debian-12'))
+  );
+}
+/** A #850-class acceptance ends when a fix is not proven absent or the finding is known exploited. */
+function acceptedAdmissionCurrent(record, finding) {
+  if (!is850ClassAcceptance(record)) return;
+  if (finding.fixAvailable !== false || finding.knownExploited === true) refuse();
+}
 /** Validate one of the three admitted K/C closure profiles at the explicit current clock. */
 function cleared(record, now) {
   const decision = record.decision;
@@ -190,6 +210,7 @@ export function assertReleaseFindingGate({ findings, register, now, onClear }) {
       ['K', 'C'].includes(previous?.class);
     if (!urgent) continue;
     if (!previous || !sameBinding(finding, previous)) refuse();
+    acceptedAdmissionCurrent(previous, finding);
     cleared(previous, now);
     onClear?.(previous);
     finding.advisoryIds.forEach((id) => {
