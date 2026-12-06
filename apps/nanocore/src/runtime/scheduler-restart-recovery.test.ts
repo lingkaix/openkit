@@ -40,7 +40,10 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { readCommandRequestRecordsFromSqlite } from '../storage/command-request-records.js';
+import {
+  readCommandRequestRecordsFromSqlite,
+  vaultEpochMayAuthorizeWriter,
+} from '../storage/command-request-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -187,7 +190,9 @@ import {
   renderPendingOutcomeItems,
 } from './pending-requests.js';
 import { listWorkspaceRuntimeEvidence } from './runtime-evidence.js';
+import { subscribeSchedulerCapacityWake } from './scheduler-capacity-wake.js';
 import { runSchedulerDispatchLoop } from './scheduler-dispatch-loop.js';
+import { startSchedulerDispatchRetryService } from './scheduler-dispatch-service.js';
 import {
   runSchedulerRecoveryMaintenance,
   runSchedulerRestartRecovery,
@@ -2953,7 +2958,8 @@ async function acknowledgeFixturePhysicalCleanup(
 function testClaimedRecovery(
   coreDb: Awaited<ReturnType<typeof createMigratedCoreDb>>,
   nanoHostSessionDispatch?: NanoHostSessionDispatch,
-  reconcileAcceptedFinalStatus?: Parameters<typeof testBootNanoHostRecovery>[1]
+  reconcileAcceptedFinalStatus?: Parameters<typeof testBootNanoHostRecovery>[1],
+  store?: FsStore
 ) {
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('The exact NanoHost opening is absent.');
@@ -2962,6 +2968,7 @@ function testClaimedRecovery(
     coreDb,
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     nanoHostSessionDispatch,
+    ...(store ? { store, readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot) } : {}),
     nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }),
   });
   const physical = vi.fn<BootNanoHostCleanupOwners['cleanupClaimedBackendSession']>(
@@ -3027,6 +3034,7 @@ function testClaimedRecovery(
     physical,
     commitOrphanAudit,
     retire,
+    runtime,
     input: {
       admittedNanoHostRecovery: { state: 'ready', value: recovery },
       firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
@@ -3036,7 +3044,32 @@ function testClaimedRecovery(
         throw new Error('The retired physical callback cannot dispatch.');
       }),
       now: () => '2026-07-05T00:01:00.000Z',
-      projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+      ...(store
+        ? {
+            store,
+            executionBackend: runtime.turnExecutor.executionBackend!,
+            releaseRecoveryScopes: runtime.releaseRecoveryScopes!,
+          }
+        : {}),
+      projectRecoveredTurn: async (subject) => {
+        if (!store) return { status: 'failed' as const };
+        const admission = requireSchedulerExecutionAttemptAdmissionContext(
+          coreDb,
+          subject.attemptId
+        );
+        const result = await terminalizeGovernedWorkerTurn({
+          agentSessionId: subject.agentSessionId,
+          completedAt: new Date().toISOString(),
+          errorCode: 'worker_governance_restart_recovery',
+          message: 'Worker interrupted during recovery.',
+          outcome: 'interrupted',
+          requestId: admission.requestId,
+          store,
+          turnId: subject.turnId,
+        });
+        if (result.status !== 'interrupted') throw new Error('Expected the interrupted original.');
+        return { status: result.status };
+      },
     } satisfies RecoveryFixtureInput,
   };
 }
@@ -6274,7 +6307,12 @@ describe('scheduler restart recovery', () => {
     }
   });
 
-  it.each(['ordinary', 'before release', 'after release before O18'] as const)(
+  it.each([
+    'ordinary',
+    'before release',
+    'after exact fence before cover',
+    'after release before O18',
+  ] as const)(
     'cleans the qualified same-Epoch result on the exact retained legacy lineage (%s) [S5-6-COVER-JOIN]',
     async (cut) => {
       const cleanups: Array<() => Promise<void>> = [];
@@ -6335,7 +6373,34 @@ describe('scheduler restart recovery', () => {
           },
           { timeout: 8000 }
         );
-        attempts.markSchedulerExecutionAttemptClosing(coreDb, {
+        const waiting =
+          cut === 'before release'
+            ? await (async () => {
+                for (const index of [1, 2]) {
+                  const thread = await live.store.createThread(
+                    originalAttempt.workspaceId,
+                    `FIFO waiting ${index}`
+                  );
+                  await live.startTask(
+                    `019af588-0000-7000-8000-00000000024${index}`,
+                    `FIFO witness ${index}`,
+                    originalAttempt.workspaceId,
+                    thread.id
+                  );
+                }
+                const queue = listQueuedSchedulerAdmissionEntries(coreDb);
+                expect(queue).toHaveLength(2);
+                // The in-process crash must not publish a live failure on behalf of the lost Core.
+                const terminal = vi
+                  .spyOn(live.store, 'completeTurn')
+                  .mockRejectedValue(new Error('Lost Core before terminal publication.'));
+                cleanups.push(async () => {
+                  terminal.mockRestore();
+                });
+                return queue;
+              })()
+            : undefined;
+        await m4FenceOwner.markSchedulerExecutionAttemptClosing(coreDb, {
           attemptId,
           cause: 'restart-native-recovery',
         });
@@ -6372,6 +6437,55 @@ describe('scheduler restart recovery', () => {
         await live.crashCore();
         cleanups.push(() => disposeTestStore(coreDb.dataRoot, coreDb));
         await openAdmittedTestNanoHost(coreDb);
+        const restart = async (db: typeof coreDb, observedAt: string) => {
+          expect(
+            readAdmittedTestNanoHost(db, (sqlite) =>
+              sqlite.prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets').all()
+            )
+          ).toEqual([{ targetId: initial.target.targetId }]);
+          const target = await transitionTestNativeRuntimeTarget(db, {
+            kind: 'restart',
+            observedAt,
+          }).catch((error: unknown) => {
+            const native = readAdmittedTestNanoHost(db, (sqlite) =>
+              sqlite
+                .prepare(`SELECT
+              ready, connection_generation AS generation, json_extract(vault_epoch_fence_json,'$.placement.generation') AS fenceGeneration,
+              json_extract(vault_epoch_fence_json,'$.receipt.disposition') AS disposition FROM nanohost_runtime_targets`)
+                .get()
+            );
+            const core = db.sqlite
+              .prepare(`SELECT json_extract(response_json,'$.intent.expectedGeneration') AS generation,
+              json_extract(response_json,'$.disposition') AS disposition FROM idempotency_requests
+              WHERE command_name='fence-vault-epoch'`)
+              .all();
+            throw new Error(`Restart fence state: ${JSON.stringify({ native, core })}`, {
+              cause: error,
+            });
+          });
+          expect(target).toMatchObject({ ready: false, physicalEpoch: null });
+        };
+        const reconnect = async (db: typeof coreDb, observedAt: string) => {
+          const { deploymentId, identityId, targetId, physicalEpoch, receiptStoreId } =
+            initial.target;
+          const coordinate = { deploymentId, identityId, targetId, observedAt };
+          const allocated = await transitionTestNativeRuntimeTarget(db, {
+            kind: 'allocate',
+            ...coordinate,
+          });
+          expect(allocated.connectionGeneration).toBeGreaterThan(occurrence.connectionGeneration);
+          await transitionTestNativeRuntimeTarget(db, {
+            kind: 'ready',
+            ...coordinate,
+            connectionGeneration: allocated.connectionGeneration,
+            physicalEpoch: physicalEpoch!,
+            receiptStoreId: receiptStoreId!,
+            predecessorFenced: true,
+            freshEmpty: true,
+            ready: true,
+          });
+        };
+        await restart(coreDb, at(1000));
         const effect = vi.fn<NanoHostSessionDispatch['effect']>(async () => {
           throw new Error('The original cleanup may have been sent before restart.');
         });
@@ -6382,21 +6496,26 @@ describe('scheduler restart recovery', () => {
             >().promise
         );
         let observedAt = at(1000);
-        const makeBoot = (db: typeof coreDb) =>
-          testClaimedRecovery(db, {
-            effect,
-            expectResultOnly,
-            async poll() {
-              return null;
+        const makeBoot = (db: typeof coreDb, store?: FsStore) =>
+          testClaimedRecovery(
+            db,
+            {
+              effect,
+              expectResultOnly,
+              async poll() {
+                return null;
+              },
+              async result() {},
+              async fileExportResult() {},
+              async workspaceCollectResult() {},
+              async imageBuildInput() {},
+              async route() {
+                throw new Error('Recovery does not use the Worker route.');
+              },
             },
-            async result() {},
-            async fileExportResult() {},
-            async workspaceCollectResult() {},
-            async imageBuildInput() {},
-            async route() {
-              throw new Error('Recovery does not use the Worker route.');
-            },
-          });
+            undefined,
+            store
+          );
         const boot = makeBoot(coreDb);
         const teardown = () =>
           listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
@@ -6430,6 +6549,7 @@ describe('scheduler restart recovery', () => {
           physicalCleanedAt: null,
         });
 
+        await reconnect(coreDb, at(1001));
         // Real Workspace source handles hold before physical cleanup; do not turn that hold into a send.
         await drainTestRecovery(coreDb, input);
         expect(boot.physical).not.toHaveBeenCalled();
@@ -6472,8 +6592,16 @@ describe('scheduler restart recovery', () => {
             restoreFault = vi
               .spyOn(boot.owner, 'harnessLifecycle')
               .mockImplementation(async (mutation) => {
+                if (
+                  cut === 'after exact fence before cover' &&
+                  mutation.kind === 'sandbox.seal-stopped-ingress'
+                )
+                  throw new Error('Controlled Core loss at the exact Stop cut.');
                 await write(mutation);
-                if (mutation.kind === 'worker-retirement.cover')
+                if (
+                  cut === 'after release before O18' &&
+                  mutation.kind === 'worker-retirement.cover'
+                )
                   throw new Error('Controlled Core loss at the exact Stop cut.');
               });
           }
@@ -6487,11 +6615,16 @@ describe('scheduler restart recovery', () => {
               getWorkerBackendSession({ sqlite }, attemptId)
             )
           ).toMatchObject({ state: 'cleanup-pending', physicalCleanedAt: null });
+          const coveredBeforeCrash = cut === 'after release before O18';
           expect(live.readStorageBindings()[0]).toMatchObject({
-            state: cut === 'before release' ? 'attached' : 'unknown',
-            currentSandboxBindingRef:
-              cut === 'before release' ? binding!.currentSandboxBindingRef : null,
+            state: coveredBeforeCrash ? 'unknown' : 'attached',
+            currentSandboxBindingRef: coveredBeforeCrash ? null : binding!.currentSandboxBindingRef,
           });
+          if (cut === 'after exact fence before cover') {
+            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).fenceRef).toBe(
+              commandInputHash({ ...reply, requestId: occurrence.deleteRequestId })
+            );
+          }
           await shutdownTestStoreWorker();
           recoveredDb = dbOwner.openCoreDb(coreDb.dataRoot);
           const reopened = recoveredDb;
@@ -6499,13 +6632,42 @@ describe('scheduler restart recovery', () => {
             if (reopened.sqlite.open) reopened.sqlite.close();
           });
           await openAdmittedTestNanoHost(recoveredDb);
-          recovered = makeBoot(recoveredDb);
+          await restart(recoveredDb, at(2001));
+          recovered = makeBoot(
+            recoveredDb,
+            waiting ? createTestStore({ dataRoot: recoveredDb.dataRoot }) : undefined
+          );
           await expect(
             recoverTestStartup(recoveredDb, { ...recovered.input, now: input.now })
           ).resolves.toMatchObject({ failedAttemptIds: [] });
+          await reconnect(recoveredDb, at(2002));
           expect(expectResultOnly).toHaveBeenCalledTimes(1);
         }
-        await drainTestRecovery(recoveredDb, { ...recovered.input, now: input.now });
+        const maintenance = () =>
+          drainTestRecovery(recoveredDb, { ...recovered.input, now: input.now });
+        let wakes = 0;
+        const unsubscribe = subscribeSchedulerCapacityWake(recoveredDb.dataRoot, () => {
+          wakes += 1;
+        });
+        cleanups.push(async () => {
+          unsubscribe();
+        });
+        const recoveryEntry = (entry: CoreSchedulerQueueEntry) =>
+          requireSchedulerAdmissionEntry(recoveredDb, entry.queueEntryId, {
+            workspaceId: entry.workspaceId,
+          });
+        if (waiting) expect(waiting.map(recoveryEntry)).toEqual(waiting);
+        await maintenance();
+        if (cut !== 'ordinary') {
+          expect(
+            readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, attemptId)
+            )
+          ).toMatchObject({ state: 'physical-cleaned', physicalCleanedAt: settledAt });
+          expect(wakes).toBe(0);
+          if (waiting) expect(waiting.map(recoveryEntry)).toEqual(waiting);
+          await maintenance();
+        }
         expect(recovered.physical).not.toHaveBeenCalled();
         expect(boot.physical).not.toHaveBeenCalled();
         expect(effect).not.toHaveBeenCalled();
@@ -6516,8 +6678,58 @@ describe('scheduler restart recovery', () => {
           )
         ).toMatchObject({ state: 'cleaned', physicalCleanedAt: settledAt });
         expect(attempts.requireSchedulerExecutionAttempt(recoveredDb, attemptId).phase).toBe(
-          'closing'
+          waiting ? 'closed' : 'closing'
         );
+        if (waiting) {
+          expect(wakes).toBe(1);
+          const stop = startSchedulerDispatchRetryService({
+            coreDb: recoveredDb,
+            store: recovered.input.store!,
+            turnExecutor: recovered.runtime.turnExecutor,
+            executionBackend: recovered.runtime.turnExecutor.executionBackend!,
+            intervalMs: 30_000,
+            setInterval: () => 0,
+            clearInterval: () => {},
+            runtimeConfigSnapshot: () =>
+              createInMemoryRuntimeConfigSnapshot({
+                dataRoot: recoveredDb.dataRoot,
+                agentManifests: [live.setup.manifest],
+                gatewayConfig: createTestGatewayConfig(),
+                providerRegistry: new ProviderRegistry([]),
+                workspaceConfigs: loadRuntimeConfig(recoveredDb.dataRoot).workspaceConfigs,
+                openKitConfig: {},
+              }),
+          });
+          cleanups.push(async () => {
+            stop.stop();
+          });
+          await vi.waitFor(
+            () => {
+              expect(recoveryEntry(waiting[0]!)).toMatchObject({ status: 'admitted' });
+            },
+            { timeout: 8000 }
+          );
+          expect(recoveryEntry(waiting[1]!)).toEqual(waiting[1]);
+        }
+        const scope = {
+          deploymentId: occurrence.deploymentId,
+          runtimeTargetId: occurrence.targetId,
+          physicalEpoch: occurrence.physicalEpoch,
+        };
+        expect(vaultEpochMayAuthorizeWriter(recoveredDb, { ...scope, generation: '2' })).toBe(
+          false
+        );
+        expect(vaultEpochMayAuthorizeWriter(recoveredDb, { ...scope, generation: '3' })).toBe(
+          false
+        );
+        expect(
+          recoveredDb.sqlite
+            .prepare(
+              `SELECT count(*) FROM idempotency_requests WHERE command_name='fence-vault-epoch'`
+            )
+            .pluck()
+            .get()
+        ).toBe(1);
         expect(teardown()).toEqual([
           expect.objectContaining({ outcome: 'succeeded', completedAt: settledAt }),
         ]);

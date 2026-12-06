@@ -10,8 +10,10 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import {
+  coversLaterNanoHostReadinessClose,
   epochPlacementOfIntent,
   matchesNanoHostEpochReceipt,
+  type NanoHostCoveredReadinessClose,
   type NanoHostEpochPlacement,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
@@ -89,8 +91,17 @@ function matchesEpochIntent(placement: NanoHostEpochPlacement, intent: NanoHostE
 function readRetainedTargetState(raw: string | null | undefined) {
   if (raw === null || raw === undefined) return null;
   const state = retainedTargetState.parse(JSON.parse(raw));
+  const original = state.intent ? epochPlacementOfIntent(state.intent) : null;
   if (
-    (state.intent && (!state.placement || !matchesEpochIntent(state.placement, state.intent))) ||
+    (state.intent &&
+      (!original ||
+        !state.placement ||
+        !matchesEpochIntent(original, state.intent) ||
+        (!isDeepStrictEqual(state.placement, original) &&
+          !(
+            coversLaterNanoHostReadinessClose(original, state.placement) &&
+            state.receipt?.disposition === 'applied'
+          )))) ||
     (state.receipt && (!state.intent || !matchesNanoHostEpochReceipt(state.intent, state.receipt)))
   )
     throw new RuntimeTargetRefusal('Retained NanoHost epoch fence conflicts.');
@@ -308,6 +319,7 @@ export function hasAcknowledgedNanoHostClosedPlacement(
   return (
     fence?.receipt?.disposition === 'applied' &&
     isDeepStrictEqual(fence.placement, placement) &&
+    isDeepStrictEqual(epochPlacementOfIntent(fence.receipt.intent), placement) &&
     isDeepStrictEqual(fence.lastTransition?.result, target)
   );
 }
@@ -319,7 +331,13 @@ export function verifyNanoHostStagedEpochInvalidation(
 ): boolean {
   const target = readTarget(sqlite, intent.target.runtimeTargetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!fence || fence.receipt || !isDeepStrictEqual(fence.intent, intent)) return false;
+  if (
+    !fence ||
+    fence.receipt ||
+    !isDeepStrictEqual(fence.intent, intent) ||
+    !matchesEpochIntent(fence.placement, intent)
+  )
+    return false;
   assertRetiringTarget(target, fence.placement);
   return true;
 }
@@ -428,8 +446,27 @@ export function readNanoHostEpochInvalidation(
   sqlite: Database.Database,
   requestId: string
 ): NanoHostEpochInvalidation | null {
-  const intent = readCurrentEpochFence(sqlite)?.intent;
-  return intent?.requestId === requestId ? intent : null;
+  const fence = readCurrentEpochFence(sqlite);
+  return fence?.intent &&
+    matchesEpochIntent(fence.placement, fence.intent) &&
+    fence.intent.requestId === requestId
+    ? fence.intent
+    : null;
+}
+
+/** Reads by the exact closed placement, not the historical receipt's generation. */
+export function readClosedNanoHostEpochCoverage(
+  sqlite: Database.Database,
+  placement: NanoHostEpochPlacement
+): NanoHostCoveredReadinessClose | null {
+  const fence = readEpochFence(readTarget(sqlite, placement.runtimeTargetId)?.epochFence);
+  const receipt = fence?.receipt;
+  return fence &&
+    receipt?.disposition === 'applied' &&
+    isDeepStrictEqual(fence.placement, placement) &&
+    coversLaterNanoHostReadinessClose(epochPlacementOfIntent(receipt.intent), placement)
+    ? { kind: 'covered-close', placement, receipt }
+    : null;
 }
 
 /** Recovers an unresolved retirement before or after the holder reservation. */
@@ -443,14 +480,44 @@ export function readPendingNanoHostEpochRetirement(
 /** Records the deciding receipt exactly once against the staged native generation. */
 export function settleNanoHostEpochInvalidation(
   sqlite: Database.Database,
-  input: NanoHostEpochReceipt
+  input: NanoHostEpochReceipt,
+  coveredPlacement?: NanoHostEpochPlacement
 ): void {
   assertControlProductWriter(sqlite);
   const receipt = epochReceipt.parse(input);
   const targetId = receipt.intent.target.runtimeTargetId;
   const target = readTarget(sqlite, targetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!target || !fence?.intent || !matchesNanoHostEpochReceipt(fence.intent, receipt))
+  if (coveredPlacement) {
+    const placement = epochPlacement.parse(coveredPlacement);
+    const original = epochPlacementOfIntent(receipt.intent);
+    if (
+      !target ||
+      !fence ||
+      !isDeepStrictEqual(fence.placement, placement) ||
+      receipt.disposition !== 'applied' ||
+      !coversLaterNanoHostReadinessClose(original, placement) ||
+      !matchesEpochIntent(original, receipt.intent) ||
+      !matchesNanoHostEpochReceipt(receipt.intent, receipt)
+    )
+      throw new RuntimeTargetRefusal('NanoHost covered close conflicts with its staged placement.');
+    if (fence.intent || fence.receipt) {
+      if (!isDeepStrictEqual(fence.receipt, receipt))
+        throw new RuntimeTargetRefusal(
+          'NanoHost covered close conflicts with its original receipt.'
+        );
+      return;
+    }
+    assertRetiringTarget(target, placement);
+    replaceTargetState(sqlite, target, { ...fence, intent: receipt.intent, receipt });
+    return;
+  }
+  if (
+    !target ||
+    !fence?.intent ||
+    !matchesEpochIntent(fence.placement, receipt.intent) ||
+    !matchesNanoHostEpochReceipt(fence.intent, receipt)
+  )
     throw new RuntimeTargetRefusal('NanoHost epoch fence receipt has no exact original intent.');
   if (fence.receipt) {
     if (!isDeepStrictEqual(fence.receipt, receipt))

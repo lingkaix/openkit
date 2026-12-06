@@ -33,6 +33,7 @@ import {
   insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readNanoHostEpochFenceRecord,
+  readNanoHostEpochRetirementHistory,
   recordControlCommandRequestRecordInDb,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
@@ -49,6 +50,7 @@ import {
 } from './control-store-products.js';
 import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
@@ -877,7 +879,11 @@ function settleVaultCredentialWriter(
 }
 
 /** A scoped epoch census includes reservations that have not written a delivery receipt yet. */
-function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
+function vaultEpochHolders(
+  db: CoreDb,
+  placement: VaultEpochPlacement,
+  fencedBy?: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>
+) {
   const rows = db.sqlite
     .prepare(`SELECT reference_id AS referenceId, credential_writer_json AS writer
     FROM vault_references WHERE credential_writer_json IS NOT NULL`)
@@ -900,7 +906,13 @@ function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
       writer.placement.physicalEpoch !== placement.physicalEpoch
     )
       continue;
-    if (writer.placement.generation !== placement.generation) {
+    if (fencedBy) {
+      if (
+        writer.state !== 'fenced' ||
+        writer.placement.generation !== fencedBy.intent.expectedGeneration
+      )
+        return null;
+    } else if (writer.placement.generation !== placement.generation) {
       if (writer.state !== 'fenced') return null;
       continue;
     }
@@ -917,7 +929,7 @@ export function reserveVaultEpochFenceInDb(
   placement: VaultEpochPlacement,
   completeHistory: boolean,
   verifyRetiringPlacement: (original: VaultEpochPlacement) => boolean
-): StorageDecision<NanoHostEpochInvalidation> {
+): StorageDecision<NanoHostEpochInvalidation> | NanoHostCoveredReadinessClose {
   assertControlProductWriter(db.sqlite);
   if (readDataRootLayoutMarker(db.dataRoot).deploymentId !== placement.deploymentId)
     return { state: 'conflict' };
@@ -925,17 +937,46 @@ export function reserveVaultEpochFenceInDb(
   const occurrence = vaultEpochFenceOccurrence(placement);
   const requestId = storageRequestId(occurrence);
   const existing = readNanoHostEpochFenceRecord(db, requestId);
-  if (existing.state === 'reserved') return { state: 'settled', receipt: existing.intent };
-  if (existing.state === 'settled') return { state: 'settled', receipt: existing.receipt.intent };
-  if (existing.state === 'unknown' || !completeHistory) return { state: 'unknown' };
   let holders: ReturnType<typeof vaultEpochHolders>;
   try {
+    const history = readNanoHostEpochRetirementHistory(db, placement);
+    if (history.state === 'unknown' || existing.state === 'unknown') return { state: 'unknown' };
+    if (existing.state === 'reserved' || existing.state === 'settled') {
+      if (!isDeepStrictEqual(existing, history)) return { state: 'unknown' };
+      const intent = existing.state === 'reserved' ? existing.intent : existing.receipt.intent;
+      return { state: 'settled', receipt: intent };
+    }
+    if (!completeHistory) return { state: 'unknown' };
+    if (history.state === 'settled' && history.receipt.disposition === 'applied') {
+      const receipt = history.receipt;
+      const original = Number(receipt.intent.expectedGeneration);
+      const closing = Number(placement.generation);
+      if (
+        receipt.intent.expectedGeneration === null ||
+        !/^[1-9][0-9]*$/.test(receipt.intent.expectedGeneration) ||
+        !/^[1-9][0-9]*$/.test(placement.generation) ||
+        !Number.isSafeInteger(original) ||
+        !Number.isSafeInteger(closing) ||
+        original >= closing
+      )
+        return { state: 'unknown' };
+      const covered = new Set(receipt.intent.target.holderReceiptIds);
+      if (
+        [...covered].some((id) => getVaultInjectionReceipt(db, id)?.revocationStatus === 'active')
+      )
+        return { state: 'unknown' };
+      const current = vaultEpochHolders(db, placement, receipt);
+      return current && current.every(({ holder }) => covered.has(holder))
+        ? { kind: 'covered-close', placement, receipt }
+        : { state: 'unknown' };
+    }
+    if (history.state !== 'absent' || !vaultEpochMayAuthorizeWriter(db, placement))
+      return { state: 'unknown' };
     holders = vaultEpochHolders(db, placement);
   } catch {
     return { state: 'unknown' };
   }
-  if (!holders || holders.length > 4096 || !vaultEpochMayAuthorizeWriter(db, placement))
-    return { state: 'unknown' };
+  if (!holders || holders.length > 4096) return { state: 'unknown' };
   const target = {
     runtimeTargetId: placement.runtimeTargetId,
     physicalEpoch: placement.physicalEpoch,

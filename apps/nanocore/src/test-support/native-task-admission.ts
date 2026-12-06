@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs, { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import { ActorRefSchema, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord as terminalEvent } from '@openkit/worker-protocol';
 import { expect, vi } from 'vitest';
@@ -1156,13 +1157,14 @@ export async function createS5LiveCoreFixture(
       requestId: string,
       input: string,
       workspaceId = DEMO_WORKSPACE_ID,
-      threadId = DEMO_THREAD_ID
+      threadId = DEMO_THREAD_ID,
+      workerStorageChoice?: WorkerEnvironmentStorageChoice
     ) {
       const response = await app.request(
         ...operationRequest(
           'task.start',
           { workspaceId, threadId },
-          { body: JSON.stringify({ requestId, input }) }
+          { body: JSON.stringify({ requestId, input, workerStorageChoice }) }
         )
       );
       if (response.status !== 202) {

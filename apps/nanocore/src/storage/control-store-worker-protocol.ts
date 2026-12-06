@@ -1049,7 +1049,11 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('begin-retirement'), input: nanoHostEpochPlacement }),
   z.strictObject({ kind: z.literal('stage-invalidation'), input: nanoHostEpochIntent }),
-  z.strictObject({ kind: z.literal('settle-invalidation'), input: nanoHostEpochReceipt }),
+  z.strictObject({
+    kind: z.literal('settle-invalidation'),
+    input: nanoHostEpochReceipt,
+    coveredPlacement: nanoHostEpochPlacement.optional(),
+  }),
   z.strictObject({
     kind: z.literal('harness-lifecycle'),
     input: ControlHarnessLifecycleInputSchema.nanoHostLocal,
@@ -1142,7 +1146,11 @@ export type NanoHostOwnerMutation =
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
   | { readonly kind: 'stage-invalidation'; readonly input: NanoHostEpochInvalidation }
-  | { readonly kind: 'settle-invalidation'; readonly input: NanoHostEpochReceipt }
+  | {
+      readonly kind: 'settle-invalidation';
+      readonly input: NanoHostEpochReceipt;
+      readonly coveredPlacement?: NanoHostEpochPlacement;
+    }
   | {
       readonly kind: 'harness-lifecycle';
       readonly input: z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>;

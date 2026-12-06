@@ -481,6 +481,25 @@ function matchesCleanupTarget(
   });
 }
 
+/** Retained exact Delete can be read on a later connection, never carried there. */
+function matchesCleanupResultTarget(
+  target: NanoHostCleanupTarget,
+  ready: NanoHostPhysicalReadiness,
+  operation: NanoHostEffectOperation,
+  result: Readonly<Record<string, unknown>>
+): boolean {
+  if (matchesCleanupTarget(target, ready)) return true;
+  return (
+    operation === 'sandbox.delete' &&
+    result.state === 'deleted' &&
+    result.proofKind === 'exact' &&
+    result.originPhysicalEpoch === target.physicalEpoch &&
+    result.observingPhysicalEpoch === target.physicalEpoch &&
+    ready.connectionGeneration > target.connectionGeneration &&
+    matchesCleanupTarget({ ...target, connectionGeneration: ready.connectionGeneration }, ready)
+  );
+}
+
 /** Compares the authenticated pin without depending on ancillary readiness fields. */
 function sameCleanupTarget(left: NanoHostCleanupTarget, right: NanoHostCleanupTarget): boolean {
   return (
@@ -2664,6 +2683,7 @@ function canDiscardCleanedDeleteResult(
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
     return (
       row.originPhysicalEpoch === result.originPhysicalEpoch &&
+      row.originPhysicalEpoch === readiness.physicalEpoch &&
       nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === result.incarnationId &&
       sandboxId === result.sandboxId &&
       createNanoHostEffectRequest(row, row.attemptId, 'sandbox.delete', {
@@ -2915,7 +2935,12 @@ async function settleNanoHostCorrelatedResult(
   }
   if (pending.cleanupTarget) {
     const readiness = readyPhysicalConnections.get(physicalConnection);
-    if (!readiness || !matchesCleanupTarget(pending.cleanupTarget, readiness))
+    if (
+      !readiness ||
+      !(pending.resultOnlyGroup
+        ? matchesCleanupResultTarget(pending.cleanupTarget, readiness, operation, resultBody)
+        : matchesCleanupTarget(pending.cleanupTarget, readiness))
+    )
       throw effectTransportError(
         409,
         'NanoHost cleanup result does not match its original target pin.'
@@ -3097,7 +3122,7 @@ async function settleNanoHostCorrelatedResult(
       const readiness = readyPhysicalConnections.get(physicalConnection);
       if (
         !readiness ||
-        !matchesCleanupTarget(adopter.cleanupTarget, readiness) ||
+        !matchesCleanupResultTarget(adopter.cleanupTarget, readiness, operation, resultBody) ||
         pendingEffects.get(effectOccurrenceKey(operation, pending.requestId)) !== pending
       )
         throw effectTransportError(

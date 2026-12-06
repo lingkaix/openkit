@@ -98,6 +98,7 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly authorize: () => boolean;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
+    readonly signal?: AbortSignal;
   }): Promise<WorkerEnvironmentStorageInspection>;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
@@ -250,6 +251,7 @@ export function createWorkerEnvironmentRuntimeEffects(
           },
           kind: 'storage.inspect',
           requestId: effectRequestId(input.commandRequestId, 'storage.inspect'),
+          ...(input.signal ? { signal: input.signal } : {}),
         })
       );
       if (result.storageRef !== input.binding.storageRef) {

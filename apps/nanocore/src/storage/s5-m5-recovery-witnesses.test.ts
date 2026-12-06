@@ -51,10 +51,15 @@ import {
   getWorkerBackendSession,
   listWorkerBackendSessions,
 } from '../runtime/worker-backend-sessions.js';
-import { beginWorkerTurnJournalStep } from '../runtime/worker-governance-turn-executor.js';
+import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
+import {
+  beginWorkerTurnJournalStep,
+  endWorkerTurnJournalStep,
+} from '../runtime/worker-governance-turn-executor.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from '../runtime/worker-recovery.js';
 import {
   activateWorkerStorageAttachment,
+  createWorkerStorageBinding,
   listWorkerStorageBindings,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
@@ -103,7 +108,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   readWorkerRetirementCoverRequest,
 } from './core-journal-native.js';
-import { openAdmittedWorkspaceReadDb } from './db.js';
+import { openAdmittedWorkspaceReadDb, openWorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { NanoHostWorkerRetirementCoveredSchema } from './nanohost-recovery-codecs.js';
 import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
@@ -282,24 +287,75 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
       'S5-O18-CLEANED / S5-7-NO-FINAL-EXIT / S5-FIFO-WAKE',
     ],
     ['M6 P4 native quarantine', 'S5-M6-REP'],
+    ['M6 cover with unknown original collection', 'S5-7-NO-FINAL-EXIT'],
+    ['M6 selected Volume P4 ordinary release', 'S5-ORDINARY-RELEASE / S5-FIFO-WAKE'],
+    ['M6 selected Volume G+1 ordinary release', 'S5-ORDINARY-RELEASE / S5-FIFO-WAKE'],
   ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s) [%s]',
     async (cut) => {
       const sameEpoch = cut === 'same Epoch';
       const m6Cover = cut.startsWith('M6 ');
-      const ordinaryRelease = cut === 'M6 cover ordinary release without collected output';
+      const unknownCollect = cut === 'M6 cover with unknown original collection';
+      const selectedQuarantine = cut === 'M6 selected Volume P4 ordinary release';
+      const selectedSuccessor = cut === 'M6 selected Volume G+1 ordinary release';
+      const ordinaryRelease =
+        cut === 'M6 cover ordinary release without collected output' ||
+        unknownCollect ||
+        selectedQuarantine ||
+        selectedSuccessor;
       const cleanups: Array<() => Promise<void>> = [];
       const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
       let pass: Promise<void> | undefined;
       let cutFence: { mockRestore(): void } | undefined;
       try {
         const live = await createS5LiveCoreFixture(register, 'holds89-a-transient');
+        const choice =
+          selectedQuarantine || selectedSuccessor
+            ? mutateAdmittedTestNanoHost(live.coreDb, (sqlite) => {
+                // Seed just an idle association under M6. The original task must still
+                // select it through public admission and do its own Create at G.
+                const target = getNanoHostRuntimeTarget({ sqlite }, 'target_local')!;
+                const volume = createWorkerStorageBinding(
+                  { sqlite },
+                  {
+                    workspaceId: DEMO_WORKSPACE_ID,
+                    deploymentId: target.deploymentId,
+                    runtimeTargetId: target.targetId,
+                    layout: {
+                      family: 'openkit-worker',
+                      version: '1',
+                      gid: 1000,
+                      uid: 1000,
+                      platform: { architecture: 'amd64', os: 'linux' },
+                      workingDirectory: '/tmp/openkit-bootstrap',
+                      targets: ['/openkit/threads', '/sandbox', '/workspace'].map((target) => ({
+                        target,
+                      })),
+                    },
+                  }
+                );
+                return {
+                  kind: 'selected' as const,
+                  storageRef: volume.storageRef,
+                  expectedRevision: volume.revision,
+                  purpose: 'work' as const,
+                };
+              })
+            : undefined;
         const turnId = await live.startTask(
           REQ('199'),
-          'Retain the unclaimed original on cold Boot'
+          'Retain the unclaimed original on cold Boot',
+          DEMO_WORKSPACE_ID,
+          DEMO_THREAD_ID,
+          choice
         );
         await live.native.executionFor(turnId).launched.promise;
         const attempt = live.readOpenAttempts()[0]!;
+        if (choice)
+          expect(
+            requireSchedulerExecutionAttemptAdmissionContext(live.coreDb, attempt.attemptId)
+              .workerStorageChoice
+          ).toMatchObject(choice);
         const origin = readAdmittedTestNanoHost(
           live.coreDb,
           (db) => getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')!.physicalEpoch!
@@ -411,6 +467,26 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             { timeout: 8000 }
           );
         }
+        const unknownCollection = unknownCollect
+          ? await (async () => {
+              const scope = { dataRoot: live.dataRoot, workspaceId: attempt.workspaceId };
+              const journal = await beginWorkerTurnJournalStep(
+                live.store,
+                scope,
+                attempt.turnId,
+                'collect',
+                {
+                  operation: 'worker.collect.capture',
+                  requestId: attempt.turnId,
+                  sequence: null,
+                  bindingRef: attempt.bindingRef,
+                },
+                { attemptId: attempt.attemptId, operationId: null, deadline: null }
+              );
+              await endWorkerTurnJournalStep(live.store, scope, journal, 'failed');
+              return journal;
+            })()
+          : undefined;
         const fifo = ordinaryRelease
           ? await (async () => {
               const thread = await live.store.createThread(
@@ -927,9 +1003,9 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             throw new Error('Lost original M6 acknowledgement after commit.');
           });
           // This is the M6 owner test: the admitted inspection result is supplied independently of Stop.
-          await expect(native.harnessLifecycle({ ...input, storageInspection })).rejects.toThrow(
-            'Lost original M6 acknowledgement after commit.'
-          );
+          await expect(
+            native.harnessLifecycle(selectedQuarantine ? input : { ...input, storageInspection })
+          ).rejects.toThrow('Lost original M6 acknowledgement after commit.');
           cutFence?.mockRestore();
           cutFence = undefined;
           await cold.crashCore();
@@ -939,7 +1015,10 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
               readWorkerRetirementCoverage({ sqlite }, request!)
             );
-          expect(coverage()).toEqual(expectCover());
+          expect(coverage()).toEqual({
+            ...expectCover(),
+            disposition: selectedQuarantine ? 'detached-unknown' : 'idle',
+          });
           expect(
             readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
               sqlite
@@ -951,13 +1030,54 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           ).toEqual({ state: 'disposed', hasRuntime: 0 });
           const [idle] = reopened.readStorageBindings();
           expect(idle).toMatchObject({
-            state: 'idle',
+            state: selectedQuarantine ? 'unknown' : 'idle',
             currentSandboxBindingRef: null,
             revision: expectCover().releaseRevision,
           });
           await reopenedNative.harnessLifecycle(input);
           expect(reopened.readStorageBindings()[0]).toEqual(idle);
+          const advanceVolume = () => {
+            // Advance only the Native storage fixture via its real reservation and activation CAS.
+            // This is not a successor scheduler admission witness.
+            mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
+              const reserved = reserveWorkerStorageAttachment(
+                { sqlite },
+                {
+                  agentSessionId: binding!.currentAgentSessionId!,
+                  layout: idle!.layout,
+                  expectedRevision: idle!.revision,
+                  purpose: 'work',
+                  responsibleUserId: idle!.contributors[0]!.responsibleUserId,
+                  storageRef: idle!.storageRef,
+                  workspaceId: idle!.workspaceId,
+                  threadId: binding!.currentThreadId!,
+                  runtimeTargetId: idle!.runtimeTargetId,
+                  authorizeContributor: () => true,
+                }
+              );
+              activateWorkerStorageAttachment(
+                { sqlite },
+                {
+                  expectedRevision: reserved.revision,
+                  attachmentGeneration: reserved.attachmentGeneration,
+                  storageRef: reserved.storageRef,
+                  sandboxBindingRef: 's5-r2-successor',
+                  targets: reserved.targets
+                    .filter((target) => target.active)
+                    .map((target) => ({ ...target, initialized: true })),
+                }
+              );
+            });
+            const [successor] = reopened.readStorageBindings();
+            expect(successor).toMatchObject({
+              state: 'attached',
+              attachmentGeneration: binding!.attachmentGeneration + 1,
+              currentSandboxBindingRef: 's5-r2-successor',
+            });
+            return successor;
+          };
           if (ordinaryRelease) {
+            const expectedVolume = selectedSuccessor ? advanceVolume() : idle;
             const noSend = vi.spyOn(reopened.dispatch, 'effect');
             let wakes = 0;
             const unsubscribe = subscribeSchedulerCapacityWake(reopened.coreDb.dataRoot, () => {
@@ -979,17 +1099,14 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
                     attempt.workspaceId
                   );
                   try {
-                    const refusal = (fence: string) =>
+                    const refusal = (fence: string, code = 'owner-recovery-required') =>
                       expect(
                         getControlStoreWorkerClient().resolveCoveredWorkerCollectionLoss(
                           view,
                           current,
                           fence
                         )
-                      ).rejects.toMatchObject({
-                        code: 'owner-recovery-required',
-                        commit: 'not-committed',
-                      });
+                      ).rejects.toMatchObject({ code, commit: 'not-committed' });
                     const assertExcluded = () => {
                       expect(reopened.readAttempt(attemptId)).toMatchObject({
                         phase: 'closing',
@@ -1012,6 +1129,44 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
                     };
                     expect(reopened.readBackendSession(attemptId)?.state).toBe('cleaned');
                     expect(reopened.store.getTurnById(attempt.turnId).status).toBe('interrupted');
+                    if (unknownCollection) {
+                      // M6 already holds on pre-cover unknown sends. Independently exercise the loss
+                      // reader with a contradictory retained collect row at the ordinary-release cut.
+                      const db = openWorkspaceDb(live.dataRoot, attempt.workspaceId);
+                      try {
+                        db.sqlite.transaction(() => {
+                          const trigger = db.sqlite
+                            .prepare(`SELECT sql FROM sqlite_schema WHERE type='trigger'
+                            AND name='control_execution_steps_settle_once'`)
+                            .pluck()
+                            .get();
+                          if (typeof trigger !== 'string')
+                            throw new Error('Fixture requires the original write-once trigger.');
+                          db.sqlite.exec('DROP TRIGGER control_execution_steps_settle_once');
+                          expect(
+                            db.sqlite
+                              .prepare(`UPDATE control_execution_steps SET state='unknown'
+                            WHERE execution_id=? AND step_id=? AND state='failed'`)
+                              .run(
+                                request.retirementRef.execution.executionId,
+                                unknownCollection.stepId
+                              ).changes
+                          ).toBe(1);
+                          db.sqlite.exec(trigger);
+                        })();
+                      } finally {
+                        db.sqlite.close();
+                      }
+                      const ref = {
+                        execution: request.retirementRef.execution,
+                        stepId: unknownCollection.stepId,
+                      };
+                      expect(readExecutionJournalInvocation(view, ref).state).toBe('unknown');
+                      await refusal(fenceRef, 'precondition');
+                      expect(readExecutionJournalInvocation(view, ref).state).toBe('unknown');
+                      assertExcluded();
+                      return;
+                    }
                     await refusal(commandInputHash({ differentFence: fenceRef }));
                     assertExcluded();
                     const nativeState = (before: string, after: string) =>
@@ -1089,6 +1244,13 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             expect(wakes).toBe(0);
             expect(noSend).not.toHaveBeenCalled();
             await maintenance();
+            if (unknownCollect) {
+              expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
+              expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('cleaned');
+              expect(queue()).toEqual(fifo);
+              expect(wakes).toBe(0);
+              return;
+            }
             expect(reopened.readAttempt(attempt.attemptId)).toMatchObject({
               phase: 'closed',
               fenceRef: receipt!.receiptDigest,
@@ -1133,6 +1295,10 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
               view.sqlite.close();
             }
             expect(reopened.store.getTurnById(attempt.turnId).status).toBe('interrupted');
+            if (choice)
+              expect(
+                reopened.readStorageBindings().find((row) => row.storageRef === binding!.storageRef)
+              ).toEqual(expectedVolume);
             expect(wakes).toBe(1);
             await vi.waitFor(() => {
               expect(queue()[0]).toMatchObject({
@@ -1143,43 +1309,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             expect(queue()[1]).toEqual(fifo![1]);
             return;
           }
-          // Advance only the Native storage fixture via its real reservation and activation CAS.
-          // This is not a successor scheduler admission witness.
-          mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
-            const reserved = reserveWorkerStorageAttachment(
-              { sqlite },
-              {
-                agentSessionId: binding!.currentAgentSessionId!,
-                layout: idle!.layout,
-                expectedRevision: idle!.revision,
-                purpose: 'work',
-                responsibleUserId: idle!.contributors[0]!.responsibleUserId,
-                storageRef: idle!.storageRef,
-                workspaceId: idle!.workspaceId,
-                threadId: binding!.currentThreadId!,
-                runtimeTargetId: idle!.runtimeTargetId,
-                authorizeContributor: () => true,
-              }
-            );
-            activateWorkerStorageAttachment(
-              { sqlite },
-              {
-                expectedRevision: reserved.revision,
-                attachmentGeneration: reserved.attachmentGeneration,
-                storageRef: reserved.storageRef,
-                sandboxBindingRef: 's5-r2-successor',
-                targets: reserved.targets
-                  .filter((target) => target.active)
-                  .map((target) => ({ ...target, initialized: true })),
-              }
-            );
-          });
-          const [successor] = reopened.readStorageBindings();
-          expect(successor).toMatchObject({
-            state: 'attached',
-            attachmentGeneration: binding!.attachmentGeneration + 1,
-            currentSandboxBindingRef: 's5-r2-successor',
-          });
+          const successor = advanceVolume();
           await reopenedNative.harnessLifecycle(input);
           await expect(
             reopenedNative.harnessLifecycle({ ...input, expectedRevision: successor!.revision })
@@ -1846,11 +1976,31 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
       await live.native.executionFor(turnId).launched.promise;
       const attempt = live.readOpenAttempts()[0]!;
       const backend = live.readBackendSessions()[0]!;
-      expect(typeof hasWorkerCheckpointNeverSubmittedProof).toBe('function');
-      // A contacted original (non-null operationId, active launching backend) is NEVER an HP16
-      // local retirement candidate; it belongs to S5 closeout/recovery.
       expect(attempt.operationId).not.toBeNull();
       expect(backend.state).not.toBe('cleaned');
+      const workspace = openAdmittedWorkspaceReadDb(live.dataRoot, attempt.workspaceId);
+      try {
+        const checkpoint = getWorkerCheckpoint(
+          workspace,
+          attempt.workspaceId,
+          attempt.threadId,
+          turnId
+        );
+        expect(checkpoint).not.toBeNull();
+        // Pass the HP16 input shape so this decides the retained attempt, not the loop stage.
+        expect(
+          hasWorkerCheckpointNeverSubmittedProof(live.coreDb, live.store, workspace, {
+            ...checkpoint!,
+            goalId: null,
+            taskId: null,
+            iteration: 0,
+            stage: 'running_worker',
+            stopReason: null,
+          })
+        ).toBe(false);
+      } finally {
+        workspace.sqlite.close();
+      }
     } finally {
       for (const fn of cleanups.reverse()) await fn();
     }

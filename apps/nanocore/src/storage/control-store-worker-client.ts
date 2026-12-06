@@ -126,8 +126,8 @@ import type {
   AdmittedNanoHostHarnessTurnLifecycle,
   WriteNanoHostIdleSandboxLifecycle,
 } from '../runtime/nanohost-harness.js';
-import {
-  type hasQueuedNanoHostHarnessOperation,
+import type {
+  hasQueuedNanoHostHarnessOperation,
   isRc2SandboxIngressSealed,
 } from '../runtime/nanohost-harness-records.js';
 import {
@@ -367,6 +367,7 @@ import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidat
 import type {
   inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
@@ -750,6 +751,8 @@ interface NanoHostOwnerReaders {
   readonly listNanoHostTransportTokenRecords: typeof listNanoHostTransportTokenRecords;
   readonly prepareNanoHostRuntimeTargetTransition: typeof prepareNanoHostRuntimeTargetTransition;
   readonly readNanoHostEpochInvalidation: typeof readNanoHostEpochInvalidation;
+  readonly readClosedNanoHostEpochCoverage?: typeof readClosedNanoHostEpochCoverage;
+  readonly isRc2SandboxIngressSealed?: typeof isRc2SandboxIngressSealed;
   readonly inspectNanoHostRuntimeTargetTransition: typeof inspectNanoHostRuntimeTargetTransition;
   readonly getWorkerBackendSession: typeof getWorkerBackendSession;
   readonly hasQueuedNanoHostHarnessOperation?: typeof hasQueuedNanoHostHarnessOperation;
@@ -4784,6 +4787,23 @@ class ControlStoreWorkerClient {
           result(async () => {
             await write({ kind: 'settle-invalidation', input }, undefined, owedClose);
           }),
+        settleCoveredRetirement: ({ placement, receipt }) =>
+          result(async () => {
+            await write(
+              { kind: 'settle-invalidation', input: receipt, coveredPlacement: placement },
+              undefined,
+              owedClose
+            );
+          }),
+        ...(readers.readClosedNanoHostEpochCoverage
+          ? {
+              readCoveredRetirement: async (placement: NanoHostEpochPlacement) =>
+                readForTransition(
+                  (handle) => readers.readClosedNanoHostEpochCoverage!(handle, placement),
+                  owedClose
+                ),
+            }
+          : {}),
         readEpochInvalidation: async (requestId) =>
           readForTransition(
             (handle) => readers.readNanoHostEpochInvalidation(handle, requestId),
@@ -4942,8 +4962,12 @@ class ControlStoreWorkerClient {
           administerTransport,
           readWorkerCompletion,
           readRuntimeTarget,
-          readIngressSealed: (incarnationId) =>
-            read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId)),
+          readIngressSealed: (incarnationId) => {
+            const inspect = readers.isRc2SandboxIngressSealed;
+            return inspect
+              ? read((sqlite) => inspect({ sqlite }, incarnationId))
+              : { state: 'unavailable', owner, reason: 'recovery-required' };
+          },
           firstSubmission,
           harnessTurnLifecycle,
           releaseRefusal,
@@ -5393,9 +5417,11 @@ class ControlStoreWorkerClient {
           ownerIdentity: identity,
         });
         if (result.state !== 'ready') return result;
-        if (result.value.kind !== 'reserve' || result.value.value.state !== 'settled')
-          return unavailable;
-        return { state: 'ready', value: result.value.value.receipt };
+        if (result.value.kind !== 'reserve') return unavailable;
+        const decision = result.value.value;
+        if ('kind' in decision) return { state: 'ready', value: decision };
+        if (decision.state !== 'settled') return unavailable;
+        return { state: 'ready', value: decision.receipt };
       },
       fenceNanoHostEpoch: async (intent) => {
         const identity = readOwnerIdentity();

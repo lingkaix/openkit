@@ -241,6 +241,10 @@ describe('native no-Turn epoch fence', () => {
     ['paused-no-fence', 'rejects a paused allocation when its original absent fence changes'],
     ['core-ack-loss', 'keeps the intervening successor ready after the original Core ACK is lost'],
     ['native-ack-loss', 'returns the exact committed allocation after the native ACK is lost'],
+    [
+      'covered-close-ack-loss',
+      'S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost',
+    ],
   ])('%s: %s', async (scenario) => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-nanohost-epoch-fence-'));
     const databasePath = join(root, 'state.sqlite');
@@ -272,7 +276,7 @@ describe('native no-Turn epoch fence', () => {
           const {
             applyNanoHostRuntimeTargetMutation, beginNanoHostEpochRetirement, readNanoHostEpochInvalidation,
             inspectNanoHostRuntimeTargetTransition, prepareNanoHostRuntimeTargetTransition,
-            readPendingNanoHostEpochRetirement,
+            readPendingNanoHostEpochRetirement, readClosedNanoHostEpochCoverage,
             settleNanoHostEpochInvalidation, stageNanoHostEpochInvalidation,
             verifyNanoHostRetiringPlacement, verifyNanoHostStagedEpochInvalidation,
           } = await import(workerData.fenceModule);
@@ -505,6 +509,56 @@ describe('native no-Turn epoch fence', () => {
             assert.deepEqual(row(), before);
           };
           try {
+            if (scenario === 'covered-close-ack-loss') {
+              // Start with an exact, already-applied old fence, and authenticate readiness at h.
+              const allocate = capture(allocation);
+              begin(); stage(); settle(receipt);
+              assert.equal(mutate(allocate).value.connectionGeneration, 9);
+              const sameReady = generation => ({ ...makeReady(generation), physicalEpoch: placement.physicalEpoch });
+              assert.equal(mutate(capture(sameReady(9))).value.ready, true);
+              const restart = capture({ kind: 'restart', observedAt: allocation.observedAt });
+              const closing = { ...placement, generation: '9' };
+              assert.deepEqual(restart.retirement, closing);
+              const close = { kind: 'covered-close', placement: closing, receipt };
+              let loseAck = true;
+              const admitted = {
+                ...store,
+                readCoveredRetirement: async value => ready(observe(reader => readClosedNanoHostEpochCoverage(reader, value))),
+                settleCoveredRetirement: async value => {
+                  write(() => settleNanoHostEpochInvalidation(db, value.receipt, value.placement));
+                  if (loseAck) { loseAck = false; throw new Error('Covered Native acknowledgement lost'); }
+                  return ready();
+                },
+              };
+              const readKeys = [];
+              const core = {
+                reserveHolderIntent: async value => {
+                  reservations++;
+                  assert.deepEqual(value, closing);
+                  assert.equal(observe(reader => verifyNanoHostRetiringPlacement(reader, closing)), true);
+                  assert.throws(() => settle(receipt), /no exact original intent/);
+                  return ready(close);
+                },
+                inspectNanoHostEpochFence: async value => {
+                  readKeys.push(value.requestId);
+                  assert.deepEqual(value, intent);
+                  return ready({ state: 'settled', receipt });
+                },
+                fenceNanoHostEpoch: () => { throw new Error('Covered close must not post a fence'); },
+              };
+              const run = original => transitionNanoHostRuntimeTarget(admitted, core, original);
+              await assert.rejects(run(restart), /Covered Native acknowledgement lost/);
+              reopen();
+              assert.equal(row().ready, 0);
+              assert.deepEqual(observe(reader => readClosedNanoHostEpochCoverage(reader, closing)), close);
+              assert.throws(() => capture(sameReady(9)), /RuntimeTarget generation cannot become ready/);
+              assert.equal((await run(capture(restart.input))).value.ready, false);
+              assert.equal((await run(capture(allocation))).value.connectionGeneration, 10);
+              assert.equal((await run(capture(sameReady(10)))).value.ready, true);
+              assert.equal(reservations, 1);
+              assert.deepEqual(readKeys, [intent.requestId, intent.requestId, intent.requestId, intent.requestId]);
+              return;
+            }
             if (scenario !== 'sequential') {
               await exerciseRace();
               return;

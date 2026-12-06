@@ -1,7 +1,7 @@
 ---
 status: Accepted
 date: "2026-12-06"
-decider: SUPERVISOR, under the S5-5, S5-6 and S5-7 rulings
+decider: SUPERVISOR, under the S5-5, S5-6, S5-7 and S5-EPOCH-G1 rulings
 ---
 
 # S5 Original Turn Closeout
@@ -11,6 +11,9 @@ decider: SUPERVISOR, under the S5-5, S5-6 and S5-7 rulings
 - **S5-5-ROW-D:** At capacity one, active-original teardown uses whole Stop. The two historical local-close-before-Delete cuts remain declared #1053 skips; the whole-Stop failure witness preserves the original accepted final and exclusions. An already closed idle resident is a different cut.
 - **S5-6-COVER-JOIN:** Only the original Native recovery writer publishes O18 `physical-cleaned`. Covered cleanup joins `worker-retirement-covered` to the exact original O35 release, M4 fence and immutable M6 original/member receipt. A retained Delete on the existing occurrence arm has proof kind `cleanup-occurrence`; Workspace cleanup ACK is separate. Neither proof is a release or wake.
 - **S5-7-NO-FINAL-EXIT:** After exact O18 `cleaned`, cover, original fence and input consumption, the existing Workspace Worker closeout writer can account for missing collection from the no-final interrupted Turn. The typed result is loss, not successful output. Keep genuine proofs. The existing ordinary scope-release ACK, not the earlier close transition, requests a FIFO pass.
+
+- **S5-FIX-R1:** Resume a saved exact Stop after Boot readiness; a later connection on the same Epoch can return that exact result but cannot carry its command. Use the immutable original Volume cover for scope release, including quarantine and later live generations. A retained failed, cancelled or unknown collection is not missing and must not be replaced by a loss step.
+- **S5-EPOCH-G1:** An already-applied physical-Epoch Vault fence can close a later staged readiness generation. Require a single unambiguous history and that all surviving holders are covered and fenced. Keep the old receipt and permanent writer block; the Native close creates neither a new Vault receipt nor any later authorization.
 
 ## Reason
 

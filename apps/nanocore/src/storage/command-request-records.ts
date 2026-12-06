@@ -346,6 +346,44 @@ export function readAppliedNanoHostPhysicalEpochFence(
   return null;
 }
 
+/** Finds the one physical-Epoch history, including unsettled or malformed overlaps. */
+export function readNanoHostEpochRetirementHistory(
+  db: CoreDb,
+  placement: {
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly physicalEpoch: string;
+  }
+): ReturnType<typeof readNanoHostEpochFenceRecord> {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestId FROM idempotency_requests
+    WHERE command_name='fence-vault-epoch'
+      AND (response_id=? OR json_extract(response_json,'$.intent.target.runtimeTargetId')=?)
+      AND (schema_version<>1 OR response_kind<>'storage-receipt' OR response_json IS NULL
+        OR json_type(response_json,'$.intent.target.runtimeTargetId') IS NOT 'text'
+        OR json_type(response_json,'$.intent.deploymentId') IS NOT 'text'
+        OR json_type(response_json,'$.intent.target.physicalEpoch') IS NOT 'text'
+        OR (json_extract(response_json,'$.intent.deploymentId')=?
+          AND json_extract(response_json,'$.intent.target.physicalEpoch')=?))
+    LIMIT 2`)
+    .all(
+      placement.runtimeTargetId,
+      placement.runtimeTargetId,
+      placement.deploymentId,
+      placement.physicalEpoch
+    ) as { requestId: string }[];
+  if (rows.length === 0) return { state: 'absent' };
+  if (rows.length !== 1) return { state: 'unknown' };
+  const record = readNanoHostEpochFenceRecord(db, rows[0]!.requestId);
+  if (record.state !== 'reserved' && record.state !== 'settled') return { state: 'unknown' };
+  const intent = record.state === 'reserved' ? record.intent : record.receipt.intent;
+  return intent.target.runtimeTargetId === placement.runtimeTargetId &&
+    intent.deploymentId === placement.deploymentId &&
+    intent.target.physicalEpoch === placement.physicalEpoch
+    ? record
+    : { state: 'unknown' };
+}
+
 export function inspectNanoHostEpochFenceReceipt(
   db: CoreDb,
   input: NanoHostEpochInvalidation,
