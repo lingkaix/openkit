@@ -1,11 +1,15 @@
 // openkit-test-platform: posix
 /**
- * Custody re-cut witnesses W1-W3 (rc2 card sections 1 and 4, Astra card check edits 1, 2, 4 and 6,
- * supervisor ruling on native egress). A sequential successor B on the same Thread takes over the
- * warm NanoHost Sandbox that A used, with changed Core/Gateway permission, MCP configuration and
- * mediated credential. OpenShell native egress is create-time physical envelope: it never changes
- * on a warm switch, and a change to it recycles the Sandbox. These witnesses drive real native
- * admission through the existing native task fixture; only placement effects are modeled.
+ * Custody re-cut witnesses W1-W3 and W5a (rc2 card sections 1 and 4, Astra card check edits 1, 2, 4
+ * and 6, supervisor ruling on native egress). A sequential successor B on the same Thread takes
+ * over the warm NanoHost Sandbox that A used, with changed Core/Gateway permission, MCP
+ * configuration and mediated credential. OpenShell native egress is create-time physical envelope:
+ * it never changes on a warm switch, and a change to it recycles the Sandbox. W5a (card INV-06,
+ * build step 2) refuses A's member close acknowledgement and requires immediate Draining with no
+ * turnover. A timed-out close is not witnessed here: Core arms its 300-second result timer before
+ * the peer sees the close, and this fixture does not reach that close under a fake clock. These
+ * witnesses drive real native admission through the existing native task fixture; only placement
+ * effects are modeled.
  */
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
@@ -42,7 +46,10 @@ import { admitTestNativeEnvironment } from '../test-support/native-environment.j
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { readSandboxParticipantObservation } from '../test-support/u2-participant-observations.js';
+import {
+  readSandboxParticipantObservation,
+  readSandboxRuntimeDrainState,
+} from '../test-support/u2-participant-observations.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -422,4 +429,33 @@ describe('custody warm participant switch witnesses', () => {
       await fixture.dispose();
     }
   }, 90_000);
+
+  it('W5a a refused member close drains the warm incarnation at once and admits no successor on it', async () => {
+    const fixture = await createWarmSwitchFixture('w5a');
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      fixture.native.peerFaults.closeRefusal = 'conflict';
+
+      // B's request is a truthful refused request; it never joins the incarnation A's close left open.
+      await expect(fixture.admit('b', B)).rejects.toThrow();
+      // INV-06: the warm incarnation drains at once, and A's claim stays charged on it with no writer
+      // handback. Physical Stop then follows the existing drain path; its timing is not the subject.
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('draining');
+      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        sandbox_incarnation: incarnation,
+        state: 'closing',
+      });
+      expect(
+        readSandboxParticipantObservation(fixture.coreDb)
+          .rows.filter((row) => row.sandbox_incarnation === incarnation)
+          .map((row) => row.agent_session_id)
+      ).toEqual([a.agentSessionId]);
+      expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
+    } finally {
+      fixture.native.peerFaults.closeRefusal = undefined;
+      await fixture.dispose();
+    }
+  }, 60_000);
 });
