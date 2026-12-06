@@ -83,7 +83,10 @@ import {
 } from '../storage/db.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import type { NanoHostCleanupOccurrence } from '../storage/nanohost-recovery-codecs.js';
+import {
+  type NanoHostCleanupOccurrence,
+  nanoHostPhysicalCleanupFenceRef,
+} from '../storage/nanohost-recovery-codecs.js';
 import {
   prepareNanoHostCleanupOccurrence,
   readNanoHostCleanupOnly,
@@ -102,6 +105,7 @@ import {
 } from '../storage/native-thread-login.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
+import { readOriginalWorkerRetirementCoverOnRoot } from '../storage/worker-retirement-coverage-native.js';
 import {
   AgentSessionRecordSchema,
   assertCanonicalDirectory,
@@ -8245,6 +8249,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     if (!anchor || anchor.state !== 'cleaned' || !anchor.physicalCleanedAt)
       return { ...correlation, state: 'pending' as const, fenceRef: null };
+    let releaseFence: string | null =
+      `worker-backend:${anchor.attemptId}:${anchor.physicalCleanedAt}`;
     if (this.nanoHostOwner) {
       const original = readRetainedNanoHostSubmission(this.coreDb, attempt.attemptId);
       const receipt = this.readNanoHost((owner) => {
@@ -8293,14 +8299,38 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             ? cleanup
             : null;
         }
-        return readNanoHostPhysicalCleanupReceipt(
+        const physical = readNanoHostPhysicalCleanupReceipt(
           owner.sqlite,
           original.lease,
           target,
           verifyPlacement
         );
+        if (
+          physical &&
+          'proofKind' in physical.cleanup &&
+          physical.cleanup.proofKind === 'worker-retirement-coverage'
+        ) {
+          const coverage = readOriginalWorkerRetirementCoverOnRoot(
+            owner,
+            this.coreDb.dataRoot,
+            attempt
+          );
+          if (
+            !coverage ||
+            coverage.acknowledgement.coverDigest !== physical.cleanup.coverDigest ||
+            !isDeepStrictEqual(
+              coverage.acknowledgement.retirementRef,
+              physical.cleanup.retirementRef
+            )
+          )
+            return null;
+        }
+        return physical;
       });
-      if (!receipt) return { ...correlation, state: 'pending' as const, fenceRef: null };
+      if (receipt && 'cleanup' in receipt)
+        releaseFence = nanoHostPhysicalCleanupFenceRef(attempt, receipt.cleanup);
+      if (!receipt || !releaseFence)
+        return { ...correlation, state: 'pending' as const, fenceRef: null };
     }
     const identity = this.durableBackendSessionIdentity(anchor);
     const session = this.sessions.get(anchor.packageSnapshotId);
@@ -8343,7 +8373,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return {
       ...correlation,
       state: 'released' as const,
-      fenceRef: `worker-backend:${anchor.attemptId}:${anchor.physicalCleanedAt}`,
+      fenceRef: releaseFence,
     };
   }
 

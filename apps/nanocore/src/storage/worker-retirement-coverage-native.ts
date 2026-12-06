@@ -1,14 +1,20 @@
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalJsonText, readRetainedV1 } from '@openkit/protocol';
+import { canonicalJsonText, isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  requireSchedulerExecutionAttempt,
+  type SchedulerExecutionAttemptRecord,
+} from '../runtime/execution-attempt-records.js';
 import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
 import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
 import {
   type NanoHostRetirementProof,
   readOriginalNanoHostRetirementProof,
 } from '../runtime/nanohost-retirement-proof-records.js';
-import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  type WorkerBackendSessionRecord,
+} from '../runtime/worker-backend-session-records.js';
 import type { WorkerEnvironmentStorageInspection } from '../runtime/worker-environment-runtime-effects.js';
 import {
   getWorkerStorageBinding,
@@ -18,7 +24,8 @@ import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records
 import { commandInputHash } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb } from './db.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './db.js';
+import { NanoHostWorkerRetirementCoveredSchema } from './nanohost-recovery-codecs.js';
 
 type NativeDb = { readonly sqlite: Database.Database };
 
@@ -27,6 +34,61 @@ export interface WorkerRetirementCoverRequest {
   readonly proof: NanoHostRetirementProof;
   readonly closedIngressDigest: string;
   readonly expectedRevision: number;
+}
+
+/** Rereads the sole charged original and binding before a qualified Stop can be retained. */
+export function readOriginalWorkerRetirementPin(
+  db: NativeDb,
+  session: WorkerBackendSessionRecord,
+  writer: NonNullable<NanoHostRetirementProof['stop']['writerObservation']>
+) {
+  const placement = session.originalPlacement;
+  const volume = getWorkerStorageBinding(db, { storageRef: writer.storageRef });
+  if (
+    placement?.attachment.kind !== 'attached' ||
+    placement.attachment.storageRef !== writer.storageRef ||
+    placement.attachment.attachmentGeneration !== writer.attachmentGeneration ||
+    !volume?.currentWorkSlotRef ||
+    volume.currentSandboxBindingRef !== session.sandboxBindingRef ||
+    volume.workspaceId !== session.workspaceId ||
+    volume.deploymentId !== session.deploymentId ||
+    volume.runtimeTargetId !== session.runtimeTargetId ||
+    volume.scopeDigest !== writer.scopeDigest ||
+    volume.attachmentGeneration !== writer.attachmentGeneration ||
+    !['attached', 'unknown'].includes(volume.state)
+  )
+    return null;
+  const rows = db.sqlite
+    .prepare(`SELECT participant_id AS participantId, original_launch_ref AS originalLaunchRef,
+    sandbox_incarnation AS sandboxIncarnation, db_generation AS dbGeneration FROM sandbox_participants original
+    WHERE workspace_id=? AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=? AND attempt_id=?
+    AND agent_session_id=? AND thread_id=? AND turn_id=? AND role='worker' AND original_placement_ref=?
+    AND storage_ref=? AND attachment_generation=? AND work_slot_ref=? AND state IN ('claimed','closing') AND schema_version=1
+    AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=original.sandbox_incarnation
+      AND peer.participant_id<>original.participant_id AND peer.state IN ('claimed','closing')) LIMIT 2`)
+    .all(
+      session.workspaceId,
+      placement.dbGeneration,
+      placement.sandboxId,
+      placement.incarnationId,
+      session.attemptId,
+      session.agentSessionId,
+      session.threadId,
+      session.turnId,
+      `worker_backend_sessions:${session.attemptId}`,
+      volume.storageRef,
+      volume.attachmentGeneration,
+      volume.currentWorkSlotRef
+    ) as NanoHostRetirementProof['claim'][];
+  const claim = rows[0];
+  if (
+    rows.length !== 1 ||
+    !claim ||
+    !isEntityId('sp', claim.participantId) ||
+    !/^[0-9a-f]{64}$/.test(claim.originalLaunchRef)
+  )
+    return null;
+  return { placementDigest: commandInputHash(placement), claim, expectedRevision: volume.revision };
 }
 
 /** The sole original Workspace owner supplies the closure snapshot, not a live current placement. */
@@ -48,16 +110,18 @@ export function readWorkerRetirementCoverRequest(
         if (
           !census ||
           census.create.requestId !== original.proof.createRequestId ||
-          !readAppliedNanoHostPhysicalEpochFence(
-            coreDb,
-            {
-              deploymentId: original.proof.observer.deploymentId,
-              runtimeTargetId: original.proof.observer.targetId,
-              physicalEpoch: original.proof.stop.originPhysicalEpoch,
-              minimumGeneration: census.create.connectionGeneration,
-            },
-            original.proof.fenceRef
-          )
+          (original.proof.stop.proofKind === 'exact'
+            ? commandInputHash(original.proof.stop) !== original.proof.fenceRef
+            : !readAppliedNanoHostPhysicalEpochFence(
+                coreDb,
+                {
+                  deploymentId: original.proof.observer.deploymentId,
+                  runtimeTargetId: original.proof.observer.targetId,
+                  physicalEpoch: original.proof.stop.originPhysicalEpoch,
+                  minimumGeneration: census.create.connectionGeneration,
+                },
+                original.proof.fenceRef
+              ))
         )
           return null;
         // Terminal publication and release are independent Core/Workspace obligations, not send grants.
@@ -170,6 +234,62 @@ export function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetire
   )
     throw new ControlProductPreconditionError();
   return { retirementRef: request.retirementRef, disposition, releaseRevision };
+}
+
+/** Joins the committed original receipt, with no lookup of the live Sandbox or the current Volume. */
+export function readOriginalWorkerRetirementCover(
+  db: NativeDb,
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const original = readOriginalNanoHostRetirementProof(workspace, attempt);
+  if (
+    attempt.phase === 'open' ||
+    original?.state !== 'completed' ||
+    original.proof.fenceRef !== attempt.fenceRef
+  )
+    return null;
+  const row = db.sqlite
+    .prepare(`SELECT record_json AS recordJson, schema_version AS schemaVersion
+    FROM worker_retirement_coverage WHERE retirement_ref=? AND member_key='original'`)
+    .get(canonicalJsonText(original.retirementRef)) as
+    | { recordJson: string; schemaVersion: number }
+    | undefined;
+  if (!row) return null;
+  const stored = readRetainedV1(row, () => JSON.parse(row.recordJson) as StoredOriginal);
+  if (
+    !isDeepStrictEqual(stored.proof, original.proof) ||
+    !isDeepStrictEqual(stored.retirementRef, original.retirementRef)
+  )
+    return null;
+  const {
+    disposition: _disposition,
+    releaseRevision: _revision,
+    memberDigest: _member,
+    ...request
+  } = stored;
+  if (!readWorkerRetirementCoverage(db, request)) return null;
+  const acknowledgement = NanoHostWorkerRetirementCoveredSchema.parse({
+    kind: 'worker-retirement-covered',
+    retirementRef: request.retirementRef,
+    coverDigest: commandInputHash(request),
+  });
+  return { acknowledgement, proof: original.proof };
+}
+
+export function readOriginalWorkerRetirementCoverOnRoot(
+  db: NativeDb,
+  dataRoot: string,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
+  try {
+    return workspace.sqlite
+      .transaction(() => readOriginalWorkerRetirementCover(db, workspace, attempt))
+      .deferred();
+  } finally {
+    workspace.sqlite.close();
+  }
 }
 
 /**

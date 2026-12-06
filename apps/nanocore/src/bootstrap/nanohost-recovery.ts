@@ -87,6 +87,11 @@ import {
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { StorageResult } from '../storage/storage-owner.js';
+import {
+  readOriginalWorkerRetirementCoverOnRoot,
+  readOriginalWorkerRetirementPin,
+  readWorkerRetirementCoverRequest,
+} from '../storage/worker-retirement-coverage-native.js';
 
 /** The existing restart closeout owner. Its guarded read rechecks the same commitment. */
 export interface BootNanoHostAcceptedFinalCloseout {
@@ -702,6 +707,26 @@ export function bindBootNanoHostAttemptRecovery(
     },
     settleClaimAbsence: async ({ lease, session, proof, target, identity, now }) => {
       if (!cleanupOwners || !isDeepStrictEqual(identity, cleanupIdentity(session))) return hold;
+      if (lease.attempt.phase === 'closing' && lease.attempt.fenceRef && !proof.physicalCleanup) {
+        const covered = owner.readWorkerCompletion((sqlite) =>
+          readOriginalWorkerRetirementCoverOnRoot({ sqlite }, coreDb.dataRoot, lease.attempt)
+        );
+        if (covered.state !== 'ready') return hold;
+        if (covered.value)
+          return settleCleanup(
+            {
+              kind: 'transition',
+              toState: 'physical-cleaned',
+              lease,
+              expectedSession: session,
+              expectedRecovery: proof,
+              target,
+              observedAt: now(),
+              cleanupResult: covered.value.acknowledgement,
+            },
+            () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+          );
+      }
       const occurrence = proof.cleanupOccurrence;
       const committedFence = lease.attempt.phase === 'closing' ? lease.attempt.fenceRef : null;
       if (
@@ -992,10 +1017,11 @@ export function bindBootNanoHostAttemptRecovery(
             workspace.sqlite.close();
           }
         })();
+        if (retainedProof && retainedProof.proof.stop.proofKind !== 'epoch-fenced') return hold;
         const observed = retainedProof
           ? {
               kind: 'epoch-fenced' as const,
-              proof: retainedProof.proof.stop,
+              proof: { ...retainedProof.proof.stop, proofKind: 'epoch-fenced' as const },
               observer: retainedProof.proof.observer,
             }
           : await cleanupOwners.cleanupClaimedBackendSession(identity, {
@@ -1145,6 +1171,35 @@ export function bindBootNanoHostAttemptRecovery(
       if (retained.state !== 'ready' || !retained.value)
         throw new ControlProductPreconditionError();
       const { session, proof, occurrence } = retained.value;
+      if (committedFence) {
+        const completed = owner.readWorkerCompletion((sqlite) => ({
+          cover: readOriginalWorkerRetirementCoverOnRoot(
+            { sqlite },
+            coreDb.dataRoot,
+            lease.attempt
+          ),
+          target: getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
+        }));
+        if (completed.state !== 'ready') throw new ControlProductPreconditionError();
+        const { cover, target } = completed.value;
+        if (cover) {
+          if (target?.ready)
+            await settleCleanup(
+              {
+                kind: 'transition',
+                toState: 'physical-cleaned',
+                lease,
+                expectedSession: session,
+                expectedRecovery: proof,
+                target,
+                observedAt: now(),
+                cleanupResult: cover.acknowledgement,
+              },
+              () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+            );
+          return; // Already covered: no replacement result registration.
+        }
+      }
       if (
         committedFence &&
         readAppliedNanoHostPhysicalEpochFence(
@@ -1159,98 +1214,169 @@ export function bindBootNanoHostAttemptRecovery(
         )
       )
         return; // The successor joins this fence at settleClaimAbsence, not in a same-Epoch waiter.
+      const finishExactStop = async (
+        exact: NanoHostRetirementProof['stop'],
+        newResult: boolean
+      ) => {
+        if (
+          !exact.writerObservation ||
+          exact.proofKind !== 'exact' ||
+          exact.requestId !== occurrence.deleteRequestId ||
+          exact.sandboxId !== nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) ||
+          exact.incarnationId !==
+            nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
+          exact.originPhysicalEpoch !== occurrence.physicalEpoch ||
+          exact.observingPhysicalEpoch !== occurrence.physicalEpoch ||
+          lease.attempt.phase !== 'closing' ||
+          cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+        )
+          throw new ControlProductPreconditionError();
+        const writer = exact.writerObservation;
+        const readPin = () =>
+          owner.readWorkerCompletion((sqlite) => {
+            const current = readNanoHostRecoveryLease(sqlite, lease);
+            const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
+            if (
+              !target ||
+              !target.ready ||
+              target.identityId !== occurrence.identityId ||
+              target.deploymentId !== occurrence.deploymentId ||
+              (newResult &&
+                (target.connectionGeneration !== occurrence.connectionGeneration ||
+                  target.physicalEpoch !== occurrence.physicalEpoch)) ||
+              !isDeepStrictEqual(current.session, session) ||
+              !isDeepStrictEqual(current.proof, proof) ||
+              !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session)
+            )
+              return null;
+            const original = readCreateReceiptSubject(
+              coreDb,
+              lease.attempt,
+              (read) => read(sqlite),
+              occurrence,
+              true
+            );
+            if (
+              !original ||
+              original.create.storageRef !== writer.storageRef ||
+              original.create.generation !== writer.attachmentGeneration ||
+              readNanoHostCreateReservationState(
+                original.create.original.control,
+                original.create.original.carriage
+              ) !== 'requested'
+            )
+              return null;
+            const pin = readOriginalWorkerRetirementPin({ sqlite }, current.session, writer);
+            return pin && { pin, target, createRequestId: original.create.requestId };
+          });
+        const initial = readPin();
+        const fenceRef = commandInputHash(exact);
+        if (
+          initial.state !== 'ready' ||
+          !initial.value ||
+          (committedFence !== null && committedFence !== fenceRef)
+        )
+          throw new ControlProductPreconditionError();
+        const subject = initial.value;
+        const originalProof: NanoHostRetirementProof = {
+          attemptId: session.attemptId,
+          createRequestId: subject.createRequestId,
+          fenceRef,
+          placementDigest: subject.pin.placementDigest,
+          claim: subject.pin.claim,
+          stop: exact,
+          observer: {
+            targetId: occurrence.targetId,
+            deploymentId: occurrence.deploymentId,
+            identityId: occurrence.identityId,
+            connectionGeneration: occurrence.connectionGeneration,
+          },
+        };
+        await retainOriginalNanoHostRetirementProof(coreDb.dataRoot, lease.attempt, originalProof);
+        if (
+          !isDeepStrictEqual(initial, readPin()) ||
+          cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+        )
+          throw new ControlProductPreconditionError();
+        await commitClosingSchedulerAttemptFence(
+          coreDb,
+          schedulerExecutionCorrelation(lease.attempt),
+          fenceRef
+        );
+        await owner.harnessLifecycle({
+          kind: 'sandbox.seal-stopped-ingress',
+          attemptId: session.attemptId,
+          fenceRef,
+          observingGeneration: occurrence.connectionGeneration,
+          retainedReleaseProof: true,
+          stop: exact,
+          timestamp: now(),
+        });
+        const request = readWorkerRetirementCoverRequest(
+          coreDb,
+          session.attemptId,
+          subject.pin.expectedRevision
+        );
+        if (!request) return; // Unsettled Workspace obligations keep the original exclusion.
+        await owner.harnessLifecycle({
+          kind: 'worker-retirement.cover',
+          attemptId: session.attemptId,
+          expectedRevision: request.expectedRevision,
+          requestDigest: commandInputHash(request),
+          timestamp: now(),
+        });
+        const fenced = readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
+        if (!fenced) throw new ControlProductPreconditionError();
+        const covered = owner.readWorkerCompletion((sqlite) =>
+          readOriginalWorkerRetirementCoverOnRoot({ sqlite }, coreDb.dataRoot, fenced.attempt)
+        );
+        if (covered.state !== 'ready' || !covered.value)
+          throw new ControlProductPreconditionError();
+        const joined = await settleCleanup(
+          {
+            kind: 'transition',
+            toState: 'physical-cleaned',
+            lease: fenced,
+            target: subject.target,
+            expectedSession: session,
+            expectedRecovery: proof,
+            cleanupResult: covered.value.acknowledgement,
+            observedAt: now(),
+          },
+          () => !cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
+        );
+        if (joined.state !== 'ready') throw new ControlProductPreconditionError();
+      };
+      const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
+      const saved = (() => {
+        try {
+          return workspace.sqlite
+            .transaction(() => readOriginalNanoHostRetirementProof(workspace, lease.attempt))
+            .deferred();
+        } finally {
+          workspace.sqlite.close();
+        }
+      })();
+      if (saved) {
+        await finishExactStop(saved.proof.stop, false);
+        return;
+      }
       await cleanupOwners.restoreClaimedCleanupResult(
         session,
         occurrence,
         async (cleanupResult) => {
+          const exact = cleanupResult.exactStop;
+          if (exact || committedFence) {
+            if (!exact || cleanupResult.requestId !== occurrence.deleteRequestId)
+              throw new ControlProductPreconditionError();
+            await finishExactStop(exact, true);
+            return;
+          }
           const target = owner.read((sqlite) =>
             getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
           );
           if (target.state !== 'ready' || !target.value)
             throw new ControlProductPreconditionError();
-          const exact = cleanupResult.exactStop;
-          if (exact || committedFence) {
-            if (
-              !exact?.writerObservation ||
-              exact.proofKind !== 'exact' ||
-              exact.requestId !== occurrence.deleteRequestId ||
-              cleanupResult.requestId !== occurrence.deleteRequestId ||
-              exact.sandboxId !== nanoHostSandboxIdFromBackendSessionId(session.backendSessionId) ||
-              exact.incarnationId !==
-                nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
-              exact.originPhysicalEpoch !== occurrence.physicalEpoch ||
-              exact.observingPhysicalEpoch !== occurrence.physicalEpoch ||
-              target.value.physicalEpoch !== occurrence.physicalEpoch ||
-              target.value.identityId !== occurrence.identityId ||
-              target.value.deploymentId !== occurrence.deploymentId ||
-              target.value.connectionGeneration !== occurrence.connectionGeneration ||
-              lease.attempt.phase !== 'closing' ||
-              cleanupOwners.isTurnExecutionActive(lease.grant.turnId)
-            )
-              throw new ControlProductPreconditionError();
-            const writer = exact.writerObservation;
-            const readback = owner.read((sqlite) => {
-              const current = readNanoHostRecoveryLease(sqlite, lease);
-              if (
-                !isDeepStrictEqual(current.session, session) ||
-                !isDeepStrictEqual(current.proof, proof) ||
-                !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session)
-              )
-                return false;
-              const original = readCreateReceiptSubject(
-                coreDb,
-                lease.attempt,
-                (read) => read(sqlite),
-                occurrence,
-                true
-              );
-              if (
-                !original ||
-                original.create.storageRef !== writer.storageRef ||
-                original.create.generation !== writer.attachmentGeneration ||
-                readNanoHostCreateReservationState(
-                  original.create.original.control,
-                  original.create.original.carriage
-                ) !== 'requested'
-              )
-                return false;
-              const binding = getWorkerStorageBinding(
-                { sqlite },
-                { storageRef: writer.storageRef }
-              );
-              return (
-                !!binding &&
-                binding.currentSandboxBindingRef === session.sandboxBindingRef &&
-                binding.workspaceId === session.workspaceId &&
-                binding.runtimeTargetId === session.runtimeTargetId &&
-                binding.deploymentId === session.deploymentId &&
-                binding.scopeDigest === writer.scopeDigest &&
-                ['attached', 'unknown'].includes(binding.state) &&
-                binding.attachmentGeneration === writer.attachmentGeneration
-              );
-            });
-            const fenceRef = commandInputHash(exact);
-            if (
-              readback.state !== 'ready' ||
-              !readback.value ||
-              (committedFence !== null && committedFence !== fenceRef)
-            )
-              throw new ControlProductPreconditionError();
-            await commitClosingSchedulerAttemptFence(
-              coreDb,
-              schedulerExecutionCorrelation(lease.attempt),
-              fenceRef
-            );
-            await owner.harnessLifecycle({
-              kind: 'sandbox.seal-stopped-ingress',
-              attemptId: lease.attempt.attemptId,
-              fenceRef,
-              observingGeneration: target.value.connectionGeneration,
-              stop: exact,
-              timestamp: now(),
-            });
-            return; // Receipt delivery is not a physical cleanup or covering release.
-          }
           const settled = await settleCleanup({
             lease,
             expectedSession: session,

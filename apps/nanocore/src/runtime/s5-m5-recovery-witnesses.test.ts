@@ -15,6 +15,7 @@ import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-reques
 import { commandInputHash } from '../storage/control-store-input.js';
 import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
+import { NanoHostWorkerRetirementCoveredSchema } from '../storage/nanohost-recovery-codecs.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import {
@@ -169,11 +170,14 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     'lost Core before M4',
     'cold queued inspection',
     'M6 R2 native coverage',
+    'M6 covered restart before O18',
+    'M6 cover holds without output proof',
     'M6 P4 native quarantine',
   ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s)',
     async (cut) => {
       const sameEpoch = cut === 'same Epoch';
+      const m6Cover = cut.startsWith('M6 ');
       const cleanups: Array<() => Promise<void>> = [];
       const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
       let pass: Promise<void> | undefined;
@@ -275,7 +279,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             ).toBe(1);
           });
         }
-        if (cut === 'M6 R2 native coverage' || cut === 'M6 P4 native quarantine') {
+        if (m6Cover) {
           // Test the covering owner after real start-result consumption and its Workspace wait ACK.
           await vi.waitFor(
             () => {
@@ -634,7 +638,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           status: 204,
           body: '',
         });
-        if (cut === 'M6 R2 native coverage' || cut === 'M6 P4 native quarantine') {
+        if (m6Cover) {
           const request = readWorkerRetirementCoverRequest(
             cold.coreDb,
             attempt.attemptId,
@@ -792,6 +796,55 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           });
           await reopenedNative.harnessLifecycle(input);
           expect(reopened.readStorageBindings()[0]).toEqual(idle);
+          if (cut === 'M6 cover holds without output proof') {
+            const noSend = vi.spyOn(reopened.dispatch, 'effect');
+            await reopened.boot();
+            expect((await reopened.connectAndReady(S5_HEPOCH_E3)).status).toBe(204);
+            const maintenance = () =>
+              runNanoHostAttemptRecoveryMaintenance(reopened.coreDb, {
+                ...reopened.recovery,
+                now: () => afterDeadline,
+              });
+            await maintenance();
+            expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
+            expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('physical-cleaned');
+            await expect(maintenance()).rejects.toSatisfy(
+              (error: unknown) =>
+                error instanceof AggregateError &&
+                error.errors.some((entry) => entry?.code === 'owner-recovery-required')
+            );
+            expect(reopened.readAttempt(attempt.attemptId)).toMatchObject({
+              phase: 'closing',
+              fenceRef: receipt!.receiptDigest,
+            });
+            expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('cleaned');
+            const view = openAdmittedWorkspaceReadDb(reopened.coreDb.dataRoot, attempt.workspaceId);
+            try {
+              const release = readExecutionJournalInvocation(view, request.retirementRef);
+              expect(release.control.outputRefs).toEqual([receipt!.receiptDigest]);
+              const leaves = readOriginalNanoHostEffectCensus(
+                view,
+                reopened.readAttempt(attempt.attemptId)
+              )?.leaves;
+              expect(
+                leaves?.find(
+                  ({ original }) => original.carriage.operation === 'worker.terminal-publication'
+                )?.original.state
+              ).toBe('completed');
+              expect(
+                leaves?.some(
+                  ({ original }) =>
+                    original.carriage.operation === 'worker.collect.publication' &&
+                    original.state === 'completed'
+                )
+              ).toBe(false);
+            } finally {
+              view.sqlite.close();
+            }
+            expect(reopened.store.getTurnById(attempt.turnId).status).toBe('interrupted');
+            expect(noSend).not.toHaveBeenCalled();
+            return;
+          }
           // Advance only the Native storage fixture via its real reservation and activation CAS.
           // This is not a successor scheduler admission witness.
           mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
@@ -836,6 +889,58 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           expect(coverage()).toEqual(expectCover());
           expect(reopened.readStorageBindings()[0]).toEqual(successor);
           expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
+          if (cut === 'M6 covered restart before O18') {
+            const noSend = vi.spyOn(reopened.dispatch, 'effect');
+            const noWaiter = vi.spyOn(reopened.dispatch, 'expectResultOnly');
+            await reopened.boot();
+            expect((await reopened.connectAndReady(S5_HEPOCH_E3)).status).toBe(204);
+            const originalLease = readRetainedNanoHostSubmission(
+              reopened.coreDb,
+              attempt.attemptId
+            )!.lease;
+            const originalNative = readAdmittedTestNanoHost(reopened.coreDb, (sqlite) => ({
+              ...readNanoHostRecoveryLease(sqlite, originalLease),
+              target: getNanoHostRuntimeTarget({ sqlite }, reopened.target.targetId)!,
+            }));
+            const foreign = await reopenedNative.classifyRecovery({
+              kind: 'transition',
+              toState: 'physical-cleaned',
+              lease: originalLease,
+              expectedSession: originalNative.session,
+              expectedRecovery: originalNative.proof,
+              target: originalNative.target,
+              observedAt: afterDeadline,
+              cleanupResult: NanoHostWorkerRetirementCoveredSchema.parse({
+                kind: 'worker-retirement-covered',
+                retirementRef: request.retirementRef,
+                coverDigest: commandInputHash({ foreign: request }),
+              }),
+            });
+            expect(foreign.state).not.toBe('ready');
+            expect(reopened.readBackendSession(attempt.attemptId)?.physicalCleanedAt).toBeNull();
+            expect(reopened.readStorageBindings()[0]).toEqual(successor);
+            await runNanoHostAttemptRecoveryMaintenance(reopened.coreDb, {
+              ...reopened.recovery,
+              now: () => afterDeadline,
+            });
+            expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('physical-cleaned');
+            expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
+            const lease = readRetainedNanoHostSubmission(reopened.coreDb, attempt.attemptId)!.lease;
+            expect(
+              readAdmittedTestNanoHost(
+                reopened.coreDb,
+                (sqlite) => readNanoHostRecoveryLease(sqlite, lease).proof
+              )
+            ).toMatchObject({
+              physicalCleanup: {
+                proofKind: 'worker-retirement-coverage',
+                retirementRef: request.retirementRef,
+              },
+            });
+            expect(noSend).not.toHaveBeenCalled();
+            expect(noWaiter).not.toHaveBeenCalled();
+            expect(reopened.readStorageBindings()[0]).toEqual(successor);
+          }
         }
       } finally {
         cutFence?.mockRestore();

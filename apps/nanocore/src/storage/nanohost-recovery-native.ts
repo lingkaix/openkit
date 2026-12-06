@@ -68,6 +68,7 @@ import {
   type NanoHostHarnessCloseProofSchema,
   type NanoHostUnenqueuedTurnStart,
   NanoHostWorkerRecoveryState,
+  type NanoHostWorkerRetirementCovered,
   type NanoHostWorkspaceCleanupProof,
   nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
@@ -987,6 +988,10 @@ export interface NanoHostCleanupProofReaders {
   readonly readIdleDelete?: (
     session: WorkerBackendSessionRecord
   ) => Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null;
+  readonly readRetirementCover?: (acknowledgement: NanoHostWorkerRetirementCovered) => {
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+  } | null;
   readonly verifyWorkspaceCleanup?: (
     proof: NanoHostWorkspaceCleanupProof,
     session: WorkerBackendSessionRecord,
@@ -1013,6 +1018,7 @@ export type NanoHostRecoveryMutation = {
         | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>
         | NanoHostWorkspaceCleanupProof
         | z.output<typeof NanoHostHarnessCloseProofSchema>
+        | NanoHostWorkerRetirementCovered
         | undefined;
     }
   | { readonly kind: 'finish-cleanup' }
@@ -1556,6 +1562,56 @@ export function applyNanoHostRecoveryMutation(
       })
     )
       throw new Error('NanoHost recovery placement changed.');
+    if (input.cleanupResult?.kind === 'worker-retirement-covered') {
+      const covered = input.cleanupResult;
+      if (
+        input.toState !== 'physical-cleaned' ||
+        input.cleanupOccurrence ||
+        input.cleanupUnknownRequestId ||
+        attempt.phase !== 'closing' ||
+        proof.physicalCleanup ||
+        ![
+          'materializing',
+          'materialized',
+          'launching',
+          'cleanup-pending',
+          'cleanup-failed',
+        ].includes(session.state)
+      )
+        throw new Error('NanoHost retirement acknowledgement has no original closing owner.');
+      return sqlite.transaction(() => {
+        const coordinate = cleanupReaders?.readRetirementCover?.(covered);
+        if (
+          !coordinate ||
+          !verifyOriginalPlacement?.(session) ||
+          !includesCleanupPlacement(input.lease, session, { ...coordinate, observedAt }, target)
+        )
+          throw new Error('NanoHost retirement coverage cannot prove original cleanup.');
+        if (session.state !== 'cleanup-pending') {
+          transitionWorkerBackendSessionState(owner, {
+            ...key,
+            fromState: session.state,
+            toState: 'cleanup-pending',
+          });
+        }
+        const changed = transitionWorkerBackendSessionState(owner, {
+          ...key,
+          fromState: 'cleanup-pending',
+          toState: 'physical-cleaned',
+        });
+        writeRecovery(sqlite, session, proof, {
+          ...proof,
+          physicalCleanup: {
+            ...coordinate,
+            observedAt,
+            proofKind: 'worker-retirement-coverage',
+            retirementRef: covered.retirementRef,
+            coverDigest: covered.coverDigest,
+          },
+        });
+        return changed;
+      })();
+    }
     const occurrence = input.cleanupOccurrence;
     if (
       occurrence &&
@@ -1667,6 +1723,9 @@ export function applyNanoHostRecoveryMutation(
             observedAt,
             connectionGeneration: target.connectionGeneration,
             physicalEpoch: target.physicalEpoch!,
+            ...(input.cleanupResult?.kind === 'deleted'
+              ? { proofKind: 'cleanup-occurrence' as const }
+              : {}),
           },
         });
       }
