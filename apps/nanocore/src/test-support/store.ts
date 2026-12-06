@@ -1,10 +1,11 @@
 import { existsSync, rmSync } from 'node:fs';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { vi } from 'vitest';
 import { collectionTableName, quoteIdent } from '../generative-kernel/native.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { openExistingAppDb } from '../storage/app-db.js';
+import { commandRequestKey } from '../storage/command-request-records.js';
 import {
   type ControlStoreProductReadHandle,
   closeWorkspaceProductReadHandles,
@@ -170,6 +171,112 @@ export async function setTestBackendSessionTurn(
     if (changed.changes !== 1)
       throw new Error('Lineage fault requires one existing backend session.');
   });
+}
+
+/** Seeds the sealed direct-task Turn and its one task.start receipt. This is not checkpoint evidence. */
+export function seedTestDirectTaskCloseout(
+  workspaceDb: WorkspaceDb,
+  input: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly actorId: string;
+    readonly requestId: string;
+    readonly inputHash: string;
+    readonly startedAt: string;
+    readonly completedAt: string;
+    readonly expiresAt: string;
+  }
+): void {
+  workspaceDb.sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO control_workspaces (id, schema_version, revision, record_json)
+       VALUES (?, 1, 1, '{}')`
+    )
+    .run(workspaceDb.workspaceId);
+  workspaceDb.sqlite
+    .prepare(
+      `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+       VALUES (?, ?, 'active', 1, 1, '{}')`
+    )
+    .run(input.threadId, workspaceDb.workspaceId);
+  const record = writeRetainedV1({
+    id: input.turnId,
+    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
+    threadId: input.threadId,
+    triggerActor: { kind: 'user' as const, id: input.actorId },
+    error: null,
+    startedAt: input.startedAt,
+    completedAt: input.completedAt,
+    durationMs: null,
+    status: 'completed' as const,
+    configVersion: null,
+  });
+  workspaceDb.sqlite
+    .prepare(
+      `INSERT INTO control_turns (
+         id, thread_id, agent_session_id, status, schema_version, revision, record_json
+       ) VALUES (?, ?, NULL, 'completed', 1, 1, ?)`
+    )
+    .run(input.turnId, input.threadId, JSON.stringify(record));
+  seedTestDirectTaskReceipt(workspaceDb, {
+    threadId: input.threadId,
+    responseTurnId: input.turnId,
+    actorId: input.actorId,
+    requestId: input.requestId,
+    inputHash: input.inputHash,
+    startedAt: input.startedAt,
+    expiresAt: input.expiresAt,
+  });
+}
+
+/** Seeds one exact task.start receipt for an already sealed direct-task closeout fixture. */
+export function seedTestDirectTaskReceipt(
+  workspaceDb: WorkspaceDb,
+  input: {
+    readonly threadId: string;
+    readonly responseTurnId: string;
+    readonly actorId: string;
+    readonly requestId: string;
+    readonly inputHash: string;
+    readonly startedAt: string;
+    readonly expiresAt: string;
+  }
+): void {
+  const scope = {
+    actorId: input.actorId,
+    workspaceId: workspaceDb.workspaceId,
+    threadId: input.threadId,
+  };
+  workspaceDb.sqlite
+    .prepare(
+      `INSERT INTO idempotency_requests (
+         schema_version, request_key, command_name, request_id, scope_json, input_hash,
+         response_kind, response_id, response_json, created_at, expires_at
+       ) VALUES (1, ?, 'task.start', ?, ?, ?, 'turn', ?, NULL, ?, ?)`
+    )
+    .run(
+      commandRequestKey('task.start', input.requestId, scope),
+      input.requestId,
+      JSON.stringify(scope),
+      input.inputHash,
+      input.responseTurnId,
+      input.startedAt,
+      input.expiresAt
+    );
+}
+
+export function deleteTestWorkerCheckpointRow(
+  workspaceDb: WorkspaceDb,
+  threadId: string,
+  turnId: string
+): void {
+  const deleted = workspaceDb.sqlite
+    .prepare(
+      `DELETE FROM worker_turn_checkpoints
+       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`
+    )
+    .run(workspaceDb.workspaceId, threadId, turnId);
+  if (deleted.changes !== 1) throw new Error('Expected one checkpoint row to delete.');
 }
 
 /** Opens only an already initialized Workspace fixture; creates no records or authority. */

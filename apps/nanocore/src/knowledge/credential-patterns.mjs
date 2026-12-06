@@ -1,6 +1,6 @@
-/** Known credential forms only; a clean result is not a confidentiality proof. */
+/** Known credential forms only; a clean result is not a confidentiality proof. The scheme starts only at a lowercase-run boundary so scanning large clean pages stays linear without narrowing the recognized form. */
 export const CREDENTIAL_PATTERN =
-  /(?<tokenPrefix>\b(?:gh[pousr]_|github_pat_|okt_|okw_|sk-)(?!FAKE_)[A-Za-z0-9_-]{8,})|(?<jwt>\beyJ(?!FAKE_)[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)|(?<awsAccessKey>\b(?:AKIA|ASIA)[A-Z0-9]{16})|(?<privateKey>-----BEGIN (?!FAKE )[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$))|(?<urlCredentials>[a-z]+:\/\/(?!FAKE_)[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!FAKE_)[A-Za-z0-9._~!$&'()*+,;=:%-]+@)/gi;
+  /(?<tokenPrefix>\b(?:gh[pousr]_|github_pat_|okt_|okw_|sk-)(?!FAKE_)[A-Za-z0-9_-]{8,})|(?<jwt>\beyJ(?!FAKE_)[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)|(?<awsAccessKey>\b(?:AKIA|ASIA)[A-Z0-9]{16})|(?<privateKey>-----BEGIN (?!FAKE )[A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$))|(?<urlCredentials>(?<![a-z])[a-z]+:\/\/(?!FAKE_)[A-Za-z0-9._~!$&'()*+,;=%-]+:(?!FAKE_)[A-Za-z0-9._~!$&'()*+,;=:%-]+@)/gi;
 
 /**
  * Locate known forms without returning any matched credential value.
