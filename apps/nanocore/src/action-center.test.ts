@@ -3,12 +3,19 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  HumanAttentionActionKindSchema,
+  HumanAttentionKindSchema,
   ListHumanAttentionResponseSchema,
   type WorkspaceSyncReviewItem,
 } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import {
+  PRODUCED_HUMAN_ATTENTION_ACTION_KINDS,
+  PRODUCED_HUMAN_ATTENTION_KINDS,
+  RESERVED_HUMAN_ATTENTION_KINDS,
+} from './action-center.js';
 import { createArtifactReview, decideArtifactReview } from './artifact-reviews.js';
 import { createOpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { readDefaultKnowledgeBaseId } from './config/knowledge-base.js';
@@ -2330,6 +2337,32 @@ describe('action center app API', () => {
       expect(row?.actions.filter((action) => action.disabled).length).toBe(0);
     } finally {
       coreDb.sqlite.close();
+    }
+  });
+
+  it('keeps produced human attention kinds and actions aligned with the public schema', () => {
+    const schemaKinds = [...HumanAttentionKindSchema.options].sort();
+    const expectedKinds = [
+      ...PRODUCED_HUMAN_ATTENTION_KINDS,
+      ...RESERVED_HUMAN_ATTENTION_KINDS,
+    ].sort();
+    expect(schemaKinds).toEqual(expectedKinds);
+
+    const schemaActions = new Set(HumanAttentionActionKindSchema.options);
+    for (const kind of PRODUCED_HUMAN_ATTENTION_ACTION_KINDS) {
+      expect(schemaActions.has(kind)).toBe(true);
+    }
+    expect(schemaActions.size).toBe(PRODUCED_HUMAN_ATTENTION_ACTION_KINDS.length);
+
+    for (const removed of [
+      'resume_from_checkpoint',
+      'refresh_agent_readiness',
+      'switch_agent',
+      'open_turn',
+      'run_follow_up',
+      'request_refinement',
+    ] as const) {
+      expect(schemaActions.has(removed)).toBe(false);
     }
   });
 });

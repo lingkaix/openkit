@@ -121,7 +121,6 @@ function buildHumanAttentionRows(input: BuildHumanAttentionRowsInput): HumanAtte
   const rows = [
     ...(approvalDecisionAuthorized ? pendingRequestRows(input).items : []),
     ...runtimeRows(input),
-    ...agentReadinessRows(input.store, input.workspaceId),
     ...(reviewDecisionAuthorized ? artifactReviewRows(input) : []),
     ...durableWorkspaceReviewRows(input, reviewDecisionAuthorized),
     ...(reviewDecisionAuthorized ? knowledgeReviewRows(input.store, input.workspaceId) : []),
@@ -1102,50 +1101,6 @@ function workspaceRecoveryRows(workspaceDb: WorkspaceDb, workspaceId: string): H
 }
 
 /**
- * Projects blocked or degraded agent readiness records into rows.
- *
- * @param store Request-scoped workspace store.
- * @param workspaceId Workspace id to inspect.
- * @returns Agent readiness rows.
- */
-function agentReadinessRows(store: FsStore, workspaceId: string): HumanAttentionRow[] {
-  return store
-    .getWorkspaceResources(workspaceId)
-    .agents.filter((agent) => ['failed', 'offline'].includes(agent.health.status))
-    .map((agent) => ({
-      id: `agent-readiness:${agent.id}`,
-      kind: 'agent_readiness',
-      workspaceId,
-      title: `${agent.name} is ${agent.health.status}`,
-      summary: agent.health.message ?? 'Agent readiness needs review.',
-      severity:
-        agent.health.status === 'failed' || agent.health.status === 'offline' ? 'blocked' : 'risk',
-      createdAt: agent.health.checkedAt ?? new Date(0).toISOString(),
-      recommendedAction: 'Refresh agent readiness or switch to another configured agent.',
-      source: {
-        type: 'agent_readiness',
-        agentId: agent.id,
-        workspaceId,
-        status: agent.health.status,
-      },
-      actions: [
-        {
-          kind: 'refresh_agent_readiness',
-          label: 'Refresh',
-          method: 'POST',
-          href: '/api/app/operations/agent.health-refresh',
-        },
-        {
-          kind: 'switch_agent',
-          label: 'Switch agent',
-          disabled: true,
-          reason: 'Agent switching is managed from workspace settings in this build.',
-        },
-      ],
-    }));
-}
-
-/**
  * Projects pending Knowledge proposals into rows.
  *
  * @param store Request-scoped workspace store.
@@ -1301,3 +1256,45 @@ function workspaceRecoveryActions(): HumanAttentionAction[] {
     { kind: 'abort', label: 'Abandon', method: 'POST', href },
   ];
 }
+
+/** Row kinds the NanoCore Action Center producer may emit. */
+export const PRODUCED_HUMAN_ATTENTION_KINDS = [
+  'approval',
+  'question',
+  'artifact_review',
+  'workspace_review',
+  'blocked_turn',
+  'checkpoint_recovery',
+  'pending_input',
+  'knowledge_review',
+] as const satisfies ReadonlyArray<HumanAttentionRow['kind']>;
+
+/** Row kinds retained for client parse compatibility; no current NanoCore producer emits them. */
+export const RESERVED_HUMAN_ATTENTION_KINDS = [
+  'agent_readiness',
+  'review_cap',
+  'budget',
+  'external_side_effect',
+] as const satisfies ReadonlyArray<HumanAttentionRow['kind']>;
+
+/** Action kinds the NanoCore Action Center producer may attach to rows. */
+export const PRODUCED_HUMAN_ATTENTION_ACTION_KINDS = [
+  'grant_approval',
+  'deny_approval',
+  'withdraw_request',
+  'answer_question',
+  'open_thread',
+  'open_artifact',
+  'accept_review',
+  'retry_work',
+  'mark_blocked',
+  'abort',
+  'retry_from_checkpoint',
+  'accept_knowledge',
+  'reject_knowledge',
+  'defer',
+  'accepted',
+  'needs_refinement',
+  'rejected',
+  'blocked',
+] as const satisfies ReadonlyArray<HumanAttentionAction['kind']>;
