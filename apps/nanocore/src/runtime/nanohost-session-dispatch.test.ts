@@ -182,6 +182,8 @@ it.each([
   'result only',
   'result only unknown',
   'other generation result only',
+  'result only after reconnect',
+  'foreign epoch after reconnect',
 ] as const)(
   'serializes the live cleanup continuation with the real dispatcher: %s',
   async (order) => {
@@ -266,7 +268,11 @@ it.each([
         expect(consumeUnknown).toHaveBeenCalledTimes(order === 'result only unknown' ? 1 : 0);
         return;
       }
-      if (order === 'result only') {
+      if (
+        order === 'result only' ||
+        order === 'result only after reconnect' ||
+        order === 'foreign epoch after reconnect'
+      ) {
         const consumeResult = vi.fn(async () => {});
         const later = dispatch.expectResultOnly!([
           {
@@ -276,13 +282,53 @@ it.each([
             consumeResult,
           },
         ]);
-        await expect(dispatch.result(connection, command.kind, proof)).resolves.toBeUndefined();
+        let receiving = connection;
+        if (order !== 'result only') {
+          const allocated = await allocateDispatchTarget(nanoHost, {
+            ...target,
+            observedAt: new Date().toISOString(),
+          });
+          physical = Promise.withResolvers<object>();
+          const successor = connectHttp2(`http://127.0.0.1:${address.port}`);
+          clients.push(successor);
+          successor.request({ ':method': 'POST', ':path': '/' }).end();
+          receiving = await physical.promise;
+          authority.admit({
+            connectionGeneration: allocated.connectionGeneration,
+            identityId: target.identityId,
+            physicalConnection: receiving,
+          });
+          authority.fencePredecessor(target.identityId, ready.connectionGeneration);
+          await dispatch.readiness!(
+            receiving,
+            Buffer.from(
+              JSON.stringify({
+                physicalEpoch: order === 'result only after reconnect' ? EPOCH_A : EPOCH_B,
+                receiptStoreId: 'b'.repeat(64),
+              })
+            ),
+            target
+          );
+          await expect(
+            dispatch.result(receiving, command.kind, { ...proof, requestId: 'd'.repeat(64) })
+          ).rejects.toThrow();
+          expect(consumeResult).not.toHaveBeenCalled();
+          if (order === 'foreign epoch after reconnect') {
+            await expect(dispatch.result(receiving, command.kind, proof)).rejects.toThrow();
+            expect(consumeResult).not.toHaveBeenCalled();
+            const result = expect(later).rejects.toThrow(/physical epoch/i);
+            await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
+            await result;
+            return;
+          }
+        }
+        await expect(dispatch.result(receiving, command.kind, proof)).resolves.toBeUndefined();
         await expect(later).resolves.toEqual({
           kind: 'sandbox.delete',
           result: consumedDelete(originalScope, ready.physicalEpoch!),
         });
         expect(consumeResult).toHaveBeenCalledOnce();
-        await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
+        await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
         return;
       }
       let transferred: ReturnType<

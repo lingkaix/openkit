@@ -124,6 +124,7 @@ import {
 } from './runtime/turn-executor-factory.js';
 import { listExportableWorkerCheckpoints } from './runtime/worker-checkpoints.js';
 import type { WorkerControlFinalStatusAcceptedHook } from './runtime/worker-control-gateway.js';
+import { createWorkerEnvironmentRuntimeEffects } from './runtime/worker-environment-runtime-effects.js';
 import { createDefaultWorkerMcpGateway } from './runtime/worker-mcp-gateway.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from './scheduler-records.js';
@@ -628,6 +629,8 @@ const bootResult = await runBootPhases({
                     isTurnExecutionActive: recoveryRuntime.isTurnExecutionActive,
                     cleanupClaimedBackendSession: recoveryRuntime.cleanupClaimedBackendSession,
                     restoreClaimedCleanupResult: recoveryRuntime.restoreClaimedCleanupResult,
+                    inspectDetachedStorage:
+                      createWorkerEnvironmentRuntimeEffects(nanoHostSessionDispatch).inspectStorage,
                     inspectIdleCleanup: (identity) =>
                       recoveryRuntime.executionReconciler.inspectIdleCleanup(identity),
                     commitPhysicalTransition: (transition, authorize) =>

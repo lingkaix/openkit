@@ -222,6 +222,7 @@ import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.
 import {
   hasQueuedNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
+  isRc2SandboxIngressSealed,
 } from './runtime/nanohost-harness-records.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -316,6 +317,7 @@ import { registerKnowledgePackageRoutes } from './storage/knowledge-package/rout
 import {
   inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
@@ -893,11 +895,13 @@ export async function prepareNanoHostOwner(
       },
       getWorkerBackendSession,
       hasQueuedNanoHostHarnessOperation,
+      isRc2SandboxIngressSealed,
       inspectIdleHarnessClose: (native, input) =>
         inspectNanoHostIdleCloseConsumption(coreDb, input, native) !== null,
       inspectNanoHostRuntimeTargetTransition,
       listNanoHostTransportTokenRecords,
       prepareNanoHostRuntimeTargetTransition,
+      readClosedNanoHostEpochCoverage,
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },

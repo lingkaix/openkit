@@ -641,7 +641,6 @@ export async function runNanoHostAttemptRecoveryMaintenance(
       if (
         recovery.settleClaimAbsence &&
         finalDecision.state === 'absent' &&
-        !observation.proof.cleanupOccurrence &&
         !observation.proof.physicalCleanup
       ) {
         const target = readRecovery(recovery, (sqlite) =>
@@ -653,19 +652,23 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           target.freshEmpty &&
           target.deploymentId === session.deploymentId &&
           target.physicalEpoch &&
-          target.physicalEpoch !== session.originPhysicalEpoch
+          (observation.proof.cleanupOccurrence ||
+            target.physicalEpoch !== session.originPhysicalEpoch)
         ) {
-          // Workspace takeover can wait for physical proof. This observation preserves its
-          // sources and does not enter the first-command or handoff continuation.
-          await recovery.settleClaimAbsence({
-            lease: retainedLease(coreDb, session.attemptId),
-            session,
-            proof: observation.proof,
-            target,
-            identity: toRestartBackendIdentity(session),
-            now,
-          });
-          continue;
+          // Workspace takeover may wait on O18. A retained claim can read back its saved
+          // Stop before that barrier; this callback cannot carry the original command.
+          const result = await recovery.settleClaimAbsence(
+            {
+              lease: retainedLease(coreDb, session.attemptId),
+              session,
+              proof: observation.proof,
+              target,
+              identity: toRestartBackendIdentity(session),
+              now,
+            },
+            observation.proof.cleanupOccurrence !== undefined
+          );
+          if (result.state === 'ready' || !observation.proof.cleanupOccurrence) continue;
         }
       }
       const workspace = openRecoveryWorkspace(coreDb, native);

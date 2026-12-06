@@ -38,18 +38,51 @@ export function vaultEpochFenceOccurrence(placement: NanoHostEpochPlacement) {
   } as const;
 }
 
+/** An older proof for this physical Epoch may close later readiness, not supply send authority. */
+export function coversLaterNanoHostReadinessClose(
+  original: Omit<NanoHostEpochPlacement, 'generation'> & { readonly generation: string | null },
+  closing: NanoHostEpochPlacement
+): original is NanoHostEpochPlacement {
+  const from = Number(original.generation);
+  const to = Number(closing.generation);
+  return (
+    original.deploymentId === closing.deploymentId &&
+    original.runtimeTargetId === closing.runtimeTargetId &&
+    original.physicalEpoch === closing.physicalEpoch &&
+    Number.isSafeInteger(from) &&
+    Number.isSafeInteger(to) &&
+    from >= 1 &&
+    from < to
+  );
+}
+
+/** Private owner reply: an older, unchanged Core receipt may close only this staged placement. */
+export interface NanoHostCoveredReadinessClose {
+  readonly kind: 'covered-close';
+  readonly placement: NanoHostEpochPlacement;
+  readonly receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>;
+}
+
+export type NanoHostEpochReservation = NanoHostEpochInvalidation | NanoHostCoveredReadinessClose;
+
 type ReserveHolderIntent = (
   placement: NanoHostEpochPlacement
-) => Promise<StorageResult<'control-kernel', NanoHostEpochInvalidation | null>>;
+) => Promise<StorageResult<'control-kernel', NanoHostEpochReservation | null>>;
 
 interface NanoHostEpochRetirementStore extends Pick<NanoHostStore, 'readEpochInvalidation'> {
   beginEpochRetirement(placement: NanoHostEpochPlacement): Promise<StorageResult<'nanohost', void>>;
+  readCoveredRetirement?(
+    placement: NanoHostEpochPlacement
+  ): Promise<StorageResult<'nanohost', NanoHostCoveredReadinessClose | null>>;
 }
 
 /** A2 binds these calls to the admitted NanoHost reader and FULL writer. */
 export interface NanoHostRuntimeTargetEpochStore
   extends NanoHostEpochRetirementStore,
     Pick<NanoHostStore, 'stageEpochInvalidation' | 'settleEpochInvalidation'> {
+  settleCoveredRetirement?(
+    close: NanoHostCoveredReadinessClose
+  ): Promise<StorageResult<'nanohost', void>>;
   inspectRuntimeTargetTransition(
     original: NanoHostRuntimeTargetTransition
   ): Promise<
@@ -94,10 +127,26 @@ export async function transitionNanoHostRuntimeTarget(
       (placement) => kernel.reserveHolderIntent(placement)
     );
     if (intent.state !== 'ready') return intent;
-    const fence = await fenceNanoHostEpochBeforeSuccessor(store, kernel, intent.value);
-    if (fence.state !== 'ready') return fence;
-    if (fence.value.state !== 'settled' || fence.value.receipt.disposition !== 'applied') {
-      return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+    if ('kind' in intent.value) {
+      const close = intent.value;
+      // Read back by the older receipt's own key, even when Native already committed P(h).
+      const old = await kernel.inspectNanoHostEpochFence(close.receipt.intent);
+      if (old.state !== 'ready') return old;
+      if (
+        old.value.state !== 'settled' ||
+        !isDeepStrictEqual(old.value.receipt, close.receipt) ||
+        !store.settleCoveredRetirement
+      ) {
+        return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+      }
+      const acknowledged = await store.settleCoveredRetirement(close);
+      if (acknowledged.state !== 'ready') return acknowledged;
+    } else {
+      const fence = await fenceNanoHostEpochBeforeSuccessor(store, kernel, intent.value);
+      if (fence.state !== 'ready') return fence;
+      if (fence.value.state !== 'settled' || fence.value.receipt.disposition !== 'applied') {
+        return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+      }
     }
   }
   return await store.mutateRuntimeTarget(transition);
@@ -109,7 +158,13 @@ export async function prepareNanoHostEpochInvalidation(
   occurrence: StorageOccurrence<'nanohost', 'fence-vault-epoch'>,
   placement: NanoHostEpochPlacement,
   reserveHolderIntent: ReserveHolderIntent
-): Promise<StorageResult<'nanohost' | 'control-kernel', NanoHostEpochInvalidation>> {
+): Promise<StorageResult<'nanohost' | 'control-kernel', NanoHostEpochReservation>> {
+  const local = await store.readCoveredRetirement?.(placement);
+  if (local && local.state !== 'ready') return local;
+  if (local?.value)
+    return matchesCoveredReadinessClose(local.value, placement)
+      ? { state: 'ready', value: local.value }
+      : { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
   const requestId = storageRequestId(occurrence);
   const original = await store.readEpochInvalidation(requestId);
   if (original.state !== 'ready') return original;
@@ -123,9 +178,31 @@ export async function prepareNanoHostEpochInvalidation(
   if (retiring.state !== 'ready') return retiring;
   const reserved = await reserveHolderIntent(placement);
   if (reserved.state !== 'ready') return reserved;
-  if (!reserved.value || !matchesOriginalEpochIntent(reserved.value, occurrence, placement))
+  const value = reserved.value;
+  if (
+    !value ||
+    !('kind' in value
+      ? matchesCoveredReadinessClose(value, placement)
+      : matchesOriginalEpochIntent(value, occurrence, placement))
+  )
     return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
-  return { state: 'ready', value: reserved.value };
+  return { state: 'ready', value };
+}
+
+function matchesCoveredReadinessClose(
+  close: NanoHostCoveredReadinessClose,
+  placement: NanoHostEpochPlacement
+): boolean {
+  const { intent } = close.receipt;
+  const original = epochPlacementOfIntent(intent);
+  return (
+    close.kind === 'covered-close' &&
+    isDeepStrictEqual(close.placement, placement) &&
+    close.receipt.disposition === 'applied' &&
+    coversLaterNanoHostReadinessClose(original, placement) &&
+    matchesOriginalEpochIntent(intent, vaultEpochFenceOccurrence(original), original) &&
+    matchesNanoHostEpochReceipt(intent, close.receipt)
+  );
 }
 
 function matchesOriginalEpochIntent(
@@ -142,7 +219,9 @@ function matchesOriginalEpochIntent(
 }
 
 /** Projects the same placement from a retained original holder intent. */
-export function epochPlacementOfIntent(intent: NanoHostEpochInvalidation) {
+export function epochPlacementOfIntent<Generation extends string | null>(
+  intent: NanoHostEpochInvalidation & { readonly expectedGeneration: Generation }
+): Omit<NanoHostEpochPlacement, 'generation'> & { readonly generation: Generation } {
   return {
     deploymentId: intent.deploymentId,
     runtimeTargetId: intent.target.runtimeTargetId,

@@ -2035,6 +2035,11 @@ function readTerminalReleaseWorkspace(
         }) ||
         ref.stepId !== workerCollectionLossStepId(authority.retirementRef, loss.operation) ||
         invocation.carriage.requestId !== ref.stepId ||
+        workspace.sqlite
+          .prepare(`SELECT 1 FROM control_execution_steps
+          WHERE execution_id=? AND step_id<>? AND json_extract(control_json,'$.attemptId')=?
+            AND json_extract(invocation_json,'$.carriage.operation')=? LIMIT 1`)
+          .get(execution.executionId, ref.stepId, attempt.attemptId, operation) ||
         !readExecutionJournalLinkedInspections(workspace, authority.retirementRef).some(
           ({ inspection }) => isDeepStrictEqual(inspection.ref, ended.ref)
         )
@@ -2472,12 +2477,7 @@ function provesSelectedVolumeRelease(
   const slot = (pkg?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined)
     ?.workerStorage?.workSlotRef;
   const retained = product?.retainedStorage;
-  const storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
-  const responsibleUserId =
-    admission.triggerActor.kind === 'user'
-      ? admission.triggerActor.id
-      : admission.triggerActor.responsibleUserId;
-  return (
+  const originalScopeMatches =
     turn?.threadId === attempt.threadId &&
     turn.agentSessionId === attempt.agentSessionId &&
     product?.workspaceId === attempt.workspaceId &&
@@ -2492,12 +2492,36 @@ function provesSelectedVolumeRelease(
     !!slot &&
     (choice.reuseWorkSlotRef === undefined || choice.reuseWorkSlotRef === slot) &&
     retained?.storageRef === storageRef &&
-    retained.workSlotRef === slot &&
+    retained.workSlotRef === slot;
+  if (!originalScopeMatches) return false;
+  const cleanup = readNanoHostWorkerLease({ sqlite: native }, grant, attempt)
+    ? readNanoHostRecoveryLease(native, lease).proof.physicalCleanup
+    : undefined;
+  if (cleanup && 'proofKind' in cleanup && cleanup.proofKind === 'worker-retirement-coverage') {
+    const cover = readOriginalWorkerRetirementCover({ sqlite: native }, workspace, attempt);
+    return (
+      !!cover &&
+      'coverDigest' in cleanup &&
+      'retirementRef' in cleanup &&
+      cover.acknowledgement.coverDigest === cleanup.coverDigest &&
+      isDeepStrictEqual(cover.acknowledgement.retirementRef, cleanup.retirementRef) &&
+      cover.proof.stop.writerObservation?.storageRef === storageRef &&
+      cover.proof.stop.writerObservation.attachmentGeneration === retained?.attachmentGeneration &&
+      cover.workSlotRef === slot &&
+      (cover.disposition === 'idle' || cover.disposition === 'detached-unknown')
+    );
+  }
+  const storage = getWorkerStorageBinding({ sqlite: native }, { storageRef });
+  const responsibleUserId =
+    admission.triggerActor.kind === 'user'
+      ? admission.triggerActor.id
+      : admission.triggerActor.responsibleUserId;
+  return (
     !!storage &&
     storage.workspaceId === attempt.workspaceId &&
     storage.runtimeTargetId === session.runtimeTargetId &&
     storage.deploymentId === session.deploymentId &&
-    storage.attachmentGeneration === retained.attachmentGeneration &&
+    storage.attachmentGeneration === retained?.attachmentGeneration &&
     storage.contributors.some(
       (contributor) =>
         contributor.workspaceId === attempt.workspaceId &&
@@ -2507,7 +2531,7 @@ function provesSelectedVolumeRelease(
         contributor.goalId === choice.goalId &&
         contributor.taskId === choice.taskId &&
         contributor.workSlotRef === slot &&
-        contributor.attachmentGeneration === retained.attachmentGeneration
+        contributor.attachmentGeneration === retained?.attachmentGeneration
     ) &&
     (storage.state === 'attached'
       ? provesCurrentVolumeAttachment(native, lease, session, storage.currentSandboxBindingRef)
@@ -5939,16 +5963,25 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
     original,
     () => JSON.parse(original.recordJson) as StoredOriginal
   );
-  const participant = readRetainedV1(member, () => JSON.parse(member.recordJson) as unknown);
+  const participant = readRetainedV1(
+    member,
+    () => JSON.parse(member.recordJson) as { readonly work_slot_ref: string }
+  );
   const { disposition, releaseRevision, memberDigest, ...identity } = retained;
   if (
     !isDeepStrictEqual(identity, request) ||
     commandInputHash(participant) !== memberDigest ||
+    typeof participant.work_slot_ref !== 'string' ||
     !['idle', 'detached-unknown'].includes(disposition) ||
     releaseRevision !== request.expectedRevision + 1
   )
     throw new ControlProductPreconditionError();
-  return { retirementRef: request.retirementRef, disposition, releaseRevision };
+  return {
+    retirementRef: request.retirementRef,
+    disposition,
+    releaseRevision,
+    workSlotRef: participant.work_slot_ref,
+  };
 }
 
 /** Joins the committed original receipt, with no lookup of the live Sandbox or the current Volume. */
@@ -5983,13 +6016,19 @@ export function readOriginalWorkerRetirementCover(
     memberDigest: _member,
     ...request
   } = stored;
-  if (!readWorkerRetirementCoverage(db, request)) return null;
+  const cover = readWorkerRetirementCoverage(db, request);
+  if (!cover) return null;
   const acknowledgement = NanoHostWorkerRetirementCoveredSchema.parse({
     kind: 'worker-retirement-covered',
     retirementRef: request.retirementRef,
     coverDigest: commandInputHash(request),
   });
-  return { acknowledgement, proof: original.proof };
+  return {
+    acknowledgement,
+    proof: original.proof,
+    disposition: cover.disposition,
+    workSlotRef: cover.workSlotRef,
+  };
 }
 
 export function readOriginalWorkerRetirementCoverOnRoot(
@@ -6272,6 +6311,26 @@ function sealStoppedSandboxIngress(
       !isDeepStrictEqual(recorded.stop, stop))
   )
     throw new ControlProductPreconditionError();
+  // A recorded exact Stop is not a new result. A later Epoch must independently
+  // prove the original Epoch fenced before continuing the original owner's seal.
+  const exactReplayFence =
+    recorded &&
+    stop.proofKind === 'exact' &&
+    target?.ready &&
+    target.physicalEpoch !== stop.originPhysicalEpoch &&
+    target.freshEmpty &&
+    target.predecessorFenced
+      ? readAppliedNanoHostPhysicalEpochFence(
+          coreDb,
+          {
+            deploymentId: placement.deploymentId,
+            runtimeTargetId: placement.targetId,
+            physicalEpoch: placement.originalEpoch,
+            minimumGeneration: input.observingGeneration,
+          },
+          null
+        )
+      : null;
   if (
     !create ||
     readNanoHostCreateReservationState(create.original.control, create.original.carriage) !==
@@ -6280,10 +6339,16 @@ function sealStoppedSandboxIngress(
     !target.physicalEpoch ||
     target.identityId !== placement.hostId ||
     target.deploymentId !== placement.deploymentId ||
-    (recorded && target.connectionGeneration > input.observingGeneration
-      ? stop.proofKind === 'epoch-fenced' && target.physicalEpoch === stop.originPhysicalEpoch
-      : target.physicalEpoch !== stop.observingPhysicalEpoch ||
-        target.connectionGeneration !== input.observingGeneration) ||
+    (recorded &&
+    target.connectionGeneration > input.observingGeneration &&
+    stop.proofKind === 'epoch-fenced'
+      ? target.physicalEpoch === stop.originPhysicalEpoch
+      : (target.physicalEpoch !== stop.observingPhysicalEpoch &&
+          (!exactReplayFence ||
+            Number(exactReplayFence.intent.expectedGeneration) >= target.connectionGeneration)) ||
+        (recorded
+          ? target.connectionGeneration < input.observingGeneration
+          : target.connectionGeneration !== input.observingGeneration)) ||
     (stop.proofKind === 'epoch-fenced'
       ? !target.freshEmpty ||
         !target.predecessorFenced ||

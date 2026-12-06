@@ -231,7 +231,7 @@ A report from the Worker Shim is evidence. It is enough for capacity and schedul
 
 ### One-Slot Closeout And Admission
 
-An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. [S5-7-NO-FINAL-EXIT](lifecycle-contract.json) names the Workspace closeout enforcer and exact proof requirements.
+An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. It applies only to missing collection. A collect step with an unknown, failed or cancelled outcome still holds its scope. [S5-7-NO-FINAL-EXIT](lifecycle-contract.json) names the Workspace closeout enforcer and exact proof requirements.
 
 At capacity one, the [S5-FIFO-WAKE](lifecycle-contract.json) release acknowledgement can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, cleanup, or a terminal Turn alone MUST NOT admit the next request. The enforcers are the ordinary release owner and scheduler admission. [S5 Original Turn Closeout](../decisions/20261206-s5_original_turn_closeout.md) records the ruling.
 

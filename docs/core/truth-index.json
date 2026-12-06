@@ -1797,9 +1797,21 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 609,
-          "lineEnd": 609,
+          "lineStart": 667,
+          "lineEnd": 667,
           "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
+        },
+        {
+          "path": "apps/nanocore/src/storage/control-store-worker-client.test.ts",
+          "lineStart": 2319,
+          "lineEnd": 2319,
+          "name": "S5-EPOCH-G1 applies the real restart twice"
+        },
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 246,
+          "lineEnd": 246,
+          "name": "S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost"
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
@@ -1937,8 +1949,20 @@
         {
           "name": "M6 R2 native coverage",
           "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 190,
-          "lineEnd": 190
+          "lineStart": 283,
+          "lineEnd": 283
+        },
+        {
+          "name": "M6 selected Volume P4 ordinary release",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 291,
+          "lineEnd": 291
+        },
+        {
+          "name": "M6 selected Volume G+1 ordinary release",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 292,
+          "lineEnd": 292
         }
       ]
     },
@@ -1967,8 +1991,14 @@
         {
           "name": "lost Core before M4",
           "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 188,
-          "lineEnd": 188
+          "lineStart": 281,
+          "lineEnd": 281
+        },
+        {
+          "name": "cleans the qualified same-Epoch result on the exact retained legacy lineage",
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6316,
+          "lineEnd": 6316
         }
       ]
     },
@@ -1981,8 +2011,8 @@
       "spec": {
         "heading": "S5-7-NO-FINAL-EXIT",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1712,
-        "lineEnd": 1712
+        "lineStart": 1722,
+        "lineEnd": 1722
       },
       "schemaTypes": [
         {
@@ -1997,8 +2027,14 @@
         {
           "name": "M6 cover ordinary release without collected output",
           "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 193,
-          "lineEnd": 193
+          "lineStart": 286,
+          "lineEnd": 286
+        },
+        {
+          "name": "M6 cover with unknown original collection",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 290,
+          "lineEnd": 290
         }
       ]
     },
@@ -2011,8 +2047,8 @@
       "spec": {
         "heading": "S5-7-NO-FINAL-EXIT",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1712,
-        "lineEnd": 1712
+        "lineStart": 1722,
+        "lineEnd": 1722
       },
       "schemaTypes": [
         {

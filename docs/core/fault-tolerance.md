@@ -120,6 +120,12 @@ If part 2 cannot be met, the proof comes from the parent: the parent unit is rep
 
 A restart MUST use the original owner's proof when it continues cleanup. The original fence, the immutably covered writer and participants, and the acknowledgement of logical cleanup answer different questions. Proof of one MUST NOT stand in for another. See [S5-M4-FENCE, S5-M6-REP and S5-6-COVER-JOIN](lifecycle-contract.json), enforced by the Core attempt writer and the Native retirement and cleanup owners.
 
+Boot defers a saved exact Stop until the target is ready. Maintenance uses the saved proof and can finish coverage even if the exact Stop digest is already the attempt fence. The digest does not prove a change of Epoch. For a result that has not yet been saved, Core can accept the exact original request on a later authenticated connection only on the same target, identity, deployment and physical Epoch. It does not send the original command again.
+
+[S5-EPOCH-G1](lifecycle-contract.json) lets Core close a later connection in a previously Vault-fenced physical Epoch. It MUST verify the one original applied fence and its surviving fenced holders in the same Core decision. The Native owner closes only the exact staged later readiness generation using that receipt. It MUST NOT authorize a writer, infer a Sandbox Stop, or resume the closed connection. A different Epoch still needs its own fence and authenticated readiness.
+
+The retained original cover proves the writer detached at its original generation. A later Volume generation or a quarantined Volume does not keep those original scopes charged. Quarantined bytes remain unavailable for reuse.
+
 ### Replace On Core-Owned State
 
 Core may start a replacement when the fence is durable and release is proved for each exclusive resource that the replacement reuses. A resource that is not released is not reused. The replacement takes a fresh resource and starts from state that Core owns. New capacity never authorizes a duplicate Turn.

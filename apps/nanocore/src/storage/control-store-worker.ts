@@ -2287,7 +2287,7 @@ function applyNanoHostOwnerMutation(
       stageNanoHostEpochInvalidation(sqlite, mutation.input);
       return { kind: mutation.kind, value: null };
     case 'settle-invalidation':
-      settleNanoHostEpochInvalidation(sqlite, mutation.input);
+      settleNanoHostEpochInvalidation(sqlite, mutation.input, mutation.coveredPlacement);
       return { kind: mutation.kind, value: null };
     case 'harness-lifecycle': {
       if (
@@ -7515,8 +7515,6 @@ function applyWorkerCollectionLoss(
     const successes = original.filter(
       (step) => step.state === 'completed' && step.control.kind === 'collect'
     );
-    if (successes.length > 1 || original.some((step) => step.state === 'intent'))
-      throw new ControlProductPreconditionError();
     const stepId = workerCollectionLossStepId(retirementRef, operation);
     const ref = { execution, stepId };
     const loss = encodeWorkerCollectionLoss({
@@ -7527,13 +7525,15 @@ function applyWorkerCollectionLoss(
     });
     const retained = original.filter((step) => step.control.kind === 'inspect-cleanup');
     if (
-      retained.length &&
-      (successes.length ||
-        retained.length !== 1 ||
-        retained[0]!.ref.stepId !== stepId ||
-        retained[0]!.state !== 'completed' ||
-        retained[0]!.control.outputRefs.length !== 1 ||
-        retained[0]!.control.outputRefs[0] !== loss)
+      successes.length > 1 ||
+      original.length !== successes.length + retained.length ||
+      (retained.length &&
+        (successes.length ||
+          retained.length !== 1 ||
+          retained[0]!.ref.stepId !== stepId ||
+          retained[0]!.state !== 'completed' ||
+          retained[0]!.control.outputRefs.length !== 1 ||
+          retained[0]!.control.outputRefs[0] !== loss))
     )
       throw new ControlProductPreconditionError();
     if (successes.length) continue;
