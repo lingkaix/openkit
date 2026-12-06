@@ -21,7 +21,7 @@ An AgentSession has a required, non-null Thread ID for its lifetime. The Workspa
 
 `Thread.entryPath` is a required immutable server-authored routing discriminator. Storage cutover explicitly stamps historical records as `conversation`; public create and update commands cannot set it.
 
-The shared entity ID codec covers `host`, `hepoch`, `sbx`, `sbxi`, and `wkr` in canonical lowercase UUIDv7 form. Each owning contract defines who issues its ID and when. [Protocol Identifiers And Enums](../../docs/specs/20261021-protocol_identifiers_and_enums.md#host-sandbox-and-worker-identities)
+The shared entity ID codec covers `host`, `hepoch`, `sbx`, `sbxi`, `sp`, and `wkr` in canonical lowercase UUIDv7 form. The `sp` ID and the incarnation schema support retained participant placement. They do not publish participant-scoped commands or results (#1053). Each owning contract defines who issues its ID and when. [Protocol Identifiers And Enums](../../docs/specs/20261021-protocol_identifiers_and_enums.md#host-sandbox-and-worker-identities)
 
 ## Commands
 
