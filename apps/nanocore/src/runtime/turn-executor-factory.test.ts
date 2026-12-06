@@ -5343,7 +5343,9 @@ describe('createConfiguredTurnExecutor', () => {
         'image.inspect',
         'sandbox.create',
       ]);
-      await backend.cleanupSession(backend.planSession(compatible.pkg));
+      // S5-5: this is preparation, not a live member Stop. The stock effect double
+      // owns no external Sandbox; the fixture root and its owners are disposed below.
+      expect(readRetainedNanoHostSubmission(coreDb, compatible.attemptId)).toBeNull();
     } finally {
       app.mockRestore();
       dispatch.mockRestore();
