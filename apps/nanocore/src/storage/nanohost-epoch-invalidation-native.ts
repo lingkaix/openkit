@@ -406,8 +406,8 @@ function checkCoveredCloseAck(
 /** Reaps only closes with no remaining original dependency, inside the settling owner write. */
 export function pruneNanoHostCoveredCloseAcks(sqlite: Database.Database): void {
   assertControlProductWriter(sqlite);
-  // An unresolved anchor can cite any closing generation of its own Epoch. A resident
-  // may also need the close after its creator Turn ended. Neither fact grants an exit.
+  // Residents, unresolved backends, and attached writers can need their original close.
+  // A sealed member can still owe cover. A claimed member alone is historical after teardown.
   sqlite
     .prepare(`DELETE FROM nanohost_covered_close_acks AS ack
     WHERE NOT EXISTS (
@@ -419,7 +419,7 @@ export function pruneNanoHostCoveredCloseAcks(sqlite: Database.Database): void {
         AND original.origin_physical_epoch=ack.physical_epoch
         AND (original.state NOT IN ('physical-cleaned','cleaned') OR original.physical_cleaned_at IS NULL
           OR EXISTS (SELECT 1 FROM sandbox_participants AS member
-            WHERE member.state IN ('claimed','closing') AND
+            WHERE member.state='closing' AND
               (member.attempt_id=original.attempt_id OR member.original_placement_ref='worker_backend_sessions:' || original.attempt_id))
           OR EXISTS (SELECT 1 FROM worker_storage_bindings AS attachment
             WHERE attachment.runtime_target_id=ack.runtime_target_id AND attachment.deployment_id=ack.deployment_id

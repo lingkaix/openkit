@@ -1824,6 +1824,18 @@
           "lineStart": 4530,
           "lineEnd": 4530,
           "name": "FIXR2-1 covered close acknowledgement"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 4531,
+          "lineEnd": 4531,
+          "name": "FIXR3-1 shared Epoch covered close acknowledgement"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
+          "lineStart": 5904,
+          "lineEnd": 5904,
+          "name": "FIXR3-1 warm idle eviction releases the covered close on a usable successor target"
         }
       ]
     },

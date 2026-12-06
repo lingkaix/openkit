@@ -347,6 +347,7 @@ async function faultFixture({
   omitOriginalReservation = false,
   receiptStoreId,
   wireCreate = false,
+  wireStopObservation = false,
   priorVolume = false,
   registerCleanup = onTestFinished,
 }: {
@@ -365,6 +366,8 @@ async function faultFixture({
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
   wireCreate?: boolean;
+  /** Also uses the effect route for an older Epoch's read-only Stop observation. */
+  wireStopObservation?: boolean;
   /** Seeds a released G=1 binding before the real scheduler reserves it for Create. */
   priorVolume?: boolean;
   registerCleanup?: ((cleanup: () => Promise<void>) => void) | undefined;
@@ -441,7 +444,10 @@ async function faultFixture({
         ...effectDouble,
         async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
           const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-          if (request.kind !== 'sandbox.create')
+          if (
+            request.kind !== 'sandbox.create' &&
+            !(wireStopObservation && request.stopObservation)
+          )
             return effectDouble.effect(requestOrConnection, carriedRequest);
           effects.push(request);
           if (beforeEffect) await beforeEffect(request.kind, request);
@@ -902,18 +908,18 @@ async function faultFixture({
     );
     expect(response, response.body).toEqual({ status: 204, body: '' });
   };
-  const controlClient = (command: NanoHostHarnessCommand) =>
+  const originalWorker = {
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: testEntityId('tu', 'fault-turn'),
+    agentSessionId: testEntityId('as', 'fault-session'),
+    requestId,
+  };
+  const controlClient = (command: NanoHostHarnessCommand, worker = originalWorker) =>
     new WorkerControlClient({
       baseUrl: 'http://core.test/api/worker-control',
       token: String(command.body.workerControlToken),
-      lineage: {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: testEntityId('tu', 'fault-turn'),
-        agentSessionId: testEntityId('as', 'fault-session'),
-        packageSnapshotId: String(command.body.packageSnapshotId),
-        requestId,
-      },
+      lineage: { ...worker, packageSnapshotId: String(command.body.packageSnapshotId) },
       fetch: async (url, { signal, ...init }) =>
         app.request(url, { ...init, ...(signal ? { signal } : {}) }),
     });
@@ -1132,11 +1138,12 @@ async function faultFixture({
     effects,
     dispatchedCommands,
     running,
-    startSuccessor: (attemptId: string, manifest = setup.manifest) =>
+    startSuccessor: (attemptId: string, manifest = setup.manifest, agentSessionId?: string) =>
       runSchedulerDispatchLoop({
         ...dispatchInput,
         agentManifests: [manifest],
         createAttemptId: () => attemptId,
+        ...(agentSessionId ? { createAgentSessionId: () => agentSessionId } : {}),
       }),
     nextEnqueue: (operation: keyof typeof enqueued) =>
       new Promise<void>((resolve) => {
@@ -1177,17 +1184,10 @@ async function faultFixture({
     abortWireCreate: () => wireCreateAbort.abort(new Error('S3 witness aborted parked Create.')),
     droppedCommand: () => droppedCommand,
     droppedWire: () => droppedWire,
-    sealTranscript: (command: NanoHostHarnessCommand) => {
+    sealTranscript: (command: NanoHostHarnessCommand, worker = originalWorker) => {
       transcript.events = `${JSON.stringify(
         buildWorkerCanonicalTerminalEventRecord({
-          lineage: {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            threadId: 'th_00000000-0000-7000-8000-000000000001',
-            turnId: testEntityId('tu', 'fault-turn'),
-            agentSessionId: testEntityId('as', 'fault-session'),
-            packageSnapshotId: String(command.body.packageSnapshotId),
-            requestId,
-          },
+          lineage: { ...worker, packageSnapshotId: String(command.body.packageSnapshotId) },
           sequence: 1,
           data: { status: 'completed', stopReason: 'completed' },
         })
@@ -4528,10 +4528,12 @@ const undeliveredRecoveryCuts = [
   'conflicting Turn outcome',
   'Core ACK lost',
   'FIXR2-1 covered close acknowledgement',
+  'FIXR3-1 shared Epoch covered close acknowledgement',
 ] as const;
 
 async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)[number]) {
-  const coveredClose = cut === 'FIXR2-1 covered close acknowledgement';
+  const sharedEpoch = cut === 'FIXR3-1 shared Epoch covered close acknowledgement';
+  const coveredClose = sharedEpoch || cut === 'FIXR2-1 covered close acknowledgement';
   const createAccepted = Promise.withResolvers<NanoHostSessionEffectRequest>();
   const stopOriginal = Promise.withResolvers<void>();
   void stopOriginal.promise.catch(() => undefined);
@@ -4563,11 +4565,7 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     await f.maintenance();
     await vi.advanceTimersByTimeAsync(harnessRecords.NANO_HOST_HARNESS_RESULT_BUDGET_MS);
     await f.running.catch(() => undefined);
-    if (coveredClose) {
-      // The predecessor still has a participant. Give the successor its own physical Epoch
-      // so its withheld Create is the last anchor for the close under test.
-      await f.connectFreshEpoch();
-    }
+    if (coveredClose && !sharedEpoch) await f.connectFreshEpoch();
 
     const { manifest } = createTestAgentSetup({
       imageRef: `sha256:${'b'.repeat(64)}`,
@@ -4597,7 +4595,9 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
     const originalHold = onNative(db, (owner) => getWorkerStorageBinding(owner, writer));
     expect(attempt).toMatchObject({ phase: 'open', operationId: request.requestId });
     expect(session).toMatchObject({ state: 'materializing', workspaceHandoffState: 'pending' });
-    if (coveredClose) expect(session.originPhysicalEpoch).not.toBe(predecessor.originPhysicalEpoch);
+    if (sharedEpoch) expect(session.originPhysicalEpoch).toBe(predecessor.originPhysicalEpoch);
+    else if (coveredClose)
+      expect(session.originPhysicalEpoch).not.toBe(predecessor.originPhysicalEpoch);
     expect(requireSchedulerAdmissionEntry(db, attempt.queueEntryId).status).toBe('admitted');
     expect(originalHold).toMatchObject({
       state: 'reserved',
@@ -4827,6 +4827,25 @@ async function exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts)
         },
       ];
       expect(readCloseAcks()).toEqual(ack);
+      if (sharedEpoch) {
+        expect(
+          onNative(db, (owner) => getWorkerBackendSession(owner, predecessor.attemptId))
+        ).toMatchObject({ state: 'cleaned', physicalCleanedAt: expect.any(String) });
+        expect(
+          onNative(db, ({ sqlite }) =>
+            sqlite
+              .prepare('SELECT state FROM sandbox_participants WHERE attempt_id=?')
+              .pluck()
+              .get(predecessor.attemptId)
+          )
+        ).toBe('claimed');
+        // E2 proves the old Sandbox gone. Its runtime record no longer retains the ACK.
+        await harnessRecords.removeNanoHostSandboxRuntimeByBinding(
+          nativeOwner,
+          predecessor.sandboxBindingRef
+        );
+        expect(readCloseAcks()).toEqual(ack);
+      }
       expect(
         onNative(db, ({ sqlite }) =>
           sqlite
@@ -5812,7 +5831,13 @@ function s3Report(
 }
 
 /** Completes the live Turn through the real Harness routes after a settled `created` Create. */
-async function s3CompleteTurn(f: Awaited<ReturnType<typeof faultFixture>>): Promise<void> {
+async function s3CompleteTurn(
+  f: Pick<
+    Awaited<ReturnType<typeof faultFixture>>,
+    'dispatch' | 'result' | 'controlClient' | 'sealTranscript' | 'running' | 'store'
+  >,
+  turnId = testEntityId('tu', 'fault-turn')
+): Promise<void> {
   const pending = { nativeHandleState: 'pending', nativeHandleDigest: null };
   const opened = await f.dispatch('session.open');
   await f.result(opened, { ...pending, state: 'open', maxActiveTurns: opened.body.maxActiveTurns });
@@ -5830,7 +5855,7 @@ async function s3CompleteTurn(f: Awaited<ReturnType<typeof faultFixture>>): Prom
     cleanupState: 'clean',
   });
   await f.running;
-  expect(f.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('completed');
+  expect(f.store.getTurnById(turnId).status).toBe('completed');
 }
 
 /**
@@ -5875,6 +5900,198 @@ async function s3Close(
   }
   await f.close();
 }
+
+it('FIXR3-1 warm idle eviction releases the covered close on a usable successor target', async () => {
+  const f = await faultFixture({
+    wireCreate: true,
+    wireStopObservation: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+  });
+  const db = f.coreDb;
+  let nextClaim: Promise<unknown> | undefined;
+  try {
+    const first = await s3PollCreate(f.post);
+    expect(await f.post(s3Paths.createResult, s3CreatedOutcome(first).live)).toEqual({
+      status: 204,
+      body: '',
+    });
+    await s3CompleteTurn(f);
+    const original = onNative(db, (owner) => getWorkerBackendSession(owner, first.leaseId))!;
+    expect(requireSchedulerExecutionAttempt(db, first.leaseId).phase).toBe('closed');
+    expect(original).toMatchObject({
+      originPhysicalEpoch: PHYSICAL_EPOCH,
+      state: 'cleaned',
+      physicalCleanedAt: expect.any(String),
+    });
+    const readResident = () =>
+      onNative(db, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+          .get(original.sandboxBindingRef)
+      );
+    const readMember = () =>
+      onNative(db, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT state FROM sandbox_participants WHERE attempt_id=?')
+          .pluck()
+          .get(original.attemptId)
+      );
+    const readAttached = () =>
+      onNative(db, (owner) => getWorkerStorageBindingForSandbox(owner, original));
+    const readAckGenerations = () =>
+      onNative(db, ({ sqlite }) =>
+        sqlite
+          .prepare(`SELECT closed_generation AS generation FROM nanohost_covered_close_acks
+          WHERE runtime_target_id=? AND physical_epoch=?`)
+          .all(original.runtimeTargetId, PHYSICAL_EPOCH)
+      );
+    expect(readResident()).toBeDefined();
+    expect(readMember()).toBe('claimed');
+    const writer = readAttached()!;
+    expect(writer.state).toBe('attached');
+
+    await f.connectFreshEpoch(PHYSICAL_EPOCH);
+    const closedGeneration = f.connectionGeneration();
+    await f.connectFreshEpoch(SUCCESSOR_PHYSICAL_EPOCH);
+    expect(readAckGenerations()).toEqual([{ generation: closedGeneration }]);
+    expect(readAttached()).toEqual(writer);
+
+    const { workspaceId, triggerActor, requestedAgentId } =
+      requireSchedulerExecutionAttemptAdmissionContext(db, first.leaseId);
+    if (triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
+    const thread = await f.store.createThread(workspaceId, 'Warm idle cross-Epoch replacement');
+    const requestId = randomUUID();
+    const text = 'Use the fresh target after idle retirement.';
+    const scope = { workspaceId, threadId: thread.id, actorId: triggerActor.id };
+    const createdAt = new Date().toISOString();
+    const turn = await f.store.createTurn(workspaceId, thread.id, text, triggerActor, null, {
+      agentId: requestedAgentId,
+      status: 'pending',
+      executorKind: 'worker',
+      commandReceipt: {
+        key: commandRequestKey('turn.start', requestId, scope),
+        command: 'turn.start',
+        requestId,
+        scope,
+        inputHash: commandInputHash({ input: text }),
+        responseKind: 'turn',
+        createdAt,
+        expiresAt: commandRequestExpiresAt(createdAt),
+      },
+    });
+    const admission = await createTestQueueEntry(db, {
+      backendId: 'nanohost',
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      queueEntryId: 'fault-warm-successor',
+      requestId,
+      triggerActor,
+      requestedAgentId,
+      text,
+    });
+    const successorId = testEntityId('attempt', 'fault-warm-successor');
+    const agentSessionId = testEntityId('as', 'fault-warm-successor');
+    const dispatch = f.startSuccessor(successorId, undefined, agentSessionId);
+    let stop!: { requestId: string; incarnationId: string; sandboxId: string };
+    await Promise.race([
+      vi.waitFor(async () => {
+        const response = await f.post(s3Paths.deletePoll, {});
+        expect(response.status, response.body).toBe(200);
+        stop = JSON.parse(response.body);
+      }),
+      dispatch.then(({ terminalResult }) => {
+        throw new Error(
+          `Successor ended before observing the original Stop: ${JSON.stringify(terminalResult)}.`
+        );
+      }),
+    ]);
+    expect(stop.sandboxId).toBe(first.sandboxId);
+    expect(
+      await f.post(s3Paths.deleteResult, {
+        ...exactDeleteResult(stop),
+        proofKind: 'epoch-fenced',
+        observingPhysicalEpoch: SUCCESSOR_PHYSICAL_EPOCH,
+        writerObservation: {
+          state: 'detached',
+          storageRef: writer.storageRef,
+          scopeDigest: writer.scopeDigest,
+          attachmentGeneration: writer.attachmentGeneration,
+        },
+      })
+    ).toEqual({ status: 204, body: '' });
+
+    // The authenticated successor carries a new Create after evicting the old idle resident.
+    const second = await s3PollCreate(f.post);
+    expect(second.leaseId).toBe(successorId);
+    nextClaim = getSchedulerPreparationClaims(db).get(admission.queueEntryId);
+    if (!nextClaim) throw new Error('Successor has no live scheduler claim.');
+    void nextClaim.catch(() => undefined);
+    expect(readResident()).toBeUndefined();
+    expect(readAttached()).toBeNull();
+    const afterEviction = readAckGenerations();
+    expect(
+      await f.post(s3Paths.createResult, {
+        requestId: second.requestId,
+        ...stockCreateReceipt(second, SUCCESSOR_PHYSICAL_EPOCH).live,
+      })
+    ).toEqual({ status: 204, body: '' });
+    const worker = { workspaceId, threadId: thread.id, turnId: turn.id, agentSessionId, requestId };
+    const successorBridge = () => {
+      const bridge = f.effects.findLast(({ kind }) => kind === 'bridge.open')?.input;
+      return {
+        integration: String(bridge?.sandboxIntegrationBindingRef),
+        binding: String(bridge?.sandboxBindingRef),
+      };
+    };
+    await s3CompleteTurn(
+      {
+        store: f.store,
+        running: nextClaim.then(() => undefined),
+        dispatch: async (operation) => {
+          let command!: NanoHostHarnessCommand;
+          await vi.waitFor(async () => {
+            const { integration, binding } = successorBridge();
+            const response = await f.post(
+              '/worker-control/harness/poll',
+              {
+                schemaVersion: 2,
+                releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+              },
+              undefined,
+              integration,
+              binding
+            );
+            expect(response.status, response.body).toBe(200);
+            command = JSON.parse(response.body);
+          });
+          expect(command.operation).toBe(operation);
+          return command;
+        },
+        result: (command, body) => f.result(command, body, successorBridge().integration),
+        controlClient: (command) => f.controlClient(command, worker),
+        sealTranscript: (command) => f.sealTranscript(command, worker),
+      },
+      turn.id
+    );
+    await f.recoverFailedTurn();
+    expect(onNative(db, (owner) => getWorkerBackendSession(owner, first.leaseId))).toMatchObject({
+      state: 'cleaned',
+      physicalCleanedAt: expect.any(String),
+    });
+    expect(readMember()).toBe('claimed');
+    expect(f.nativeOwner.readRuntimeTarget(original.runtimeTargetId)).toMatchObject({
+      state: 'ready',
+      value: { ready: true, physicalEpoch: SUCCESSOR_PHYSICAL_EPOCH },
+    });
+    expect(readAckGenerations()).toEqual([]);
+    expect(afterEviction).toEqual([]);
+  } finally {
+    f.abortWireCreate();
+    await s3Close(f);
+  }
+});
 
 /**
  * Restarts Core after a SIGKILL cut. A fresh Core opens the same data root, runs Boot
