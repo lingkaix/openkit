@@ -5001,33 +5001,10 @@ describe('app api schemas', () => {
         },
         actions: [
           {
-            kind: 'resume_from_checkpoint',
-            label: 'Resume',
-            disabled: true,
-            reason: 'Checkpoint resume is not implemented yet.',
-          },
-        ],
-      },
-      {
-        id: 'agent-readiness:agent_demo',
-        kind: 'agent_readiness',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        title: 'Agent is blocked',
-        summary: 'Runtime binary is not available.',
-        severity: 'blocked',
-        createdAt: timestamp,
-        source: {
-          type: 'agent_readiness',
-          agentId: 'agent_demo',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          status: 'blocked',
-        },
-        actions: [
-          {
-            kind: 'refresh_agent_readiness',
-            label: 'Refresh',
+            kind: 'retry_from_checkpoint',
+            label: 'Retry',
             method: 'POST',
-            href: '/api/app/operations/agent.health-refresh',
+            href: '/api/app/operations/recovery.checkpoint-retry',
           },
         ],
       },
@@ -5105,24 +5082,6 @@ describe('app api schemas', () => {
         ],
       },
       {
-        id: 'external:side_effect_demo',
-        kind: 'external_side_effect',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        title: 'External side effect needs review',
-        summary: 'A side effect requires explicit human action.',
-        severity: 'risk',
-        createdAt: timestamp,
-        source: {
-          type: 'protocol_item',
-          itemType: 'approval-request',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-          itemId: 'it_00000000-0000-700c-9754-b8c00fd380a8',
-        },
-        actions: [{ kind: 'open_turn', label: 'Open turn', method: 'GET' }],
-      },
-      {
         id: 'scheduler-admission:queue_demo',
         kind: 'pending_input',
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -5192,6 +5151,26 @@ describe('app api schemas', () => {
     ];
 
     expect(ListHumanAttentionResponseSchema.parse({ items: rows }).items).toHaveLength(rows.length);
+  });
+
+  it('rejects human attention row and action kinds that no producer emits', () => {
+    for (const kind of ['review_cap', 'budget', 'external_side_effect'] as const) {
+      expect(appApiSchemas.HumanAttentionKindSchema.safeParse(kind).success).toBe(false);
+    }
+    for (const kind of [
+      'resume_from_checkpoint',
+      'open_turn',
+      'run_follow_up',
+      'request_refinement',
+    ] as const) {
+      expect(appApiSchemas.HumanAttentionActionKindSchema.safeParse(kind).success).toBe(false);
+    }
+    expect(
+      appApiSchemas.HumanAttentionActionKindSchema.safeParse('refresh_agent_readiness').success
+    ).toBe(true);
+    expect(appApiSchemas.HumanAttentionActionKindSchema.safeParse('switch_agent').success).toBe(
+      true
+    );
   });
 
   it('rejects removed split action center response fields and invalid human attention actions', () => {

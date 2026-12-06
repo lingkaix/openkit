@@ -104,7 +104,7 @@ function attention() {
     items: [
       {
         id: 'note-ready',
-        kind: 'budget',
+        kind: 'agent_readiness',
         workspaceId: WS,
         threadId: THREAD,
         title: 'Review the weekly notes',

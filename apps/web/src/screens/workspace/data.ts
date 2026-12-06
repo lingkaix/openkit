@@ -780,7 +780,7 @@ export function useDecideAttention() {
         });
       }
       if (
-        (action.kind === 'accept_review' || action.kind === 'request_refinement') &&
+        action.kind === 'accept_review' &&
         row.source.type === 'artifact_review' &&
         row.artifactId &&
         row.artifactVersion
@@ -789,7 +789,7 @@ export function useDecideAttention() {
           workspaceId: row.source.workspaceId,
           artifactId: row.source.artifactId,
           artifactVersion: row.source.artifactVersion,
-          decision: action.kind === 'accept_review' ? 'accepted' : 'rejected',
+          decision: 'accepted',
           requestId,
         });
       }
@@ -846,7 +846,7 @@ export function canDecideInline(
     return true;
   }
   if (
-    (action.kind === 'accept_review' || action.kind === 'request_refinement') &&
+    action.kind === 'accept_review' &&
     row.source.type === 'artifact_review' &&
     row.artifactId &&
     row.artifactVersion
