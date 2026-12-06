@@ -200,6 +200,38 @@ test('shared advisory identity requires independent clearance for each released 
   );
 });
 
+test('a #850-class C acceptance refuses a fix, a missing fix fact, or known exploitation', () => {
+  const debian = {
+    purl: 'pkg:deb/debian/synthetic@1.0?arch=amd64&distro=bookworm',
+    location: 'image/linux-amd64',
+  };
+  const accepted = A({
+    class: 'C',
+    knownExploited: false,
+    component: debian,
+  });
+  const found = (overrides = {}) =>
+    F({ class: 'C', knownExploited: false, component: debian, fixAvailable: false, ...overrides });
+  admitted(G([found()], [accepted]), 'unchanged #850 acceptance');
+  refused(G([found({ fixAvailable: true })], [accepted]), 'fix available');
+  refused(G([found({ fixAvailable: undefined })], [accepted]), 'fix fact missing');
+  refused(G([found({ knownExploited: true })], [accepted]), 'known exploited');
+  admitted(
+    G(
+      [F({ class: 'C', knownExploited: false, fixAvailable: true })],
+      [A({ class: 'C', knownExploited: false })]
+    ),
+    'unrelated npm C acceptance still admits a fix'
+  );
+  admitted(
+    G(
+      [F({ class: 'K', knownExploited: false, fixAvailable: false })],
+      [A({ knownExploited: true })]
+    ),
+    'KEV removal is not a refusal'
+  );
+});
+
 test('a fixed record never excuses a finding that is still present', () => {
   for (const cls of ['K', 'C'])
     for (const fix of [false, true]) {
