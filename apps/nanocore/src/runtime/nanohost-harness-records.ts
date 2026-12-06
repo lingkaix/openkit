@@ -28,7 +28,6 @@ import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-r
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
-import type { RuntimeEnvCheckVersionInput } from '../storage/harness-lifecycle-codecs.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   applyNanoHostWorkerSubmission,
@@ -491,7 +490,15 @@ export interface QueueNanoHostHarnessOperationInput {
         readonly packageSnapshotId: string;
         readonly exposureDigest: string;
         readonly nativeEnvironment?: OpenNanoHostAgentSessionBindingInput['nativeEnvironment'];
-        readonly runtimeCheckVersions: RuntimeEnvCheckVersionInput[] | null;
+        readonly runtimeCheckVersions: Array<{
+          targetEnvVarName?: string | undefined;
+          targetPath?: string | undefined;
+          vaultReferenceId: string;
+          materialVersion: number;
+          grantId: string;
+          planId: string;
+          receiptId: string;
+        }> | null;
       }
     | undefined;
   readonly prepared: PreparedNanoHostHarnessOperation;

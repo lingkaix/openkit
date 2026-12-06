@@ -526,7 +526,7 @@ export const StopLoginDepartureSchema = z.strictObject({
   harnessInstanceId: z.string().min(1),
   bindingId: z.string().min(1),
   targetId: z.string().min(1),
-  threadRevision: z.number().int().positive().safe(),
+  affinityDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   referenceId: VaultReferenceIdSchema,
 });
 export type StopLoginDeparture = z.infer<typeof StopLoginDepartureSchema>;

@@ -41,6 +41,7 @@ import {
   vaultEpochMayAuthorizeWriter,
   writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
+import { commandInputHash } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
@@ -1948,7 +1949,7 @@ export function applyWholeStopLoginRemoval(
     harnessInstanceId: string;
     bindingId: string;
     targetId: string;
-    threadRevision: number;
+    affinityDigest: string;
     referenceId: string;
     receipt: { incarnationId: string; originPhysicalEpoch: string; sandboxId: string };
   },
@@ -1984,9 +1985,16 @@ export function applyWholeStopLoginRemoval(
     'thread',
     attempt.threadId
   );
-  if (thread?.revision !== input.threadRevision) return;
+  if (!thread) return;
   const login = NativeThreadLoginSchema.safeParse(thread.record.login);
-  if (!login.success || login.data.referenceId !== input.referenceId) return;
+  // An unrelated Thread revision is not an affinity change. A replacement or a newer
+  // departure changes the canonical Login facts and must not consume this result.
+  if (
+    !login.success ||
+    login.data.referenceId !== input.referenceId ||
+    commandInputHash(login.data) !== input.affinityDigest
+  )
+    return;
   const ms = Number(settled.endTimeUnixNano / 1_000_000n);
   // The authenticated journal committed this result clock. A reader's wall clock is not proof.
   if (!Number.isSafeInteger(ms) || ms <= 0 || ms > 8_640_000_000_000_000) return;

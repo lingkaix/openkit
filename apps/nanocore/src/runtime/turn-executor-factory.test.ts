@@ -28667,6 +28667,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'departure-ordinary-collected-reused',
     'departure-ordinary-collected-reused-before-start',
     'departure-ordinary-collected-foreign-target',
+    'departure-ordinary-collected-thread-update',
     'departure-idle',
     'departure-prepublication',
     'departure-lost-ack',
@@ -28744,10 +28745,11 @@ describe('inert initial private Login exchange through the concrete backend sess
       const departure = ending.startsWith('departure-');
       // Gate rule 3: the exact Stop settlement, not local close, owns this Login departure.
       const foreignStopTarget = ending === 'departure-ordinary-collected-foreign-target';
+      const updatesThreadDuringStop = ending === 'departure-ordinary-collected-thread-update';
       const reuseWithoutBinding = ending === 'departure-ordinary-collected-reused-before-start';
       const reusedDeparture = ending === 'departure-ordinary-collected-reused' || reuseWithoutBinding;
       const collectedDeparture =
-        ending === 'departure-ordinary-collected' || reusedDeparture || foreignStopTarget;
+        ending === 'departure-ordinary-collected' || reusedDeparture || foreignStopTarget || updatesThreadDuringStop;
       let requireDeparture = collectedDeparture && !reusedDeparture;
       const liveDeparture = ending === 'departure-ordinary' || collectedDeparture;
       const removalEntered = Promise.withResolvers<void>();
@@ -32317,8 +32319,15 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(
                 exports.some(({ input }) => String(input.relativePath).endsWith(`/${file}`))
               ).toBe(true);
+            if (updatesThreadDuringStop) {
+              const before = privateThreadRow();
+              await store.updateThread(DEMO_WORKSPACE_ID, thread.id, { name: 'Name changed during Stop' });
+              expect(privateThreadRow().revision).toBeGreaterThan(before.revision);
+              expect(privateThread().login).toEqual(before.record.login);
+            }
             releaseWarmReplayDelete.resolve();
             expect((await outcome).kind).toBe('succeeded');
+            if (updatesThreadDuringStop) expect(privateThread().name).toBe('Name changed during Stop');
             expect(
               acceptStart.mock.calls.some(([command]) => command.operation === 'session.close')
             ).toBe(false);

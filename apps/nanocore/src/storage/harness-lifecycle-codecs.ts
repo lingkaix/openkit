@@ -39,8 +39,6 @@ const RuntimeEnvCheckVersionInputSchema = RuntimeEnvCheckVersionCoreSchema.stric
   (value) =>
     Number(value.targetEnvVarName !== undefined) + Number(value.targetPath !== undefined) === 1
 );
-export type RuntimeEnvCheckVersionInput = z.input<typeof RuntimeEnvCheckVersionInputSchema>;
-
 const sessionBindingEnvironment = z.strictObject({
   agentId: identity,
   imageDigest: identity,

@@ -1075,15 +1075,9 @@ interface NanoHostBackendTurnSession {
   runtimeCredentialValues: Record<string, string> | null;
   /** Original dispatch tokens retained only until closeout; restart uses their durable hashes. */
   liveRouteTokens: [string, string, string] | null;
-  runtimeCheckVersions: Array<{
-    targetEnvVarName?: string;
-    targetPath?: string;
-    vaultReferenceId: string;
-    materialVersion: number;
-    grantId: string;
-    planId: string;
-    receiptId: string;
-  }> | null;
+  runtimeCheckVersions: NonNullable<
+    Parameters<typeof queueNanoHostHarnessOperation>[1]['participantClaim']
+  >['runtimeCheckVersions'];
   /** Predecessor resume pair for a new binding; null starts a new native conversation. */
   readonly nativeResume: WorkerGovernanceNativeResume | null;
   /** Original composition fact for this exact package; never restored or shared across Turns. */
@@ -10015,8 +10009,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const workspaceScope = admittedDb
       ? { dataRoot: admittedDb.dataRoot, workspaceId: admittedDb.workspaceId }
       : null;
-    // Freeze the actual Login and Thread revision before Stop can leave the Core. The
-    // Workspace writer rechecks this under the pinned Harness, never after the cascade.
+    // Freeze the canonical affinity before Stop leaves Core. Thread changes outside Login
+    // do not replace this affinity. The Workspace writer checks the pin before the cascade.
     const loginSession =
       operation === 'sandbox.delete' && cleanupTarget
         ? this.sessions.get(identity.packageSnapshotId)
@@ -10034,7 +10028,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (!thread || !projection.success || !projection.data.referenceId) return undefined;
         return {
           referenceId: projection.data.referenceId,
-          threadRevision: thread.revision,
+          affinityDigest: commandInputHash(projection.data),
           harnessInstanceId: loginSession.harnessInstanceId,
           bindingId: loginSession.agentSessionRuntimeBindingId,
           targetId: identity.runtimeTargetId,
