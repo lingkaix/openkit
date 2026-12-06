@@ -39,7 +39,11 @@ import {
 } from './runtime/product-turn-start.js';
 import type { TurnCommandRuntimeContext, TurnExecutor } from './runtime/types.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
-import { listSchedulerAdmissionEntriesForWorkspace } from './scheduler-records.js';
+import {
+  type CoreSchedulerQueueEntry,
+  listSchedulerAdmissionEntriesForWorkspace,
+  requireSchedulerAdmissionEntry,
+} from './scheduler-records.js';
 import { admitCoreScheduler } from './storage/control-store-admission.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { projectProductTurn } from './turn-error-presentation.js';
@@ -49,6 +53,50 @@ type TurnReadModel = z.infer<typeof TurnSchema>;
 
 // Core database identity scopes process-local execution ownership to this App.
 const activeTurnCloseouts = new WeakMap<CoreDb, Map<string, Promise<void>>>();
+
+/** Reads scheduler admission and attempt facts once for Stop/Cancel routing. */
+export function readInterruptSchedulerState(
+  coreDb: CoreDb,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+): {
+  readonly entries: readonly CoreSchedulerQueueEntry[];
+  readonly attempt: ReturnType<typeof listSchedulerExecutionAttemptsForTurn>[number] | undefined;
+  readonly allAdmissions: readonly CoreSchedulerQueueEntry[];
+  readonly attemptCount: number;
+  readonly admission: CoreSchedulerQueueEntry | undefined;
+} {
+  return coreDb.sqlite
+    .transaction(() => {
+      const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId,
+        statuses: ['queued', 'denied', 'admitted'],
+      }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+      const allAdmissions = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+        workspaceId,
+        statuses: ['queued', 'denied', 'admitted', 'cancelled', 'expired'],
+      }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+      const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
+        workspaceId,
+        threadId,
+        turnId,
+      });
+      const attempt = attempts.find((candidate) => candidate.phase !== 'closed');
+      const admission =
+        entries.length === 1
+          ? requireSchedulerAdmissionEntry(coreDb, entries[0]!.queueEntryId, { workspaceId })
+          : undefined;
+      return {
+        entries,
+        allAdmissions,
+        attempt,
+        attemptCount: attempts.length,
+        admission,
+      };
+    })
+    .deferred();
+}
 
 /**
  * Projects one durable Turn onto the ordinary product-safe response shape.
@@ -340,10 +388,8 @@ export async function interruptProductTurn(input: {
       }
 
       if (coreDb) {
-        const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-          workspaceId,
-          statuses: ['queued', 'denied', 'admitted'],
-        }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
+        const { entries, allAdmissions, attempt, attemptCount, admission } =
+          readInterruptSchedulerState(coreDb, workspaceId, threadId, turnId);
         if (
           entries.length === 0 &&
           currentTurn.status === 'pending' &&
@@ -352,10 +398,6 @@ export async function interruptProductTurn(input: {
           currentTurn.triggerSource?.kind === 'handoff'
         ) {
           const claimRequestId = store.readConversationWorkerClaimRequest(currentTurn);
-          const allAdmissions = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-            workspaceId,
-            statuses: ['queued', 'denied', 'admitted', 'cancelled', 'expired'],
-          }).filter((entry) => entry.turnId === turnId && entry.threadId === threadId);
           if (
             claimRequestId &&
             allAdmissions.length === 0 &&
@@ -366,8 +408,7 @@ export async function interruptProductTurn(input: {
               threadId,
               claimRequestId
             ) === turnId &&
-            listSchedulerExecutionAttemptsForTurn(coreDb, { workspaceId, threadId, turnId })
-              .length === 0
+            attemptCount === 0
           ) {
             try {
               const completedAt = new Date().toISOString();
@@ -433,12 +474,13 @@ export async function interruptProductTurn(input: {
             'Turn cancellation has no exact admission owner.',
             409
           );
-        const admission = entries[0]!;
-        const attempt = listSchedulerExecutionAttemptsForTurn(coreDb, {
-          workspaceId,
-          threadId,
-          turnId,
-        }).find((candidate) => candidate.phase !== 'closed');
+        if (!admission || admission.turnId !== turnId || admission.threadId !== threadId) {
+          throw new TurnStartValidationError(
+            'recovery_required',
+            'Turn cancellation has no exact admission owner.',
+            409
+          );
+        }
         if (!attempt && (admission.status === 'queued' || admission.status === 'denied')) {
           await admitCoreScheduler(coreDb, {
             mode: 'cancel',

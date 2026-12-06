@@ -24,6 +24,7 @@ import {
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import type { FsStore } from './lib/store.js';
 import { ProviderRegistry } from './providers/registry.js';
+import * as executionAttempts from './runtime/execution-attempts.js';
 import {
   acceptSchedulerExecutionObservation,
   closeSchedulerExecutionAttemptWithFence,
@@ -46,6 +47,10 @@ import type {
 } from './runtime/types.js';
 import * as workerLoopOwners from './runtime/worker-turn-loop.js';
 import * as schedulerOwners from './scheduler-records.js';
+import {
+  createSchedulerAdmissionEntry,
+  transitionClaimedSchedulerAdmission,
+} from './scheduler-records.js';
 import { closeWorkspaceProductReadHandles } from './storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
@@ -62,7 +67,9 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from './test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { disposeTestStore } from './test-support/store.js';
+import { readInterruptSchedulerState } from './turn-routes.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
@@ -2082,6 +2089,56 @@ describe('Core Turn fast terminal admission', () => {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
       rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Stop scheduler snapshot', () => {
+  it('pairs admission and attempt reads when a backend busy requeue lands between them', () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-turn-interrupt-snapshot-'));
+    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    ensureLocalUser(coreDb);
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const turnId = testEntityId('tu', 'interrupt_snapshot');
+    const threadId = testEntityId('th', 'interrupt_snapshot');
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: LOCAL_ACTOR.id,
+      workspaceId,
+    });
+    const entry = createSchedulerAdmissionEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue_interrupt_snapshot',
+      requestId: 'req_interrupt_snapshot',
+      workspaceId,
+      threadId,
+      turnId,
+      inputRef: schedulerFixtureInput(workspaceId, turnId, 'Stop during preparation.'),
+      requestedAgentId: 'agent_codex_host',
+      triggerActor: LOCAL_ACTOR,
+      now: () => '2026-12-06T00:00:00.000Z',
+    });
+    coreDb.sqlite
+      .transaction(() => {
+        expect(transitionClaimedSchedulerAdmission(coreDb, entry.queueEntryId, 'claim')).toBe(true);
+      })
+      .immediate();
+    const readAttempts = executionAttempts.listSchedulerExecutionAttemptsForTurn;
+    const interleave = vi.spyOn(executionAttempts, 'listSchedulerExecutionAttemptsForTurn');
+    interleave.mockImplementation((db, lineage) => {
+      expect(transitionClaimedSchedulerAdmission(db, entry.queueEntryId, 'requeue')).toBe(true);
+      return readAttempts(db, lineage);
+    });
+    try {
+      const snapshot = readInterruptSchedulerState(coreDb, workspaceId, threadId, turnId);
+      expect(snapshot.entries).toHaveLength(1);
+      expect(snapshot.admission?.status).toBe('queued');
+      expect(snapshot.attempt).toBeUndefined();
+    } finally {
+      interleave.mockRestore();
+      coreDb.sqlite.close();
     }
   });
 });
