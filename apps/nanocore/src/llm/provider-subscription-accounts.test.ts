@@ -7713,7 +7713,11 @@ describe('U4 provider login publication and incomplete login exit (#1049 L303)',
       binding: account.vaultReferenceId ?? null,
       status: account.status,
       gatewayAvailable,
-      presentsCredential: 'value' in auth && JSON.stringify(auth.value).includes(credential.access),
+      // A reopened account with no published binding resolves to no value; that is a refusal, not a crash.
+      presentsCredential:
+        'value' in auth &&
+        auth.value !== undefined &&
+        JSON.stringify(auth.value).includes(credential.access),
       resolvedMaterial: listVaultUseRecords(fixture.coreDb).some(
         (use) => use.vaultReferenceId === referenceId && use.outcome === 'succeeded'
       ),
@@ -7853,7 +7857,8 @@ describe('U4 provider login publication and incomplete login exit (#1049 L303)',
       const notified: string[] = [];
       const fixture: ProviderSubscriptionFixture = createFixture(async (referenceId) => {
         notified.push(referenceId);
-        await closeRevokedCredentialBindings({ coreDb: fixture.coreDb }, { referenceId });
+        // The manager notifies only after its own Core revoke; the Core cascade owns receipt staleness.
+        expect(getVaultReference(fixture.coreDb, referenceId)?.status).toBe('revoked');
       });
       ensureLocalUser(fixture.coreDb);
       const healthy = accountPair('healthy_a');
@@ -8006,7 +8011,8 @@ describe('U4 provider login publication and incomplete login exit (#1049 L303)',
         cascade: coreBefore
           ? { grant: 'revoked', plan: 'revoked', receipt: 'stale-session' }
           : null,
-        notified: coreBefore ? true : expect.any(Boolean),
+        // Card v2 item 4: only a published binding has a runtime binding to invalidate.
+        notified: bound && coreBefore,
         residueUses: 0,
       });
 
