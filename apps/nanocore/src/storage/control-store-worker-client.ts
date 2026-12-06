@@ -204,11 +204,13 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
+import { notifySchedulerCapacityRelease } from '../runtime/scheduler-capacity-wake.js';
 import type {
   ProjectWorkerBackendCleanupInput,
   WorkerBackendCleanupProjectionResult,
 } from '../runtime/worker-backend-cleanup-projection.js';
 import type { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
+import { readWorkerCollectionLoss } from '../runtime/worker-collection-outcome.js';
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
@@ -701,7 +703,12 @@ async function prepareNanoHostReleaseWorkspace(
   );
   const proof = (kind: ExecutionStepKind, operation: string) => {
     const matches = completed.filter(
-      ({ step, carriage }) => step.control.kind === kind && carriage.operation === operation
+      ({ step, carriage }) =>
+        carriage.operation === operation &&
+        (step.control.kind === kind ||
+          (kind === 'collect' &&
+            step.control.kind === 'inspect-cleanup' &&
+            readWorkerCollectionLoss(step.control.outputRefs)?.operation === operation))
     );
     if (matches.length !== 1)
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -1238,7 +1245,9 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
       );
     case 'journal':
       return (
-        command.input.kind === 'settle' || command.input.kind === 'cancel-untouched-preparation'
+        command.input.kind === 'settle' ||
+        command.input.kind === 'cancel-untouched-preparation' ||
+        command.input.kind === 'resolve-covered-collection-loss'
       );
     default:
       return false;
@@ -4214,6 +4223,10 @@ class ControlStoreWorkerClient {
               const coreKey = core.command.database;
               if (this.backupHold || this.databaseHolds.has(coreKey))
                 throw new ControlStoreWorkerError('busy', 'not-committed');
+              const replay =
+                !mode &&
+                'workspaceSteps' in input &&
+                terminalRelease.inspect(reader, input).state === 'settled';
               try {
                 const reply = await this.request({
                   operation: 'nanohost-terminal-release',
@@ -4254,6 +4267,9 @@ class ControlStoreWorkerClient {
                 )
                   throw error;
               }
+              const released = requireSchedulerExecutionAttempt(reader, attemptId);
+              if (!replay && released.phase === 'closed' && released.fenceRef === fenceRef)
+                notifySchedulerCapacityRelease(root);
             } finally {
               reader.sqlite.close();
             }
@@ -7774,6 +7790,49 @@ class ControlStoreWorkerClient {
           }
           throw error;
         }
+      });
+    } finally {
+      lease?.release();
+    }
+  }
+
+  /** Lets the admitted Worker Workspace writer account for only proven collection loss. */
+  async resolveCoveredWorkerCollectionLoss(
+    db: WorkspaceDb,
+    attempt: SchedulerExecutionAttemptRecord,
+    fenceRef: string
+  ): Promise<void> {
+    const scope = nativeProductScope(db.dataRoot, {
+      kind: 'workspace',
+      workspaceId: db.workspaceId,
+    });
+    const database = `workspace:${scope.path}`;
+    const command = {
+      database,
+      path: scope.path,
+      dataRoot: db.dataRoot,
+      create: false,
+      initialize: 'workspace' as const,
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    };
+    const lease = await this.admitWorkspaceWriter(command, true);
+    try {
+      await this.admitOpen(command, lease);
+      await this.postWithNanoHostProof(database, db.dataRoot, async (nanoHostPeers) => {
+        const reply = await this.request({
+          operation: 'journal',
+          database,
+          nanoHostPeers,
+          input: {
+            kind: 'resolve-covered-collection-loss',
+            attemptId: attempt.attemptId,
+            turnId: attempt.turnId,
+            fenceRef,
+          },
+        });
+        if (reply.operation !== 'journal' || reply.resultJson !== 'true')
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
       });
     } finally {
       lease?.release();

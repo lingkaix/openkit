@@ -72,6 +72,8 @@ export async function createNativeTaskAdmissionFixture(
      * exact same envelope. The default fixture Worker posts its final once.
      */
     retryAmbiguousFinal?: boolean;
+    /** Pauses the fixture immediately before the real ordinary scope-release writer. */
+    beforeTerminalScopeRelease?: (attemptId: string, fenceRef: string) => Promise<void>;
     /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
@@ -416,7 +418,12 @@ export async function createNativeTaskAdmissionFixture(
         writeIdleHarnessDrain: owner.writeIdleHarnessDrain,
         releaseStorage: owner.releaseIdleSandboxStorage,
       },
-      releaseTerminalScopes: owner.releaseTerminalScopes,
+      releaseTerminalScopes: options.beforeTerminalScopeRelease
+        ? async (attemptId, fenceRef, mode) => {
+            await options.beforeTerminalScopeRelease!(attemptId, fenceRef);
+            await owner.releaseTerminalScopes(attemptId, fenceRef, mode);
+          }
+        : owner.releaseTerminalScopes,
       writeStorageAttachment: owner.writeStorageAttachment,
       commitCloseout: owner.classifyRecovery,
     },

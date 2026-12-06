@@ -31,6 +31,10 @@ import {
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error-core.js';
 import {
+  workerCollectionLossKind,
+  workerCollectionOperations,
+} from '../runtime/worker-collection-outcome.js';
+import {
   type ControlProductOwner,
   ControlProductPreconditionError,
   getWorkspaceProductReadHandle,
@@ -269,6 +273,14 @@ const modelPayloadFields = {
   bodies: z.array(bodyDescriptorSchema.extend({ state: z.literal('expected') })).optional(),
 };
 const payloadSchemas = {
+  'worker.collection-lost': z.strictObject({
+    kind: z.literal(workerCollectionLossKind),
+    uncollected: z
+      .array(z.enum(workerCollectionOperations))
+      .min(1)
+      .max(3)
+      .refine((operations) => new Set(operations).size === operations.length),
+  }),
   'turn.reap': z
     .object({
       reason: z.string().min(1),
@@ -392,7 +404,10 @@ export function parseWorkObservationRecord(value: unknown): WorkObservationRecor
   if (
     ((row.type.startsWith('model.') || row.type === 'config.model') && row.obs !== 'llm-gateway') ||
     (row.type === 'runtime.observed' && row.obs !== 'worker-shim') ||
-    ((row.type === 'env.bound' || row.type === 'turn.reap') && row.obs !== 'nanocore')
+    ((row.type === 'env.bound' ||
+      row.type === 'turn.reap' ||
+      row.type === 'worker.collection-lost') &&
+      row.obs !== 'nanocore')
   )
     throw new Error('Observation type has the wrong observer');
   if (row.type !== 'content.published' && row.refs?.some((ref) => ref.edge === 'publication'))
@@ -1547,7 +1562,7 @@ function foldObservationPrefix(
           cutoff,
           counter: { sequence, intake, callBytes, callCount: calls.size, budget },
         };
-      if (row.type === 'turn.reap') {
+      if (row.type === 'turn.reap' || row.type === 'worker.collection-lost') {
         sequence = row.seq;
         continue;
       }
@@ -1652,7 +1667,7 @@ export function applyControlWorkObservation(
   sqlite: Database.Database,
   owner: ControlProductOwner,
   value: ControlWorkObservationInput,
-  terminalReap = false,
+  terminalReap: boolean | 'worker-collection-loss' = false,
   retainedProvenanceBytes = 0
 ): ControlWorkObservationResult {
   if (!sqlite.inTransaction || sqlite.readonly)
@@ -1729,6 +1744,20 @@ export function applyControlWorkObservation(
       candidate.id !== `turn.reap:${input.turnId}`)
   )
     throw new Error('turn.reap requires the native terminal Turn in the same transition');
+  const collectionLoss = candidate.type === 'worker.collection-lost';
+  if (
+    collectionLoss &&
+    (terminalReap !== 'worker-collection-loss' ||
+      owner.kind !== 'workspace' ||
+      binding.turn.status !== 'interrupted' ||
+      !binding.turn.completedAt ||
+      candidate.ts !== reapCompletionClock(binding.turn.completedAt) ||
+      candidate.id !== `worker.collection-lost:${input.turnId}` ||
+      candidate.obs !== 'nanocore' ||
+      candidate.ret !== 'turn-evidence' ||
+      input.bodies.length !== 0)
+  )
+    throw new ControlProductPreconditionError();
   const priorCompanion = readControlWorkObservation(sqlite, owner, {
     ...input,
     id: `${candidate.id}:publication`,
@@ -1746,8 +1775,12 @@ export function applyControlWorkObservation(
   if (!existing) {
     const cutoff = binding.turn.observationCutoff;
     if (candidate.type === 'turn.reap') {
-      if (!terminalReap && (candidate.payload.truncation !== undefined || cutoff))
+      if (terminalReap !== true && (candidate.payload.truncation !== undefined || cutoff))
         throw new Error('Observation truncation belongs to the terminal writer');
+    } else if (collectionLoss) {
+      // One bounded terminal diagnostic, independent of the ordinary collection cutoff.
+      if (binding.turn.observationCounter?.sequence === tail.count)
+        counter = binding.turn.observationCounter;
     } else if (candidate.type === 'model.capture-gap' && isObservationCompanion(candidate)) {
       // The parent already paid for this exact closeout slot.
       if (binding.turn.observationCounter?.sequence === tail.count)

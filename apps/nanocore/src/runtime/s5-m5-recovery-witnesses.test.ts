@@ -11,13 +11,24 @@
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from '../config/runtime-config.js';
+import { ProviderRegistry } from '../providers/registry.js';
+import {
+  listSchedulerAdmissionEntriesForWorkspace,
+  requireSchedulerAdmissionEntry,
+} from '../scheduler-records.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { NanoHostWorkerRetirementCoveredSchema } from '../storage/nanohost-recovery-codecs.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+import { readWorkObservations } from '../storage/work-observations.js';
 import {
   readWorkerRetirementCoverage,
   readWorkerRetirementCoverRequest,
@@ -26,6 +37,7 @@ import {
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
+import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import {
   createS5LiveCoreFixture,
@@ -44,6 +56,12 @@ import { readNanoHostThreadAgentSessionBinding } from './nanohost-harness.js';
 import { prepareNanoHostHarnessOperation } from './nanohost-harness-records.js';
 import { readOriginalNanoHostRetirementProof } from './nanohost-retirement-proof.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
+import { subscribeSchedulerCapacityWake } from './scheduler-capacity-wake.js';
+import { startSchedulerDispatchRetryService } from './scheduler-dispatch-service.js';
+import {
+  readWorkerCollectionLoss,
+  workerCollectionOperations,
+} from './worker-collection-outcome.js';
 import { beginWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
 import {
@@ -171,13 +189,14 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     'cold queued inspection',
     'M6 R2 native coverage',
     'M6 covered restart before O18',
-    'M6 cover holds without output proof',
+    'M6 cover ordinary release without collected output',
     'M6 P4 native quarantine',
   ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s)',
     async (cut) => {
       const sameEpoch = cut === 'same Epoch';
       const m6Cover = cut.startsWith('M6 ');
+      const ordinaryRelease = cut === 'M6 cover ordinary release without collected output';
       const cleanups: Array<() => Promise<void>> = [];
       const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
       let pass: Promise<void> | undefined;
@@ -301,8 +320,59 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             { timeout: 8000 }
           );
         }
+        const fifo = ordinaryRelease
+          ? await (async () => {
+              const thread = await live.store.createThread(
+                attempt.workspaceId,
+                'First waiting Thread'
+              );
+              const lastThread = await live.store.createThread(
+                attempt.workspaceId,
+                'Second waiting Thread'
+              );
+              const turn = await live.startTask(
+                REQ('201'),
+                'First eligible FIFO Turn',
+                attempt.workspaceId,
+                thread.id
+              );
+              const last = await live.startTask(
+                REQ('202'),
+                'Second eligible FIFO Turn',
+                attempt.workspaceId,
+                lastThread.id
+              );
+              const entries = listSchedulerAdmissionEntriesForWorkspace(live.coreDb, {
+                workspaceId: attempt.workspaceId,
+                statuses: ['queued', 'admitted'],
+              });
+              const waiting = entries.filter(
+                (entry) => entry.turnId === turn || entry.turnId === last
+              );
+              expect(waiting.map((entry) => [entry.turnId, entry.status])).toEqual([
+                [turn, 'queued'],
+                [last, 'queued'],
+              ]);
+              expect(live.readOpenAttempts().map((entry) => entry.attemptId)).toEqual([
+                attempt.attemptId,
+              ]);
+              return waiting;
+            })()
+          : undefined;
+        if (ordinaryRelease) {
+          // Killing Core cannot publish a live failure. The in-process peer shutdown can, so
+          // stop only the old Store's terminal write at this crash cut (never the cold owner).
+          const oldTerminal = vi
+            .spyOn(live.store, 'completeTurn')
+            .mockRejectedValue(new Error('Old Core stopped at crash cut.'));
+          register(async () => {
+            oldTerminal.mockRestore();
+          });
+          expect(live.store.getTurnById(attempt.turnId).status).toBe('running');
+        }
         await live.crashCore();
         const cold = await live.openColdCore(register);
+        if (ordinaryRelease) expect(cold.store.getTurnById(attempt.turnId).status).toBe('running');
         await cold.boot();
         if (queuedInspection) {
           // The shim is absent. Retain the exact prepared slot without simulating a poll or result.
@@ -796,25 +866,140 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           });
           await reopenedNative.harnessLifecycle(input);
           expect(reopened.readStorageBindings()[0]).toEqual(idle);
-          if (cut === 'M6 cover holds without output proof') {
+          if (ordinaryRelease) {
             const noSend = vi.spyOn(reopened.dispatch, 'effect');
+            let wakes = 0;
+            const unsubscribe = subscribeSchedulerCapacityWake(reopened.coreDb.dataRoot, () => {
+              wakes += 1;
+            });
+            register(async () => {
+              unsubscribe();
+            });
             await reopened.boot();
             expect((await reopened.connectAndReady(S5_HEPOCH_E3)).status).toBe(204);
             const maintenance = () =>
               runNanoHostAttemptRecoveryMaintenance(reopened.coreDb, {
                 ...reopened.recovery,
                 now: () => afterDeadline,
+                releaseRecoveryScopes: async (attemptId, fenceRef) => {
+                  const current = reopened.readAttempt(attemptId);
+                  const view = openAdmittedWorkspaceReadDb(
+                    reopened.coreDb.dataRoot,
+                    attempt.workspaceId
+                  );
+                  try {
+                    const refusal = (fence: string) =>
+                      expect(
+                        getControlStoreWorkerClient().resolveCoveredWorkerCollectionLoss(
+                          view,
+                          current,
+                          fence
+                        )
+                      ).rejects.toMatchObject({
+                        code: 'owner-recovery-required',
+                        commit: 'not-committed',
+                      });
+                    const assertExcluded = () => {
+                      expect(reopened.readAttempt(attemptId)).toMatchObject({
+                        phase: 'closing',
+                        fenceRef,
+                      });
+                      expect(wakes).toBe(0);
+                      expect(noSend).not.toHaveBeenCalled();
+                      for (const entry of fifo!)
+                        expect(
+                          requireSchedulerAdmissionEntry(reopened.coreDb, entry.queueEntryId, {
+                            workspaceId: entry.workspaceId,
+                          })
+                        ).toEqual(entry);
+                      expect(
+                        readOriginalNanoHostEffectCensus(view, current)?.leaves.some(
+                          ({ original }) =>
+                            readWorkerCollectionLoss(original.control.outputRefs) !== null
+                        )
+                      ).toBe(false);
+                    };
+                    expect(reopened.readBackendSession(attemptId)?.state).toBe('cleaned');
+                    expect(reopened.store.getTurnById(attempt.turnId).status).toBe('interrupted');
+                    await refusal(commandInputHash({ differentFence: fenceRef }));
+                    assertExcluded();
+                    const nativeState = (before: string, after: string) =>
+                      mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
+                        expect(
+                          sqlite
+                            .prepare(
+                              'UPDATE worker_backend_sessions SET state=? WHERE attempt_id=? AND state=?'
+                            )
+                            .run(after, attemptId, before).changes
+                        ).toBe(1);
+                      });
+                    nativeState('cleaned', 'physical-cleaned');
+                    try {
+                      await refusal(fenceRef);
+                      assertExcluded();
+                    } finally {
+                      nativeState('physical-cleaned', 'cleaned');
+                    }
+                    const coverKey = (before: string, after: string) =>
+                      mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
+                        expect(
+                          sqlite
+                            .prepare(
+                              'UPDATE worker_retirement_coverage SET member_key=? WHERE retirement_ref=? AND member_key=?'
+                            )
+                            .run(after, canonicalJsonText(request.retirementRef), before).changes
+                        ).toBe(1);
+                      });
+                    coverKey('original', 'fixture-absent');
+                    try {
+                      await refusal(fenceRef);
+                      assertExcluded();
+                    } finally {
+                      coverKey('fixture-absent', 'original');
+                    }
+                  } finally {
+                    view.sqlite.close();
+                  }
+                  await reopened.recovery.releaseRecoveryScopes!(attemptId, fenceRef);
+                },
               });
             await maintenance();
             expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
             expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('physical-cleaned');
-            await expect(maintenance()).rejects.toSatisfy(
-              (error: unknown) =>
-                error instanceof AggregateError &&
-                error.errors.some((entry) => entry?.code === 'owner-recovery-required')
-            );
+            const queue = () =>
+              fifo!.map((entry) =>
+                requireSchedulerAdmissionEntry(reopened.coreDb, entry.queueEntryId, {
+                  workspaceId: entry.workspaceId,
+                })
+              );
+            const retry = startSchedulerDispatchRetryService({
+              coreDb: reopened.coreDb,
+              store: reopened.store,
+              turnExecutor: reopened.runtime.turnExecutor,
+              executionBackend: reopened.runtime.turnExecutor.executionBackend!,
+              intervalMs: 30_000,
+              setInterval: () => 0,
+              clearInterval: () => {},
+              runtimeConfigSnapshot: () =>
+                createInMemoryRuntimeConfigSnapshot({
+                  dataRoot: reopened.coreDb.dataRoot,
+                  agentManifests: [live.setup.manifest],
+                  gatewayConfig: createTestGatewayConfig(),
+                  providerRegistry: new ProviderRegistry([]),
+                  workspaceConfigs: loadRuntimeConfig(reopened.coreDb.dataRoot).workspaceConfigs,
+                  openKitConfig: {},
+                }),
+            });
+            register(async () => {
+              retry.stop();
+            });
+            await retry.runOnce();
+            expect(queue()).toEqual(fifo);
+            expect(wakes).toBe(0);
+            expect(noSend).not.toHaveBeenCalled();
+            await maintenance();
             expect(reopened.readAttempt(attempt.attemptId)).toMatchObject({
-              phase: 'closing',
+              phase: 'closed',
               fenceRef: receipt!.receiptDigest,
             });
             expect(reopened.readBackendSession(attempt.attemptId)?.state).toBe('cleaned');
@@ -835,14 +1020,36 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
                 leaves?.some(
                   ({ original }) =>
                     original.carriage.operation === 'worker.collect.publication' &&
+                    original.control.kind === 'collect' &&
                     original.state === 'completed'
                 )
               ).toBe(false);
+              expect(
+                leaves?.flatMap(({ original }) => {
+                  const loss = readWorkerCollectionLoss(original.control.outputRefs);
+                  return loss ? [loss.operation] : [];
+                })
+              ).toEqual(workerCollectionOperations);
+              expect(
+                readWorkObservations(view, { threadId: attempt.threadId, turnId: attempt.turnId })
+              ).toContainEqual(
+                expect.objectContaining({
+                  type: 'worker.collection-lost',
+                  payload: expect.objectContaining({ uncollected: workerCollectionOperations }),
+                })
+              );
             } finally {
               view.sqlite.close();
             }
             expect(reopened.store.getTurnById(attempt.turnId).status).toBe('interrupted');
-            expect(noSend).not.toHaveBeenCalled();
+            expect(wakes).toBe(1);
+            await vi.waitFor(() => {
+              expect(queue()[0]).toMatchObject({
+                queueEntryId: fifo![0]!.queueEntryId,
+                status: 'admitted',
+              });
+            });
+            expect(queue()[1]).toEqual(fifo![1]);
             return;
           }
           // Advance only the Native storage fixture via its real reservation and activation CAS.
@@ -950,6 +1157,154 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     },
     60_000
   );
+
+  it('admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    const register = (fn: () => Promise<void>) => cleanups.push(fn);
+    let entered: { attemptId: string; fenceRef: string } | undefined;
+    const resume = Promise.withResolvers<void>();
+    try {
+      const live = await createS5LiveCoreFixture(register, 'accepted-final-fifo', {
+        beforeTerminalScopeRelease: async (attemptId, fenceRef) => {
+          entered = { attemptId, fenceRef };
+          await resume.promise;
+        },
+      });
+      const original = await live.startTask(
+        REQ('210'),
+        'Retain the accepted final before ordinary release'
+      );
+      const handle = live.native.executionFor(original);
+      await handle.launched.promise;
+      const [attempt] = live.readOpenAttempts();
+      expect(attempt?.turnId).toBe(original);
+      const thread = await live.store.createThread(
+        DEMO_WORKSPACE_ID,
+        'Waiting for accepted final closeout'
+      );
+      const next = await live.startTask(
+        REQ('211'),
+        'FIFO successor of accepted final',
+        DEMO_WORKSPACE_ID,
+        thread.id
+      );
+      const [entry] = listSchedulerAdmissionEntriesForWorkspace(live.coreDb, {
+        workspaceId: DEMO_WORKSPACE_ID,
+        statuses: ['queued'],
+      });
+      expect(entry).toMatchObject({ turnId: next, status: 'queued' });
+      const queued = () =>
+        requireSchedulerAdmissionEntry(live.coreDb, entry!.queueEntryId, {
+          workspaceId: DEMO_WORKSPACE_ID,
+        });
+      let wakes = 0;
+      const unsubscribe = subscribeSchedulerCapacityWake(live.coreDb.dataRoot, () => {
+        wakes += 1;
+      });
+      register(async () => {
+        unsubscribe();
+      });
+      const retry = startSchedulerDispatchRetryService({
+        coreDb: live.coreDb,
+        store: live.store,
+        turnExecutor: live.native.executor,
+        executionBackend: live.native.executor.executionBackend!,
+        intervalMs: 30_000,
+        setInterval: () => 0,
+        clearInterval: () => {},
+        runtimeConfigSnapshot: () =>
+          createInMemoryRuntimeConfigSnapshot({
+            dataRoot: live.coreDb.dataRoot,
+            agentManifests: [live.setup.manifest],
+            gatewayConfig: createTestGatewayConfig(),
+            providerRegistry: new ProviderRegistry([]),
+            workspaceConfigs: loadRuntimeConfig(live.coreDb.dataRoot).workspaceConfigs,
+            openKitConfig: {},
+          }),
+      });
+      register(async () => {
+        retry.stop();
+      });
+      await retry.runOnce();
+      expect(queued()).toEqual(entry);
+      handle.completion.resolve();
+      await vi.waitFor(
+        () => {
+          const session = live
+            .readBackendSessions()
+            .find((session) => session.attemptId === attempt!.attemptId);
+          expect({
+            entered: !!entered,
+            turn: live.store.getTurnById(original).status,
+            state: session?.state,
+            phase: live.readOpenAttempts().find((row) => row.attemptId === attempt!.attemptId)
+              ?.phase,
+            release: live.native.executor.releaseResults.at(-1)?.state,
+          }).toMatchObject({ entered: true });
+        },
+        { timeout: 8_000 }
+      );
+      const { fenceRef } = entered!;
+      expect(entered!.attemptId).toBe(attempt!.attemptId);
+      expect(
+        live.readBackendSessions().find(({ attemptId }) => attemptId === attempt!.attemptId)?.state
+      ).toBe('cleaned');
+      expect(live.store.getTurnById(original).status).toBe('completed');
+      expect(
+        readAdmittedTestNanoHost(
+          live.coreDb,
+          (sqlite) =>
+            inspectAcceptedNanoHostFinalInDb(live.coreDb, sqlite, attempt!.attemptId).state
+        )
+      ).toBe('settled');
+      const coreReceipt = () =>
+        live.coreDb.sqlite
+          .prepare(`SELECT state FROM control_execution_steps
+        WHERE execution_id=? AND step_id='worker-terminal-release'`)
+          .pluck()
+          .get(attempt!.attemptId);
+      expect(coreReceipt()).toBeUndefined();
+      await retry.runOnce();
+      expect(queued()).toEqual(entry);
+      expect(wakes).toBe(0);
+      expect(live.native.executor.launches).toBe(1);
+      const workspace = openAdmittedWorkspaceReadDb(live.coreDb.dataRoot, DEMO_WORKSPACE_ID);
+      try {
+        const census = readOriginalNanoHostEffectCensus(workspace, attempt!);
+        for (const operation of workerCollectionOperations) {
+          expect(
+            census?.leaves
+              .filter(({ original: step }) => step.carriage.operation === operation)
+              .map(({ original: step }) => [step.control.kind, step.state])
+          ).toEqual([['collect', 'completed']]);
+        }
+        expect(
+          census?.leaves.find(({ original: step }) => step.carriage.operation === 'worker.release')
+            ?.original.control.outputRefs
+        ).toEqual([fenceRef]);
+        expect(
+          readWorkObservations(workspace, { threadId: DEMO_THREAD_ID, turnId: original }).some(
+            (observation) => observation.type === 'worker.collection-lost'
+          )
+        ).toBe(false);
+      } finally {
+        workspace.sqlite.close();
+      }
+      resume.resolve();
+      await vi.waitFor(
+        () => {
+          expect(coreReceipt()).toBe('completed');
+          expect(wakes).toBe(1);
+          expect(queued()).toMatchObject({ queueEntryId: entry!.queueEntryId, status: 'admitted' });
+        },
+        { timeout: 10_000 }
+      );
+      expect(live.readOpenAttempts().some((current) => current.turnId === next)).toBe(true);
+    } finally {
+      resume.resolve();
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    }
+  }, 45_000);
 
   // ---------------------------------------------------------------------------
   // 2. Holds-89 Row B + Holds 8/9/15 (accepted final + pending capture + KL-WS)

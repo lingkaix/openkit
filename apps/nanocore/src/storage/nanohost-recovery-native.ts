@@ -70,6 +70,7 @@ import {
   NanoHostWorkerRecoveryState,
   type NanoHostWorkerRetirementCovered,
   type NanoHostWorkspaceCleanupProof,
+  nanoHostPhysicalCleanupFenceRef,
   nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
 } from './nanohost-recovery-codecs.js';
@@ -1424,10 +1425,18 @@ export function verifyNanoHostTerminalDrainAndRevocation(
     !native ||
     native.session.state !== 'cleaned' ||
     native.session.workspaceHandoffState !== 'complete' ||
-    !native.session.physicalCleanedAt ||
-    fenceRef !== `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`
+    !native.session.physicalCleanedAt
   )
     return false;
+  if (fenceRef !== `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`) {
+    const physical = readNanoHostRecoveryLease(sqlite, lease).proof.physicalCleanup;
+    if (
+      !physical ||
+      physical.observedAt !== native.session.physicalCleanedAt ||
+      fenceRef !== nanoHostPhysicalCleanupFenceRef(attempt, physical)
+    )
+      return false;
+  }
 
   // Historical route hashes remain evidence. Live route authorization requires the current open
   // Core phase and launching Native placement, both revoked for this exact retained tuple.
