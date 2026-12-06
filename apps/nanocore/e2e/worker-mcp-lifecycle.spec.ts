@@ -173,6 +173,7 @@ interface EffectCommand {
   incarnationId: string;
   sandboxBindingRef: string;
   sandboxIntegrationBindingRef: string;
+  collectionId: string;
   mode: 'baseline' | 'capture';
   relativePath: string;
   presence: string;
@@ -184,6 +185,7 @@ interface EffectCommand {
     threadId: string;
     turnId: string;
     maxActiveTurns: number;
+    resume: { digest: string } | null;
     contextPackageId: string;
     capabilityToken: string;
     workerControlToken: string;
@@ -434,6 +436,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 3,
+      expectedResumeDigest: warmNativeHandleDigest,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
       startupPredecessor: {
         sandboxId: siblingTurn.sandboxId,
@@ -581,6 +584,7 @@ async function runPublicWorkerMcpTurn(input: {
   requestId: string;
   callFile: string;
   expectedMcpCalls: number;
+  expectedResumeDigest?: string;
   delayedAck?: {
     beforeToolOutput(callback: () => Promise<void>): void;
     wait(sequence: number): Promise<void>;
@@ -588,6 +592,7 @@ async function runPublicWorkerMcpTurn(input: {
   priorArtifact?: { artifactId: string; turnId: string };
   keepResidentForRestart?: boolean;
   retiringSandbox?: {
+    packageSnapshotId: string;
     sandboxId: string;
     incarnationId: string;
     integrationBindingRef: string;
@@ -628,7 +633,20 @@ async function runPublicWorkerMcpTurn(input: {
 
   const retiring = input.retiringSandbox;
   if (retiring) {
-    // Idle continuity first closes the original Harness binding. Only the later exact Stop retires it.
+    // The old workspace is collected before private state can close. Serve that effect on the old lineage, not the incoming Turn's capture loop.
+    const collection = await waitForEffect(h2, 'workspace.collect', () => taskFailure);
+    assert.equal(collection.command.mode, 'capture');
+    assert.equal(collection.command.sandboxId, retiring.sandboxId);
+    assert.equal(
+      collection.command.collectionId,
+      `successor-${createHash('sha256').update(retiring.packageSnapshotId).digest('hex')}`
+    );
+    assert.equal(
+      (await pollHarness(h2, retiring.integrationBindingRef, retiring.sandboxBindingRef)).status,
+      204
+    );
+    assert.equal(await settleEmptyWorkspaceCollection(h2, collection.response), 'capture');
+    // Only the later exact Stop disposes the original resident.
     const close = await waitForHarnessOperation(
       h2,
       retiring.integrationBindingRef,
@@ -791,10 +809,11 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
+        assert.equal(opened.body.resume?.digest ?? null, input.expectedResumeDigest ?? null);
         await settleHarness(h2, integrationBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
-          nativeHandleDigest: null,
-          nativeHandleState: 'pending',
+          nativeHandleDigest: input.expectedResumeDigest ?? null,
+          nativeHandleState: input.expectedResumeDigest ? 'ready' : 'pending',
           state: 'open',
         });
       } else {
@@ -1039,7 +1058,7 @@ async function runPublicWorkerMcpTurn(input: {
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
     cleanupState: 'clean',
-    nativeHandleDigest: input.keepResidentForRestart ? 'a'.repeat(64) : null,
+    nativeHandleDigest: input.keepResidentForRestart ? warmNativeHandleDigest : null,
     nativeHandleState: input.keepResidentForRestart ? 'ready' : 'pending',
     state: 'open',
   });
@@ -1203,6 +1222,7 @@ async function runPublicWorkerMcpTurn(input: {
   );
   assert.ok(importCount >= 1);
   return {
+    packageSnapshotId: environmentPackage.snapshotId,
     turnId: task.turn.id,
     sandboxId,
     incarnationId,
@@ -1213,6 +1233,7 @@ async function runPublicWorkerMcpTurn(input: {
   };
 }
 
+const warmNativeHandleDigest = 'a'.repeat(64);
 const inferencePrompt = { role: 'user', content: 'Call echo, then answer with its result.' };
 const inferenceTool = {
   type: 'function',
