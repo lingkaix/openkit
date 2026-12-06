@@ -341,6 +341,24 @@ type PairInspection =
       readonly entry: VaultReferenceInventoryEntry;
       /** Exact active-or-revoked Core reference row. */
       readonly coreReference: VaultReferenceRecord;
+    }
+  | {
+      /** Strict unbound account with an authenticated, unpublished first Vault version. */
+      readonly kind: 'unpublished';
+      /** Durable account authority. */
+      readonly record: ProviderSubscriptionAccountRecord;
+      /** Exact live material or a tombstone awaiting Core revocation. */
+      readonly entry: VaultReferenceInventoryEntry;
+      /** Exact active Core reference row. */
+      readonly coreReference: VaultReferenceRecord;
+    }
+  | {
+      /** Legacy binding with complete Vault absence and no competing account binding. */
+      readonly kind: 'missing-material';
+      /** Durable account authority. */
+      readonly record: ProviderSubscriptionAccountRecord;
+      /** Exact Core row when the legacy publisher reached Core insertion. */
+      readonly coreReference: VaultReferenceRecord | null;
     };
 
 /** Cached pair runtime generation used to invalidate released handles. */
@@ -922,16 +940,21 @@ export class ProviderSubscriptionAccountManager {
       exactPair,
       async () => {
         // Settlement must run outside the mutation fence because login completion also takes it.
+        let settledLogin: PairLoginState | null = null;
         for (;;) {
-          const interactionId = await this.withPairFence(exactPair, async () => {
+          const pendingLogin = await this.withPairFence(exactPair, async () => {
             let inspection = this.inspectPair(exactPair, true);
             if (inspection.kind === 'absent') throw accountNotFoundError();
-            const login = this.handles.get(pairKey(exactPair))?.login;
-            if (login) {
-              login.settling = true;
-              return login.interactionId;
+            const state = this.handles.get(pairKey(exactPair));
+            if (state?.login) {
+              if (state.login !== settledLogin) {
+                state.login.settling = true;
+                return state.login;
+              }
+              state.login = null;
+              state.loginError = null;
             }
-            if (inspection.kind === 'live' || inspection.kind === 'current-tombstone') {
+            if (inspection.kind !== 'unbound') {
               await this.removeCredential(exactPair, inspection, true);
               inspection = this.inspectPair(exactPair);
             }
@@ -940,8 +963,10 @@ export class ProviderSubscriptionAccountManager {
             this.invalidateHandle(exactPair);
             return null;
           });
-          if (interactionId === null) return;
-          await this.cancelLogin(exactPair, interactionId);
+          if (pendingLogin === null) return;
+          pendingLogin.controller.abort();
+          await pendingLogin.task;
+          settledLogin = pendingLogin;
         }
       },
       audit
@@ -984,13 +1009,10 @@ export class ProviderSubscriptionAccountManager {
           recordsBySlot.get(accountSlotId) ?? null,
           inventory
         );
-        if (inspection.kind === 'unbound') {
-          accounts.push(this.accountSnapshot(inspection));
-        } else if (inspection.kind === 'live') {
-          accounts.push(this.accountSnapshot(inspection));
-        } else if (inspection.kind === 'current-tombstone') {
+        if (inspection.kind === 'current-tombstone' || inspection.kind === 'missing-material') {
           throw persistenceError();
         }
+        if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
       return accounts;
@@ -1266,7 +1288,7 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Settles any active login and delegates credential revocation to stock Models logout.
+   * Settles active login, revokes unpublished residue directly, and uses Models for ordinary logout.
    *
    * @param pair Provider-slot identity.
    * @returns Sanitized logged-out account status.
@@ -1295,19 +1317,34 @@ export class ProviderSubscriptionAccountManager {
       await admitted.login.task;
     }
     try {
+      const recovered = await this.withPairFence(exactPair, async () => {
+        this.requireActiveHandle(admitted.state);
+        if (admitted.state.login && admitted.state.login !== admitted.login) {
+          throw persistenceError();
+        }
+        const inspection = this.inspectPair(exactPair, true);
+        if (inspection.kind === 'absent') throw accountNotFoundError();
+        if (inspection.kind === 'live' || inspection.kind === 'unbound') return undefined;
+
+        // The SDK reads live credentials on logout. Recovery only needs inventory and revocation.
+        await this.removeCredential(exactPair, inspection, true);
+        admitted.state.login = null;
+        admitted.state.loginError = null;
+        return this.reconcileAccountInsideFence(exactPair);
+      });
+      if (recovered) return recovered;
+
       await admitted.state.handle.models.logout(exactPair.subscriptionProviderId);
+      return await this.withPairFence(exactPair, async () => {
+        if (admitted.state.login === admitted.login) {
+          admitted.state.login = null;
+        }
+        admitted.state.loginError = null;
+        return this.reconcileAccountInsideFence(exactPair);
+      });
     } catch (error) {
       throw normalizeAccountError(error);
     }
-    return this.withPairFence(exactPair, async () => {
-      if (admitted.state.login === admitted.login) {
-        admitted.state.login = null;
-      }
-      admitted.state.loginError = null;
-      return this.reconcileAccountInsideFence(exactPair);
-    }).catch((error) => {
-      throw normalizeAccountError(error);
-    });
   }
 
   /**
@@ -1320,11 +1357,7 @@ export class ProviderSubscriptionAccountManager {
   public async reconcileAccount(
     pair: ProviderSubscriptionAccountPair
   ): Promise<ProviderSubscriptionAccountSnapshot> {
-    const exactPair = this.requirePair(pair);
-
-    return this.withLifecycleAudit('provider_subscription.reconcile', exactPair, () =>
-      this.withPairFence(exactPair, async () => this.reconcileAccountInsideFence(exactPair))
-    );
+    return this.reconcileAccountWithAudit(this.requirePair(pair), false);
   }
 
   /**
@@ -1348,7 +1381,7 @@ export class ProviderSubscriptionAccountManager {
 
     const reconciled: ProviderSubscriptionAccountSnapshot[] = [];
     for (const pair of pairs) {
-      reconciled.push(await this.reconcileAccount(pair));
+      reconciled.push(await this.reconcileAccountWithAudit(pair, true));
     }
     return reconciled;
   }
@@ -1416,7 +1449,11 @@ export class ProviderSubscriptionAccountManager {
         return this.withPairFence(pair, async () => {
           this.requireActiveHandle(state);
           const inspection = this.inspectPair(pair, true);
-          if (inspection.kind === 'absent') {
+          if (
+            inspection.kind === 'absent' ||
+            inspection.kind === 'unpublished' ||
+            inspection.kind === 'missing-material'
+          ) {
             throw persistenceError();
           }
           if (inspection.kind === 'unbound') {
@@ -1441,11 +1478,17 @@ export class ProviderSubscriptionAccountManager {
       list: async () => {
         try {
           this.requireActiveHandle(state);
-          const inspection = this.inspectPair(pair);
+          const record = this.readAccount(pair);
           const inventory = this.listInventory();
+          const inspection = this.classifyPair(pair, record, inventory);
+          if (inspection.kind !== 'live' && inspection.kind !== 'unbound') {
+            throw persistenceError();
+          }
+          const inspected = new Set([pairKey(pair)]);
           for (const entry of inventory) {
             const candidate = entry.providerSubscriptionAccount;
-            if (candidate && !samePair(candidate, pair)) {
+            if (candidate && !inspected.has(pairKey(candidate))) {
+              inspected.add(pairKey(candidate));
               const candidateInspection = this.classifyPair(
                 candidate,
                 this.readAccount(candidate),
@@ -1455,9 +1498,6 @@ export class ProviderSubscriptionAccountManager {
                 throw persistenceError();
               }
             }
-          }
-          if (inspection.kind === 'absent') {
-            throw persistenceError();
           }
           return inspection.kind === 'live'
             ? [{ providerId: pair.subscriptionProviderId, type: 'oauth' as const }]
@@ -1540,12 +1580,6 @@ export class ProviderSubscriptionAccountManager {
                 throw persistenceError();
               }
 
-              const boundRecord: ProviderSubscriptionAccountRecord = {
-                ...inspection.record,
-                updatedAt: this.monotonicTimestamp(inspection.record.updatedAt),
-                vaultReferenceId: referenceId,
-              };
-              this.writeAccount(boundRecord);
               const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
                 backendKind: 'encrypted-file',
                 backendLocator: `encrypted-file://server/vault/${referenceId}`,
@@ -1570,16 +1604,14 @@ export class ProviderSubscriptionAccountManager {
                 },
                 referenceId,
               });
-              if (
-                entry.referenceId !== referenceId ||
-                entry.currentVersion !== 1 ||
-                entry.revoked ||
-                !samePair(entry.providerSubscriptionAccount, pair)
-              ) {
+              if (entry.revoked || !isExactInitialEntry(entry, referenceId, pair)) {
                 throw persistenceError();
               }
               try {
-                this.writeLoggedInProjection(boundRecord);
+                this.writeLoggedInProjection({
+                  ...inspection.record,
+                  vaultReferenceId: referenceId,
+                });
               } catch {
                 throw new ProviderSubscriptionAccountError(
                   'provider_subscription_projection_failed',
@@ -1820,7 +1852,7 @@ export class ProviderSubscriptionAccountManager {
    * @returns Sanitized account with observations only for its exact live material version.
    */
   private accountSnapshot(
-    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' }>,
+    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' | 'unpublished' }>,
     record = inspection.record
   ): ProviderSubscriptionAccountSnapshot {
     const state = this.handles.get(pairKey(record));
@@ -1835,16 +1867,32 @@ export class ProviderSubscriptionAccountManager {
     return { ...account, inferenceObservation: structuredClone(observation) };
   }
 
+  /** Runs the audited reconciliation for one pair or an entry in aggregate inventory. */
+  private async reconcileAccountWithAudit(
+    pair: ProviderSubscriptionAccountPair,
+    allowUnpublished: boolean
+  ): Promise<ProviderSubscriptionAccountSnapshot> {
+    return this.withLifecycleAudit('provider_subscription.reconcile', pair, () =>
+      this.withPairFence(pair, () => this.reconcileAccountInsideFence(pair, allowUnpublished))
+    );
+  }
+
   /**
    * Reconciles one account while its pair fence is held.
    *
    * @param pair Provider-slot identity.
+   * @param allowUnpublished Whether aggregate reconciliation may show a read-only projection.
    * @returns Sanitized reconciled snapshot.
    */
   private async reconcileAccountInsideFence(
-    pair: ProviderSubscriptionAccountPair
+    pair: ProviderSubscriptionAccountPair,
+    allowUnpublished = false
   ): Promise<ProviderSubscriptionAccountSnapshot> {
-    const inspection = this.requireExistingOrdinaryInspection(this.inspectPair(pair));
+    const classified = this.inspectPair(pair, allowUnpublished);
+    if (allowUnpublished && classified.kind === 'unpublished') {
+      return this.accountSnapshot(classified);
+    }
+    const inspection = this.requireExistingOrdinaryInspection(classified);
     if (inspection.kind === 'live') {
       await this.advanceCoreVersion(inspection.coreReference, inspection.entry.currentVersion);
       const record = this.loggedInRecord(inspection.record);
@@ -1878,47 +1926,56 @@ export class ProviderSubscriptionAccountManager {
    * Completes backend, Core, and account credential removal in fixed order.
    *
    * @param pair Provider-slot identity.
-   * @param inspection Live or current-tombstone inspection.
-   * @param audit Whether this direct account delete should emit credential-revoke evidence.
+   * @param inspection Exact credential or residue admitted for removal.
+   * @param audit Whether to emit credential-revoke evidence for this direct removal.
    */
   private async removeCredential(
     pair: ProviderSubscriptionAccountPair,
-    inspection: Extract<PairInspection, { kind: 'live' | 'current-tombstone' }>,
+    inspection: Exclude<PairInspection, { kind: 'absent' | 'unbound' }>,
     audit: boolean
   ): Promise<void> {
     const operation = async (): Promise<void> => {
       let coreReference = inspection.coreReference;
       if (inspection.kind === 'live') {
         coreReference = await this.advanceCoreVersion(
-          coreReference,
+          inspection.coreReference,
           inspection.entry.currentVersion
         );
+      }
+      const entry = inspection.kind === 'missing-material' ? undefined : inspection.entry;
+      if (entry && !entry.revoked) {
         const tombstone = this.currentBackend().revoke({
-          referenceId: inspection.entry.referenceId,
+          referenceId: entry.referenceId,
         });
         if (
           !tombstone.revoked ||
-          tombstone.currentVersion !== inspection.entry.currentVersion ||
+          tombstone.referenceId !== entry.referenceId ||
+          tombstone.backendKind !== entry.backendKind ||
+          tombstone.ownerScope !== entry.ownerScope ||
+          tombstone.workspaceId !== entry.workspaceId ||
+          tombstone.userId !== entry.userId ||
+          tombstone.currentVersion !== entry.currentVersion ||
           !samePair(tombstone.providerSubscriptionAccount, pair)
         ) {
           throw persistenceError();
         }
       }
-      if (coreReference.status === 'active') {
-        coreReference = await revokeVaultReference(this.coreDb, {
-          now: this.now,
-          referenceId: coreReference.referenceId,
-        });
-      }
-      if (
-        coreReference.status !== 'revoked' ||
-        coreReference.currentVersion !== inspection.entry.currentVersion ||
-        !isExactCoreReference(coreReference, inspection.entry.referenceId)
-      ) {
-        throw persistenceError();
-      }
+      if (coreReference) {
+        const { currentVersion, referenceId } = coreReference;
+        if (coreReference.status === 'active') {
+          coreReference = await revokeVaultReference(this.coreDb, { now: this.now, referenceId });
+        }
+        if (
+          coreReference.status !== 'revoked' ||
+          coreReference.currentVersion !== currentVersion ||
+          !isExactCoreReference(coreReference, referenceId)
+        ) {
+          throw persistenceError();
+        }
 
-      await this.onReferenceRevoked(coreReference.referenceId);
+        // Unpublished material never had a provider runtime binding to invalidate.
+        if (inspection.kind !== 'unpublished') await this.onReferenceRevoked(referenceId);
+      }
 
       const state = this.handles.get(pairKey(pair));
       if (state) state.observation = undefined;
@@ -1936,15 +1993,20 @@ export class ProviderSubscriptionAccountManager {
    * Reads, inventories, and classifies one exact provider-slot pair.
    *
    * @param pair Provider-slot identity.
-   * @param allowCurrentTombstone Whether the caller may continue exact removal.
+   * @param allowRemovalState Whether the caller can inspect residue without using its material.
    * @returns Valid pair classification.
    */
   private inspectPair(
     pair: ProviderSubscriptionAccountPair,
-    allowCurrentTombstone = false
+    allowRemovalState = false
   ): PairInspection {
     const inspection = this.classifyPair(pair, this.readAccount(pair), this.listInventory());
-    if (inspection.kind === 'current-tombstone' && !allowCurrentTombstone) {
+    if (
+      !allowRemovalState &&
+      inspection.kind !== 'absent' &&
+      inspection.kind !== 'unbound' &&
+      inspection.kind !== 'live'
+    ) {
       throw persistenceError();
     }
     return inspection;
@@ -1976,11 +2038,7 @@ export class ProviderSubscriptionAccountManager {
     }
 
     if (!record.vaultReferenceId) {
-      if (live.length > 0) {
-        throw persistenceError();
-      }
-      this.assertCompletedHistory(revoked);
-      return { kind: 'unbound', record };
+      return this.classifyUnboundPair(record, entries, inventory);
     }
 
     const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
@@ -2024,7 +2082,69 @@ export class ProviderSubscriptionAccountManager {
       };
     }
 
+    // Whole inventory can omit R only when the backend proves its physical absence.
+    const referenceId = record.vaultReferenceId;
+    if (live.length === 0 && !inventory.some((entry) => entry.referenceId === referenceId)) {
+      this.assertNoCompetingBinding(pair, referenceId);
+      const coreReference = getVaultReference(this.coreDb, referenceId);
+      if (
+        coreReference &&
+        (!isExactCoreReference(coreReference, referenceId) ||
+          coreReference.currentVersion !== 1 ||
+          (coreReference.status !== 'active' && coreReference.status !== 'revoked'))
+      ) {
+        throw persistenceError();
+      }
+      return { coreReference, kind: 'missing-material', record };
+    }
+
     throw persistenceError();
+  }
+
+  /** Joins an unbound account to completed history and at most one unpublished first version. */
+  private classifyUnboundPair(
+    record: ProviderSubscriptionAccountRecord,
+    entries: readonly VaultReferenceInventoryEntry[],
+    inventory: readonly VaultReferenceInventoryEntry[]
+  ): Extract<PairInspection, { kind: 'unbound' | 'unpublished' }> {
+    let unpublished: Extract<PairInspection, { kind: 'unpublished' }> | undefined;
+    const ids = new Set<string>();
+    for (const entry of entries) {
+      const { referenceId } = entry;
+      const coreReference = this.requireExactCoreReference(referenceId);
+      if (ids.has(referenceId) || coreReference.currentVersion !== entry.currentVersion) {
+        throw persistenceError();
+      }
+      ids.add(referenceId);
+      if (entry.revoked && coreReference.status === 'revoked') continue;
+      if (
+        unpublished ||
+        coreReference.status !== 'active' ||
+        !isExactInitialEntry(entry, referenceId, record) ||
+        inventory.some((candidate) => candidate !== entry && candidate.referenceId === referenceId)
+      ) {
+        throw persistenceError();
+      }
+      this.assertNoCompetingBinding(record, referenceId);
+      unpublished = { coreReference, entry, kind: 'unpublished', record };
+    }
+    return unpublished ?? { kind: 'unbound', record };
+  }
+
+  /** Refuses recovery when any other account can claim the same reference. */
+  private assertNoCompetingBinding(
+    pair: ProviderSubscriptionAccountPair,
+    referenceId: string
+  ): void {
+    for (const providerId of SubscriptionProviderIdSchema.options) {
+      if (
+        this.readProviderRecords(providerId).some(
+          (record) => record.vaultReferenceId === referenceId && !samePair(record, pair)
+        )
+      ) {
+        throw persistenceError();
+      }
+    }
   }
 
   /**
@@ -2530,7 +2650,7 @@ export class ProviderSubscriptionAccountManager {
     if (inspection.kind === 'absent') {
       throw accountNotFoundError();
     }
-    if (inspection.kind === 'current-tombstone') {
+    if (inspection.kind !== 'unbound' && inspection.kind !== 'live') {
       throw persistenceError();
     }
     return inspection;
@@ -2996,6 +3116,24 @@ function isExactCoreReference(reference: VaultReferenceRecord, referenceId: stri
     reference.secretKind === VAULT_REFERENCE_SECRET_KIND &&
     reference.backendKind === 'encrypted-file' &&
     reference.backendLocator === `encrypted-file://server/vault/${referenceId}`
+  );
+}
+
+/** Checks authenticated inventory for a first-version server credential or its tombstone. */
+function isExactInitialEntry(
+  entry: VaultReferenceInventoryEntry,
+  referenceId: string,
+  pair: ProviderSubscriptionAccountPair
+): boolean {
+  return (
+    entry.referenceId === referenceId &&
+    entry.backendKind === 'encrypted-file' &&
+    entry.ownerScope === 'server' &&
+    entry.userId === undefined &&
+    entry.workspaceId === undefined &&
+    entry.currentVersion === 1 &&
+    entry.versionCount === 1 &&
+    samePair(entry.providerSubscriptionAccount, pair)
   );
 }
 
