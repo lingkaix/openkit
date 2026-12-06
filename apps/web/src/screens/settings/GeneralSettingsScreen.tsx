@@ -24,11 +24,13 @@ import {
 } from '../../primitives';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
+  useArchiveWorkspace,
   useCurrentWorkspaceId,
   useDeleteWorkspace,
   useRecoverDeletedWorkspace,
   useRefreshWorkspaceDiscovery,
   useSettingsWorkspace,
+  useUnarchiveWorkspace,
   useUpdateWorkspaceName,
   useWorkspaceSummaries,
 } from './data';
@@ -44,6 +46,8 @@ export function GeneralSettingsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspace = useSettingsWorkspace(workspaceId);
   const updateName = useUpdateWorkspaceName(workspaceId);
+  const archiveWorkspace = useArchiveWorkspace(workspaceId);
+  const unarchiveWorkspace = useUnarchiveWorkspace(workspaceId);
   const deleteWorkspace = useDeleteWorkspace();
   const recoverWorkspace = useRecoverDeletedWorkspace();
   const summaries = useWorkspaceSummaries();
@@ -166,9 +170,11 @@ export function GeneralSettingsScreen() {
             disconnected={disconnected}
           />
           <WorkspaceLifecycleSection
+            archiveWorkspace={archiveWorkspace}
             disconnected={disconnected}
             deleteWorkspace={deleteWorkspace}
             registryRevision={workspaceSummary?.registryRevision ?? null}
+            unarchiveWorkspace={unarchiveWorkspace}
             workspace={workspace.data}
           />
         </>
@@ -217,14 +223,18 @@ function KnowledgeSection({
 
 /** Selected-Workspace lifecycle controls governed by the multi-user Workspace owner. */
 function WorkspaceLifecycleSection({
+  archiveWorkspace,
   deleteWorkspace,
   disconnected,
   registryRevision,
+  unarchiveWorkspace,
   workspace,
 }: {
+  archiveWorkspace: ReturnType<typeof useArchiveWorkspace>;
   deleteWorkspace: ReturnType<typeof useDeleteWorkspace>;
   disconnected: boolean;
   registryRevision: number | null;
+  unarchiveWorkspace: ReturnType<typeof useUnarchiveWorkspace>;
   workspace: WorkspaceRecord;
 }) {
   const personal = workspace.kind === 'personal';
@@ -233,6 +243,35 @@ function WorkspaceLifecycleSection({
       <h2 id="settings-lifecycle" className="text-eyebrow font-bold tracking-eyebrow text-fg-muted">
         Lifecycle
       </h2>
+      {!personal ? (
+        <Card className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-bold text-fg-strong">
+              {workspace.status === 'archived' ? 'Unarchive Workspace' : 'Archive Workspace'}
+            </p>
+            <p className="mt-1 text-xs text-fg-muted">
+              {workspace.status === 'archived'
+                ? 'Reopen this Workspace for members after an archive or drain.'
+                : 'Close admission and drain active work before deletion or long-term retention.'}
+            </p>
+          </div>
+          {registryRevision === null ? (
+            <InlineAlert message="Workspace lifecycle state is unavailable." />
+          ) : workspace.status === 'archived' ? (
+            <UnarchiveWorkspaceControl
+              disconnected={disconnected}
+              unarchiveWorkspace={unarchiveWorkspace}
+              workspaceId={workspace.id}
+            />
+          ) : (
+            <ArchiveWorkspaceControl
+              archiveWorkspace={archiveWorkspace}
+              disconnected={disconnected}
+              workspaceId={workspace.id}
+            />
+          )}
+        </Card>
+      ) : null}
       <Card className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 flex-1">
           <p className="text-sm font-bold text-fg-strong">Delete Workspace</p>
@@ -257,6 +296,110 @@ function WorkspaceLifecycleSection({
         )}
       </Card>
     </section>
+  );
+}
+
+/** One-click archive control for an active multi-member Workspace. */
+function ArchiveWorkspaceControl({
+  archiveWorkspace,
+  disconnected,
+  workspaceId,
+}: {
+  archiveWorkspace: ReturnType<typeof useArchiveWorkspace>;
+  disconnected: boolean;
+  workspaceId: string;
+}) {
+  const submitInFlight = useRef(false);
+  const error =
+    archiveWorkspace.isError && archiveWorkspace.variables?.workspaceId === workspaceId
+      ? archiveWorkspace.error
+      : null;
+
+  function submit() {
+    if (disconnected || archiveWorkspace.isPending || submitInFlight.current) return;
+    submitInFlight.current = true;
+    const prior = archiveWorkspace.variables;
+    archiveWorkspace.mutate(
+      {
+        workspaceId,
+        requestId:
+          prior?.workspaceId === workspaceId && archiveWorkspace.isError
+            ? prior.requestId
+            : createRequestId(),
+      },
+      {
+        onSettled: () => {
+          submitInFlight.current = false;
+        },
+      }
+    );
+  }
+
+  return (
+    <div className="flex min-w-0 flex-col items-stretch gap-2 sm:items-end">
+      {error ? <LifecycleFailure error={error} operation="archive" onRetry={submit} /> : null}
+      <Button
+        variant="secondary"
+        fillStyle="outline"
+        size="sm"
+        isDisabled={disconnected || archiveWorkspace.isPending}
+        onPress={submit}
+      >
+        Archive Workspace
+      </Button>
+    </div>
+  );
+}
+
+/** One-click unarchive control for an archived Workspace. */
+function UnarchiveWorkspaceControl({
+  disconnected,
+  unarchiveWorkspace,
+  workspaceId,
+}: {
+  disconnected: boolean;
+  unarchiveWorkspace: ReturnType<typeof useUnarchiveWorkspace>;
+  workspaceId: string;
+}) {
+  const submitInFlight = useRef(false);
+  const error =
+    unarchiveWorkspace.isError && unarchiveWorkspace.variables?.workspaceId === workspaceId
+      ? unarchiveWorkspace.error
+      : null;
+
+  function submit() {
+    if (disconnected || unarchiveWorkspace.isPending || submitInFlight.current) return;
+    submitInFlight.current = true;
+    const prior = unarchiveWorkspace.variables;
+    unarchiveWorkspace.mutate(
+      {
+        workspaceId,
+        requestId:
+          prior?.workspaceId === workspaceId && unarchiveWorkspace.isError
+            ? prior.requestId
+            : createRequestId(),
+      },
+      {
+        onSettled: () => {
+          submitInFlight.current = false;
+        },
+      }
+    );
+  }
+
+  return (
+    <div className="flex min-w-0 flex-col items-stretch gap-2 sm:items-end">
+      {error ? <LifecycleFailure error={error} operation="unarchive" onRetry={submit} /> : null}
+      <Button
+        variant="secondary"
+        fillStyle="outline"
+        size="sm"
+        isDisabled={disconnected || unarchiveWorkspace.isPending}
+        onPress={submit}
+      >
+        Unarchive Workspace
+      </Button>
+    </div>
   );
 }
 
@@ -495,7 +638,7 @@ function LifecycleFailure({
   onRetry,
 }: {
   error: unknown;
-  operation: 'delete' | 'recover';
+  operation: 'archive' | 'delete' | 'recover' | 'unarchive';
   onRefresh?: () => void;
   onRetry?: () => void;
 }) {
@@ -558,7 +701,11 @@ function LifecycleFailure({
         message={
           operation === 'delete'
             ? 'Deletion conflicts with the current Workspace state.'
-            : 'Recovery conflicts with the current Workspace state.'
+            : operation === 'recover'
+              ? 'Recovery conflicts with the current Workspace state.'
+              : operation === 'archive'
+                ? 'Archive conflicts with the current Workspace state.'
+                : 'Unarchive conflicts with the current Workspace state.'
         }
       />
     );
@@ -568,7 +715,11 @@ function LifecycleFailure({
       message={
         operation === 'delete'
           ? "Couldn't delete that Workspace."
-          : "Couldn't recover that Workspace."
+          : operation === 'recover'
+            ? "Couldn't recover that Workspace."
+            : operation === 'archive'
+              ? "Couldn't archive that Workspace."
+              : "Couldn't unarchive that Workspace."
       }
       onRetry={onRetry}
     />

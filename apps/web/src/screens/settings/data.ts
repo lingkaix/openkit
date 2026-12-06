@@ -1294,6 +1294,18 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
   };
 }
 
+/** Exact Workspace archive command. */
+export interface ArchiveWorkspaceVariables {
+  workspaceId: string;
+  requestId: string;
+}
+
+/** Exact Workspace unarchive command. */
+export interface UnarchiveWorkspaceVariables {
+  workspaceId: string;
+  requestId: string;
+}
+
 /** Exact confirmed Workspace deletion command; `workspaceName` is presentation-only and is not sent. */
 export interface DeleteWorkspaceVariables {
   workspaceId: string;
@@ -1384,6 +1396,38 @@ export function useRefreshWorkspaceDiscovery() {
     await queryClient.cancelQueries({ exact: true, queryKey: chatKeys.workspaces });
     await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
   }, [queryClient]);
+}
+
+/** Archives the selected Workspace through the settled lifecycle operation. */
+export function useArchiveWorkspace(workspaceId: string | null) {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: (request: ArchiveWorkspaceVariables) =>
+      client.operations['workspace.archive'](request),
+    onSuccess: () => {
+      if (workspaceId) {
+        void invalidateWorkspaceLifecycleQueries(queryClient, workspaceId);
+      }
+    },
+  });
+}
+
+/** Reopens an archived Workspace through the settled lifecycle operation. */
+export function useUnarchiveWorkspace(workspaceId: string | null) {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: (request: UnarchiveWorkspaceVariables) =>
+      client.operations['workspace.unarchive'](request),
+    onSuccess: () => {
+      if (workspaceId) {
+        void invalidateWorkspaceLifecycleQueries(queryClient, workspaceId);
+      }
+    },
+  });
 }
 
 /**
