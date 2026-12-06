@@ -15,6 +15,8 @@ decider: SUPERVISOR, under the S5-5, S5-6, S5-7 and S5-EPOCH-G1 rulings
 - **S5-FIX-R1:** Resume a saved exact Stop after Boot readiness; a later connection on the same Epoch can return that exact result but cannot carry its command. Use the immutable original Volume cover for scope release, including quarantine and later live generations. A retained failed, cancelled or unknown collection is not missing and must not be replaced by a loss step.
 - **S5-EPOCH-G1:** An already-applied physical-Epoch Vault fence can close a later staged readiness generation. Require a single unambiguous history and that all surviving holders are covered and fenced. Keep the old receipt and permanent writer block; the Native close creates neither a new Vault receipt nor any later authorization.
 
+- **S5-A-OWN:** The grant-removal owner joins an exact Delete already carried by its original live Turn. It requires linked consumption and no surviving resident; an unresolved Delete holds. This does not publish a Turn outcome or release.
+
 ## Reason
 
 Missing collection must protect a surviving source, not indefinitely charge cleaned capacity. The original release and scope predicates still protect against duplicate effects, lost input and successor mutation.
