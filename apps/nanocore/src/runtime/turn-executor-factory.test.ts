@@ -5526,7 +5526,8 @@ describe('createConfiguredTurnExecutor', () => {
           ...original.pkg.scope,
           requestId: testEntityId('tu', 'request_release_resident_next').slice(3),
           turnId: testEntityId('tu', 'release_resident_next'),
-          agentSessionId: testEntityId('as', 'release_resident_next'),
+          // S5 one-participant reuse: a new Session would test retirement, not image recheck.
+          agentSessionId: original.pkg.scope.agentSessionId,
         },
       });
       await authorizeNanoHostPackage(coreDb, incoming);
@@ -10546,7 +10547,7 @@ describe('createConfiguredTurnExecutor', () => {
     const holdDeletion = vi.spyOn(native.sessionDispatch, 'effect').mockImplementation(
       async (connection: object, carried?: NanoHostSessionEffectRequest) => {
         const request = carried ?? (connection as NanoHostSessionEffectRequest);
-        if (widerRetirement && request.kind === 'sandbox.delete') {
+        if ((widerRetirement || localClose) && request.kind === 'sandbox.delete') {
           deletionEntered.resolve(request);
           await finishDeletion.promise;
         }
@@ -10873,16 +10874,25 @@ describe('createConfiguredTurnExecutor', () => {
             expect(beforeClose).toMatchObject({
               state: 'attached', attachmentGeneration: storage.attachmentGeneration,
             });
-            expect((await admitted.complete()).startedTurns).toHaveLength(1);
-            const closes = commands.filter((command) => command.operation === 'session.close');
-            expect(closes).toHaveLength(1);
-            expect(results.find((result) => result.operationId === closes[0]!.operationId))
-              .toMatchObject({
-                disposition: 'succeeded', body: { state: 'closed', privateState: 'absent' },
-              });
-            expect(readAttachment()).toEqual(beforeClose);
-            expect(native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind)))
-              .toEqual([]);
+            // S5-5: a live sole member uses whole Stop. The original attachment must
+            // survive while Delete is carried but its exact result is not durable.
+            const completion = admitted.complete();
+            try {
+              const cut = await Promise.race([deletionEntered.promise, completion]);
+              expect(cut).toMatchObject({ kind: 'sandbox.delete', requestId: expect.any(String) });
+              expect(readAttachment()).toEqual(beforeClose);
+              expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).not.toBe('closed');
+            } finally {
+              finishDeletion.resolve();
+              await completion.catch(() => undefined);
+            }
+            expect((await completion).startedTurns).toHaveLength(1);
+            expect(commands.filter((command) => command.operation === 'session.close')).toEqual([]);
+            expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+            expect(readAttachment()).toMatchObject({ currentSandboxBindingRef: null });
+            expect(native.executor.releaseResults).toContainEqual(expect.objectContaining({
+              attemptId, state: 'released', fenceRef: expect.any(String),
+            }));
             expect(store.getTurnById(turnId).status).toBe('completed');
             return;
           }
