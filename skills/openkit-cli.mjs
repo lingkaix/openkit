@@ -256,6 +256,12 @@ async function doctor(env, state, destination) {
     nodeVersion: process.versions.node,
     endpoint,
     authentication: credential?.source ?? 'unauthenticated-local',
+    credentialStorageBackend: credentialStorageBackendFor(
+      credential,
+      credentialStore,
+      endpoint,
+      destination
+    ),
     nanocore: {
       serviceAvailability: 'available',
       productWorkReadiness: readiness?.productWork ?? 'unknown',
@@ -281,6 +287,26 @@ async function doctor(env, state, destination) {
       capabilities: meta.capabilities,
     },
   };
+}
+
+/**
+ * Names the credential-storage backend that holds the resolved access token.
+ * An environment token and an unauthenticated call have no storage backend.
+ *
+ * @param {{source?: string} | null | undefined} credential Resolved credential.
+ * @param {ReturnType<typeof createDefaultOpenKitCredentialStore>} credentialStore Local credential store.
+ * @param {string} endpoint NanoCore endpoint.
+ * @param {string | undefined} destination Named credential selection.
+ * @returns {'encrypted-file' | 'os-keychain' | null} Non-secret backend name.
+ */
+function credentialStorageBackendFor(credential, credentialStore, endpoint, destination) {
+  if (credential?.source === 'named-store') {
+    return credentialStore.readNamedTokenStorageBackend({ baseUrl: endpoint, destination });
+  }
+  if (credential?.source === 'store') {
+    return credentialStore.readTokenStorageBackend({ baseUrl: endpoint });
+  }
+  return null;
 }
 
 /** Compares the authenticated running tag with GitHub's public stable release observation. */
