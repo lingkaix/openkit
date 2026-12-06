@@ -1152,6 +1152,12 @@
           "kind": "class",
           "path": "apps/nanocore/src/knowledge/notebook-error.ts",
           "line": 9
+        },
+        {
+          "name": "pageBytesContainCredentialPattern",
+          "kind": "function",
+          "path": "apps/nanocore/src/knowledge/credential-review.ts",
+          "line": 4
         }
       ]
     },

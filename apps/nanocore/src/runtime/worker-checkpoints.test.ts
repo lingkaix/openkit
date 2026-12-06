@@ -1,18 +1,22 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { writeRetainedV1 } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
   listWorkspaceCapabilityCalls,
   listWorkspaceUsageRecords,
 } from '../capability/usage-ledger.js';
-import { commandRequestKey } from '../storage/command-request-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { closeTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  deleteTestWorkerCheckpointRow,
+  openTestNativeWorkspace,
+  seedTestDirectTaskCloseout,
+  seedTestDirectTaskReceipt,
+} from '../test-support/store.js';
 import {
   listWorkspaceRuntimeEvidence,
   recordWorkerBackendTeardownEvidence,
@@ -38,88 +42,6 @@ async function createWorkspaceDb(): Promise<WorkspaceDb> {
   applyScopedMigrations(workspaceDb);
   await openTestNativeWorkspace(workspaceDb);
   return workspaceDb;
-}
-
-/** Seeds the sealed direct-task Turn and its one task.start receipt. This is not checkpoint evidence. */
-function seedDirectTaskCloseout(
-  workspaceDb: WorkspaceDb,
-  input: {
-    readonly threadId: string;
-    readonly turnId: string;
-    readonly actorId: string;
-    readonly requestId: string;
-    readonly inputHash: string;
-    readonly startedAt: string;
-    readonly completedAt: string;
-    readonly expiresAt: string;
-  }
-): void {
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO control_workspaces (id, schema_version, revision, record_json)
-       VALUES (?, 1, 1, '{}')`
-    )
-    .run(workspaceDb.workspaceId);
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-       VALUES (?, ?, 'active', 1, 1, '{}')`
-    )
-    .run(input.threadId, workspaceDb.workspaceId);
-  const record = writeRetainedV1({
-    id: input.turnId,
-    owner: { kind: 'workspace' as const, workspaceId: workspaceDb.workspaceId },
-    threadId: input.threadId,
-    triggerActor: { kind: 'user' as const, id: input.actorId },
-    error: null,
-    startedAt: input.startedAt,
-    completedAt: input.completedAt,
-    durationMs: null,
-    status: 'completed' as const,
-    configVersion: null,
-  });
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO control_turns (
-         id, thread_id, agent_session_id, status, schema_version, revision, record_json
-       ) VALUES (?, ?, NULL, 'completed', 1, 1, ?)`
-    )
-    .run(input.turnId, input.threadId, JSON.stringify(record));
-  const scope = {
-    actorId: input.actorId,
-    workspaceId: workspaceDb.workspaceId,
-    threadId: input.threadId,
-  };
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO idempotency_requests (
-         schema_version, request_key, command_name, request_id, scope_json, input_hash,
-         response_kind, response_id, response_json, created_at, expires_at
-       ) VALUES (1, ?, 'task.start', ?, ?, ?, 'turn', ?, NULL, ?, ?)`
-    )
-    .run(
-      commandRequestKey('task.start', input.requestId, scope),
-      input.requestId,
-      JSON.stringify(scope),
-      input.inputHash,
-      input.turnId,
-      input.startedAt,
-      input.expiresAt
-    );
-}
-
-function deleteWorkerCheckpointRow(
-  workspaceDb: WorkspaceDb,
-  threadId: string,
-  turnId: string
-): void {
-  const deleted = workspaceDb.sqlite
-    .prepare(
-      `DELETE FROM worker_turn_checkpoints
-       WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?`
-    )
-    .run(workspaceDb.workspaceId, threadId, turnId);
-  if (deleted.changes !== 1) throw new Error('Expected one checkpoint row to delete.');
 }
 
 describe('worker checkpoint storage', () => {
@@ -864,7 +786,7 @@ describe('worker checkpoint storage', () => {
     const completedAt = '2026-05-31T00:10:00.000Z';
 
     try {
-      seedDirectTaskCloseout(workspaceDb, {
+      seedTestDirectTaskCloseout(workspaceDb, {
         ...scope,
         actorId,
         requestId: 'req_never_promoted',
@@ -929,7 +851,7 @@ describe('worker checkpoint storage', () => {
         stopReason: 'completed',
         now: () => completedAt,
       });
-      seedDirectTaskCloseout(workspaceDb, {
+      seedTestDirectTaskCloseout(workspaceDb, {
         ...scope,
         actorId,
         requestId: 'req_different_stop',
@@ -938,7 +860,7 @@ describe('worker checkpoint storage', () => {
         completedAt,
         expiresAt: '2026-06-30T00:00:00.000Z',
       });
-      deleteWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
+      deleteTestWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
       const retained = listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId);
       const usage = listWorkspaceUsageRecords(workspaceDb, scope.workspaceId);
 
@@ -1004,7 +926,7 @@ describe('worker checkpoint storage', () => {
         stopReason: 'completed',
         now: () => completedAt,
       });
-      seedDirectTaskCloseout(workspaceDb, {
+      seedTestDirectTaskCloseout(workspaceDb, {
         ...scope,
         actorId,
         requestId: 'req_same_stop',
@@ -1013,7 +935,7 @@ describe('worker checkpoint storage', () => {
         completedAt,
         expiresAt: '2026-06-30T00:00:00.000Z',
       });
-      deleteWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
+      deleteTestWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
       const retained = listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId);
       const usage = listWorkspaceUsageRecords(workspaceDb, scope.workspaceId);
       const acknowledged = await updateWorkerCheckpoint(workspaceDb, {
@@ -1084,7 +1006,7 @@ describe('worker checkpoint storage', () => {
 
     try {
       for (const [name, ids] of Object.entries(cases)) {
-        seedDirectTaskCloseout(workspaceDb, {
+        seedTestDirectTaskCloseout(workspaceDb, {
           ...ids,
           actorId,
           inputHash: `sha256:${name}`,
@@ -1093,27 +1015,15 @@ describe('worker checkpoint storage', () => {
           expiresAt: name === 'expired' ? completedAt : expiresAt,
         });
       }
-      const duplicateScope = {
-        actorId,
-        workspaceId: workspaceDb.workspaceId,
+      seedTestDirectTaskReceipt(workspaceDb, {
         threadId: cases.duplicate.threadId,
-      };
-      workspaceDb.sqlite
-        .prepare(
-          `INSERT INTO idempotency_requests (
-             schema_version, request_key, command_name, request_id, scope_json, input_hash,
-             response_kind, response_id, response_json, created_at, expires_at
-           ) VALUES (1, ?, 'task.start', ?, ?, ?, 'turn', ?, NULL, ?, ?)`
-        )
-        .run(
-          commandRequestKey('task.start', 'req_closeout_duplicate_other', duplicateScope),
-          'req_closeout_duplicate_other',
-          JSON.stringify(duplicateScope),
-          'sha256:duplicate-other',
-          cases.duplicate.turnId,
-          startedAt,
-          expiresAt
-        );
+        responseTurnId: cases.duplicate.turnId,
+        actorId,
+        requestId: 'req_closeout_duplicate_other',
+        inputHash: 'sha256:duplicate-other',
+        startedAt,
+        expiresAt,
+      });
 
       const target = (ids: { readonly threadId: string; readonly turnId: string }) => ({
         workspaceId: workspaceDb.workspaceId,

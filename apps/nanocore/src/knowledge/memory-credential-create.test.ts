@@ -1,10 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { closeRetrievalServices } from '../retrieval-service.js';
 import { userMemoryRoot } from '../storage/fs-layout.js';
+import { createAppWithWorkspaceAuthority } from '../test-support/app.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
-import { createFreshMemoryApp } from '../test-support/memory-app.js';
+import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { createTestStore, disposeTestStore } from '../test-support/store.js';
+
+function createFreshMemoryApp() {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'memory-credential-create-'));
+  const store = createTestStore({ dataRoot });
+  const app = createAppWithWorkspaceAuthority({ dataRoot, store });
+  return {
+    app,
+    dataRoot,
+    userId: FIXTURE_LOCAL_USER_ID,
+    close: async () => {
+      await closeRetrievalServices();
+      await disposeTestStore(dataRoot);
+    },
+  };
+}
 
 describe('first User Memory create', () => {
   it('holds a fresh User Memory page whose frontmatter value contains a credential form', async () => {
