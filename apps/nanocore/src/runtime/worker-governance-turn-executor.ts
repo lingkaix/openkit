@@ -3623,12 +3623,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const live = attempts.find(
           ({ attempt }) => attempt.agentSessionId === receipt.agentSessionId
         );
+        // The receipt can prove exposure before Turn submission is accepted. Match its
+        // exact original attempt; the placement checks below decide physical removal.
         const creators = listSchedulerExecutionAttemptsForTurn(coreDb, original.scope).filter(
           (value) =>
             value.backendId === this.executionBackend.id &&
             value.agentSessionId === receipt.agentSessionId &&
-            value.inputRef === original.snapshotId &&
-            value.disposition === 'accepted'
+            value.inputRef === original.snapshotId
         );
         const [creator] = creators;
         if (creators.length !== 1 || !creator)

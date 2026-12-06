@@ -4506,6 +4506,10 @@ describe('createConfiguredTurnExecutor', () => {
       expect(wire.body.turnId).toBe(entry.turnId);
       expect(execution).toBeDefined();
       expect(claim).toBeDefined();
+      // The exact Provider receipt exists while the Turn start acknowledgement is still held.
+      expect(
+        attempts.requireSchedulerExecutionAttempt(coreDb, String(wire.body.leaseId))
+      ).toMatchObject({ disposition: 'unknown', phase: 'open' });
       const receipt = listVaultInjectionReceipts(coreDb).find((item) => item.grantId === grantId);
       expect(receipt).toMatchObject({ revocationStatus: 'active' });
       expect(
@@ -4545,8 +4549,14 @@ describe('createConfiguredTurnExecutor', () => {
       turnRelease.resolve();
       await Promise.race([
         deleteEntered.promise,
-        revoke.then(() => {
-          throw new Error('Revocation returned without actual whole-Sandbox removal.');
+        revoke.then(async (response) => {
+          const body = (await response.clone().json()) as {
+            error?: { code?: string };
+            code?: string;
+          };
+          throw new Error(
+            `Revocation returned before whole-Sandbox removal (${response.status}, ${body.error?.code ?? body.code ?? 'no code'}).`
+          );
         }),
       ]);
       expect(revokeSettled).toBe(false);

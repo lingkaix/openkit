@@ -90,6 +90,8 @@ Harness consumption uses `core-harness-consume/v1` in the existing Core executio
 
 The first rc2 `session.open` queue commit publishes the opening binding, original credential-check lineage, charged participant and prepared command together. The charged participant remains the resident when a local close removes the binding and moves the claim to `closing`. Only the authenticated exact whole Stop moves that original incarnation's claim to `disposed`. The existing NanoHost writer records this in the same transition that applies the Stop; an unknown result or a successor Epoch does not discharge the claim.
 
+Credential withdrawal identifies the original exposure by its retained plan, receipt, attempt and physical placement. Worker acceptance is not exposure evidence: the Sandbox can already hold material while `turn.start` is unknown. Withdrawal still needs the original cleanup proof before it reports removal.
+
 The default worker-control gateway joins the native final-status receipt and the kernel attempt transition before forwarding its committed observer. Workspace handle publication follows its own acknowledgement boundary. Accepted final status does not prove collection or physical release. The existing teardown owner publishes handle cleanup after the corresponding backend result.
 
 Worker storage contributor admission reads current Workspace and Thread metadata through the existing Store owner for each check. It preserves live execution and audience checks without reconstructing unrelated Turn history or Knowledge content.
