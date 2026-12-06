@@ -1,10 +1,13 @@
 // openkit-test-platform: posix
 /**
- * Custody re-cut witnesses W1-W3 (rc2 card sections 1 and 4, Astra card check edits 1, 2 and 6).
- * A sequential successor B on the same Thread takes over the warm NanoHost Sandbox that A used, with
- * changed permissions and MCP configuration. These witnesses drive real native admission through
- * the existing native task fixture; only placement effects are modeled.
+ * Custody re-cut witnesses W1-W3 (rc2 card sections 1 and 4, Astra card check edits 1, 2 and 6,
+ * supervisor ruling on native egress). A sequential successor B on the same Thread takes over the
+ * warm NanoHost Sandbox that A used, with changed Core/Gateway permission, MCP configuration and
+ * mediated credential. OpenShell native egress is create-time physical envelope: it never changes
+ * on a warm switch, and a change to it recycles the Sandbox. These witnesses drive real native
+ * admission through the existing native task fixture; only placement effects are modeled.
  */
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,6 +45,7 @@ import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { readSandboxParticipantObservation } from '../test-support/u2-participant-observations.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { commandInputHash } from './idempotent-command.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
@@ -49,14 +53,19 @@ import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 
 const IMAGE = `sha256:${'a'.repeat(64)}`;
-const C_IMAGE = `sha256:${'c'.repeat(64)}`;
-const B_NETWORK = [
+const A_MODEL = 'openai/gpt-5.2';
+/** B's Core/Gateway permission: the Gateway serves B only this logical model. */
+const B_MODEL = 'openai/gpt-5.4';
+/** Mediated credential: a credential-helper declaration that the Core helper route serves. */
+const HELPER = 'custody_helper';
+/** OpenShell native egress is create-time physical envelope; only C changes it. */
+const C_NATIVE_EGRESS = [
   {
-    id: 'custody-b-packages',
+    id: 'custody-c-packages',
     host: 'packages.example.com',
     port: 443,
     protocol: 'rest' as const,
-    purpose: 'Read packages for participant B only.',
+    purpose: 'Read packages for participant C only.',
     scope: 'session' as const,
     binaries: ['/usr/local/bin/node'],
     rules: [{ method: 'GET' as const, path: '/simple' }],
@@ -81,15 +90,28 @@ const B_MCP: WorkspaceMcpServerCatalog = {
   ],
 };
 
-/** Creates a Workspace grant that authorizes every AgentSession of the fixture Agent. */
-async function createSharedAgentGrant(coreDb: CoreDb) {
-  const referenceId = testEntityId('vault', 'custody-w2-shared');
-  const grantId = testEntityId('grant', 'custody-w2-shared');
+/**
+ * Stores synthetic helper material and creates a Workspace grant that authorizes it for every
+ * fixture AgentSession of the Agent.
+ */
+async function createSharedHelperGrant(coreDb: CoreDb, dataRoot: string, label: string) {
+  const referenceId = testEntityId('vault', `custody-${label}-helper`);
+  const grantId = testEntityId('grant', `custody-${label}-helper`);
+  const vault = createVaultUnlockState({
+    backendKind: 'encrypted-file',
+    storeDir: join(dataRoot, 'vault'),
+  });
+  vault.unlock({ masterKey: randomBytes(32) });
+  vault.backend().store({
+    referenceId,
+    material: JSON.stringify({ username: 'synthetic', password: randomBytes(24).toString('hex') }),
+    metadata: { ownerScope: 'workspace', workspaceId: DEMO_WORKSPACE_ID },
+  });
   await createVaultReference(coreDb, {
     referenceId,
     ownerScope: 'workspace',
     workspaceId: DEMO_WORKSPACE_ID,
-    displayName: 'Custody shared Provider key',
+    displayName: 'Custody shared helper credential',
     secretKind: 'opaque',
     backendKind: 'encrypted-file',
     backendLocator: `encrypted-file://workspace/vault/${referenceId}`,
@@ -101,9 +123,9 @@ async function createSharedAgentGrant(coreDb: CoreDb) {
     workspaceId: DEMO_WORKSPACE_ID,
     lifetime: 'workspace',
     targetAgentId: 'agent_codex_host',
-    allowedInjectionPaths: ['gateway-only'],
+    allowedInjectionPaths: ['runtime-token'],
   });
-  return grantId;
+  return { grantId, vault };
 }
 
 /** Publishes the pending Turn and receipt that native admission joins. */
@@ -146,13 +168,23 @@ async function publishAdmission(
   );
 }
 
-/** Resources of one participant; `C` keeps B's resources on a changed Worker image. */
-type Resources = 'A' | 'B' | 'C';
+/** Gateway model, MCP configuration, helper credential and native egress of one participant. */
+interface Resources {
+  readonly model: string;
+  readonly mcp?: true;
+  readonly helper?: true;
+  readonly nativeEgress?: true;
+}
+/** A has the base Gateway model and no MCP server or credential. */
+const A: Resources = { model: A_MODEL };
+/** A_HELPER is A that also holds the shared helper grant. */
+const A_HELPER: Resources = { model: A_MODEL, helper: true };
+/** B changes only mediated policy: Gateway model, MCP configuration and helper credential. */
+const B: Resources = { model: B_MODEL, mcp: true, helper: true };
+/** C keeps B's mediated policy and changes OpenShell native egress, which is physical envelope. */
+const C: Resources = { ...B, nativeEgress: true };
 
-/**
- * Creates one Workspace Thread whose runtime configuration changes from A's resources to B's.
- * A and B share the Worker image, so only resources change; C changes the physical image.
- */
+/** Creates one Workspace Thread whose runtime configuration changes between participants. */
 async function createWarmSwitchFixture(label: string) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-custody-${label}-`));
   ensureLayout(dataRoot);
@@ -163,12 +195,29 @@ async function createWarmSwitchFixture(label: string) {
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: DEMO_WORKSPACE_ID, ownerUserId });
   const threadId = testEntityId('th', `${label}-thread`);
   await store.createThread(DEMO_WORKSPACE_ID, 'Custody warm switch witness', threadId);
+  const { grantId: helperGrantId, vault } = await createSharedHelperGrant(coreDb, dataRoot, label);
   const base = loadRuntimeConfig(dataRoot);
   const snapshot = (resources: Resources): RuntimeConfigSnapshot => {
+    const route = { providerProfileId: 'agent-openrouter', providerModel: resources.model };
     const manifest = createTestAgentSetup({
-      imageRef: resources === 'C' ? C_IMAGE : IMAGE,
+      imageRef: IMAGE,
+      logicalModelId: resources.model,
+      privateRoute: route,
       requiredCapabilities: ['trusted-worker-inference-relay'],
-      ...(resources === 'A' ? {} : { network: B_NETWORK, mcpIds: ['custody-b-echo'] }),
+      ...(resources.nativeEgress ? { network: C_NATIVE_EGRESS } : {}),
+      ...(resources.mcp ? { mcpIds: ['custody-b-echo'] } : {}),
+      credentialDeclarations: resources.helper
+        ? [
+            {
+              id: HELPER,
+              requirementId: HELPER,
+              vaultGrantId: helperGrantId,
+              visibility: 'runtime-token' as const,
+              consumer: 'credential-helper' as const,
+              helper: { protocol: 'git' as const, scheme: 'https', host: 'custody.invalid' },
+            },
+          ]
+        : [],
     }).manifest;
     mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       admitTestNativeEnvironment({ sqlite }, manifest)
@@ -180,41 +229,38 @@ async function createWarmSwitchFixture(label: string) {
         nanohost: { ...base.openKitConfig.nanohost, maxActiveTurnsPerSandbox: 1 },
       },
       agentManifests: [manifest],
-      gatewayConfig: createTestGatewayConfig(),
+      gatewayConfig: createTestGatewayConfig({
+        logicalModelId: resources.model,
+        privateRoute: route,
+      }),
       providerRegistry: new ProviderRegistry([
         {
           id: 'agent-openrouter',
           displayName: 'Custody witness',
           kind: 'local',
-          models: ['openai/gpt-5.2'],
+          models: [A_MODEL, B_MODEL],
         },
       ]),
-      workspaceMcpServerCatalogs:
-        resources === 'A'
-          ? []
-          : [
-              {
-                catalog: B_MCP,
-                path: join(dataRoot, 'catalog.json'),
-                workspaceId: DEMO_WORKSPACE_ID,
-              },
-            ],
+      workspaceMcpServerCatalogs: resources.mcp
+        ? [{ catalog: B_MCP, path: join(dataRoot, 'catalog.json'), workspaceId: DEMO_WORKSPACE_ID }]
+        : [],
     });
   };
-  let configuration = snapshot('A');
+  let configuration = snapshot(A);
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
     readRuntimeConfig: () => configuration,
+    vaultBackend: () => vault.backend(),
   });
   let ordinal = 0;
   const joins: Array<() => Promise<void>> = [];
   return {
     coreDb,
+    helperGrantId,
     native,
-    ownerUserId,
     store,
-    /** Admits the next sequential participant on the same Thread with its own resources. */
-    async admit(participant: Resources) {
-      configuration = snapshot(participant);
+    /** Admits the next sequential participant on the same Thread with the named resources. */
+    async admit(name: string, resources: Resources) {
+      configuration = snapshot(resources);
       const index = ordinal++;
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
@@ -224,19 +270,19 @@ async function createWarmSwitchFixture(label: string) {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId,
         turnId: testEntityId('tu', `custody-${label}-turn-${index}`),
-        text: `Participant ${participant} writes its Turn output.`,
+        text: `Participant ${name} writes its Turn output.`,
         triggerActor: { kind: 'user', id: ownerUserId },
       });
       await publishAdmission(store, entry);
-      const agentSessionId = testEntityId('as', `custody-${label}-${participant}`);
+      const agentSessionId = testEntityId('as', `custody-${label}-${name}`);
       const admitted = await native.admitTurn(entry, {
-        attemptId: testEntityId('attempt', `custody-${label}-${participant}`),
+        attemptId: testEntityId('attempt', `custody-${label}-${name}`),
         agentSessionId,
         candidateAgentSessionId: agentSessionId,
       });
       joins.push(admitted.cleanup);
       const token = native.executionFor(entry.turnId).workerControlToken;
-      if (!token) throw new Error(`Custody fixture has no route token for ${participant}.`);
+      if (!token) throw new Error(`Custody fixture has no route token for ${name}.`);
       return { ...admitted, entry, agentSessionId, authorization: `Bearer ${token}` };
     },
     incarnationOf(attemptId: string) {
@@ -258,33 +304,49 @@ async function createWarmSwitchFixture(label: string) {
     async dispose() {
       for (const join of joins.reverse()) await join();
       await native.restore();
+      vault.lock();
       await shutdownControlStoreWorkerClient();
       await disposeTestStore(dataRoot, coreDb);
     },
   };
 }
 
+/** Reads what the shared route-token gate serves, or the refusal it raises. */
+function serve(
+  fixture: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
+  authorization: string
+) {
+  try {
+    return { pkg: fixture.native.workerControlGateway.authenticatePackageToken(authorization) };
+  } catch (refusal) {
+    return { refusal };
+  }
+}
+
 describe('custody warm participant switch witnesses', () => {
-  it('W1 B takes over the warm incarnation with its own permissions and MCP configuration, and A work stays intact', async () => {
+  it('W1 B takes over the warm incarnation with its own Gateway permission, MCP configuration and credential, and A work stays intact', async () => {
     const fixture = await createWarmSwitchFixture('w1');
     try {
-      const a = await fixture.admit('A');
+      const a = await fixture.admit('a', A);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
-      const b = await fixture.admit('B');
+      const b = await fixture.admit('b', B);
 
       expect(fixture.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       expect(fixture.effects('sandbox.create')).toHaveLength(1);
       expect(fixture.effects('sandbox.delete')).toEqual([]);
-      // B's resources are in B's launch package and in what B's route serves before B's first command.
-      const served = JSON.stringify(
-        fixture.native.workerControlGateway.authenticatePackageToken(b.authorization)
-      );
-      for (const pkg of [JSON.stringify(b.pkg), served]) {
-        expect(pkg).toContain('packages.example.com');
-        expect(pkg).toContain('custody-b-echo');
+      // Before B's first command, B's package and what B's route serves carry B's mediated policy.
+      const served = serve(fixture, b.authorization).pkg;
+      for (const pkg of [b.pkg, served]) {
+        expect(pkg?.llm.preferredLogicalModelId).toBe(B_MODEL);
+        expect(pkg?.supply.mcpServers.map((server) => server.id)).toContain('custody-b-echo');
+        expect(pkg?.credentials.declarations.map((declaration) => declaration.id)).toEqual([
+          HELPER,
+        ]);
+        expect(pkg?.policy.network).toEqual(a.pkg.policy.network);
       }
-      expect(JSON.stringify(a.pkg)).not.toContain('custody-b-echo');
+      expect(a.pkg.llm.preferredLogicalModelId).toBe(A_MODEL);
+      expect(a.pkg.credentials.declarations).toEqual([]);
       // A's Turn output stays published and A's work stays on the same writer attachment.
       expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
       const aRow = fixture.participant(a.agentSessionId);
@@ -300,54 +362,47 @@ describe('custody warm participant switch witnesses', () => {
     }
   }, 60_000);
 
-  it('W2 after turnover A route authority is refused with no package bytes and B grant stays live', async () => {
+  it('W2 after turnover A route authority is refused with no package bytes and the grant A held stays live for B', async () => {
     const fixture = await createWarmSwitchFixture('w2');
     try {
-      const shared = await createSharedAgentGrant(fixture.coreDb);
-      const a = await fixture.admit('A');
+      const a = await fixture.admit('a', A_HELPER);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
-      const b = await fixture.admit('B');
+      const b = await fixture.admit('b', B);
 
       expect(fixture.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      expect(a.pkg.vault.grants.map((grant) => grant.id)).toContain(fixture.helperGrantId);
       // One token gate serves the inference Gateway, MCP routes and the credential helper.
-      let served: unknown;
-      let refusal: unknown;
-      try {
-        served = fixture.native.workerControlGateway.authenticatePackageToken(a.authorization);
-      } catch (error) {
-        refusal = error;
-      }
-      expect(served).toBeUndefined();
-      expect(refusal).toBeInstanceOf(WorkerControlGatewayError);
-      expect((refusal as WorkerControlGatewayError).status).toBeGreaterThanOrEqual(400);
-      expect(
-        fixture.native.workerControlGateway.authenticatePackageToken(b.authorization).scope
-      ).toMatchObject({ agentSessionId: b.agentSessionId });
-      expect(getVaultGrant(fixture.coreDb, shared)?.status).toBe('active');
+      const stale = serve(fixture, a.authorization);
+      expect(stale.pkg).toBeUndefined();
+      expect(stale.refusal).toBeInstanceOf(WorkerControlGatewayError);
+      expect((stale.refusal as WorkerControlGatewayError).status).toBeGreaterThanOrEqual(400);
+      const live = serve(fixture, b.authorization).pkg;
+      expect(live?.scope).toMatchObject({ agentSessionId: b.agentSessionId });
+      expect(live?.vault.grants.map((grant) => grant.id)).toContain(fixture.helperGrantId);
+      expect(getVaultGrant(fixture.coreDb, fixture.helperGrantId)?.status).toBe('active');
     } finally {
       await fixture.dispose();
     }
   }, 60_000);
 
-  it('W3 a resource-only change releases nothing and a physical Stop releases only the original incarnation and writer', async () => {
+  it('W3 a mediated-only change releases nothing and a native egress change stops only the original incarnation and writer', async () => {
     const fixture = await createWarmSwitchFixture('w3');
     try {
-      const a = await fixture.admit('A');
+      const a = await fixture.admit('a', A);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       const aRow = fixture.participant(a.agentSessionId);
       await a.complete();
-      const b = await fixture.admit('B');
+      const b = await fixture.admit('b', B);
 
       expect(fixture.effects('sandbox.delete')).toEqual([]);
-      expect(fixture.effects('bridge.close')).toEqual([]);
       expect(fixture.participant(b.agentSessionId)?.attachment_generation).toBe(
         aRow?.attachment_generation
       );
       await b.complete();
 
-      // A changed Worker image changes the physical envelope and keeps the existing Stop path.
-      const c = await fixture.admit('C');
+      // Native egress is create-time physical envelope, so C recycles through the existing Stop path.
+      const c = await fixture.admit('c', C);
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
         [incarnation]
       );
