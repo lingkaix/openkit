@@ -12029,14 +12029,20 @@ describe('createConfiguredTurnExecutor', () => {
       const effects: NanoHostSessionEffectRequest[] = [];
       let beforeCleanupResult = async () => {};
       let cleanupProof: ReturnType<typeof stockExactStopProof> | undefined;
-      const expectResultOnly = vi.fn(async () => {
-        await beforeCleanupResult();
-        if (outcome === 'failed' || outcome === 'unknown') {
-          throw new Error(`Sandbox cleanup ${outcome}.`);
+      const expectResultOnly = vi.fn<NonNullable<NanoHostSessionDispatch['expectResultOnly']>>(
+        async (expectations) => {
+          await beforeCleanupResult();
+          if (outcome === 'failed' || outcome === 'unknown') {
+            throw new Error(`Sandbox cleanup ${outcome}.`);
+          }
+          if (!cleanupProof) throw new Error('Fixture requires an exact original Stop result.');
+          const deletion = expectations.find((entry) => entry.kind === 'sandbox.delete');
+          if (deletion?.kind !== 'sandbox.delete' || !deletion.consumeResult)
+            throw new Error('Fixture requires the original Stop consumer.');
+          await deletion.consumeResult(cleanupProof);
+          return { kind: 'sandbox.delete', result: cleanupProof };
         }
-        if (!cleanupProof) throw new Error('Fixture requires an exact original Stop result.');
-        return { kind: 'sandbox.delete' as const, result: cleanupProof };
-      });
+      );
       const sessionDispatch: NanoHostSessionDispatch = {
         async effect(requestOrConnection, carriedRequest) {
           effects.push(carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest));
@@ -12244,6 +12250,7 @@ describe('createConfiguredTurnExecutor', () => {
             kind: 'sandbox.delete',
             originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
             requestId: expect.any(String),
+            consumeResult: expect.any(Function),
           },
         ]);
         expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: reserved.storageRef }))).toEqual({
