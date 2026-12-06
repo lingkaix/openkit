@@ -577,9 +577,12 @@ jobs:
           chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}" "/pnpm/store" "/usr/local/cargo" "/usr/local/rustup"
           runuser -u node -- env HOME="${HOME}" sh scripts/ci-shard-run.sh "${SHARD_ID}" node scripts/ci-l0-l2.mjs --run "${SHARD_ID}"
       - name: Report truth envelope diagnostics (advisory)
-        if: steps.reuse.outputs.reused != 'true' && matrix.id == 'static'
+        if: steps.reuse.outputs.reused != 'true'
         continue-on-error: true
+        env:
+          SHARD_ID: ${{ matrix.id }}
         run: |
+          if [ "${SHARD_ID}" != "static" ]; then exit 0; fi
           chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}"
           runuser -u node -- env HOME="${HOME}" pnpm check:truth-envelope
       - name: Retain shard execution evidence
