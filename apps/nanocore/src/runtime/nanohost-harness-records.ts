@@ -412,7 +412,12 @@ export interface NanoHostHarnessResult {
 
 /** First Core settlement acknowledgement, or replay without a replacement completion clock. */
 export type NanoHostHarnessResultSettlement =
-  | { readonly disposition: 'settled'; readonly completedAt: string }
+  | {
+      readonly disposition: 'settled';
+      readonly completedAt: string;
+      /** Local first-response proof. Never populated from a Harness result request. */
+      readonly notCarried?: true;
+    }
   | { readonly disposition: 'replayed' };
 
 /** Input for adding one Harness Instance to a Sandbox runtime projection. */

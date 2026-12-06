@@ -3425,14 +3425,21 @@ export function registerNanoHostSessionSemanticRoutes(
           )
             return context.body(null, 204);
           const dispatchStarted = performance.now();
-          let command =
-            delivery?.command ??
-            (nativeHarness
+          const firstQueuedCommand = delivery
+            ? null
+            : nativeHarness
               ? await nativeHarness.dispatch({ sandboxIntegrationBindingRef, sandboxBindingRef })
               : await dispatchNanoHostHarnessOperation(input.coreDb, {
                   sandboxIntegrationBindingRef,
                   sandboxBindingRef,
-                }));
+                });
+          // Only this response writer can prove zero bytes for its acknowledged queued dispatch.
+          const responseWriter = {
+            firstQueuedCommand,
+            response: outgoing,
+            commandBytes: 0 as 0 | 'possibly-written',
+          };
+          let command = delivery?.command ?? firstQueuedCommand;
           const committedAt = performance.now();
           if (command) {
             if (!input.harnessCommandDispatched)
@@ -3549,6 +3556,8 @@ export function registerNanoHostSessionSemanticRoutes(
                 }
               );
             });
+            // Even a failed write can leave bytes outside Core. The writer never proves zero after this point.
+            responseWriter.commandBytes = 'possibly-written';
             if (!refusal || !outgoing)
               return context.body(wire, 200, { 'content-type': 'application/json' });
             outgoing.writeHead(200, { 'content-type': 'application/json' });
@@ -3559,7 +3568,54 @@ export function registerNanoHostSessionSemanticRoutes(
             ? await refusal.withCarriage(sandboxIntegrationBindingRef, sandboxBindingRef, handoff)
             : handoff(false);
           // The writer cannot settle delivery until the carriage read hold is released.
-          if (authorityRefused) await failDelivery(handed);
+          if (authorityRefused) {
+            const { firstQueuedCommand: first, response: writer } = responseWriter;
+            if (
+              handed.operation === 'turn.start' &&
+              first?.operation === handed.operation &&
+              first.harnessInstanceId === handed.harnessInstanceId &&
+              first.operationId === handed.operationId &&
+              first.sequence === handed.sequence &&
+              responseWriter.commandBytes === 0 &&
+              writer &&
+              !writer.headersSent &&
+              !writer.writableEnded &&
+              !cancelled() &&
+              nativeHarness &&
+              input.harnessResultSettled
+            ) {
+              const completedAt = new Date().toISOString();
+              const result: NanoHostHarnessResult = {
+                schemaVersion: 2,
+                harnessInstanceId: handed.harnessInstanceId,
+                operationId: handed.operationId,
+                sequence: handed.sequence,
+                dbGeneration: handed.dbGeneration,
+                disposition: 'refused',
+                body: { reasonCode: 'stale' },
+              };
+              let settled: 'settled' | 'replayed' | undefined;
+              try {
+                settled = await nativeHarness.settle({
+                  result,
+                  sandboxIntegrationBindingRef,
+                  timestamp: completedAt,
+                });
+                if (settled === 'settled') {
+                  await input.harnessResultSettled(result, {
+                    disposition: settled,
+                    completedAt,
+                    notCarried: true,
+                  });
+                  return response;
+                }
+              } catch {
+                // A missing writer acknowledgement cannot authorize release.
+                if (settled === 'settled') input.harnessCommandDeliveryFailed?.(handed);
+              }
+            }
+            await failDelivery(handed);
+          }
           return response;
         }
         const result = HarnessResultEnvelopeReaderSchema.parse(value);

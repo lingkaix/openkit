@@ -2263,6 +2263,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       });
       await journal.settlement;
     }
+    if (
+      settlement?.disposition === 'settled' &&
+      settlement.notCarried &&
+      session &&
+      pending.operation === 'turn.start' &&
+      result.disposition === 'refused'
+    ) {
+      // Keep the submitted lease and cleanup obligation. Only Worker acceptance is excluded.
+      this.workerControlGateway?.unregisterSession(session.environmentPackage.snapshotId);
+      const attempt = requireSchedulerExecutionAttempt(this.coreDb, session.attemptId);
+      const refused =
+        attempt.inputRef === session.environmentPackage.snapshotId &&
+        (await acceptSchedulerExecutionObservation(this.coreDb, {
+          ...schedulerExecutionCorrelation(attempt),
+          disposition: 'not_accepted',
+          execution: 'unknown',
+          fenceRef: null,
+          outcomeRef: null,
+        }));
+      if (!refused || refused.disposition !== 'not_accepted')
+        throw new Error('NanoHost uncarried Turn has no exact original submission.');
+    }
     await this.completeHarnessLoginDeparture(pending, result);
     const departure = pending.closeDeparture;
     if (

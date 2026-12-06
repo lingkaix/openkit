@@ -3295,16 +3295,10 @@ function readCoreNanoHostRecoveryRelease(
   const readProof = () => {
     if (!('workspaceSteps' in input)) {
       if (
-        attempt.disposition === 'unknown' &&
+        attempt.disposition !== 'accepted' &&
         readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt)
       )
-        return readCoreNanoHostSubmittedUnknownReleaseProof(
-          db,
-          input,
-          lease,
-          readers,
-          receiptExists
-        );
+        return readCoreNanoHostWithoutFinalReleaseProof(db, input, lease, readers, receiptExists);
       return readCoreNanoHostPreparationReleaseProof(db, input, lease, readers);
     }
     if (attempt.disposition !== 'accepted') return null;
@@ -3363,8 +3357,8 @@ function readCoreNanoHostRecoveryRelease(
   };
 }
 
-/** Fences a submitted attempt without resolving its unknown Worker delivery or consuming input. */
-function readCoreNanoHostSubmittedUnknownReleaseProof(
+/** Fences a submitted attempt with unknown or refused delivery without consuming its input. */
+function readCoreNanoHostWithoutFinalReleaseProof(
   db: CoreDb,
   input: Pick<ControlNanoHostPreparationReleaseInput, 'target' | 'fenceRef'>,
   lease: NanoHostRecoveryLease,
@@ -3373,7 +3367,7 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
 ): NanoHostRecoveryReleaseInput['proof'] | null {
   const { attempt, grant } = lease;
   if (
-    attempt.disposition !== 'unknown' ||
+    attempt.disposition === 'accepted' ||
     !readNanoHostWorkerLease({ sqlite: native }, grant, attempt)
   )
     return null;
@@ -3701,7 +3695,7 @@ export function releaseCoreNanoHostRecoveryInDb(
         ? readProof(lease, input.target, input.fenceRef, input.coveredScopeRefs)
         : readers &&
             !abandonment &&
-            readCoreNanoHostSubmittedUnknownReleaseProof(db, input, lease, readers, false),
+            readCoreNanoHostWithoutFinalReleaseProof(db, input, lease, readers, false),
       input.proof
     )
   )

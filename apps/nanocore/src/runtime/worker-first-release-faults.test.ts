@@ -119,6 +119,7 @@ import {
   createNanoHostSessionDispatch,
   type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
+  type RegisterNanoHostSessionSemanticRoutesInput,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
@@ -621,7 +622,7 @@ async function faultFixture({
   if (wireCreate) registerNanoHostSessionEffectRoutes({ app, dispatch: sessionDispatch });
   const dispatchedCommands: { operationId: string; operation: string; sequence: number }[] = [];
   let beforeHarnessCarriage: (() => Promise<void>) | undefined;
-  registerNanoHostSessionSemanticRoutes({
+  const harnessTransport = {
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     app,
     coreDb,
@@ -656,9 +657,11 @@ async function faultFixture({
     assertHarnessLaunchAuthority: runtime.assertNanoHostHarnessLaunchAuthority,
     harnessResultSettled: runtime.acceptNanoHostHarnessResult,
     harnessCommandDeliveryFailed: runtime.failNanoHostHarnessDelivery,
-  });
+  } satisfies RegisterNanoHostSessionSemanticRoutesInput;
+  registerNanoHostSessionSemanticRoutes(harnessTransport);
   let physical: object | undefined;
   let generation = 1;
+  let truncateNextPoll = false;
   let dropNextPoll = false;
   let droppedStatus = 200;
   let resetNextPoll = false;
@@ -670,7 +673,7 @@ async function faultFixture({
   let droppedCommand: NanoHostHarnessCommand | null = null;
   let droppedWire = '';
   let heldPoll: { entered: () => void; release: Promise<void> } | undefined;
-  const listener = getRequestListener(app.fetch);
+  let listener = getRequestListener(app.fetch);
   const server = createServer((request, response) => {
     const connection = readNanoHostPhysicalConnectionContext(request)!;
     if (physical !== connection) {
@@ -703,6 +706,11 @@ async function faultFixture({
         });
         return response;
       }) as typeof response.end;
+    }
+    if (truncateNextPoll && request.url === '/worker-control/harness/poll') {
+      truncateNextPoll = false;
+      const end = response.end.bind(response);
+      response.end = ((body: string) => end(body.slice(0, 1))) as typeof response.end;
     }
     if (dropNextPoll && request.url === '/worker-control/harness/poll') {
       dropNextPoll = false;
@@ -998,12 +1006,19 @@ async function faultFixture({
       }),
     ]);
   };
-  const poll = (harnesses?: readonly { harnessInstanceId: string; nextSequence: number }[]) =>
-    post('/worker-control/harness/poll', {
-      schemaVersion: 2,
-      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-      ...(harnesses ? { harnesses } : {}),
-    });
+  const poll = (
+    harnesses?: readonly { harnessInstanceId: string; nextSequence: number }[],
+    signal?: AbortSignal
+  ) =>
+    post(
+      '/worker-control/harness/poll',
+      {
+        schemaVersion: 2,
+        releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+        ...(harnesses ? { harnesses } : {}),
+      },
+      signal
+    );
   const dispatch = async (operation: keyof typeof enqueued) => {
     await waitQueued(operation);
     const response = await poll();
@@ -1291,6 +1306,16 @@ async function faultFixture({
         entered();
         return release;
       };
+    },
+    /** Sends a real command prefix on the original H2 response and drops its remaining bytes. */
+    truncateNextHarnessPoll: () => {
+      truncateNextPoll = true;
+    },
+    /** Reopens the HTTP ingress with no volatile response writers or delivery cache. */
+    reopenHarnessTransport: () => {
+      const reopened = new Hono<{ Variables: AuthVariables }>();
+      registerNanoHostSessionSemanticRoutes({ ...harnessTransport, app: reopened });
+      listener = getRequestListener(reopened.fetch);
     },
     loseNextPoll: (reset = false, finished = false, status = 200) => {
       dropNextPoll = true;
@@ -4210,16 +4235,29 @@ it.each([
   [
     'U2 FIX-1 refuses a queued launch when the original membership is withdrawn before handoff',
     'session.open',
+    'first',
   ],
   [
-    'U2 FIX-2 refuses the first queued Turn when membership is withdrawn before handoff',
+    'U2 FIX-2 releases the slot after a zero-byte first refusal when membership is withdrawn before handoff',
     'turn.start',
+    'first',
   ],
-] as const)('%s', async (_name, operation) => {
+  [
+    'U2 B2 holds the slot after a partial response when membership is withdrawn before handoff',
+    'turn.start',
+    'partial',
+  ],
+  [
+    'U2 B2 holds the slot across a response writer restart when membership is withdrawn before handoff',
+    'turn.start',
+    'restart',
+  ],
+] as const)('%s', async (_name, operation, cut) => {
   const f = await faultFixture({ launchAsMember: true, orderReleaseRefusalRecycle: true });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let polled: ReturnType<typeof f.poll> | undefined;
+  const lostResponse = new AbortController();
   try {
     if (operation === 'turn.start') {
       const opened = await f.dispatch('session.open');
@@ -4235,14 +4273,44 @@ it.each([
     expect(
       currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true)
     ).not.toBeNull();
+    const readHarness = () =>
+      onNative(
+        f.coreDb,
+        ({ sqlite }) =>
+          sqlite
+            .prepare(`
+      SELECT h.harness_instance_id AS harnessInstanceId, h.operation_sequence AS nextSequence,
+             h.operation_id AS operationId, h.operation_state AS state
+      FROM harness_instance_records h JOIN sandbox_runtime_records s USING (sandbox_runtime_id)
+      WHERE s.sandbox_integration_binding_ref=? AND h.operation=?
+    `)
+            .get(f.integration(), operation) as
+            | {
+                harnessInstanceId: string;
+                nextSequence: number;
+                operationId: string;
+                state: string;
+              }
+            | undefined
+      );
+    const queued = readHarness()!;
+    expect(queued.state).toBe('queued');
+    const progress = [
+      { harnessInstanceId: queued.harnessInstanceId, nextSequence: queued.nextSequence },
+    ];
+    if (cut === 'partial') {
+      f.truncateNextHarnessPoll();
+      expect(await f.poll(progress)).toEqual({ status: 200, body: '{' });
+    }
     f.holdNextHarnessCarriage(entered.resolve, release.promise);
-    polled = f.poll();
+    polled = f.poll(progress, lostResponse.signal);
     await Promise.race([
       entered.promise,
       polled.then((response) => {
         throw new Error(`Poll ended before handoff: ${response.status}`);
       }),
     ]);
+    expect(readHarness()).toEqual({ ...queued, state: 'dispatched' });
     const attemptId = testEntityId('attempt', 'fault-lease');
     const readOwners = () => ({
       lease: requireNanoHostExecutionAttempt(f.coreDb, attemptId),
@@ -4284,6 +4352,25 @@ it.each([
     expect(
       currentSchedulerAdmissionWorkspaceAuthority(f.coreDb, admission, 'runtime.launch', true)
     ).toBeNull();
+    if (cut === 'restart') {
+      lostResponse.abort(new Error('Original response writer lost at restart cut.'));
+      await expect(polled).rejects.toThrow('Original response writer lost at restart cut.');
+      f.reopenHarnessTransport();
+      // The old process cannot resume the interrupted post-dispatch callback.
+      release.reject(new Error('Original response writer did not survive restart.'));
+      expect(await f.poll(progress)).toEqual({ status: 204, body: '' });
+      // A reopened writer cannot consume or classify the original queued dispatch as a refusal.
+      await vi.waitFor(
+        () => {
+          expect(readHarness()).toEqual({ ...queued, state: 'dispatched' });
+          expect(readOwners()).toEqual(before);
+        },
+        { timeout: 2_000 }
+      );
+      expect(readOwners().lease).toMatchObject({ disposition: 'unknown', fenceRef: null });
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
+      return;
+    }
     release.resolve();
     const response = await polled;
     expect(response).toEqual({ status: 204, body: '' });
@@ -4303,6 +4390,19 @@ it.each([
       },
       { timeout: 5_000 }
     );
+    if (cut === 'partial') {
+      expect(readHarness()).toEqual({ ...queued, state: 'unknown' });
+      expect(readOwners().lease).toMatchObject({
+        phase: 'closing',
+        disposition: 'unknown',
+        fenceRef: null,
+      });
+      expect(readOwners().attachment).toEqual(before!.attachment);
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
+    } else if (operation === 'turn.start') {
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+      expect(readOwners().lease).toMatchObject({ phase: 'closed', disposition: 'not_accepted' });
+    }
   } finally {
     release.resolve();
     await polled?.catch(() => undefined);

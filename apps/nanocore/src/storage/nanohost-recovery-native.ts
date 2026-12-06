@@ -1392,15 +1392,14 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   sqlite: Database.Database,
   lease: NanoHostRecoveryLease,
   recoveryFenceRef?: string,
-  submittedUnknownRecovery?: true
+  releaseWithoutFinal?: true
 ): boolean {
   const { attempt, grant } = lease;
   const fenceRef = recoveryFenceRef ?? attempt.fenceRef;
   if (
     attempt.phase === 'open' ||
     (recoveryFenceRef === undefined && attempt.phase !== 'closed') ||
-    (attempt.disposition !== 'accepted' &&
-      !(submittedUnknownRecovery && recoveryFenceRef && attempt.disposition === 'unknown')) ||
+    (attempt.disposition !== 'accepted' && !(releaseWithoutFinal && recoveryFenceRef)) ||
     !fenceRef ||
     (attempt.fenceRef !== null && attempt.fenceRef !== fenceRef) ||
     (attempt.phase === 'closed' && attempt.fenceRef !== fenceRef) ||
