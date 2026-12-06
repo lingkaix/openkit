@@ -15,6 +15,7 @@ export const nanoHostStoreDescriptor = {
     'worker_control_rejected_evidence',
     'worker_control_sequence_fingerprints',
     'worker_image_settlements',
+    'worker_retirement_coverage',
     'worker_storage_bindings',
     'worker_storage_contributors',
   ],

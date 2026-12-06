@@ -12,10 +12,15 @@ import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { describe, expect, it, vi } from 'vitest';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import { inspectAcceptedNanoHostFinalInDb } from '../storage/core-journal-native.js';
 import { openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+import {
+  readWorkerRetirementCoverage,
+  readWorkerRetirementCoverRequest,
+} from '../storage/worker-retirement-coverage-native.js';
 import {
   mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -40,6 +45,10 @@ import { readOriginalNanoHostRetirementProof } from './nanohost-retirement-proof
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { beginWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import { hasWorkerCheckpointNeverSubmittedProof } from './worker-recovery.js';
+import {
+  activateWorkerStorageAttachment,
+  reserveWorkerStorageAttachment,
+} from './worker-storage-binding-records.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
 const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
@@ -159,6 +168,8 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     'no immutable pin',
     'lost Core before M4',
     'cold queued inspection',
+    'M6 R2 native coverage',
+    'M6 P4 native quarantine',
   ] as const)(
     'Holds-89 A observes the unclaimed predecessor read-only (%s)',
     async (cut) => {
@@ -263,6 +274,28 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
                 .run(attempt.attemptId).changes
             ).toBe(1);
           });
+        }
+        if (cut === 'M6 R2 native coverage' || cut === 'M6 P4 native quarantine') {
+          // Test the covering owner after real start-result consumption and its Workspace wait ACK.
+          await vi.waitFor(
+            () => {
+              const workspace = openAdmittedWorkspaceReadDb(
+                live.coreDb.dataRoot,
+                attempt.workspaceId
+              );
+              try {
+                const census = readOriginalNanoHostEffectCensus(workspace, attempt);
+                expect(
+                  census?.leaves.find(
+                    ({ original }) => original.carriage.operation === 'worker.turn.start.wait'
+                  )?.original.state
+                ).toBe('completed');
+              } finally {
+                workspace.sqlite.close();
+              }
+            },
+            { timeout: 8000 }
+          );
         }
         await live.crashCore();
         const cold = await live.openColdCore(register);
@@ -601,6 +634,209 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           status: 204,
           body: '',
         });
+        if (cut === 'M6 R2 native coverage' || cut === 'M6 P4 native quarantine') {
+          const request = readWorkerRetirementCoverRequest(
+            cold.coreDb,
+            attempt.attemptId,
+            binding!.revision
+          );
+          if (!request) {
+            const workspace = openAdmittedWorkspaceReadDb(
+              cold.coreDb.dataRoot,
+              attempt.workspaceId
+            );
+            try {
+              const census = readOriginalNanoHostEffectCensus(
+                workspace,
+                cold.readAttempt(attempt.attemptId)
+              );
+              throw new Error(
+                `Unclosed cover leaves: ${JSON.stringify(census?.leaves.map(({ original, consumption }) => [original.control.kind, original.carriage.operation, original.state, consumption?.state]))}`
+              );
+            } finally {
+              workspace.sqlite.close();
+            }
+          }
+          const expectCover = () => ({
+            disposition: 'idle',
+            releaseRevision: binding!.revision + 1,
+            retirementRef: request!.retirementRef,
+          });
+          const input = {
+            kind: 'worker-retirement.cover' as const,
+            attemptId: attempt.attemptId,
+            expectedRevision: binding!.revision,
+            requestDigest: commandInputHash(request),
+            timestamp: afterDeadline,
+          };
+          const storageInspection = {
+            state: 'available' as const,
+            attachment: null,
+            storageRef: binding!.storageRef,
+            scopeDigest: binding!.scopeDigest,
+            layoutDigest: binding!.layoutDigest,
+            capacity: { availableBytes: 1, totalBytes: 1 },
+            targets: binding!.targets
+              .filter((target) => target.active)
+              .map(({ target, volumeRef }) => ({ target, volumeRef, initialized: true })),
+          };
+          const native = cold.recovery.admittedNanoHostRecovery.value.owner;
+          if (cut === 'M6 P4 native quarantine') {
+            await native.harnessLifecycle(input); // Proved writer gone, no positive byte inspection.
+            await cold.crashCore();
+            const reopened = await live.openColdCore(register);
+            const [quarantine] = reopened.readStorageBindings();
+            expect(quarantine).toMatchObject({
+              state: 'unknown',
+              revision: binding!.revision + 1,
+              attachmentGeneration: binding!.attachmentGeneration,
+              currentSandboxBindingRef: null,
+              currentAgentSessionId: null,
+              currentThreadId: null,
+              currentWorkSlotRef: null,
+              contributors: binding!.contributors,
+            });
+            expect(
+              readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+                readWorkerRetirementCoverage({ sqlite }, request)
+              )
+            ).toEqual({
+              ...expectCover(),
+              disposition: 'detached-unknown',
+            });
+            await reopened.recovery.admittedNanoHostRecovery.value.owner.harnessLifecycle(input);
+            expect(reopened.readStorageBindings()[0]).toEqual(quarantine);
+            return;
+          }
+          await expect(
+            native.harnessLifecycle({
+              ...input,
+              storageInspection: {
+                ...storageInspection,
+                state: 'attached',
+                attachment: {
+                  generation: binding!.attachmentGeneration,
+                  sandboxId: selected.sandboxId,
+                },
+              },
+            })
+          ).rejects.toThrow();
+          const before = readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+            sqlite
+              .prepare(`SELECT p.state,
+            EXISTS (SELECT 1 FROM sandbox_runtime_records r WHERE r.sandbox_runtime_id=p.sandbox_incarnation) AS hasRuntime
+            FROM sandbox_participants p WHERE p.participant_id=?`)
+              .get(request.proof.claim.participantId)
+          );
+          mutateAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+            sqlite.exec(`CREATE TRIGGER s5_cover_rollback
+            BEFORE INSERT ON worker_retirement_coverage BEGIN SELECT RAISE(ABORT, 'fixture rollback before cover acknowledgement'); END`)
+          );
+          try {
+            await expect(
+              native.harnessLifecycle({ ...input, storageInspection })
+            ).rejects.toThrow();
+            expect(cold.readStorageBindings()[0]).toEqual(binding);
+            expect(
+              readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+                readWorkerRetirementCoverage({ sqlite }, request)
+              )
+            ).toBeNull();
+            expect(
+              readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+                sqlite
+                  .prepare(`SELECT p.state,
+              EXISTS (SELECT 1 FROM sandbox_runtime_records r WHERE r.sandbox_runtime_id=p.sandbox_incarnation) AS hasRuntime
+              FROM sandbox_participants p WHERE p.participant_id=?`)
+                  .get(request.proof.claim.participantId)
+              )
+            ).toEqual(before);
+          } finally {
+            mutateAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
+              sqlite.exec('DROP TRIGGER s5_cover_rollback')
+            );
+          }
+          const cover = native.harnessLifecycle;
+          cutFence = vi.spyOn(native, 'harnessLifecycle').mockImplementationOnce(async (tuple) => {
+            await cover(tuple);
+            throw new Error('Lost original M6 acknowledgement after commit.');
+          });
+          // This is the M6 owner test: the admitted inspection result is supplied independently of Stop.
+          await expect(native.harnessLifecycle({ ...input, storageInspection })).rejects.toThrow(
+            'Lost original M6 acknowledgement after commit.'
+          );
+          cutFence?.mockRestore();
+          cutFence = undefined;
+          await cold.crashCore();
+          const reopened = await live.openColdCore(register);
+          const reopenedNative = reopened.recovery.admittedNanoHostRecovery.value.owner;
+          const coverage = () =>
+            readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+              readWorkerRetirementCoverage({ sqlite }, request!)
+            );
+          expect(coverage()).toEqual(expectCover());
+          expect(
+            readAdmittedTestNanoHost(reopened.coreDb, (sqlite) =>
+              sqlite
+                .prepare(`SELECT p.state,
+            EXISTS (SELECT 1 FROM sandbox_runtime_records r WHERE r.sandbox_runtime_id=p.sandbox_incarnation) AS hasRuntime
+            FROM sandbox_participants p WHERE p.participant_id=?`)
+                .get(request.proof.claim.participantId)
+            )
+          ).toEqual({ state: 'disposed', hasRuntime: 0 });
+          const [idle] = reopened.readStorageBindings();
+          expect(idle).toMatchObject({
+            state: 'idle',
+            currentSandboxBindingRef: null,
+            revision: expectCover().releaseRevision,
+          });
+          await reopenedNative.harnessLifecycle(input);
+          expect(reopened.readStorageBindings()[0]).toEqual(idle);
+          // Advance only the Native storage fixture via its real reservation and activation CAS.
+          // This is not a successor scheduler admission witness.
+          mutateAdmittedTestNanoHost(reopened.coreDb, (sqlite) => {
+            const reserved = reserveWorkerStorageAttachment(
+              { sqlite },
+              {
+                agentSessionId: binding!.currentAgentSessionId!,
+                layout: idle!.layout,
+                expectedRevision: idle!.revision,
+                purpose: 'work',
+                responsibleUserId: idle!.contributors[0]!.responsibleUserId,
+                storageRef: idle!.storageRef,
+                workspaceId: idle!.workspaceId,
+                threadId: binding!.currentThreadId!,
+                runtimeTargetId: idle!.runtimeTargetId,
+                authorizeContributor: () => true,
+              }
+            );
+            activateWorkerStorageAttachment(
+              { sqlite },
+              {
+                expectedRevision: reserved.revision,
+                attachmentGeneration: reserved.attachmentGeneration,
+                storageRef: reserved.storageRef,
+                sandboxBindingRef: 's5-r2-successor',
+                targets: reserved.targets
+                  .filter((target) => target.active)
+                  .map((target) => ({ ...target, initialized: true })),
+              }
+            );
+          });
+          const [successor] = reopened.readStorageBindings();
+          expect(successor).toMatchObject({
+            state: 'attached',
+            attachmentGeneration: binding!.attachmentGeneration + 1,
+            currentSandboxBindingRef: 's5-r2-successor',
+          });
+          await reopenedNative.harnessLifecycle(input);
+          await expect(
+            reopenedNative.harnessLifecycle({ ...input, expectedRevision: successor!.revision })
+          ).rejects.toThrow();
+          expect(coverage()).toEqual(expectCover());
+          expect(reopened.readStorageBindings()[0]).toEqual(successor);
+          expect(reopened.readAttempt(attempt.attemptId).phase).toBe('closing');
+        }
       } finally {
         cutFence?.mockRestore();
         for (const cleanup of cleanups.reverse()) await cleanup();
