@@ -373,6 +373,30 @@ export function listWorkspaceRuntimeEvidence(
   ).map(runtimeEvidenceFromRow);
 }
 
+/**
+ * Reads the runtime evidence recorded for one worker checkpoint.
+ *
+ * The id is the same deterministic key recordWorkerCheckpointRuntimeEvidence writes.
+ * A missing row means that checkpoint was never promoted to a terminal stage.
+ *
+ * @param workspaceDb Open workspace database handle.
+ * @param checkpointId Stable worker checkpoint id.
+ * @returns Retained runtime evidence, or null when no row exists.
+ */
+export function readWorkerCheckpointRuntimeEvidence(
+  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  checkpointId: string
+): RuntimeEvidenceRecord | null {
+  const row = workspaceDb.sqlite
+    .prepare(
+      `SELECT schema_version AS schemaVersion, *
+      FROM runtime_evidence
+      WHERE runtime_evidence_id = ?`
+    )
+    .get(createRuntimeEvidenceId(checkpointId)) as RuntimeEvidenceRow | undefined;
+  return row ? runtimeEvidenceFromRow(row) : null;
+}
+
 /** Allowlisted last observation for one exact run; this conveys no runtime liveness or raw evidence body. */
 export function readLatestThreadRuntimeObservation(
   workspaceDb: Pick<WorkspaceDb, 'sqlite'>,

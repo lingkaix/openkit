@@ -16,10 +16,17 @@ import {
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { ControlCheckpointCommandInput } from '../storage/control-store-checkpoints.js';
 import { presentControlFacts } from '../storage/control-store-input.js';
-import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
+import {
+  ControlProductPreconditionError,
+  readProduct,
+} from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { recordWorkerCheckpointRuntimeEvidence } from './runtime-evidence.js';
+import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';
+import {
+  readWorkerCheckpointRuntimeEvidence,
+  recordWorkerCheckpointRuntimeEvidence,
+} from './runtime-evidence.js';
 import {
   isTerminalWorkerTurnStage,
   taskModeStateForStopReason,
@@ -393,6 +400,11 @@ export function upsertWorkerCheckpointInDb(
 /**
  * Updates an existing worker checkpoint or acknowledges an identical terminal record.
  *
+ * A missing row is an idempotent success only when retained checkpoint evidence proves this
+ * same closeout: the same Turn, scope, stage, and stop reason. The sealed Turn and its one
+ * task.start receipt must agree. Collection may delete the checkpoint row before the original
+ * writer arrives. Every other absence still throws.
+ *
  * @param workspaceDb Open workspace-scope database handle.
  * @param input Worker checkpoint update input.
  * @returns Updated worker checkpoint record.
@@ -402,12 +414,21 @@ export function updateWorkerCheckpointInDb(
   workspaceDb: WorkspaceDb,
   input: UpdateWorkerCheckpointInput
 ): WorkerCheckpointRecord {
-  const existing = requireWorkerCheckpoint(
+  const existing = getWorkerCheckpoint(
     workspaceDb,
     input.workspaceId,
     input.threadId,
     input.turnId
   );
+  if (!existing) {
+    const collected = acknowledgedCollectedTaskCheckpoint(workspaceDb, input);
+    if (!collected) {
+      throw new Error(
+        `Worker checkpoint not found: ${input.workspaceId}/${input.threadId}/${input.turnId}`
+      );
+    }
+    return collected;
+  }
   const next = {
     ...existing,
     stage: input.stage ?? existing.stage,
@@ -758,6 +779,131 @@ function recordTerminalCheckpointRuntimeUsage(
     workspaceDb,
     now,
   });
+}
+
+/**
+ * Acknowledges one original terminal write after collection already removed its row.
+ *
+ * The proof is the retained runtime_evidence checkpoint row for this Turn, with the same
+ * scope, stage, and stop reason, plus the sealed Turn and its one unexpired task.start
+ * receipt. The function does not recreate the row or record a second terminal usage event.
+ *
+ * @param workspaceDb Open workspace-scope database handle inside the checkpoint transaction.
+ * @param input Terminal update the original writer is trying to publish.
+ * @returns In-memory acknowledgement of the proved outcome, or null when proof is absent.
+ */
+function acknowledgedCollectedTaskCheckpoint(
+  workspaceDb: WorkspaceDb,
+  input: UpdateWorkerCheckpointInput
+): WorkerCheckpointRecord | null {
+  const stage = input.stage;
+  const stopReason = input.stopReason ?? null;
+  if (!stage || !stopReason || !isTerminalWorkerTurnStage(stage)) return null;
+  if (workerTurnStageForStopReason(stopReason) !== stage) return null;
+  if (input.iteration !== undefined && input.iteration !== 0) return null;
+
+  let turn: ReturnType<typeof StoredTurnV1Schema.parse>;
+  try {
+    const row = readProduct(
+      workspaceDb.sqlite,
+      { kind: 'workspace', workspaceId: input.workspaceId },
+      'turn',
+      input.turnId
+    );
+    const parsed = StoredTurnV1Schema.safeParse(row?.record);
+    if (!parsed.success) return null;
+    turn = parsed.data;
+  } catch {
+    return null;
+  }
+  if (
+    turn.id !== input.turnId ||
+    turn.threadId !== input.threadId ||
+    turn.owner.kind !== 'workspace' ||
+    turn.owner.workspaceId !== input.workspaceId ||
+    turn.triggerActor.kind !== input.authorityActor.kind ||
+    turn.triggerActor.id !== input.authorityActor.id ||
+    turn.status !== turnStatusForCanonicalWorkerStopReason(stopReason) ||
+    !turn.completedAt
+  ) {
+    return null;
+  }
+  const sessionId = turn.agentSessionId ?? null;
+  if (input.workerSessionId !== undefined && input.workerSessionId !== sessionId) return null;
+
+  const receipts = workspaceDb.sqlite
+    .prepare(
+      `SELECT scope_json AS scopeJson, request_id AS requestId, input_hash AS inputHash,
+        expires_at AS expiresAt
+      FROM idempotency_requests
+      WHERE command_name = 'task.start'
+        AND response_kind = 'turn'
+        AND response_id = ?`
+    )
+    .all(input.turnId) as {
+    scopeJson: string;
+    requestId: string;
+    inputHash: string;
+    expiresAt: string;
+  }[];
+  if (receipts.length !== 1) return null;
+  const receipt = receipts[0]!;
+  const now = input.now?.() ?? new Date().toISOString();
+  if (!(typeof receipt.expiresAt === 'string' && receipt.expiresAt > now)) return null;
+  let scope: { actorId?: unknown; workspaceId?: unknown; threadId?: unknown };
+  try {
+    const parsed = JSON.parse(receipt.scopeJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    scope = parsed as { actorId?: unknown; workspaceId?: unknown; threadId?: unknown };
+  } catch {
+    return null;
+  }
+  if (
+    scope.actorId !== input.authorityActor.id ||
+    scope.workspaceId !== input.workspaceId ||
+    scope.threadId !== input.threadId ||
+    receipt.requestId.length === 0 ||
+    receipt.inputHash.length === 0
+  ) {
+    return null;
+  }
+  const checkpointId = createWorkerCheckpointId(input.workspaceId, input.threadId, input.turnId);
+  const evidence = readWorkerCheckpointRuntimeEvidence(workspaceDb, checkpointId);
+  if (
+    !evidence ||
+    evidence.phase !== 'checkpoint' ||
+    evidence.workspaceId !== input.workspaceId ||
+    evidence.threadId !== input.threadId ||
+    evidence.turnId !== input.turnId ||
+    evidence.goalId !== null ||
+    evidence.taskId !== null ||
+    evidence.agentSessionId !== sessionId ||
+    evidence.summary !== `Worker checkpoint terminal: ${stage}.` ||
+    evidence.stopReason !== stopReason
+  ) {
+    return null;
+  }
+  const createdAt = turn.startedAt ?? turn.completedAt;
+  return {
+    checkpointId,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    goalId: null,
+    taskId: null,
+    requestId: receipt.requestId,
+    requestInputHash: receipt.inputHash,
+    stage,
+    iteration: 0,
+    workerSessionId: sessionId,
+    contextDigest: input.contextDigest ?? null,
+    stopReason,
+    diagnosticsSummary:
+      input.diagnosticsSummary === undefined ? null : redactOptionalText(input.diagnosticsSummary),
+    replayInstruction: false,
+    createdAt,
+    updatedAt: turn.completedAt,
+  };
 }
 
 /**
