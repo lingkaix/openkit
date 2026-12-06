@@ -63,9 +63,15 @@ if [[ "${image_kind}" == "app" || "${image_kind}" == "worker" ]]; then
   if [[ -z "${source_commit}" ]] && [[ -z "$(git status --porcelain)" ]]; then
     source_commit="$(git rev-parse HEAD)"
   fi
+  image_version="${OPENKIT_RELEASE_TAG:-}"
+  if [[ -z "${image_version}" && -n "${source_commit}" ]]; then
+    image_version="${source_commit}"
+  fi
   docker_args+=(
     --build-arg "OPENKIT_SOURCE_COMMIT=${source_commit}"
     --build-arg "OPENKIT_RELEASE_TAG=${OPENKIT_RELEASE_TAG:-}"
+    --build-arg "OPENKIT_IMAGE_VERSION=${image_version}"
+    --build-arg "OPENKIT_IMAGE_SOURCE=https://github.com/lingkaix/openkit"
   )
 fi
 

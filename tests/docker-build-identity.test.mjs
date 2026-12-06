@@ -149,9 +149,12 @@ function assertImageSelection(argv, image, tag = image.localTag) {
 /** Image-identity transport owns two distinct build arguments, not an image-name convention. */
 function assertIdentity(argv, sourceCommit, releaseTag) {
   const args = optionValues(argv, '--build-arg');
+  const imageVersion = releaseTag || sourceCommit;
   for (const [key, expected] of [
     ['OPENKIT_SOURCE_COMMIT', sourceCommit],
     ['OPENKIT_RELEASE_TAG', releaseTag],
+    ['OPENKIT_IMAGE_VERSION', imageVersion],
+    ['OPENKIT_IMAGE_SOURCE', 'https://github.com/lingkaix/openkit'],
   ]) {
     const supplied = args.filter((value) => value.startsWith(`${key}=`));
     if (expected === '') {
