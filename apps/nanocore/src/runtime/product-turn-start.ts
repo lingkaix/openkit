@@ -673,12 +673,26 @@ export function observeTurnAdmission<T>(input: {
 }
 
 /**
+ * The admitted attempt is already closed and the product Turn is not published yet.
+ *
+ * Callers may wait for that publication. Every other lineage failure stays a plain recovery refusal.
+ */
+export class ClosedAttemptPublicationGapError extends TurnStartValidationError {
+  /** Creates the existing recovery refusal for this one proved gap. */
+  public constructor() {
+    super('recovery_required', 'The live Turn admission owner tuple requires recovery.', 409);
+    this.name = 'ClosedAttemptPublicationGapError';
+  }
+}
+
+/**
  * Validates the common live Turn, scheduler, and optional initiating Item owners.
  *
  * Core command fields and direct Task checkpoint context are checked with the same accepted lineage.
  *
  * @param input Exact human command and admitted Turn lineage.
  * @returns The validated Turn, attempt, and scheduler admission.
+ * @throws ClosedAttemptPublicationGapError when the only gap is publication of an already closed attempt.
  * @throws TurnStartValidationError when live ownership is missing or contradictory.
  */
 export function verifyAcceptedTurnLineage(input: {
@@ -710,6 +724,9 @@ export function verifyAcceptedTurnLineage(input: {
   let attempt: ReturnType<typeof listSchedulerExecutionAttemptsForTurn>[number] | null;
   let admission: CoreSchedulerQueueEntry;
   let originalInput: string;
+  let publicationGap = false;
+  let closedMatching: ReturnType<typeof listSchedulerExecutionAttemptsForTurn>[number] | null =
+    null;
   try {
     turn = input.store.getTurn(input.workspaceId, input.threadId, input.turnId);
     // The native writer commits attempt acquisition and admission status together.
@@ -751,8 +768,7 @@ export function verifyAcceptedTurnLineage(input: {
       !['user', 'integration'].includes(admission.triggerActor.kind) ||
       !isDeepStrictEqual(admission.triggerActor, turn.triggerActor) ||
       admission.triggerActor.id !== input.actorId ||
-      admission.requestedAgentId !== turn.agentId ||
-      (!attempt && admission.status !== 'queued')
+      admission.requestedAgentId !== turn.agentId
     )
       throw new Error('Live Turn admission contradicts its exact request or attempt.');
     const initiatingItem = turn.items.find(
@@ -768,6 +784,21 @@ export function verifyAcceptedTurnLineage(input: {
         initiatingItem.text !== originalInput)
     )
       throw new Error('Live Turn input Item contradicts scheduler admission.');
+    const closedForAdmission = attempts.filter(
+      (candidate) =>
+        candidate.phase === 'closed' && candidate.queueEntryId === admission.queueEntryId
+    );
+    closedMatching = closedForAdmission.length === 1 ? (closedForAdmission[0] ?? null) : null;
+    if (!attempt && admission.status !== 'queued') {
+      if (
+        ['pending', 'running'].includes(turn.status) &&
+        admission.status === 'admitted' &&
+        held.length === 0 &&
+        closedMatching
+      )
+        publicationGap = true;
+      else throw new Error('Live Turn admission contradicts its exact request or attempt.');
+    }
   } catch {
     throw new TurnStartValidationError(
       'recovery_required',
@@ -807,7 +838,8 @@ export function verifyAcceptedTurnLineage(input: {
       parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary)?.contextDigest !==
         checkpoint.contextDigest ||
       (checkpoint.workerSessionId !== null &&
-        checkpoint.workerSessionId !== attempt?.agentSessionId)
+        checkpoint.workerSessionId !==
+          (attempt ?? (publicationGap ? closedMatching : null))?.agentSessionId)
     )
       throw new TurnStartValidationError(
         'recovery_required',
@@ -822,5 +854,6 @@ export function verifyAcceptedTurnLineage(input: {
         409
       );
   }
+  if (publicationGap) throw new ClosedAttemptPublicationGapError();
   return { turn, attempt, admission };
 }

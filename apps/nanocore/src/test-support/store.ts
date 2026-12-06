@@ -53,6 +53,30 @@ export function setTestWorkspaceRevision(
 }
 
 /**
+ * Replaces staged queue-input bytes after the real writer has committed them.
+ * The stored digest stays, so the next owner read sees a corrupt body.
+ * @param dataRoot Private fixture root containing the admitted Workspace.
+ * @param workspaceId Exact Workspace whose staged input is damaged.
+ * @param bytes Replacement body. It must not match the stored digest.
+ * @returns The number of staged rows replaced.
+ */
+export function replaceTestWorkspaceQueueInputBytes(
+  dataRoot: string,
+  workspaceId: string,
+  bytes: Buffer
+): number {
+  const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+  try {
+    const changed = workspaceDb.sqlite
+      .prepare('UPDATE workspace_work_inputs SET input_bytes = ?')
+      .run(bytes);
+    return changed.changes;
+  } finally {
+    if (workspaceDb.sqlite.open) workspaceDb.sqlite.close();
+  }
+}
+
+/**
  * Creates a Store after initializing the native Core schema in a caller-owned fixture root.
  * Existing databases are never repaired or replaced. Callers retain root and writer cleanup ownership.
  *

@@ -162,6 +162,7 @@ import {
   pendingRequestItemId,
 } from './runtime/pending-requests.js';
 import {
+  ClosedAttemptPublicationGapError,
   checkAgentReadinessForAdmission,
   observeTurnAdmission,
   verifyAcceptedTurnLineage,
@@ -979,6 +980,39 @@ function conversationKnowledgeThreadId(
   ]);
 }
 
+/** One bounded wait for publication of an already closed admission. */
+const TASK_PUBLICATION_GAP_JOIN_MS = 8_000;
+
+/** The publication-gap join reached its deadline before closeout settled. */
+class TaskPublicationGapJoinDeadline extends Error {
+  /** Creates the local deadline signal. It is not a wire error. */
+  public constructor() {
+    super('Task publication-gap closeout wait ended.');
+    this.name = 'TaskPublicationGapJoinDeadline';
+  }
+}
+
+/**
+ * Waits for one closeout, or for the publication-gap deadline.
+ * @param join Closeout join supplied by the Task replay caller.
+ * @param turn Turn snapshot that names the closeout.
+ */
+function joinTaskPublicationGap(
+  join: (turn: z.infer<typeof TurnSchema>) => Promise<void>,
+  turn: z.infer<typeof TurnSchema>
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new TaskPublicationGapJoinDeadline()),
+      TASK_PUBLICATION_GAP_JOIN_MS
+    );
+  });
+  return Promise.race([join(turn), deadline]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Rebuilds one accepted Task Mode response from its receipt and durable Turn owners.
  *
@@ -1003,6 +1037,7 @@ async function replayTaskModeCommand(
   record: CommandRequestRecord,
   joinTerminalCloseout?: (turn: z.infer<typeof TurnSchema>) => Promise<void>
 ): Promise<StartTaskModeResponse> {
+  let joinedPublicationGap = false;
   try {
     let currentTurn = store.getTurnById(record.response.id);
 
@@ -1033,16 +1068,17 @@ async function replayTaskModeCommand(
           } catch (error) {
             // The native writer can publish terminal state between these reads.
             // A settled Turn must use terminal proof, not the live admission predicate.
-            // Checkpoint and scheduler-input contradictions stay immediate 409s: the
-            // caller can be holding the worker until that refusal returns. Only the
-            // live admission-owner gap waits for closeout, then reads the Turn again.
+            // Only the typed closed-attempt gap waits, and that wait has one deadline.
             if (!(error instanceof TurnStartValidationError) || error.code !== 'recovery_required')
               throw error;
-            if (
-              joinTerminalCloseout &&
-              error.message === 'The live Turn admission owner tuple requires recovery.'
-            )
-              await joinTerminalCloseout(currentTurn);
+            if (error instanceof ClosedAttemptPublicationGapError && joinTerminalCloseout) {
+              joinedPublicationGap = true;
+              try {
+                await joinTaskPublicationGap(joinTerminalCloseout, currentTurn);
+              } catch (joinError) {
+                if (!(joinError instanceof TaskPublicationGapJoinDeadline)) throw joinError;
+              }
+            }
             currentTurn = store.getTurnById(record.response.id);
             if (currentTurn.status === 'pending' || currentTurn.status === 'running') throw error;
           }
@@ -1064,7 +1100,8 @@ async function replayTaskModeCommand(
         }
       }
       // A receipt published at admission cannot bypass an unfinished or contradictory closeout.
-      if (joinTerminalCloseout) await joinTerminalCloseout(currentTurn);
+      // The publication-gap branch already joined this closeout once.
+      if (joinTerminalCloseout && !joinedPublicationGap) await joinTerminalCloseout(currentTurn);
       if (coreDb) {
         const workspaceDb = repositoryWorkspaceDb(workspaceId);
         try {
@@ -6400,12 +6437,13 @@ export function createTaskStartOperation({
             threadId,
             record,
             async (turn) => {
-              if (closeout && record.response.kind === 'turn' && record.response.id === turnId) {
+              if (closeout && record.response.kind === 'turn' && record.response.id === turn.id) {
                 joinedCloseout = true;
                 try {
                   await closeout;
                 } catch {
-                  if (!coreDb || turn.status !== 'failed')
+                  const settledTurn = readTaskCheckpointProof(() => store.getTurnById(turnId));
+                  if (!coreDb || settledTurn.status !== 'failed')
                     throw directTaskModeRecoveryError('The original Task worker closeout failed.');
                   const workspaceDb = readTaskCheckpointProof(() =>
                     repositoryWorkspaceDb(workspaceId)
@@ -6414,10 +6452,9 @@ export function createTaskStartOperation({
                     const checkpoint = readTaskCheckpointProof(() =>
                       getWorkerCheckpoint(workspaceDb, workspaceId, threadId, turnId)
                     );
-                    // Only proved execution refusal may reach durable replay after this observer rejects; a started closeout retains its own failure.
+                    // Only a proved never-submitted refusal may continue after this observer rejects.
                     if (
-                      checkpoint?.stage !== 'running_worker' ||
-                      checkpoint.stopReason !== null ||
+                      !checkpoint ||
                       !hasTaskCheckpointNeverSubmittedProof({
                         coreDb,
                         store,
