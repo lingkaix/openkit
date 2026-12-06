@@ -17100,10 +17100,10 @@ describe('createConfiguredTurnExecutor', () => {
             published.push(probe.snapshotId);
           };
           expect(configuration.openKitConfig.nanohost?.maxActiveTurnsPerSandbox).toBe(2);
-          expect(await inspect(probe)).toBe('available');
+          // U2 rc2 charges the one live place through release; authored capacity is unchanged.
+          expect(await inspect(probe)).toBe('capacity-saturated');
           if (scenario === 'late-capacity') {
-            // A late reduction of the configured capacity refuses the compatible probe. The
-            // resident limit stays 2, so only the configured comparison decides.
+            // Reducing the authored ceiling must not reopen that charged place.
             configuration = reduced;
             expect(await inspect(probe)).toBe('capacity-saturated');
             expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(2);

@@ -21,8 +21,6 @@ import { issueRunBoundAccessTokenInDb } from '../auth/run-bound-access-token-nat
 import { OperationError } from '../operation-error.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
-import type { StopLoginDeparture } from '../runtime/execution-journal.js';
-import type { EndedExecutionStep, ExecutionInvocation } from '../runtime/execution-step-journal.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
 import {
@@ -40,7 +38,6 @@ import {
   vaultEpochMayAuthorizeWriter,
   writeNanoHostEpochFenceReceipt,
 } from './command-request-records.js';
-import { commandInputHash } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
@@ -1944,36 +1941,25 @@ function applyHarnessLoginRemoval(
 export function applyWholeStopLoginRemoval(
   db: WorkspaceDb,
   peers: HarnessLoginPeers,
-  input: StopLoginDeparture,
-  original: ExecutionInvocation,
-  turnId: string,
-  ended: EndedExecutionStep
+  input: {
+    harnessInstanceId: string;
+    bindingId: string;
+    targetId: string;
+    threadRevision: number;
+    referenceId: string;
+    receipt: { incarnationId: string; originPhysicalEpoch: string; sandboxId: string };
+  },
+  settled: { attemptId: string; bindingRef: string | null; turnId: string; endTimeUnixNano: bigint }
 ): void {
+  if (!db.sqlite.inTransaction || !peers.native.readonly)
+    throw new ControlProductPreconditionError();
   const { receipt } = input;
-  if (receipt.state !== 'deleted') return;
-  const { requestId, ...stop } = receipt;
-  if (
-    !db.sqlite.inTransaction ||
-    !peers.native.readonly ||
-    original.state !== 'intent' ||
-    original.carriage.operation !== 'sandbox.delete' ||
-    original.control.kind !== 'inspect-cleanup' ||
-    !original.control.attemptId ||
-    receipt.proofKind !== 'exact' ||
-    receipt.originPhysicalEpoch !== receipt.observingPhysicalEpoch ||
-    original.carriage.requestId !== requestId ||
-    original.control.operationId !== requestId ||
-    ended.state !== 'completed' ||
-    ended.span.endTimeUnixNano < original.clock.admittedUnixNano ||
-    !isDeepStrictEqual(ended.control.outputRefs, [commandInputHash(stop)])
-  )
-    return;
-  const attempt = requireSchedulerExecutionAttempt(peers.core, original.control.attemptId);
+  const attempt = requireSchedulerExecutionAttempt(peers.core, settled.attemptId);
   const selected = readWorkspaceLifecycle(peers.core.sqlite, db.workspaceId);
   if (
     attempt.workspaceId !== db.workspaceId ||
-    attempt.bindingRef !== original.carriage.bindingRef ||
-    attempt.turnId !== turnId ||
+    attempt.bindingRef !== settled.bindingRef ||
+    attempt.turnId !== settled.turnId ||
     !attempt.agentSessionId ||
     selected?.state !== 'active' ||
     selected.generation === null
@@ -2020,7 +2006,7 @@ export function applyWholeStopLoginRemoval(
   if (thread?.revision !== input.threadRevision) return;
   const login = NativeThreadLoginSchema.safeParse(thread.record.login);
   if (!login.success || login.data.referenceId !== input.referenceId) return;
-  const ms = Number(ended.span.endTimeUnixNano / 1_000_000n);
+  const ms = Number(settled.endTimeUnixNano / 1_000_000n);
   if (!Number.isSafeInteger(ms) || ms > Date.now() || ms <= 0) return;
   const now = new Date(ms).toISOString();
   const left = login.data.lastLeftAt[input.referenceId];

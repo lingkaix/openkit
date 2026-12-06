@@ -4108,14 +4108,33 @@ function flush(owner: OwnedDatabase): void {
                             input,
                             requireOriginalWorkspaceTurnOwner
                           );
-                          applyWholeStopLoginRemoval(
-                            workspace,
-                            peers,
-                            departure,
-                            original,
-                            readExecutionJournalRoot(workspace, ref.execution).workId,
-                            decodeEndedExecutionStep(result)
-                          );
+                          const { requestId, ...stop } = departure.receipt;
+                          const ended = decodeEndedExecutionStep(result);
+                          if (
+                            original.state === 'intent' &&
+                            original.carriage.operation === 'sandbox.delete' &&
+                            original.control.kind === 'inspect-cleanup' &&
+                            original.control.attemptId &&
+                            stop.state === 'deleted' &&
+                            stop.proofKind === 'exact' &&
+                            stop.originPhysicalEpoch === stop.observingPhysicalEpoch &&
+                            original.carriage.requestId === requestId &&
+                            original.control.operationId === requestId &&
+                            ended.state === 'completed' &&
+                            ended.span.endTimeUnixNano >= original.clock.admittedUnixNano &&
+                            isDeepStrictEqual(ended.control.outputRefs, [commandInputHash(stop)])
+                          )
+                            applyWholeStopLoginRemoval(
+                              workspace,
+                              peers,
+                              { ...departure, receipt: stop },
+                              {
+                                attemptId: original.control.attemptId,
+                                bindingRef: original.carriage.bindingRef,
+                                turnId: readExecutionJournalRoot(workspace, ref.execution).workId,
+                                endTimeUnixNano: ended.span.endTimeUnixNano,
+                              }
+                            );
                           return result;
                         }
                       );
