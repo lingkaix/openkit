@@ -42,3 +42,26 @@ export function countAgentSessionRuntimeBindings(coreDb: CoreDb): number {
       }
   ).count;
 }
+
+/**
+ * Reads the admission drain state of one Sandbox incarnation without exposing SQLite in tests.
+ *
+ * @param coreDb Core fixture owner whose admitted NanoHost store is inspected.
+ * @param incarnationId Sandbox runtime incarnation to inspect.
+ * @returns The retained drain state, or undefined when the incarnation has no runtime record.
+ */
+export function readSandboxRuntimeDrainState(
+  coreDb: CoreDb,
+  incarnationId: string
+): string | undefined {
+  const row = readAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          'SELECT drain_state AS drainState FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+        )
+        .get(incarnationId) as { drainState: string } | undefined
+  );
+  return row?.drainState;
+}
