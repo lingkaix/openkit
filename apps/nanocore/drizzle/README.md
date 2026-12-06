@@ -4,6 +4,8 @@ This directory owns NanoCore's native Drizzle Kit journals. Each of `core`, `use
 
 The v0.2.0 fresh-root cutover folds Core, User, Workspace, and App into one `0000_baseline.sql` per scope at Drizzle index 0. The Workspace baseline includes the corrected current AgentSession predicate. App opens require the explicit Light App kernel format 1. See [Control Kernel And Service Storage](legacy:docs/decisions/20261120-control_kernel_and_service_storage.md#baseline-and-cutover).
 
+v0.2.0-rc.2 requires a fresh installation; v0.2.0-rc.1 and older pilot Data Roots are not migrated.
+
 The Workspace execution step trigger permits one write-ahead reservation transition on an open NanoHost Create intent for its original request and generation. The transition preserves the step identity and span. An ended step still rejects every update.
 
 After the cutover, schema-changing releases append one SQL file per affected scope. Boot and restore verify the installed Core baseline hash and native journal identity before admitting the root. Each database also verifies its supported journal identities before ordinary use.

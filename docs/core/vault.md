@@ -88,7 +88,7 @@ These are conceptual record families, not a complete field list. The Vault speci
 
 Secret values must be injected outside agent prompt context.
 
-Each concrete injection path MUST define where the secret is visible, how long it is valid, how it is revoked, which backend capability it requires, and which non-secret evidence it records.
+Each concrete injection path MUST define where the secret is visible, how long it is valid, how it is revoked, which backend capability it requires, and which non-secret evidence it records. Only authority-bearing credentials and permissions use custody checks. Configuration and confidential content use their existing audience and access checks. A mediated use checks the original open attempt, authenticated run binding, deadline, current grant, and applicable material version before delivery. A refusal carries no material. A receipt exposes `exposureClass` and `expiresAt` without exposing material. A receipt with no custody metadata remains readable and does not prove release.
 
 Vault ciphertext, authenticated backend metadata, and the external master-key file are not normal Workspace storage.
 
