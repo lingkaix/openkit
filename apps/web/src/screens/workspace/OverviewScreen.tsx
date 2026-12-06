@@ -775,6 +775,29 @@ function rowDashboardRead(
   return { dashboard: undefined, unavailable: false };
 }
 
+/** Current step and Needs-you count already present on one bounded dashboard. */
+function runningWatchDetail(dashboard: ThreadDashboard): string | null {
+  const step = dashboard.now?.step;
+  const stepLabel = step ? (step.title && step.title.length > 0 ? step.title : step.kind) : null;
+  const needsYou = needsYouCount(dashboard);
+  const countLabel =
+    needsYou == null ? null : needsYou === 1 ? '1 needs you' : `${needsYou} need you`;
+  const parts = [stepLabel, countLabel].filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/**
+ * Counts approvals and questions on the bounded dashboard.
+ * A capped attention list is used only when it is complete and work status is absent.
+ */
+function needsYouCount(dashboard: ThreadDashboard): number | null {
+  const work = dashboard.workStatus;
+  if (work) return work.pendingApprovalCount + work.pendingQuestionCount;
+  const attention = dashboard.attention;
+  if (!attention || attention.restricted || attention.more) return null;
+  return attention.items.length;
+}
+
 /** Projects the current task status already exposed by the Thread dashboard onto one work row. */
 function workRowStatus(
   item: ConversationItem,
@@ -808,7 +831,12 @@ function workRowStatus(
     };
   }
   if (status === 'running') {
-    return { label: timelineCopy.statusRunning, detail: null, tone: 'informative', visible: true };
+    return {
+      label: timelineCopy.statusRunning,
+      detail: runningWatchDetail(dashboard),
+      tone: 'informative',
+      visible: true,
+    };
   }
   if (status === 'failed') {
     const turn = dashboard.turns.find((candidate) => candidate.id === dashboard.now?.turnId);
