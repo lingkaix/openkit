@@ -901,6 +901,12 @@ function createNanoHostWorkerLifecycleRuntime(
                 const journal = sharedStore ?? new FsStore({ dataRoot: coreDb.dataRoot });
                 if (unsubmitted)
                   await settleCreatePreparationForCloseout(journal, workspace, attempt);
+                else if (/^sha256:[0-9a-f]{64}$/.test(fenceRef))
+                  await getControlStoreWorkerClient().resolveCoveredWorkerCollectionLoss(
+                    workspace,
+                    attempt,
+                    fenceRef
+                  );
                 await endWorkerTurnJournalRelease(journal, workspace, attempt.turnId, fenceRef, {
                   attemptId,
                 });

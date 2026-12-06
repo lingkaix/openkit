@@ -70,6 +70,7 @@ import {
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import { workerCollectionLossKind } from './worker-collection-outcome.js';
 
 /** Release-authored interpretation for the first existing administrative image-acquisition invocation. */
 export const CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION = 'core-image-acquire/v1';
@@ -525,6 +526,12 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
     attemptId: z.string().min(1),
     turnId: z.string().min(1),
   }),
+  z.strictObject({
+    kind: z.literal('resolve-covered-collection-loss'),
+    attemptId: z.string().min(1),
+    turnId: z.string().min(1),
+    fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  }),
   z.object({ kind: z.literal('intent'), inputJson: z.string().min(1) }).strict(),
   z
     .object({
@@ -670,13 +677,20 @@ export function applyControlExecutionJournal(
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
-  if (command.kind === 'cancel-untouched-preparation')
-    throw new Error('Untouched preparation requires both admitted proof owners.');
+  if (
+    command.kind === 'cancel-untouched-preparation' ||
+    command.kind === 'resolve-covered-collection-loss'
+  )
+    throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
     command.kind === 'intent'
       ? decodeExecutionJournalIntent(command.inputJson)
       : decodeExecutionJournalSettlement(command.inputJson);
   const ref = 'execution' in input ? input.execution.ref : input.ref.execution;
+  if (
+    ('stepId' in input ? input.stepId : input.ref.stepId).startsWith(`${workerCollectionLossKind}:`)
+  )
+    throw new Error('Collection loss belongs to the guarded native journal owner.');
   const workId = 'execution' in input ? input.execution.workId : readRoot(db, ref).workId;
   if (ref.owner.kind !== 'workspace' || ref.owner.workspaceId !== db.workspaceId)
     throw new Error('Workspace execution owner conflicts.');
@@ -701,6 +715,8 @@ export function applyControlExecutionJournal(
     return encodeExecutionJournalValue(writeExecutionJournalIntent(db, intent));
   }
   const settlement = input as ExecutionJournalSettlement;
+  if (settlement.outputRefs?.some((value) => value.startsWith(`${workerCollectionLossKind}:`)))
+    throw new Error('Collection loss requires the guarded native journal decision.');
   if (settlement.state === 'cancelled' && !verifiedUntouchedPreparation) {
     const original = storedStep(db, settlement.ref);
     if (

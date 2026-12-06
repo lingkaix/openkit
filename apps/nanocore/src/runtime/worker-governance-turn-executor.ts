@@ -5444,12 +5444,22 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           await this.releaseTerminalScopes(attemptId, result.fenceRef, 'recovery');
           return;
         }
-        const closed = await closeSchedulerExecutionAttemptWithFence(this.coreDb, {
-          correlation,
-          proof,
-          fenceRef: result.fenceRef,
-          ...(this.now ? { now: this.now } : {}),
-        });
+        const closed = await closeSchedulerExecutionAttemptWithFence(
+          this.coreDb,
+          {
+            correlation,
+            proof,
+            fenceRef: result.fenceRef,
+            ...(this.now ? { now: this.now } : {}),
+          },
+          this.releaseTerminalScopes &&
+            this.readNanoHostEnvironment &&
+            attempt.backendId === 'nanohost' &&
+            attempt.deadline !== null &&
+            attempt.disposition === 'accepted'
+            ? { waitForScopeRelease: true }
+            : undefined
+        );
         await acknowledgeRelease(closed, result.fenceRef);
         return;
       }

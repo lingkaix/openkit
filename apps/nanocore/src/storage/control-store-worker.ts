@@ -482,6 +482,7 @@ import {
   applyControlBackendSession,
   controlBackendSessionLanes,
 } from './worker-backend-session-native.js';
+import { applyWorkerCollectionLoss } from './worker-collection-loss-native.js';
 import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
 import { applyControlWorkerFinalStatus } from './worker-control-final-status-native.js';
 import {
@@ -2809,7 +2810,10 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
-    if (input.kind === 'cancel-untouched-preparation') {
+    if (
+      input.kind === 'cancel-untouched-preparation' ||
+      input.kind === 'resolve-covered-collection-loss'
+    ) {
       lanes.add(input.turnId);
       return;
     }
@@ -4091,32 +4095,47 @@ function flush(owner: OwnedDatabase): void {
             const workspace = owner.scopeDb;
             const input = request.input;
             const resultJson =
-              input.kind === 'cancel-untouched-preparation'
+              input.kind === 'resolve-covered-collection-loss'
                 ? (() => {
                     if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                    return withWorkspaceNanoHostProof(
-                      workspace,
-                      request.nanoHostPeers,
-                      ({ core, native }) => {
-                        const decision = readUntouchedNanoHostPreparation(
-                          core,
-                          native,
-                          workspace,
-                          input
-                        );
-                        if (decision === 'cancelled') return 'true';
-                        if (!decision) return 'false';
-                        applyControlExecutionJournal(
-                          workspace,
-                          { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
-                          requireOriginalWorkspaceTurnOwner,
-                          true
-                        );
-                        return 'true';
-                      }
+                    return String(
+                      withWorkspaceNanoHostProof(workspace, request.nanoHostPeers, (proof) =>
+                        workspace.sqlite.transaction(() =>
+                          applyWorkerCollectionLoss(workspace, input, proof)
+                        )()
+                      )
                     );
                   })()
-                : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+                : input.kind === 'cancel-untouched-preparation'
+                  ? (() => {
+                      if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+                      return withWorkspaceNanoHostProof(
+                        workspace,
+                        request.nanoHostPeers,
+                        ({ core, native }) => {
+                          const decision = readUntouchedNanoHostPreparation(
+                            core,
+                            native,
+                            workspace,
+                            input
+                          );
+                          if (decision === 'cancelled') return 'true';
+                          if (!decision) return 'false';
+                          applyControlExecutionJournal(
+                            workspace,
+                            { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
+                            requireOriginalWorkspaceTurnOwner,
+                            true
+                          );
+                          return 'true';
+                        }
+                      );
+                    })()
+                  : applyControlExecutionJournal(
+                      workspace,
+                      input,
+                      requireOriginalWorkspaceTurnOwner
+                    );
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,

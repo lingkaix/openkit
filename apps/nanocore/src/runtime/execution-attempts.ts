@@ -197,7 +197,8 @@ export async function closeSchedulerExecutionAttemptWithFence(
   input: Extract<
     Parameters<typeof records.closeSchedulerExecutionAttemptWithFence>[1],
     { readonly proof: import('./execution-backend.js').ExecutionReleaseProof }
-  >
+  >,
+  options?: { readonly waitForScopeRelease?: true }
 ) {
   const closed = (await publishAttempt(
     db,
@@ -209,7 +210,8 @@ export async function closeSchedulerExecutionAttemptWithFence(
     },
     input.now
   ))!;
-  if (closed.phase === 'closed') notifySchedulerCapacityRelease(db.dataRoot);
+  if (!options?.waitForScopeRelease && closed.phase === 'closed')
+    notifySchedulerCapacityRelease(db.dataRoot);
   return closed;
 }
 

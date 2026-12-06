@@ -87,6 +87,7 @@ import type {
 } from '../runtime/execution-step-journal.js';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from '../runtime/nanohost-attempt-clocks.js';
+import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
   nanoHostExactDeleteDigest,
@@ -108,6 +109,10 @@ import {
   readNanoHostWorkerRouteBinding,
   transitionWorkerBackendSessionState,
 } from '../runtime/worker-backend-session-records.js';
+import {
+  readWorkerCollectionLoss,
+  workerCollectionLossStepId,
+} from '../runtime/worker-collection-outcome.js';
 import { isWorkerCancellationFinalCause } from '../runtime/worker-control-final-receipt.js';
 import {
   canonicalStopReasonForAcceptedWorkerFinalStatus,
@@ -169,7 +174,9 @@ import {
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { ExecutionAttemptRefusal } from './execution-attempt-codecs.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
+import { nanoHostPhysicalCleanupFenceRef } from './nanohost-recovery-codecs.js';
 import {
+  type NanoHostPhysicalCleanupReceipt,
   type NanoHostRecoveryLease,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
@@ -210,6 +217,7 @@ import {
   type ControlWorkerFinalStatusCommand,
   WorkerFinalStatusRefusal,
 } from './worker-control-final-status-codecs.js';
+import { readOriginalWorkerRetirementCover } from './worker-retirement-coverage-native.js';
 import {
   AgentSessionRecordSchema,
   nativeProductScope,
@@ -1823,12 +1831,123 @@ export function nanoHostTerminalReleaseWorkspaceStep(
   return { stepId: ended.ref.stepId, digest: `sha256:${digest}` };
 }
 
+function matchesOriginalRetirementCover(
+  native: FinalNativeReader,
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  cleanup: NanoHostPhysicalCleanupReceipt['cleanup']
+): boolean {
+  if (!('proofKind' in cleanup) || cleanup.proofKind !== 'worker-retirement-coverage') return true;
+  const cover = readOriginalWorkerRetirementCover({ sqlite: native }, workspace, attempt);
+  return (
+    cover?.acknowledgement.coverDigest === cleanup.coverDigest &&
+    isDeepStrictEqual(cover.acknowledgement.retirementRef, cleanup.retirementRef)
+  );
+}
+
+/** The covered, interrupted original can account for loss, never assert collected bytes. */
+export function readCoveredInterruptedCollectionAuthority(
+  db: CoreDb,
+  native: FinalNativeReader,
+  workspace: WorkspaceDb,
+  attemptId: string,
+  fenceRef: string
+) {
+  const original = readRetainedNanoHostSubmission(db, attemptId);
+  if (!original) return null;
+  const { attempt, grant } = original.lease;
+  if (
+    attempt.phase === 'open' ||
+    attempt.fenceRef !== fenceRef ||
+    attempt.disposition !== 'accepted' ||
+    workspace.workspaceId !== attempt.workspaceId ||
+    workspace.dataRoot !== db.dataRoot
+  )
+    return null;
+  const worker = readNanoHostWorkerLease({ sqlite: native }, grant, attempt);
+  if (
+    !worker ||
+    worker.session.state !== 'cleaned' ||
+    worker.session.workspaceHandoffState !== 'complete'
+  )
+    return null;
+  const physical = readNanoHostRecoveryLease(native, original.lease).proof.physicalCleanup;
+  if (
+    !physical ||
+    !('proofKind' in physical) ||
+    physical.proofKind !== 'worker-retirement-coverage' ||
+    !matchesOriginalRetirementCover(native, workspace, attempt, physical) ||
+    physical.observedAt !== worker.session.physicalCleanedAt ||
+    readNanoHostFinalCloseDecision(db, native, attemptId, worker.session).state !== 'absent'
+  )
+    return null;
+  const execution = physical.retirementRef.execution;
+  const turn = readProduct(workspace.sqlite, execution.owner, 'turn', attempt.turnId)?.record;
+  if (
+    !turn ||
+    turn.status !== 'interrupted' ||
+    turn.agentSessionId !== attempt.agentSessionId ||
+    turn.threadId !== attempt.threadId ||
+    !turn.completedAt
+  )
+    return null;
+  const starts = readOriginalNanoHostEffectCensus(workspace, attempt)?.leaves.filter(
+    ({ original }) => original.carriage.operation === 'turn.start'
+  );
+  if (starts?.length !== 1) return null;
+  const { original: start, consumption: consume } = starts[0]!;
+  if (
+    start.state !== 'completed' ||
+    consume?.state !== 'completed' ||
+    !isDeepStrictEqual(consume.carriage, start.carriage) ||
+    !isDeepStrictEqual(consume.ref.execution, execution) ||
+    consume.control.attemptId !== attemptId
+  )
+    return null;
+  const { bindingRef, requestId, sequence } = consume.carriage;
+  const [fingerprint] = consume.control.inputRefs;
+  if (
+    !bindingRef ||
+    !fingerprint ||
+    sequence === null ||
+    requestId !== worker.binding.harnessOperationId ||
+    sequence !== worker.binding.harnessSequence ||
+    consume.control.workId !== grant.turnId ||
+    !isDeepStrictEqual(consume.control.inputRefs, [fingerprint]) ||
+    !isDeepStrictEqual(consume.control.outputRefs, [fingerprint])
+  )
+    return null;
+  const consumer = readCoreHarnessConsumption(db, {
+    harnessBindingRef: bindingRef,
+    operationId: requestId,
+    sequence,
+    resultFingerprint: fingerprint,
+  });
+  if (
+    !consumer ||
+    !isDeepStrictEqual(JSON.parse(consumer), {
+      workspaceId: attempt.workspaceId,
+      turnId: attempt.turnId,
+      executionId: execution.executionId,
+      stepId: consume.ref.stepId,
+    })
+  )
+    return null;
+  return {
+    attempt,
+    retirementRef: physical.retirementRef,
+    coverDigest: physical.coverDigest,
+    fenceRef,
+  };
+}
+
 function readTerminalReleaseWorkspace(
   db: CoreDb,
   workspace: WorkspaceDb,
   input: Pick<TerminalReleaseInput, 'workspaceExecutionId' | 'workspaceSteps' | 'fenceRef'>,
   lease: NanoHostRecoveryLease,
-  abandonment?: NonNullable<NanoHostRecoveryReleaseInput['abandonment']>
+  abandonment?: NonNullable<NanoHostRecoveryReleaseInput['abandonment']>,
+  nativeForLoss?: FinalNativeReader
 ) {
   const { attempt, grant } = lease;
   const owner = { kind: 'workspace' as const, workspaceId: attempt.workspaceId };
@@ -1861,6 +1980,7 @@ function readTerminalReleaseWorkspace(
     root.fingerprint !== rootFingerprint(predecessor ?? attempt)
   )
     throw new CoreJournalRefusal('Original Workspace release is unresolved.');
+  let lossAuthority: ReturnType<typeof readCoveredInterruptedCollectionAuthority> | undefined;
   const inspect = (
     key: keyof TerminalReleaseInput['workspaceSteps'],
     kind: EndedExecutionStep['control']['kind'],
@@ -1870,9 +1990,40 @@ function readTerminalReleaseWorkspace(
     const ref = { execution, stepId: expected.stepId };
     const ended = readExecutionJournalEndedStep(workspace, ref);
     const invocation = readExecutionJournalInvocation(workspace, ref);
+    const loss = kind === 'collect' && readWorkerCollectionLoss(ended.control.outputRefs);
+    if (loss) {
+      if (!nativeForLoss || ended.control.kind !== 'inspect-cleanup')
+        throw new CoreJournalRefusal('Collection loss is not a successful collection.');
+      lossAuthority ??= readCoveredInterruptedCollectionAuthority(
+        db,
+        nativeForLoss,
+        workspace,
+        attempt.attemptId,
+        input.fenceRef
+      );
+      const authority = lossAuthority;
+      if (
+        !authority ||
+        loss.operation !== operation ||
+        loss.fenceRef !== authority.fenceRef ||
+        loss.coverDigest !== authority.coverDigest ||
+        !isDeepStrictEqual(authority.retirementRef, {
+          execution,
+          stepId: input.workspaceSteps.release.stepId,
+        }) ||
+        ref.stepId !== workerCollectionLossStepId(authority.retirementRef, loss.operation) ||
+        invocation.carriage.requestId !== ref.stepId ||
+        !readExecutionJournalLinkedInspections(workspace, authority.retirementRef).some(
+          ({ inspection }) => isDeepStrictEqual(inspection.ref, ended.ref)
+        )
+      )
+        throw new CoreJournalRefusal(
+          'Original Workspace collection loss conflicts with its cover.'
+        );
+    }
     if (
       ended.state !== 'completed' ||
-      ended.control.kind !== kind ||
+      (ended.control.kind !== kind && !(loss && nativeForLoss)) ||
       ended.control.attemptId !== grant.attemptId ||
       ended.control.workId !== grant.turnId ||
       !isDeepStrictEqual(ended.control.actor, admission.triggerActor) ||
@@ -2446,7 +2597,8 @@ export function releaseCoreNanoHostTerminalInDb(
       target.deploymentId !== input.target.deploymentId ||
       target.connectionGeneration !== input.target.connectionGeneration ||
       target.physicalEpoch !== input.target.physicalEpoch ||
-      input.fenceRef !== `worker-backend:${grant.attemptId}:${physical.observedAt}`
+      input.fenceRef !== nanoHostPhysicalCleanupFenceRef(attempt, physical.cleanup) ||
+      !matchesOriginalRetirementCover(readers.native, readers.workspace, attempt, physical.cleanup)
     )
       return { state: 'unknown' };
     const native = readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt);
@@ -3319,11 +3471,25 @@ function readCoreNanoHostRecoveryRelease(
       physical.target.deploymentId !== input.target.deploymentId ||
       physical.cleanup.connectionGeneration !== input.target.connectionGeneration ||
       physical.cleanup.physicalEpoch !== input.target.physicalEpoch ||
+      input.fenceRef !== nanoHostPhysicalCleanupFenceRef(attempt, physical.cleanup) ||
+      !matchesOriginalRetirementCover(
+        readers.native,
+        readers.workspace,
+        attempt,
+        physical.cleanup
+      ) ||
       (!receiptExists &&
         !verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, input.fenceRef))
     )
       return null;
-    const workspace = readTerminalReleaseWorkspace(db, readers.workspace, input, lease);
+    const workspace = readTerminalReleaseWorkspace(
+      db,
+      readers.workspace,
+      input,
+      lease,
+      undefined,
+      readers.native
+    );
     return {
       outcomeRef: attempt.outcomeRef!,
       inputDisposition: { kind: 'consumed' as const, digest: input.workspaceSteps.consume.digest },
@@ -3793,7 +3959,7 @@ export function releaseCoreNanoHostRecoveryInDb(
       physical.target.deploymentId !== input.target.deploymentId ||
       physical.cleanup.connectionGeneration !== input.target.connectionGeneration ||
       physical.cleanup.physicalEpoch !== input.target.physicalEpoch ||
-      input.fenceRef !== `worker-backend:${attempt.attemptId}:${physical.observedAt}` ||
+      input.fenceRef !== nanoHostPhysicalCleanupFenceRef(attempt, physical.cleanup) ||
       !verifyNanoHostTerminalDrainAndRevocation(readers.native, lease, input.fenceRef)
     )
       return { state: 'unknown' };
@@ -3813,7 +3979,8 @@ export function releaseCoreNanoHostRecoveryInDb(
         readers.workspace,
         { ...input.acceptedWorkspace, fenceRef: input.fenceRef },
         lease,
-        abandonment
+        abandonment,
+        readers.native
       );
       const native = readNanoHostWorkerLease({ sqlite: readers.native }, grant, attempt);
       if (
