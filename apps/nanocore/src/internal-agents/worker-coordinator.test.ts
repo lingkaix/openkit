@@ -171,6 +171,47 @@ describe('Worker Coordinator explicit selection', () => {
     ]);
   });
 
+  it.each([
+    {
+      name: 'foreign Workspace',
+      retrievalTraceRef: {
+        scopeId:
+          'retrieval-trace/thread/ws_00000000-0000-7000-8000-000000000002/th_00000000-0000-7000-8000-000000000001',
+        objectId: 'krt_0190f4c8-0000-7000-8000-000000000399',
+      },
+    },
+    {
+      name: 'foreign Thread',
+      retrievalTraceRef: {
+        scopeId:
+          'retrieval-trace/thread/ws_00000000-0000-7000-8000-000000000001/th_00000000-0000-7000-8000-000000000002',
+        objectId: 'krt_0190f4c8-0000-7000-8000-000000000399',
+      },
+    },
+    {
+      name: 'non-retrieval-trace reference',
+      retrievalTraceRef: {
+        scopeId:
+          'page/workspace/ws_00000000-0000-7000-8000-000000000001/kb_00000000-0000-7000-8000-000000000001',
+        objectId: 'secret.md',
+      },
+    },
+  ])('rejects a Knowledge selection with a $name', ({ retrievalTraceRef }) => {
+    expect(() =>
+      createWorkerCoordinatorDecision({
+        entryIntent: 'explicit_task',
+        prompt: 'Implement the release dashboard and run focused tests.',
+        readiness: [READY_CODEX],
+        threadState: { status: 'idle', threadId: 'th_00000000-0000-7000-8000-000000000001' },
+        workspaceSummary: {
+          name: 'OpenKit',
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        },
+        knowledgeSelectionInput: { retrievalTraceRef },
+      })
+    ).toThrow('Invalid Knowledge retrieval trace reference for Workflow Coordinator input.');
+  });
+
   it('emits domain-neutral defaults for a non-software direct Task', () => {
     const prompt =
       'Collect the March supplier invoices into one summary table and list any invoice missing a tax number.';
