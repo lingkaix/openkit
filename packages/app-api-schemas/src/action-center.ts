@@ -26,13 +26,10 @@ export const HumanAttentionKindSchema = z.enum([
   'artifact_review',
   'workspace_review',
   'blocked_turn',
-  'review_cap',
-  'budget',
   'checkpoint_recovery',
   'pending_input',
   'agent_readiness',
   'knowledge_review',
-  'external_side_effect',
 ]);
 
 /** Human attention severity used for sorting and product treatment. */
@@ -51,6 +48,8 @@ export const HumanAttentionActionKindSchema = z.enum([
   'mark_blocked',
   'abort',
   'retry_from_checkpoint',
+  'refresh_agent_readiness',
+  'switch_agent',
   'accept_knowledge',
   'reject_knowledge',
   'defer',

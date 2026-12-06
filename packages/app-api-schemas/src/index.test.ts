@@ -5153,30 +5153,24 @@ describe('app api schemas', () => {
     expect(ListHumanAttentionResponseSchema.parse({ items: rows }).items).toHaveLength(rows.length);
   });
 
-  it('accepts reserved human attention row kinds without unproduced action kinds', () => {
-    const row = {
-      id: 'budget:budget_demo',
-      kind: 'budget',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      title: 'Budget decision required',
-      summary: 'A budget admission needs review.',
-      severity: 'needs_input',
-      createdAt: timestamp,
-      source: {
-        type: 'protocol_item',
-        itemType: 'approval-request',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        itemId: 'it_00000000-0000-700c-9754-b8c00fd380a8',
-      },
-      actions: [{ kind: 'open_thread', label: 'Open thread', method: 'GET' }],
-    };
-
-    expect(ListHumanAttentionResponseSchema.parse({ items: [row] }).items).toHaveLength(1);
+  it('rejects human attention row and action kinds that no producer emits', () => {
+    for (const kind of ['review_cap', 'budget', 'external_side_effect'] as const) {
+      expect(appApiSchemas.HumanAttentionKindSchema.safeParse(kind).success).toBe(false);
+    }
+    for (const kind of [
+      'resume_from_checkpoint',
+      'open_turn',
+      'run_follow_up',
+      'request_refinement',
+    ] as const) {
+      expect(appApiSchemas.HumanAttentionActionKindSchema.safeParse(kind).success).toBe(false);
+    }
     expect(
       appApiSchemas.HumanAttentionActionKindSchema.safeParse('refresh_agent_readiness').success
-    ).toBe(false);
+    ).toBe(true);
+    expect(appApiSchemas.HumanAttentionActionKindSchema.safeParse('switch_agent').success).toBe(
+      true
+    );
   });
 
   it('rejects removed split action center response fields and invalid human attention actions', () => {
