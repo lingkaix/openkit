@@ -7,6 +7,7 @@ import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { expect, it, vi } from 'vitest';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from './mode-entry-routes.js';
 import { listSchedulerExecutionAttemptsForTurn } from './runtime/execution-attempt-records.js';
+import { TurnStartValidationError } from './runtime/orchestrator.js';
 import * as productOwners from './runtime/product-turn-start.js';
 import { getWorkerCheckpoint, type WorkerCheckpointRecord } from './runtime/worker-checkpoints.js';
 import {
@@ -83,6 +84,76 @@ async function createTaskReplayFixture() {
     );
   return { coreDb, dataRoot, native, post, requestId, scope, store };
 }
+
+it('joins an in-flight Task closeout when live admission proof is refused (#875)', async () => {
+  const { coreDb, dataRoot, native, post } = await createTaskReplayFixture();
+  const releaseEntered = Promise.withResolvers<void>();
+  const releaseResponse = Promise.withResolvers<void>();
+  const backend = native.executor.executionBackend!;
+  const originalRelease = vi.mocked(backend.release).getMockImplementation()!;
+  const heldRelease = vi.spyOn(backend, 'release').mockImplementation(async (input) => {
+    const result = await originalRelease(input);
+    releaseEntered.resolve();
+    await releaseResponse.promise;
+    return result;
+  });
+  const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+  const verifyAcceptedTurnLineage = productOwners.verifyAcceptedTurnLineage;
+  let refuseLiveProof = false;
+  const lineage = vi
+    .spyOn(productOwners, 'verifyAcceptedTurnLineage')
+    .mockImplementation((input) => {
+      if (!refuseLiveProof) return verifyAcceptedTurnLineage(input);
+      refuseLiveProof = false;
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'The live Turn admission owner tuple requires recovery.',
+        409
+      );
+    });
+  let closeout: Promise<void> | undefined;
+  let replay: Promise<Response> | undefined;
+  try {
+    const admitted = await post();
+    expect(admitted.status, await admitted.clone().text()).toBe(202);
+    const accepted = StartTaskModeResponseSchema.parse(await admitted.json());
+    closeout = admissions.mock.results.find((result) => result.type === 'return')?.value.closeout;
+    expect(closeout).toBeDefined();
+    await native.executor.launched.promise;
+    refuseLiveProof = true;
+    let responded = false;
+    replay = post().then((response) => {
+      responded = true;
+      return response;
+    });
+    await setImmediate();
+    expect(responded, 'Replay must join closeout after live admission proof is refused.').toBe(
+      false
+    );
+    expect(lineage).toHaveBeenCalled();
+    native.executor.completion.resolve();
+    await releaseEntered.promise;
+    expect(responded, 'The joined replay must wait for the original closeout.').toBe(false);
+    releaseResponse.resolve();
+    const response = await replay;
+    expect(response.status, await response.clone().text()).toBe(202);
+    expect(StartTaskModeResponseSchema.parse(await response.json())).toMatchObject({
+      state: 'completed',
+      turn: { id: accepted.turn.id, status: 'completed' },
+    });
+    expect(native.executor.launches).toBe(1);
+  } finally {
+    releaseResponse.resolve();
+    native.executor.completion.resolve();
+    await replay?.catch(() => undefined);
+    await closeout?.catch(() => undefined);
+    heldRelease.mockRestore();
+    lineage.mockRestore();
+    await native.restore();
+    vi.restoreAllMocks();
+    await disposeTestStore(dataRoot, coreDb);
+  }
+}, 60_000);
 
 it('keeps exact Task replay through native terminal progress and refuses fresh busy work', async () => {
   const { coreDb, dataRoot, native, post, requestId, scope, store } =

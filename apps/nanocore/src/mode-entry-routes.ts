@@ -1033,8 +1033,16 @@ async function replayTaskModeCommand(
           } catch (error) {
             // The native writer can publish terminal state between these reads.
             // A settled Turn must use terminal proof, not the live admission predicate.
+            // Checkpoint and scheduler-input contradictions stay immediate 409s: the
+            // caller can be holding the worker until that refusal returns. Only the
+            // live admission-owner gap waits for closeout, then reads the Turn again.
             if (!(error instanceof TurnStartValidationError) || error.code !== 'recovery_required')
               throw error;
+            if (
+              joinTerminalCloseout &&
+              error.message === 'The live Turn admission owner tuple requires recovery.'
+            )
+              await joinTerminalCloseout(currentTurn);
             currentTurn = store.getTurnById(record.response.id);
             if (currentTurn.status === 'pending' || currentTurn.status === 'running') throw error;
           }
