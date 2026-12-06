@@ -6005,9 +6005,9 @@ describe('createConfiguredTurnExecutor', () => {
           attempts.requireSchedulerExecutionAttempt(coreDb, first.attempt.attemptId)
         ).toMatchObject({ phase: 'closing', fenceRef: null });
         expect(occupancy()).toEqual({ count: 1, active: 0 });
-        // Configured capacity remains spare; the original Thread's closing attempt,
-        // rather than global occupancy, owns the exclusion until backend release.
-        expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('available');
+        // U2 rc2 has one participant place: the original attempt holds it through release,
+        // even when the authored Turn bound is higher and terminal inspection is complete.
+        expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('capacity-saturated');
         const incoming = await entryFor(bound, 0);
         const closingEffects = native.effects.length;
         const closingCommands = commands.length;
@@ -6260,7 +6260,6 @@ describe('createConfiguredTurnExecutor', () => {
         inspectedBindingNeedsClose = true;
         native.peerFaults.failedFinal = true;
         native.peerFaults.failFileExport = true;
-        native.peerFaults.closeRefusal = 'cleanup_required';
         const lastFinished = last.complete();
         joins.push(lastFinished);
         await expect(lastFinished).rejects.toThrow();
@@ -6321,7 +6320,8 @@ describe('createConfiguredTurnExecutor', () => {
         expect(native.effects).toHaveLength(nextEffects);
         expect(commands).toHaveLength(nextCommands);
 
-        // Restore the original export. Only the original inspection and binding can own local close.
+        // U2 rc2: restore the original export before its owner can dispatch exact whole Stop.
+        // No local close result grants disposal or release.
         native.peerFaults.failFileExport = false;
         const { anchor, commitment } = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
           anchor: getWorkerBackendSession({ sqlite }, lastId),
@@ -6340,22 +6340,7 @@ describe('createConfiguredTurnExecutor', () => {
           }),
         ]);
         expect(heldReleases).toEqual(new Set([lastId]));
-        const close = bindingCommands().find((command) => command.operation === 'session.close');
-        expect(close).toMatchObject({
-          harnessInstanceId: originalStart.harnessInstanceId,
-          sequence: bindingCommands()[0]!.sequence + 1,
-          body: {
-            agentSessionId: last.pkg.scope.agentSessionId,
-            agentSessionRuntimeBindingId: originalStart.body.agentSessionRuntimeBindingId,
-          },
-        });
-        expect(results.find((result) => result.operationId === close!.operationId)).toMatchObject({
-          harnessInstanceId: close!.harnessInstanceId,
-          operationId: close!.operationId,
-          sequence: close!.sequence,
-          disposition: 'refused',
-          body: { reasonCode: 'cleanup_required' },
-        });
+        expect(bindingCommands().some((command) => command.operation === 'session.close')).toBe(false);
         expect(
           results.find((result) => result.operationId === bindingCommands()[0]!.operationId)
         ).toMatchObject({
@@ -6363,10 +6348,7 @@ describe('createConfiguredTurnExecutor', () => {
           disposition: 'succeeded',
           body: { state: 'failed', childState: 'absent' },
         });
-        expect(bindingCommands().map((command) => command.operation)).toEqual([
-          'session.inspect',
-          'session.close',
-        ]);
+        expect(bindingCommands().map((command) => command.operation)).toEqual(['session.inspect']);
         const collection = readTranscript();
         expect(collection.find((row) => row.stepId === originalCollection[0]!.stepId)).toEqual(
           originalCollection[0]
@@ -13940,15 +13922,15 @@ describe('createConfiguredTurnExecutor', () => {
           originalBackendSessionId = anchor.backendSessionId;
           // Fault injection after real admission: retained physical identity contradicts its binding.
           const wrongSandboxId = `${anchor.backendSessionId.slice(0, 3)}${anchor.backendSessionId[3] === 'a' ? 'b' : 'a'}${anchor.backendSessionId.slice(4)}`;
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+          expect(mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               'UPDATE worker_backend_sessions SET backend_session_id = ? WHERE attempt_id = ?'
             )
-            .run(wrongSandboxId, attemptId));
-          expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toEqual({
-            ...anchor,
-            backendSessionId: wrongSandboxId,
-          });
+            .run(wrongSandboxId, attemptId).changes)).toBe(1);
+          // U2 M4's original placement pin now rejects contradictory identity at readback.
+          expect(() => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, attemptId)
+          )).toThrow('recovery-required');
         }
         native.peerFaults.closeRefusal = cleanupUnknown ? 'cleanup_required' : undefined;
         native.peerFaults.failSandboxDelete = cleanupUnknown;
@@ -14038,8 +14020,8 @@ describe('createConfiguredTurnExecutor', () => {
         } else if (binding === 'idle-contradiction') {
           // Vault lifecycle 9 and exact cleanup lineage forbid contacting a different physical Sandbox.
           expect(response.status).toBe(409);
-          // The admission drain is fail-closed; only the physical effects below need exact lineage.
-          expect(committedDrains).not.toEqual([]);
+          // U2 refuses the conflicting original placement before issuing a drain or physical effect.
+          expect(committedDrains).toEqual([]);
           await expect(response.clone().json()).resolves.toMatchObject({
             code: 'recovery_required',
           });
@@ -19158,7 +19140,8 @@ describe('createConfiguredTurnExecutor', () => {
           /** Proves cold refusal without changing accepted native or durable authority. */
           const refuse = async (
             fault: string,
-            afterRead?: () => { table: string; field: string; value: string }
+            afterRead?: () => { table: string; field: string; value: string },
+            contradictsOriginalPlacement = false
           ) => {
             const effects = [...outside.effects];
             const sent = [...commands];
@@ -19174,9 +19157,13 @@ describe('createConfiguredTurnExecutor', () => {
             // Keep controller construction outside the expected restore refusal.
             await stop();
             await expect(restart(), `cold controller before ${fault}`).resolves.toBeUndefined();
-            const damagedAnchor =
+            const readAnchor = () =>
               readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId)) ??
               readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, wrongAttempt));
+            // U2 M4 holds a contradictory placement at decode. Use the real pre-fault
+            // anchor to check that the public restore also refuses the now-invalid row.
+            if (contradictsOriginalPlacement) expect(readAnchor).toThrow('recovery-required');
+            const damagedAnchor = contradictsOriginalPlacement ? anchor : readAnchor();
             expect(damagedAnchor).toBeDefined();
             if (afterRead) {
               const read = harnessRecords.inspectNanoHostAgentSessionContinuity;
@@ -19273,7 +19260,7 @@ describe('createConfiguredTurnExecutor', () => {
               await refuse(`${table}.${field}`, stale ? () => {
                 mutate();
                 return { table, field, value: altered };
-              } : undefined);
+              } : undefined, ['origin_physical_epoch', 'backend_session_id', 'runtime_target_id'].includes(field));
             } finally {
               writeField(rows[0]!.value);
             }
@@ -23750,7 +23737,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     );
   }
 
-  // A failed Turn retains its valid idle Session; accepted native proof survives Core restart.
+  // U2 rc2: a failed Turn takes exact whole Stop and detaches, but retains its original
+  // storage authority and native proof across Core restart.
   it.each([
     { failedTurn: false, concurrentRevisionAdvance: false, missingStorage: false },
     { failedTurn: false, concurrentRevisionAdvance: true, missingStorage: false },
@@ -23883,9 +23871,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         if (!predecessor.retainedStorage) throw new Error('Native predecessor storage is absent.');
         const retained = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, predecessor.retainedStorage))!;
         expect(retained).toMatchObject({
-          state: 'attached',
-          attachmentGeneration: expect.any(Number),
+          state: failedTurn ? 'idle' : 'attached',
+          storageRef: predecessor.retainedStorage.storageRef,
+          attachmentGeneration: predecessor.retainedStorage.attachmentGeneration,
         });
+        if (failedTurn) expect(retained.currentSandboxBindingRef).toBeNull();
         expect(
           await Promise.all(
             openObservation.mock.results.flatMap((result) =>
@@ -24070,17 +24060,23 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           ).toEqual([]);
           expect(store.getAgentSession(predecessor.id).status).toBe(failedTurn ? 'failed' : 'idle');
         } else {
-          expect(earned).toMatchObject({
-            storageRef: retained.storageRef,
-            revision: retained.revision + 1,
-            state: 'idle',
-            attachmentGeneration: retained.attachmentGeneration,
-          });
+          if (failedTurn) {
+            // The original exact Stop already detached this generation. Recovery must not
+            // retire it again: the successor can only reserve the retained storageRef.
+            expect(earned).toBeUndefined();
+          } else {
+            expect(earned).toMatchObject({
+              storageRef: retained.storageRef,
+              revision: retained.revision + 1,
+              state: 'idle',
+              attachmentGeneration: retained.attachmentGeneration,
+            });
+          }
           expect(
             release.mock.calls.filter(([, input]) => input.storageRef === retained.storageRef)
-          ).toHaveLength(1);
-          expect(effects.filter(({ kind }) => kind === 'bridge.close')).toHaveLength(1);
-          expect(effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(1);
+          ).toHaveLength(failedTurn ? 0 : 1);
+          expect(effects.filter(({ kind }) => kind === 'bridge.close')).toHaveLength(failedTurn ? 0 : 1);
+          expect(effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(failedTurn ? 0 : 1);
           if (concurrentRevisionAdvance) {
             expect(competing).toMatchObject({ revision: earned!.revision + 1, state: 'reserved' });
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained))).toEqual(competing);
@@ -24100,8 +24096,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             });
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained))).toMatchObject({
               state: 'attached',
-              revision: earned!.revision + 2,
+              revision: (failedTurn ? retained.revision : earned!.revision) + 2,
               storageRef: retained.storageRef,
+              scopeDigest: retained.scopeDigest,
               attachmentGeneration: retained.attachmentGeneration + 1,
               targets: retained.targets,
             });
@@ -26246,18 +26243,15 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               }
             });
           try {
-            await expect(maintain()).rejects.toSatisfy((failure: unknown) => {
-              const causes = (error: unknown, depth = 0): unknown[] =>
-                error instanceof AggregateError && depth < 3 && error.errors.length <= 8
-                  ? error.errors.flatMap((cause) => causes(cause, depth + 1))
-                  : [error];
-              const original = causes(failure);
-              return (
-                nativeRefusal !== undefined &&
-                original.length > 0 &&
-                original.every((error) => error === nativeRefusal)
-              );
-            });
+            const failure = await maintain().then(() => null, (error: unknown) => error);
+            const causes = (error: unknown, depth = 0): unknown[] =>
+              error instanceof AggregateError && depth < 3 && error.errors.length <= 8
+                ? error.errors.flatMap((cause) => causes(cause, depth + 1))
+                : [error];
+            const original = causes(failure);
+            expect(nativeRefusal, `native refusal at ${fact}: ${original.map(String).join('; ')}`).toBeDefined();
+            expect(original.length).toBeGreaterThan(0);
+            for (const error of original) expect(error, fact).toBe(nativeRefusal);
             expect(observed).toBe(true);
           } finally {
             observer.mockRestore();
@@ -26765,7 +26759,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       consumedClose: false,
     },
     {
-      title: 'recovers the original consumed local close result without retiring the Sandbox',
+      title: 'recovers the original consumed whole Stop without retiring the Sandbox again',
       failedFinal: false,
       consumedClose: true,
     },
@@ -26796,9 +26790,32 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             ]),
           }),
       };
+      let committedStop = false;
       const f = await createNativeTaskAdmissionFixture(coreDb, store, {
         ...options,
         requireTerminalSessionClose: () => true,
+        ...(consumedClose ? {
+          async physicalCleanupCommit(input) {
+            const owner = currentAdmittedTestNanoHostOwner(coreDb);
+            if (!owner || input.kind !== 'transition' || input.cleanupResult?.kind !== 'workspace-cleaned')
+              throw new Error('The Stop witness requires the original Workspace cleanup proof.');
+            const read = () => readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, input.expectedSession.attemptId)
+            );
+            const before = read();
+            const refuse = await owner.classifyRecovery({
+              ...input,
+              cleanupResult: { ...input.cleanupResult, invocationId: 'wrong-stop-invocation' },
+            }).then((value) => value.state, () => 'refused');
+            expect(refuse).not.toBe('ready');
+            expect(read()).toEqual(before);
+            expect(await owner.classifyRecovery(input)).toMatchObject({
+              state: 'ready', value: { state: 'physical-cleaned' },
+            });
+            committedStop = true;
+            throw new Error('Controlled loss after physical-cleaned FULL.');
+          },
+        } : {}),
       });
       f.peerFaults.failedFinal = failedFinal;
       const attemptId = testEntityId('attempt', 'unknown_release');
@@ -26833,26 +26850,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           return invocation;
         }
       );
-      let lostClose: harnessRecords.NanoHostHarnessCommand | undefined;
-      const accept = f.runtime.acceptNanoHostHarnessCommand;
-      const command = vi
-        .spyOn(f.runtime, 'acceptNanoHostHarnessCommand')
-        .mockImplementation(async (input) => {
-          const wire = await accept(input);
-          if (input.operation === 'session.close' && !lostClose) {
-            lostClose = input;
-            // Outside peer loses this accepted local-close response; its real catch records unknown.
-            if (!consumedClose) throw new Error('Controlled local-close response loss.');
-          }
-          return wire;
-        });
-      const backend = f.executor.executionBackend as WorkerGovernanceBackend;
-      const cleanup = backend.cleanupSession.bind(backend);
-      if (consumedClose)
-        vi.spyOn(backend, 'cleanupSession').mockImplementationOnce(async (...args) => {
-          await cleanup(...args);
-          throw new Error('Controlled loss after original local close consumption.');
-        });
+      // U2 rc2 uses exact whole Stop. Lose that result, not a local close that the
+      // production Turn no longer dispatches. The fake peer still records the exact command.
+      f.peerFaults.failSandboxDelete = !consumedClose;
+      const command = vi.spyOn(f.runtime, 'acceptNanoHostHarnessCommand');
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:${attemptId}`,
@@ -26870,8 +26871,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         agentSessionId,
         candidateAgentSessionId: agentSessionId,
       });
+      const originalStorage = store.getAgentSession(agentSessionId).retainedStorage;
+      expect(originalStorage).not.toBeNull();
       await expect(original.complete()).rejects.toBeInstanceOf(Error);
-      expect(lostClose, 'the fault must reach an actually admitted local close').toBeDefined();
+      const stops = f.effects.filter((effect) => effect.kind === 'sandbox.delete');
+      expect(stops).toHaveLength(1);
+      expect(command.mock.calls.some(([input]) => input.operation === 'session.close')).toBe(false);
       expect(f.effects.some((effect) => effect.kind === 'file.export')).toBe(true);
       const heldTurn = store.getTurnById(turnId);
       expect(heldTurn.status).toBe('running');
@@ -26898,13 +26903,16 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       const unknown = (await reader.readEndedSteps(journalRef)).filter(
         (step) => step.state === 'unknown'
       );
-      expect(unknown.length).toBeGreaterThan(0);
-      expect(
-        unknown.some(
-          (step) =>
-            step.control.kind === 'inspect-cleanup' || step.control.kind === 'inspect-session'
-        )
-      ).toBe(true);
+      if (consumedClose) {
+        // S5 owns the earlier covering cut. After physical-cleaned FULL, the settled
+        // Stop is an original result rather than an unknown local Harness outcome.
+        expect((await reader.readEndedSteps(journalRef)).some(
+          (step) => step.state === 'completed' && step.control.kind === 'inspect-cleanup'
+        )).toBe(true);
+      } else {
+        expect(unknown.length).toBeGreaterThan(0);
+        expect(unknown.some((step) => step.control.kind === 'inspect-cleanup')).toBe(true);
+      }
       const originalUnknownIds = new Set(unknown.map((step) => step.ref.stepId));
       // Raw readback is necessary here: the owner must preserve the actual unknown bytes, not a rebuilt view.
       const unknownBytes = (db: ReturnType<typeof openWorkspaceDb>) =>
@@ -26921,6 +26929,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         phase: 'closing', fenceRef: null,
       });
       const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
+      if (consumedClose) {
+        expect(committedStop).toBe(true);
+        expect(anchor.state).toBe('physical-cleaned');
+      }
       const target = readAdmittedTestNanoHost(coreDb, (sqlite) => getNanoHostRuntimeTarget({ sqlite }, anchor.runtimeTargetId))!;
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -26933,7 +26945,6 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       });
       const owner = currentAdmittedTestNanoHostOwner(coreDb);
       if (!owner) throw new Error('Unknown close requires the original admitted Native opening.');
-      let wrongCloseAtCommit = false;
       const recovery = bindBootNanoHostAttemptRecovery(
         owner,
         { coreDb, reconcileAcceptedFinalStatus: runtime.reconcileAcceptedFinalStatus },
@@ -26942,18 +26953,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           cleanupClaimedBackendSession: runtime.cleanupClaimedBackendSession,
           restoreClaimedCleanupResult: runtime.restoreClaimedCleanupResult,
           inspectIdleCleanup: (identity) => runtime.executionReconciler.inspectIdleCleanup(identity),
-          commitPhysicalTransition: (transition, authorize) => {
-            const close = transition.cleanupResult;
-            if (wrongCloseAtCommit && close?.kind === 'harness-close')
-              return owner.classifyRecovery(
-                {
-                  ...transition,
-                  cleanupResult: { ...close, sequence: close.sequence + 1 },
-                },
-                authorize ? { authorize } : undefined
-              );
-            return owner.classifyRecovery(transition, authorize ? { authorize } : undefined);
-          },
+          commitPhysicalTransition: (transition, authorize) =>
+            owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
           commitOrphanAudit: owner.commitOrphanAudit,
           commitOrphanRetirement: (transition, audit) =>
             owner.classifyRecovery({ ...transition, audit }),
@@ -27004,7 +27005,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       );
       const retainedAttachment = () =>
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: anchor.sandboxBindingRef })
+          getWorkerStorageBinding({ sqlite }, originalStorage!)
         );
       const attachment = retainedAttachment();
       if (!consumedClose) {
@@ -27024,29 +27025,17 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           freshEmpty: true,
           observedAt: new Date().toISOString(),
         });
-        const close = lostClose!;
-        const updateClose = (operation: 'session.close' | 'session.inspect') =>
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare(`UPDATE harness_instance_records SET operation=?
-              WHERE harness_instance_id=? AND operation_id=? AND operation_sequence=?`)
-              .run(operation, close.harnessInstanceId, close.operationId, close.sequence)
-          );
         const updateReadyClock = (observedAt: string) =>
           mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite.prepare(`UPDATE nanohost_runtime_targets SET observed_at=?
               WHERE target_id=? AND connection_generation=?`)
               .run(observedAt, later.targetId, later.connectionGeneration)
           );
+        // A successor Epoch is readiness, not the original exact Stop receipt.
+        await maintenance().catch(() => undefined);
+        await assertHeld();
         try {
-          // A newer Epoch without the original close cannot supply this receipt.
-          expect(updateClose('session.inspect').changes).toBe(1);
-          await maintenance().catch(() => undefined);
-          await assertHeld();
-        } finally {
-          expect(updateClose('session.close').changes).toBe(1);
-        }
-        try {
-          // A fence observed before the original close's unknown outcome cannot cover it.
+          // A fence observed before the original Stop's unknown outcome cannot cover it.
           expect(updateReadyClock(anchor.updatedAt).changes).toBe(1);
           await maintenance().catch(() => undefined);
           await assertHeld();
@@ -27080,21 +27069,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           )
         ).toEqual(attachment);
         return;
-      } else {
-        expect(attachment).not.toBeNull();
-        // Keep the valid observation and change only the close reference sent to the deciding CAS.
-        wrongCloseAtCommit = true;
-        try {
-          await expect(maintenance()).rejects.toThrow('Native attempt recovery failed');
-          await assertHeld();
-          expect(retainedAttachment()).toEqual(attachment);
-        } finally {
-          wrongCloseAtCommit = false;
-        }
       }
+      expect(attachment).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
       // No fabricated cleanup state or direct release-helper call supplies the positive proof.
       await expect(maintenance()).resolves.toBeUndefined();
-      if (consumedClose) expect(retainedAttachment()).toEqual(attachment);
+      expect(retainedAttachment()).toEqual(attachment);
       const released = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
       expect(released).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
       const closed = await reader.readExecution(journalRef);
@@ -32115,7 +32094,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(
               await Promise.race([
                 removalEntered.promise.then(() => 'removal-entered'),
-                outcome.then(() => 'returned'),
+                outcome.then(({ kind }) => `returned:${kind}:${native.effects.map(({ kind }) => kind).join(',')}`),
               ])
             ).toBe('removal-entered');
             if (!closeResult || closeSettlement?.disposition !== 'settled')

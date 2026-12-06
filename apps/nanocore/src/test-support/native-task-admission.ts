@@ -75,6 +75,14 @@ export async function createNativeTaskAdmissionFixture(
     /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
+    /** Fault hook for the acknowledged physical-cleaned transition of the exact Native owner. */
+    physicalCleanupCommit?: NonNullable<
+      NonNullable<
+        NonNullable<
+          Parameters<typeof createConfiguredWorkerLifecycleRuntime>[0]
+        >['nanoHostRecovery']
+      >['commitCloseout']
+    >;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -418,7 +426,14 @@ export async function createNativeTaskAdmissionFixture(
       },
       releaseTerminalScopes: owner.releaseTerminalScopes,
       writeStorageAttachment: owner.writeStorageAttachment,
-      commitCloseout: owner.classifyRecovery,
+      commitCloseout: async (...args) => {
+        const [input] = args;
+        return input.kind === 'transition' &&
+          input.toState === 'physical-cleaned' &&
+          options.physicalCleanupCommit
+          ? options.physicalCleanupCommit(...args)
+          : owner.classifyRecovery(...args);
+      },
     },
   });
   const executionBackend = runtime.turnExecutor.executionBackend;

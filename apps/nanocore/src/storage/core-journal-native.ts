@@ -4053,7 +4053,15 @@ export function reserveCoreIdleCleanupInDb(
   const attempt = requireSchedulerExecutionAttempt(db, input.attemptId);
   const admission = requireSchedulerExecutionAttemptAdmissionContext(db, input.attemptId);
   const nanoHost = { sqlite: native };
-  const anchor = getWorkerBackendSession(nanoHost, input.attemptId);
+  let anchor: ReturnType<typeof getWorkerBackendSession>;
+  try {
+    anchor = getWorkerBackendSession(nanoHost, input.attemptId);
+  } catch (error) {
+    // U2's write-once placement can contradict the resident row. This is a domain
+    // refusal at the deciding Native read, not an unavailable writer or unknown commit.
+    if (!(error instanceof BackendSessionRefusal)) throw error;
+    throw new CoreJournalRefusal('Core idle cleanup original placement conflicts.');
+  }
   const target = getNanoHostRuntimeTarget(nanoHost, input.identity.runtimeTargetId);
   const identity = anchor && {
     agentSessionId: anchor.agentSessionId,
