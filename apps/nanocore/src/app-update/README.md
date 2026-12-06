@@ -1,6 +1,6 @@
 # App Update
 
-This directory joins the administrator App update operations to the restricted host helper. [App Update Delivery](../../../../docs/specs/20260910-app_update_delivery.md) owns authorization, receipt lifecycle, interruption, and recovery. Public schemas stay in `@openkit/app-api-schemas`; application composition stays with its existing owner.
+This directory joins the administrator App update operations to the restricted host helper. [App Update Delivery](legacy:docs/specs/20260910-app_update_delivery.md) owns authorization, receipt lifecycle, interruption, and recovery. Public schemas stay in `@openkit/app-api-schemas`; application composition stays with its existing owner.
 
 ## Boundaries
 

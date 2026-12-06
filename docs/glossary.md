@@ -3,9 +3,11 @@ status: Accepted
 ---
 # Engineering Glossary
 
-This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md. The decision and its reason are recorded in [a decision record](decisions/20260923-engineering_vocabulary_and_writer.md).
+This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md. The decision and its reason are recorded in [a decision record](legacy:docs/decisions/20260923-engineering_vocabulary_and_writer.md).
 
-## Owns
+## Scope
+
+Root `AGENTS.md` T-5 makes this glossary the vocabulary of the engineering process. It defines:
 
 - The meaning, within the engineering-process context, of every term listed below, and the fixed phrase for each meaning of an overloaded word.
 - Which project-specific terms remain, which were renamed, and which words are avoided.
@@ -45,7 +47,7 @@ These terms keep their standard meaning. The source names where the meaning come
 | Single source of truth | Data management practice | One owner holds each fact; other documents link to it. Writer. |
 | Specification by example, example mapping | Gojko Adzic; Matt Wynne | Rules illustrated with examples agreed before building, with open questions recorded; no Gherkin runner. Test author. |
 | Strategic programming | Ousterhout, A Philosophy of Software Design | Continuous design investment as part of delivery; the doctrine keeps the 10–20% heuristic and says it is not a quota. Primary, builder. |
-| Test oracle | Testing theory | What an observation should have been, compared with the observation; docs/verification-instruments.md owns its classification. Test author. |
+| Test oracle | Testing theory | What an observation should have been, compared with the observation; docs/roles/test-author.md owns its classification. Test author. |
 | Tolerant reader | Martin Fowler | A reader that ignores what it does not need; here only for safely ignorable fields, never for required or authority-bearing ones. Consultant. |
 | Tracer bullet | Hunt and Thomas, The Pragmatic Programmer | A thin end-to-end path built first to learn the route; a Draft specification plays this role before promotion. Primary. |
 | Traceability | Requirements engineering | Links from each criterion to the tests that prove it and back. Writer. |
@@ -58,23 +60,23 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 
 | Term | Definition | Scope | Owner |
 | --- | --- | --- | --- |
-| Intent Revision | One append-only entry in a change plan that records the requested outcome, non-negotiables, acceptance, and effect boundary with its source; a change of any of them appends a new revision. Change plans written before 2026-09-24 call it Intent Epoch. | Change plans | docs/change-execution.md |
-| Checkpoint | The rewritable part of a change plan that holds current facts, method, and the next action. | Change plans | docs/change-execution.md |
-| Material work | Work whose consequence, uncertainty, irreversibility, or coordination need makes it follow change execution governance. | All work | Root AGENTS.md, docs/change-execution.md |
+| Intent Revision | One append-only entry in a change plan that records the requested outcome, non-negotiables, acceptance, and effect boundary with its source; a change of any of them appends a new revision. Change plans written before 2026-09-24 call it Intent Epoch. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
+| Checkpoint | The rewritable part of a change plan that holds current facts, method, and the next action. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
+| Material work | Work whose consequence, uncertainty, irreversibility, or coordination need makes it follow change execution governance. | All work | Root AGENTS.md |
 | Safety Kernel | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
-| Effect domain | A kind of external effect, such as Core storage or a container runtime, owned by one component. | Verification, architecture | docs/verification-instruments.md |
-| Harness Admission | Admitting an executable test harness as an oracle only after it has produced each of its declared outcomes. | Verification | docs/verification-instruments.md |
-| Direction-bearing commitment | A step that changes scope or accepted design, invests substantially in a new route, has an irreversible or external effect, or closes with a scheme that differs from the scrutinized one. | Change execution | docs/change-execution.md |
-| Turn outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a material turn. | Change execution | docs/change-execution.md |
-| Primary, dispatcher, delegate | Positions relative to one scope of work: the dispatcher hands a scope over, the primary owns its intent, integration, and acceptance, and a delegate does part of it. | Agent coordination | docs/change-execution.md |
-| Capability tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/change-execution.md |
-| Bounded task contract | The dispatch a primary writes for a fast-tier delegate: inputs, writable paths, completion check, prohibitions, and return shape. | Agent coordination | docs/documentation-model.md |
-| Context budget | The part of its context window a primary spends; a side task whose detail the main line does not need is delegated so that only its conclusion and evidence pointers return. | Agent coordination | docs/change-execution.md |
-| Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, docs/specs/20260719-verification_calibration.md |
-| Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | docs/documentation-model.md#admitted-rebuild-corpus; docs/specs/20260719-verification_calibration.md |
-| Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | docs/documentation-model.md |
-| Specification kind | One of concept, boundary, mechanism, topology, or process. | Specifications | docs/documentation-model.md |
-| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | docs/specs/20260529-l6_story_acceptance.md |
+| Effect domain | A kind of external effect, such as Core storage or a container runtime, owned by one component. | Verification, architecture | Root AGENTS.md (Terms) |
+| Harness Admission | Admitting an executable test harness as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
+| Direction-bearing commitment | A step that changes scope or accepted design, invests substantially in a new route, has an irreversible or external effect, or closes with a scheme that differs from the scrutinized one. | Process | Root AGENTS.md (P-16) |
+| Turn outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a material turn. | Process | Root AGENTS.md (P-14) |
+| Primary, dispatcher, delegate | Positions relative to one scope of work: the dispatcher hands a scope over, the primary owns its intent, integration, and acceptance, and a delegate does part of it. | Agent coordination | Root AGENTS.md (P-1) |
+| Capability tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
+| Bounded task contract | The dispatch a primary writes for a fast-tier delegate: inputs, writable paths, completion check, prohibitions, and return shape. | Agent coordination | Root AGENTS.md (P-9) |
+| Context budget | The part of its context window a primary spends; a side task whose detail the main line does not need is delegated so that only its conclusion and evidence pointers return. | Agent coordination | Root AGENTS.md (P-4) |
+| Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
+| Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | Root AGENTS.md (DM-10); legacy:docs/specs/20260719-verification_calibration.md |
+| Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |
+| Specification kind | One of concept, boundary, mechanism, topology, or process. | Specifications | legacy:docs/specs/AGENTS.md (transitional) |
+| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | legacy:docs/specs/20260529-l6_story_acceptance.md |
 
 ### Overloaded Words
 
@@ -122,15 +124,10 @@ Use the fixed phrase for the meaning you intend. A bare word is acceptable only 
 
 - Product vocabulary: docs/core/core-concepts.md and the Core documents own it.
 - Any rule, threshold, or procedure: the linked owner of each entry owns it.
-- Writing rules: docs/writing.md owns them.
-
-## Judgments
-
-- Naming a classic concept triggers the behavior an agent already knows more reliably than describing it, so classic terms are preferred and are named in role contracts where the behavior happens. Rests on: the engineer's observation of agent behavior during the 2026-09-23 discussion. Overturned by: trials in which named leading words show no effect on the behavior they name.
-- A coined term that triggers no prior knowledge costs every reader a definition, so a coined term remains only when no classic term or plain phrase says the same thing. Rests on: measured misreadings of coined and overloaded terms in September 2026. Overturned by: a coined term that is never misread after its definition lands.
+- Writing rules: root AGENTS.md section T owns them.
 
 ## Related Documents
 
 - docs/core/core-concepts.md
-- docs/writing.md
+- AGENTS.md (section T)
 - docs/roles/README.md

@@ -455,34 +455,34 @@ export const operationExclusions = [
     name: 'knowledge.package.export',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file sink.',
-    owner: 'docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
   },
   {
     source: 'app-api',
     name: 'knowledge.package.import',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file input.',
-    owner: 'docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
   },
   {
     source: 'app-api',
     name: 'channel.discord.pair',
     reason:
       'A pairing challenge is delivered only in the authenticated Web account flow; it is not an access token or a CLI output.',
-    owner: 'docs/specs/20260930-pending_requests.md',
+    owner: 'legacy:docs/specs/20260930-pending_requests.md',
   },
   {
     source: 'core-projection',
     name: 'meta',
     reason: 'Unauthenticated connection probing is a support binding, outside operation discovery.',
-    owner: 'docs/specs/20261002-operation_definition.md',
+    owner: 'legacy:docs/specs/20261002-operation_definition.md',
   },
   {
     source: 'core-projection',
     name: 'subscribeTurnEvents',
     reason:
       'The CLI has no event subscription mode; bounded durable reads and workspace.archive-download remain available.',
-    owner: 'docs/specs/20260910-agent_operator_skill.md',
+    owner: 'legacy:docs/specs/20260910-agent_operator_skill.md',
   },
 ];
 

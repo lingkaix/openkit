@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { parse as parseYaml } from 'yaml';
 import { verifyOperationsSkillArchive } from './package-release-assets.mjs';
 import { resolveAnonymousImageDigest, resolveImageDigest } from './release-image-state.mjs';
 import { readReleaseNotesInput } from './release-notes.mjs';
@@ -29,15 +30,69 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const requireFact = (value, message) => {
   if (!value) throw Error(`Release Management: stable promotion refused: ${message}`);
 };
-const requiredJobs = [
-  'Publish app image',
-  'Publish worker-common image',
-  'Publish worker-runtimes image',
-  'Publish GitHub Release',
-  'Verify published release',
-  'Smoke App native (linux/amd64)',
-  'Smoke App native (linux/arm64)',
-];
+const releasePromotionContract = JSON.parse(
+  readFileSync(new URL('../docs/core/release-promotion.json', import.meta.url), 'utf8')
+);
+if (
+  releasePromotionContract.schemaVersion !== 1 ||
+  releasePromotionContract.kind !== 'openkit-release-promotion/v1' ||
+  typeof releasePromotionContract.owner !== 'string'
+) {
+  throw new Error('docs/core/release-promotion.json is not an owned release-promotion contract.');
+}
+
+/**
+ * Enumerates required source publication and platform proof from the workflow and image catalog.
+ *
+ * The promoted evidence never supplies this list: workflow job names and release-image/platform
+ * declarations are independent release truth. Dynamic matrix names are expanded only for the two
+ * publication matrix templates this workflow owns.
+ *
+ * @param {string} workflowText `.github/workflows/ci.yml` text.
+ * @param {{images: Array<object>}} imageCatalog Parsed `containers/images.json`.
+ * @returns {string[]} Required source job display names.
+ */
+export function enumerateRequiredStableSourceJobs(workflowText, imageCatalog) {
+  const workflow = parseYaml(workflowText);
+  const jobs = workflow?.jobs;
+  const render = (template, values) =>
+    template
+      .replaceAll('${{ matrix.id }}', values.id ?? '')
+      .replaceAll('${{ matrix.platform }}', values.platform ?? '');
+  for (const key of [
+    'publish-app-image',
+    'publish-container-images',
+    'github-release',
+    'verify-release',
+    'smoke-app-native',
+  ]) {
+    if (typeof jobs?.[key]?.name !== 'string') throw new Error(`workflow job ${key} has no name`);
+  }
+  const releaseImages = imageCatalog.images.filter((image) => image.release === true);
+  const appImages = releaseImages.filter((image) => image.kind === 'app');
+  const workerImages = releaseImages.filter((image) => image.kind === 'worker');
+  if (appImages.length !== 1 || workerImages.length === 0) {
+    throw new Error('release image catalog does not enumerate one app and worker images');
+  }
+  const publishTemplate = jobs['publish-app-image'].name;
+  if (jobs['publish-container-images'].name !== publishTemplate) {
+    throw new Error('app and worker publication jobs use different name templates');
+  }
+  return [
+    ...appImages.map((image) => render(publishTemplate, { id: image.id })),
+    ...workerImages.map((image) => render(publishTemplate, { id: image.id })),
+    jobs['github-release'].name,
+    jobs['verify-release'].name,
+    ...appImages.flatMap((image) =>
+      image.platforms.map((platform) => render(jobs['smoke-app-native'].name, { platform }))
+    ),
+  ];
+}
+
+const requiredJobs = enumerateRequiredStableSourceJobs(
+  readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'),
+  JSON.parse(readFileSync(new URL('../containers/images.json', import.meta.url), 'utf8'))
+);
 
 /** Names remain the source prerelease identities: renaming an inner archive would change its bytes. */
 export function promotionAssets(sourceTag) {

@@ -14,7 +14,7 @@ The Web UI is a product surface over NanoCore and App API contracts, and it cons
 
 `CoreClientProvider` stays inside `QueryClientProvider`. A 401 or 403 thrown by a mutating operation, including the binary file-client form of a canonical operation, marks observed owners on that operation's declared affected scope as unverified, clears their cached values, and verifies them again through the observed-state owner; HTTP 401 is session-wide. Scope metadata stays in TanStack Query metadata, no command input is retained, and reads use their existing explicit retry rather than replaying the command.
 
-[`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md) owns that posture, ordinary-user inclusion and dispositions, and the current implementation projection. The callable `administration.attempt-abandon` operation has a roadmap disposition under #954; it has no published Web control. [`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) owns the implementation stack, the token bridge, the separation of server state and UI state, and the shared Composer component boundary.
+[`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md) owns that posture, ordinary-user inclusion and dispositions, and the current implementation projection. The callable `administration.attempt-abandon` operation has a roadmap disposition under #954; it has no published Web control. [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md) owns the implementation stack, the token bridge, the separation of server state and UI state, and the shared Composer component boundary.
 
 [`DESIGN.md`](../../DESIGN.md) owns:
 
@@ -25,13 +25,13 @@ The Web UI is a product surface over NanoCore and App API contracts, and it cons
 - accessibility
 - the weak-interaction model
 
-[`docs/specs/20260831-unified_conversation_composer.md`](../../docs/specs/20260831-unified_conversation_composer.md) owns the shared Composer interaction contract. Local agent execution rules are in [`AGENTS.md`](./AGENTS.md).
+[`legacy:docs/specs/20260831-unified_conversation_composer.md`](legacy:docs/specs/20260831-unified_conversation_composer.md) owns the shared Composer interaction contract. Local agent execution rules are in [`AGENTS.md`](./AGENTS.md).
 
 The Behavior owners section names the owning section for screen behavior that lives in an accepted specification or in `DESIGN.md`. Implementation notes hold behavior those sections do not state.
 
 ## Stack
 
-[`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) (Decision) owns the rebuilt stack:
+[`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md) (Decision) owns the rebuilt stack:
 
 - React on Vite
 - Zustand for UI state
@@ -49,7 +49,7 @@ Biome lints and formats this package with the repo-wide config. Vitest and Testi
 
 Scanner-only JSONC highlighting and the assistant-report Markdown parser are under Implementation notes, Package checks and code placement.
 
-[`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) (Current Implementation Projection and Stack-Conformance Backlog) owns the pinned A2UI packages and the token bridge. Spectrum values come from the pinned `@adobe/spectrum-tokens` package through the generated `src/styles/spectrum.generated.css` (`pnpm tokens:generate`); never edit that file by hand. `src/styles/tokens.css` maps the generated values to semantic roles, and `test/spectrum-tokens.test.ts` fails when the generated file drifts from the package.
+[`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md) (Current Implementation Projection and Stack-Conformance Backlog) owns the pinned A2UI packages and the token bridge. Spectrum values come from the pinned `@adobe/spectrum-tokens` package through the generated `src/styles/spectrum.generated.css` (`pnpm tokens:generate`); never edit that file by hand. `src/styles/tokens.css` maps the generated values to semantic roles, and `test/spectrum-tokens.test.ts` fails when the generated file drifts from the package.
 
 ## Brand
 
@@ -132,27 +132,27 @@ e2e/            L4 Playwright smoke and isolated stack helpers
 
 ## Status
 
-[`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md) (Current Implementation Projection) and [`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md) (Current Implementation Projection) own the current package status. [`DESIGN.md`](../../DESIGN.md) (§11 and §9.14) owns publication tiers and the rule that the Claude Design board inventory is a non-exhaustive visual reference. [`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md) (Current Implementation Projection) owns member administration, invitations, self-leave, and their pending real-use proof. Status sentences those projections do not state are under Implementation notes, Status inventory.
+[`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md) (Current Implementation Projection) and [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md) (Current Implementation Projection) own the current package status. [`DESIGN.md`](../../DESIGN.md) (§11 and §9.14) owns publication tiers and the rule that the Claude Design board inventory is a non-exhaustive visual reference. [`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md) (Current Implementation Projection) owns member administration, invitations, self-leave, and their pending real-use proof. Status sentences those projections do not state are under Implementation notes, Status inventory.
 
-Follow the current design-to-code loop in [`docs/cookbooks/claude-design-web-ui-loop.md`](../../docs/cookbooks/claude-design-web-ui-loop.md).
+Follow the durable Web design standard in [`DESIGN.md`](../../DESIGN.md).
 
 ## Related documents
 
 - Canonical design guide — [`DESIGN.md`](../../DESIGN.md)
-- Web stack and token-bridge contract — [`docs/specs/20260710-web_ui_rebuild_stack.md`](../../docs/specs/20260710-web_ui_rebuild_stack.md)
-- Product-surface projection — [`docs/specs/20260628-web_product_surface_projection.md`](../../docs/specs/20260628-web_product_surface_projection.md)
-- Unified conversation Composer — [`docs/specs/20260831-unified_conversation_composer.md`](../../docs/specs/20260831-unified_conversation_composer.md)
-- Client boundary — [`docs/specs/20260528-core_client_boundary.md`](../../docs/specs/20260528-core_client_boundary.md)
-- Design-to-code loop — [`docs/cookbooks/claude-design-web-ui-loop.md`](../../docs/cookbooks/claude-design-web-ui-loop.md)
+- Web stack and token-bridge contract — [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md)
+- Product-surface projection — [`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md)
+- Unified conversation Composer — [`legacy:docs/specs/20260831-unified_conversation_composer.md`](legacy:docs/specs/20260831-unified_conversation_composer.md)
+- Client boundary — [`legacy:docs/specs/20260528-core_client_boundary.md`](legacy:docs/specs/20260528-core_client_boundary.md)
+- Web design standard — [`DESIGN.md`](../../DESIGN.md)
 - Local agent rules — [`AGENTS.md`](./AGENTS.md)
 
 ## Behavior owners
 
-`docs/specs/20260704-task_mode_worker_delegation.md` (Readable initiating request projection) owns task request summaries in the conversation stream.
+`legacy:docs/specs/20260704-task_mode_worker_delegation.md` (Readable initiating request projection) owns task request summaries in the conversation stream.
 
-`docs/specs/20260715-multi_user_workspace_system.md` (Conversation Author Projection) owns participant names, You alignment, avatars, and account-transition cache removal. `DESIGN.md` (§9.1) owns the message shapes.
+`legacy:docs/specs/20260715-multi_user_workspace_system.md` (Conversation Author Projection) owns participant names, You alignment, avatars, and account-transition cache removal. `DESIGN.md` (§9.1) owns the message shapes.
 
-`docs/specs/20260628-web_product_surface_projection.md` owns these topics in Truthful unpublished capability, Deployment Configuration Projection, Unified Gateway Settings Projection, Authority and projection boundary, Repositories Projection Contract, Account Gate And My Invitations Projection, and Runtime Activity In The Thread Timeline:
+`legacy:docs/specs/20260628-web_product_surface_projection.md` owns these topics in Truthful unpublished capability, Deployment Configuration Projection, Unified Gateway Settings Projection, Authority and projection boundary, Repositories Projection Contract, Account Gate And My Invitations Projection, and Runtime Activity In The Thread Timeline:
 
 - deployment-admin session authority
 - Configuration file and reload behavior
@@ -166,15 +166,15 @@ Follow the current design-to-code loop in [`docs/cookbooks/claude-design-web-ui-
 - the account gate
 - Thread runtime activity
 
-`docs/specs/20260721-provider_subscription_accounts.md` (Web And Agent Observation Semantics) owns Gateway account quota, billing, refresh, and time display.
+`legacy:docs/specs/20260721-provider_subscription_accounts.md` (Web And Agent Observation Semantics) owns Gateway account quota, billing, refresh, and time display.
 
-`docs/specs/20260831-unified_conversation_composer.md` (Composer Interaction Contract, Advanced Worker Environment Choice, and Target Catalog) owns Composer layout, keyboard behavior, the advanced Worker environment choice, and per-Thread Worker targets.
+`legacy:docs/specs/20260831-unified_conversation_composer.md` (Composer Interaction Contract, Advanced Worker Environment Choice, and Target Catalog) owns Composer layout, keyboard behavior, the advanced Worker environment choice, and per-Thread Worker targets.
 
-`docs/specs/20261002-goal.md` owns the current Goal journey, which uses the definition-derived Goal operations for intent, cards, exact Plan decisions, Task links and cancellation.
+`legacy:docs/specs/20261002-goal.md` owns the current Goal journey, which uses the definition-derived Goal operations for intent, cards, exact Plan decisions, Task links and cancellation.
 
 The Goal screen shows the responsible person and actual decision actor. A granted request remains distinct from the Goal owner's applied outcome. Accepted completion retains its candidate summary and unresolved work. Task reservations without an admitted Turn stay visibly unadmitted. Run `src/screens/goal/goal-journey.test.tsx` for these local states.
 
-`docs/specs/20260711-scheduler_recurring_event_triggers.md` owns the live selected-Workspace Automations surface in `src/screens/automations/`. It creates paused fixed-interval or monthly UTC definitions for existing Threads and projects revision-bound edit, pause, explicit UTC resume and confirmed deletion. Monthly definitions use day 1 to 28 and an explicit HH:MM:SS time, with no local timezone conversion. Create and edit send exactly one complete cadence; monthly resume must match its saved UTC rule. An open edit or resume form retains its captured revision even when polling returns a newer definition, so submission conflicts instead of silently overwriting that change. Deleted definitions remain readable with history and Thread links only. Bounded history shows individual admission attempts, current scheduler status, exact expired ranges and recorded Turn links separately. Missing or contradictory Turn publication remains inspection-required; an existing queued admission can be cancelled without repairing or resubmitting it. Unknown write outcomes require inspection before another action; switching Workspace discards its local form and isolates pending results. Run `src/screens/automations/automations.test.tsx` for these local states.
+`legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md` owns the live selected-Workspace Automations surface in `src/screens/automations/`. It creates paused fixed-interval or monthly UTC definitions for existing Threads and projects revision-bound edit, pause, explicit UTC resume and confirmed deletion. Monthly definitions use day 1 to 28 and an explicit HH:MM:SS time, with no local timezone conversion. Create and edit send exactly one complete cadence; monthly resume must match its saved UTC rule. An open edit or resume form retains its captured revision even when polling returns a newer definition, so submission conflicts instead of silently overwriting that change. Deleted definitions remain readable with history and Thread links only. Bounded history shows individual admission attempts, current scheduler status, exact expired ranges and recorded Turn links separately. Missing or contradictory Turn publication remains inspection-required; an existing queued admission can be cancelled without repairing or resubmitting it. Unknown write outcomes require inspection before another action; switching Workspace discards its local form and isolates pending results. Run `src/screens/automations/automations.test.tsx` for these local states.
 
 `DESIGN.md` (§9.5) owns the Draft › Plan › Execute › Review strip.
 
@@ -193,19 +193,19 @@ The Goal screen shows the responsible person and actual decision actor. A grante
 
 `DESIGN.md` (§9.9) owns Artifact View content inspection.
 
-`docs/specs/20260704-vault_backend_implementation.md` (Public Workspace Secret Administration) owns Vault secret fields, mutation-response discarding, and cache exclusion.
+`legacy:docs/specs/20260704-vault_backend_implementation.md` (Public Workspace Secret Administration) owns Vault secret fields, mutation-response discarding, and cache exclusion.
 
-`docs/specs/20260628-web_product_surface_projection.md` (Current Implementation Projection) owns the ordinary Workspace Vault reads and the exclusion of deployment-admin backend status from that screen and from Portability.
+`legacy:docs/specs/20260628-web_product_surface_projection.md` (Current Implementation Projection) owns the ordinary Workspace Vault reads and the exclusion of deployment-admin backend status from that screen and from Portability.
 
-`docs/specs/20260711-skill_catalog_versioning_pinning.md` (Current Implementation Projection) owns catalog import, pin, and selection, and the choice not to advertise native plugin loading.
+`legacy:docs/specs/20260711-skill_catalog_versioning_pinning.md` (Current Implementation Projection) owns catalog import, pin, and selection, and the choice not to advertise native plugin loading.
 
-`docs/specs/20260907-mcp_catalog_management.md` (Current Implementation Projection) owns stdio MCP enablement authority.
+`legacy:docs/specs/20260907-mcp_catalog_management.md` (Current Implementation Projection) owns stdio MCP enablement authority.
 
-`docs/specs/20260910-app_update_delivery.md` owns the administrator App update screen.
+`legacy:docs/specs/20260910-app_update_delivery.md` owns the administrator App update screen.
 
-`docs/specs/20260715-multi_user_workspace_system.md#personal-workspace` owns personal Workspace sharing rejection.
+`legacy:docs/specs/20260715-multi_user_workspace_system.md#personal-workspace` owns personal Workspace sharing rejection.
 
-`docs/specs/20260710-web_ui_rebuild_stack.md` (Unified Composer component boundary) owns the rule that Composer draft and logical-model selection do not survive reload.
+`legacy:docs/specs/20260710-web_ui_rebuild_stack.md` (Unified Composer component boundary) owns the rule that Composer draft and logical-model selection do not survive reload.
 
 ## Implementation notes
 
@@ -215,7 +215,7 @@ These notes are current implementation details that the owning specifications do
 
 `AssistantEntry.tsx` opens the selected Workspace's backend-owned private Timeline through `thread.create` and navigates to its returned Thread identity. Opening submits no message or Turn. An archived result opens its retained history without renaming or restoring it. The control shows pending and failure states; explicit retry retains the original request. Changing the selected Workspace discards the departed entry's navigation callback. This binding requires the personal Timeline backend; the frontend does not select a Timeline from identifiers or dates.
 
-The Sidebar **Members** entry opens the existing Account screen for the selected project Workspace. Personal Workspaces do not show this entry. The Account screen retains membership, invitation and authorization ownership. The [workflow projection owner](../../docs/specs/20260628-web_product_surface_projection.md#workflow-level-projection) defines these bindings.
+The Sidebar **Members** entry opens the existing Account screen for the selected project Workspace. Personal Workspaces do not show this entry. The Account screen retains membership, invitation and authorization ownership. The [workflow projection owner](legacy:docs/specs/20260628-web_product_surface_projection.md#workflow-level-projection) defines these bindings.
 
 ### Conversation stream
 
@@ -243,6 +243,8 @@ Account quota windows retain supplied periods and exact reset times with inspect
 
 ### General settings and Configuration
 
+Workspace settings lets an authorized member attach one public GitHub repository or refresh its branch pin. The Repository card uses the Workspace configuration operation and reports whether the saved repository is ready for new Worker tasks.
+
 General Workspace settings share the Settings shell under Workspace, read only the selected Workspace, offer display-name editing, a Knowledge entry, and governed lifecycle deletion with typed-name confirmation plus immediate original-identity recovery from the deletion outcome, and never request deployment diagnostics or runtime config. The deletion outcome retains its exact request identity only in the live mutation projection; a user who leaves or reloads that outcome cannot rediscover a deleted Workspace in Web because the public contract exposes no deleted-Workspace collection.
 
 Configuration keeps a collapsible, keyboard-navigable relative-path file tree beside the editor on wider screens and above it on narrow screens. **Hide files** expands the editor workspace without losing the current draft or folder expansion state; the full selected path stays visible in the editor heading. Everyday configuration is directed to NanoCore’s **Server Operation Agent** in Administration (`administration.conversation-submit`) with user-granted permissions; the generic file editor remains available for inspection and careful manual edits. The apply result displays any server-returned safe-reload warnings beside the reload outcome. Its **Show schema** control reads `client.operations['runtime.schemas']()` on demand and displays the selected file kind's server-owned JSON Schema in a scrollable reference. Schema failures offer explicit retry while preserving the configuration draft; an absent kind is shown as unavailable.
@@ -255,7 +257,7 @@ The Tier-A Settings **Administration** screen uses the same session-derived depl
 
 Server audit rechecks its two existing reads on every mount and explicit **Refresh audit**. Cached rows stay hidden until the mount read succeeds. Failed reads hide prior rows; Retry only re-reads the two server operations. Unmount cancels the pending observation so its response cannot satisfy a later mount or account.
 
-Administration candidate facts require the current administrator and exact private parent Thread reads. Each mount rechecks those authority reads before reusing a cached candidate. Existing pending, paused or failed Items and candidate reads also block new preparation, recovery, Apply and activation. Source failures and retry failure reasons hide facts and open confirmation content until a successful source read; a later generic failure cannot restore facts after denial. Keep the review component's mutation hooks mounted while hiding its output, so a dispatched command can settle and its exact outcome and attempted lock survive. Retry the current source read; never replay an effect to refresh its display. The audience owner is `docs/specs/20260909-thread_visibility_and_sharing.md` and the Web criterion is Private Administration Candidate Projection in `docs/specs/20260628-web_product_surface_projection.md`.
+Administration candidate facts require the current administrator and exact private parent Thread reads. Each mount rechecks those authority reads before reusing a cached candidate. Existing pending, paused or failed Items and candidate reads also block new preparation, recovery, Apply and activation. Source failures and retry failure reasons hide facts and open confirmation content until a successful source read; a later generic failure cannot restore facts after denial. Keep the review component's mutation hooks mounted while hiding its output, so a dispatched command can settle and its exact outcome and attempted lock survive. Retry the current source read; never replay an effect to refresh its display. The audience owner is `legacy:docs/specs/20260909-thread_visibility_and_sharing.md` and the Web criterion is Private Administration Candidate Projection in `legacy:docs/specs/20260628-web_product_surface_projection.md`.
 
 The published P29 component composition is an external operator procedure using existing operations. The App update receipt covers the App and Web assets, while Administration retains separate Worker candidate and activation facts. Neither proves NanoHost replacement, a completed component sequence or a qualification Turn. See `scripts/host-worker-update/README.md` for the operator boundary; Web does not add host control or an automatic continuation.
 
@@ -341,7 +343,7 @@ An Assistant submission returning the typed `499 provider_call_aborted` confirms
 
 Goal uses one server-backed journey through `client.operations`: create with an optional origin Thread, revise intent, create or edit and cancel cards, inspect separate proposed and active immutable Plan versions, decide the exact shared Plan or completion request, read linked ordinary Tasks, and cancel the Goal. The view displays exact commitment bytes and digest and current request claim state. A completed Task leaves the Goal open. UI drafts remain local, while TanStack Query owns the joined server view; explicit retries retain the original command payload and request identity. Connection uncertainty, pending mutations and closed Goals disable writes.
 
-`ConversationGoalGroups.tsx` joins current Goal views with the authorized Thread list for Sidebar groups. Card identities and retained Task links determine membership; each linked Task retains all recorded Turn attempts, including archived history. Missing Tasks remain unavailable. A failed source read hides cached child facts and offers a read retry. Expansion resets with the Workspace and performs no receipt update or work admission. The [Goal navigation owner](../../docs/specs/20260628-web_product_surface_projection.md#goal-navigation-groups) defines this projection.
+`ConversationGoalGroups.tsx` joins current Goal views with the authorized Thread list for Sidebar groups. Card identities and retained Task links determine membership; each linked Task retains all recorded Turn attempts, including archived history. Missing Tasks remain unavailable. A failed source read hides cached child facts and offers a read retry. Expansion resets with the Workspace and performs no receipt update or work admission. The [Goal navigation owner](legacy:docs/specs/20260628-web_product_surface_projection.md#goal-navigation-groups) defines this projection.
 
 ### Thread chrome and side panel
 
@@ -399,7 +401,7 @@ The Workspace switcher includes only rows with active membership, including acti
 
 ### Inclusion count
 
-The ordinary-user inclusion count and roadmap dispositions are stated by `docs/specs/20260628-web_product_surface_projection.md` under Decision and Current Implementation Projection.
+The ordinary-user inclusion count and roadmap dispositions are stated by `legacy:docs/specs/20260628-web_product_surface_projection.md` under Decision and Current Implementation Projection.
 
 ### Chat and Task outcomes
 
@@ -517,7 +519,7 @@ The live Channels settings surface uses the shared channel operation family for 
 
 The account transition owner clears the Channels query and mutation prefix before new account admission. This removes prior-user bindings, private notification routes and transient pairing results instead of showing them from a fresh or stale cache.
 
-Conversation read state uses `ThreadReadReceipts.tsx` and the current authenticated Thread operations. `ItemView` attaches display observation to message bodies while preserving assistant Markdown. Completed visible bodies in a foreground document advance only their Item identities; prefetch and offscreen rendering remain reads. Explicit **Mark read** records all current eligible replies. The Sidebar shows the server unread count separately from work and attention status. Read or write errors expose retry, with no optimistic all-read state. Receipt data belongs to the User database, not the Workspace export. The [Web receipt owner](../../docs/specs/20260628-web_product_surface_projection.md#user-owned-read-receipts) defines the accepted behavior.
+Conversation read state uses `ThreadReadReceipts.tsx` and the current authenticated Thread operations. `ItemView` attaches display observation to message bodies while preserving assistant Markdown. Completed visible bodies in a foreground document advance only their Item identities; prefetch and offscreen rendering remain reads. Explicit **Mark read** records all current eligible replies. The Sidebar shows the server unread count separately from work and attention status. Read or write errors expose retry, with no optimistic all-read state. Receipt data belongs to the User database, not the Workspace export. The [Web receipt owner](legacy:docs/specs/20260628-web_product_surface_projection.md#user-owned-read-receipts) defines the accepted behavior.
 
 Knowledge Manager answers show returned citations with owner-checked links to current full page content. Failed page refetches withhold those links even when cached entries remain. Add knowledge can retain an explicitly selected registered Source and its captured digest. The picker accepts only Sources owned by the selected Workspace with a captured digest; a new Source-linked save waits for catalog refresh and requires the selected exact reference to remain available. An uncertain command retries its original Source reference and request identity through current server admission. Source selection stays in its Workspace draft; matching text does not create a relationship. Source listing, detail, registration replay and linked saves retain current source audience checks. Selecting a private-origin Source does not authorize shared Workspace publication; its owner may use it in the owner-only personal Workspace.
 
@@ -543,6 +545,6 @@ Provider account login screens call the shared canonical `provider-subscription.
 
 ### Exact Review feedback and candidate use
 
-The Artifact Review uses the exact Material proposal base for optional Markdown/plain-text range feedback. Select the original source range, inspect its revision, digest and text, and submit it with the existing whole-revision decision. Binary candidates show their recorded original metadata and exact-version download rather than a text diff. Select candidate records your exact choice and optional reason without accepting or starting work. Use in next Turn opens the source conversation with the exact candidate in its draft; Send is still explicit. An unavailable or changed candidate cannot substitute a newer version. Existing uncertain message submissions retain their original draft and must finish before another candidate handoff. The [Work Resource owner](../../docs/specs/20260713-work_resource_interaction_model.md#grounded-feedback-and-candidate-choice) defines authority and outcomes.
+The Artifact Review uses the exact Material proposal base for optional Markdown/plain-text range feedback. Select the original source range, inspect its revision, digest and text, and submit it with the existing whole-revision decision. Binary candidates show their recorded original metadata and exact-version download rather than a text diff. Select candidate records your exact choice and optional reason without accepting or starting work. Use in next Turn opens the source conversation with the exact candidate in its draft; Send is still explicit. An unavailable or changed candidate cannot substitute a newer version. Existing uncertain message submissions retain their original draft and must finish before another candidate handoff. The [Work Resource owner](legacy:docs/specs/20260713-work_resource_interaction_model.md#grounded-feedback-and-candidate-choice) defines authority and outcomes.
 
 The user Credentials settings page projects one `credential.list` across Token, AuthSession, Discord pairing, Worker run and administrator-visible NanoHost rows. Each revocation uses its exact kind and non-secret id; live runs retain the original ending/cleanup state. Existing token issue/rotate controls and administrator screen probes require the current `canManageServerCredentials` observation. Both account transitions and successful changes clear or refresh the existing settings query.

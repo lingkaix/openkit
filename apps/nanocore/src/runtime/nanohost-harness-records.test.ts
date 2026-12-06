@@ -2495,7 +2495,7 @@ describe('private NanoHost Harness records', () => {
           )
         ).toEqual({ nextSequence: 1, operationState: 'settled' });
 
-        // docs/specs/20261019-durable_execution_and_control_store.md:301-305 requires receipt retention and blocked dispatch.
+        // legacy:docs/specs/20261019-durable_execution_and_control_store.md requires receipt retention and blocked dispatch.
         // Enqueue still accepts settled state without clearing its receipt (nanohost-harness-records.ts:877-905).
         expect(
           await queueNanoHostHarnessOperation(coreDb, {
@@ -4650,22 +4650,6 @@ async function seedRuntimeTarget(coreDb: ReturnType<typeof openCoreDb>) {
     readyAt: now,
     physicalEpoch,
   });
-}
-
-/** Reads attempt evidence without a legacy grant projection or simulated lifecycle. */
-function observeExecutionAttempts(
-  coreDb: ReturnType<typeof openCoreDb>
-): Record<string, unknown>[] {
-  const present = coreDb.sqlite
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type='table' AND name='scheduler_execution_attempts'"
-    )
-    .get();
-  return present
-    ? (coreDb.sqlite
-        .prepare('SELECT * FROM scheduler_execution_attempts ORDER BY rowid')
-        .all() as Record<string, unknown>[])
-    : [];
 }
 
 /** Reads the exact native journal tuple independently of the production projection reader. */

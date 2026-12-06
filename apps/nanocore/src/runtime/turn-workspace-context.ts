@@ -14,6 +14,11 @@ import {
 import type { FsStore } from '../lib/store.js';
 import { ensureWorkspaceLayout } from '../storage/fs-layout.js';
 import {
+  requireWorkspaceRepositoryLocator,
+  workspaceRepositoryRootId,
+  workspaceRepositorySource,
+} from '../workspace/repository-source.js';
+import {
   assertSupportedWorkspaceSourceInputs,
   blockedWorkspaceSource,
 } from './workspace-source-admission.js';
@@ -21,7 +26,7 @@ import {
 const REMOTE_GIT_WORKER_ROOT = '/workspace/openkit';
 
 /**
- * Resolves configured NanoCore roots plus the selected Agent's remote Git input.
+ * Resolves the selected Agent input or the generic Worker's Workspace repository.
  *
  * @param snapshot Runtime config snapshot captured for the Turn.
  * @param store Shared product store that contains the Workspace.
@@ -41,9 +46,15 @@ export function materializeWorkspaceRootsForTurn(
   if (inputs.length > 1) {
     throw blockedWorkspaceSource('Exactly one Agent workspace input is supported.');
   }
-  if (inputs.length === 1) {
-    const input = inputs[0];
-    if (typeof input?.sourceRef !== 'string') {
+  const catalog = workspaceDataSourceCatalog(snapshot, workspaceId);
+  const attached = inputs.length === 0 ? workspaceRepositorySource(catalog) : undefined;
+  const input =
+    inputs[0] ??
+    (attached
+      ? { id: attached.id, sourceRef: attached.id, access: 'read-write' as const }
+      : undefined);
+  if (input) {
+    if (typeof input.sourceRef !== 'string') {
       throw blockedWorkspaceSource(WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE);
     }
     if (
@@ -52,18 +63,7 @@ export function materializeWorkspaceRootsForTurn(
     ) {
       throw blockedWorkspaceSource('Agent workspace input requires id, sourceRef, and access.');
     }
-    if (
-      findWorkspaceConfig(snapshot, workspaceId)?.config.workspace?.roots.some(
-        (root) => root.id === input.id
-      )
-    ) {
-      throw blockedWorkspaceSource(
-        `Workspace input id conflicts with a configured root: ${input.id}`
-      );
-    }
-
     assertSupportedWorkspaceSourceInputs(selectedManifest);
-    const catalog = workspaceDataSourceCatalog(snapshot, workspaceId);
     if (!catalog) {
       throw blockedWorkspaceSource(
         `Workspace data source catalog required for sourceRef: ${input.sourceRef}`
@@ -92,13 +92,23 @@ export function materializeWorkspaceRootsForTurn(
 
     let locator: ReturnType<typeof requireCredentialFreeHttpsGitLocator>;
     try {
-      locator = requireCredentialFreeHttpsGitLocator(resolved.locator);
+      locator = attached
+        ? requireWorkspaceRepositoryLocator(attached)
+        : requireCredentialFreeHttpsGitLocator(resolved.locator);
     } catch (error) {
       throw blockedWorkspaceSource(error instanceof Error ? error.message : String(error));
     }
+    const id = attached ? workspaceRepositoryRootId(resolved.catalogEntryDigest) : input.id;
+    if (
+      findWorkspaceConfig(snapshot, workspaceId)?.config.workspace?.roots.some(
+        (root) => root.id === id
+      )
+    ) {
+      throw blockedWorkspaceSource(`Workspace input id conflicts with a configured root: ${id}`);
+    }
     remoteRoot = {
       access: input.access,
-      id: input.id,
+      id,
       sourceCommit: locator.commit,
       sourceKind: 'remote-git',
       workerPath: REMOTE_GIT_WORKER_ROOT,

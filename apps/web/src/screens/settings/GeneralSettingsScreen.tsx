@@ -22,6 +22,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
   useCurrentWorkspaceId,
@@ -161,6 +162,15 @@ export function GeneralSettingsScreen() {
               </div>
             </Card>
           </section>
+          {workspace.data.repositorySupply && (
+            <WorkspaceRepositoryCard
+              key={workspace.data.id}
+              workspaceId={workspace.data.id}
+              repository={workspace.data.repositorySupply}
+              disconnected={disconnected}
+              refresh={workspace.refetch}
+            />
+          )}
           <KnowledgeSection
             knowledgeCount={workspace.data.counts.knowledgeEntryCount}
             disconnected={disconnected}

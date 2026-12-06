@@ -2,7 +2,7 @@
    OpenKit token bridge: Spectrum 2 semantic tokens (the code side).
    Values come from `@adobe/spectrum-tokens` through spectrum.generated.css
    (scripts/gen-tokens.mjs). This file only maps OpenKit semantic roles onto
-   those `--s2-*` properties; see docs/specs/20260710-web_ui_rebuild_stack.md
+   those `--s2-*` properties; see legacy:docs/specs/20260710-web_ui_rebuild_stack.md
    (token-bridge contract) and DESIGN.md §4. Component markup references ONLY
    the semantic roles below, never `--s2-*` and never a hard-coded literal.
 

@@ -4,12 +4,11 @@ import { z } from 'zod';
 /**
  * Documentation metadata field contract.
  *
- * This module is the executable projection of the Fields section of
- * `docs/documentation-model.md#fields`, which owns the vocabulary, the per-type
- * required and optional sets, and every canonical value set below. A field
- * present here and absent there is a defect in this module.
+ * This module owns the documentation metadata fields (root `AGENTS.md` DM-9):
+ * the vocabulary, the per-type required and optional sets, and every canonical
+ * value set below. `tests/doc-fields.test.mjs` decides its behavior.
  *
- * `docs/documentation-model.md#fields` also owns the three-layer
+ * The contract has a three-layer
  * design: YAML frontmatter as the syntax layer, a flat subset of strings and
  * string arrays as the schema layer, and loud validation as the parse layer.
  * This module is the single reader of documentation metadata in the repository,
@@ -22,56 +21,15 @@ import { z } from 'zod';
 const FRONTMATTER_DELIMITER = '---';
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/u;
 
-// Specifications carry only current authority; ended contracts live in Git.
-const SPEC_STATUS_VALUES = ['Draft', 'Accepted'];
-const CHANGE_STATUS_VALUES = [
-  'planned',
-  'in-progress',
-  'blocked',
-  'implemented',
-  'verified',
-  'superseded',
-];
-const CHANGE_TYPE_VALUES = ['change-plan', 'pr-summary', 'standalone-change', 'release-summary'];
-const SPEC_KIND_VALUES = ['concept', 'boundary', 'mechanism', 'topology', 'process'];
 const DECISION_STATUS_VALUES = ['Accepted', 'Superseded'];
-const IMPLEMENTATION_VALUES = ['Not Started', 'Partial', 'Implemented'];
-
-const SPEC_ASPECT_VALUES = [
-  'agent-session',
-  'agent-supply',
-  'architecture',
-  'communication',
-  'contract-evolution',
-  'core-concepts',
-  'doctrine',
-  'evidence',
-  'fault-tolerance',
-  'generative-apps',
-  'identity',
-  'knowledge',
-  'mediation',
-  'policy',
-  'protocol',
-  'runtime-model',
-  'sandbox',
-  'security',
-  'storage',
-  'vault',
-  'work-model',
-  'process',
-];
 
 const freeText = z.string();
 /** Non-empty lifecycle text after surrounding whitespace is removed. */
 const nonEmptyText = z.string().trim().min(1);
 const dateText = z.string().regex(DATE_PATTERN);
-const implementationValue = z.string().pipe(z.enum(IMPLEMENTATION_VALUES));
-const specKindValue = z.string().pipe(z.enum(SPEC_KIND_VALUES));
-const specStatusValue = z.string().pipe(z.enum(SPEC_STATUS_VALUES));
 const acceptedStatusValue = z.string().pipe(z.enum(['Accepted']));
 
-// Core model, governance, role contract, intent, platform reference, and manual documents share one row of
+// Core model, role contract, intent, platform reference, and manual documents share one row of
 // the per-type table, as do audit records, findings reports, cookbooks, external
 // snapshots, and local guides. Sharing the schema object keeps the rows from
 // drifting apart.
@@ -94,26 +52,20 @@ const optionalStatusFields = z.strictObject({
  */
 export const fieldSchemas = {
   audit: optionalStatusFields,
-  change: z.strictObject({
-    branch: freeText.optional(),
-    completed: dateText.optional(),
-    date: dateText.optional(),
-    started: dateText.optional(),
-    status: z.string().pipe(z.enum(CHANGE_STATUS_VALUES)),
-    type: z.string().pipe(z.enum(CHANGE_TYPE_VALUES)),
-  }),
-  'change-findings': optionalStatusFields,
   cookbook: optionalStatusFields,
   core: z.strictObject({ date: dateText.optional(), status: acceptedStatusValue }),
   // `scripts/validate-doc-model.mjs` checks that only a Superseded record names `superseded-by`.
   decision: z.strictObject({
     date: dateText,
     decider: nonEmptyText,
+    discussion: nonEmptyText.optional(),
+    id: nonEmptyText,
+    level: nonEmptyText,
+    ruling: nonEmptyText,
     status: z.string().pipe(z.enum(DECISION_STATUS_VALUES)),
     'superseded-by': nonEmptyText.optional(),
     supersedes: nonEmptyText.optional(),
   }),
-  governance: acceptedStatusFields,
   'platform-reference': acceptedStatusFields,
   index: z.strictObject({}),
   intent: acceptedStatusFields,
@@ -121,12 +73,6 @@ export const fieldSchemas = {
   role: acceptedStatusFields,
   manual: acceptedStatusFields,
   snapshot: optionalStatusFields,
-  spec: z.strictObject({
-    aspect: z.string().pipe(z.enum(SPEC_ASPECT_VALUES)),
-    implementation: implementationValue,
-    kind: specKindValue,
-    status: specStatusValue,
-  }),
 };
 
 const VOCABULARY = new Set(
@@ -326,7 +272,7 @@ export function validateFields(type, fields) {
 
   if (schema === undefined) {
     throw new TypeError(
-      `unknown documentation type "${type}"; docs/documentation-model.md owns the set.`
+      `unknown documentation type "${type}"; root AGENTS.md section DM owns the set.`
     );
   }
 
@@ -344,7 +290,7 @@ export function validateFields(type, fields) {
         messages.push(
           VOCABULARY.has(key)
             ? `field \`${key}\` is not permitted on a ${type} document.`
-            : `unknown field \`${key}\`; docs/documentation-model.md owns the closed vocabulary.`
+            : `unknown field \`${key}\`; scripts/lib/doc-fields.mjs owns the closed vocabulary.`
         );
       }
       continue;

@@ -4,7 +4,7 @@ This directory contains versioned Markdown story artifacts for OpenKit L6 story 
 
 Stories describe realistic user-intent workflows. They are not executable test code by themselves.
 
-The detailed L6 model is documented in `docs/specs/20260529-l6_story_acceptance.md`.
+The detailed L6 model is documented in `legacy:docs/specs/20260529-l6_story_acceptance.md`.
 
 ## File Shape
 
@@ -30,7 +30,7 @@ default_tool: playwright
 timeout_seconds: 300
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
+contracts: legacy:docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
 ---
 ```
 
@@ -42,13 +42,13 @@ There is no `mode` or `runner` field. Every L6 story is agent-first by definitio
 
 The front matter is scalar key-value lines with a closed field set, not YAML. The L6 specification owns the one-step switch trigger to a real YAML parser; do not add partial YAML syntax to the scalar parser.
 
-The body section list is normative and owned by `docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
+The body section list is normative and owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
 
 Long stories should name intermediate capture points inside `Evidence To Collect` so the stage manager collects evidence before the final outcome.
 
 ## Admission
 
-L6 is agent-first by definition. An actor exercises the intent knowing only what a real user would know, and what that unconstrained attempt reveals is the whole reason the layer exists. One satisfiability test, owned by `docs/specs/20260529-l6_story_acceptance.md`, decides whether a story belongs here:
+L6 is agent-first by definition. An actor exercises the intent knowing only what a real user would know, and what that unconstrained attempt reveals is the whole reason the layer exists. One satisfiability test, owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`, decides whether a story belongs here:
 
 > Every outcome predicate in an L6 story must be satisfiable by a competent actor that knows only the persona and the sole user ask.
 
@@ -73,7 +73,7 @@ Story documents are still validated mechanically. `pnpm -w check:repo` runs `scr
 - Put technical bootstrapping in `Setup`. The actor receives only the persona and the ask.
 - Use fake secret markers only, never real credentials or private account data.
 - Mark real-provider stories with `requires_real_provider: true`.
-- Set `requires_real_codex: true` only when the story requires a real Codex runtime. `docs/specs/20260529-l6_story_acceptance.md` states that a real Codex requirement uses explicit opt-in metadata.
+- Set `requires_real_codex: true` only when the story requires a real Codex runtime. `legacy:docs/specs/20260529-l6_story_acceptance.md` states that a real Codex requirement uses explicit opt-in metadata.
 - Apply the Admission test to the assertions you wrote, and state that argument in the admitting change record's entry gate.
 - Keep outcome predicates machine-checkable whenever practical, and make each predicate name the evidence or product record that decides it.
 - State outcomes, not trajectories. If a predicate needs the actor's steps, the proof is mechanical and belongs at a lower layer.
@@ -86,7 +86,7 @@ Story documents are still validated mechanically. `pnpm -w check:repo` runs `scr
 Admitted L6 stories:
 
 - `first-install-from-release-assets.story.md`: Install a published release in an empty installation scope on the dedicated development machine. The operator installs that release and checks that it is ready to use. The installation is retained.
-- `persistent-deployment-prerelease-update.story.md`: Update a persistent deployment to the published prerelease. The operator updates the deployment and keeps carried-forward work readable. After an authorized operator reset, the Actor verifies public disclosure, designated-account sign-in, and new work through public surfaces. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](../../docs/decisions/20261014-pre_stable_data_continuity.md).
+- `persistent-deployment-prerelease-update.story.md`: Update a persistent deployment to the published prerelease. The operator updates the deployment and keeps carried-forward work readable. After an authorized operator reset, the Actor verifies public disclosure, designated-account sign-in, and new work through public surfaces. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md).
 - `provider-credential-subscription-reply.story.md`: Configure one provider and receive one reply. The operator connects one provider, stores its credential, attaches one subscription, and gets one ordinary reply.
 - `issue-and-revoke-workspace-access.story.md`: Issue workspace access and then revoke it. The operator grants access that can start a thread, checks that look-only access cannot, and then withdraws the changing access.
 - `external-agent-grounded-record.story.md`: Explain a recorded result through the remote connection. A team member asks an outside agent to explain the designated thread's latest completed result.

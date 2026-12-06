@@ -7,7 +7,7 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/core/storage.md, docs/specs/20260703-storage_layout_record_ownership.md, docs/specs/20260704-workspace_backup_export_import.md
+contracts: docs/core/storage.md, legacy:docs/specs/20260703-storage_layout_record_ownership.md, legacy:docs/specs/20260704-workspace_backup_export_import.md
 ---
 
 ## Intent
@@ -26,11 +26,11 @@ The stage manager provisions the workspace, the verified backup, and the later u
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. A direct deletion attempt while the workspace is active is refused, the refusal offers the archive-then-delete path, and the workspace's Threads, Knowledge, backup, and membership records remain unchanged. `docs/core/storage.md` owns Workspace deletion blockers and independent backupability. `docs/specs/20260704-workspace_backup_export_import.md` owns the verified backup.
-- Channel outside-in, tier required. When the workspace is put aside, it becomes archived, ordinary new writes are refused, and its verified backup remains readable. `docs/core/storage.md` owns Workspace storage isolation and deletion blocking. `docs/specs/20260704-workspace_backup_export_import.md` owns snapshot readability.
-- Channel outside-in, tier required. The saved copy can replace the archived workspace, and reading back user-authored content shows the bytes from the verified backup rather than the later change. `docs/specs/20260704-workspace_backup_export_import.md` owns verified target-scoped restore and exact content recovery.
-- Channel inside-out, tier required. The restored workspace is published as a fresh physical Workspace generation, while the predecessor bytes are not treated as the active generation. The records are the Workspace lifecycle registry and Workspace database files. `docs/core/storage.md` and `docs/specs/20260703-storage_layout_record_ownership.md` own Workspace-local authority and storage placement.
-- Channel outside-in, tier required. After the actor chooses deletion for the archived workspace, the workspace no longer appears as available work, while unrelated workspaces and their records remain unchanged. `docs/core/storage.md` owns deletion isolation and `docs/specs/20260703-storage_layout_record_ownership.md` owns record ownership.
+- Channel outside-in, tier required. A direct deletion attempt while the workspace is active is refused, the refusal offers the archive-then-delete path, and the workspace's Threads, Knowledge, backup, and membership records remain unchanged. `docs/core/storage.md` owns Workspace deletion blockers and independent backupability. `legacy:docs/specs/20260704-workspace_backup_export_import.md` owns the verified backup.
+- Channel outside-in, tier required. When the workspace is put aside, it becomes archived, ordinary new writes are refused, and its verified backup remains readable. `docs/core/storage.md` owns Workspace storage isolation and deletion blocking. `legacy:docs/specs/20260704-workspace_backup_export_import.md` owns snapshot readability.
+- Channel outside-in, tier required. The saved copy can replace the archived workspace, and reading back user-authored content shows the bytes from the verified backup rather than the later change. `legacy:docs/specs/20260704-workspace_backup_export_import.md` owns verified target-scoped restore and exact content recovery.
+- Channel inside-out, tier required. The restored workspace is published as a fresh physical Workspace generation, while the predecessor bytes are not treated as the active generation. The records are the Workspace lifecycle registry and Workspace database files. `docs/core/storage.md` and `legacy:docs/specs/20260703-storage_layout_record_ownership.md` own Workspace-local authority and storage placement.
+- Channel outside-in, tier required. After the actor chooses deletion for the archived workspace, the workspace no longer appears as available work, while unrelated workspaces and their records remain unchanged. `docs/core/storage.md` owns deletion isolation and `legacy:docs/specs/20260703-storage_layout_record_ownership.md` owns record ownership.
 - Channel inside-out, tier required. Immutable Workspace-scoped bytes retained for the backup remain in the Workspace namespace and are not merged into a Server or User blob namespace. `docs/core/storage.md` owns scoped immutable-blob namespaces.
 
 ## Perturbations
@@ -60,4 +60,4 @@ The stage manager removes attempt-owned users, credentials, and client state. Th
 - An environment failure means the deployment, owner, workspace, or verified backup is missing before the actor starts.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the lifecycle state, restored bytes, or final deletion outcome cannot be proved from product records.
-- The likely lower layer is the Workspace lifecycle witness coverage owned by the U1 test lane and the backup/restore integration tests under `docs/specs/20260704-workspace_backup_export_import.md`.
+- The likely lower layer is the Workspace lifecycle witness coverage owned by the U1 test lane and the backup/restore integration tests under `legacy:docs/specs/20260704-workspace_backup_export_import.md`.

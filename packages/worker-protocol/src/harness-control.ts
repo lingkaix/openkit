@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { NativeEnvironmentValuesSchema } from './native-environment.js';
 
 /**
- * Private Harness control vocabulary owned by `docs/specs/20260703-worker_control_protocol.md` (section Harness Control Operations). Exact producer assertions and descriptive readers share the known field definitions; effect-bearing command bodies remain exact.
+ * Private Harness control vocabulary owned by `legacy:docs/specs/20260703-worker_control_protocol.md` (section Harness Control Operations). Exact producer assertions and descriptive readers share the known field definitions; effect-bearing command bodies remain exact.
  */
 
 /** Default authored active-Turn operating bound; resources and exact binding exclusions still apply. */

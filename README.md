@@ -75,7 +75,7 @@ Start with the [documentation index](./docs/INDEX.md), then read [Doctrine](./do
 
 ### Plan, Implement, And Verify Changes
 
-Use [Change Execution](./docs/change-execution.md) for material-work coordination, [Verification Instruments](./docs/verification-instruments.md) for evidence quality, and the [Documentation Model](./docs/documentation-model.md) for document authority and lifecycle. Maintainers preparing a release should follow the [Release Cookbook](./docs/cookbooks/release.md) and its owning [Release Management specification](./docs/specs/20260829-release_management.md).
+Use the [repository agent rules](./AGENTS.md) for work process (section P), evidence quality (section V), and document authority and lifecycle (section DM). Maintainers preparing a release should follow the [Release Cookbook](./docs/cookbooks/release.md) and its owning [Release Management specification](legacy:docs/specs/20260829-release_management.md).
 
 Agent contributors must also follow the repository [Agent Execution Contract](./AGENTS.md).
 

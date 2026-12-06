@@ -1,6 +1,6 @@
 # Security Policy
 
-This policy tells reporters how to disclose a suspected OpenKit vulnerability. [Development Security](docs/specs/20261109-development_security.md) owns the finding classes and response process.
+This policy tells reporters how to disclose a suspected OpenKit vulnerability. [Development Security](legacy:docs/specs/20261109-development_security.md) owns the finding classes and response process.
 
 ## Supported Versions
 

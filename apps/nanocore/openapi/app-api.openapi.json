@@ -105,6 +105,7 @@
     "workspace.dashboard": "settled",
     "workspace.list": "settled",
     "workspace.resources": "settled",
+    "workspace.repository-supply": "release-coupled",
     "workspace.resource-access-request": "settled",
     "workspace.resource-access-apply": "settled",
     "workspace.export": "release-coupled",
@@ -5537,6 +5538,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.resources.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.repository-supply": {
+      "post": {
+        "operationId": "workspace.repository-supply",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Attach or refresh one public Git repository for new Workspace Worker runs.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.repository-supply.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Attach or refresh one public Git repository for new Workspace Worker runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.repository-supply.output"
                 }
               }
             }
@@ -40650,6 +40701,74 @@
           "updatedAt": {
             "type": "string",
             "minLength": 1
+          },
+          "repositorySupply": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "configured"
+                  },
+                  "url": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "active": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "state",
+                  "url",
+                  "revision",
+                  "active"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "empty"
+                  },
+                  "revision": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "revision"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "unavailable"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
@@ -41967,6 +42086,71 @@
           "skills",
           "agents",
           "models"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.repository-supply.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "expectedRevision": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "url",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.repository-supply.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "const": "configured"
+          },
+          "url": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "url",
+          "revision",
+          "active"
         ],
         "additionalProperties": false
       },
@@ -184410,5 +184594,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c2e667d29acf04cd0396b227b5aced890f6dfbeb75720c51b50aaa3778429cb9"
+  "x-openkit-source-digest": "sha256:792fd3b1056c7a7555870aba69e079c9d742c41f28e62e1fa6a3228326fa7ed3"
 }

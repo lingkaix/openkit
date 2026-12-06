@@ -17,9 +17,9 @@ Language-conventional identifiers such as `agentSession`, `agentSessionId`, and 
 
 ## Definition And Exclusions
 
-`AgentSession` is Core's hidden identity for one authorized active execution binding of a Thread's retained native agent conversation on one admitted runtime host instance ([decision](../decisions/20260929-agent_session_is_an_execution_binding.md)). It is bound to exactly one Workspace and one Thread for its whole life, and it executes that Thread's sequential Turns for as long as the binding lasts. Completing a Turn leaves the binding available for the next Turn; it does not close the AgentSession or stop the runtime.
+`AgentSession` is Core's hidden identity for one authorized active execution binding of a Thread's retained native agent conversation on one admitted runtime host instance ([decision](legacy:docs/decisions/20260929-agent_session_is_an_execution_binding.md)). It is bound to exactly one Workspace and one Thread for its whole life, and it executes that Thread's sequential Turns for as long as the binding lasts. Completing a Turn leaves the binding available for the next Turn; it does not close the AgentSession or stop the runtime.
 
-NanoHost realizes this binding through the runtime host and resume-reference rules for retained Sandbox storage below. An external harness owns its agent loop, native conversation, and transcripts independently of executor placement. Existing retained bindings and resume references keep their NanoHost meaning; later external forms are additive under the [neutrality decision](../decisions/20261020-compute_and_harness_neutrality.md).
+NanoHost realizes this binding through the runtime host and resume-reference rules for retained Sandbox storage below. An external harness owns its agent loop, native conversation, and transcripts independently of executor placement. Existing retained bindings and resume references keep their NanoHost meaning; later external forms are additive under the [neutrality decision](legacy:docs/decisions/20261020-compute_and_harness_neutrality.md).
 
 A runtime host instance is either a dedicated conversation process or a shared server that hosts several native conversations. The binding is the authorized activation of one native conversation on that instance, so it is not an operating-system process: a dedicated process and a native conversation inside a shared server are both bindings.
 
@@ -61,7 +61,7 @@ Each AgentSession has at most one active Turn. The Thread single-flight rule ind
 
 Core's durable AgentSession record is the unique authority for AgentSession identity, Workspace and Thread binding, lifecycle status, and current-or-historical selection. Runtime, scheduler, Harness, Sandbox, transport, and adapter records are projections or dependent authorities for their own concerns; none may create a second current AgentSession or infer continuity from co-location.
 
-Simulator and diagnostic read projections may use a canonical AgentSession ID only when it names the allocating owner's existing record. A Thread-derived or Turn-derived fallback does not create that record or prove current readiness. Missing or contradictory authority uses the existing unavailable or fail-closed contract. A read must not invent ready authority, create a replacement record, or reinterpret a native session handle as Core identity ([identifier declaration boundary](../decisions/20261015-identifier_owner_declarations.md)).
+Simulator and diagnostic read projections may use a canonical AgentSession ID only when it names the allocating owner's existing record. A Thread-derived or Turn-derived fallback does not create that record or prove current readiness. Missing or contradictory authority uses the existing unavailable or fail-closed contract. A read must not invent ready authority, create a replacement record, or reinterpret a native session handle as Core identity ([identifier declaration boundary](legacy:docs/decisions/20261015-identifier_owner_declarations.md)).
 
 A simulator fixture may admit an ordinary canonical AgentSession record before its consumers run. This adds no production derivation or simulator-specific identity kind. Historical import follows its existing allocating owner and grants no target runtime authority. A later target execution uses ordinary AgentSession admission and continuity rules. Projections have no separate update, termination, retry or recovery lifecycle. Acceptance requires stored identity reuse, unavailable results for missing authority, inert imported history, and opaque native identifiers.
 
@@ -164,7 +164,7 @@ The AgentSession model is accepted only when observable evidence proves all of t
 
 ## External Influence
 
-Core's durable AgentSession state MUST retain one conservative external-influence bit. Once set, it MUST remain set through later Turns, summarization, compaction, retention and reuse. A replacement or successor that continues the context MUST inherit it. Missing recorded influence MUST count as influenced. The bit supplies no authority and MUST NOT carry forward a prior Turn's grant. [Protocol](protocol.md) owns ingress and sessionless Turn facts; [Security](security.md) coordinates the influence rule ([Security Program Rulings](../decisions/20261109-security_program_rulings.md)).
+Core's durable AgentSession state MUST retain one conservative external-influence bit. Once set, it MUST remain set through later Turns, summarization, compaction, retention and reuse. A replacement or successor that continues the context MUST inherit it. Missing recorded influence MUST count as influenced. The bit supplies no authority and MUST NOT carry forward a prior Turn's grant. [Protocol](protocol.md) owns ingress and sessionless Turn facts; [Security](security.md) coordinates the influence rule ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
 ## Invariants
 

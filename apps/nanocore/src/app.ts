@@ -2176,7 +2176,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                     resource: `data-source-catalog:${change.sourceId}`,
                     outcome: 'succeeded',
                     severity: 'info',
-                    summary: `Workspace data source catalog authority changed for ${change.sourceId}: ${change.fields.join(', ')}.`,
+                    summary: `Workspace data source catalog authority changed for ${change.sourceId}: ${change.fields.join(', ')}.${change.nextPublicCommit ? ` Public commit: ${change.nextPublicCommit}.` : ''}`,
                   }),
                 });
               } finally {

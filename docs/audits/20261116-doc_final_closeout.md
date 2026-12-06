@@ -1,6 +1,6 @@
 # DOC-FINAL Closeout
 
-Observation date: 2026-11-17. Generating owner: the evidence rule in [Documentation Model](../documentation-model.md#audit-records), which keeps this record as the DOC-FINAL final audit record. Decision: [DOC-FINAL Information Architecture](../decisions/20261116-doc_final_information_architecture.md).
+Observation date: 2026-11-17. Generating owner: the evidence rule in [Documentation Model](../../AGENTS.md#dm-documents), which keeps this record as the DOC-FINAL final audit record. Decision: [DOC-FINAL Information Architecture](legacy:docs/decisions/20261116-doc_final_information_architecture.md).
 
 ## Observed
 
@@ -10,7 +10,7 @@ The closeout deleted the records below. The last commit on `main` that holds all
 
 | Class | Deleted |
 | --- | --- |
-| Terminal archive: specifications under `docs/specs/retired/` and `docs/specs/superseded/` | 65 |
+| Terminal archive: specifications under `legacy:docs/specs/retired/` and `legacy:docs/specs/superseded/` | 65 |
 | Terminal archive: directory guides | 2 |
 | Archive-only audit records | 5 |
 | Change records with terminal status | 35 |
@@ -22,9 +22,9 @@ Before deletion, every open or deferred finding and every residual obligation th
 
 ## Kept
 
-- `docs/changes/202608302326560001-composable_agent_runtime_configuration/`: an operator Skill reference reads it.
-- `docs/changes/202609092147350001-persistent_live_acceptance/`: the roadmap names it as an acceptance path.
-- `docs/changes/202609220000000001-engineering_quality_pilot/` and `docs/changes/202609220100000001-engineering_quality_batch2/`: issue #820 uses them as comparison baselines.
-- `docs/changes/202610201240000000-core_execution_journal/`: a live plan that the runtime README reads.
-- `docs/changes/202611151940360000-v0_1_0_rc_9_prerelease/`: the current release record.
+- `legacy:docs/changes/202608302326560001-composable_agent_runtime_configuration/`: an operator Skill reference reads it.
+- `legacy:docs/changes/202609092147350001-persistent_live_acceptance/`: the roadmap names it as an acceptance path.
+- `legacy:docs/changes/202609220000000001-engineering_quality_pilot/` and `legacy:docs/changes/202609220100000001-engineering_quality_batch2/`: issue #820 uses them as comparison baselines.
+- `legacy:docs/changes/202610201240000000-core_execution_journal/`: a live plan that the runtime README reads.
+- `legacy:docs/changes/202611151940360000-v0_1_0_rc_9_prerelease/`: the current release record.
 - This record and the directory guides.

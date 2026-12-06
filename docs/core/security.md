@@ -225,7 +225,7 @@ A level describes the scope of an action. It is never a permission. The acting p
 
 ## Limits And Trade-offs
 
-OpenKit does not claim absolute security. It aims to bound the harm from any single failure, to notice quickly and to respond within the class target. [Security Program Rulings](../decisions/20261109-security_program_rulings.md) records the accepted scope and deferred protections.
+OpenKit does not claim absolute security. It aims to bound the harm from any single failure, to notice quickly and to respond within the class target. [Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md) records the accepted scope and deferred protections.
 
 | Limit | Why it is accepted | Mitigation |
 | --- | --- | --- |

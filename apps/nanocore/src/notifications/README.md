@@ -1,6 +1,6 @@
 # Attention Notifications
 
-This module owns durable attention references and external delivery attempts in the Core SQLite database. It implements the [communication owner](../../../../docs/core/communication.md) and the external attention criteria in [Pending Requests](../../../../docs/specs/20260930-pending_requests.md). It does not resolve a request, execute its captured call, publish an Item, or infer that a person read a message.
+This module owns durable attention references and external delivery attempts in the Core SQLite database. It implements the [communication owner](../../../../docs/core/communication.md) and the external attention criteria in [Pending Requests](legacy:docs/specs/20260930-pending_requests.md). It does not resolve a request, execute its captured call, publish an Item, or infer that a person read a message.
 
 `attention-codecs.ts` holds the original input and retained-row schemas shared with the private claim wire codec. `attention-error.ts` holds the single nominal Attention refusal class used by the domain, native adapter and worker client. Wire validation and error restoration import these leaves directly; `attention.ts` keeps all SQL, read projection, claim, delivery, retry and reconciliation bodies.
 

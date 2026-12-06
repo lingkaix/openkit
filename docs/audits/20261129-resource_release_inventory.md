@@ -1,6 +1,6 @@
 # NanoCore Resource Release Inventory
 
-Observation date: 2026-11-29. Generating owner: [Change Execution Governance](../change-execution.md). Source: GitHub issue #996.
+Observation date: 2026-11-29. Generating owner: [Change Execution Governance](../../AGENTS.md#p-process). Source: GitHub issue #996.
 
 This record is a factual inventory of the release contracts observed in NanoCore at base commit `f906b5fac`. It carries no design authority. It maps each resource owner to the release question approved in issue #996: what could still use or change the resource, and whose evidence makes reuse safe.
 

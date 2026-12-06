@@ -68,6 +68,7 @@ import { WORKER_OPERATION_DEFINITIONS } from './worker-operations.js';
 import { WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS } from './workspace-archive-operations.js';
 import { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from './workspace-lifecycle-operations.js';
 import { WORKSPACE_OPERATION_DEFINITIONS } from './workspace-operations.js';
+import { WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS } from './workspace-repository-operations.js';
 import { WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS } from './workspace-snapshot-operations.js';
 import { WORKSPACE_TRANSFER_OPERATION_DEFINITIONS } from './workspace-transfer.js';
 
@@ -116,6 +117,7 @@ export { RUNTIME_CONFIG_OPERATION_DEFINITIONS } from './runtime-config-operation
 export { THREAD_OPERATION_DEFINITIONS } from './thread-operations.js';
 export { TURN_OPERATION_DEFINITIONS } from './turn-operations.js';
 export { WORKSPACE_OPERATION_DEFINITIONS } from './workspace-operations.js';
+export { WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS } from './workspace-repository-operations.js';
 
 /** Statically composed deployment administration; bootstrap retains its separate authentication procedure. */
 export const ADMINISTRATION_OPERATION_DEFINITIONS = composeOperationTables(
@@ -160,6 +162,7 @@ export const PRODUCT_OPERATION_DEFINITIONS: typeof CALLER_OPERATION_DEFINITIONS 
   typeof KERNEL_REMAINING_OPERATION_DEFINITIONS &
   typeof GENERATIVE_UI_OPERATION_DEFINITIONS &
   typeof WORKSPACE_OPERATION_DEFINITIONS &
+  typeof WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS &
   typeof RESOURCE_POLICY_OPERATION_DEFINITIONS &
   typeof WORKSPACE_TRANSFER_OPERATION_DEFINITIONS &
   typeof WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS &
@@ -204,6 +207,7 @@ export const PRODUCT_OPERATION_DEFINITIONS: typeof CALLER_OPERATION_DEFINITIONS 
   KERNEL_REMAINING_OPERATION_DEFINITIONS,
   GENERATIVE_UI_OPERATION_DEFINITIONS,
   WORKSPACE_OPERATION_DEFINITIONS,
+  WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS,
   RESOURCE_POLICY_OPERATION_DEFINITIONS,
   WORKSPACE_TRANSFER_OPERATION_DEFINITIONS,
   WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS,

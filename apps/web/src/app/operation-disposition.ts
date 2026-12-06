@@ -1,6 +1,6 @@
 import { SURFACES } from './surfaces';
 
-/** Closed vocabulary from docs/specs/20260628-web_product_surface_projection.md. */
+/** Closed vocabulary from legacy:docs/specs/20260628-web_product_surface_projection.md. */
 export const DISPOSITION_KINDS = ['live', 'workflow', 'roadmap'] as const;
 
 export type DispositionKind = (typeof DISPOSITION_KINDS)[number];

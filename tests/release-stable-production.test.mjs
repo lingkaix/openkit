@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse as parseYaml } from 'yaml';
 import {
   applyStablePromotion,
   planStablePromotion,
@@ -12,8 +13,7 @@ import { createReleaseManifest } from '../scripts/release-record.mjs';
 /**
  * Independent oracle for #225 production no-build stable promotion.
  *
- * Expected values come from docs/specs/20260829-release_management.md "Bounded
- * Synthetic Stable Rehearsal" and "Publication Authorization": a stable promotion
+ * Expected values come from docs/core/release-promotion.json: a stable promotion
  * assigns the already published source indexes and copies the source attachments
  * unchanged, production admission needs the exact engineer prerequisite for the
  * exact tag and source commit, and the prerelease-only default still refuses.
@@ -28,7 +28,25 @@ const releaseImageIds = catalog.images.filter((image) => image.release).map((ima
 const sha = 'a'.repeat(40);
 const otherSha = 'e'.repeat(40);
 const sourceRun = 7_100_042;
+// Independent test oracle: enumerate display names from the workflow and release-image catalog,
+// not from the evidence fixture or the production module's computed array.
+const workflow = parseYaml(
+  readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+);
+const releaseImages = catalog.images.filter((image) => image.release === true);
+const appImages = releaseImages.filter((image) => image.kind === 'app');
+const workerImages = releaseImages.filter((image) => image.kind === 'worker');
+const publishName = (id) => workflow.jobs['publish-app-image'].name.replace('${{ matrix.id }}', id);
+const smokeName = (platform) =>
+  workflow.jobs['smoke-app-native'].name.replace('${{ matrix.platform }}', platform);
 const requiredJobs = [
+  ...appImages.map((image) => publishName(image.id)),
+  ...workerImages.map((image) => publishName(image.id)),
+  workflow.jobs['github-release'].name,
+  workflow.jobs['verify-release'].name,
+  ...appImages.flatMap((image) => image.platforms.map(smokeName)),
+];
+assert.deepEqual(requiredJobs, [
   'Publish app image',
   'Publish worker-common image',
   'Publish worker-runtimes image',
@@ -36,7 +54,7 @@ const requiredJobs = [
   'Verify published release',
   'Smoke App native (linux/amd64)',
   'Smoke App native (linux/arm64)',
-];
+]);
 /** Every refusal in this module is prefixed with its owner name. */
 const refusal = /Release Management/u;
 const hex = (seed) => createHash('sha256').update(seed).digest('hex');
@@ -614,6 +632,14 @@ for (const [name, mutate] of [
     mutate(x);
     assert.throws(() => planStablePromotion(x), refusal);
   });
+
+for (const jobName of requiredJobs) {
+  test(`production stable plan refuses fixture missing required job ${jobName}`, () => {
+    const x = production();
+    x.source.jobs = x.source.jobs.filter((job) => job.name !== jobName);
+    assert.throws(() => planStablePromotion(x), refusal);
+  });
+}
 
 test('the bounded synthetic scratch rehearsal stays admitted without authorization', () => {
   const x = observation({

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import {
   type RuntimeConfigFileDeleteRequest,
@@ -69,6 +70,7 @@ import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import type { CoreDb } from '../storage/db.js';
 
 import { VaultBackendError } from '../vault/vault-backend.js';
+import { workspaceRepositorySource } from '../workspace/repository-source.js';
 import { parseJsoncObject } from './jsonc.js';
 import {
   NANO_HOST_TRANSPORT_RESTART_PATH,
@@ -79,7 +81,13 @@ import { unknownConfigKeyMessage, unknownConfigKeys } from './unknown-config-key
 
 const CONFIG_ROOT = 'config';
 const VALID_FILE_NAME = /^[A-Za-z0-9._-]+$/;
-const DATA_SOURCE_AUTHORITY_FIELDS = ['kind', 'access', 'sensitivity', 'vaultGrantRef'] as const;
+const DATA_SOURCE_AUTHORITY_FIELDS = [
+  'kind',
+  'access',
+  'sensitivity',
+  'vaultGrantRef',
+  'locator',
+] as const;
 
 /** Reports restart requirements attributable to the authored candidate and its approval identity. */
 export function runtimeConfigCandidateRequiresRestart(plan: RuntimeConfigReloadPlan): boolean {
@@ -97,6 +105,10 @@ export interface RuntimeConfigDataSourceAuthorityChange {
   sourceId: string;
   /** Authority-bearing fields that changed. */
   fields: string[];
+  /** Whether the change belongs to the Workspace repository supply feature. */
+  workspaceRepository?: true;
+  /** Validated public commit for a new or updated repository pin. */
+  nextPublicCommit?: string;
 }
 
 /** Exact non-secret preferred grant change published in one Workspace config file. */
@@ -1089,7 +1101,16 @@ export class RuntimeConfigFileService {
         previousContent,
         nextContent
       )) {
-        await this.onDataSourceAuthorityChange(change);
+        try {
+          await this.onDataSourceAuthorityChange(change);
+        } catch (error) {
+          if (!change.workspaceRepository) throw error;
+          throw new RuntimeConfigFileServiceError(
+            'config_file_saved_audit_unknown',
+            'The source catalog was saved. Inspect its Audit before applying it.',
+            503
+          );
+        }
       }
     }
   }
@@ -1982,15 +2003,39 @@ function dataSourceAuthorityChanges(
   const previousSources = sourceMap(previous);
   const nextSources = sourceMap(next);
   const sourceIds = [...new Set([...previousSources.keys(), ...nextSources.keys()])].sort();
+  const previousRepository = workspaceRepositorySource(previous ?? undefined);
+  const nextRepository = workspaceRepositorySource(next);
 
   return sourceIds.flatMap((sourceId) => {
     const previousSource = previousSources.get(sourceId) ?? null;
     const nextSource = nextSources.get(sourceId) ?? null;
+    const workspaceRepository =
+      previousRepository?.id === sourceId || nextRepository?.id === sourceId;
     const fields = DATA_SOURCE_AUTHORITY_FIELDS.filter(
-      (field) => (previousSource?.[field] ?? null) !== (nextSource?.[field] ?? null)
+      (field) =>
+        (field !== 'locator' || workspaceRepository) &&
+        !isDeepStrictEqual(previousSource?.[field] ?? null, nextSource?.[field] ?? null)
     );
-
-    return fields.length > 0 ? [{ workspaceId, sourceId, fields: [...fields] }] : [];
+    if (fields.length === 0) return [];
+    const commit =
+      fields.includes('locator') &&
+      nextRepository?.id === sourceId &&
+      nextRepository.kind === 'git' &&
+      nextRepository.sensitivity === 'public' &&
+      !nextRepository.vaultGrantRef
+        ? nextRepository.locator.commit
+        : undefined;
+    return [
+      {
+        workspaceId,
+        sourceId,
+        fields,
+        ...(workspaceRepository ? { workspaceRepository: true as const } : {}),
+        ...(typeof commit === 'string' && /^[0-9a-f]{40}$/.test(commit)
+          ? { nextPublicCommit: commit }
+          : {}),
+      },
+    ];
   });
 }
 

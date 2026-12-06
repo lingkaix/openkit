@@ -313,7 +313,7 @@ describe('administrator cleanup shared schemas', () => {
         { ...known, nextInspection: { ...known.nextInspection, kind: 'operation' } },
         {
           ...known,
-          nextInspection: { ...known.nextInspection, sourceOwner: 'docs/specs/unowned.md' },
+          nextInspection: { ...known.nextInspection, sourceOwner: 'legacy:docs/specs/unowned.md' },
         },
         { ...known, observedAt: 'not-a-timestamp' },
         { ...known, sourceUpdatedAt: 'not-a-timestamp' },

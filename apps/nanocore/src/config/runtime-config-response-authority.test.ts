@@ -11,7 +11,7 @@ import { RuntimeConfigFileService, RuntimeConfigFileServiceError } from './runti
  * ConfigurationScreen saves its submitted content with the returned revision;
  * a later author's revision must never authorize that editor's next save.
  * This L1 check uses real files and CAS, not an HTTP or native FULL-ACK double.
- * See docs/specs/20260628-nanocore_config_identity_contract.md, Current Contract
+ * See legacy:docs/specs/20260628-nanocore_config_identity_contract.md, Current Contract
  * and Implementation Projection; ConfigurationScreen.tsx:95-119.
  */
 it.each(['create', 'update'] as const)(

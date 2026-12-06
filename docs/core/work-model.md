@@ -49,7 +49,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Treat channels as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
-- Delegated work is a tree, not a mesh ([decision](../decisions/20260929-delegated_work_is_a_tree.md)). Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling. Read-only views of peers create no control edge.
+- Delegated work is a tree, not a mesh ([decision](legacy:docs/decisions/20260929-delegated_work_is_a_tree.md)). Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling. Read-only views of peers create no control edge.
 
 ## Canonical Terms
 
@@ -183,9 +183,9 @@ Each `(User, Workspace)` has one private Assistant Timeline. Users cannot create
 
 Users may explicitly publish selected personal conversation material to a shared discussion or formal task. Handoff identifies the receiving Workspace and exact disclosed brief/inputs; private history, personal Memory and hidden provider context are not implicitly copied. Shared effects and their eligible audit remain visible according to their resource owner, without publishing the private discussion. A shared card never delegates the original caller's privileges to its reader. Visibility and notification prominence are separate: full shared work can remain inspectable while attention surfaces emphasize decisions, progress and outcomes.
 
-Chat has no special result-card mechanism or proactive completion response. The Assistant dispatches requested work and answers status/result questions when the User asks. Existing Thread and Item projections expose that work ([decision](../decisions/20261015-private_assistant_timeline_and_rolling_context.md)).
+Chat has no special result-card mechanism or proactive completion response. The Assistant dispatches requested work and answers status/result questions when the User asks. Existing Thread and Item projections expose that work ([decision](legacy:docs/decisions/20261015-private_assistant_timeline_and_rolling_context.md)).
 
-A team Workspace does not offer a directly created shared Chat Thread. The Core Assistant is the only agent of a shared conversation and acts as a Workspace role, without personal Memory, private Timeline input, or administration Tools. Each shared conversation has its own rolling context and uses the addressing member's authority. Whole-audience source admission and linked Task/Goal handoffs retain their existing boundaries ([decision](../decisions/20261015-shared_conversation_and_single_agent_threads.md)).
+A team Workspace does not offer a directly created shared Chat Thread. The Core Assistant is the only agent of a shared conversation and acts as a Workspace role, without personal Memory, private Timeline input, or administration Tools. Each shared conversation has its own rolling context and uses the addressing member's authority. Whole-audience source admission and linked Task/Goal handoffs retain their existing boundaries ([decision](legacy:docs/decisions/20261015-shared_conversation_and_single_agent_threads.md)).
 
 ## Internal Role Collaboration
 
@@ -224,7 +224,7 @@ Core should keep the routing decision explicit enough to explain why a request s
 
 A channel may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
 
-The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable. [Goal Redesign Rulings](../decisions/20261002-goal_redesign_rulings.md) records the decision.
+The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable. [Goal Redesign Rulings](legacy:docs/decisions/20261002-goal_redesign_rulings.md) records the decision.
 
 ## Workflow Modes And Recipes
 
@@ -422,7 +422,7 @@ Deliverable, task, job, and goal are product-facing terms. A Deliverable normall
 
 ## Judgement Grounding
 
-`Judgement Grounding` converts a human judgement into Agent input that is precise, localized, executable, and replayable. A person directs work by an assessment, a correction, or a selection on an exact target. The person does not have to restate that judgement in prose. General annotation and compare-driven feedback are not part of this contract. The [Core owners decision](../decisions/20261116-core_owners_for_vision_mechanisms.md) records why Core owns this concept.
+`Judgement Grounding` converts a human judgement into Agent input that is precise, localized, executable, and replayable. A person directs work by an assessment, a correction, or a selection on an exact target. The person does not have to restate that judgement in prose. General annotation and compare-driven feedback are not part of this contract. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records why Core owns this concept.
 
 The four properties have these meanings:
 
@@ -457,7 +457,7 @@ An `Improvement Input` is a retained record that an improvement proposal may cit
 - the exact Agent setup and the delivered context of that work
 - measured usage
 
-An improvement proposal MUST cite the exact inputs that support it through their record owners. Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model. The [Core owners decision](../decisions/20261116-core_owners_for_vision_mechanisms.md) records this term.
+An improvement proposal MUST cite the exact inputs that support it through their record owners. Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records this term.
 
 ## Invariants
 

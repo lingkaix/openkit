@@ -199,7 +199,7 @@ import {
   buildWorkspaceMaterializationRecords,
 } from './workspace-materializer.js';
 
-// These contracts require the real migration and implementation tracked in docs/changes/202610201240000000-core_execution_journal/plan.md.
+// These contracts require the real migration and implementation tracked in legacy:docs/changes/202610201240000000-core_execution_journal/plan.md.
 // Until then, typecheck only: unavailable methods or tables are blockers, not behavioral RED.
 // No readiness skip or substitute journal is permitted; ordinary producer ordering/atomicity needs its own crossing.
 

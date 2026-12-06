@@ -6,11 +6,11 @@ This corpus freezes byte inputs and expected observations before P17 production 
 
 Expected observations come from accepted owners at commit `254648075222463bccbee7f7ef9db71c5c38d7bd` on `rc8/large-context-owners`, not production constants, helpers, or implementation diffs:
 
-- [Large Files And Model Context](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/docs/decisions/20261015-large_files_and_model_context.md): Raw Model Output; File Storage And Transfer; Model Context And Exact Reads; Per-Turn Snapshot And Disclosure.
-- [Work Resource Interaction](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/docs/specs/20260713-work_resource_interaction_model.md): Artifact and Item lineage; File Admission, Publication, And Download; Bounded Media Processors.
-- [Worker Turn Reliability](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/docs/specs/20260531-worker_turn_reliability_envelope.md): Worker Raw-Output Accounting.
-- [Context Package](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/docs/specs/20260703-worker_context_package.md): Personal Scope Projection; Selection Pipeline; bounded representation and replay requirements.
-- [Retrieval Kernel](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/docs/specs/20261014-retrieval_kernel.md): source ownership, scope filtering before ranking, representation coverage and failure semantics.
+- [Large Files And Model Context](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/decisions/20261015-large_files_and_model_context.md): Raw Model Output; File Storage And Transfer; Model Context And Exact Reads; Per-Turn Snapshot And Disclosure.
+- [Work Resource Interaction](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260713-work_resource_interaction_model.md): Artifact and Item lineage; File Admission, Publication, And Download; Bounded Media Processors.
+- [Worker Turn Reliability](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260531-worker_turn_reliability_envelope.md): Worker Raw-Output Accounting.
+- [Context Package](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260703-worker_context_package.md): Personal Scope Projection; Selection Pipeline; bounded representation and replay requirements.
+- [Retrieval Kernel](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20261014-retrieval_kernel.md): source ownership, scope filtering before ranking, representation coverage and failure semantics.
 
 The engineer's #190 ruling and delegation are in `~/AI/temp/backlog-20261015/engineer-rulings-20261015.md`. Independent corrections and the required scenario additions are in `~/AI/temp/research/2026-10-15-large-context/consultant.md`. Consultant corrections govern the synthesis. Planning files in `~/AI/temp/backlog-20261015/large-context-impl/` supplied context, not authority. Accepted owner text must be read at the pinned commit when the local implementation branch has not integrated it.
 

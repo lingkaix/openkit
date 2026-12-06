@@ -6,7 +6,7 @@
    at runtime. Because the mapping is `inline`, swapping a theme class on an
    ancestor retints every utility with no rebuild. Component markup consumes ONLY
    these utilities — never a raw `--spectrum-*` token or a hard-coded literal.
-   See DESIGN.md §4.6 and docs/specs/20260710-web_ui_rebuild_stack.md.
+   See DESIGN.md §4.6 and legacy:docs/specs/20260710-web_ui_rebuild_stack.md.
    ============================================================================ */
 
 @import "tailwindcss";

@@ -24,7 +24,7 @@ default_tool: playwright
 timeout_seconds: 300
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
+contracts: legacy:docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md
 ---
 
 # Complete A Local Worker Turn From The Web UI
@@ -67,7 +67,7 @@ describe('story metadata parser', () => {
       timeout_seconds: 300,
       requires_real_provider: false,
       requires_real_codex: false,
-      contracts: 'docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md',
+      contracts: 'legacy:docs/specs/20260628-web_product_surface_projection.md, docs/core/vault.md',
     });
     assert.match(story.body, /One persona asks for one outcome\./);
   });
@@ -104,13 +104,13 @@ describe('story metadata parser', () => {
 
   it('parses the contracts list through one owning helper', () => {
     const contracts = parseStoryContracts(
-      { contracts: ' docs/core/vault.md ,docs/specs/20260529-l6_story_acceptance.md ' },
+      { contracts: ' docs/core/vault.md ,legacy:docs/specs/20260529-l6_story_acceptance.md ' },
       'contracts.story.md'
     );
 
     assert.deepEqual(contracts, [
       'docs/core/vault.md',
-      'docs/specs/20260529-l6_story_acceptance.md',
+      'legacy:docs/specs/20260529-l6_story_acceptance.md',
     ]);
   });
 
@@ -119,6 +119,27 @@ describe('story metadata parser', () => {
       () => parseStoryContracts({ contracts: 'docs/core/vault.md,,docs/x.md' }, 'bad.story.md'),
       /empty contracts entry/
     );
+  });
+
+  it('rejects an archived decision or change record as a contract', () => {
+    for (const contract of [
+      'legacy:docs/decisions/20261205-legacy_reset.md',
+      'legacy:docs/changes/202609092147350001-persistent_live_acceptance/plan.md',
+    ]) {
+      const story = parseStoryDocument(
+        validStory.replace(/^contracts: .+$/m, `contracts: ${contract}`),
+        'evidence-contract.story.md'
+      );
+      assert.throws(
+        () =>
+          validateStoryDocument(
+            story,
+            join(import.meta.dirname, '..'),
+            'evidence-contract.story.md'
+          ),
+        /canonical repository-relative owning document/
+      );
+    }
   });
 
   it('accepts a body that uses only the normative sections', () => {
@@ -314,9 +335,9 @@ tags:
   it('rejects a contract reached through an external directory symlink', async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-story-contract-dir-symlink-'));
     const repoRoot = join(tempRoot, 'repo');
-    const linkedDirectory = join(repoRoot, 'docs/specs/linked');
+    const linkedDirectory = join(repoRoot, 'docs/core/linked');
     const externalDirectory = join(tempRoot, 'external');
-    await mkdir(join(repoRoot, 'docs/specs'), { recursive: true });
+    await mkdir(join(repoRoot, 'docs/core'), { recursive: true });
     await mkdir(externalDirectory);
     await writeFile(join(externalDirectory, 'external.md'), '# External\n');
 
@@ -324,7 +345,7 @@ tags:
       await symlink(externalDirectory, linkedDirectory, 'dir');
 
       const story = parseStoryDocument(
-        validStory.replace(/^contracts: .+$/m, 'contracts: docs/specs/linked/external.md'),
+        validStory.replace(/^contracts: .+$/m, 'contracts: docs/core/linked/external.md'),
         'directory-symlink.story.md'
       );
       assert.throws(

@@ -38,6 +38,9 @@ function validateCitation(citation, label, errors) {
     errors.push(`${label} has invalid lineEnd`);
     return;
   }
+  if (path.startsWith('legacy:docs/')) {
+    return;
+  }
   const absolute = resolve(repoRoot, path);
   if (!existsSync(absolute)) {
     errors.push(`${label} cites missing path ${path}`);
@@ -213,6 +216,7 @@ for (const [conceptIndex, concept] of data.concepts.entries()) {
     if (
       !isObject(spec) ||
       typeof spec.path !== 'string' ||
+      spec.path.startsWith('legacy:docs/') ||
       !existsSync(resolve(repoRoot, spec.path))
     ) {
       continue;

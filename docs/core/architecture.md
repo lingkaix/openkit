@@ -23,7 +23,7 @@ OpenKit coordinates work across changing product surfaces, agent runtimes, adapt
 
 ## Compute And Harness Neutrality
 
-NanoCore MUST remain neutral to compute substrate and agent-harness location. NanoCore integrates platforms directly; NanoHost is one first-party resource platform and a peer of external platforms, never a mandatory intermediary. Governance stays at each integration boundary. Each integration MUST declare its actual capabilities and limitations, and Policy MUST refuse placement that cannot satisfy the Workspace's required constraints. OpenKit retains the authority, Knowledge, BWM, MCP, and Skills plane across placements. The [neutrality decision](../decisions/20261020-compute_and_harness_neutrality.md) records the reason and delivery timing.
+NanoCore MUST remain neutral to compute substrate and agent-harness location. NanoCore integrates platforms directly; NanoHost is one first-party resource platform and a peer of external platforms, never a mandatory intermediary. Governance stays at each integration boundary. Each integration MUST declare its actual capabilities and limitations, and Policy MUST refuse placement that cannot satisfy the Workspace's required constraints. OpenKit retains the authority, Knowledge, BWM, MCP, and Skills plane across placements. The [neutrality decision](legacy:docs/decisions/20261020-compute_and_harness_neutrality.md) records the reason and delivery timing.
 
 OpenKit borrows external standards' resource structure and naming, but its specifications MUST define record meanings, what receipts prove, and sufficient cleanup evidence. Adapters MUST remain thin and replaceable; compatibility is a pinned, tested subset, not a promise to follow external API evolution.
 
@@ -58,7 +58,7 @@ When Core cannot prove whether an external runtime effect occurred, it may prese
 
 Core expresses its authority over execution as desired state: which Sandbox incarnation is present, which Workers run, and which Turn is interrupted. The delegated parts converge on that state and report what they observe. A report is evidence; Core alone decides admission, exclusion, release and replacement. [Fault Tolerance](fault-tolerance.md#planes) owns the split between facts that hold during a doubt and views that are replaced.
 
-Core has three Server storage responsibility levels under the [Control Kernel and Service Storage decision](../decisions/20261120-control_kernel_and_service_storage.md).
+Core has three Server storage responsibility levels under the [Control Kernel and Service Storage decision](legacy:docs/decisions/20261120-control_kernel_and_service_storage.md).
 
 - The **Control Kernel** owns the common transactional facts that Core needs to govern and repair accepted work. It owns identity, current grants and revocation, admission, attempts, input obligations, and their deciding evidence.
 - **Core Services** own required product contracts with independent state. When a service loses its state, Core reports affected routes as degraded and holds their effects. Unaffected kernel operations stay available.
@@ -118,9 +118,9 @@ Core may use lightweight internal roles for coordination. These roles remain ins
 
 | Role | Stable responsibility | Prohibited ownership |
 | --- | --- | --- |
-| Core Assistant | Personal Assistant for private replies, clarification, state-query, triage and a bounded management entry using current user authority. The [shared conversation decision](../decisions/20261015-shared_conversation_and_single_agent_threads.md) names a shared-Chat agent as a Workspace role without personal context or administration Tools. | Independent privileged identity, non-trivial worker execution or long-running workflow progression. |
+| Core Assistant | Personal Assistant for private replies, clarification, state-query, triage and a bounded management entry using current user authority. The [shared conversation decision](legacy:docs/decisions/20261015-shared_conversation_and_single_agent_threads.md) names a shared-Chat agent as a Workspace role without personal context or administration Tools. | Independent privileged identity, non-trivial worker execution or long-running workflow progression. |
 | Workflow Coordinator | Bounded structured decisions for workflow routing, worker selection, and semantic worker-context composition. | Durable mode state, workflow side effects, Goal planning or stopping, context materialization or delivery, heavy execution, or direct Knowledge Store ownership. |
-| Coordinator | Proposes Plans for one Goal. Admits ordinary Tasks within the exact approved Plan. [Work Model](work-model.md) owns Goal Mode composition ([decision](../decisions/20261002-goal_redesign_rulings.md)). | Unapproved material commitments, independent execution authority, or final acceptance of Goal completion. |
+| Coordinator | Proposes Plans for one Goal. Admits ordinary Tasks within the exact approved Plan. [Work Model](work-model.md) owns Goal Mode composition ([decision](legacy:docs/decisions/20261002-goal_redesign_rulings.md)). | Unapproved material commitments, independent execution authority, or final acceptance of Goal completion. |
 | Knowledge Manager | Agent role for source-cited answers and authorized writing, integration and organization of Memory and Knowledge. Maintains the bounded notebook overview for working agents. | Overall workflow progression or final worker-context authority. |
 | Task Evaluator | Reserved direction for governed evaluation of outcomes, verification, and improvement proposals. | Current worker execution or an unpromoted concrete evaluation architecture. |
 
@@ -128,7 +128,7 @@ Each model-using internal role has its own work records and usage accounting thr
 
 Internal roles may produce decisions or proposals only through normal Core services and records. They must not create private workflow, knowledge, evaluation, or product-state authorities.
 
-NanoCore MUST own one interception mechanism at its mediation boundaries, with Policy-bound observe, advise, gate and transform participants. A participant may be an agent, deterministic engine, model, external service or human; its output cannot create authority. Existing effect owners and the final Policy Kernel check remain decisive. The [BWM support decision](../decisions/20261018-bwm_support_and_information_consolidation.md) records the design.
+NanoCore MUST own one interception mechanism at its mediation boundaries, with Policy-bound observe, advise, gate and transform participants. A participant may be an agent, deterministic engine, model, external service or human; its output cannot create authority. Existing effect owners and the final Policy Kernel check remain decisive. The [BWM support decision](legacy:docs/decisions/20261018-bwm_support_and_information_consolidation.md) records the design.
 
 Product target selection and runtime placement are independent. A product surface may select an internal role, Agent supply and profile, logical model preference, and Thread or explicit new-work action. Core alone resolves that intent to Core-local execution or worker placement; product surfaces do not select Provider routes, AgentSessions, Harnesses, Sandboxes, RuntimeTargets, or native processes.
 

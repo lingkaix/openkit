@@ -14,7 +14,7 @@ import {
 /**
  * S-2b-1 Unit 2 red: NanoHost transport token class helpers.
  *
- * Contract: `docs/specs/20260802-nanohost_runtime_and_transport.md` requires a
+ * Contract: `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md` requires a
  * dedicated `nanohost-transport` Token class that reuses `okt_` create/hash/verify
  * from `access-token.ts` and must not admit human remote-access scopes.
  *

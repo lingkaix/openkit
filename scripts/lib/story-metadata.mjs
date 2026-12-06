@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const requiredStringFields = ['id', 'title', 'persona', 'entrypoint', 'default_tool', 'contracts'];
 const requiredBooleanFields = ['requires_real_provider', 'requires_real_codex'];
@@ -10,27 +11,27 @@ const allowedMetadataFields = new Set([
   ...requiredNumberFields,
 ]);
 
-/**
- * Required story body sections owned by `docs/specs/20260529-l6_story_acceptance.md`.
- */
-export const REQUIRED_STORY_SECTIONS = Object.freeze([
-  'Intent',
-  'Starting World',
-  'Outcome Predicates',
-  'Perturbations',
-  'Integrity Invariants',
-  'Failure Triage Notes',
-]);
+const STORY_ACCEPTANCE_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../docs/core/story-acceptance.json'
+);
+const storyAcceptance = JSON.parse(readFileSync(STORY_ACCEPTANCE_PATH, 'utf8'));
 
-/**
- * Optional story body sections owned by `docs/specs/20260529-l6_story_acceptance.md`.
- */
-export const OPTIONAL_STORY_SECTIONS = Object.freeze([
-  'Setup',
-  'Required Opt-in Environment Variables',
-  'Evidence To Collect',
-  'Cleanup',
-]);
+if (
+  storyAcceptance.schemaVersion !== 1 ||
+  storyAcceptance.kind !== 'openkit-story-acceptance/v1' ||
+  typeof storyAcceptance.owner !== 'string' ||
+  !Array.isArray(storyAcceptance.requiredSections) ||
+  !Array.isArray(storyAcceptance.optionalSections)
+) {
+  throw new Error('docs/core/story-acceptance.json is not an owned story-acceptance contract.');
+}
+
+/** Required story body sections owned by `docs/core/story-acceptance.json`. */
+export const REQUIRED_STORY_SECTIONS = Object.freeze([...storyAcceptance.requiredSections]);
+
+/** Optional story body sections owned by `docs/core/story-acceptance.json`. */
+export const OPTIONAL_STORY_SECTIONS = Object.freeze([...storyAcceptance.optionalSections]);
 
 /**
  * @typedef {string | number | boolean} StoryMetadataValue
@@ -110,7 +111,7 @@ export function validateStoryMetadata(metadata, sourceName = 'story') {
 /**
  * Rejects fenced code blocks in a story body.
  *
- * Owned by `docs/specs/20260529-l6_story_acceptance.md` Admission: L6 is
+ * Owned by `docs/core/story-acceptance.json`. Admission: L6 is
  * agent-first by definition, so committed executable detail in story prose is
  * the actor's trajectory fed back through Setup. A story that appears to need
  * it has failed admission, and its proof belongs to an L3 or L4 test.
@@ -162,7 +163,7 @@ export function parseStoryContracts(metadata, sourceName = 'story') {
 /**
  * Validates the story body against the normative section list.
  *
- * The section list is owned by `docs/specs/20260529-l6_story_acceptance.md`:
+ * The section list is owned by `docs/core/story-acceptance.json`:
  * every required section must appear exactly once, optional sections may
  * appear once, and no other `##` section is allowed. Section-like lines
  * inside fenced code blocks are ignored.
@@ -227,6 +228,10 @@ export function validateStoryDocument(story, repoRoot, sourceName) {
   const realRepoRoot = realpathSync(repoRoot);
 
   for (const contractPath of parseStoryContracts(story.metadata, sourceName)) {
+    if (/^legacy:docs\/specs\/20\d{6}-[a-z0-9_]+\.md(?:#[^\s]+)?$/u.test(contractPath)) {
+      continue;
+    }
+
     const absolutePath = resolve(repoRoot, contractPath);
     const repositoryPath = relative(repoRoot, absolutePath).split(sep).join('/');
 
@@ -235,7 +240,7 @@ export function validateStoryDocument(story, repoRoot, sourceName) {
       repositoryPath.startsWith('../') ||
       isAbsolute(repositoryPath) ||
       contractPath !== repositoryPath ||
-      !/^docs\/(?:core|specs)\/(?:[^/]+\/)*[^/]+\.md$/u.test(contractPath)
+      !/^docs\/core\/(?:[^/]+\/)*[^/]+\.md$/u.test(contractPath)
     ) {
       throw new Error(
         `${sourceName} contract path must be a canonical repository-relative owning document: ${contractPath}`

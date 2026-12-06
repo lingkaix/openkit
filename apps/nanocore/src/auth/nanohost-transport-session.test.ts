@@ -12,7 +12,7 @@ import {
 
 /**
  * S-2b-3 Unit 1 reds: one authoritative NanoHost transport session and
- * predecessor fencing (`docs/specs/20260802-nanohost_runtime_and_transport.md`).
+ * predecessor fencing (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  *
  * Prefer fail-on-absence: the harness stub admits every generation as
  * authoritative and always allows work, so these predicates fail until the
