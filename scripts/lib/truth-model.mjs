@@ -12,18 +12,20 @@ import {
 } from './story-metadata.mjs';
 import { readContractTargets } from './truth-targets.mjs';
 
-const BIOME = resolve(dirname(fileURLToPath(import.meta.url)), '../../node_modules/.bin/biome');
+const IMPLEMENTATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const BIOME = resolve(IMPLEMENTATION_ROOT, 'node_modules/.bin/biome');
 
 /** Serializes the registry in the same byte format enforced by the repository formatter. */
 export function serializeTruthModel(model) {
   return execFileSync(BIOME, ['format', '--stdin-file-path=docs/core/truth-index.json'], {
     input: `${JSON.stringify(model, null, 2)}\n`,
     encoding: 'utf8',
+    cwd: IMPLEMENTATION_ROOT,
   });
 }
 
 const ROW_HEADER = /^\| ID \| Rule \| Enforced-by \| Traces to \|$/u;
-const RULE_ID = /^[A-Z]{1,3}(?:-[A-Z]+)?-\d+[a-f]?$/u;
+const RULE_ID = /^[A-Z]{1,3}(?:-[A-Z]+)?-[A-Z]?\d+[a-f]?$/u;
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.turbo', 'temp', 'target']);
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs']);
 
@@ -141,6 +143,17 @@ function scanTestTags(root, edges) {
 
 function checkEnforcers(root, cell, source, diagnostics) {
   const packageJson = JSON.parse(read(root, 'package.json'));
+  for (const segment of cell.split('+').map((part) => part.trim())) {
+    const ci = /^CI\s*(?:\((.*)\))?$/u.exec(segment.replace(/`/g, ''));
+    if (!ci) continue;
+    const workflow = ci[1]?.match(/\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml/u)?.[0];
+    if (workflow && !existsSync(join(root, workflow))) {
+      diagnostics.push({
+        class: 'enforcer',
+        message: `${source}: missing CI workflow ${workflow}`,
+      });
+    }
+  }
   for (const match of cell.matchAll(/check:([^+]+)/gu)) {
     let value = match[1].trim().replace(/`/g, '');
     value = value.split(/\s+\(/u)[0].trim();
@@ -175,6 +188,7 @@ export function collectTruthModel(repoRoot) {
   const edges = [];
   const gaps = [];
   const storyTraces = new Map();
+  const storyIds = new Map();
 
   for (const target of doctrineTargets(repoRoot)) addTarget(targets, target, diagnostics);
   for (const target of readContractTargets(repoRoot))
@@ -186,8 +200,22 @@ export function collectTruthModel(repoRoot) {
       validateStoryDocument(story, repoRoot, file);
       const envelope = deriveStoryEnvelope(story.metadata);
       const anchors = parseStoryAnchors(story.metadata, file);
+      if (targets.has(envelope.id)) {
+        diagnostics.push({
+          class: 'duplicate',
+          message: `${file}: story ID ${envelope.id} collides with target at ${targets.get(envelope.id).source}`,
+        });
+      }
+      if (storyIds.has(envelope.id)) {
+        diagnostics.push({
+          class: 'duplicate',
+          message: `${file}: duplicate story ID ${envelope.id} already used by ${storyIds.get(envelope.id)}`,
+        });
+      } else {
+        storyIds.set(envelope.id, file);
+      }
       units.push({ envelope, anchors, source: file });
-      storyTraces.set(envelope.id, envelope.traces);
+      if (!storyTraces.has(envelope.id)) storyTraces.set(envelope.id, envelope.traces);
       for (const entry of anchors) {
         if (!isAnchorId(entry))
           gaps.push({
@@ -205,6 +233,7 @@ export function collectTruthModel(repoRoot) {
     }
   }
 
+  const ruleOrphans = [];
   const ruleFiles = [
     ...walk(repoRoot, '').filter((file) => file.endsWith('AGENTS.md')),
     ...walk(repoRoot, 'docs/roles').filter((file) => file.endsWith('.md')),
@@ -220,10 +249,12 @@ export function collectTruthModel(repoRoot) {
         diagnostics
       );
       checkEnforcers(repoRoot, enforcedBy, source, diagnostics);
-      for (const trace of traces
+      const traceTokens = traces
         .split(',')
         .map((token) => token.trim())
-        .filter(Boolean)) {
+        .filter(Boolean);
+      if (traceTokens.length === 0) ruleOrphans.push({ kind: 'rule-without-trace', id, source });
+      for (const trace of traceTokens) {
         edges.push({ kind: 'rule-trace', from: id, to: trace, source });
       }
     }
@@ -249,11 +280,13 @@ export function collectTruthModel(repoRoot) {
   }
 
   const orphanStories = units.filter((unit) => unit.envelope.traces.length === 0);
-  const orphans = orphanStories.map((unit) => ({
-    kind: 'story-without-anchor',
-    id: unit.envelope.id,
-    source: unit.source,
-  }));
+  const orphans = ruleOrphans.concat(
+    orphanStories.map((unit) => ({
+      kind: 'story-without-anchor',
+      id: unit.envelope.id,
+      source: unit.source,
+    }))
+  );
   const principleIds = [...targets.values()]
     .filter((target) => target.kind === 'principle')
     .map((target) => target.id);
@@ -263,6 +296,22 @@ export function collectTruthModel(repoRoot) {
   }
 
   for (const unit of units) {
+    for (const id of unit.envelope.premises) {
+      if (!targets.has(id))
+        diagnostics.push({
+          class: 'dangling',
+          message: `${unit.source}: dangling story premise ${id}`,
+        });
+    }
+    for (const enforcer of unit.envelope.enforced_by) {
+      checkEnforcers(repoRoot, enforcer, unit.source, diagnostics);
+      if (!/\b(?:judgment|to-build:|check:)/u.test(enforcer)) {
+        diagnostics.push({
+          class: 'enforcer',
+          message: `${unit.source}: unresolved story enforcer ${enforcer}`,
+        });
+      }
+    }
     for (const id of unit.envelope.traces) {
       if (!targets.has(id))
         diagnostics.push({

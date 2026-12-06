@@ -26,7 +26,7 @@ function story(anchors = ['C-W9']) {
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'truth-framework-'));
-  write(root, 'package.json', '{"scripts":{}}');
+  write(root, 'package.json', '{"scripts":{"check:repo":"true"}}');
   write(root, 'AGENTS.md', '# Rules\n');
   mkdirSync(join(root, 'docs/roles'), { recursive: true });
   write(root, 'docs/product-vision.md', '# Product Vision\n\n## 1. Purpose\n');
@@ -135,6 +135,89 @@ test('zero timeout is valid and fractional timeout is rejected by the public sch
   const rejected = run('validate-story-schema.mjs', ['--root', root]);
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /timeout_seconds/u);
+});
+
+test('T1 checker reports duplicate Story IDs and Story collisions with target IDs', () => {
+  const root = fixture();
+  write(root, 'tests/stories/duplicate.story.md', story());
+  write(root, 'tests/stories/collision.story.md', story().replace('id: fixture-story', 'id: C-W9'));
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const result = run('check-truth-envelope.mjs', ['--root', root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /duplicate story ID fixture-story/u);
+  assert.match(result.stdout, /story ID C-W9 collides with target/u);
+});
+
+test('T2 checker reports dangling Story premises and missing explicit Story enforcers', () => {
+  const root = fixture();
+  const path = join(root, 'tests/stories/fixture-story.story.md');
+  writeFileSync(
+    path,
+    readFileSync(path, 'utf8')
+      .replace(
+        'enforced_by: []',
+        'enforced_by: ["check:scripts/does-not-exist.mjs + check:pnpm missing-command"]'
+      )
+      .replace('premises: []', 'premises: [C-NOPE]')
+  );
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const result = run('check-truth-envelope.mjs', ['--root', root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /dangling story premise C-NOPE/u);
+  assert.match(result.stdout, /missing check path scripts\/does-not-exist\.mjs/u);
+  assert.match(result.stdout, /missing package command missing-command/u);
+});
+
+test('T3 checker resolves a named CI workflow path without inferring job coverage', () => {
+  const root = fixture();
+  write(
+    root,
+    'AGENTS.md',
+    '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| V-7 | repository gate | check:pnpm check:repo + CI (`.github/workflows/missing.yml`) | RT-1 |\n'
+  );
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const result = run('check-truth-envelope.mjs', ['--root', root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /missing CI workflow \.github\/workflows\/missing\.yml/u);
+  assert.doesNotMatch(result.stdout, /missing package command check:repo/u);
+});
+
+test('T4 registry includes WEB-D local rule rows and their count matches the table', () => {
+  const root = fixture();
+  write(
+    root,
+    'apps/web/AGENTS.md',
+    '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| WEB-D1 | design surface | judgment | RT-1 |\n| WEB-D2 | human frame | judgment | RT-1 |\n| WEB-D3 | fidelity approval | judgment | RT-1 |\n'
+  );
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const index = JSON.parse(readFileSync(join(root, 'docs/core/truth-index.json'), 'utf8'));
+  assert.deepEqual(
+    index.targets.filter((target) => target.kind === 'rule').map((target) => target.id),
+    ['WEB-D1', 'WEB-D2', 'WEB-D3']
+  );
+});
+
+test('T5 checker reports a rule row with empty traces as an orphan distinct from dangling', () => {
+  const root = fixture();
+  write(
+    root,
+    'AGENTS.md',
+    '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| R-2 | orphan rule | judgment |  |\n'
+  );
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const result = run('check-truth-envelope.mjs', ['--root', root]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /rule-without-trace R-2/u);
+  assert.doesNotMatch(result.stdout, /dangling rule-trace target/u);
+});
+
+test('T6 generated-file check uses the implementation repository cwd from any caller cwd', () => {
+  const result = spawnSync(
+    process.execPath,
+    [join(repoRoot, 'scripts/generate-truth-index.mjs'), '--check'],
+    { cwd: tmpdir(), encoding: 'utf8' }
+  );
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('Omni public plan pins the exact commit, version, and validate-help evidence command', () => {

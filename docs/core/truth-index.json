@@ -2940,6 +2940,30 @@
       "projection": true
     },
     {
+      "id": "WEB-D1",
+      "kind": "rule",
+      "source": "apps/web/AGENTS.md:18",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13, D-P14"
+    },
+    {
+      "id": "WEB-D2",
+      "kind": "rule",
+      "source": "apps/web/AGENTS.md:19",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P6, D-P14"
+    },
+    {
+      "id": "WEB-D3",
+      "kind": "rule",
+      "source": "apps/web/AGENTS.md:20",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13, D-P14"
+    },
+    {
       "id": "WR-1",
       "kind": "rule",
       "source": "docs/roles/writer.md:20",
@@ -4884,6 +4908,42 @@
       "from": "W-9",
       "to": "D-P9",
       "source": "AGENTS.md:83"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D1",
+      "to": "D-P13",
+      "source": "apps/web/AGENTS.md:18"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D1",
+      "to": "D-P14",
+      "source": "apps/web/AGENTS.md:18"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D2",
+      "to": "D-P14",
+      "source": "apps/web/AGENTS.md:19"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D2",
+      "to": "D-P6",
+      "source": "apps/web/AGENTS.md:19"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D3",
+      "to": "D-P13",
+      "source": "apps/web/AGENTS.md:20"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "WEB-D3",
+      "to": "D-P14",
+      "source": "apps/web/AGENTS.md:20"
     },
     {
       "kind": "rule-trace",
