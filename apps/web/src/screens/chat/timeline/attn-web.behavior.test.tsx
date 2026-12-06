@@ -266,7 +266,7 @@ describe('attention origin toasts', () => {
       items = [
         attentionRow({
           id: 'handoff:quiet',
-          kind: 'budget',
+          kind: 'agent_readiness',
           title: 'Handed off the task',
           summary: 'Another worker continues this task.',
           severity: 'info',

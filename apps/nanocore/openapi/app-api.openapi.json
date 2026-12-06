@@ -77204,13 +77204,10 @@
                         "artifact_review",
                         "workspace_review",
                         "blocked_turn",
-                        "review_cap",
-                        "budget",
                         "checkpoint_recovery",
                         "pending_input",
                         "agent_readiness",
-                        "knowledge_review",
-                        "external_side_effect"
+                        "knowledge_review"
                       ]
                     },
                     "workspaceId": {
@@ -77963,15 +77960,11 @@
                               "answer_question",
                               "withdraw_request",
                               "open_thread",
-                              "open_turn",
                               "open_artifact",
-                              "run_follow_up",
                               "accept_review",
-                              "request_refinement",
                               "retry_work",
                               "mark_blocked",
                               "abort",
-                              "resume_from_checkpoint",
                               "retry_from_checkpoint",
                               "refresh_agent_readiness",
                               "switch_agent",
@@ -130752,13 +130745,10 @@
                     "artifact_review",
                     "workspace_review",
                     "blocked_turn",
-                    "review_cap",
-                    "budget",
                     "checkpoint_recovery",
                     "pending_input",
                     "agent_readiness",
-                    "knowledge_review",
-                    "external_side_effect"
+                    "knowledge_review"
                   ]
                 },
                 "workspaceId": {
@@ -131511,15 +131501,11 @@
                           "answer_question",
                           "withdraw_request",
                           "open_thread",
-                          "open_turn",
                           "open_artifact",
-                          "run_follow_up",
                           "accept_review",
-                          "request_refinement",
                           "retry_work",
                           "mark_blocked",
                           "abort",
-                          "resume_from_checkpoint",
                           "retry_from_checkpoint",
                           "refresh_agent_readiness",
                           "switch_agent",
@@ -184594,5 +184580,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:792fd3b1056c7a7555870aba69e079c9d742c41f28e62e1fa6a3228326fa7ed3"
+  "x-openkit-source-digest": "sha256:6e443ec4a1692f774852692056eced116d60a058922ada789f7a7a735803b6cf"
 }

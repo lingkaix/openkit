@@ -13,7 +13,6 @@ const DECISION_KINDS = new Set([
   'artifact_review',
   'knowledge_review',
   'workspace_review',
-  'external_side_effect',
   'pending_input',
 ]);
 
@@ -22,7 +21,6 @@ const RESPOND_ACTIONS = new Set([
   'deny_approval',
   'answer_question',
   'accept_review',
-  'request_refinement',
   'accept_knowledge',
   'reject_knowledge',
   'withdraw_request',
