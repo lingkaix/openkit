@@ -1702,7 +1702,7 @@
           "id": "S5-EPOCH-G1",
           "from": "Later readiness generation closing within the same physical Epoch",
           "to": "Later readiness generation closed using the exact original Vault fence",
-          "guard": "Unique settled applied Core fence in the exact physical Epoch, strictly older than the staged connection. Verify the scope history and all current holders in one Core decision. Every survivor is already fenced and covered; reject unsettled writers and overlapping reservations. Replay closes Native readiness only. It creates no Core fence record and authorizes no writer, command, or subsequent readiness.",
+          "guard": "Unique settled applied Core fence in the exact physical Epoch, strictly older than the staged connection. Verify the scope history and all current holders in one Core decision. Every survivor is already fenced and covered; reject unsettled writers and overlapping reservations. Replay closes Native readiness only. It creates no Core fence record and authorizes no writer, command, or subsequent readiness. FIXR1-1: The shared reader joins the older Core receipt to its settled Native close of the required generation or later. S5-CLOSE-ACK retains the exact close and unchanged receipt identity atomically with the Native CAS; the last Native reference settlement removes it. Exact cover replay uses its immutable cover. The next cleanup decision keeps its independent original Stop and scope guards.",
           "owner": "Core Compute Manager",
           "path": "storage/nanohost-epoch-invalidation-native.ts",
           "symbol": "settleNanoHostEpochInvalidation",

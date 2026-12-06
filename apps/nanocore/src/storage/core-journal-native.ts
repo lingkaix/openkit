@@ -5834,7 +5834,8 @@ export function readOriginalWorkerRetirementPin(
 export function readWorkerRetirementCoverRequest(
   coreDb: CoreDb,
   attemptId: string,
-  expectedRevision: number
+  expectedRevision: number,
+  native?: NativeDb['sqlite']
 ) {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
   if (attempt.phase === 'open' || !attempt.fenceRef) return null;
@@ -5849,18 +5850,8 @@ export function readWorkerRetirementCoverRequest(
         if (
           !census ||
           census.create.requestId !== original.proof.createRequestId ||
-          (original.proof.stop.proofKind === 'exact'
-            ? commandInputHash(original.proof.stop) !== original.proof.fenceRef
-            : !readAppliedNanoHostPhysicalEpochFence(
-                coreDb,
-                {
-                  deploymentId: original.proof.observer.deploymentId,
-                  runtimeTargetId: original.proof.observer.targetId,
-                  physicalEpoch: original.proof.stop.originPhysicalEpoch,
-                  minimumGeneration: census.create.connectionGeneration,
-                },
-                original.proof.fenceRef
-              ))
+          (original.proof.stop.proofKind === 'exact' &&
+            commandInputHash(original.proof.stop) !== original.proof.fenceRef)
         )
           return null;
         // Terminal publication and release are independent Core/Workspace obligations, not send grants.
@@ -5882,7 +5873,7 @@ export function readWorkerRetirementCoverRequest(
           )
         )
           return null;
-        return {
+        const request = {
           retirementRef: original.retirementRef,
           proof: original.proof,
           expectedRevision,
@@ -5896,6 +5887,25 @@ export function readWorkerRetirementCoverRequest(
             }))
           ),
         } satisfies WorkerRetirementCoverRequest;
+        // A settled cover is the immutable replay authority after its original close
+        // acknowledgement is reaped. Only a first cover still needs the Epoch join.
+        if (
+          original.proof.stop.proofKind === 'epoch-fenced' &&
+          !(native && readWorkerRetirementCoverage({ sqlite: native }, request)) &&
+          !readAppliedNanoHostPhysicalEpochFence(
+            coreDb,
+            {
+              deploymentId: original.proof.observer.deploymentId,
+              runtimeTargetId: original.proof.observer.targetId,
+              physicalEpoch: original.proof.stop.originPhysicalEpoch,
+              minimumGeneration: census.create.connectionGeneration,
+            },
+            original.proof.fenceRef,
+            native
+          )
+        )
+          return null;
+        return request;
       })
       .deferred();
   } finally {
@@ -6328,7 +6338,8 @@ function sealStoppedSandboxIngress(
             physicalEpoch: placement.originalEpoch,
             minimumGeneration: input.observingGeneration,
           },
-          null
+          null,
+          owner.sqlite
         )
       : null;
   if (
@@ -6345,7 +6356,7 @@ function sealStoppedSandboxIngress(
       ? target.physicalEpoch === stop.originPhysicalEpoch
       : (target.physicalEpoch !== stop.observingPhysicalEpoch &&
           (!exactReplayFence ||
-            Number(exactReplayFence.intent.expectedGeneration) >= target.connectionGeneration)) ||
+            exactReplayFence.coveredGeneration >= target.connectionGeneration)) ||
         (recorded
           ? target.connectionGeneration < input.observingGeneration
           : target.connectionGeneration !== input.observingGeneration)) ||
@@ -6361,7 +6372,8 @@ function sealStoppedSandboxIngress(
             physicalEpoch: placement.originalEpoch,
             minimumGeneration: create.connectionGeneration,
           },
-          input.fenceRef
+          input.fenceRef,
+          owner.sqlite
         )
       : stop.proofKind !== 'exact' ||
         stop.observingPhysicalEpoch !== stop.originPhysicalEpoch ||
@@ -6429,7 +6441,12 @@ export function applyOriginalNanoHostRetirement(
   switch (input.kind) {
     case 'worker-retirement.cover': {
       const read = () =>
-        readWorkerRetirementCoverRequest(core, input.attemptId, input.expectedRevision);
+        readWorkerRetirementCoverRequest(
+          core,
+          input.attemptId,
+          input.expectedRevision,
+          owner.sqlite
+        );
       const request = read();
       if (!request || commandInputHash(request) !== input.requestDigest)
         throw new ControlProductPreconditionError();

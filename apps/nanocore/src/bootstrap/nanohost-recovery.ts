@@ -46,11 +46,11 @@ import {
   NanoHostCleanupFencePendingError,
 } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
 import {
   getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
+  type WorkerStorageInspector,
   type WriteNanoHostStorageTransition,
 } from '../runtime/worker-storage-bindings.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
@@ -111,7 +111,7 @@ type OrphanAudit = NonNullable<ReturnType<typeof inspectCoreNanoHostOrphanAudit>
 
 /** Application-owned ports to the configured transport and admitted Core and Native writers. */
 export interface BootNanoHostCleanupOwners {
-  readonly inspectDetachedStorage?: WorkerEnvironmentRuntimeEffects['inspectStorage'];
+  readonly inspectDetachedStorage?: WorkerStorageInspector;
   readonly isTurnExecutionActive: (turnId: string) => boolean;
   readonly cleanupClaimedBackendSession: (
     identity: WorkerGovernanceBackendSessionIdentity,
@@ -951,7 +951,7 @@ export function bindBootNanoHostAttemptRecovery(
               physicalEpoch: original.create.originPhysicalEpoch,
               connectionGeneration: original.create.connectionGeneration,
             };
-            const receipt = readAppliedNanoHostPhysicalEpochFence(
+            const fence = readAppliedNanoHostPhysicalEpochFence(
               coreDb,
               {
                 deploymentId: predecessor.deploymentId,
@@ -959,7 +959,8 @@ export function bindBootNanoHostAttemptRecovery(
                 physicalEpoch: predecessor.physicalEpoch,
                 minimumGeneration: predecessor.connectionGeneration,
               },
-              committedFence
+              committedFence,
+              sqlite
             );
             const placement = original.anchor.originalPlacement;
             const binding = getWorkerStorageBinding(
@@ -967,8 +968,8 @@ export function bindBootNanoHostAttemptRecovery(
               { storageRef: original.create.storageRef }
             );
             if (
-              !receipt ||
-              Number(receipt.intent.expectedGeneration) >= target.connectionGeneration ||
+              !fence ||
+              fence.coveredGeneration >= target.connectionGeneration ||
               !placement ||
               placement.attachment.kind !== 'attached' ||
               !binding?.currentWorkSlotRef ||
@@ -1015,7 +1016,7 @@ export function bindBootNanoHostAttemptRecovery(
               return null;
             return {
               predecessor,
-              receipt,
+              receipt: fence.receipt,
               claim,
               createRequestId: original.create.requestId,
               placementDigest: commandInputHash(placement),

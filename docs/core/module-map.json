@@ -691,6 +691,7 @@
       "name": "TransportAndVaultOwner",
       "ownedObjects": [
         "nanohost_runtime_targets",
+        "nanohost_covered_close_acks",
         "nanohost_integration_identities",
         "nanohost_transport_tokens",
         "Host filesystem credential slots",

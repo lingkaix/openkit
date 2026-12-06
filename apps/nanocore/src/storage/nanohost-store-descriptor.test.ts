@@ -61,8 +61,21 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        // U2's participant claim and the S5-M6-REP original/member cover are distinct tables.
-        expect(tables).toHaveLength(16);
+        // U2 claims, S5 covers and the S5 covered-close acknowledgement are distinct tables.
+        expect(tables).toHaveLength(17);
+        const ackColumns = reader.pragma('table_info(nanohost_covered_close_acks)') as Array<{
+          name: string;
+          pk: number;
+        }>;
+        expect(ackColumns.map(({ name, pk }) => [name, pk])).toEqual([
+          ['deployment_id', 1],
+          ['runtime_target_id', 2],
+          ['physical_epoch', 3],
+          ['closed_generation', 4],
+          ['schema_version', 0],
+          ['fence_request_id', 0],
+          ['fence_receipt_digest', 0],
+        ]);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -77,6 +90,7 @@ describe('NanoHost extension baseline', () => {
         expect(references).toEqual([
           'agent_session_runtime_bindings → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
+          'nanohost_covered_close_acks → nanohost_runtime_targets CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',

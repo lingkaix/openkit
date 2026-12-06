@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
-import { z } from 'zod';
+import type { z } from 'zod';
 import {
   mutateNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -10,11 +10,21 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import {
+  type CoveredCloseAck,
   coversLaterNanoHostReadinessClose,
+  type EpochTargetRow,
+  epochIntent,
   epochPlacementOfIntent,
+  epochReceipt,
+  matchesEpochIntent,
   matchesNanoHostEpochReceipt,
   type NanoHostCoveredReadinessClose,
   type NanoHostEpochPlacement,
+  readEpochFence,
+  readRetainedTargetState,
+  readTarget,
+  type retainedTargetState,
+  targetSelection,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
 import {
@@ -26,114 +36,17 @@ import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
-  ControlRuntimeTargetResultSchema,
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
-import { type StorageResult, storageRequestId } from './storage-owner.js';
+import type { StorageResult } from './storage-owner.js';
 
 export type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-
-const epochIntent = z.object({
-  deploymentId: epochPlacement.shape.deploymentId,
-  sourceOwner: z.literal('nanohost'),
-  verb: z.literal('fence-vault-epoch'),
-  occurrenceKey: z.string().min(1),
-  requestId: z.string().min(1),
-  expectedGeneration: epochPlacement.shape.generation,
-  inputDigest: z.string().min(1),
-  target: epochPlacement.omit({ deploymentId: true, generation: true }).extend({
-    holderReceiptIds: z.array(z.string().min(1)),
-  }),
-});
-
-const epochReceipt = z.intersection(
-  z.object({ intent: epochIntent, receiptDigest: z.string().min(1) }),
-  z.discriminatedUnion('disposition', [
-    z.object({
-      disposition: z.literal('applied'),
-      result: z.object({ fencedHolderReceiptIds: z.array(z.string().min(1)) }),
-    }),
-    z.object({ disposition: z.literal('refused'), reason: z.string().min(1) }),
-  ])
-);
-
-const retainedTargetState = z.object({
-  schemaVersion: z.literal(1),
-  placement: epochPlacement.nullable(),
-  intent: epochIntent.nullable(),
-  receipt: epochReceipt.nullable(),
-  lastTransition: z
-    .object({
-      occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
-      originalDigest: z.string().regex(/^[a-f0-9]{64}$/),
-      result: ControlRuntimeTargetResultSchema.unwrap(),
-    })
-    .optional(),
-});
 
 const recoveryRequired = {
   state: 'unavailable',
   owner: 'nanohost',
   reason: 'recovery-required',
 } as const;
-
-function matchesEpochIntent(placement: NanoHostEpochPlacement, intent: NanoHostEpochInvalidation) {
-  const occurrence = vaultEpochFenceOccurrence(placement);
-  return (
-    isDeepStrictEqual(placement, epochPlacementOfIntent(intent)) &&
-    intent.occurrenceKey === occurrence.occurrenceKey &&
-    intent.requestId === storageRequestId(occurrence) &&
-    intent.inputDigest === sha256CanonicalJson(intent.target) &&
-    new Set(intent.target.holderReceiptIds).size === intent.target.holderReceiptIds.length
-  );
-}
-
-function readRetainedTargetState(raw: string | null | undefined) {
-  if (raw === null || raw === undefined) return null;
-  const state = retainedTargetState.parse(JSON.parse(raw));
-  const original = state.intent ? epochPlacementOfIntent(state.intent) : null;
-  if (
-    (state.intent &&
-      (!original ||
-        !state.placement ||
-        !matchesEpochIntent(original, state.intent) ||
-        (!isDeepStrictEqual(state.placement, original) &&
-          !(
-            coversLaterNanoHostReadinessClose(original, state.placement) &&
-            state.receipt?.disposition === 'applied'
-          )))) ||
-    (state.receipt && (!state.intent || !matchesNanoHostEpochReceipt(state.intent, state.receipt)))
-  )
-    throw new RuntimeTargetRefusal('Retained NanoHost epoch fence conflicts.');
-  return state;
-}
-
-function readEpochFence(raw: string | null | undefined) {
-  const state = readRetainedTargetState(raw);
-  return state?.placement ? { ...state, placement: state.placement } : null;
-}
-
-const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
-  deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
-  connection_generation AS generation, ready, fresh_empty AS freshEmpty,
-  vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
-
-type EpochTargetRow = {
-  readonly targetId: string;
-  readonly identityId: string;
-  readonly deploymentId: string;
-  readonly physicalEpoch: string | null;
-  readonly generation: number;
-  readonly ready: 0 | 1;
-  readonly freshEmpty: 0 | 1;
-  readonly epochFence: string | null;
-};
-
-function readTarget(sqlite: Database.Database, targetId: string) {
-  return sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
-    | EpochTargetRow
-    | undefined;
-}
 
 function readTransitionTarget(sqlite: Database.Database, input: ControlRuntimeTargetInput) {
   if (input.kind !== 'restart') return readTarget(sqlite, input.targetId);
@@ -454,6 +367,67 @@ export function readNanoHostEpochInvalidation(
     : null;
 }
 
+/** Retains only the exact Native close and original Core receipt identity. */
+function checkCoveredCloseAck(
+  sqlite: Database.Database,
+  placement: NanoHostEpochPlacement,
+  receipt: NanoHostEpochReceipt,
+  write: boolean
+): void {
+  const key = [
+    placement.deploymentId,
+    placement.runtimeTargetId,
+    placement.physicalEpoch,
+    Number(placement.generation),
+  ];
+  const value: CoveredCloseAck = {
+    schemaVersion: 1,
+    fenceRequestId: receipt.intent.requestId,
+    fenceReceiptDigest: receipt.receiptDigest,
+  };
+  const existing = sqlite
+    .prepare(`SELECT schema_version AS schemaVersion,
+    fence_request_id AS fenceRequestId, fence_receipt_digest AS fenceReceiptDigest
+    FROM nanohost_covered_close_acks
+    WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=? AND closed_generation=?`)
+    .get(...key);
+  if (existing) {
+    if (!isDeepStrictEqual(existing, value))
+      throw new RuntimeTargetRefusal('Retained NanoHost covered close acknowledgement conflicts.');
+  } else if (write) {
+    sqlite
+      .prepare(`INSERT INTO nanohost_covered_close_acks
+      (deployment_id, runtime_target_id, physical_epoch, closed_generation, schema_version, fence_request_id, fence_receipt_digest)
+      VALUES (?, ?, ?, ?, 1, ?, ?)`)
+      .run(...key, value.fenceRequestId, value.fenceReceiptDigest);
+  }
+}
+
+/** Reaps only closes with no remaining original dependency, inside the settling owner write. */
+export function pruneNanoHostCoveredCloseAcks(sqlite: Database.Database): void {
+  assertControlProductWriter(sqlite);
+  // An unresolved anchor can cite any closing generation of its own Epoch. A resident
+  // may also need the close after its creator Turn ended. Neither fact grants an exit.
+  sqlite
+    .prepare(`DELETE FROM nanohost_covered_close_acks AS ack
+    WHERE NOT EXISTS (
+      SELECT 1 FROM sandbox_runtime_records AS resident
+      WHERE resident.runtime_target_id=ack.runtime_target_id AND resident.origin_physical_epoch=ack.physical_epoch
+    ) AND NOT EXISTS (
+      SELECT 1 FROM worker_backend_sessions AS original
+      WHERE original.runtime_target_id=ack.runtime_target_id AND original.deployment_id=ack.deployment_id
+        AND original.origin_physical_epoch=ack.physical_epoch
+        AND (original.state NOT IN ('physical-cleaned','cleaned') OR original.physical_cleaned_at IS NULL
+          OR EXISTS (SELECT 1 FROM sandbox_participants AS member
+            WHERE member.state IN ('claimed','closing') AND
+              (member.attempt_id=original.attempt_id OR member.original_placement_ref='worker_backend_sessions:' || original.attempt_id))
+          OR EXISTS (SELECT 1 FROM worker_storage_bindings AS attachment
+            WHERE attachment.runtime_target_id=ack.runtime_target_id AND attachment.deployment_id=ack.deployment_id
+              AND attachment.current_sandbox_binding_ref=original.sandbox_binding_ref))
+    )`)
+    .run();
+}
+
 /** Reads by the exact closed placement, not the historical receipt's generation. */
 export function readClosedNanoHostEpochCoverage(
   sqlite: Database.Database,
@@ -506,10 +480,12 @@ export function settleNanoHostEpochInvalidation(
         throw new RuntimeTargetRefusal(
           'NanoHost covered close conflicts with its original receipt.'
         );
+      checkCoveredCloseAck(sqlite, placement, receipt, false);
       return;
     }
     assertRetiringTarget(target, placement);
     replaceTargetState(sqlite, target, { ...fence, intent: receipt.intent, receipt });
+    checkCoveredCloseAck(sqlite, placement, receipt, true);
     return;
   }
   if (

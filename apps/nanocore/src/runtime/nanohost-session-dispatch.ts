@@ -2562,23 +2562,24 @@ function requireStopObservation(
 ): void {
   const { original, observer } = observation;
   requireCurrentReadiness(readiness);
+  const fence = readAppliedNanoHostPhysicalEpochFence(
+    readiness.runtimeTarget.coreDb,
+    {
+      deploymentId: original.deploymentId,
+      runtimeTargetId: original.targetId,
+      physicalEpoch: original.physicalEpoch,
+      minimumGeneration: original.connectionGeneration,
+    },
+    null
+  );
   if (
     !matchesCleanupTarget(observer, readiness) ||
     original.targetId !== observer.targetId ||
     original.identityId !== observer.identityId ||
     original.deploymentId !== observer.deploymentId ||
     original.physicalEpoch === observer.physicalEpoch ||
-    original.connectionGeneration >= observer.connectionGeneration ||
-    !readAppliedNanoHostPhysicalEpochFence(
-      readiness.runtimeTarget.coreDb,
-      {
-        deploymentId: original.deploymentId,
-        runtimeTargetId: original.targetId,
-        physicalEpoch: original.physicalEpoch,
-        minimumGeneration: original.connectionGeneration,
-      },
-      null
-    )
+    !fence ||
+    fence.coveredGeneration >= observer.connectionGeneration
   )
     throw effectTransportError(409, 'NanoHost stop observation lacks the original applied fence.');
 }

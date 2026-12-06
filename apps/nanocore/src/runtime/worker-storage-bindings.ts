@@ -28,6 +28,8 @@ type WorkerStorageAttachmentCommand = Extract<
 >;
 
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
+export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
+
 export type WriteNanoHostStorageAttachment = (
   command: WorkerStorageAttachmentCommand,
   authority: {

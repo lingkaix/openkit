@@ -66,7 +66,11 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, resolveDataRootPath, userDbPath, workspaceDbPath } from './fs-layout.js';
-import { vaultEpochFenceOccurrence } from './nanohost-epoch-invalidation.js';
+import {
+  readNanoHostAppliedRetirementGeneration,
+  vaultEpochFenceOccurrence,
+} from './nanohost-epoch-invalidation.js';
+import { readNanoHostObservation } from './nanohost-observation-reader.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import type { StorageReceiptLookup } from './storage-owner.js';
@@ -316,34 +320,43 @@ export function readAppliedNanoHostPhysicalEpochFence(
     physicalEpoch: string;
     minimumGeneration: number;
   },
-  fenceRef: string | null
-): NanoHostEpochReceipt | null {
-  const rows = db.sqlite
-    .prepare(`
-    SELECT request_key AS requestId FROM idempotency_requests
-    WHERE command_name='fence-vault-epoch' AND response_id=?
-      AND json_extract(response_json,'$.intent.deploymentId')=?
-      AND json_extract(response_json,'$.intent.target.physicalEpoch')=?
-      AND json_extract(response_json,'$.disposition')='applied'
-    ORDER BY CAST(json_extract(response_json,'$.intent.expectedGeneration') AS INTEGER), request_key
-  `)
-    .all(placement.runtimeTargetId, placement.deploymentId, placement.physicalEpoch) as {
-    requestId: string;
-  }[];
-  for (const { requestId } of rows) {
-    const record = readNanoHostEpochFenceRecord(db, requestId);
-    if (record.state !== 'settled') return null;
-    const { receipt } = record;
-    if (
-      receipt.intent.deploymentId === placement.deploymentId &&
-      receipt.intent.target.runtimeTargetId === placement.runtimeTargetId &&
-      receipt.intent.target.physicalEpoch === placement.physicalEpoch &&
-      Number(receipt.intent.expectedGeneration) >= placement.minimumGeneration &&
-      (fenceRef === null || receipt.receiptDigest === fenceRef)
-    )
-      return receipt;
+  fenceRef: string | null,
+  native?: Database.Database
+): {
+  readonly receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>;
+  readonly coveredGeneration: number;
+} | null {
+  if (!Number.isSafeInteger(placement.minimumGeneration) || placement.minimumGeneration < 1)
+    return null;
+  try {
+    return db.sqlite
+      .transaction(() => {
+        const record = readNanoHostEpochRetirementHistory(db, placement);
+        if (record.state !== 'settled') return null;
+        const { receipt } = record;
+        if (
+          receipt.disposition !== 'applied' ||
+          (fenceRef !== null && receipt.receiptDigest !== fenceRef)
+        )
+          return null;
+        const receiptGeneration = Number(receipt.intent.expectedGeneration);
+        // Keep the logical coverage separate from the receipt's immutable coordinates.
+        // The admitted retirement must retain this exact receipt alongside its closed placement.
+        const read = (sqlite: Database.Database) =>
+          readNanoHostAppliedRetirementGeneration(sqlite, receipt);
+        const observed = native
+          ? { state: 'ready' as const, value: read(native) }
+          : readNanoHostObservation(db.dataRoot, read);
+        const coveredGeneration =
+          observed.state === 'ready' ? (observed.value ?? receiptGeneration) : receiptGeneration;
+        return coveredGeneration >= placement.minimumGeneration
+          ? { receipt, coveredGeneration }
+          : null;
+      })
+      .deferred();
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /** Finds the one physical-Epoch history, including unsettled or malformed overlaps. */

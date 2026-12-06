@@ -295,7 +295,11 @@ import {
   requireWorkerCredentialCheckValues,
   type WorkerCredentialCheckValues,
 } from './worker-credential-guard.js';
-import { parseNanoHostImageInspection } from './worker-environment-runtime-effects.js';
+import {
+  createWorkerEnvironmentRuntimeEffects,
+  parseNanoHostImageInspection,
+  type WorkerStorageInspector,
+} from './worker-environment-runtime-effects.js';
 import type {
   NanoHostContextPackageImport,
   WorkerGovernanceAgentSessionContinuityDisposition,
@@ -578,6 +582,7 @@ export interface ConfiguredWorkerLifecycleRuntime {
     readyBinding?: true
   ) => Promise<void>;
   /** Registers only the original delete result and never queues a command. */
+  readonly inspectDetachedStorage?: WorkerStorageInspector;
   readonly restoreClaimedCleanupResult: (
     session: WorkerBackendSessionRecord,
     occurrence: NanoHostCleanupOccurrence,
@@ -921,6 +926,12 @@ function createNanoHostWorkerLifecycleRuntime(
               readyBinding ? 'ready-binding' : unsubmitted ? 'unused-preparation' : 'recovery'
             );
           },
+        }
+      : {}),
+    ...(nanoHostSessionDispatch
+      ? {
+          inspectDetachedStorage:
+            createWorkerEnvironmentRuntimeEffects(nanoHostSessionDispatch).inspectStorage,
         }
       : {}),
     restoreClaimedCleanupResult: (session, occurrence, accept, observeUnknown) =>
@@ -3644,7 +3655,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       if (attempt.phase === 'closing') {
         carriage.assertCurrent();
-        const receipt = readAppliedNanoHostPhysicalEpochFence(
+        const fence = readAppliedNanoHostPhysicalEpochFence(
           this.coreDb,
           {
             deploymentId: original.deploymentId,
@@ -3654,11 +3665,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           },
           attempt.fenceRef
         );
-        if (!receipt) throw new NanoHostCleanupFencePendingError();
+        if (!fence || fence.coveredGeneration >= carriage.target.connectionGeneration)
+          throw new NanoHostCleanupFencePendingError();
         await commitClosingSchedulerAttemptFence(
           this.coreDb,
           schedulerExecutionCorrelation(attempt),
-          receipt.receiptDigest
+          fence.receipt.receiptDigest
         );
       }
       // This read-only arm does not release the physical claim or publish terminal cleanup.
@@ -5631,14 +5643,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         },
         null
       );
-      const connectionGeneration = Number(fence?.intent.expectedGeneration);
-      if (!fence || connectionGeneration >= eviction.target.connectionGeneration)
+      if (!fence || fence.coveredGeneration >= eviction.target.connectionGeneration)
         throw new WorkerGovernanceCapacityUnavailableError(
           'Idle Sandbox retirement requires proof of absence for its original incarnation.'
         );
       const original = prepareNanoHostCleanupOccurrence(
         session,
-        { ...eviction.target, connectionGeneration, physicalEpoch: eviction.originPhysicalEpoch },
+        {
+          ...eviction.target,
+          connectionGeneration: fence.coveredGeneration,
+          physicalEpoch: eviction.originPhysicalEpoch,
+        },
         'sandbox.delete'
       );
       try {

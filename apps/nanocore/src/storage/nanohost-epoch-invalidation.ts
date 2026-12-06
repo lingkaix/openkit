@@ -1,20 +1,173 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalIdentifierName } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import type { ControlKernelStore } from './control-kernel-port.js';
-import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
+import {
+  NanoHostEpochPlacementSchema as epochPlacement,
+  type NanoHostRuntimeTargetTransition,
+  NanoHostRuntimeTargetTransitionSchema,
+} from './nanohost-epoch-invalidation-codecs.js';
 import type {
   NanoHostEpochInvalidation,
   NanoHostEpochReceipt,
   NanoHostStore,
 } from './nanohost-port.js';
-import type { ControlRuntimeTargetResult } from './runtime-target-codecs.js';
+import {
+  type ControlRuntimeTargetResult,
+  ControlRuntimeTargetResultSchema,
+  RuntimeTargetRefusal,
+} from './runtime-target-codecs.js';
 import {
   type StorageDecision,
   type StorageOccurrence,
   type StorageResult,
   storageRequestId,
 } from './storage-owner.js';
+
+export const epochIntent = z.object({
+  deploymentId: epochPlacement.shape.deploymentId,
+  sourceOwner: z.literal('nanohost'),
+  verb: z.literal('fence-vault-epoch'),
+  occurrenceKey: z.string().min(1),
+  requestId: z.string().min(1),
+  expectedGeneration: epochPlacement.shape.generation,
+  inputDigest: z.string().min(1),
+  target: epochPlacement.omit({ deploymentId: true, generation: true }).extend({
+    holderReceiptIds: z.array(z.string().min(1)),
+  }),
+});
+
+export const epochReceipt = z.intersection(
+  z.object({ intent: epochIntent, receiptDigest: z.string().min(1) }),
+  z.discriminatedUnion('disposition', [
+    z.object({
+      disposition: z.literal('applied'),
+      result: z.object({ fencedHolderReceiptIds: z.array(z.string().min(1)) }),
+    }),
+    z.object({ disposition: z.literal('refused'), reason: z.string().min(1) }),
+  ])
+);
+
+export const retainedTargetState = z.object({
+  schemaVersion: z.literal(1),
+  placement: epochPlacement.nullable(),
+  intent: epochIntent.nullable(),
+  receipt: epochReceipt.nullable(),
+  lastTransition: z
+    .object({
+      occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
+      originalDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      result: ControlRuntimeTargetResultSchema.unwrap(),
+    })
+    .optional(),
+});
+
+export function matchesEpochIntent(
+  placement: NanoHostEpochPlacement,
+  intent: NanoHostEpochInvalidation
+) {
+  const occurrence = vaultEpochFenceOccurrence(placement);
+  return (
+    isDeepStrictEqual(placement, epochPlacementOfIntent(intent)) &&
+    intent.occurrenceKey === occurrence.occurrenceKey &&
+    intent.requestId === storageRequestId(occurrence) &&
+    intent.inputDigest === sha256CanonicalJson(intent.target) &&
+    new Set(intent.target.holderReceiptIds).size === intent.target.holderReceiptIds.length
+  );
+}
+
+export function readRetainedTargetState(raw: string | null | undefined) {
+  if (raw === null || raw === undefined) return null;
+  const state = retainedTargetState.parse(JSON.parse(raw));
+  const original = state.intent ? epochPlacementOfIntent(state.intent) : null;
+  if (
+    (state.intent &&
+      (!original ||
+        !state.placement ||
+        !matchesEpochIntent(original, state.intent) ||
+        (!isDeepStrictEqual(state.placement, original) &&
+          !(
+            coversLaterNanoHostReadinessClose(original, state.placement) &&
+            state.receipt?.disposition === 'applied'
+          )))) ||
+    (state.receipt && (!state.intent || !matchesNanoHostEpochReceipt(state.intent, state.receipt)))
+  )
+    throw new RuntimeTargetRefusal('Retained NanoHost epoch fence conflicts.');
+  return state;
+}
+
+export function readEpochFence(raw: string | null | undefined) {
+  const state = readRetainedTargetState(raw);
+  return state?.placement ? { ...state, placement: state.placement } : null;
+}
+
+export const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
+  deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
+  connection_generation AS generation, ready, fresh_empty AS freshEmpty,
+  vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
+
+export type EpochTargetRow = {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly physicalEpoch: string | null;
+  readonly generation: number;
+  readonly ready: 0 | 1;
+  readonly freshEmpty: 0 | 1;
+  readonly epochFence: string | null;
+};
+
+export function readTarget(sqlite: Database.Database, targetId: string) {
+  return sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
+    | EpochTargetRow
+    | undefined;
+}
+
+/** Reads only for the shared fence reader, using its already validated Core receipt. */
+export function readNanoHostAppliedRetirementGeneration(
+  sqlite: Database.Database,
+  receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>
+): number | null {
+  const original = epochPlacementOfIntent(receipt.intent);
+  const target = readTarget(sqlite, original.runtimeTargetId);
+  if (!target || target.deploymentId !== original.deploymentId) return null;
+  const isClosed = (generation: number) =>
+    generation < target.generation ||
+    (generation === target.generation &&
+      target.ready === 0 &&
+      target.freshEmpty === 0 &&
+      target.physicalEpoch === null);
+  const fence = readEpochFence(target.epochFence);
+  if (fence && isDeepStrictEqual(fence.receipt, receipt)) {
+    const generation = Number(fence.placement.generation);
+    return isClosed(generation) ? generation : null;
+  }
+  const acknowledgement = sqlite
+    .prepare(`SELECT closed_generation AS generation,
+    schema_version AS schemaVersion, fence_request_id AS fenceRequestId,
+    fence_receipt_digest AS fenceReceiptDigest
+    FROM nanohost_covered_close_acks WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?
+    ORDER BY closed_generation DESC LIMIT 1`)
+    .get(original.deploymentId, original.runtimeTargetId, original.physicalEpoch) as
+    | (CoveredCloseAck & { generation: number })
+    | undefined;
+  return acknowledgement?.schemaVersion === 1 &&
+    acknowledgement.fenceRequestId === receipt.intent.requestId &&
+    acknowledgement.fenceReceiptDigest === receipt.receiptDigest &&
+    Number.isSafeInteger(acknowledgement.generation) &&
+    acknowledgement.generation > Number(original.generation) &&
+    isClosed(acknowledgement.generation)
+    ? acknowledgement.generation
+    : null;
+}
+
+export type CoveredCloseAck = {
+  readonly schemaVersion: 1;
+  readonly fenceRequestId: string;
+  readonly fenceReceiptDigest: string;
+};
 
 /** Physical writer scope of one original NanoHost target generation. */
 export interface NanoHostEpochPlacement {

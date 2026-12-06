@@ -89,6 +89,17 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`vault_epoch_fence_json` text
 );
 --> statement-breakpoint
+CREATE TABLE `nanohost_covered_close_acks` (
+	`deployment_id` text NOT NULL,
+	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE CASCADE,
+	`physical_epoch` text NOT NULL,
+	`closed_generation` integer NOT NULL CHECK (`closed_generation` BETWEEN 1 AND 9007199254740991),
+	`schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+	`fence_request_id` text NOT NULL CHECK (length(`fence_request_id`) > 0),
+	`fence_receipt_digest` text NOT NULL CHECK (length(`fence_receipt_digest`) > 0),
+	PRIMARY KEY (`deployment_id`, `runtime_target_id`, `physical_epoch`, `closed_generation`)
+);
+--> statement-breakpoint
 CREATE TABLE `nanohost_transport_tokens` (
 	`token_id` text PRIMARY KEY NOT NULL,
 	`token_hash` text NOT NULL,
