@@ -227,7 +227,7 @@ The Worker Shim pulls over one authenticated session, including over the Host re
 
 An adapter declares, beside its existing declarations for intake, read-back and safe steer, how its Worker stops: exact with a proof kind, or best effort. A provider declares its absence proof. Core reads a declaration only where a rule of [Fault Tolerance](fault-tolerance.md#fencing-release-and-replacement) depends on it.
 
-A report from the Worker Shim is evidence. It is enough for capacity and scheduling. Safety comes from fences outside the Sandbox, and the removal of the Sandbox incarnation by the provider is the outside fallback.
+A Worker Shim report is evidence; it does not grant admission or release capacity. The exact consumed close can end ordinary subscription Login custody when it proves the original child stopped and private state is absent. It cannot itself dispose a Native member or release a Host slot or Volume writer. An unknown or failed acknowledgement starts Draining; physical removal by the provider is the outside fallback.
 
 ### One-Slot Closeout And Admission
 

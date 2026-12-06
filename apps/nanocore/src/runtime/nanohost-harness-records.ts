@@ -87,10 +87,9 @@ import {
 type NanoHostHarnessDb = { readonly sqlite: Database.Database };
 
 /**
- * Pure current release inference over an already verified canonical/raw package read set.
- * Strictly later SAME association/slot plus exact old-domain absence relies on the existing
- * cleanup-owned release/reserve lifecycle. It is neither an old callback ACK nor capture repair.
- * All canonical package I/O belongs to preparation; this function performs only current Core reads.
+ * Verifies the original Login departure before successor delivery.
+ * After canonical receipt validation, warm continuation requires the exact disposed member on the same writer.
+ * A cold continuation still requires a later attachment and original physical absence.
  */
 export function requireReleasedLoginPredecessor(
   db: CoreDb,
@@ -103,7 +102,7 @@ export function requireReleasedLoginPredecessor(
   const refuse: () => never = () => {
     throw new TurnStartValidationError(
       'recovery_required',
-      'The previous Login physical writer is not proved released.',
+      'The previous Login custody is not proved released.',
       409
     );
   };
@@ -129,7 +128,7 @@ export function requireReleasedLoginPredecessor(
     attached.storageRef !== retained.storageRef ||
     attached.workSlotRef !== retained.workSlotRef ||
     successorStorage?.workerStorage?.workSlotRef !== attached.workSlotRef ||
-    attached.attachmentGeneration <= retained.attachmentGeneration ||
+    attached.attachmentGeneration < retained.attachmentGeneration ||
     !['closed', 'failed', 'interrupted'].includes(source.status) ||
     source.id !== predecessor.agentSessionId ||
     source.workspaceId !== context.workspaceId ||
@@ -163,8 +162,38 @@ export function requireReleasedLoginPredecessor(
       .get(source.id)
   )
     refuse();
+  const warm = attached.attachmentGeneration === retained.attachmentGeneration;
+  const original = prepared.packages.find(
+    (value) => value.snapshotId === predecessor.packageSnapshotId
+  );
+  if (!original) refuse();
+  // The retained snapshot, not its normalized projection, owns physical compatibility.
+  const oldKey = nanoHostSandboxCompatibilityKey(original.retainedSnapshot);
+  const oldHarnessKey = nanoHostHarnessCompatibilityKey(original.retainedSnapshot);
+  const oldIncarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
+  const placement = readNanoHostOriginalPlacementForSandbox(native, {
+    workspaceId: context.workspaceId,
+    runtimeTargetId: anchor.runtimeTargetId,
+    originPhysicalEpoch: anchor.originPhysicalEpoch,
+    incarnationId: oldIncarnationId,
+  });
+  const creator = placement && getWorkerBackendSession(native, placement.originalCreatorAttemptId);
+  if (
+    !placement ||
+    !creator ||
+    placement.attachment.kind !== 'attached' ||
+    placement.attachment.storageRef !== retained.storageRef ||
+    placement.attachment.attachmentGeneration !== retained.attachmentGeneration
+  )
+    refuse();
+  if (
+    warm &&
+    readWorkspaceLifecycle(db.sqlite, context.workspaceId)?.generation !== placement.dbGeneration
+  )
+    refuse();
   const physical = z
     .object({
+      predecessorDisposed: z.union([z.literal(0), z.literal(1)]),
       sandboxBindingRef: z.string(),
       sandboxRuntimeId: z.string(),
       sandboxKey: z.string(),
@@ -178,18 +207,39 @@ export function requireReleasedLoginPredecessor(
           `SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_runtime_id AS sandboxRuntimeId,
       s.sandbox_compatibility_key AS sandboxKey,
       h.harness_compatibility_key AS harnessKey, s.runtime_target_id AS runtimeTargetId,
-      s.origin_physical_epoch AS originPhysicalEpoch FROM agent_session_runtime_bindings b
+      s.origin_physical_epoch AS originPhysicalEpoch, EXISTS (
+        SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
+        AND p.db_generation=? AND p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
+        AND p.agent_session_id=? AND p.original_placement_ref=? AND p.storage_ref=?
+        AND p.attachment_generation=? AND p.work_slot_ref=? AND p.state='disposed'
+        AND p.schema_version=1
+      ) AS predecessorDisposed FROM agent_session_runtime_bindings b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
       WHERE b.agent_session_runtime_binding_id=?`
         )
-        .get(context.agentSessionRuntimeBindingId)
+        .get(
+          placement.dbGeneration,
+          source.id,
+          placement.originalPlacementRef,
+          retained.storageRef,
+          retained.attachmentGeneration,
+          retained.workSlotRef,
+          context.agentSessionRuntimeBindingId
+        )
     );
   if (
     physical.sandboxKey !== nanoHostSandboxCompatibilityKey(successor) ||
     physical.harnessKey !== nanoHostHarnessCompatibilityKey(successor) ||
     physical.runtimeTargetId !== context.runtimeTargetId ||
-    physical.originPhysicalEpoch !== context.physicalEpoch
+    physical.originPhysicalEpoch !== context.physicalEpoch ||
+    (warm
+      ? physical.sandboxRuntimeId !== oldIncarnationId ||
+        physical.sandboxBindingRef !== creator.sandboxBindingRef ||
+        physical.originPhysicalEpoch !== placement.originalEpoch ||
+        physical.predecessorDisposed !== 1
+      : physical.sandboxRuntimeId === oldIncarnationId ||
+        physical.sandboxBindingRef === creator.sandboxBindingRef)
   )
     refuse();
   const storage = getWorkerStorageBinding(native, { storageRef: retained.storageRef });
@@ -234,32 +284,6 @@ export function requireReleasedLoginPredecessor(
         value.workSlotRef === attached.workSlotRef &&
         value.attachmentGeneration === attached.attachmentGeneration
     )
-  )
-    refuse();
-  const original = prepared.packages.find(
-    (value) => value.snapshotId === predecessor.packageSnapshotId
-  );
-  if (!original) refuse();
-  // NEVER use the normalized snapshot for original physical compatibility.
-  const oldKey = nanoHostSandboxCompatibilityKey(original.retainedSnapshot);
-  const oldHarnessKey = nanoHostHarnessCompatibilityKey(original.retainedSnapshot);
-  const oldIncarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
-  const placement = readNanoHostOriginalPlacementForSandbox(native, {
-    workspaceId: context.workspaceId,
-    runtimeTargetId: anchor.runtimeTargetId,
-    originPhysicalEpoch: anchor.originPhysicalEpoch,
-    incarnationId: oldIncarnationId,
-  });
-  // The creator's admitted allocation is the physical binding. Reuse attempts have their own bindings.
-  const creator = placement && getWorkerBackendSession(native, placement.originalCreatorAttemptId);
-  if (
-    !placement ||
-    !creator ||
-    placement.attachment.kind !== 'attached' ||
-    placement.attachment.storageRef !== retained.storageRef ||
-    placement.attachment.attachmentGeneration !== retained.attachmentGeneration ||
-    physical.sandboxRuntimeId === oldIncarnationId ||
-    physical.sandboxBindingRef === creator.sandboxBindingRef
   )
     refuse();
   const attempts = z
@@ -332,14 +356,14 @@ export function requireReleasedLoginPredecessor(
       domain.deploymentId !== storage.deploymentId ||
       domain.runtimeTargetId !== storage.runtimeTargetId ||
       !oldTarget.ready ||
-      !oldTarget.predecessorFenced ||
-      !oldTarget.freshEmpty ||
+      (!warm && (!oldTarget.predecessorFenced || !oldTarget.freshEmpty)) ||
       !oldTarget.physicalEpoch ||
       !isEntityId('hepoch', oldTarget.physicalEpoch) ||
       !isEntityId('hepoch', domain.originPhysicalEpoch)
     )
       refuse();
     if (
+      !warm &&
       native.sqlite
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE runtime_target_id=?
       AND origin_physical_epoch=? AND (sandbox_binding_ref=? OR sandbox_runtime_id=?) LIMIT 1`)
@@ -351,7 +375,7 @@ export function requireReleasedLoginPredecessor(
         )
     )
       refuse();
-    if (oldTarget.physicalEpoch === domain.originPhysicalEpoch) {
+    if (!warm && oldTarget.physicalEpoch === domain.originPhysicalEpoch) {
       // Include other residents' materialized attempts in this SAME physical domain. Never
       // equate an attempt bindingRef with the resident's physical Sandbox bindingRef.
       const neighbours = z

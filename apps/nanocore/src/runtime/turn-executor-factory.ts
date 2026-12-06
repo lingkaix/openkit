@@ -117,6 +117,7 @@ import {
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import { getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
@@ -2498,6 +2499,22 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return departure.fence;
   }
 
+  /** Returns the single current direct receipt for the original member and Login reference. */
+  private readWarmLoginReceipt(agentSessionId: string, referenceId: string) {
+    const matches = listVaultInjectionReceipts(this.coreDb).filter(
+      (receipt) =>
+        receipt.agentSessionId === agentSessionId &&
+        receipt.attemptId !== null &&
+        receipt.exposureClass === 'guest-direct-bytes' &&
+        receipt.custodyReleasedAt === null &&
+        receipt.revocationStatus === 'active' &&
+        getVaultGrant(this.coreDb, receipt.grantId)?.vaultReferenceId === referenceId &&
+        getVaultInjectionPlan(this.coreDb, receipt.planId)?.backendCapabilityRequirement ===
+          'runtime-token:codex-login'
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   /** Joins one native removal only after the original ordinary or idle consumer has acknowledged. */
   private async completeHarnessLoginDeparture(
     pending: PendingNanoHostHarnessOperation,
@@ -2542,6 +2559,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           observation &&
           isDeepStrictEqual(before, observation.before) &&
           before?.login?.referenceId === expectedReferenceId;
+        const warmReceipt =
+          pending.coreIdleClose?.memberTurnover && expectedReferenceId
+            ? this.readWarmLoginReceipt(departure.agentSessionId, expectedReferenceId)
+            : undefined;
+        if (pending.coreIdleClose?.memberTurnover && !warmReceipt)
+          throw new Error('Warm Login close requires its exact original custody receipt.');
         await getControlStoreWorkerClient().vault(
           db,
           'thread-login-remove',
@@ -2563,6 +2586,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           current
         );
         current();
+        if (warmReceipt) {
+          await getControlStoreWorkerClient().vault(
+            this.coreDb,
+            'receipt-custody-release',
+            {
+              receiptId: warmReceipt.receiptId,
+              agentSessionId: departure.agentSessionId,
+              releasedAt: completedAt,
+            },
+            current
+          );
+          current();
+        }
         if (observesPreparedThread) {
           // Read the selected generation again after the writer ACK. A later null cannot supply proof.
           let currentDb: WorkspaceDb | undefined;
@@ -5676,11 +5712,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       responsibleUserId,
       this.workerStorageAudienceAuthorizer(environmentPackage)
     );
+    const departureReference = input.loginDeparture?.before.login?.referenceId;
     if (
       !resident.priorEpoch &&
       !resident.closeCleanupRequired &&
       resident.bindings.length === 1 &&
-      !input.loginDeparture &&
+      (!input.loginDeparture ||
+        (departureReference &&
+          this.readWarmLoginReceipt(predecessor.agentSessionId, departureReference))) &&
       resident.sandboxCompatibilityKey === nanoHostSandboxCompatibilityKey(environmentPackage) &&
       predecessor.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage) &&
       this.hasProcessLocalAgentSession(predecessor) &&
@@ -5700,7 +5739,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await this.handoffDurableAgentSessionProof(predecessor, undefined, resident);
       if (!this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope))
         this.unavailableNanoHostRuntime();
-      await this.closeDurableAgentSession(predecessor, undefined, undefined, true);
+      await this.closeDurableAgentSession(predecessor, undefined, input.loginDeparture, true);
       for (const harness of this.sharedHarnesses.values()) {
         if (harness.harnessInstanceId === predecessor.harnessInstanceId)
           harness.bindings.delete(predecessor.agentSessionId);

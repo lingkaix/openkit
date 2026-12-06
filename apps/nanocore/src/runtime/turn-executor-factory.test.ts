@@ -28785,6 +28785,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'new-turn-account-exhaustion-different-account',
     'new-turn-account-exhaustion-after-preparation',
     'replacement-current-release-feasibility',
+    'replacement-warm',
     'replacement-unknown-delete-admission',
     'replacement-grant-revoked-after-pending',
     'replacement-cross-account-refused-before-material',
@@ -28816,6 +28817,7 @@ describe('inert initial private Login exchange through the concrete backend sess
       const refreshMaterials = [randomUUID(), randomUUID(), randomUUID()];
       const sameFamilyRefresh = ending.startsWith('same-family-refresh');
       const replacementEffect = ending.startsWith('replacement-');
+      const warmReplacement = ending === 'replacement-warm';
       const preferencePreview = ending.startsWith('new-turn-preference-preview-') || replacementEffect;
       const accountEvidence = ending.startsWith('new-turn-account-exhaustion-');
       const evidenceSessionId = accountEvidence ? testEntityId('as', randomUUID()) : undefined;
@@ -30796,27 +30798,27 @@ describe('inert initial private Login exchange through the concrete backend sess
             }
             // OLD may retire A and then refuse its changed frozen Login snapshot. This is a
             // truthful failed user request, not the deciding activation check or an auto retry.
-            const retirementAdmissions = vi.spyOn(productOwners, 'observeTurnAdmission');
-            replacementDiagnosticSpies.push(retirementAdmissions);
-            const beforeRetirement = retirementAdmissions.mock.results.length;
-            replacementRetirement = userTurn(app, 'Explicit first B request retires A');
-            const retired = await replacementRetirement;
-            // HTTP acceptance acknowledges admission, not the later preparation outcome.
-            expect(retired.status).toBe(202);
-            const retirement = retirementAdmissions.mock.results[beforeRetirement];
-            if (retirement?.type !== 'return')
-              throw new Error('Missing original public retirement admission.');
-            // The first public closeout belongs to A. Preserve the fresh scheduler signal for B.
-            retirementCloseout = retirement.value.closeout;
-            // Continuity wraps a changed post-close Login snapshot in its public refusal.
-            await expect(dispatched()).rejects.toMatchObject({ code: 'recovery_required',
-              message: 'The AgentSession runtime binding changed after scheduler dispatch.' });
-            // The post-close frozen-snapshot check can refuse before canonical retirement.
-            // A fresh request must reconcile that actual absent binding without a private setter.
-            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
-              'SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?'
-            ).get(agentSessionId))).toBeUndefined();
-            const departed = NativeThreadLoginSchema.parse(privateThread().login);
+            if (!warmReplacement) {
+              const retirementAdmissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+              replacementDiagnosticSpies.push(retirementAdmissions);
+              const beforeRetirement = retirementAdmissions.mock.results.length;
+              replacementRetirement = userTurn(app, 'Explicit first B request retires A');
+              const retired = await replacementRetirement;
+              // HTTP acceptance acknowledges admission, not the later preparation outcome.
+              expect(retired.status).toBe(202);
+              const retirement = retirementAdmissions.mock.results[beforeRetirement];
+              if (retirement?.type !== 'return')
+                throw new Error('Missing original public retirement admission.');
+              // The first public closeout belongs to A. Preserve the fresh scheduler signal for B.
+              retirementCloseout = retirement.value.closeout;
+              // Continuity wraps a changed post-close Login snapshot in its public refusal.
+              await expect(dispatched()).rejects.toMatchObject({ code: 'recovery_required',
+                message: 'The AgentSession runtime binding changed after scheduler dispatch.' });
+              // A fresh request must reconcile the actual absent binding without a private setter.
+              expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+                'SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id = ?'
+              ).get(agentSessionId))).toBeUndefined();
+            }
             const readPredecessorHistory = () => {
               const uses = listVaultUseRecords(db)
                 .filter((use) => use.vaultReferenceId === login.referenceId);
@@ -30828,17 +30830,25 @@ describe('inert initial private Login exchange through the concrete backend sess
                   .filter((audit) => uses.some((use) => use.auditEventId === audit.id)),
               };
             };
-            const predecessorHistory = readPredecessorHistory();
-            expect(predecessorHistory.receipts.some((receipt) =>
-              receipt.receiptId === access.receiptId)).toBe(true);
-            expect(predecessorHistory.uses.some((use) =>
-              use.receiptId === access.receiptId && use.outcome === 'succeeded')).toBe(true);
-            expect(predecessorHistory.uses.filter((use) => use.outcome === 'succeeded')
-              .every((use) => predecessorHistory.audits.some((audit) =>
-                audit.id === use.auditEventId && audit.action === 'vault.resolve' &&
-                audit.outcome === 'succeeded'))).toBe(true);
-            expect(departed.referenceId).toBeNull();
-            expect(departed.lastLeftAt[login.referenceId]).toEqual(expect.any(String));
+            const observeDeparture = () => {
+              const departed = NativeThreadLoginSchema.parse(privateThread().login);
+              const predecessorHistory = readPredecessorHistory();
+              const originalReceipt = predecessorHistory.receipts.find((receipt) =>
+                receipt.receiptId === access.receiptId);
+              expect(originalReceipt).toBeDefined();
+              expect(predecessorHistory.uses.some((use) =>
+                use.receiptId === access.receiptId && use.outcome === 'succeeded')).toBe(true);
+              expect(predecessorHistory.uses.filter((use) => use.outcome === 'succeeded')
+                .every((use) => predecessorHistory.audits.some((audit) =>
+                  audit.id === use.auditEventId && audit.action === 'vault.resolve' &&
+                  audit.outcome === 'succeeded'))).toBe(true);
+              expect(departed.referenceId).toBeNull();
+              expect(departed.lastLeftAt[login.referenceId]).toEqual(expect.any(String));
+              if (warmReplacement)
+                expect(originalReceipt?.custodyReleasedAt).toBe(departed.lastLeftAt[login.referenceId]);
+              return { departed, predecessorHistory };
+            };
+            const coldDeparture = warmReplacement ? null : observeDeparture();
             if (ending === 'replacement-skipped-preference-audit') {
               // Use the existing configuration owner after genuine A retirement. The old Login
               // is cooling down; withdraw C so B is the sole eligible fallback for this request.
@@ -30879,16 +30889,21 @@ describe('inert initial private Login exchange through the concrete backend sess
             }
             const outside = native.outside;
             const stockPeer = native.stockCreatePeer;
-            if (!stockPeer) throw new Error('Cold successor requires the original stock peer.');
+            if (!stockPeer) throw new Error('Successor requires the original stock peer.');
             const createsBeforeSuccessor = stockPeer.providerCreateCalls();
-            await native.restore();
+            const deletesBeforeSuccessor = native.effects.filter((effect) => effect.kind === 'sandbox.delete').length;
             acceptStart?.mockRestore();
-            const successorDispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
-            native = await createNativeTaskAdmissionFixture(coreDb, store, {
-              readRuntimeConfig: () => cold.current(), vaultBackend: () => vault.backend(),
-              policyInterception: () => interception,
-              stockCreateTransport: { ...stockTransport(successorDispatch), peer: stockPeer },
-            }, outside);
+            const successorDispatch = warmReplacement
+              ? dispatch
+              : createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+            if (!warmReplacement) {
+              await native.restore();
+              native = await createNativeTaskAdmissionFixture(coreDb, store, {
+                readRuntimeConfig: () => cold.current(), vaultBackend: () => vault.backend(),
+                policyInterception: () => interception,
+                stockCreateTransport: { ...stockTransport(successorDispatch), peer: stockPeer },
+              }, outside);
+            }
             const successorNative = native;
             expect(successorNative.stockCreatePeer).toBe(stockPeer);
             const actualBindingOperation = successorNative.executor.credentialBindingOperation;
@@ -30902,11 +30917,13 @@ describe('inert initial private Login exchange through the concrete backend sess
                 if (args[1].action === 'replace') replacementActivations.push(args[1]);
                 return bindingOperation(...args);
               }));
-            successorDispatch.bindHarnessLogin!(createHarnessLoginExchange({
-              operations: { ...operations, runtimeConfigManager: cold },
-              gateway: native.workerControlGateway, runtime: native.runtime,
-            }));
-            await readyStock(successorDispatch);
+            if (!warmReplacement) {
+              successorDispatch.bindHarnessLogin!(createHarnessLoginExchange({
+                operations: { ...operations, runtimeConfigManager: cold },
+                gateway: native.workerControlGateway, runtime: native.runtime,
+              }));
+              await readyStock(successorDispatch);
+            }
             const pending = Promise.withResolvers<harnessRecords.NanoHostHarnessCommand>();
             const acceptSuccessor = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
             acceptStart = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand')
@@ -30969,7 +30986,10 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(crossing.kind).toBe('pending');
             if (crossing.kind !== 'pending') throw new Error('B did not reach actual pending start.');
             const nextWire = crossing.value;
-            expect(successorNative.stockCreatePeer?.providerCreateCalls()).toBe(createsBeforeSuccessor + 1);
+            const { departed, predecessorHistory } = coldDeparture ?? observeDeparture();
+            expect(successorNative.stockCreatePeer?.providerCreateCalls()).toBe(createsBeforeSuccessor + (warmReplacement ? 0 : 1));
+            if (warmReplacement)
+              expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete')).toHaveLength(deletesBeforeSuccessor);
             expect(nextWire.operation).toBe('turn.start');
             expect(nextWire.body.threadId).toBe(thread.id);
             expect(nextWire.body.agentSessionId).not.toBe(agentSessionId);
@@ -30986,14 +31006,18 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(newStorage?.storageRef).toBe(oldStorage.storageRef);
             expect(newStorage?.currentWorkSlotRef).toBe(oldStorage.workSlotRef);
             expect(newStorage?.state).toBe('attached');
-            expect(newStorage?.attachmentGeneration).toBeGreaterThan(oldStorage.attachmentGeneration);
+            if (warmReplacement)
+              expect(newStorage?.attachmentGeneration).toBe(oldStorage.attachmentGeneration);
+            else expect(newStorage?.attachmentGeneration).toBeGreaterThan(oldStorage.attachmentGeneration);
             expect(successorSession.retainedStorage).toMatchObject({
               storageRef: oldStorage.storageRef, workSlotRef: oldStorage.workSlotRef,
               attachmentGeneration: newStorage?.attachmentGeneration,
             });
-            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+            const oldHarness = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
               'SELECT harness_instance_id FROM harness_instance_records WHERE harness_instance_id = ?'
-            ).get(oldHarnessId))).toBeUndefined();
+            ).get(oldHarnessId));
+            if (warmReplacement) expect(nextWire.harnessInstanceId).toBe(oldHarnessId);
+            else expect(oldHarness).toBeUndefined();
             const nextPackage = requireAgentEnvironmentPackageSnapshot(db, DEMO_WORKSPACE_ID,
               String(nextWire.body.packageSnapshotId)).snapshot;
             expect(nextPackage.snapshotId).toBe(nextWire.body.packageSnapshotId);
@@ -31015,10 +31039,13 @@ describe('inert initial private Login exchange through the concrete backend sess
               agentSessionId: nextWire.body.agentSessionId,
               packageSnapshotId: nextPackage.snapshotId,
             });
-            expect(nanoHostSandboxCompatibilityKey(nextPackage))
-              .not.toBe(nanoHostSandboxCompatibilityKey(pkg));
-            expect(nanoHostHarnessCompatibilityKey(nextPackage))
-              .not.toBe(nanoHostHarnessCompatibilityKey(pkg));
+            if (warmReplacement) {
+              expect(nanoHostSandboxCompatibilityKey(nextPackage)).toBe(nanoHostSandboxCompatibilityKey(pkg));
+              expect(nanoHostHarnessCompatibilityKey(nextPackage)).toBe(nanoHostHarnessCompatibilityKey(pkg));
+            } else {
+              expect(nanoHostSandboxCompatibilityKey(nextPackage)).not.toBe(nanoHostSandboxCompatibilityKey(pkg));
+              expect(nanoHostHarnessCompatibilityKey(nextPackage)).not.toBe(nanoHostHarnessCompatibilityKey(pkg));
+            }
             expect(NativeThreadLoginSchema.parse(privateThread().login)).toEqual(departed);
             const body = { workspaceId: DEMO_WORKSPACE_ID, threadId: thread.id,
               agentSessionId: nextWire.body.agentSessionId,
@@ -31236,7 +31263,12 @@ describe('inert initial private Login exchange through the concrete backend sess
               turnId: nextWire.body.turnId, agentSessionId: successorReceipts[0]!.agentSessionId,
               packageSnapshotId: successorPlans[0]!.packageSnapshotId,
             });
-            expect(readPredecessorHistory()).toEqual(predecessorHistory);
+            expect(readPredecessorHistory()).toEqual(warmReplacement ? {
+              ...predecessorHistory,
+              receipts: predecessorHistory.receipts.map((receipt) => receipt.receiptId === access.receiptId
+                ? { ...receipt, revocationStatus: 'revoked' } : receipt),
+            } : predecessorHistory);
+            if (warmReplacement) expect(getVaultGrant(coreDb, issued.grantId)?.status).toBe('active');
             expect(successorAudits.some((audit) =>
               audit.id === replacementDecisions[0]?.auditEventId)).toBe(true);
             expect(successorAudits.filter((audit) =>

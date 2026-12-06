@@ -784,6 +784,10 @@ export function assertPreparedHarnessLoginReplacement(
   const successorReceipt = successorDeclaration
     ? getVaultInjectionReceipt(coreDb, `receipt_${pkg.snapshotId}_${successorDeclaration.id}`)
     : null;
+  const originalGeneration = prepared.session.retainedStorage?.attachmentGeneration;
+  const warm =
+    originalGeneration !== undefined &&
+    originalGeneration === prepared.successor.retainedStorage?.attachmentGeneration;
   if (
     !login ||
     login.referenceId !== null ||
@@ -798,6 +802,12 @@ export function assertPreparedHarnessLoginReplacement(
     receipt.grantId !== grant.grantId ||
     receipt.agentSessionId !== prepared.session.id ||
     receipt.receiptId !== prepared.predecessor.receiptId ||
+    (warm &&
+      (receipt.attemptId !== prepared.predecessor.attemptId ||
+        receipt.exposureClass !== 'guest-direct-bytes' ||
+        !receipt.custodyReleasedAt ||
+        receipt.custodyReleasedAt !==
+          replacement.clearedLogin.lastLeftAt[prepared.predecessor.referenceId])) ||
     grant.vaultReferenceId !== prepared.predecessor.referenceId ||
     (successorReceipt
       ? receipt.revocationStatus !== 'revoked' ||
