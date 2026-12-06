@@ -29,14 +29,7 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [
-          "C-W4",
-          "C-W5",
-          "C-W8",
-          "C-W7",
-          "C-W1",
-          "C-L0"
-        ],
+        "traces": ["C-W4", "C-W5", "C-W8", "C-W7", "C-W1", "C-L0"],
         "premises": [],
         "status": "pending"
       },

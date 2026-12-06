@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { collectTruthModel } from './lib/truth-model.mjs';
+import { collectTruthModel, serializeTruthModel } from './lib/truth-model.mjs';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -17,7 +17,7 @@ if (blocking.length > 0) {
   for (const diagnostic of blocking) console.error(diagnostic.message);
   process.exit(1);
 }
-const text = `${JSON.stringify(model, null, 2)}\n`;
+const text = serializeTruthModel(model);
 if (check) {
   let current = null;
   try {

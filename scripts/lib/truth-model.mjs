@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   deriveStoryEnvelope,
@@ -9,6 +11,16 @@ import {
   validateStoryDocument,
 } from './story-metadata.mjs';
 import { readContractTargets } from './truth-targets.mjs';
+
+const BIOME = resolve(dirname(fileURLToPath(import.meta.url)), '../../node_modules/.bin/biome');
+
+/** Serializes the registry in the same byte format enforced by the repository formatter. */
+export function serializeTruthModel(model) {
+  return execFileSync(BIOME, ['format', '--stdin-file-path=docs/core/truth-index.json'], {
+    input: `${JSON.stringify(model, null, 2)}\n`,
+    encoding: 'utf8',
+  });
+}
 
 const ROW_HEADER = /^\| ID \| Rule \| Enforced-by \| Traces to \|$/u;
 const RULE_ID = /^[A-Z]{1,3}(?:-[A-Z]+)?-\d+[a-f]?$/u;

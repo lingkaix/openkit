@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkTruthModel } from './lib/truth-model.mjs';
+import { checkTruthModel, serializeTruthModel } from './lib/truth-model.mjs';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -11,7 +11,7 @@ const rootIndex = args.indexOf('--root');
 const repoRoot = rootIndex === -1 ? defaultRoot : resolve(args[rootIndex + 1]);
 const result = checkTruthModel(repoRoot);
 const generatedPath = resolve(repoRoot, 'docs/core/truth-index.json');
-const generated = `${JSON.stringify(result.model, null, 2)}\n`;
+const generated = serializeTruthModel(result.model);
 if (!existsSync(generatedPath)) {
   result.diagnostics.unshift({
     class: 'generated',
