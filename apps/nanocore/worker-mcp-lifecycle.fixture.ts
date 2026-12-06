@@ -463,6 +463,9 @@ export async function assertCapturedOutcome(
       operationId: dispatched.command.operationId,
       schemaVersion: 2 as const,
       sequence: dispatched.command.sequence,
+      ...(dispatched.command.dbGeneration === undefined
+        ? {}
+        : { dbGeneration: dispatched.command.dbGeneration }),
     };
     const completedAt = new Date().toISOString();
     const settlement = await harness.settle({

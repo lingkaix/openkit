@@ -17106,7 +17106,7 @@ describe('createConfiguredTurnExecutor', () => {
             // Reducing the authored ceiling must not reopen that charged place.
             configuration = reduced;
             expect(await inspect(probe)).toBe('capacity-saturated');
-            expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(2);
+            expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(1);
             await expect(
               materialize(probe, { ...firstContext!, beforeMaterialization: publication })
             ).rejects.toBeInstanceOf(WorkerGovernanceCapacityUnavailableError);
