@@ -229,6 +229,8 @@ An adapter declares, beside its existing declarations for intake, read-back and 
 
 A Worker Shim report is evidence; it does not grant admission or release capacity. The exact consumed close can end ordinary subscription Login custody when it proves the original child stopped and private state is absent. It cannot itself dispose a Native member or release a Host slot or Volume writer. An unknown or failed acknowledgement starts Draining; physical removal by the provider is the outside fallback.
 
+Core-mediated MCP configuration, Gateway permissions, and resolved resource authority are not process-static Harness inputs. The native adapter and executable configuration remain part of the Harness key. Warm turnover can start a successor only after the exact predecessor member has no live child and no private state. This proof does not establish physical Sandbox retirement.
+
 ### One-Slot Closeout And Admission
 
 An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. It applies only to missing collection. A collect step with an unknown, failed or cancelled outcome still holds its scope. [S5-7-NO-FINAL-EXIT](lifecycle-contract.json) names the Workspace closeout enforcer and exact proof requirements.

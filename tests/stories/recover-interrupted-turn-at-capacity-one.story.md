@@ -1,5 +1,11 @@
 ---
 id: recover-interrupted-turn-at-capacity-one
+kind: story
+owner: test-author
+level: L1
+enforced_by: []
+premises: []
+status: pending
 title: Continue queued work after an interrupted Turn
 persona: Workspace member waiting on two independent Tasks in a deployment with one execution slot
 entrypoint: web
@@ -7,7 +13,9 @@ default_tool: playwright
 timeout_seconds: 900
 requires_real_provider: false
 requires_real_codex: false
-contracts: docs/core/runtime-model.md, docs/core/fault-tolerance.md
+anchors:
+  - unresolved:docs/core/runtime-model.md
+  - unresolved:docs/core/fault-tolerance.md
 ---
 
 ## Intent

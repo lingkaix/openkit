@@ -46,7 +46,7 @@ test('the retained-format register carries the complete SQLite authority table',
     register.source,
     'legacy:docs/specs/20261017-retained_format_register.md#sqlite-authority-families'
   );
-  assert.equal(rows.length, 45, 'all SQLite Authority Families rows are present');
+  assert.equal(rows.length, 47, 'all SQLite Authority Families rows are present');
   assert.deepEqual(register.ownerCodes, {
     L: 'legacy:docs/specs/20260703-storage_layout_record_ownership.md',
     E: 'legacy:docs/specs/20260703-schema_evolution_record_envelope.md',
@@ -118,7 +118,7 @@ test('the retained-format register places every NanoHost baseline table in the N
     [[0, '0000_baseline']]
   );
   const nanoHostRows = rows.filter((row) => nanoHostTables(row).length > 0);
-  assert.equal(nanoHostRows.length, 3, 'the three distinct NanoHost authority rows are retained');
+  assert.equal(nanoHostRows.length, 5, 'the five distinct NanoHost authority rows are retained');
   const named = nanoHostRows.flatMap(nanoHostTables).sort();
   assert.deepEqual(named, tables, 'each NanoHost table is registered exactly once');
   assert.doesNotThrow(() => assertNanoHostBoundary(rows));
