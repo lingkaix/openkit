@@ -261,6 +261,13 @@ export interface WorkerGovernanceAgentSessionContinuityInput {
     digest: string,
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number }
   ) => void | Promise<void>;
+  /** Observes only the Workspace ACK delivered by this call's exact predecessor close. */
+  readonly loginDeparture?: {
+    readonly before: import('./harness-login-selection.js').HarnessLoginThreadRead;
+    readonly record: (
+      departure: import('./harness-login-selection.js').HarnessLoginDeparture
+    ) => void;
+  };
   /** Whether the product owner permits reuse if backend hygiene is exact. */
   readonly reuseAllowed: boolean;
   /** Exact retained-storage selection whose attached Sandbox may be retired. */
@@ -359,8 +366,8 @@ export interface WorkerGovernanceMaterializationContext {
    * A Turn that reuses an open binding ignores it.
    */
   nativeResume?: WorkerGovernanceNativeResume | null;
-  /** Original redacted selection observation, confined to this live Turn's existing session. */
-  harnessLoginPreferenceSkip?: import('./harness-login-selection.js').HarnessLoginPreferenceSkip;
+  /** Frozen original Login choice, confined to this live Turn's existing session. */
+  harnessLoginSelection?: import('./harness-login-selection.js').PreparedHarnessLoginSelection;
   /** Host-side workspace roots available to NanoCore but not uploaded in raw form to workers. */
   workspaceRoots: MaterializedWorkspaceRoot[];
 }

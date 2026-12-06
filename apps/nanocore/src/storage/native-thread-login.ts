@@ -54,11 +54,12 @@ export function registerNativeThreadLoginValidity(sqlite: Database.Database): vo
   loginValidityReaders.add(sqlite);
 }
 
-/** Computes only a proposal; the native effect/receipt owner is the sole caller allowed to publish it. */
+/** Computes a proposal. Only a verified direct predecessor can supply the continuation reference. */
 export function nextNativeThreadLogin(
   previous: NativeThreadLogin | undefined,
   referenceId: string | null,
-  now: string
+  now: string,
+  continuedReferenceId?: string
 ): NativeThreadLogin {
   timestamp.parse(now);
   if (referenceId !== null) VaultReferenceIdSchema.parse(referenceId);
@@ -67,6 +68,7 @@ export function nextNativeThreadLogin(
     previous?.referenceId !== referenceId &&
     referenceId !== null &&
     lastLeftAt[referenceId] &&
+    !(previous?.referenceId === null && continuedReferenceId === referenceId) &&
     Date.parse(now) - Date.parse(lastLeftAt[referenceId]!) < 60_000
   )
     throw new Error('Thread Login departure cooldown is still effective.');

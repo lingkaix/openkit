@@ -171,6 +171,11 @@ import type {
   ExecutionStepJournalReader,
 } from './execution-step-journal.js';
 import { type HarnessLoginContext, requireHarnessLoginBinding } from './harness-login-authority.js';
+import {
+  type PreparedHarnessLoginSelection,
+  readHarnessLoginDeparture,
+  readHarnessLoginThread,
+} from './harness-login-selection.js';
 import { commandInputHash } from './idempotent-command.js';
 import { nonClosedSandboxAttempts } from './idle-cleanup-records.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
@@ -493,10 +498,7 @@ export interface ConfiguredWorkerLifecycleRuntime {
     context: HarnessLoginContext,
     requestSignal: AbortSignal,
     currentCheck: () => Promise<void>,
-    runGovernedDelivery: (
-      exchangeSignal: AbortSignal,
-      preferenceSkip: import('./harness-login-selection.js').HarnessLoginPreferenceSkip | null
-    ) => Promise<void>,
+    runGovernedDelivery: (exchangeSignal: AbortSignal) => Promise<void>,
     publishAffinity: (
       effect: {
         readonly receiptId: string;
@@ -521,6 +523,10 @@ export interface ConfiguredWorkerLifecycleRuntime {
   readonly readHarnessLoginNativeResume: (
     context: HarnessLoginContext
   ) => WorkerGovernanceNativeResume | null;
+  /** Reads the original preparation attached to this live first supply. */
+  readonly readHarnessLoginSelection: (
+    context: HarnessLoginContext
+  ) => PreparedHarnessLoginSelection | null;
   /** Returns the last privately acknowledged receipt for this exact current consumer. */
   readonly readCompletedHarnessLoginSupply: (
     context: HarnessLoginContext
@@ -881,6 +887,7 @@ function createNanoHostWorkerLifecycleRuntime(
     executionReconciler,
     acquireHarnessLogin: (...args) => backend.acquireHarnessLogin(...args),
     readHarnessLoginNativeResume: (context) => backend.readHarnessLoginNativeResume(context),
+    readHarnessLoginSelection: (context) => backend.readHarnessLoginSelection(context),
     readCompletedHarnessLoginSupply: (context) => backend.readCompletedHarnessLoginSupply(context),
     completeHarnessLogin: (...args) => backend.completeHarnessLogin(...args),
     advanceIdleCleanup,
@@ -1105,9 +1112,7 @@ interface NanoHostBackendTurnSession {
   /** Predecessor resume pair for a new binding; null starts a new native conversation. */
   readonly nativeResume: WorkerGovernanceNativeResume | null;
   /** Original composition fact for this exact package; never restored or shared across Turns. */
-  readonly harnessLoginPreferenceSkip:
-    | import('./harness-login-selection.js').HarnessLoginPreferenceSkip
-    | null;
+  readonly harnessLoginSelection: PreparedHarnessLoginSelection | null;
   /** AgentSession owner bound by the executor; receives each accepted ready proof at once. */
   recordNativeHandleDigest:
     | ((
@@ -1163,6 +1168,7 @@ interface PendingNanoHostHarnessOperation {
     readonly runtimeTargetId: string;
     readonly connectionGeneration: number | null;
     readonly expectedReferenceId: NativeThreadLogin['referenceId'];
+    readonly observation?: WorkerGovernanceAgentSessionContinuityInput['loginDeparture'];
     completedAt?: string;
     settlement?: Promise<void>;
     failure?: Error;
@@ -1254,6 +1260,7 @@ interface IdleSandboxCloseDrain {
 interface NanoHostAgentSessionCloseOwner {
   readonly inspection: NanoHostAgentSessionContinuityInspection;
   readonly drain?: IdleSandboxCloseDrain;
+  readonly loginDeparture?: WorkerGovernanceAgentSessionContinuityInput['loginDeparture'];
   pending: PendingNanoHostHarnessOperation | null;
 }
 
@@ -2454,6 +2461,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           pending.journal?.workspaceScope.dataRoot ?? this.coreDb.dataRoot,
           departure.workspaceId
         );
+        const observation = departure.observation;
+        const before = observation && readHarnessLoginThread(db, departure.threadId);
+        const observesPreparedThread =
+          observation &&
+          isDeepStrictEqual(before, observation.before) &&
+          before?.login?.referenceId === expectedReferenceId;
         await getControlStoreWorkerClient().vault(
           db,
           'thread-login-remove',
@@ -2475,6 +2488,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           current
         );
         current();
+        if (observesPreparedThread) {
+          // Read the selected generation again after the writer ACK. A later null cannot supply proof.
+          let currentDb: WorkspaceDb | undefined;
+          try {
+            currentDb = openAdmittedWorkspaceReadDb(db.dataRoot, db.workspaceId);
+            const observed = readHarnessLoginDeparture(
+              observation.before,
+              readHarnessLoginThread(currentDb, departure.threadId),
+              completedAt
+            );
+            if (observed) observation.record(observed);
+          } catch {
+            // Missing read-back denies the incoming preparation. The old close has its own ACK.
+          } finally {
+            currentDb?.sqlite.close();
+          }
+        }
       } catch (error) {
         const failure =
           error instanceof Error ? error : new Error('NanoHost Login departure failed.');
@@ -2907,7 +2937,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       identity,
       attemptId: attemptId,
       nativeResume: null,
-      harnessLoginPreferenceSkip: null,
+      harnessLoginSelection: null,
       nativeSessionReusable: false,
       recordNativeHandleDigest: null,
       pendingImports: [],
@@ -3314,7 +3344,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           input.workerStorageChoice,
           responsibleUserId,
           this.workerStorageAudienceAuthorizer(input.environmentPackage)
-        )
+        ),
+        undefined,
+        input.loginDeparture
+          ? { agentSessionId: input.agentSessionId, observation: input.loginDeparture }
+          : undefined
       );
       return releasedBinding && input.workerStorageChoice?.kind === 'selected'
         ? {
@@ -5560,7 +5594,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         responsibleUserId,
         this.workerStorageAudienceAuthorizer(environmentPackage)
       ),
-      { resident, retainedStorage: proof.retainedStorage }
+      { resident, retainedStorage: proof.retainedStorage },
+      input.loginDeparture
+        ? { agentSessionId: input.agentSessionId, observation: input.loginDeparture }
+        : undefined
     );
     return released && input.workerStorageChoice?.kind === 'selected'
       ? {
@@ -5589,6 +5626,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         readonly storageRef: string;
         readonly attachmentGeneration: number;
       };
+    },
+    loginDeparture?: {
+      readonly agentSessionId: string;
+      readonly observation: NonNullable<
+        WorkerGovernanceAgentSessionContinuityInput['loginDeparture']
+      >;
     }
   ): Promise<WorkerStorageBinding | null> {
     const inspected = this.inspectIncompatibleIdleSandbox(environmentPackage, forceRetirement);
@@ -5792,6 +5835,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     sandboxBindingRef: eviction.sandboxBindingRef,
                     claimedAt,
                   }
+                : undefined,
+              binding.agentSessionId === loginDeparture?.agentSessionId
+                ? loginDeparture.observation
                 : undefined
             );
           } catch (error) {
@@ -6585,8 +6631,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       identity,
       attemptId: attemptId,
       nativeResume: context.nativeResume ?? null,
-      harnessLoginPreferenceSkip: context.harnessLoginPreferenceSkip
-        ? structuredClone(context.harnessLoginPreferenceSkip)
+      harnessLoginSelection: context.harnessLoginSelection
+        ? structuredClone(context.harnessLoginSelection)
         : null,
       nativeSessionReusable: false,
       recordNativeHandleDigest: null,
@@ -7068,6 +7114,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return resume === null ? null : Object.freeze({ ...resume });
   }
 
+  /** Returns the frozen first-supply proposal only from the authenticated live Turn owner. */
+  public readHarnessLoginSelection(
+    context: HarnessLoginContext
+  ): PreparedHarnessLoginSelection | null {
+    return this.requireHarnessLoginSession(context).harnessLoginSelection;
+  }
+
   /** Reads only this session's last positively completed supply, never a Worker-selected receipt. */
   public readCompletedHarnessLoginSupply(
     context: HarnessLoginContext
@@ -7165,12 +7218,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.assertHarnessLoginCurrent(session, exchange);
         await currentCheck();
         this.assertHarnessLoginCurrent(session, exchange);
-        await runGovernedDelivery(
-          exchange.controller.signal,
-          !refresh && session.harnessLoginPreferenceSkip
-            ? structuredClone(session.harnessLoginPreferenceSkip)
-            : null
-        );
+        await runGovernedDelivery(exchange.controller.signal);
         this.assertHarnessLoginCurrent(session, exchange);
         if (!exchange.externalCompleted || !exchange.supplied)
           throw new Error('Native Login governing operation did not settle an external delivery.');
@@ -7217,6 +7265,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('Native Login supply has no exact exchange.');
       this.assertHarnessLoginCurrent(session, exchange);
       const pkg = session.environmentPackage;
+      const selection = exchange.refresh ? null : session.harnessLoginSelection;
       const declaration = pkg.credentials.declarations.find(
         (value) => value.id === input.declarationId
       );
@@ -7231,6 +7280,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         declaration?.visibility !== 'runtime-token' ||
         declaration.consumer !== 'codex-login' ||
         declaration.vaultGrantId !== input.grantId ||
+        (!exchange.refresh &&
+          (!selection ||
+            selection.grantId !== input.grantId ||
+            selection.referenceId !== input.referenceId ||
+            selection.materialGeneration !== input.expectedMaterialVersion)) ||
         !Number.isSafeInteger(input.expectedMaterialVersion) ||
         input.expectedMaterialVersion < 1 ||
         input.expectedMaterialVersion === Number.MAX_SAFE_INTEGER ||
@@ -7282,6 +7336,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           originalBinding.receiptId !== input.receiptId)
       )
         throw new Error('Native Login replacement proof contradicts its original supply.');
+      const replacedReceiptId = originalBinding?.replacement?.previousReceiptId;
+      const replacedReceipt = replacedReceiptId
+        ? getVaultInjectionReceipt(this.coreDb, replacedReceiptId)
+        : null;
+      if (replacedReceiptId && replacedReceipt?.revocationStatus !== 'active')
+        throw new Error('Native Login predecessor receipt is unavailable.');
       const verify = (generation: number, receiptRequired: boolean) => {
         this.assertHarnessLoginCurrent(session, exchange);
         const current = assertCurrentWorkerCredentialAuthority(
@@ -7326,6 +7386,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
             throw new Error('Native Login previous receipt authority changed.');
         }
+        if (
+          replacedReceipt &&
+          !isDeepStrictEqual(getVaultInjectionReceipt(this.coreDb, replacedReceipt.receiptId), {
+            ...replacedReceipt,
+            revocationStatus: receiptRequired ? 'revoked' : 'active',
+          })
+        )
+          throw new Error('Native Login predecessor receipt authority changed.');
         return current.reference;
       };
       const work = (async () => {
@@ -11391,7 +11459,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Queues one exact pre-lease close from durable binding lineage and awaits its settled result. */
   private async closeDurableAgentSession(
     inspection: NanoHostAgentSessionContinuityInspection,
-    idleCloseDrain?: IdleSandboxCloseDrain
+    idleCloseDrain?: IdleSandboxCloseDrain,
+    loginDeparture?: WorkerGovernanceAgentSessionContinuityInput['loginDeparture']
   ): Promise<void> {
     if (this.nanoHostOwner) {
       if (!idleCloseDrain) this.unavailableNanoHostRuntime();
@@ -11405,6 +11474,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       inspection,
       pending: null,
       ...(idleCloseDrain ? { drain: idleCloseDrain } : {}),
+      ...(loginDeparture ? { loginDeparture } : {}),
     };
     const packageSnapshotId = session.environmentPackage.snapshotId;
     if (!idleCloseDrain)
@@ -11560,8 +11630,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       deadlineUnixMs,
       deadlineMonotonicMs: admittedMonotonicMs + Math.max(0, deadlineUnixMs - admittedUnixMs),
     };
-    if (operation === 'session.close')
+    if (operation === 'session.close') {
       pending.closeDeparture = this.captureHarnessLoginDeparture(session, body);
+      if (closeOwner?.loginDeparture)
+        pending.closeDeparture = {
+          ...pending.closeDeparture,
+          observation: closeOwner.loginDeparture,
+        };
+    }
     if (operation === 'session.close' && attempt.phase === 'closed') {
       const drain = closeOwner?.drain;
       if (drain) this.requireIdleSandboxCloseDrain(session, drain);

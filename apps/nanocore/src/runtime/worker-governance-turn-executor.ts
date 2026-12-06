@@ -247,6 +247,7 @@ import { readFrozenSchedulerInputForTurn } from './scheduler-dispatch-input.js';
 import type {
   AgentSessionReadModel,
   CommitPreparedAgentSessionForTurnInput,
+  CommittedHarnessLoginPreparation,
   PrepareAgentSessionForTurnInput,
   PreparedAgentSessionForTurn,
   PreparedCurrentAgentSession,
@@ -293,6 +294,7 @@ import {
 import {
   WORKER_ARTIFACT_COLLECTION_INVALID,
   type WorkerGovernanceAgentSessionContinuityDisposition,
+  type WorkerGovernanceAgentSessionContinuityInput,
   type WorkerGovernanceBackend,
   type WorkerGovernanceBackendSessionIdentity,
   WorkerGovernanceCapacityUnavailableError,
@@ -1719,7 +1721,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   public async commitPreparedAgentSessionForTurn(
     store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
-  ): Promise<SchedulerWorkerStorageChoice | undefined> {
+  ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined> {
     const { prepared } = input;
     const coreDb = this.coreDb;
     if (!coreDb) throw new Error('Attempt preparation requires Core storage.');
@@ -1763,7 +1765,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       input.preparation,
       prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
     );
-    const preparation = {
+    let preparation = {
       ...input.preparation,
       ...(prepared.harnessLoginSelection
         ? {
@@ -1826,6 +1828,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     ) => {
       try {
         checkPreparation();
+        const selection = preparation.harnessLoginSelection;
         const result = await this.backend.prepareAgentSessionContinuity!({
           admissionAgentSessionId: prepared.agentSessionId,
           admissionAttemptId: input.attemptId,
@@ -1844,6 +1847,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               assertPreparationCurrent();
               await this.recordNativeHandleDigest(store, agentSessionId, digest, retainedStorage);
             }),
+          ...(!reuseAllowed && selection?.threadLogin?.referenceId
+            ? {
+                loginDeparture: {
+                  before: selection.thread,
+                  record: (departure) => {
+                    preparation = {
+                      ...preparation,
+                      harnessLoginSelection: {
+                        ...selection,
+                        departure: { ...departure, agentSessionId },
+                      },
+                    };
+                  },
+                } satisfies NonNullable<
+                  WorkerGovernanceAgentSessionContinuityInput['loginDeparture']
+                >,
+              }
+            : {}),
           reuseAllowed,
           ...(preparation.workerStorageChoice
             ? { workerStorageChoice: preparation.workerStorageChoice }
@@ -2108,6 +2129,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         committedWorkerStorageChoice = { ...choice, expectedRevision: advance.revision };
       }
     }
+    if (
+      preparation.harnessLoginSelection?.threadLogin?.referenceId &&
+      !preparation.harnessLoginSelection.departure
+    )
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'The original preparation has no acknowledged predecessor Login departure.',
+        409
+      );
     if (!predecessorIsTerminal) {
       await withSchedulerPreparationPublication(coreDb, input.attemptId, () =>
         store.updateAgentSession(
@@ -2149,6 +2179,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     checkPreparation();
+    if (preparation.harnessLoginSelection?.departure)
+      return {
+        kind: 'login-departure',
+        harnessLoginSelection: preparation.harnessLoginSelection,
+        workerStorageChoice: committedWorkerStorageChoice,
+      };
     return committedWorkerStorageChoice;
   }
 
@@ -2821,9 +2857,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         };
       }
       if (declaration.visibility === 'runtime-token') {
-        // New-AEP composition is not replacement activation. Until the Login replace arm
-        // owns predecessor correlation, a changed completed binding cannot use deliver.
-        // Same-family refresh keeps its existing exact plan/receipt checks below.
+        // A completed predecessor requires replacement even when both grants are identical.
+        // Refresh uses the current Session's exact plan and receipt below.
         if (input.action === 'deliver' && !input.loginRefresh) {
           const previousSessions = new Set(
             store
@@ -2832,12 +2867,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               .map((session) => session.id)
           );
           for (const receipt of listVaultInjectionReceipts(coreDb)) {
-            if (
-              !receipt.agentSessionId ||
-              !previousSessions.has(receipt.agentSessionId) ||
-              receipt.grantId === declaration.vaultGrantId
-            )
-              continue;
+            if (!receipt.agentSessionId || !previousSessions.has(receipt.agentSessionId)) continue;
             const priorPlan = getVaultInjectionPlan(coreDb, receipt.planId);
             if (priorPlan?.injectionVisibility !== 'runtime-token' || !priorPlan.packageSnapshotId)
               continue;
@@ -2922,6 +2952,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         let supplyStarted = false;
         let supplyOpen = true;
         let suppliedGeneration: number | undefined;
+        const assertMaterialCurrent = (backendVersion: number) => {
+          const live = current();
+          if (
+            this.vaultBackend!() !== backend ||
+            !isDeepStrictEqual(live.grant, initial.grant) ||
+            !isDeepStrictEqual(live.reference, expectedReference) ||
+            (replacement &&
+              getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)?.revocationStatus !==
+                'active')
+          )
+            throw new Error('Login authority or generation changed.');
+          // A synchronous rotate precedes its separate canonical publication.
+          assertCredentialBackendMatchesReference(backend, {
+            ...expectedReference,
+            currentVersion: backendVersion,
+          });
+        };
         const check = async (
           backendVersion = expectedReference.currentVersion,
           forSupply = false
@@ -2990,18 +3037,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 .snapshot,
               consumer
             ) ||
-            this.vaultBackend!() !== backend ||
-            !isDeepStrictEqual(current().reference, expectedReference) ||
             (previousReceiptId !== undefined &&
               !isDeepStrictEqual(getVaultInjectionReceipt(coreDb, previousReceiptId), active[0]))
           )
             throw new Error('Login authority or generation changed.');
-          // A synchronous rotate precedes its separate canonical publication. Only that
-          // interval may expect the backend successor while the original row is still current.
-          assertCredentialBackendMatchesReference(backend, {
-            ...expectedReference,
-            currentVersion: backendVersion,
-          });
+          assertMaterialCurrent(backendVersion);
         };
         const audited = createVaultUseAuditedBackend({
           backend,
@@ -3074,6 +3114,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 activeLoginRefreshes.add(family);
                 try {
                   await check(expectedReference.currentVersion, true);
+                  // No await separates the final generation read from the first audited resolve.
+                  refreshCancellation.signal.throwIfAborted();
+                  if (!supplyOpen) throw new Error('Login supply is closed.');
+                  assertMaterialCurrent(expectedVersion);
                   const originalMaterial = vaultSecretMaterialToString(
                     await audited.resolve({
                       referenceId: expectedReference.referenceId,
@@ -4488,8 +4532,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               ? { workerStorageChoice: context.workerStorageChoice }
               : {}),
             nativeResume,
-            ...(context.harnessLoginSelection?.preferenceSkip
-              ? { harnessLoginPreferenceSkip: context.harnessLoginSelection.preferenceSkip }
+            ...(context.harnessLoginSelection
+              ? { harnessLoginSelection: context.harnessLoginSelection }
               : {}),
             workspaceRoots: preparedWorkerContext
               ? [

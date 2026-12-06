@@ -1522,7 +1522,9 @@ export function applyControlVault(
           kind: request.kind,
           value: createVaultInjectionReceipt(db, definedFields(request.record)),
         };
-        const previous = request.record.loginBinding?.previousReceiptId;
+        const loginBinding = request.record.loginBinding;
+        const previous =
+          loginBinding?.replacement?.previousReceiptId ?? loginBinding?.previousReceiptId;
         if (previous !== undefined) {
           const changed = db.sqlite
             .prepare(
@@ -2135,8 +2137,14 @@ function applyHarnessLoginNativeEffect(
         : NativeThreadLoginSchema.parse(thread.record.login);
     if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId) return refuse();
     if (previous?.referenceId === reference.referenceId) return null; // A same-family refresh is not a departure.
-    const left = previous?.lastLeftAt[reference.referenceId];
-    if (left && Date.parse(record.now) - Date.parse(left) < 60_000) return refuse();
+    // Replacement ancestry and release were checked in this transaction by the policy borrow.
+    const replacement = input.record.replacement;
+    const priorReceipt = replacement
+      ? getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)
+      : null;
+    const priorGrant = priorReceipt ? getVaultGrant(coreDb, priorReceipt.grantId) : null;
+    if (replacement && (priorReceipt?.revocationStatus !== 'revoked' || !priorGrant))
+      return refuse();
     if (
       !writeControlThreadLoginProjection(workspaceDb, {
         threadId: context.threadId,
@@ -2144,6 +2152,7 @@ function applyHarnessLoginNativeEffect(
         expectedReferenceId: input.record.expectedReferenceId,
         referenceId: reference.referenceId,
         now: record.now,
+        ...(priorGrant ? { continuedReferenceId: priorGrant.vaultReferenceId } : {}),
       })
     )
       return refuse();
