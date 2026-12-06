@@ -1324,7 +1324,14 @@ describe('credential carrier slice 1: Core acceptance', () => {
         ).toBe(true);
       else await close;
       await execution.catch(() => {});
-      expect(native.effects.some((effect) => effect.kind === 'sandbox.delete')).toBe(true);
+      const deletes = native.effects.filter((effect) => effect.kind === 'sandbox.delete');
+      expect(deletes).toHaveLength(1);
+      const created = native.effects.find((effect) => effect.kind === 'sandbox.create');
+      expect(created?.input.sandboxId).toEqual(expect.any(String));
+      expect(deletes[0]).toMatchObject({
+        requestId: expect.stringMatching(/^[0-9a-f]{64}$/),
+        input: { sandboxId: created!.input.sandboxId, incarnationId: created!.input.incarnationId },
+      });
       expect(
         () =>
           native.workerControlGateway.authenticatePackageToken(
@@ -1335,11 +1342,19 @@ describe('credential carrier slice 1: Core acceptance', () => {
           ),
         'revoked binding retained a usable route token'
       ).toThrowError();
-      // AgentSession / Termination permits closing or truthful terminal failure. Both must
-      // retire current authority; a cancelled Turn must not become a reusable binding.
       const retired = f.store.getAgentSession(f.agentSessionId);
-      expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
       expect(retired.stale).toBe(true);
+      // S5-7-NO-FINAL-EXIT: an unproved whole Stop revokes routing, not the Turn's outcome.
+      if (fails) {
+        expect(f.store.getTurnById(f.turn.id)).toMatchObject({ status: 'running' });
+        expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
+          phase: 'closing',
+          fenceRef: null,
+          outcomeRef: null,
+        });
+      } else {
+        expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
+      }
       expect(
         receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)
       ).toEqual(['stale-session']);

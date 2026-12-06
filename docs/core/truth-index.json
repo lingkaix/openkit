@@ -612,6 +612,12 @@
           "lineEnd": 191
         },
         {
+          "name": "revocation closes the binding and fences an unproved removal",
+          "path": "apps/nanocore/src/runtime/credential-carrier.acceptance.test.ts",
+          "lineStart": 1288,
+          "lineEnd": 1288
+        },
+        {
           "path": "apps/nanocore/src/runtime/worker-backend-sessions.test.ts",
           "lineStart": 373,
           "lineEnd": 373,

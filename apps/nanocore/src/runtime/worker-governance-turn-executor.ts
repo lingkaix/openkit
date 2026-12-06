@@ -3683,12 +3683,41 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       })
     );
     for (const [planId, binding] of bindingRevocations) {
+      const attempt = requireSchedulerExecutionAttempt(coreDb, binding.attemptId);
+      // The live N=1 closeout may already have consumed whole Stop while Vault joined it.
+      // Absence alone is not a removal result, and a binding command still owns its own gate.
+      if (
+        scope === 'grant' &&
+        attempts.some(
+          ({ attempt: original, execution }) =>
+            original.attemptId === attempt.attemptId && execution
+        )
+      ) {
+        const joined = requireNanoHostObservation(
+          coreDb,
+          (sqlite) => {
+            const placement = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+            if (
+              !placement ||
+              cleanups.get(placement.sandboxBindingRef)?.attemptId !== placement.attemptId
+            )
+              return 'missing';
+            const result = this.readGrantRemovalDelete(coreDb, placement);
+            if (result !== 'consumed') return result;
+            const resident = sqlite
+              .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+              .get(placement.sandboxBindingRef);
+            return resident ? 'unproved' : 'consumed';
+          },
+          this.readNanoHostEnvironment
+        );
+        if (joined === 'consumed') continue;
+        if (joined === 'unproved') throw new Error('Original grant removal Delete is unproved.');
+      }
       if (!this.executionBackend.revokeCredentialBinding)
         throw new Error('Placement credential revocation is unavailable.');
       const result = await this.executionBackend.revokeCredentialBinding({
-        ...schedulerExecutionCorrelation(
-          requireSchedulerExecutionAttempt(coreDb, binding.attemptId)
-        ),
+        ...schedulerExecutionCorrelation(attempt),
         declarationId: binding.declarationId,
         planId,
         receiptId: binding.receiptId,
@@ -3775,7 +3804,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.hasConsumedGrantRemovalDelete(coreDb, placement)
+                  this.readGrantRemovalDelete(coreDb, placement) === 'consumed'
                 );
               },
               this.readNanoHostEnvironment
@@ -3798,11 +3827,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
   }
 
-  /** Reads the matched delete already consumed by the Turn that grant removal joined. */
-  private hasConsumedGrantRemovalDelete(
+  /** Reads the original Delete without giving grant removal another first send. */
+  private readGrantRemovalDelete(
     coreDb: CoreDb,
     placement: WorkerBackendSessionRecord
-  ): boolean {
+  ): 'missing' | 'unproved' | 'consumed' {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
     const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
@@ -3825,7 +3854,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             executionId: string;
             stepId: string;
           }[];
-          if (rows.length !== 1) return false;
+          if (!rows.length) return 'missing';
+          if (rows.length !== 1) return 'unproved';
           const { executionId, stepId } = rows[0]!;
           const deletion = readExecutionJournalInvocation(workspace, {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
@@ -3840,20 +3870,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             deletion.control.target?.targetId !== placement.runtimeTargetId ||
             !isDeepStrictEqual(deletion.control.outputRefs, [result])
           )
-            return false;
-          return (
-            readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
-              ({ inspection }) =>
-                inspection.state === 'completed' &&
-                inspection.control.kind === 'consume-receipt' &&
-                inspection.control.attemptId === attemptId &&
-                inspection.control.operationId === requestId &&
-                inspection.control.fingerprint ===
-                  commandInputHash({ child: deletion.control.fingerprint, result }) &&
-                isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
-                isDeepStrictEqual(inspection.control.outputRefs, [result])
-            ).length === 1
+            return 'unproved';
+          const consumed = readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
+            ({ inspection }) =>
+              inspection.state === 'completed' &&
+              inspection.control.kind === 'consume-receipt' &&
+              inspection.control.attemptId === attemptId &&
+              inspection.control.operationId === requestId &&
+              inspection.control.fingerprint ===
+                commandInputHash({ child: deletion.control.fingerprint, result }) &&
+              isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
+              isDeepStrictEqual(inspection.control.outputRefs, [result])
           );
+          return consumed.length === 1 ? 'consumed' : 'unproved';
         })
         .deferred();
     } finally {
