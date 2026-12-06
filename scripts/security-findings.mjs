@@ -113,6 +113,11 @@ function sameBinding(finding, record) {
       JSON.stringify([...record.advisoryIds].sort())
   );
 }
+/** Engineer acceptance binds the exploitation facts known when it was decided. */
+function acceptedAdmissionCurrent(record, finding) {
+  if (record.status !== 'accepted') return;
+  if (finding.fixAvailable === true || finding.knownExploited !== record.knownExploited) refuse();
+}
 /** Validate one of the three admitted K/C closure profiles at the explicit current clock. */
 function cleared(record, now) {
   const decision = record.decision;
@@ -190,6 +195,7 @@ export function assertReleaseFindingGate({ findings, register, now, onClear }) {
       ['K', 'C'].includes(previous?.class);
     if (!urgent) continue;
     if (!previous || !sameBinding(finding, previous)) refuse();
+    acceptedAdmissionCurrent(previous, finding);
     cleared(previous, now);
     onClear?.(previous);
     finding.advisoryIds.forEach((id) => {

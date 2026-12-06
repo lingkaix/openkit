@@ -159,25 +159,24 @@ test('a reviewed not_affected record is admitted and an unreviewed one is refuse
 test('an unexpired engineer acceptance is admitted and every other decider is refused', () => {
   const at = NOW - 10 * DAY;
   const reason = 'synthetic';
-  for (const cls of ['K', 'C'])
-    for (const fix of [false, true]) {
-      const found = F({ class: cls, fixAvailable: fix });
-      const a = (overrides = {}) =>
-        R({
-          class: cls,
-          status: 'accepted',
-          ...overrides,
-          decision: { at: iso(at), reviewAt: iso(at + 30 * DAY), reason, ...overrides.decision },
-        });
-      const check = (overrides, label) => refused(G([found], [a(overrides)]), `${label} ${cls}`);
-      admitted(G([found], [a()]), `engineer ${cls}`);
-      for (const role of ['maintainer', 'agent'])
-        check({ decider: { id: 'decider-alias', role } }, `${role} decider`);
-      check({ decision: { reviewAt: iso(NOW) } }, 'expires now');
-      check({ decision: { reviewAt: iso(at + 91 * DAY) } }, 'beyond 90 days');
-      check({ decision: { reason: undefined } }, 'no reason');
-      check({ decision: { at: iso(NOW + DAY) } }, 'future decision');
-    }
+  for (const cls of ['K', 'C']) {
+    const found = F({ class: cls, fixAvailable: false });
+    const a = (overrides = {}) =>
+      R({
+        class: cls,
+        status: 'accepted',
+        ...overrides,
+        decision: { at: iso(at), reviewAt: iso(at + 30 * DAY), reason, ...overrides.decision },
+      });
+    const check = (overrides, label) => refused(G([found], [a(overrides)]), `${label} ${cls}`);
+    admitted(G([found], [a()]), `engineer ${cls}`);
+    for (const role of ['maintainer', 'agent'])
+      check({ decider: { id: 'decider-alias', role } }, `${role} decider`);
+    check({ decision: { reviewAt: iso(NOW) } }, 'expires now');
+    check({ decision: { reviewAt: iso(at + 91 * DAY) } }, 'beyond 90 days');
+    check({ decision: { reason: undefined } }, 'no reason');
+    check({ decision: { at: iso(NOW + DAY) } }, 'future decision');
+  }
   const bound = A({ decision: { at: iso(at), reviewAt: iso(at + 90 * DAY), reason } });
   admitted(G([F()], [bound]), 'exact 90-day bound');
 });
@@ -197,6 +196,37 @@ test('shared advisory identity requires independent clearance for each released 
   refused(
     G(findings, [...records, R(first)]),
     'Conflicting rows for the same exact binding must refuse'
+  );
+});
+
+test('accepted K or C rows expire when a fix appears or exploitation facts change', () => {
+  const accepted = (overrides = {}) =>
+    A({
+      knownExploited: false,
+      class: 'C',
+      ...overrides,
+    });
+  const found = (overrides = {}) =>
+    F({ class: 'C', knownExploited: false, fixAvailable: false, ...overrides });
+  admitted(G([found()], [accepted()]), 'unchanged accepted C');
+  refused(G([found({ fixAvailable: true })], [accepted()]), 'fix became available');
+  refused(G([found({ knownExploited: true })], [accepted()]), 'exploitation escalated');
+  admitted(
+    G(
+      [found({ fixAvailable: true })],
+      [
+        R({
+          class: 'C',
+          status: 'mitigated',
+          decision: {
+            at: iso(NOW - DAY),
+            reviewAt: iso(NOW + DAY),
+            control: { commit: 'd'.repeat(40) },
+          },
+        }),
+      ]
+    ),
+    'mitigated row still admits a fix'
   );
 });
 
