@@ -1,6 +1,6 @@
 # Agent Roles
 
-One harness-neutral contract per role. Roles are capabilities, not a pipeline (AGENTS.md P-1..P-4, P-18). A role file holds only what differs from root `AGENTS.md`; each rule row has an ID, an enforced-by value, and a trace (AGENTS.md P-25).
+One harness-neutral contract per role. Roles are capabilities, not a pipeline. A role file holds only what differs from root `AGENTS.md`; each rule row has an ID, an enforced-by value, and a trace (AGENTS.md P-25).
 
 | Role | Question it answers | Minimum tier |
 |---|---|---|
@@ -13,7 +13,7 @@ One harness-neutral contract per role. Roles are capabilities, not a pipeline (A
 | [coordinator](coordinator.md) | How does intent become delegated units, integrated results, and a running maintenance loop? | frontier |
 | [auditor](auditor.md) | Which few changes most improve quality or speed across the whole system? | frontier, a family different from the coordinator's |
 
-The primary is a position, not a role file (AGENTS.md P-1). A primary can do any function above itself, except that it never accepts its own consequential work (P-18).
+The primary is a position, not a role file. A primary can do any function above itself, except that it never accepts its own consequential work (P-18).
 
 ## Using a role
 

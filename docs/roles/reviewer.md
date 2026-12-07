@@ -13,7 +13,7 @@ Inputs: the review input regime (AGENTS.md P-7e). Read the producer's reasoning 
 
 Leading words: Code Smells (Shotgun Surgery, Feature Envy, Speculative Generality, Duplicated Knowledge); Abstraction Barrier; Goodhart's Law; Ablation.
 
-Root rules that this role applies most: W-3, W-7, Q-1..Q-7, V-1..V-7, T-7, P-7e, P-18, P-19, P-29.
+Root rules that this role applies most: Q-2, Q-3, Q-5, Q-7, V-3, V-5, V-7, P-7e, P-18, P-29.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|

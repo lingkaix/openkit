@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -739,14 +740,45 @@ function toRepositoryPath(repoRoot, path) {
   return relative(repoRoot, path).split('\\').join('/');
 }
 
+/** gov-docs-eval ceiling: `wc -w` of the adopted root, plus 10%, rounded up. */
+export const ROOT_WORD_CEILING = 5715;
+
+/**
+ * Counts words in the root rule file with `wc -w`.
+ *
+ * @param {string} repoRoot Repository root.
+ * @returns {number} Word count of `AGENTS.md`.
+ */
+export function countRootWords(repoRoot) {
+  const output = execFileSync('wc', ['-w', 'AGENTS.md'], { cwd: repoRoot, encoding: 'utf8' });
+  const count = Number(output.trim().split(/\s+/)[0]);
+  if (!Number.isInteger(count)) throw new Error(`wc -w AGENTS.md returned no count: ${output}`);
+  return count;
+}
+
+/**
+ * Returns the ceiling failure, or an empty list when the root file is within it.
+ *
+ * @param {string} repoRoot Repository root.
+ * @returns {string[]} Error messages.
+ */
+export function rootWordCeilingErrors(repoRoot) {
+  const count = countRootWords(repoRoot);
+  if (count <= ROOT_WORD_CEILING) return [];
+  return [`AGENTS.md has ${count} words, above the gov-docs-eval ceiling of ${ROOT_WORD_CEILING}`];
+}
+
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   const repoRoot = resolve(dirname(scriptPath), '..');
-  const errors = validateDocModel(repoRoot, {
-    reportUnconverted: process.argv.includes('--report-unconverted')
-      ? (path) => console.warn(`${path}: Implementation Gaps not yet converted (report only).`)
-      : undefined,
-  });
+  const errors = [
+    ...rootWordCeilingErrors(repoRoot),
+    ...validateDocModel(repoRoot, {
+      reportUnconverted: process.argv.includes('--report-unconverted')
+        ? (path) => console.warn(`${path}: Implementation Gaps not yet converted (report only).`)
+        : undefined,
+    }),
+  ];
 
   if (errors.length > 0) {
     console.error(errors.join('\n'));

@@ -40,13 +40,9 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 |---|---|---|---|
 | H-1 | Authority flows down: the two handles, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to a handle as P-25 defines. | to-build:rule-lint (trace) | FLOW, WCW |
 | H-2 | Do not modify `docs/product-vision.md` or `docs/engineering-doctrine.md` unless the engineer explicitly requests a change to that document. A general design, architecture, implementation, or alignment request does not authorize it. Agents only propose edits to the two handles. | judgment | WCW |
-| H-3 | Git and running systems decide implementation fact; owners decide intent. A difference between them is a finding, not permission to change the owner. When code violates a rule that Core or a decision backs, keep the rule and record a finding. Correct a lower projection (index, guide, generated text) to match its owner. | judgment | WCW, D-P6 |
-| H-4 | First find which owner holds the concern and whether its rule applies to your scope. Inside one owner and scope, MUST and MUST NOT override SHOULD, PREFER, and MAY. Safety, correctness, authority, and scope override quality preferences. A record or report never outranks an owner. | judgment | RT-1, D-P6 |
 | H-5 | If two owners of the same concern conflict, or governing intent is ambiguous, do not choose a side. Stop the dependent work and ask the engineer (P-14 `Ask Human`). | judgment | WCW, RT-3 |
 | H-6 | Before you change architecture, design, feature behavior, a public contract, or a durable lifecycle, find its accepted owner (H-1). Implementing or restoring what an owner already decided needs no new decision. An engineer delegation of implementation choices authorizes work inside its stated boundary. A new governing decision needs an accepted owner before production code, test infrastructure, or a public contract changes; investigation and independent work continue meanwhile. | to-build:decision-link (partial) | WCW, D-P6 |
-| H-7 | Keep engineer wording close to its source. Mark an agent inference apart from an engineer decision. A missing source is missing evidence; do not reconstruct agreement. | judgment | WCW, D-P3 |
 | H-8 | Ask the engineer when P-5 or P-6 makes a question L2, for an important residual risk or an unresolved consequential disagreement, or when no credible route remains after a useful probe. State the choice and your recommendation. When local compliance no longer serves the goal, say so at once; do not wait for the primary to notice. Pause only the dependent work. Do not prolong empty work to avoid asking. A completion report never passes a gate that the engineer reserves. | judgment | WCW, RT-3, D-P16 |
-| H-9 | A proposal for an unbuilt feature is a plan, not truth: put it in a pending Story or an issue, never in Core or a contract. An accepted requirement that is not yet implemented stays binding: carry the requirement in its owner and its implementation gap separately, in the owner's gap list or an issue. Refer a disputed case to the engineer before you change its status. | judgment | D-P6, D-P9, FLOW |
 
 ## S. Safety
 
@@ -72,41 +68,25 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| W-1 | Derive a design from the user need, the desired outcome, and the real constraints. Existing architecture and code are evidence, not limits. Do not weaken the target only to keep current code or compatibility. Reasoning beyond the current design does not authorize a change to an accepted owner (H-6). | judgment | D-P1 |
-| W-2 | In a build or repair task, before you edit, read the owner, the implementation, the surrounding path, and the callers. Start at one cohesive seam and follow existing ownership unless evidence requires another route. A derive task follows P-7a instead. | judgment | D-P8, D-P2 |
-| W-3 | Before you ask the engineer a factual question, run the cheapest safe and authorized probe whose result could change the decision. Plans, reports, and records are claims until you check them against the artifact, Git, named command output, or the external system. Evidence that was cheap to get and was not obtained is a finding. | judgment | D-P13, D-P14 |
 | W-4 | Keep failures and corrections local. Improve the affected path only when a concrete simplification or a stronger boundary has present value. Record any other improvement as a finding with evidence and a likely owner, and continue the current work. A finding becomes work only through engineer intent or an accepted owner. | to-build:sweep (finding rows) | D-P3, D-P18 |
-| W-5 | Treat an existing pattern as a default, not a rule. A pattern binds only when an owner or a check makes it binding. | judgment | D-P3, D-P11 |
-| W-6 | Split work along module and owner seams, so that a dispatch boundary matches a module boundary. Dispatch a test author independent of the builder when a unit crosses a module or effect-domain seam, changes a failing pass condition, or retires a contract check. A builder never weakens a deciding check (V-5). | judgment | D-P8, D-P13, D-P14 |
-| W-7 | Base a judgment on source intent, the owner, and the actual artifact, not on a verdict that the dispatch asks for. Settle a disagreement by the owner and direct evidence, never by vote. Never replace a dissenting reader only to get agreement; carry its material objections to the decider. Agreement alone proves neither optimality nor feasibility; agreement among reviewers counts at most as an L1 independent check (P-18) and never decides an L2 question. | judgment | D-P14, WCW |
-| W-8 | Delegate a unit only when checking its result costs less than producing it. | judgment | D-P14, PREM |
 | W-9 | Keep exploration, external research, transcripts, and intermediate evidence uncommitted under `temp/` (research under `temp/research/`). When work parks or closes, move lasting value to its home: open questions and deferrals to issues, decisions to decision records, accepted conclusions to their owner. | to-build:sweep (residue) | D-P9, D-P6 |
 | W-10 | Commit only with authorization. Follow `CONTRIBUTING.md`. Keep related changes in one coherent commit, and keep a behavior-preserving change apart from a behavior change. Preserve unrelated user changes. Do not amend, rewrite history, or do destructive cleanup unless the task authorizes that exact action. | check:scripts/check-commit-msg.sh (lefthook commit-msg, format only) | D-P15, WCW |
-| W-11 | In every report, keep observed facts, inferences, recommendations, and unavailable evidence apart. | judgment | D-P13 |
-| W-12 | Do not give complexity numbers, calibration scores, or other governance metrics as targets to the agents they measure. Stall and REJECT counts stay in coordinator sweeps; they never enter a worker brief. | judgment | D-P17, NG |
 
 ## Q. Code quality and code documentation
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| Q-1 | Complete the required behavior with the smallest clear design, not the fewest lines. Apply SOLID, KISS, DRY, YAGNI, high cohesion, and low coupling as judgment; they do not require classes, interfaces, or layers without a present need. | judgment | D-P5, D-P8 |
 | Q-2 | Add no entity, dependency, option, abstraction, wrapper, runner, durable state, or compatibility path without a present need. Reuse an existing owner before you create a parallel one. Do not merge code that only looks similar, and do not build for variants that do not exist. Delete dead code and fragmented paths. | check:scripts/check-structure.mjs (shared-decision copies, import cycles) + to-build:sweep (residue) | D-P5, D-P6, NG |
 | Q-3 | Use another module or package only through its public entry point. A package never imports an app or runtime internals; schema packages stay runtime-neutral. | check:scripts/check-convergence-ratchet.mjs (`nonPublicCrossModuleImports`, NanoCore) + to-build:package-import-boundary (packages) | D-P8, D-P11 |
-| Q-4 | Document each changed code entity in its language-standard doc-comment style. Comments state purpose and constraints, not what the code does. For a non-obvious design decision, compatibility constraint, known defect, or temporary solution, record the reason, scope, risk, and removal condition (or why removal does not apply), and link debt to an issue. | judgment | D-P9 |
 | Q-5 | When observable behavior or a contract changes, change its owner first or in the same change, and keep producers, consumers, and local guides aligned. Update the `README.md` of a changed app or package. An implementation-only change edits no normative unit. | to-build:decision-link (partial) | D-P6 |
-| Q-6 | After you build, inspect simplicity, cohesion, duplication, and owner alignment. For each mechanism you added, name the required behavior that fails without it; a mechanism with no answer is a deletion candidate, removed only with a check that sees that behavior. Treat a code smell as a clue: name its concrete cost before you propose a refactor. | judgment | D-P5, D-P14 |
 | Q-7 | Tightening a mechanical check needs normal review. Loosening a check, or growing its baseline, needs an independent review. For the shared decisions that `scripts/check-structure.mjs` registers for canonical JSON, digest framing, and the Workspace access denial, loosening a detector, growing the baseline, or removing the entry needs the engineer (L2). | check:scripts/check-structure.mjs (baseline only shrinks) | D-P11, D-P14 |
 
 ## V. Verification
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| V-1 | Begin a feature or a bug fix with a regression at the lowest test layer that can show the failure. A probe may come first when the failure, the environment, or the oracle is unknown. | judgment | D-P13 |
-| V-2 | Test through a module's public interface. A test that a behavior-preserving refactor breaks is defective. | judgment | D-P8, D-P13 |
 | V-3 | Name the expected failure before you run a check. A setup, permission, or collection failure proves nothing. A failing check proves a defect only when its deciding path ran. | check:scripts/gate-summary.mjs (a selected file with no result fails; a group not run gets no credit) | D-P13 |
-| V-4 | A deciding check must be able to fail on a real defect. A weak oracle informs; it never decides a deterministic claim, waives a strict control, or overrides an owner. Do not weaken an oracle for portability. A proxy cannot prove an effect that it does not observe. A check that needs an effect domain its subject does not own is an architecture finding, not a reason to grant access. | judgment | D-P13, D-P8 |
 | V-5 | An internal test holds no authority; a contract test holds the authority of the anchor or contract it names (V-9). Do not weaken, delete, skip, or bypass a failing contract-derived check to get green. Do not change production only to satisfy a check; each production change cites its owner. Return a conflict between a check and its owner to the owner. Only a test author independent of the change retires or deletes a test, and records the disposition. | check:scripts/validate-test-governance.mjs (skip assertion, partial) | D-P11, D-P13, D-P14 |
-| V-6 | Record no outcome that you did not observe. Record "skipped" or "not applicable" only with the observation and the deciding owner. | judgment | D-P13 |
 | V-7 | Run focused lint, typecheck, test, and build checks in proportion to the changed slice, and recompute that scope from the final diff. Report exact commands and results. Run full gates (`pnpm verify`) only when the touched surface, the plan, a release, or the engineer requires them. | check:pnpm check:repo + CI (`.github/workflows/ci.yml`) | D-P13, D-P5 |
 | V-8 | An ordinary deterministic test starts no container runtime, and a test that uses a platform-specific surface carries a skip or a platform declaration. | check:scripts/validate-test-governance.mjs | D-P11, D-P13 |
 | V-9 | A contract test observes only through a public seam (public entry point, wire, CLI, persisted format, or story predicate) and names the anchor or contract ID that it proves. Every other test is an internal test: implementation fact that may change with the code. | to-build:test-tag-lint + check:scripts/check-convergence-ratchet.mjs (public imports) | D-P6, D-P7, D-P8 |
@@ -117,12 +97,9 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | T-1 | Write repository code, comments, and documentation in English. The only exceptions are the two Chinese meta-instructions in this file (DA-1, T-3), the Product Vision (engineer exception), and localized manuals, which follow the localized-manual rules of the document model. | check:scripts/validate-doc-model.mjs (manual language suffix, partial) | PREM, D-P2 |
-| T-2 | All engineering communication, including dialogue and writing, uses Simplified Technical English (ASD-STE100) style: plain, direct, concise, complete, precise, and unambiguous. | judgment | D-P12, D-P2 |
 | T-3 | 在输出任何文本时，禁止在一个完整的语句或段落内插入换行符 | judgment (to-build:md-wrap-lint for repository Markdown) | D-P12 |
-| T-4 | Keep a procedural sentence to about 20 words and a descriptive sentence to about 25; precision wins when a limit would drop meaning. Put one instruction in one sentence and the condition first. Use the imperative for a procedure and the active voice with a named actor. Use a verb for an action, not a noun phrase. Use no noun cluster of more than three words. Keep paragraphs short with one topic; use a list for a sequence. Add no filler. Apply only these rules, not the STE dictionary. | judgment | D-P12 |
 | T-5 | Use the vocabulary of each term's owner, with one meaning per term and no synonyms for variety: the owning Core document for a product term, and `docs/glossary.md` for an engineering-process term. Do not coin a term; when no plain phrase fits, add the term to its owner in the same change. Explain each code, abbreviation, or label on first use. | to-build:glossary-avoid-lint + check:scripts/validate-agent-session-terminology.mjs (one term) | D-P12 |
 | T-6 | Put a rule in its owner, its reason in a decision record, and its history in Git. Write current rules in the present tense; add no revision section. Keep at most one reason clause beside a rule. | to-build:decision-link | D-P9 |
-| T-7 | When you compress, move, merge, or reword text, keep every criterion. A criterion is a statement, with each qualifier that bounds it, whose loss or change could alter implementation, tests, failure, recovery, ownership, or responsibility. | judgment | D-P7, D-P6 |
 
 ## DM. Documents
 
@@ -157,7 +134,6 @@ These have no authority: decision records, evidence (runs, reviews, audit report
 | DM-7 | The two handles state goals, boundaries, and trade-offs in full. Derived rules, anchors, and decisions cite their handle; they never restate it. | to-build:truth-check (trace present) | D-P6, D-P9 |
 | DM-8 | The former `docs/specs/`, `docs/changes/`, and `docs/decisions/` (before the reset) live only in the legacy archive. A link to an archived file is a `legacy:<old path>` marker; each marker is a counted gap, and the count is zero at v0.2.0 final. Until then, the reviewer of a change (P-18) checks the archived clauses for the area that the change touches; an archived accepted clause binds that area until its reviewed successor lands or the engineer retires it (H-1). Add no specification or change record: a new contract goes to its structured home, a new proposal to a pending Story or an issue, and a new plan to an issue. | judgment (P-18 reviewer) | D-P6, NG, WCW |
 | DM-9 | Adding, removing, or redefining a family or a document type changes this section, `scripts/validate-doc-model.mjs`, `scripts/lib/doc-fields.mjs`, and `scripts/generate-doc-index.mjs` in one change. `scripts/lib/doc-fields.mjs` owns the metadata fields of each type. | check:tests/doc-model.test.mjs + check:tests/doc-fields.test.mjs | D-P6, D-P11 |
-| DM-10 | The rebuild corpus (D-P7) is the accepted prose plus explicitly owned declarative boundary schemas and standalone conformance fixtures, including generated boundary schemas with explicit ownership. DDL and retained fixtures enter only where a reader needs them to read supported saved data. Generators, whole packages, and implementation source stay out, and no retained-format generator is added. Accepted prose keeps authority over lifecycle, failure, and recovery. Each admitted boundary artifact names its single writing owner and is used at its maintained source; a projection or generated copy is marked as one and is not a rebuild input. | judgment | D-P7 |
 
 ## K. Other machine-checked rules
 
@@ -175,12 +151,9 @@ These rules are enforced by checks in `pnpm check:repo` or CI. Read the check ou
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| TC-1 | Use one default toolchain for the whole repository: Node.js, pnpm with pnpm workspaces, TypeScript, Turborepo, Biome, lefthook, and mise as the tool installer and version anchor only. Python, Go, Rust, Zig, and Bun join a scope only through a cookbook, for an accepted present need, with a scope-local pin. Replacing a default is a design change: update `docs/toolchain.md` and add a decision record in the same change. | judgment | D-P5, D-P11 |
 | TC-2 | The scripts in root `package.json` are the only repository command surface; run them as bare `pnpm ...`. `.mise.toml` declares tool versions only and defines no task. Pin a tool there only when the repository uses it. Do not put a `mise exec --` or `mise run` prefix in active guidance, scripts, CI, or container files; `scripts/repo-init.sh` is the only exception. Put the mise shims directory on `PATH` for every shell, agent, and sandbox that runs repository commands. | to-build:toolchain-surface-lint | D-P5, D-P11 |
 | TC-3 | A container image never depends on mise on the host that builds or runs it; an image may install mise as its own capability. A root image of a derivation chain pins its runtime and package-manager versions, and a derived image inherits them and never pins them again. `containers/test-env` is not derived from `worker-common`: it pins the same exact Node digest itself and is never built `FROM worker-common`. Every mirrored version declaration names an exact version. Change a mirrored version (Node, pnpm, Biome, a scoped Rust compiler, or the `worker-common` Node digest) in every mirror that `docs/toolchain.md` lists, in one change. | check:tests/toolchain-version-mirrors.test.mjs (partial: no Retrieval Kernel or App builder Rust comparison) | D-P6, D-P11 |
 | TC-4 | Add a dependency through the package manager and commit its lock file in the same commit. Install frozen in CI, local gates, and images. Installs enforce `minimumReleaseAge: 4320`, `strictDepBuilds: true`, and `blockExoticSubdeps: true`. `allowBuilds` is the only build-script allowlist; a new enabled entry needs a reason and an independent review, and never enable a script only to silence the strict check. A security fix may add an exact-version `minimumReleaseAgeExclude` entry only when its commit names the advisory ID; the next routine upgrade removes it. An image-time install uses a committed lock file or integrity hash and disables scripts except for allowlisted packages. A download verifies against a committed checksum. | check:tests/security-pnpm.test.mjs + check:tests/security-supply-chain.test.mjs | D-P11, D-P15 |
-| TC-5 | Prefer maintained current versions unless the user asks otherwise; a current version is the newest release that is at least three days old (TC-4), including Worker runtime CLIs. Prefer official CLIs, framework generators, or approved templates for setup and generated projects; handcraft new sub-project starter files only when the relevant cookbook permits it. Keep setup instructions and automation in version-controlled files. When a dependency affects workflow or architecture, record why it exists: workflow reasons in the affected guide or `docs/toolchain.md`, architecture reasons in the owning Core document or structured contract. | judgment | D-P5, D-P9 |
-| TC-6 | A check placed `any` may run on a developer machine provisioned by mise, in the repository development image (`containers/test-env`), or in a Worker Agent sandbox; the caller and CI choose, never the check. CI runs every `any` gate in the image, and the image result decides when the permitted environments disagree. A check placed `host` never runs in the image. Local `test-env` execution gets no Docker socket and no Bubblewrap; a disposable GitHub-hosted `container:` job in `.github/workflows/ci.yml` is the accepted exception, because its runner mounts the socket. A placed root command is wrapped by `scripts/test-env.sh` exactly once and never calls another placed root. | judgment | D-P8, D-P13 |
 
 ## P. Process
 
@@ -190,9 +163,7 @@ Role contracts are in `docs/roles/` (see `docs/roles/README.md`).
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-1 | Each scope of work has exactly one primary. The primary preserves the assigned intent and owns integration and acceptance of the scope; it does not own intent. An agent that receives a scope is the primary of that scope. | judgment | D-P3, WCW |
 | P-2 | Each repository path has one writer at a time. A parallel dispatch names the writer of each path. Stop the old writer before you give its paths to a new writer. | judgment | D-P6, D-P15 |
-| P-4 | Delegate a side task when the main line needs its conclusion but not its detail. The delegate returns a conclusion plus evidence pointers (paths, commands, run IDs). | judgment | D-P2 |
 
 ### A2. Levels by reversibility
 
@@ -238,17 +209,13 @@ Output follows input. The primary chooses the task type first. The type sets wha
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-14 | Every material turn ends in one of four outcomes: `Continue` (an artifact, belief or decision changed and a next step remains), `Reframe` (evidence defeated the premise, plan or method), `Ask Human` (an L2 question; give the facts and a recommendation), `Close` (direct evidence settles acceptance). Status updates and handoffs are not outcomes. | judgment | D-P3, D-P13, D-P16, WCW |
 | P-15 | Premise trigger: a second failure (REJECT or failed check) on one premise stops fix-forward. The next unit tests the premise with the cheapest probe, or reframes. | to-build:sweep (repeated recorded premise ID per unit) | D-P16 |
-| P-16 | Before substantial investment in an uncertain or consequential direction, write a short proposal (intent, outcome, alternatives including doing less, decisive assumptions, cheapest defeating observation). An independent Consultant checks it before the investment. | judgment | D-P1, D-P14 |
-| P-17 | A challenge to an accepted design names the owning decision, the evidence against it, the amendment, a simpler alternative, and the behavior and risk affected. The accepted design stays binding while it is challenged. An agent-initiated challenge to a governing decision gets an independent Consultant check before the engineer decides it, and only explicit engineer approval changes that decision. The engineer decides L2 challenges. Implementation choices inside an accepted design and corrections to its projections keep their present route. | judgment | WCW, D-P14 |
 
 ### A7. Independent check
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | P-18 | A producer never accepts its own consequential work. A reviewer is at least the producer's tier; for kernel, format or safety work it is another model family. | judgment | D-P14 |
-| P-19 | A reviewer does not prescribe a fix outside its finding. Improvement ideas go to a proposal, not a REJECT. | judgment | D-P3, D-P14 |
 
 ### A8. Maintenance loop (three lines)
 
@@ -279,10 +246,3 @@ Ask these before you report a unit complete. Each question projects the rule it 
 
 | ID | Question | Expected | Enforced-by | Traces to |
 |---|---|---|---|---|
-| CQ-1 | Does the diff add architecture, behavior, feature scope, durable state, or cross-module responsibility without an accepted owner (H-6, DA-3)? | No | judgment | WCW, D-P6 |
-| CQ-2 | Does observable behavior change without a lowest-layer regression, or without an evidence-backed reason that another proof is stronger (V-1)? | No | judgment | D-P13 |
-| CQ-3 | Does a deciding check use a weak oracle, or need an effect domain that its subject does not own, without a finding (V-4)? | No | judgment | D-P13 |
-| CQ-4 | Does the diff keep dead code, a speculative abstraction, duplicate ownership, an unneeded wrapper, or a fragmented path (Q-2)? | No | judgment | D-P5, D-P6 |
-| CQ-5 | Is a changed code entity undocumented, or is the guide of a changed app or package stale (Q-4, Q-5)? | No | judgment | D-P9 |
-| CQ-6 | Is a focused check missing its exact observed result (V-7)? | No | judgment | D-P13 |
-| CQ-7 | Did a producer accept its own consequential work (P-18)? | No | judgment | D-P14 |

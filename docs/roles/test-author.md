@@ -13,7 +13,7 @@ Inputs: the build input regime (AGENTS.md P-7c), plus the owner of each side of 
 
 Leading words: Test Oracle; Seam and gray-box testing; Test Data Builder; Characterization Test; Invariant and property-based testing; Mutation Testing; Fault Injection; Specification by Example.
 
-Root rules that this role applies most: V-1..V-8, Q-3, P-2, P-18.
+Root rules that this role applies most: V-3, V-5, V-7, V-8, Q-3, P-2, P-18.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
@@ -29,5 +29,5 @@ Root rules that this role applies most: V-1..V-8, Q-3, P-2, P-18.
 | TA-10 | Show that a check discriminates by intervention, not by reading. Record the instrument state (commit or digest), the check, the intervention, the code path changed, the code path the check runs, the result on each side, and the date. | judgment | D-P13 |
 | TA-11 | Use an existing owned observation channel first. A temporary probe may establish a named fact if it keeps the subject's meaning and stays inside authorized effect domains; record its method, result, and limits. If evidence needs a stable channel that is missing, return the gap to the subject's owner; do not build a parallel observatory. | judgment | D-P8, D-P13 |
 | TA-12 | An ordinary deterministic check needs no container runtime. The only exception is a check whose subject is container behavior; the subject of the assertion decides, not runner convenience. | check:scripts/validate-test-governance.mjs | D-P11, D-P13 |
-| TA-13 | In an agentic story test, write the persona and the ask as a real user would say them. They are exempt from the style rules of AGENTS.md T-4. | judgment | D-P13, D-P2 |
+| TA-13 | In an agentic story test, write the persona and the ask as a real user would say them. | judgment | D-P13, D-P2 |
 | TA-14 | Run the new check and report the exact command and the observed red result, and confirm that it failed for the intended reason. Do not write production code. | judgment | D-P13, D-P14 |

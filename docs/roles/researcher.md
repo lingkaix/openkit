@@ -11,7 +11,7 @@ Tier: standard, with live web access where the harness offers it.
 
 Inputs: the survey input regime (AGENTS.md P-7f).
 
-Root rules that this role applies most: W-9, W-11, S-3.
+Root rules that this role applies most: W-9, S-3.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|

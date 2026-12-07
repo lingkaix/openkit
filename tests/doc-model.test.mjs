@@ -6,7 +6,13 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
 import { checkDocIndex, generateDocIndex, writeDocIndex } from '../scripts/generate-doc-index.mjs';
-import { classifyDocuments, validateDocModel } from '../scripts/validate-doc-model.mjs';
+import {
+  classifyDocuments,
+  countRootWords,
+  ROOT_WORD_CEILING,
+  rootWordCeilingErrors,
+  validateDocModel,
+} from '../scripts/validate-doc-model.mjs';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const roots = new Set();
@@ -247,6 +253,17 @@ describe('documentation index generator', () => {
     assert.ok(!first.includes('## Change Plans'));
     assert.ok(first.includes('## Core Model'));
     assert.ok(first.includes('## Decision Records'));
+  });
+
+  it('rejects a root rule file above the gov-docs-eval word ceiling', () => {
+    assert.ok(countRootWords(repoRoot) <= ROOT_WORD_CEILING);
+    assert.deepEqual(rootWordCeilingErrors(repoRoot), []);
+    const root = fixture();
+    write(root, 'AGENTS.md', `${'word '.repeat(ROOT_WORD_CEILING + 1)}\n`);
+    const errors = rootWordCeilingErrors(root);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /gov-docs-eval ceiling/u);
+    assert.match(errors[0], new RegExp(String(ROOT_WORD_CEILING), 'u'));
   });
 
   it('detects index drift and writes the projection', () => {

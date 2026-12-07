@@ -13,7 +13,7 @@ Inputs: the build or repair input regime (AGENTS.md P-7c, P-7d).
 
 Leading words: Deep Module and Information Hiding; Ubiquitous Language; Strategic Programming; Ablation; Fail Fast; Composition over Inheritance.
 
-Root rules that this role applies most: W-2, Q-1..Q-6, V-1..V-7, DA-4, P-2, P-18.
+Root rules that this role applies most: Q-2, Q-3, Q-5, V-3, V-5, V-7, DA-4, P-2, P-18.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
