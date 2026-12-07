@@ -247,6 +247,7 @@ import {
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostThreadAgentSessionBinding,
+  readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
   removeNanoHostSandboxRuntimeByBinding,
   restoreNanoHostSandboxAdmissionIfSafe,
@@ -6348,15 +6349,51 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     environmentPackage: AgentEnvironmentPackage,
     context: WorkerGovernanceMaterializationContext = { workspaceRoots: [] }
   ): Promise<WorkerGovernanceMaterializationRecord> {
-    assertCurrentWorkspaceSources(environmentPackage, this.readRuntimeConfig, this.coreDb);
-    let identity = this.planSession(environmentPackage);
-    this.failedPreSandboxPreparations.delete(identity.packageSnapshotId);
     const attemptId = this.requireAttemptId(environmentPackage.snapshotId);
-    if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase !== 'open')
+    const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+    if (attempt.phase !== 'open')
       throw new WorkerStorageBindingError(
         'authorization_denied',
         'Worker materialization requires its current open admission.'
       );
+    try {
+      return await this.materializeAdmittedSandbox(environmentPackage, context, attemptId);
+    } catch (error) {
+      // An abandoned warm handoff must not leave an accepting resident with no member.
+      // The Native drain rechecks that the exact original is still unbound and idle.
+      const { bindingRef, workspaceId } = attempt;
+      if (bindingRef && bindingRef === context.sandboxBindingRef) {
+        try {
+          const resident = this.readNanoHost((owner) =>
+            readUnboundNanoHostRetiredResident(owner, bindingRef, workspaceId)
+          );
+          if (resident)
+            await drainNanoHostSandboxAdmission(this.harnessWriter(), {
+              sandboxBindingRef: bindingRef,
+              originPhysicalEpoch: resident.originPhysicalEpoch,
+              retiredWorkspaceId: workspaceId,
+            });
+        } catch (cause) {
+          throw new AggregateError(
+            [error, cause],
+            'Worker materialization refused and its drain is unproved.',
+            { cause: error }
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Uses the admitted attempt to prepare the Sandbox and its member before launch. */
+  private async materializeAdmittedSandbox(
+    environmentPackage: AgentEnvironmentPackage,
+    context: WorkerGovernanceMaterializationContext,
+    attemptId: string
+  ): Promise<WorkerGovernanceMaterializationRecord> {
+    assertCurrentWorkspaceSources(environmentPackage, this.readRuntimeConfig, this.coreDb);
+    let identity = this.planSession(environmentPackage);
+    this.failedPreSandboxPreparations.delete(identity.packageSnapshotId);
     const image = environmentPackage.runtime.image;
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
     const harnessCompatibilityKey = nanoHostHarnessCompatibilityKey(environmentPackage);

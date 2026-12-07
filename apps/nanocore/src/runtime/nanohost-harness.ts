@@ -39,6 +39,7 @@ export {
   readNanoHostIdleCloseAuthority,
   readNanoHostMeasuredHarnessIdentity,
   readNanoHostThreadAgentSessionBinding,
+  readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
   type SettleNanoHostHarnessOperationInput,
 } from './nanohost-harness-records.js';

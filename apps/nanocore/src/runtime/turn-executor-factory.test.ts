@@ -11874,8 +11874,14 @@ describe('createConfiguredTurnExecutor', () => {
           .toBeNull();
         const incarnation = nanoHostIncarnationIdFromBackendSessionId(prior.backend.backendSessionId);
         expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(0);
-        workerImage = { kind: 'reference', pullPolicy: 'if-not-present', ref: `sha256:${'7'.repeat(64)}` };
-        const recovered = await run(await entryFor('after_refusal', await thread('after_refusal')));
+        const drain = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare(`SELECT drain_state AS drainState FROM sandbox_runtime_records
+            WHERE sandbox_runtime_id=?`).get(incarnation)
+        );
+        // Exercise the in-process exit on the original contributor Thread and the same image.
+        const recovered = await run(await entryFor('after_refusal', p));
+        expect(drain).toEqual({ drainState: 'draining' });
+        expect(recovered.pkg.runtime.image).toEqual(prior.pkg.runtime.image);
         expect(recovered.backend.sandboxBindingRef).not.toBe(prior.backend.sandboxBindingRef);
         expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete').map(({ input }) => input.sandboxId))
           .toEqual([nanoHostSandboxId(incarnation)]);

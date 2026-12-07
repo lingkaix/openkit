@@ -887,6 +887,25 @@ function drainNanoHostHarnessAdmissionInTransaction(
   }
 }
 
+/** Reads only an open resident left unbound by a completed member retirement. */
+export function readUnboundNanoHostRetiredResident(
+  owner: NanoHostHarnessDb,
+  sandboxBindingRef: string,
+  workspaceId: string
+): { readonly originPhysicalEpoch: string } | undefined {
+  return owner.sqlite
+    .prepare(`SELECT s.origin_physical_epoch AS originPhysicalEpoch FROM sandbox_runtime_records s
+      WHERE s.sandbox_binding_ref=? AND s.lifecycle_state='open' AND s.drain_state='accepting'
+      AND EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
+        AND p.workspace_id=? AND p.state='disposed')
+      AND NOT EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
+        AND p.state IN ('claimed', 'closing'))
+      AND NOT EXISTS (SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id=s.sandbox_runtime_id
+        AND (h.active_turn_count<>0 OR h.open_session_count<>0 OR EXISTS (
+          SELECT 1 FROM agent_session_runtime_bindings b WHERE b.harness_instance_id=h.harness_instance_id)))`)
+    .get(sandboxBindingRef, workspaceId) as { readonly originPhysicalEpoch: string } | undefined;
+}
+
 /**
  * Drains the exact resident and all its Harnesses without claiming unknown cleanup or changing occupancy.
  *
@@ -895,10 +914,20 @@ function drainNanoHostHarnessAdmissionInTransaction(
  */
 export function drainNanoHostSandboxAdmission(
   owner: NanoHostHarnessDb,
-  input: { readonly sandboxBindingRef: string; readonly originPhysicalEpoch: string }
+  input: {
+    readonly sandboxBindingRef: string;
+    readonly originPhysicalEpoch: string;
+    readonly retiredWorkspaceId?: string | undefined;
+  }
 ): void {
   owner.sqlite
     .transaction(() => {
+      if (
+        input.retiredWorkspaceId &&
+        readUnboundNanoHostRetiredResident(owner, input.sandboxBindingRef, input.retiredWorkspaceId)
+          ?.originPhysicalEpoch !== input.originPhysicalEpoch
+      )
+        return;
       owner.sqlite
         .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'draining'
       WHERE sandbox_binding_ref = ? AND origin_physical_epoch = ?`)
