@@ -1,5 +1,7 @@
-import { access, cp, lstat, mkdir, readdir, realpath, rename } from 'node:fs/promises';
+import { access, cp, lstat, mkdir, readdir, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
+import { publishStagedHome } from './staged-home.js';
 
 /** Retained Pi configuration directory, separate from disposable control material. */
 export function piAgentDirectory(stateRoot: string): string {
@@ -39,8 +41,19 @@ async function validateNativeSource(source: string, path = source): Promise<void
   }
 }
 
+/**
+ * Projects the owned identity through Pi's agent `SYSTEM.md` when that native slot is absent.
+ * An existing file keeps its bytes. Project `SYSTEM.md` still wins by Pi's own loader order.
+ */
+async function projectPiIdentity(home: string, identity: string): Promise<void> {
+  const slot = join(home, 'SYSTEM.md');
+  if (await pathExists(slot)) return;
+  await writeFile(slot, `${identity}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+}
+
 /** Seeds only a genuinely absent child home; the Thread lease already supplies the sole writer. */
 export async function initializePiNativeHome(stateRoot: string): Promise<void> {
+  const identity = await readNeutralWorkerIdentity();
   const home = piAgentDirectory(stateRoot);
   const root = await realpath(stateRoot);
   if (await pathExists(home)) {
@@ -53,13 +66,26 @@ export async function initializePiNativeHome(stateRoot: string): Promise<void> {
   if (await pathExists(staging)) throw new Error('Pi native home initialization is incomplete.');
   // Input.environment.HOME is launch supply, not the shim image user's default source.
   const source = process.env.HOME ? resolve(process.env.HOME, '.pi', 'agent') : null;
+  const createdDuring = 'Pi native home was created during initialization.';
   if (!source || within(resolve(stateRoot), source) || !(await pathExists(source))) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectPiIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   const canonicalSource = await realpath(source);
   if (within(root, canonicalSource)) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectPiIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   if (!(await lstat(canonicalSource)).isDirectory())
@@ -71,6 +97,6 @@ export async function initializePiNativeHome(stateRoot: string): Promise<void> {
     errorOnExist: true,
     force: false,
   });
-  if (await pathExists(home)) throw new Error('Pi native home was created during initialization.');
-  await rename(staging, home);
+  if (await pathExists(home)) throw new Error(createdDuring);
+  await publishStagedHome(home, staging, () => projectPiIdentity(staging, identity), createdDuring);
 }

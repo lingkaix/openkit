@@ -24,6 +24,7 @@ import type {
   WorkerResidentSession,
   WorkerResidentTurnInput,
 } from '../adapter-registry.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import type { RuntimeObservation } from '../runtime-capture.js';
 import {
   requestTexts,
@@ -383,11 +384,241 @@ it(
     const original = snapshot(source);
     const inference = await server();
     const session = await open(inference, null, { HOME: join(root, 'wrong-source') });
-    expect(snapshot(home)).toEqual(original);
+    const identity = await readNeutralWorkerIdentity();
+    const copied = snapshot(home);
+    for (const [key, value] of Object.entries(original)) {
+      if (key === 'cordis.patch.yml') {
+        const text = Buffer.from(copied[key] ?? '', 'base64').toString('utf8');
+        expect(text.startsWith(Buffer.from(value, 'base64').toString('utf8'))).toBe(true);
+        expect(text).toContain(identity);
+      } else {
+        expect(copied[key], key).toBe(value);
+      }
+    }
     const result = await (await session.startTurn(turn())).settled;
     expect(result).toMatchObject({ status: 'completed', assistantText: 'native-ok' });
     expect(requestTexts(inference.requests[0]!).join('\n')).toContain('image-default');
+    expect(requestTexts(inference.requests[0]!).join('\n')).toContain(identity);
     expect(snapshot(source)).toEqual(original);
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'turns an empty patch list into one valid system-prompt block',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(join(image, '.dsh', 'cordis.patch.yml'), '[]\n');
+    const inference = await server();
+    const session = await open(inference);
+    const identity = await readNeutralWorkerIdentity();
+    const boot = await deepseekBoot();
+    const patches = boot.loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    const prompt = patches.findLast((entry) => entry.id === 'system-prompt');
+    expect(prompt?.config?.personaPrefix).toBe(identity);
+    const result = await (await session.startTurn(turn())).settled;
+    expect(result).toMatchObject({ status: 'completed', assistantText: 'native-ok' });
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'keeps an authored profile persona ahead of the neutral identity',
+  async () => {
+    const profile = join(image, '.dsh', 'profiles', 'acp');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(
+      join(profile, 'cordis.patch.yml'),
+      "- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    personaPrefix: 'AUTHORED_PROFILE_PERSONA'\n"
+    );
+    const inference = await server();
+    const session = await open(inference);
+    const identity = await readNeutralWorkerIdentity();
+    const result = await (await session.startTurn(turn())).settled;
+    expect(result).toMatchObject({ status: 'completed', assistantText: 'native-ok' });
+    const text = requestTexts(inference.requests[0]!).join('\n');
+    expect(text).toContain('AUTHORED_PROFILE_PERSONA');
+    expect(text).not.toContain(identity);
+    const published = join(home, 'cordis.patch.yml');
+    if (existsSync(published)) expect(readFileSync(published, 'utf8')).not.toContain(identity);
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'merges the neutral identity into an existing system-prompt config',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(
+      join(image, '.dsh', 'cordis.patch.yml'),
+      "- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    includeHarnessIdentity: false\n    personaSuffix: KEEP_SUFFIX\n"
+    );
+    const inference = await server();
+    await open(inference);
+    const identity = await readNeutralWorkerIdentity();
+    const boot = await deepseekBoot();
+    const patches = boot.loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    const prompt = patches.findLast((entry) => entry.id === 'system-prompt');
+    expect(prompt?.config).toMatchObject({
+      includeHarnessIdentity: false,
+      personaPrefix: identity,
+      personaSuffix: 'KEEP_SUFFIX',
+    });
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'keeps an empty toolOrder array when merging the persona',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(
+      join(image, '.dsh', 'cordis.patch.yml'),
+      "- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    toolOrder: []\n"
+    );
+    await open(await server());
+    const identity = await readNeutralWorkerIdentity();
+    const patches =
+      (await deepseekBoot()).loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    const prompt = patches.findLast((entry) => entry.id === 'system-prompt');
+    expect(prompt?.config?.toolOrder).toEqual([]);
+    expect(prompt?.config?.personaPrefix).toBe(identity);
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'keeps an empty plugin config object when merging the persona',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(
+      join(image, '.dsh', 'cordis.patch.yml'),
+      "- id: other-plugin\n  config: {}\n- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    includeHarnessIdentity: false\n"
+    );
+    await open(await server());
+    const patches =
+      (await deepseekBoot()).loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    expect(patches.find((entry) => entry.id === 'other-plugin')?.config).toEqual({});
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'keeps a multiline personaSuffix, including a document marker',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(
+      join(image, '.dsh', 'cordis.patch.yml'),
+      '- id: system-prompt\n  name: \'@deepseek-ai/dsh-system-prompt\'\n  config:\n    personaSuffix: "Line one.\\n---\\nLine two.\\n"\n'
+    );
+    await open(await server());
+    const patches =
+      (await deepseekBoot()).loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    expect(patches.findLast((entry) => entry.id === 'system-prompt')?.config?.personaSuffix).toBe(
+      'Line one.\n---\nLine two.\n'
+    );
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'merges the persona into the last system-prompt row',
+  async () => {
+    mkdirSync(join(image, '.dsh'));
+    writeFileSync(
+      join(image, '.dsh', 'cordis.patch.yml'),
+      "- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    includeHarnessIdentity: true\n- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    includeHarnessIdentity: false\n"
+    );
+    await open(await server());
+    const identity = await readNeutralWorkerIdentity();
+    const patches =
+      (await deepseekBoot()).loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+    const rows = patches.filter((entry) => entry.id === 'system-prompt');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.config).toEqual({ includeHarnessIdentity: true });
+    expect(rows[1]?.config).toEqual({
+      includeHarnessIdentity: false,
+      personaPrefix: identity,
+    });
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'removes a staged image when its patch file cannot be read',
+  async () => {
+    const patch = join(image, '.dsh');
+    mkdirSync(patch);
+    writeFileSync(join(patch, 'cordis.patch.yml'), '- id: acp\n  disabled: true\n');
+    chmodSync(join(patch, 'cordis.patch.yml'), 0o444);
+    chmodSync(patch, 0o500);
+    try {
+      await expect(open(await server())).rejects.toThrow(/EACCES|permission denied/i);
+      expect(existsSync(home)).toBe(false);
+      expect(existsSync(`${home}.initializing`)).toBe(false);
+    } finally {
+      for (const path of [patch, home, `${home}.initializing`]) {
+        if (existsSync(path)) chmodSync(path, 0o700);
+      }
+    }
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'gives a fresh home the neutral identity and keeps the requested objective',
+  async () => {
+    const identity = await readNeutralWorkerIdentity();
+    const inference = await server();
+    const session = await open(inference);
+    const legal = 'Compare the two contracts and state which obligations differ.';
+    const invoice = 'Summarize the invoice total, tax, and due date.';
+    for (const [prompt, turnId] of [
+      [legal, 'native-legal'],
+      [invoice, 'native-invoice'],
+    ] as const) {
+      const input = { ...turn(), turnId, turnInput: prompt };
+      expect((await (await session.startTurn(input)).settled).status).toBe('completed');
+      const request = inference.requests.findLast((entry) =>
+        requestTexts(entry).join('\n').includes(prompt)
+      );
+      expect(request, prompt).toBeDefined();
+      const text = requestTexts(request!).join('\n');
+      expect(text).toContain(identity);
+      expect(text).toContain(prompt);
+      expect(request?.body.tools?.some((tool) => tool.function.name === 'bash')).toBe(true);
+    }
+    const before = readFileSync(join(home, 'cordis.patch.yml'), 'utf8');
+    expect(before).toContain(identity);
+    await session.close();
+    await open(inference);
+    expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).toBe(before);
+  },
+  NATIVE_FIXTURE_TIMEOUT
+);
+
+it(
+  'lets an authored DeepSeek persona win over the neutral identity',
+  async () => {
+    const identity = await readNeutralWorkerIdentity();
+    const authored = 'AUTHORED_DEEPSEEK_PERSONA keep the legal comparison objective.';
+    mkdirSync(home);
+    const patch = `- id: system-prompt\n  name: '@deepseek-ai/dsh-system-prompt'\n  config:\n    personaPrefix: '${authored}'\n`;
+    writeFileSync(join(home, 'cordis.patch.yml'), patch);
+    const inference = await server();
+    const session = await open(inference);
+    const prompt = 'Compare the two contracts and state which obligations differ.';
+    expect((await (await session.startTurn({ ...turn(), turnInput: prompt })).settled).status).toBe(
+      'completed'
+    );
+    const text = requestTexts(inference.requests[0]!).join('\n');
+    expect(text).toContain(authored);
+    expect(text).toContain(prompt);
+    expect(text).not.toContain(identity);
+    expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).toBe(patch);
+    expect(inference.requests[0]?.body.tools?.some((tool) => tool.function.name === 'bash')).toBe(
+      true
+    );
   },
   NATIVE_FIXTURE_TIMEOUT
 );
@@ -442,17 +673,19 @@ it.each(['unreadable', 'special', 'escape', 'staging'])(
   }
 );
 
-it('creates an empty home with no source and does not read a source inside stateRoot', async () => {
+it('projects only the neutral identity when no image source is outside retained state', async () => {
+  const identity = await readNeutralWorkerIdentity();
   const inference = await server();
   await open(inference);
-  expect(snapshot(home)).toEqual({});
+  expect(Object.keys(snapshot(home))).toEqual(['cordis.patch.yml']);
+  expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).toContain(identity);
   await sessions.pop()!.close();
   rmSync(home, { recursive: true });
   vi.stubEnv('HOME', state);
   mkdirSync(join(state, '.dsh'));
   writeFileSync(join(state, '.dsh', 'not-an-image'), 'keep');
   await open(inference);
-  expect(snapshot(home)).toEqual({});
+  expect(Object.keys(snapshot(home))).toEqual(['cordis.patch.yml']);
   expect(readFileSync(join(state, '.dsh', 'not-an-image'), 'utf8')).toBe('keep');
 });
 
@@ -576,7 +809,7 @@ it('does not seed from a source whose canonical path is inside the retained root
   symlinkSync(inside, join(image, '.dsh'));
   const inference = await server();
   await open(inference);
-  expect(snapshot(home)).toEqual({});
+  expect(Object.keys(snapshot(home))).toEqual(['cordis.patch.yml']);
   expect(readFileSync(join(inside, 'record'), 'utf8')).toBe('keep');
 });
 
@@ -646,7 +879,7 @@ it('refuses a dangling staging link and leaves it untouched', async () => {
 });
 
 it(
-  'overrides a protected conflict in image defaults without editing source or copied profile',
+  'overrides a protected conflict in image defaults without editing source or the authored row',
   async () => {
     const source = join(image, '.dsh');
     mkdirSync(source);
@@ -658,9 +891,9 @@ it(
     expect(result.status).toBe('completed');
     expect(result.diagnostics?.nativeConfiguration).toMatch(/warning.*protected/i);
     expect(snapshot(source)).toEqual(before);
-    expect(readFileSync(join(home, 'cordis.patch.yml'), 'utf8')).toBe(
-      '- id: acp\n  disabled: true\n'
-    );
+    const copied = readFileSync(join(home, 'cordis.patch.yml'), 'utf8');
+    expect(copied.startsWith('- id: acp\n  disabled: true\n')).toBe(true);
+    expect(copied).toContain('personaPrefix:');
   },
   NATIVE_FIXTURE_TIMEOUT
 );
@@ -708,7 +941,7 @@ it('does not seed from a lexical source inside stateRoot linked to an outside di
   symlinkSync(work, join(state, '.dsh'));
   const inference = await server();
   await open(inference);
-  expect(snapshot(home)).toEqual({});
+  expect(Object.keys(snapshot(home))).toEqual(['cordis.patch.yml']);
   expect(readFileSync(join(work, 'record'), 'utf8')).toBe('outside');
 });
 
@@ -794,6 +1027,21 @@ function snapshot(directory: string): Record<string, string> {
   walk(directory, '');
   return result;
 }
+/** Pinned boot parser used to judge the patch file the adapter published. */
+async function deepseekBoot(): Promise<{
+  loadOptionalPatches(
+    bin: string,
+    path: string
+  ): readonly { id?: string; config?: Record<string, unknown> }[] | undefined;
+  composeEntries(
+    layers: readonly (readonly unknown[])[]
+  ): readonly { id?: string; config?: Record<string, unknown> }[];
+}> {
+  const anchor = createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json');
+  const native = createRequire(anchor);
+  return import(pathToFileURL(native.resolve('@deepseek-ai/dsh-app-boot')).href);
+}
+
 /** Uses the existing synthetic loopback provider with the real runtime. */
 async function server(): Promise<SyntheticInference> {
   const inference = await startSyntheticInference(() => ({ text: 'native-ok' }));

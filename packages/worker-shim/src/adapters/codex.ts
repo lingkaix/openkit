@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { isRecord } from '@openkit/protocol';
 import {
   isProtectedNativeEnvironmentName,
@@ -23,6 +24,7 @@ import type {
 import { CodexRuntimeCapture } from '../codex-runtime-capture.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import { NativeRuntimeCapture, runtimeRef } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
@@ -1970,6 +1972,43 @@ export interface CodexResidentLaunch {
   readonly stopGraceMs?: number;
 }
 
+/** Left in CODEX_HOME when a projection is interrupted. The next open fails closed instead of skipping it. */
+const CODEX_IDENTITY_INCOMPLETE = '.openkit-codex-identity-incomplete';
+
+/**
+ * Projects the owned identity through Codex `model_instructions_file` only when
+ * `CODEX_HOME` has no entries. That key replaces the pinned base instructions.
+ * A home that already has files keeps every byte. The marker is written first and
+ * removed only after both files exist, so a failed or interrupted projection cannot
+ * be treated as an initialized home.
+ */
+async function projectCodexIdentity(stateRoot: string, identity: string): Promise<void> {
+  const root = resolve(stateRoot);
+  const names = await readdir(root);
+  if (names.includes(CODEX_IDENTITY_INCOMPLETE)) {
+    throw new Error('Codex native home initialization is incomplete.');
+  }
+  if (names.length > 0) return;
+  const marker = join(root, CODEX_IDENTITY_INCOMPLETE);
+  const instructions = join(root, 'model-instructions.md');
+  const config = join(root, 'config.toml');
+  await writeFile(marker, 'incomplete\n', { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  try {
+    await writeFile(instructions, `${identity}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await writeFile(config, `model_instructions_file = ${JSON.stringify(instructions)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+  } catch (error) {
+    await rm(instructions, { force: true });
+    await rm(config, { force: true });
+    await rm(marker, { force: true });
+    throw error;
+  }
+  await rm(marker);
+}
+
 /**
  * Opens one binding. A rejection means no Codex process remains. When the process was spawned
  * and its exit cannot be proved, the returned session has an unknown handle and `close` rejects
@@ -1990,7 +2029,9 @@ export async function openCodexResidentSession(
     }
     assertLaunchEnvironment(input.environment, secrets);
     const resumeThreadId = input.resumeReference ? decodeThreadId(input.resumeReference) : null;
+    const identity = await readNeutralWorkerIdentity();
     await mkdir(input.stateRoot, { recursive: true, mode: 0o700 });
+    await projectCodexIdentity(input.stateRoot, identity);
     const child = (
       launch?.spawnProcess ??
       ((binary, args, options) =>

@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { access, cp, lstat, mkdir, readdir, realpath, rename } from 'node:fs/promises';
+import { access, cp, lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import type { OpenCodeClient } from '@opencode/client';
 import {
   compareCodeUnits,
+  isRecord,
   REASONING_EFFORT_LEVELS,
   ReasoningEffortSchema,
 } from '@openkit/protocol';
@@ -28,6 +29,7 @@ import type {
 import { WorkerControlError } from '../control-client.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import {
   NativeRuntimeCapture,
@@ -40,6 +42,7 @@ import {
 } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
 import { OPENCODE_PLUGIN_SOURCE } from './opencode-plugin.js';
+import { publishStagedHome } from './staged-home.js';
 
 /** Slash-free native provider id for the trusted relay. It is not an AEP provider instance id. */
 export const OPENCODE_PROVIDER_ID = 'openkit-worker-inference';
@@ -1303,8 +1306,48 @@ async function validateNativeSource(source: string, path = source): Promise<void
   }
 }
 
+/**
+ * Projects the owned identity through OpenCode's build-agent `system` value when that
+ * native slot is absent. An existing non-empty value keeps its bytes.
+ */
+async function projectOpenCodeIdentity(home: string, identity: string): Promise<void> {
+  const path = join(home, 'opencode.json');
+  if (!(await pathExists(path))) {
+    await writeFile(
+      path,
+      `${JSON.stringify({ agents: { build: { system: identity } } }, null, 2)}\n`,
+      {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      }
+    );
+    return;
+  }
+  const raw = await readFile(path, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('OpenCode native configuration is not valid JSON.');
+  }
+  if (!isRecord(parsed)) throw new Error('OpenCode native configuration is not an object.');
+  const agents = isRecord(parsed.agents) ? parsed.agents : undefined;
+  const build = agents && isRecord(agents.build) ? agents.build : undefined;
+  if (typeof build?.system === 'string' && build.system.length > 0) return;
+  const next = {
+    ...parsed,
+    agents: {
+      ...(agents ?? {}),
+      build: { ...(build ?? {}), system: identity },
+    },
+  };
+  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
 /** Seeds only an absent native configuration home under the existing Thread writer lease. */
 async function initializeNativeHome(stateRoot: string): Promise<void> {
+  const identity = await readNeutralWorkerIdentity();
   const home = join(stateRoot, 'config');
   const root = await realpath(stateRoot);
   if (await pathExists(home)) {
@@ -1318,13 +1361,26 @@ async function initializeNativeHome(stateRoot: string): Promise<void> {
     throw new Error('OpenCode native home initialization is incomplete.');
   // The shim image user's home, never the redirected launch HOME, owns defaults.
   const source = process.env.HOME ? resolve(process.env.HOME, '.config', 'opencode') : null;
+  const createdDuring = 'OpenCode native home was created during initialization.';
   if (!source || within(resolve(stateRoot), source) || !(await pathExists(source))) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectOpenCodeIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   const canonicalSource = await realpath(source);
   if (within(root, canonicalSource)) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectOpenCodeIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   if (!(await lstat(canonicalSource)).isDirectory()) {
@@ -1337,9 +1393,13 @@ async function initializeNativeHome(stateRoot: string): Promise<void> {
     errorOnExist: true,
     force: false,
   });
-  if (await pathExists(home))
-    throw new Error('OpenCode native home was created during initialization.');
-  await rename(staging, home);
+  if (await pathExists(home)) throw new Error(createdDuring);
+  await publishStagedHome(
+    home,
+    staging,
+    () => projectOpenCodeIdentity(staging, identity),
+    createdDuring
+  );
 }
 
 async function prepareDirectories(input: WorkerResidentOpenInput): Promise<{

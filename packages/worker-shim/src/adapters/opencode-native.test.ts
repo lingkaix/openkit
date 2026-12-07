@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { WorkerResidentSession, WorkerResidentTurnInput } from '../adapter-registry.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import { startSyntheticCapability } from '../test-support/synthetic-capability.js';
 import { requestTexts, startSyntheticInference } from '../test-support/synthetic-inference.js';
 import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID, opencodeAdapter } from './opencode.js';
@@ -352,7 +353,65 @@ it('initializes image defaults once and applies them on a native Turn', async ()
   ).join(' ');
   expect(text).toContain('image-default-marker');
   expect(text).not.toContain('changed-source');
+  expect(text).not.toContain(await readNeutralWorkerIdentity());
   expect(snapshot(home)).toEqual(original);
+}, 60000);
+
+it('gives a fresh home the neutral identity and keeps the requested objective', async () => {
+  const identity = await readNeutralWorkerIdentity();
+  const f = await fixture();
+  const legal = 'Compare the two contracts and state which obligations differ.';
+  const invoice = 'Summarize the invoice total, tax, and due date.';
+  for (const [prompt, turnId] of [
+    [legal, 'tu_00000000-0000-7000-8000-0000000000b1'],
+    [invoice, 'tu_00000000-0000-7000-8000-0000000000b2'],
+  ] as const) {
+    expect(
+      (await (await f.session.startTurn({ ...f.turn(), turnId, turnInput: prompt })).settled).status
+    ).toBe('completed');
+    const request = f.inference.requests.findLast((entry) =>
+      requestTexts(entry).join('\n').includes(prompt)
+    );
+    expect(request, prompt).toBeDefined();
+    const text = requestTexts(request!).join('\n');
+    expect(text).toContain(identity);
+    expect(text).toContain(prompt);
+    expect(text).not.toContain('You are OpenCode, a coding agent');
+    expect(JSON.stringify(request!.body.tools ?? '')).not.toBe('[]');
+  }
+  const slot = readFileSync(join(home, 'opencode.json'), 'utf8');
+  expect(slot).toContain(identity);
+  const before = slot;
+  await f.session.close();
+  control = join(root, 'successor-control');
+  mkdirSync(control);
+  const successor = await fixture();
+  expect(readFileSync(join(home, 'opencode.json'), 'utf8')).toBe(before);
+  await successor.session.close();
+}, 60000);
+
+it('lets an authored OpenCode system prompt win over the neutral identity', async () => {
+  const identity = await readNeutralWorkerIdentity();
+  const authored = 'AUTHORED_OPENCODE_SYSTEM keep the invoice objective.';
+  writeFileSync(
+    join(work, 'opencode.json'),
+    JSON.stringify({ agents: { build: { system: authored } } })
+  );
+  const f = await fixture();
+  const prompt = 'Summarize the invoice total, tax, and due date.';
+  expect(
+    (await (await f.session.startTurn({ ...f.turn(), turnInput: prompt })).settled).status
+  ).toBe('completed');
+  const text = requestTexts(
+    f.inference.requests.findLast((entry) => requestTexts(entry).join('\n').includes(prompt))!
+  ).join('\n');
+  expect(text).toContain(authored);
+  expect(text).toContain(prompt);
+  expect(text).not.toContain(identity);
+  expect(readFileSync(join(work, 'opencode.json'), 'utf8')).toBe(
+    JSON.stringify({ agents: { build: { system: authored } } })
+  );
+  await f.session.close();
 }, 60000);
 
 it.each(['unreadable', 'source-parent', 'escape', 'staging', 'destination', 'special'])(
@@ -490,12 +549,27 @@ it.each(['lexical', 'canonical'])(
     }
     const f = await fixture();
     expect(existsSync(home)).toBe(true);
-    expect(snapshot(home)).toEqual({});
+    const identity = await readNeutralWorkerIdentity();
+    expect(Object.keys(snapshot(home))).toEqual(['opencode.json']);
+    expect(JSON.parse(readFileSync(join(home, 'opencode.json'), 'utf8'))).toMatchObject({
+      agents: { build: { system: identity } },
+    });
     expect(readFileSync(join(source, 'canary'), 'utf8')).toBe('not-an-image-default');
     await f.session.close();
   },
   60000
 );
+
+it('removes a staged image when its configuration is not valid JSON', async () => {
+  const source = join(image, '.config', 'opencode');
+  mkdirSync(source, { recursive: true });
+  writeFileSync(join(source, 'opencode.json'), '{not json\n');
+  await expect(fixture()).rejects.toThrow('OpenCode native configuration is not valid JSON.');
+  expect(existsSync(home)).toBe(false);
+  expect(existsSync(`${home}.initializing`)).toBe(false);
+  await expect(fixture()).rejects.toThrow('OpenCode native configuration is not valid JSON.');
+  expect(existsSync(home)).toBe(false);
+});
 
 it('does not overwrite a destination published during image copying', async () => {
   const source = join(image, '.config', 'opencode');

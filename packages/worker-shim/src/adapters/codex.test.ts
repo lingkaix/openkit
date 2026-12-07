@@ -17,7 +17,7 @@ import fs, {
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { AgentEnvironmentLlmSchema } from '@openkit/config-schema';
@@ -41,6 +41,7 @@ import type {
 import { CodexRuntimeCapture } from '../codex-runtime-capture.js';
 import type { SandboxIntegrationClient } from '../integration-client.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import type { RuntimeCaptureInput } from '../runtime-capture.js';
 import { runResidentTurn } from '../turn.js';
 import {
@@ -77,6 +78,25 @@ if (!triple) throw new Error(`Unsupported Codex test platform ${platform}`);
 const vendorPackage = createRequire(packageJson).resolve(
   `@openai/codex-${process.platform === 'win32' ? 'win32' : process.platform}-${process.arch}/package.json`
 );
+const codexWriteFault = vi.hoisted(() => ({ failConfig: false }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    writeFile: async (
+      path: Parameters<typeof actual.writeFile>[0],
+      data: Parameters<typeof actual.writeFile>[1],
+      options?: Parameters<typeof actual.writeFile>[2]
+    ) => {
+      if (codexWriteFault.failConfig && String(path).endsWith(`${sep}config.toml`)) {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      }
+      return actual.writeFile(path, data, options);
+    },
+  };
+});
+
 const vendorBinary = join(
   vendorPackage,
   '..',
@@ -90,6 +110,7 @@ const sessions: WorkerResidentSession[] = [];
 const closers: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  codexWriteFault.failConfig = false;
   await Promise.all(sessions.splice(0).map((session) => session.close().catch(() => undefined)));
   await Promise.all(closers.splice(0).map((close) => close()));
 });
@@ -2250,7 +2271,53 @@ describe('Codex App Server adapter', () => {
     expect(spawned).toBe(false);
   });
 
-  it('starts with the complete retained home and no generated base config', async () => {
+  it('does not leave an initialized home when the config write fails', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    codexWriteFault.failConfig = true;
+    let spawned = false;
+    await expect(
+      openCodexResidentSession(openInput(roots), {
+        spawnProcess: () => {
+          spawned = true;
+          return controlledPeer();
+        },
+      })
+    ).rejects.toThrow(/ENOSPC/);
+    expect(spawned).toBe(false);
+    expect(await readdir(roots.state)).toEqual([]);
+    codexWriteFault.failConfig = false;
+    const session = await openCodexResidentSession(openInput(roots), {
+      spawnProcess: () => controlledPeer(),
+    });
+    sessions.push(session);
+    const instructions = join(roots.state, 'model-instructions.md');
+    expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(
+      `model_instructions_file = ${JSON.stringify(instructions)}\n`
+    );
+    expect(await readdir(roots.state)).not.toContain('.openkit-codex-identity-incomplete');
+  });
+
+  it('refuses a Codex home left incomplete by an interrupted projection', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    await writeFile(join(roots.state, 'model-instructions.md'), 'partial\n');
+    await writeFile(join(roots.state, '.openkit-codex-identity-incomplete'), 'incomplete\n');
+    let spawned = false;
+    await expect(
+      openCodexResidentSession(openInput(roots), {
+        setupTimeoutMs: 500,
+        spawnProcess: () => {
+          spawned = true;
+          return controlledPeer();
+        },
+      })
+    ).rejects.toThrow(/incomplete/);
+    expect(spawned).toBe(false);
+    expect(await readFile(join(roots.state, 'model-instructions.md'), 'utf8')).toBe('partial\n');
+  });
+
+  it('projects the neutral identity into an empty home and no other base config', async () => {
     const roots = await tempRoots();
     closers.push(async () => rm(roots.base, { recursive: true, force: true }));
     let environment: NodeJS.ProcessEnv | undefined;
@@ -2263,11 +2330,92 @@ describe('Codex App Server adapter', () => {
     });
     sessions.push(session);
     expect(environment?.CODEX_HOME).toBe(roots.state);
-    await expect(readFile(join(roots.state, 'config.toml'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
+    const identity = await readNeutralWorkerIdentity();
+    const instructions = join(roots.state, 'model-instructions.md');
+    expect(await readFile(instructions, 'utf8')).toBe(`${identity}\n`);
+    expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(
+      `model_instructions_file = ${JSON.stringify(instructions)}\n`
+    );
+    expect(await readdir(roots.state)).toEqual(
+      expect.arrayContaining(['config.toml', 'model-instructions.md'])
+    );
     expect(await walk(roots.control)).toEqual([]);
     expect((await session.nativeHandle()).state).toBe('pending');
+  });
+
+  it('gives a fresh home the neutral identity and keeps an authored prompt', async () => {
+    const identity = await readNeutralWorkerIdentity();
+    const legal = 'Compare the two contracts and state which obligations differ.';
+    const invoice = 'Summarize the invoice total, tax, and due date.';
+    const fresh = await tempRoots();
+    closers.push(async () => rm(fresh.base, { recursive: true, force: true }));
+    const inference = await responsesServer();
+    const session = await testAdapter.openSession(
+      openInput(fresh, {
+        inferenceBaseUrl: `http://127.0.0.1:${inference.port}/inference/v1`,
+        capabilityBaseUrl: 'http://127.0.0.1:9',
+      })
+    );
+    sessions.push(session);
+    for (const prompt of [legal, invoice]) {
+      expect((await (await session.startTurn(turnInput(fresh, [], prompt))).settled).status).toBe(
+        'completed'
+      );
+      const body = inference.bodies.findLast((entry) => entry.includes(prompt));
+      expect(body, prompt).toBeDefined();
+      expect(body).toContain(identity);
+      expect(body).toContain(prompt);
+      expect(body).not.toContain('You are Codex');
+      const parsed = JSON.parse(body!) as {
+        tools?: unknown[];
+        input?: Array<{ type?: string; tools?: unknown[] }>;
+      };
+      const toolList = Array.isArray(parsed.tools)
+        ? parsed.tools
+        : parsed.input?.find((item) => Array.isArray(item.tools))?.tools;
+      expect(toolList?.length).toBeGreaterThan(0);
+    }
+    const before = await readFile(join(fresh.state, 'model-instructions.md'), 'utf8');
+    await session.close();
+    const successor = await testAdapter.openSession(
+      openInput(fresh, {
+        inferenceBaseUrl: `http://127.0.0.1:${inference.port}/inference/v1`,
+        capabilityBaseUrl: 'http://127.0.0.1:9',
+      })
+    );
+    sessions.push(successor);
+    expect(await readFile(join(fresh.state, 'model-instructions.md'), 'utf8')).toBe(before);
+    await successor.close();
+
+    const authoredRoots = await tempRoots();
+    closers.push(async () => rm(authoredRoots.base, { recursive: true, force: true }));
+    const authoredText = 'AUTHORED_CODEX_INSTRUCTIONS keep this legal comparison objective.';
+    const authoredFile = join(authoredRoots.state, 'authored-instructions.md');
+    await writeFile(authoredFile, `${authoredText}\n`);
+    await writeFile(
+      join(authoredRoots.state, 'config.toml'),
+      `model_instructions_file = ${JSON.stringify(authoredFile)}\n`
+    );
+    const authoredInference = await responsesServer();
+    const authored = await testAdapter.openSession(
+      openInput(authoredRoots, {
+        inferenceBaseUrl: `http://127.0.0.1:${authoredInference.port}/inference/v1`,
+        capabilityBaseUrl: 'http://127.0.0.1:9',
+      })
+    );
+    sessions.push(authored);
+    const prompt = 'Compare the two contracts and state which obligations differ.';
+    expect(
+      (await (await authored.startTurn(turnInput(authoredRoots, [], prompt))).settled).status
+    ).toBe('completed');
+    const authoredBody = authoredInference.bodies.findLast((entry) => entry.includes(prompt));
+    expect(authoredBody).toContain(authoredText);
+    expect(authoredBody).toContain(prompt);
+    expect(authoredBody).not.toContain(identity);
+    expect(await readFile(join(authoredRoots.state, 'config.toml'), 'utf8')).toBe(
+      `model_instructions_file = ${JSON.stringify(authoredFile)}\n`
+    );
+    await authored.close();
   });
 
   it('rejects an array-valued effective MCP entry before loading a conversation', async () => {

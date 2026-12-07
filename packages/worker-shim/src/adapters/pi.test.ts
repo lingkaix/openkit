@@ -95,6 +95,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 import { WORKER_ADAPTERS, type WorkerResidentTurnInput } from '../adapter-registry.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import {
   type SyntheticCapability,
   startSyntheticCapability,
@@ -3693,6 +3694,7 @@ describe('M native configuration', () => {
       const settings = JSON.stringify({ defaultTools: ['read'] });
       await writeFile(join(source, 'settings.json'), settings);
       await writeFile(join(source, 'AGENTS.md'), 'IMAGE_DEFAULT_SENTINEL');
+      await writeFile(join(source, 'SYSTEM.md'), 'IMAGE_SYSTEM_SENTINEL\n');
       const session = await f.open();
       f.capability.bound = true;
       expect(
@@ -3702,6 +3704,10 @@ describe('M native configuration', () => {
         await (await session.startTurn({ ...turnInput(f.dirs), skillTargetPaths: [] })).settled
       ).toMatchObject({ status: 'completed' });
       expect(requestTexts(f.inference.requests[0]!).join('\n')).toContain('IMAGE_DEFAULT_SENTINEL');
+      expect(requestTexts(f.inference.requests[0]!).join('\n')).toContain('IMAGE_SYSTEM_SENTINEL');
+      expect(requestTexts(f.inference.requests[0]!).join('\n')).not.toContain(
+        'You are an AI worker agent'
+      );
       expect(f.inference.requests[0]!.body.tools?.map((tool) => tool.function.name)).not.toContain(
         'bash'
       );
@@ -3712,15 +3718,117 @@ describe('M native configuration', () => {
       const before = await snapshot(piAgentDirectory(f.dirs.stateRoot));
       await writeFile(join(source, 'settings.json'), '{}');
       await writeFile(join(source, 'AGENTS.md'), 'CHANGED_IMAGE');
+      await writeFile(join(source, 'SYSTEM.md'), 'CHANGED_SYSTEM\n');
       const successor = await f.open(reference);
       expect(await snapshot(piAgentDirectory(f.dirs.stateRoot))).toEqual(before);
       expect(
         await (await successor.startTurn({ ...turnInput(f.dirs), skillTargetPaths: [] })).settled
       ).toMatchObject({ status: 'completed' });
       expect(requestTexts(f.inference.requests[1]!).join('\n')).toContain('IMAGE_DEFAULT_SENTINEL');
+      expect(requestTexts(f.inference.requests[1]!).join('\n')).toContain('IMAGE_SYSTEM_SENTINEL');
       expect(requestTexts(f.inference.requests[1]!).join('\n')).not.toContain('CHANGED_IMAGE');
+      expect(requestTexts(f.inference.requests[1]!).join('\n')).not.toContain('CHANGED_SYSTEM');
       await successor.close();
       expect(await snapshot(piAgentDirectory(f.dirs.stateRoot))).toEqual(before);
+    },
+    TIMEOUT
+  );
+
+  it(
+    'gives a fresh home the neutral identity and keeps the requested objective',
+    async () => {
+      const f = await fixture(() => ({ text: 'neutral-ok' }));
+      vi.stubEnv('HOME', f.dirs.home);
+      const identity = await readNeutralWorkerIdentity();
+      const session = await f.open();
+      f.capability.bound = true;
+      const legal = 'Compare the two contracts and state which obligations differ.';
+      const invoice = 'Summarize the invoice total, tax, and due date.';
+      const prompts = [
+        [legal, 'tu_00000000-0000-7000-8000-0000000000a1'],
+        [invoice, 'tu_00000000-0000-7000-8000-0000000000a2'],
+      ] as const;
+      for (const [prompt, turnId] of prompts) {
+        expect(
+          await (
+            await session.startTurn({
+              ...turnInput(f.dirs, { prompt, turnId }),
+              skillTargetPaths: [],
+            })
+          ).settled
+        ).toMatchObject({ status: 'completed' });
+        const request = f.inference.requests.find((entry) =>
+          requestTexts(entry).join('\n').includes(prompt)
+        );
+        expect(request, prompt).toBeDefined();
+        const text = requestTexts(request!).join('\n');
+        expect(text).toContain(identity);
+        expect(text).toContain(prompt);
+        expect(text).not.toContain('You are a coding assistant running inside pi');
+        expect(request!.body.tools?.length).toBeGreaterThan(0);
+      }
+      const slot = join(piAgentDirectory(f.dirs.stateRoot), 'SYSTEM.md');
+      const before = await readFile(slot, 'utf8');
+      expect(before).toBe(`${identity}\n`);
+      await session.close();
+      const successor = await f.open();
+      expect(await readFile(slot, 'utf8')).toBe(before);
+      await successor.close();
+    },
+    TIMEOUT
+  );
+
+  it(
+    'lets an authored Pi system prompt win over the neutral identity',
+    async () => {
+      const f = await fixture(() => ({ text: 'authored-ok' }));
+      vi.stubEnv('HOME', f.dirs.home);
+      const identity = await readNeutralWorkerIdentity();
+      const authored = 'AUTHORED_PI_SYSTEM keep this legal comparison objective.';
+      await mkdir(join(f.dirs.workingDirectory, '.pi'), { recursive: true });
+      await writeFile(join(f.dirs.workingDirectory, '.pi', 'SYSTEM.md'), `${authored}\n`);
+      const session = await f.open();
+      f.capability.bound = true;
+      const prompt = 'Compare the two contracts and state which obligations differ.';
+      expect(
+        await (await session.startTurn({ ...turnInput(f.dirs, { prompt }), skillTargetPaths: [] }))
+          .settled
+      ).toMatchObject({ status: 'completed' });
+      const text = requestTexts(
+        f.inference.requests.find((entry) => requestTexts(entry).join('\n').includes(prompt))!
+      ).join('\n');
+      expect(text).toContain(authored);
+      expect(text).toContain(prompt);
+      expect(text).not.toContain(identity);
+      expect(await readFile(join(f.dirs.workingDirectory, '.pi', 'SYSTEM.md'), 'utf8')).toBe(
+        `${authored}\n`
+      );
+      await session.close();
+    },
+    TIMEOUT
+  );
+
+  it(
+    'removes a staged image when projecting the identity into it fails',
+    async () => {
+      const f = await fixture(() => ({ text: 'ok' }));
+      vi.stubEnv('HOME', f.dirs.home);
+      const source = join(f.dirs.home, '.pi', 'agent');
+      await mkdir(source, { recursive: true });
+      await writeFile(join(source, 'AGENTS.md'), 'keep\n', 'utf8');
+      await chmod(source, 0o500);
+      const home = piAgentDirectory(f.dirs.stateRoot);
+      try {
+        await expect(f.open()).rejects.toThrow(/EACCES|permission denied/i);
+        expect(existsSync(home)).toBe(false);
+        expect(existsSync(`${home}.initializing`)).toBe(false);
+        await expect(f.open()).rejects.toThrow(/EACCES|permission denied/i);
+        expect(existsSync(home)).toBe(false);
+      } finally {
+        await chmod(source, 0o700);
+        if (existsSync(home)) await chmod(home, 0o700);
+        if (existsSync(`${home}.initializing`)) await chmod(`${home}.initializing`, 0o700);
+      }
     },
     TIMEOUT
   );
@@ -3767,7 +3875,14 @@ describe('M native configuration', () => {
         vi.stubEnv('HOME', f.dirs.home);
       }
       const session = await f.open();
-      expect(await readdir(piAgentDirectory(f.dirs.stateRoot))).toEqual([]);
+      const agentDir = piAgentDirectory(f.dirs.stateRoot);
+      expect(await readdir(agentDir)).toEqual(['SYSTEM.md']);
+      expect(await readFile(join(agentDir, 'SYSTEM.md'), 'utf8')).toBe(
+        `${await readNeutralWorkerIdentity()}\n`
+      );
+      await expect(readFile(join(agentDir, 'settings.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
       await session.close();
     },
     TIMEOUT

@@ -18,7 +18,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/credential-helper-cli.js",
+    "build": "tsc -p tsconfig.json && cp src/neutral-worker-identity.txt dist/neutral-worker-identity.txt && chmod +x dist/credential-helper-cli.js",
     "test": "vitest run --reporter=tap-flat",
     "test:coverage": "vitest run --coverage",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -49,6 +49,7 @@ import type {
 } from '../adapter-registry.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import {
   NativeRuntimeCapture,
@@ -58,6 +59,7 @@ import {
   runtimeRef,
 } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
+import { publishStagedHome } from './staged-home.js';
 
 /** Accumulated `session/update` payload ceiling for one Turn. */
 export const DEEPSEEK_SESSION_UPDATE_LIMIT_BYTES = 16 * 1024 * 1024;
@@ -2044,8 +2046,146 @@ async function validateNativeSource(source: string, path = source): Promise<void
   }
 }
 
+/** js-yaml as resolved by the pinned boot package, including its `!!js` entry-list schema. */
+interface PinnedPatchYaml {
+  dump(value: unknown, options: { schema: unknown; noRefs: boolean; lineWidth: number }): string;
+  JSON_SCHEMA: { extend(type: unknown): unknown };
+  Type: new (name: string, options: Record<string, unknown>) => unknown;
+}
+
+let pinnedPatchYaml: { yaml: PinnedPatchYaml; schema: unknown } | undefined;
+
+/**
+ * The boot package dumps and loads patch files with its own `js-yaml` and
+ * `JSON_SCHEMA` extended by the `!!js` scalar (`dsh-app-boot` `lib/index.js:20-33`).
+ * A later `system-prompt` row replaces `config` wholesale (`lib/index.js:104-107`).
+ * Profile patches apply before the home file (`lib/index.js:1127-1132`).
+ */
+function deepseekPinnedPatchYaml(): { yaml: PinnedPatchYaml; schema: unknown } {
+  if (pinnedPatchYaml) return pinnedPatchYaml;
+  const anchor = createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json');
+  const yaml = createRequire(
+    createRequire(anchor).resolve('@deepseek-ai/dsh-app-boot/package.json')
+  )('js-yaml') as PinnedPatchYaml;
+  const jsExpr = new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar',
+    resolve: (data: unknown) => typeof data === 'string',
+    construct: (data: unknown) => ({ __jsExpr: data }),
+    predicate: (value: unknown) => value instanceof Object && '__jsExpr' in value,
+    represent: (data: { __jsExpr: unknown }) => data.__jsExpr,
+  });
+  pinnedPatchYaml = { yaml, schema: yaml.JSON_SCHEMA.extend(jsExpr) };
+  return pinnedPatchYaml;
+}
+
+/** Renders a Cordis patch list with the same YAML library the pinned boot parser uses. */
+function deepseekPatchDocument(entries: readonly Record<string, unknown>[]): string {
+  if (entries.length === 0) return '[]\n';
+  const { yaml, schema } = deepseekPinnedPatchYaml();
+  const dumped = yaml.dump(entries, { schema, noRefs: true, lineWidth: -1 });
+  return dumped.endsWith('\n') ? dumped : `${dumped}\n`;
+}
+
+/** Cordis overlay that sets the deployment persona without replacing other rows. */
+function deepseekPersonaPatch(config: Record<string, unknown>): string {
+  return deepseekPatchDocument([
+    {
+      id: 'system-prompt',
+      name: '@deepseek-ai/dsh-system-prompt',
+      config,
+    },
+  ]);
+}
+
+/** True when this system-prompt row already carries an authored persona. */
+function deepseekHasPersona(row: Record<string, unknown> | undefined): boolean {
+  return (
+    isRecord(row?.config) &&
+    typeof row.config.personaPrefix === 'string' &&
+    row.config.personaPrefix.length > 0
+  );
+}
+
+/**
+ * Last system-prompt row in application order. These files are overrides: the pin applies
+ * them onto the bundle inserts, and a later row replaces the whole config.
+ */
+function deepseekSystemPrompt(entries: readonly unknown[]): Record<string, unknown> | undefined {
+  let found: Record<string, unknown> | undefined;
+  for (const entry of entries) {
+    if (isRecord(entry) && entry.id === 'system-prompt') found = entry;
+  }
+  return found;
+}
+
+/** Copies patch entries. A non-mapping entry is rejected instead of being rewritten as invalid YAML. */
+function deepseekPatchRecords(entries: readonly unknown[]): Record<string, unknown>[] {
+  return entries.map((entry) => {
+    if (!isRecord(entry)) throw new Error('DeepSeek native patch entry is not a mapping.');
+    return { ...entry };
+  });
+}
+
+/**
+ * Projects the owned identity through DeepSeek's deployment persona prefix when the
+ * profile and home patch files do not already set one. Bundle templates are the stock
+ * prompt this projection replaces. An existing system-prompt config keeps its other
+ * keys. A non-array document is left to the pin's parser, which throws, and the caller
+ * removes the unpublished staging directory.
+ */
+async function projectDeepSeekIdentity(home: string, identity: string): Promise<void> {
+  const { boot } = await loadDeepSeekBoot();
+  const profile =
+    boot.loadOptionalPatches('dsh', join(home, 'profiles', 'acp', 'cordis.patch.yml')) ?? [];
+  const homePatches = boot.loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+  const authored = deepseekSystemPrompt([...profile, ...homePatches]);
+  if (deepseekHasPersona(authored)) return;
+  const config = {
+    ...(isRecord(authored?.config) ? authored.config : {}),
+    personaPrefix: identity,
+  };
+  const path = join(home, 'cordis.patch.yml');
+  const records = deepseekPatchRecords(homePatches);
+  const index = records.findLastIndex((entry) => entry.id === 'system-prompt');
+  if (index >= 0) {
+    const current = records[index] ?? {};
+    records[index] = { ...current, config };
+    await writeFile(path, deepseekPatchDocument(records), { encoding: 'utf8', mode: 0o600 });
+    return;
+  }
+  const block = deepseekPersonaPatch(config);
+  if (!(await pathExists(path))) {
+    await writeFile(path, block, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    return;
+  }
+  const raw = await readFile(path, 'utf8');
+  if (
+    raw
+      .replace(/^\uFEFF/, '')
+      .trimStart()
+      .startsWith('-')
+  ) {
+    const suffix = raw.endsWith('\n') ? '' : '\n';
+    await writeFile(path, `${raw}${suffix}${block}`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    return;
+  }
+  const next = [
+    ...records,
+    { id: 'system-prompt', name: '@deepseek-ai/dsh-system-prompt', config },
+  ];
+  await writeFile(path, deepseekPatchDocument(next), { encoding: 'utf8', mode: 0o600 });
+}
+
 /** Seeds only a genuinely absent child home; the Thread lease already supplies the sole writer. */
 async function initializeNativeHome(stateRoot: string): Promise<void> {
+  const identity = await readNeutralWorkerIdentity();
   const home = nativeHome(stateRoot);
   const root = await realpath(stateRoot);
   if (await pathExists(home)) {
@@ -2059,13 +2199,26 @@ async function initializeNativeHome(stateRoot: string): Promise<void> {
     throw new Error('DeepSeek native home initialization is incomplete.');
   // Input.environment.HOME is launch supply, not the shim image user's default source.
   const source = process.env.HOME ? resolve(process.env.HOME, '.dsh') : null;
+  const createdDuring = 'DeepSeek native home was created during initialization.';
   if (!source || within(resolve(stateRoot), source) || !(await pathExists(source))) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectDeepSeekIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   const canonicalSource = await realpath(source);
   if (within(root, canonicalSource)) {
-    await mkdir(home, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await publishStagedHome(
+      home,
+      staging,
+      () => projectDeepSeekIdentity(staging, identity),
+      createdDuring
+    );
     return;
   }
   if (!(await lstat(canonicalSource)).isDirectory())
@@ -2077,9 +2230,13 @@ async function initializeNativeHome(stateRoot: string): Promise<void> {
     errorOnExist: true,
     force: false,
   });
-  if (await pathExists(home))
-    throw new Error('DeepSeek native home was created during initialization.');
-  await rename(staging, home);
+  if (await pathExists(home)) throw new Error(createdDuring);
+  await publishStagedHome(
+    home,
+    staging,
+    () => projectDeepSeekIdentity(staging, identity),
+    createdDuring
+  );
 }
 
 /** Native parsing/composition API, resolved from the selected runtime rather than a second parser. */
@@ -2100,15 +2257,26 @@ interface NativeConfiguration {
   composeEntries(layers: readonly (readonly unknown[])[]): readonly Record<string, unknown>[];
 }
 
-/** Reads native layers for whole-row protected overrides and warnings, without loading plugins or writing profiles. */
-async function nativeProtectedBindings(
-  home: string
-): Promise<{ conflict: boolean; groupPatches: readonly Record<string, unknown>[] }> {
+/** Loads the pinned boot parser from the selected runtime rather than a second YAML implementation. */
+async function loadDeepSeekBoot(): Promise<{ boot: NativeConfiguration; anchor: string }> {
   const anchor = createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json');
   const native = createRequire(anchor);
   const boot = (await import(
     pathToFileURL(native.resolve('@deepseek-ai/dsh-app-boot')).href
   )) as NativeConfiguration;
+  return { boot, anchor };
+}
+
+/** Reads the same profile and home layers the protected-binding check composes. */
+async function deepseekPatchLayers(
+  home: string,
+  boot: NativeConfiguration,
+  anchor: string
+): Promise<{
+  layers: readonly (readonly unknown[])[];
+  authored: readonly unknown[];
+  homePatches: readonly unknown[];
+}> {
   const dir = join(home, 'profiles', 'acp');
   let layers: readonly (readonly unknown[])[];
   let authored: readonly unknown[];
@@ -2123,12 +2291,21 @@ async function nativeProtectedBindings(
       const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
       return boot
         .bundlePatchPaths(packageDir, manifest.dsh.bundle)
-        .flatMap((path) => boot.loadOverlayPatches('dsh', path));
+        .flatMap((patchPath) => boot.loadOverlayPatches('dsh', patchPath));
     });
     authored = boot.loadOptionalPatches('dsh', join(dir, 'cordis.patch.yml')) ?? [];
     layers = [...layers, authored];
   }
   const homePatches = boot.loadOptionalPatches('dsh', join(home, 'cordis.patch.yml')) ?? [];
+  return { layers, authored, homePatches };
+}
+
+/** Reads native layers for whole-row protected overrides and warnings, without loading plugins or writing profiles. */
+async function nativeProtectedBindings(
+  home: string
+): Promise<{ conflict: boolean; groupPatches: readonly Record<string, unknown>[] }> {
+  const { boot, anchor } = await loadDeepSeekBoot();
+  const { layers, authored, homePatches } = await deepseekPatchLayers(home, boot, anchor);
   const rows = boot.composeEntries([...layers, homePatches]);
   // The last-layer whole-row insert replaces the native top-level identity.
   // Inspect nested rows too so a shadowed native declaration still produces a warning.
