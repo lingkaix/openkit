@@ -710,6 +710,10 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(command.sandboxId, original.sandboxId);
     assert.equal(command.incarnationId, original.incarnationId);
     assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
+    assert.ok(
+      command.originalStorage && typeof command.originalStorage === 'object',
+      'Epoch-fenced delete must carry its originalStorage selector.'
+    );
     await settleJsonEffect(h2, 'sandbox.delete', {
       requestId: command.requestId,
       sandboxId: original.sandboxId,
@@ -718,6 +722,10 @@ async function runPublicWorkerMcpTurn(input: {
       proofKind: 'epoch-fenced',
       originPhysicalEpoch: original.physicalEpoch,
       observingPhysicalEpoch: input.physicalEpoch,
+      writerObservation: {
+        ...(command.originalStorage as Record<string, unknown>),
+        state: 'detached',
+      },
     });
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
