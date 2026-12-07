@@ -1599,6 +1599,7 @@ jobs:
         run: |
           node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
           node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Lint before registry credentials
         run: node scripts/check-workflows.mjs --all
@@ -2018,6 +2019,7 @@ jobs:
         if: env.DIRECT == 'false'
         run: |
           node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
           node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
           PATH="${RUNNER_TEMP}/security-tools:${PATH}" node scripts/check-workflows.mjs --all
@@ -2743,6 +2745,7 @@ jobs:
       - name: Install checksum-bound workflow tools
         run: |
           node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Lint before registry credentials
         run: node scripts/check-workflows.mjs --all

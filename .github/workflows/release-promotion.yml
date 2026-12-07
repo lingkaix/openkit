@@ -38,6 +38,7 @@ jobs:
       - name: Install checksum-bound security tools
         run: |
           node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
           node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Lint before registry credentials
@@ -133,6 +134,7 @@ jobs:
       - name: Lint workflows before registry credentials are available
         run: |
           node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
           PATH="${RUNNER_TEMP}/security-tools:${PATH}" node scripts/check-workflows.mjs --all
 
       - name: Set up Docker Buildx

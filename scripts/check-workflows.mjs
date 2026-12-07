@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Run the pinned workflow linter without printing source text or credential values. */
+/** Run the pinned workflow linters without printing credential values. actionlint may include a short workflow snippet. */
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,11 +35,9 @@ export function changedFiles({
 
 /** Lint all workflows when their graph changes, or unconditionally for release admission. */
 export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } = {}) {
-  if (
-    !all &&
-    !(files ?? changedFiles({ repoRoot })).some((file) => file.startsWith('.github/workflows/'))
-  )
-    return;
+  const watches = (file) =>
+    file.startsWith('.github/workflows/') || file === '.github/actionlint.yaml';
+  if (!all && !(files ?? changedFiles({ repoRoot })).some(watches)) return;
   // Offline lint needs no credentials. In particular, an empty token is not an unset token.
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, ZIZMOR_OFFLINE: 'true' };
   const version = spawnSync('zizmor', ['--version'], { encoding: 'utf8', env });

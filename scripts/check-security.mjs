@@ -36,7 +36,9 @@ function snapshot(repoRoot, root, selection, staged) {
     )
   );
   const locks = [];
-  for (const file of files.filter((file) => isLockfile(file) || workflow(file))) {
+  for (const file of files.filter(
+    (file) => isLockfile(file) || workflow(file) || file === '.github/actionlint.yaml'
+  )) {
     // Preserve this hash-locked input's bytes and identity under the native requirements filename.
     const nativePath =
       file === 'containers/workers/python-tools.txt'
@@ -162,7 +164,11 @@ export async function checkSecurity({
     const currentRoot = join(temporary, 'candidate');
     mkdirSync(currentRoot);
     const after = snapshot(repoRoot, currentRoot, end, staged);
-    if (lint) checkWorkflows({ repoRoot: currentRoot, all: true });
+    if (lint) {
+      // actionlint ignores a tree until it finds .git, and then reads that project's workflows.
+      mkdirSync(join(currentRoot, '.git'));
+      checkWorkflows({ repoRoot: currentRoot, all: true });
+    }
     if (!dependencies) return;
     const previousRoot = join(temporary, 'baseline');
     mkdirSync(previousRoot);

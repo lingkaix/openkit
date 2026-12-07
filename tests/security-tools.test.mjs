@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 
 import { checkWorkflows } from '../scripts/check-workflows.mjs';
 import { installSecurityTool, verifyToolDownload } from '../scripts/install-security-tools.mjs';
@@ -145,4 +153,32 @@ jobs:
         run: echo fixture
 `);
   assert.equal(admitted.refused, false, admitted.message);
+});
+
+test('a host runner that lints workflows installs pinned actionlint in that job', () => {
+  const directory = join(process.cwd(), '.github/workflows');
+  const failures = [];
+  let hostLints = 0;
+  for (const name of readdirSync(directory).filter((entry) => /\.ya?ml$/u.test(entry))) {
+    const document = parse(readFileSync(join(directory, name), 'utf8'));
+    for (const [id, job] of Object.entries(document.jobs ?? {})) {
+      if (job.container) continue;
+      let installed = false;
+      for (const step of job.steps ?? []) {
+        const run = typeof step.run === 'string' ? step.run : '';
+        const installAt = run.search(/install-security-tools\.mjs\s+--tool\s+actionlint\b/u);
+        const lintAt = run.search(/scripts\/check-workflows\.mjs\b/u);
+        if (installAt !== -1 && (lintAt === -1 || installAt < lintAt)) installed = true;
+        if (lintAt !== -1) {
+          hostLints += 1;
+          if (!installed)
+            failures.push(
+              `${name} job ${id} runs check-workflows.mjs before actionlint is installed`
+            );
+        }
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
+  assert.ok(hostLints >= 5, `expected the known host lint steps, found ${hostLints}`);
 });
