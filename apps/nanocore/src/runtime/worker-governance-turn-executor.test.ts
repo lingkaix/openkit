@@ -15915,8 +15915,14 @@ function turnRuntimeSha256(bytes: Uint8Array): string {
 
 class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public readonly id = 'nanohost';
-  /** The external double prepares without importing or launching a native process. */
-  public async prepareLaunch(): Promise<void> {}
+  /** Runs the real delivery callback after preparation, before the modeled process may launch. */
+  public async prepareLaunch(
+    _materialization: Parameters<WorkerGovernanceBackend['prepareLaunch']>[0],
+    _workspace: Parameters<WorkerGovernanceBackend['prepareLaunch']>[1],
+    deliver?: Parameters<WorkerGovernanceBackend['prepareLaunch']>[2]
+  ): Promise<void> {
+    await deliver?.();
+  }
   /** Inspection reports only this double's exact accepted operation. */
   public async inspect(input: import('./execution-backend.js').ExecutionBackendCorrelation) {
     return {
@@ -17973,15 +17979,18 @@ describe('credential carrier unified Vault operation acceptance', () => {
             ? { kind: 'public' as const, actor: { kind: 'local' as const, userId: LOCAL_USER_ID } }
             : worker(revokeId);
           let removed: unknown;
+          let removalFailure: unknown;
           rejected = false;
           await invoke('vault.binding-revoke', revokeInput, revokeEntry).then(
             (value) => {
               removed = value;
             },
-            () => {
+            (error: unknown) => {
+              removalFailure = error;
               rejected = true;
             }
           );
+          if (revokeCalls === 0 && removalFailure) throw removalFailure;
           expect(revokeCalls).toBe(1);
           expect(rejected === removalUnknown, 'unproved removal was reported as completed').toBe(
             true

@@ -1893,6 +1893,22 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           error instanceof WorkerStorageBindingError
         )
           throw error;
+        if (!reuseAllowed && this.readNanoHostEnvironment) {
+          const original = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
+          if (
+            original.phase === 'open' &&
+            original.disposition === 'not_accepted' &&
+            original.operationId === null &&
+            original.deadline === null &&
+            original.agentSessionId === prepared.agentSessionId &&
+            original.inputRef === null &&
+            original.bindingRef === null
+          ) {
+            // Retirement did not admit a resident for B. Keep the exact planned package identity
+            // so the existing failed-preparation owner can prove absence without guessing a path.
+            await finalizeInput();
+          }
+        }
         const failure = new TurnStartValidationError(
           'recovery_required',
           'The AgentSession runtime binding changed after scheduler dispatch.',
@@ -3557,70 +3573,73 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         (!grantIds || grantIds.has(receipt.grantId))
     );
     const uses = withdrawal?.unacknowledged ?? [];
-    const { cleanups, exposureOwners } = requireNanoHostObservation(
-      coreDb,
-      (sqlite) => {
-        const owner = { sqlite };
-        const cleanups = new Map<string, WorkerBackendSessionRecord>();
-        const exposureOwners = new Map<string, WorkerBackendSessionRecord>();
-        const addOriginal = (anchor: WorkerBackendSessionRecord, exposed: boolean) => {
-          const attempt = requireSchedulerExecutionAttempt(coreDb, anchor.attemptId);
-          if (
-            attempt.bindingRef !== anchor.sandboxBindingRef ||
-            attempt.inputRef !== anchor.packageSnapshotId ||
-            attempt.workspaceId !== anchor.workspaceId ||
-            attempt.threadId !== anchor.threadId ||
-            attempt.turnId !== anchor.turnId ||
-            attempt.agentSessionId !== anchor.agentSessionId
-          )
-            throw new Error('Credential exposure has contradictory original placement lineage.');
-          const creator = readNanoHostCreatorForSession(owner, anchor);
-          if (!creator) {
-            if (!exposed) return; // No resident has been proved for this in-flight preparation.
-            throw new Error('Credential containment requires the original creator placement.');
+    // A placement-bound revoke needs its removal acknowledgement. A Native writer is required
+    // to broaden that obligation to a Sandbox Stop; grant withdrawal always fails closed on it.
+    const nativeContainment = scope === 'grant' || !!this.nanoHostHarnessWriter;
+    const cleanups = new Map<string, WorkerBackendSessionRecord>();
+    const exposureOwners = new Map<string, WorkerBackendSessionRecord>();
+    if (nativeContainment)
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => {
+          const owner = { sqlite };
+          const addOriginal = (anchor: WorkerBackendSessionRecord, exposed: boolean) => {
+            const attempt = requireSchedulerExecutionAttempt(coreDb, anchor.attemptId);
+            if (
+              attempt.bindingRef !== anchor.sandboxBindingRef ||
+              attempt.inputRef !== anchor.packageSnapshotId ||
+              attempt.workspaceId !== anchor.workspaceId ||
+              attempt.threadId !== anchor.threadId ||
+              attempt.turnId !== anchor.turnId ||
+              attempt.agentSessionId !== anchor.agentSessionId
+            )
+              throw new Error('Credential exposure has contradictory original placement lineage.');
+            const creator = readNanoHostCreatorForSession(owner, anchor);
+            if (!creator) {
+              if (!exposed) return; // No resident has been proved for this in-flight preparation.
+              throw new Error('Credential containment requires the original creator placement.');
+            }
+            exposureOwners.set(anchor.attemptId, anchor);
+            cleanups.set(creator.sandboxBindingRef, creator);
+          };
+          for (const evidence of [...retained, ...uses]) {
+            if (
+              'custodyReleasedAt' in evidence &&
+              (evidence.custodyReleasedAt !== null ||
+                evidence.revocationStatus === 'revoked' ||
+                evidence.exposureClass === 'mediated-handle')
+            )
+              continue;
+            const plan = evidence.planId && getVaultInjectionPlan(coreDb, evidence.planId);
+            if (!plan || plan.grantId !== evidence.grantId)
+              throw new Error('Credential containment requires the original injection plan.');
+            if (
+              plan.injectionVisibility === 'gateway-only' ||
+              plan.backendCapabilityRequirement === 'worker-control'
+            )
+              continue;
+            if (!plan.packageSnapshotId)
+              throw new Error('Credential containment requires the original package.');
+            const anchor =
+              'attemptId' in evidence && evidence.attemptId
+                ? getWorkerBackendSession(owner, evidence.attemptId)
+                : getWorkerBackendSessionByPackage(owner, plan.packageSnapshotId);
+            if (
+              !anchor ||
+              anchor.packageSnapshotId !== plan.packageSnapshotId ||
+              anchor.agentSessionId !== evidence.agentSessionId
+            )
+              throw new Error('Credential containment requires the original exposed attempt.');
+            addOriginal(anchor, true);
           }
-          exposureOwners.set(anchor.attemptId, anchor);
-          cleanups.set(creator.sandboxBindingRef, creator);
-        };
-        for (const evidence of [...retained, ...uses]) {
-          if (
-            'custodyReleasedAt' in evidence &&
-            (evidence.custodyReleasedAt !== null ||
-              evidence.revocationStatus === 'revoked' ||
-              evidence.exposureClass === 'mediated-handle')
-          )
-            continue;
-          const plan = evidence.planId && getVaultInjectionPlan(coreDb, evidence.planId);
-          if (!plan || plan.grantId !== evidence.grantId)
-            throw new Error('Credential containment requires the original injection plan.');
-          if (
-            plan.injectionVisibility === 'gateway-only' ||
-            plan.backendCapabilityRequirement === 'worker-control'
-          )
-            continue;
-          if (!plan.packageSnapshotId)
-            throw new Error('Credential containment requires the original package.');
-          const anchor =
-            'attemptId' in evidence && evidence.attemptId
-              ? getWorkerBackendSession(owner, evidence.attemptId)
-              : getWorkerBackendSessionByPackage(owner, plan.packageSnapshotId);
-          if (
-            !anchor ||
-            anchor.packageSnapshotId !== plan.packageSnapshotId ||
-            anchor.agentSessionId !== evidence.agentSessionId
-          )
-            throw new Error('Credential containment requires the original exposed attempt.');
-          addOriginal(anchor, true);
-        }
-        for (const attempt of open) {
-          const anchor = getWorkerBackendSession(owner, attempt.attemptId);
-          if (anchor) addOriginal(anchor, false);
-        }
-        return { cleanups, exposureOwners };
-      },
-      this.readNanoHostEnvironment
-    );
-    if (!cleanups.size && !open.length && selectedSessions.size)
+          for (const attempt of open) {
+            const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+            if (anchor) addOriginal(anchor, false);
+          }
+        },
+        this.readNanoHostEnvironment
+      );
+    if (nativeContainment && !cleanups.size && !open.length && selectedSessions.size)
       throw new Error('Credential containment has no exact original owner.');
     for (const [sandboxBindingRef, anchor] of cleanups)
       await drainNanoHostSandboxAdmission(this.nanoHostHarnessWriter?.() ?? coreDb, {
@@ -3628,30 +3647,31 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         originPhysicalEpoch: anchor.originPhysicalEpoch,
       });
     // Census co-residents only after sealing the proved physical target. Bindings never choose a target.
-    requireNanoHostObservation(
-      coreDb,
-      (sqlite) => {
-        for (const anchor of cleanups.values()) {
-          const members = sqlite
-            .prepare(`SELECT b.agent_session_id AS agentSessionId,
+    if (cleanups.size)
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => {
+          for (const anchor of cleanups.values()) {
+            const members = sqlite
+              .prepare(`SELECT b.agent_session_id AS agentSessionId,
           b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion
           FROM agent_session_runtime_bindings b
           JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
           WHERE h.sandbox_runtime_id=?`)
-            .all(nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)) as {
-            agentSessionId: string;
-            schemaVersion: unknown;
-            harnessSchemaVersion: unknown;
-          }[];
-          for (const row of members) {
-            readRetainedV1(row, () => row);
-            readRetainedV1({ schemaVersion: row.harnessSchemaVersion }, () => row);
-            selectedSessions.add(row.agentSessionId);
+              .all(nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)) as {
+              agentSessionId: string;
+              schemaVersion: unknown;
+              harnessSchemaVersion: unknown;
+            }[];
+            for (const row of members) {
+              readRetainedV1(row, () => row);
+              readRetainedV1({ schemaVersion: row.harnessSchemaVersion }, () => row);
+              selectedSessions.add(row.agentSessionId);
+            }
           }
-        }
-      },
-      this.readNanoHostEnvironment
-    );
+        },
+        this.readNanoHostEnvironment
+      );
     // Preparation can expose material before a binding or completion receipt exists. Revoke its
     // exact admitted attempt before cancellation or physical cleanup, not only a currently active native Turn.
     const originals = listOpenSchedulerExecutionAttempts(coreDb).filter(
@@ -3780,15 +3800,25 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           )
             throw new Error('Credential revocation has contradictory receipt lineage.');
         }
-        // Provider summaries are descriptive. Exact canonical scope identifies cleanup, not renewed use.
-        const anchor = [...exposureOwners.values()].find(
+        // Exact scope identifies removal, not renewed use. Only Native owners can prove Sandbox Stop.
+        const originals =
+          scope === 'binding' && !this.nanoHostHarnessWriter
+            ? listSchedulerExecutionAttemptsForTurn(coreDb, original.scope)
+            : [...exposureOwners.values()].map((entry) =>
+                requireSchedulerExecutionAttempt(coreDb, entry.attemptId)
+              );
+        const matching = originals.filter(
           (entry) =>
-            entry.packageSnapshotId === original.snapshotId &&
+            entry.workspaceId === original.scope.workspaceId &&
+            entry.threadId === original.scope.threadId &&
+            entry.turnId === original.scope.turnId &&
+            entry.inputRef === original.snapshotId &&
             entry.agentSessionId === receipt.agentSessionId &&
+            entry.bindingRef !== null &&
             (receipt.attemptId === null || entry.attemptId === receipt.attemptId)
         );
-        if (!anchor) throw new Error('Credential revocation has no exact placement lineage.');
-        const attempt = requireSchedulerExecutionAttempt(coreDb, anchor.attemptId);
+        const attempt = matching.length === 1 ? matching[0] : undefined;
+        if (!attempt) throw new Error('Credential revocation has no exact placement lineage.');
         if (!originalCloseouts.has(attempt.attemptId))
           originalCloseouts.set(attempt.attemptId, attempt);
         bindingRevocations.set(plan.planId, {
