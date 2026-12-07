@@ -777,6 +777,7 @@ async function runPublicWorkerMcpTurn(input: {
   let environmentPackage: AgentEnvironmentPackage | null = null;
   const contextFiles = new Map<string, Buffer>();
   let importCount = 0;
+  let resumeDigest: string | null = null;
   let started: EffectCommand | null = null;
   const startupDeadline = Date.now() + 30_000;
   while (!started && Date.now() < startupDeadline) {
@@ -839,10 +840,16 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
+        resumeDigest =
+          opened.body.resume &&
+          typeof opened.body.resume === 'object' &&
+          typeof (opened.body.resume as { digest?: unknown }).digest === 'string'
+            ? (opened.body.resume as { digest: string }).digest
+            : null;
         await settleHarness(h2, integrationBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
-          nativeHandleDigest: null,
-          nativeHandleState: 'pending',
+          nativeHandleDigest: resumeDigest,
+          nativeHandleState: resumeDigest ? 'ready' : 'pending',
           state: 'open',
         });
       } else {
@@ -975,8 +982,8 @@ async function runPublicWorkerMcpTurn(input: {
       : undefined;
   void artifact?.catch(() => undefined);
   const result = settleHarness(h2, integrationBindingRef, started, {
-    nativeHandleDigest: null,
-    nativeHandleState: 'pending',
+    nativeHandleDigest: resumeDigest,
+    nativeHandleState: resumeDigest ? 'ready' : 'pending',
     state: 'started',
   });
   const [metadata, harnessResult] = await Promise.allSettled([metadataAppend, result]);
@@ -1087,9 +1094,9 @@ async function runPublicWorkerMcpTurn(input: {
   const reusableHandle = input.reusableHandle === true;
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
-    cleanupState: 'clean',
-    nativeHandleDigest: reusableHandle ? 'a'.repeat(64) : null,
-    nativeHandleState: reusableHandle ? 'ready' : 'pending',
+    cleanupState: !reusableHandle && resumeDigest ? 'dirty' : 'clean',
+    nativeHandleDigest: reusableHandle ? 'a'.repeat(64) : resumeDigest,
+    nativeHandleState: reusableHandle || resumeDigest ? 'ready' : 'pending',
     state: 'open',
   });
 
