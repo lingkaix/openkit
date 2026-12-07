@@ -111,6 +111,7 @@ RUN npm ci --prefix /opt/openkit-browser-tools --ignore-scripts --no-audit --no-
 
 COPY scripts/install-security-tools.mjs scripts/security-tools.json /usr/local/lib/openkit/security-tools/
 RUN node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool zizmor --directory /usr/local/bin \
+  && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool actionlint --directory /usr/local/bin \
   && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool osv-scanner --directory /usr/local/bin \
   && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool cargo-auditable --directory /usr/local/bin
 

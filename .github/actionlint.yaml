@@ -1,0 +1,4 @@
+# ubuntu-26.04 is a GitHub-hosted label. actionlint 1.7.12 does not list it.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

@@ -38,6 +38,8 @@ ${steps}`;
 function lint(source) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-workflow-lint-'));
   mkdirSync(join(root, '.github/workflows'), { recursive: true });
+  // actionlint walks parents for a .git directory before it will read workflows.
+  mkdirSync(join(root, '.git'));
   writeFileSync(join(root, '.github/workflows/fixture.yml'), source);
   const report = [];
   const [log, error] = [console.log, console.error];
@@ -113,4 +115,34 @@ test('the pinned linter refuses template injection into a shell command', () => 
   assert.equal(result.refused, true);
   assert.match(result.message, /Workflow lint refused/u);
   assert.match(result.report, /template-injection/u);
+});
+
+test('the pinned linter refuses a job-level runner context', () => {
+  const refused = lint(`name: Fixture
+on: push
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    env:
+      CACHE: \${{ runner.temp }}/cache
+    steps:
+      - run: echo fixture
+`);
+  assert.equal(refused.refused, true);
+  assert.match(refused.message, /Workflow lint refused/u);
+  assert.match(refused.report, /context "runner" is not allowed here/u);
+  const admitted = lint(`name: Fixture
+on: push
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Print
+        env:
+          CACHE: \${{ runner.temp }}/cache
+        run: echo fixture
+`);
+  assert.equal(admitted.refused, false, admitted.message);
 });

@@ -17,6 +17,7 @@ print_required_version() {
 print_required_version "node" node --version
 print_required_version "pnpm" pnpm --version
 print_required_version "zizmor" zizmor --version
+print_required_version "actionlint" actionlint -version
 print_required_version "osv-scanner" osv-scanner --version
 print_required_version "git" git --version
 print_required_version "docker" docker --version

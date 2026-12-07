@@ -75,6 +75,29 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
   }
   if (result.status !== 0 || active.length)
     throw Error(`Workflow lint refused (${active.length} findings)`);
+  const actionlintVersion = spawnSync('actionlint', ['-version'], { encoding: 'utf8', env });
+  const actionlintLine = (actionlintVersion.stdout ?? '').split('\n')[0]?.trim();
+  if (actionlintVersion.status !== 0 || actionlintLine !== toolPins.actionlint.version)
+    throw Error('Pinned actionlint is required; install the committed security tools');
+  const contexts = spawnSync(
+    'actionlint',
+    ['-no-color', '-oneline', '-shellcheck=', '-pyflakes='],
+    {
+      cwd: resolve(repoRoot),
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      env,
+    }
+  );
+  if (contexts.error || contexts.status === null)
+    throw Error('Pinned actionlint is required; install the committed security tools');
+  const contextFindings = `${contexts.stdout ?? ''}${contexts.stderr ?? ''}`
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of contextFindings) console.error(line);
+  if (contexts.status !== 0)
+    throw Error(`Workflow lint refused (${contextFindings.length} actionlint findings)`);
   console.log('Workflow lint passed');
 }
 
