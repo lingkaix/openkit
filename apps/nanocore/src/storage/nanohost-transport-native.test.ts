@@ -163,9 +163,10 @@ async function fixture(
   const root = mkdtempSync(join(tmpdir(), 'nanohost-native-'));
   const db = openCoreDb(root);
   applyMigrations(db);
-  const fixtureDeploymentId = options.useLayoutDeployment
-    ? readDataRootLayoutMarker(root).deploymentId
-    : deploymentId;
+  const fixtureDeploymentId =
+    options.useLayoutDeployment || options.enrolled === false
+      ? readDataRootLayoutMarker(root).deploymentId
+      : deploymentId;
   interception.gate = new SharedArrayBuffer(28);
   const gate = new Int32Array(interception.gate);
   db.sqlite

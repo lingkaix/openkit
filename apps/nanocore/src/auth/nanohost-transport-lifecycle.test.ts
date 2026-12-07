@@ -7,7 +7,7 @@ import {
   ControlStoreWorkerError,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openCoreDb } from '../storage/db.js';
+import { type CoreDb, openCoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -175,6 +175,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     const slots = slotPair();
     onTestFinished(() => rmSync(slots.root, { recursive: true, force: true }));
     const expiresAt = '2030-08-08T01:00:00.000Z';
+    const deploymentId = readDataRootDeploymentId(coreDb.dataRoot);
     const sink = slots.A;
     let rechecks = 0;
     let submissions = 0;
@@ -204,7 +205,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
       mode: 'server',
       nanoHostConfig: {
         identityId: IDENTITY,
-        deploymentId: DEPLOYMENT,
+        deploymentId,
         credentialRef: 'fixture-nanohost-credential',
         credentialSlots: slots,
       },
@@ -262,7 +263,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
       expect(existsSync(sink.companionPath)).toBe(retained);
       expect(
         storage.owner.read((sqlite) =>
-          isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, DEPLOYMENT)
+          isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId)
         )
       ).toEqual({ state: 'ready', value: retained });
       expect(auditCount()).toBe(0);
@@ -273,7 +274,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     expect(response.slotResult).toEqual({ slot: 'A', status: 'written', issuanceGeneration: 1 });
     expect(response.record).toMatchObject({
       ownerNanoHostIdentityId: IDENTITY,
-      deploymentId: DEPLOYMENT,
+      deploymentId,
       status: 'active',
       predecessorTokenId: null,
     });
@@ -286,7 +287,7 @@ it.each(['committed', 'not-committed', 'unknown'] as const)(
     expect(existsSync(slots.B.companionPath)).toBe(false);
     expect(
       storage.owner.read((sqlite) => ({
-        identity: isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, DEPLOYMENT),
+        identity: isNanoHostTransportIdentityActive({ sqlite }, IDENTITY, deploymentId),
         record: getNanoHostTransportTokenRecord({ sqlite }, response.record.tokenId),
       }))
     ).toEqual({ state: 'ready', value: { identity: true, record: response.record } });

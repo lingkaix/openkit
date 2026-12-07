@@ -59,7 +59,7 @@ For a co-located Docker bridge deployment, use this non-secret connection layout
 | Public origin | `http://127.0.0.1:18080` for this host-local example. Remote access requires the separately configured exact HTTPS origin and normal certificate validation. |
 | `nanohost.bind` | `{ "host": "0.0.0.0", "port": 18443 }` inside the container; Docker publishes it on host loopback only. |
 | `nanohost.rendezvousUrl` | `https://127.0.0.1:18443`; the certificate must be valid for that address. A non-loopback container bind requires TLS even with a host-loopback port mapping. |
-| `nanohost.identityId`, `deploymentId`, `credentialRef` | One explicit deployment pair and its non-secret credential reference. Preserve these exact values across both processes. |
+| `nanohost.identityId`, `nanohost.credentialRef` | The execution-host identity and its non-secret credential reference. Omit `nanohost.deploymentId` on a fresh install. The first App start creates the deployment ID in `DATA_ROOT/server/layout.json`. |
 | `nanohost.credentialSlots.A` and `.B` | Four distinct absolute `secretPath`/`companionPath` entries under the container's dedicated credential-directory mount. All four files start absent. The host directory is root/service-owned and not group/other writable; secret files are created as `0600`. |
 | Vault and TLS files | Container paths under a read-only App-secret mount; set `vault.encryptedFile.keyFilePath`, `OPENKIT_TLS_CERT_FILE`, and `OPENKIT_TLS_KEY_FILE` to their exact files. |
 
@@ -96,12 +96,13 @@ From the verified NanoHost archive directory, run the installer's no-write `./in
 
 Create the root-owned `/etc/openkit/nanohost.env` with only the accepted non-secret session inputs:
 
-- `OPENKIT_NANOHOST_IDENTITY_ID` and `OPENKIT_NANOHOST_DEPLOYMENT_ID`: the exact configured pair.
+- `OPENKIT_NANOHOST_IDENTITY_ID`: the exact `nanohost.identityId` from the App configuration.
+- `OPENKIT_NANOHOST_DEPLOYMENT_ID`: the exact `deploymentId` from `DATA_ROOT/server/layout.json` after the first App start. The execution host needs this value to select its credential slot before connecting.
 - `OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL`: the exact native HTTP/2 HTTPS origin above.
 - `OPENKIT_NANOHOST_TOKEN_SLOT_A_SECRET_FILE`, `OPENKIT_NANOHOST_TOKEN_SLOT_A_COMPANION_FILE`, `OPENKIT_NANOHOST_TOKEN_SLOT_B_SECRET_FILE`, and `OPENKIT_NANOHOST_TOKEN_SLOT_B_COMPANION_FILE`: the four host paths corresponding to the App's configured sink mount.
 - `OPENKIT_NANOHOST_NANOCORE_CA_FILE`: the trusted public CA file only when required; omission uses platform roots.
 
-Through the authenticated administrator CLI, describe and call `nanohost.enroll` with first `targetSlot: "A"` and the explicitly chosen future expiry. NanoCore must prove exclusive creation of the absent secret and companion files and return only redacted delivery metadata. Do not copy a raw Token into environment, shell, output or a document. An ambiguous or failed sink remains a refusal; inspect it without overwriting another attempt's files.
+Through the authenticated administrator CLI, describe and call `nanohost.enroll` with first `targetSlot: "A"` and the explicitly chosen future expiry. NanoCore returns the Data Root deployment ID and redacted delivery metadata after it proves exclusive creation of the absent secret and companion files. If the App configuration declares a different `nanohost.deploymentId`, enrollment returns HTTP 409 `nanohost_deployment_id_mismatch` before creating any enrollment state. Correct the configuration against the Data Root marker, then restart the App before enrollment. Do not copy a raw Token into environment, shell, output or a document. An ambiguous or failed sink remains a refusal; inspect it without overwriting another attempt's files.
 
 Only after enrollment succeeds, run `sudo systemctl daemon-reload` and `sudo systemctl start openkit-nanohost.service`. Read `nanohost.runtime-target` for the exact identity/deployment and require current ready, predecessor-fenced and fresh-empty observations. Missing Worker images do not block substrate readiness; stock Supervisor registry/bootstrap dependencies still apply. A service process, installed binary or earlier static host check is insufficient.
 

@@ -309,7 +309,12 @@ import {
   readContainmentEvidenceHandoff,
   readCoreImageAcquisitionRef,
 } from './storage/core-journal-native.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from './storage/db.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readDataRootDeploymentId,
+  type WorkspaceDb,
+} from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { registerKnowledgePackageRoutes } from './storage/knowledge-package/routes.js';
@@ -1206,6 +1211,16 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     options.runtimeConfigManager?.current().openKitConfig ??
     options.openKitConfig ??
     (dataRoot ? loadOpenKitConfig(dataRoot) : {});
+  const authoredNanoHost = startupOpenKitConfig.nanohost;
+  const nanoHostDeploymentId =
+    authoredNanoHost?.deploymentId ??
+    (authoredNanoHost && options.coreDb
+      ? readDataRootDeploymentId(options.coreDb.dataRoot)
+      : undefined);
+  const nanoHostConfig =
+    authoredNanoHost && nanoHostDeploymentId
+      ? { ...authoredNanoHost, deploymentId: nanoHostDeploymentId }
+      : undefined;
   sharedStore.setLiveCaptureCoverage(captureCoverageBindingFromOpenKitConfig(startupOpenKitConfig));
   const publicBaseUrl = startupOpenKitConfig.server?.publicBaseUrl;
   const browserCors = createBrowserCors(mode, [
@@ -2692,7 +2707,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           harnessCommandDeliveryFailed: configuredWorkerRuntime.failNanoHostHarnessDelivery,
         }
       : {}),
-    ...(startupOpenKitConfig.nanohost ? { nanoHostConfig: startupOpenKitConfig.nanohost } : {}),
+    ...(nanoHostConfig ? { nanoHostConfig } : {}),
   });
 
   registerNanoHostSessionEffectRoutes({
@@ -2735,10 +2750,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       ? {
           storage: nanoHostStorage,
           commitEnroll: (input) => {
-            const config = startupOpenKitConfig.nanohost;
             if (
-              input.record.deploymentId !== config?.deploymentId ||
-              input.record.ownerNanoHostIdentityId !== config.identityId
+              input.record.deploymentId !== nanoHostConfig?.deploymentId ||
+              input.record.ownerNanoHostIdentityId !== nanoHostConfig.identityId
             )
               throw new ControlStoreWorkerError('precondition', 'not-committed');
             return enrollmentWriter(input);
@@ -2876,7 +2890,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     app,
     coreDb: options.coreDb,
     nativeStorage: nanoHostStorage,
-    ...(startupOpenKitConfig.nanohost ? { nanoHostConfig: startupOpenKitConfig.nanohost } : {}),
+    ...(nanoHostConfig ? { nanoHostConfig } : {}),
     sessionAuthority: nanohostTransportSessionAuthority,
   });
 
@@ -3034,7 +3048,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     inflightCommands,
     llmGatewayDispatcher,
     mode,
-    ...(startupOpenKitConfig.nanohost ? { nanoHostConfig: startupOpenKitConfig.nanohost } : {}),
+    ...(nanoHostConfig ? { nanoHostConfig } : {}),
     ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
     quickChatWorkspaceIdForUser: (userId) =>
       quickChatWorkspaceIdForUser(userId, options.coreDb?.dataRoot),
@@ -3651,7 +3665,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     requestStore,
     goalServices: goalServices(),
     mode,
-    ...(startupOpenKitConfig.nanohost ? { nanoHostConfig: startupOpenKitConfig.nanohost } : {}),
+    ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,
@@ -3724,7 +3738,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     store: sharedStore,
     inflightCommands,
     mode,
-    ...(startupOpenKitConfig.nanohost ? { nanoHostConfig: startupOpenKitConfig.nanohost } : {}),
+    ...(nanoHostConfig ? { nanoHostConfig } : {}),
     dataRoot,
     nanoHostSessionAuthority: nanohostTransportSessionAuthority,
     readNanoHostTarget,

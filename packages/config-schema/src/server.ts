@@ -193,7 +193,8 @@ export const OpenKitNanoHostConfigSchema = z
         B: OpenKitNanoHostCredentialSlotSchema,
       })
       .strict(),
-    deploymentId: DeploymentIdSchema,
+    /** Optional assertion of the Data Root deployment ID used at enrollment. */
+    deploymentId: DeploymentIdSchema.optional(),
     identityId: z.string().min(1),
     /** Positive backend-private Sandbox bound; omission uses the current default. */
     maxActiveTurnsPerSandbox: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),

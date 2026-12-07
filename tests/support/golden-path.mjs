@@ -432,9 +432,7 @@ async function install(providerPort) {
       rendezvousUrl: hostOrigin,
     },
   };
-  const { nanohost, ...initialConfig } = config;
-  const serverConfig = path.join(data, 'config/server.jsonc');
-  await fs.writeFile(serverConfig, JSON.stringify(initialConfig));
+  await fs.writeFile(path.join(data, 'config/server.jsonc'), JSON.stringify(config));
   await fs.writeFile(
     path.join(data, 'config/providers/golden.provider.jsonc'),
     JSON.stringify({
@@ -504,12 +502,6 @@ async function install(providerPort) {
     await fs.readFile(path.join(data, 'server/layout.json'), 'utf8')
   );
   assert.match(deploymentId ?? '', /^dep_[0-9a-f-]{36}$/, 'Core must mint its deployment identity');
-  await fs.writeFile(
-    serverConfig,
-    JSON.stringify({ ...initialConfig, nanohost: { ...nanohost, deploymentId } })
-  );
-  await command('app-configure-nanohost', 'docker', ['restart', 'golden-path-app']);
-  await health();
   await fs.mkdir('/etc/openkit', { recursive: true });
   await fs.writeFile(
     '/etc/openkit/nanohost.env',

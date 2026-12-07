@@ -17,7 +17,7 @@ import {
 import { OperationError } from '../operation-error.js';
 import { readConfiguredNanoHostRuntimeTargetStatus } from '../runtime/nanohost-runtime-target.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
-import type { CoreDb } from '../storage/db.js';
+import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import {
@@ -323,14 +323,14 @@ export function createNanoHostOperationImplementations({
   }
 
   /** Returns the configured NanoHost deployment or a fail-closed response. */
-  function requireNanoHostConfig(): OpenKitNanoHostConfig {
-    if (!nanoHostConfig?.credentialSlots)
+  function requireNanoHostConfig(): OpenKitNanoHostConfig & { deploymentId: string } {
+    if (!nanoHostConfig?.credentialSlots || !nanoHostConfig.deploymentId)
       failure(
         'NanoHost deployment configuration is unavailable.',
         'nanohost_transport_config_unavailable',
         503
       );
-    return nanoHostConfig as OpenKitNanoHostConfig;
+    return nanoHostConfig as OpenKitNanoHostConfig & { deploymentId: string };
   }
 
   /** Returns the configured sink for one named slot. */
@@ -476,9 +476,16 @@ export function createNanoHostOperationImplementations({
 
       const { storage, commitEnroll } = nanoHostEnrollment;
       const config = requireNanoHostConfig();
+      const deploymentId = readDataRootDeploymentId(coreDb.dataRoot);
+      if (config.deploymentId !== deploymentId)
+        return failure(
+          'NanoHost deployment ID must match deploymentId in DATA_ROOT/server/layout.json.',
+          'nanohost_deployment_id_mismatch',
+          409
+        );
       const readExistingIdentity = () =>
         storage.value.owner.read((sqlite) =>
-          isNanoHostTransportIdentityActive({ sqlite }, config.identityId, config.deploymentId)
+          isNanoHostTransportIdentityActive({ sqlite }, config.identityId, deploymentId)
         );
       const existingIdentity = afterNanoHostTransportAcknowledgement
         ? await afterNanoHostTransportAcknowledgement(readExistingIdentity, context.signal)
@@ -498,7 +505,7 @@ export function createNanoHostOperationImplementations({
         const secret = createOpenKitAccessTokenSecret();
         const sink = configuredSink(config, input.targetSlot);
         const slotResult = deliverNanoHostTransportTokenToNamedSlot({
-          deploymentId: config.deploymentId,
+          deploymentId,
           identityId: config.identityId,
           issuanceGeneration: 1,
           secret,
@@ -523,7 +530,7 @@ export function createNanoHostOperationImplementations({
           issued = await submitNanoHostTransportEnrollment(
             { submit: (command) => commitEnroll({ ...command, actor: requestActor }) },
             {
-              deploymentId: config.deploymentId,
+              deploymentId,
               expiresAt: input.expiresAt,
               ownerNanoHostIdentityId: config.identityId,
               responsibleServerAdminActorId: actorUserId,
@@ -540,7 +547,7 @@ export function createNanoHostOperationImplementations({
         const { record } = issued;
         if (
           record.tokenId !== tokenId ||
-          record.deploymentId !== config.deploymentId ||
+          record.deploymentId !== deploymentId ||
           record.ownerNanoHostIdentityId !== config.identityId ||
           record.responsibleServerAdminActorId !== actorUserId ||
           record.expiresAt !== input.expiresAt ||
@@ -558,7 +565,7 @@ export function createNanoHostOperationImplementations({
 
         return EnrollNanoHostResponseSchema.parse({
           credentialRef: config.credentialRef,
-          deploymentId: config.deploymentId,
+          deploymentId,
           identityId: config.identityId,
           record,
           slotResult,

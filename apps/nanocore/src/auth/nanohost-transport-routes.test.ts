@@ -1,15 +1,19 @@
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { serve } from '@hono/node-server';
 import {
   ADMINISTRATION_OPERATION_DEFINITIONS,
   operationMcpEligible,
@@ -20,6 +24,7 @@ import { createCoreClient } from '../../../../packages/core-client/src/index.js'
 import { listServerAuditEvents } from '../audit-events.js';
 import { createBootReadinessSnapshot } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
+import { createListenerFetches } from '../nanohost-listener.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   RecordNanoHostRuntimeTargetConnectionCloseInput,
@@ -32,10 +37,12 @@ import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
 import { operationRequest } from '../test-support/operation-request.js';
@@ -44,6 +51,7 @@ import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-pee
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
+import transportRevision from './nanohost-transport-revision.json' with { type: 'json' };
 import { createNanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
   createNanoHostTransportTokenRecord,
@@ -190,7 +198,7 @@ function insertActiveNanoHostIdentity(
 }
 
 /** Builds the single configured NanoHost projection used by route-flow tests. */
-function configuredNanoHost(slotRoot: string) {
+function configuredNanoHost(slotRoot: string, dataRoot: string) {
   return {
     bind: { host: '127.0.0.1', port: 4318 },
     credentialRef: 'nanohost-transport:primary',
@@ -204,11 +212,168 @@ function configuredNanoHost(slotRoot: string) {
         secretPath: join(slotRoot, 'B.token'),
       },
     },
-    deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+    deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
     identityId: 'integration_nanohost_primary',
     rendezvousUrl: 'https://nanocore.example:8443',
   };
 }
+
+/** Runs the App's private listener over a real physical HTTP/2 connection. */
+async function admitEnrolledHost(app: ReturnType<typeof createApp>, token: string) {
+  const { nanoHostFetch } = createListenerFetches(app.fetch);
+  const listener = serve({ fetch: nanoHostFetch, createServer, hostname: '127.0.0.1', port: 0 });
+  await once(listener, 'listening');
+  const address = listener.address();
+  if (!address || typeof address === 'string') throw new Error('Missing Native listener address.');
+  const client = connect(`http://127.0.0.1:${address.port}`);
+  try {
+    const request = client.request({
+      ':method': 'POST',
+      ':path': '/api/nanohost/transport/session/admit',
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-openkit-nanohost-transport-revision': String(transportRevision),
+    });
+    const headers = once(request, 'response');
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const ended = once(request, 'end');
+    request.end('{}');
+    const [response] = await headers;
+    await ended;
+    return { status: response[':status'], body: JSON.parse(Buffer.concat(chunks).toString()) };
+  } finally {
+    client.destroy();
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+  }
+}
+
+describe('NanoHost enrollment uses the Data Root deployment ID', () => {
+  it.each(['mismatched', 'canonical', 'omitted'] as const)(
+    'enforces the Data Root rule when the configured ID is %s',
+    async (configured) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-enrollment-'));
+      let coreDb = openCoreDb(dataRoot);
+      let authority = createNanoHostTransportSessionAuthority();
+      try {
+        applyMigrations(coreDb);
+        insertTokenOwnerUser(coreDb);
+        const admin = createOpenKitAccessTokenRecord(coreDb, {
+          expiresAt: '2999-01-01T00:00:00.000Z',
+          ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+          scope: 'server-admin',
+          workspaceIds: [],
+        });
+        const slotRoot = join(dataRoot, 'slots');
+        mkdirSync(slotRoot, { mode: 0o700 });
+        const { deploymentId, ...host } = configuredNanoHost(slotRoot, dataRoot);
+        const foreignId = 'dep_00000000-0000-7bdd-bdc3-910a52eaec87';
+        const nanohost =
+          configured === 'omitted'
+            ? host
+            : { ...host, deploymentId: configured === 'canonical' ? deploymentId : foreignId };
+        const configPath = join(dataRoot, 'config', 'server.jsonc');
+        mkdirSync(join(dataRoot, 'config'), { recursive: true });
+        const authored = JSON.stringify({ schemaVersion: 1, mode: 'server', nanohost });
+        writeFileSync(configPath, authored);
+        const makeApp = (nanoHostStorage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>) =>
+          createApp({
+            coreDb,
+            dataRoot,
+            mode: 'server',
+            auth: ownerSessionAuth(),
+            nanohostTransportSessionAuthority: authority,
+            nanoHostStorage,
+            enableNanoHostEnrollment: true,
+          });
+        const before = await openAdmittedTestNanoHost(coreDb);
+        const app = makeApp(before);
+        const response = await app.request(
+          ...operationRequest(
+            'nanohost.enroll',
+            {
+              targetSlot: 'A',
+              expiresAt: '2999-01-01T00:00:00.000Z',
+            },
+            { headers: { [OWNER_SESSION_HEADER]: '1' } }
+          )
+        );
+        const result = await response.json();
+        if (configured === 'mismatched') {
+          expect([response.status, result.code]).toEqual([409, 'nanohost_deployment_id_mismatch']);
+          expect(result.message).toContain('DATA_ROOT/server/layout.json');
+          expect(readdirSync(slotRoot)).toEqual([]);
+          const native = new Database(serverStoragePath(dataRoot, 'nanohost'), { readonly: true });
+          try {
+            for (const table of [
+              'nanohost_integration_identities',
+              'nanohost_transport_tokens',
+              'nanohost_runtime_targets',
+            ])
+              expect(native.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+          } finally {
+            native.close();
+          }
+          expect(
+            coreDb.sqlite
+              .prepare(
+                "SELECT count(*) FROM audit_events WHERE action = 'nanohost.transport.enroll'"
+              )
+              .pluck()
+              .get()
+          ).toBe(0);
+          expect(readFileSync(configPath, 'utf8')).toBe(authored);
+          return;
+        }
+
+        expect(response.status).toBe(201);
+        expect(result).toMatchObject({ deploymentId, record: { deploymentId } });
+        const { secretPath, companionPath } = host.credentialSlots.A;
+        expect(readFileSync(companionPath, 'utf8')).toContain(`deployment_id=${deploymentId}\n`);
+        const token = readFileSync(secretPath, 'utf8').trim();
+        expect(await admitEnrolledHost(app, token)).toMatchObject({
+          status: 200,
+          body: { deploymentId, connectionGeneration: 1 },
+        });
+
+        // Reopen both owners and run the same restart fence as index.ts before admission.
+        await authority.closeAllPhysicalConnections();
+        await shutdownControlStoreWorkerClient();
+        coreDb.sqlite.close();
+        coreDb = openCoreDb(dataRoot);
+        const after = await reopenAdmittedTestNanoHost(coreDb);
+        const fenced = await transitionAdmittedNanoHostRuntimeTarget(after.value, {
+          kind: 'restart',
+          observedAt: new Date().toISOString(),
+        });
+        expect(fenced.state).toBe('ready');
+        authority = createNanoHostTransportSessionAuthority();
+        const restarted = makeApp(after);
+        expect(await admitEnrolledHost(restarted, token)).toMatchObject({
+          status: 200,
+          body: { deploymentId, connectionGeneration: 2 },
+        });
+        const target = await restarted.request(
+          ...operationRequest(
+            'nanohost.runtime-target',
+            {},
+            {
+              headers: { authorization: `Bearer ${admin.secret}` },
+            }
+          )
+        );
+        expect(target.status).toBe(200);
+        expect(await target.json()).toMatchObject({ deploymentId, connectionGeneration: 2 });
+        expect(readFileSync(configPath, 'utf8')).toBe(authored);
+      } finally {
+        await authority.closeAllPhysicalConnections();
+        await shutdownControlStoreWorkerClient();
+        if (coreDb.sqlite.open) coreDb.sqlite.close();
+        rmSync(dataRoot, { recursive: true, force: true });
+      }
+    }
+  );
+});
 
 describe('NanoHost transport App API safe-sink routes', () => {
   it('denies NanoHost transport administration to a canonical session with no owned usable server-admin token', async () => {
@@ -253,7 +418,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -479,7 +644,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         mode: 'server',
         nanoHostStorage,
         enableNanoHostEnrollment: true,
-        openKitConfig: { nanohost: configuredNanoHost(slotRoot) },
+        openKitConfig: { nanohost: configuredNanoHost(slotRoot, dataRoot) },
       });
       const sink = {
         secretPath: join(slotRoot, 'A.token'),
@@ -510,7 +675,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       expect(JSON.stringify(body)).not.toMatch(/okt_/);
       expect(body).toMatchObject({
         identityId: 'integration_nanohost_primary',
-        deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
         targetSlot: 'A',
         slotResult: { slot: 'A', status: 'written', issuanceGeneration: 1 },
       });
@@ -527,7 +692,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
           .all()
       ).toEqual([
         {
-          deployment_id: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+          deployment_id: readDataRootLayoutMarker(dataRoot).deploymentId,
           identity_id: 'integration_nanohost_primary',
           status: 'active',
         },
@@ -571,7 +736,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         'token_id=tok_00000000-0000-79cc-9890-eba854d7c87b',
         'issuance_generation=1',
         'identity_id=integration_nanohost_primary',
-        'deployment_id=dep_00000000-0000-7bdd-bdc3-910a52eaec87',
+        `deployment_id=${readDataRootLayoutMarker(dataRoot).deploymentId}`,
         '',
       ].join('\n');
       writeFileSync(join(slotRoot, 'A.token'), occupiedSecret, { mode: 0o600 });
@@ -589,7 +754,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         mode: 'server',
         nanoHostStorage,
         enableNanoHostEnrollment: true,
-        openKitConfig: { nanohost: configuredNanoHost(slotRoot) },
+        openKitConfig: { nanohost: configuredNanoHost(slotRoot, dataRoot) },
       });
       const response = await app.request(
         ...operationRequest(
@@ -649,9 +814,9 @@ describe('NanoHost transport App API safe-sink routes', () => {
         enableNanoHostEnrollment: true,
         openKitConfig: {
           nanohost: {
-            ...configuredNanoHost(dataRoot),
+            ...configuredNanoHost(dataRoot, dataRoot),
             credentialSlots: {
-              ...configuredNanoHost(dataRoot).credentialSlots,
+              ...configuredNanoHost(dataRoot, dataRoot).credentialSlots,
               A: {
                 secretPath: join(blocked, 'A.token'),
                 companionPath: join(blocked, 'A.meta'),
@@ -732,7 +897,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         nanohostTransportSessionAuthority: createNanoHostTransportSessionAuthority(),
         nanoHostStorage,
         enableNanoHostEnrollment: true,
-        openKitConfig: { nanohost: configuredNanoHost(slotRoot) },
+        openKitConfig: { nanohost: configuredNanoHost(slotRoot, dataRoot) },
       });
 
       const enrolled = await app.request(
@@ -917,7 +1082,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1139,7 +1304,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1252,7 +1417,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       insertActiveNanoHostIdentity(coreDb, config.identityId, config.deploymentId);
       const token = await createNanoHostTransportTokenRecord(
         nativeFixtures.get(coreDb)!.storage.value,
@@ -1364,7 +1529,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       insertActiveNanoHostIdentity(coreDb, config.identityId, config.deploymentId);
       const retained = await createNanoHostTransportTokenRecord(
         nativeFixtures.get(coreDb)!.storage.value,
@@ -1457,7 +1622,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         applyMigrations(coreDb);
         const nanoHostStorage = await admitTransportFixture(coreDb);
         insertTokenOwnerUser(coreDb);
-        const config = configuredNanoHost(slotRoot);
+        const config = configuredNanoHost(slotRoot, dataRoot);
         const admin = createOpenKitAccessTokenRecord(coreDb, {
           expiresAt: '2999-01-01T00:00:00.000Z',
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1568,7 +1733,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       insertActiveNanoHostIdentity(
         coreDb,
         'integration_nanohost_primary',
-        'dep_00000000-0000-7bdd-bdc3-910a52eaec87'
+        readDataRootLayoutMarker(dataRoot).deploymentId
       );
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
@@ -1585,9 +1750,9 @@ describe('NanoHost transport App API safe-sink routes', () => {
         enableNanoHostEnrollment: true,
         openKitConfig: {
           nanohost: {
-            ...configuredNanoHost(dataRoot),
+            ...configuredNanoHost(dataRoot, dataRoot),
             credentialSlots: {
-              ...configuredNanoHost(dataRoot).credentialSlots,
+              ...configuredNanoHost(dataRoot, dataRoot).credentialSlots,
               B: {
                 secretPath: join(blocked, 'B.token'),
                 companionPath: join(blocked, 'B.meta'),
@@ -1644,7 +1809,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
         applyMigrations(coreDb);
         const nanoHostStorage = await admitTransportFixture(coreDb);
         insertTokenOwnerUser(coreDb);
-        const config = configuredNanoHost(slotRoot);
+        const config = configuredNanoHost(slotRoot, dataRoot);
         const retainedIdentityId = otherIdentity ? 'integration_nanohost_other' : config.identityId;
         const retainedDeploymentId = otherDeployment
           ? 'dep_00000000-0000-7706-9387-f2c9db8deac7'
@@ -1747,7 +1912,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1837,7 +2002,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1951,7 +2116,7 @@ describe('NanoHost transport App API safe-sink routes', () => {
       applyMigrations(coreDb);
       const nanoHostStorage = await admitTransportFixture(coreDb);
       insertTokenOwnerUser(coreDb);
-      const config = configuredNanoHost(slotRoot);
+      const config = configuredNanoHost(slotRoot, dataRoot);
       const admin = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -2063,10 +2228,7 @@ async function administrationFixture(acceptingProductWork = true) {
   applyMigrations(coreDb);
   const nanoHostStorage = await admitTransportFixture(coreDb);
   insertTokenOwnerUser(coreDb);
-  const config = {
-    ...configuredNanoHost(slotRoot),
-    deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-  };
+  const config = configuredNanoHost(slotRoot, dataRoot);
   const admin = createOpenKitAccessTokenRecord(coreDb, {
     expiresAt: '2999-01-01T00:00:00.000Z',
     ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
