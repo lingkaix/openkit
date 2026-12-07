@@ -1247,9 +1247,10 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(artifact.origin.turnId, task.turn.id);
   }
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
+  const initialCollection = resumeDigest ? 'capture' : 'baseline';
   assert.deepEqual(
     collections,
-    reusableHandle ? ['baseline', 'capture'] : ['baseline', 'capture', 'capture']
+    reusableHandle ? [initialCollection, 'capture'] : [initialCollection, 'capture', 'capture']
   );
   assert.ok(importCount >= 1);
   return {
