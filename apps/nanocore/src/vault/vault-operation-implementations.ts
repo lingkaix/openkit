@@ -1868,6 +1868,11 @@ export function createVaultOperationImplementations(
           },
           beforeSubmit
         );
+        // Quarantine fences future material use. Only the original physical owner can prove containment.
+        if (operation === 'vault.login-quarantine')
+          await closeRevokedCredentialBindings(dependencies, {
+            referenceId: reference.referenceId,
+          });
         return projectLogin(reference);
       }
     );

@@ -401,17 +401,24 @@ export function recordWorkerBackendSessionMaterializing(
           heartbeat_deadline: startupDeadline,
           last_accepted_heartbeat_at: null,
         }
-      : (coreDb.sqlite
-          .prepare(
-            `SELECT attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-                input_ref, phase, deadline, heartbeat_deadline,
-                startup_deadline, last_accepted_heartbeat_at
-         FROM scheduler_execution_attempts
-         WHERE binding_ref = ?
-         ORDER BY created_at DESC, attempt_id DESC
-         LIMIT 1`
-          )
-          .get(input.sandboxBindingRef) as WorkerBackendSessionAttemptRow | undefined);
+      : (() => {
+          // A shared binding is not an attempt selector. Require the exact live materializing member.
+          const matches = coreDb.sqlite
+            .prepare(`SELECT attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+              input_ref, phase, deadline, heartbeat_deadline, startup_deadline, last_accepted_heartbeat_at
+              FROM scheduler_execution_attempts WHERE binding_ref=? AND workspace_id=?
+              AND thread_id=? AND turn_id=? AND agent_session_id=? AND input_ref=? AND phase='open'
+              LIMIT 2`)
+            .all(
+              input.sandboxBindingRef,
+              input.lineage.workspaceId,
+              input.lineage.threadId,
+              input.lineage.turnId,
+              input.identity.agentSessionId,
+              input.identity.packageSnapshotId
+            ) as WorkerBackendSessionAttemptRow[];
+          return matches.length === 1 ? matches[0] : undefined;
+        })();
 
     if (!lease || !attemptMatchesInput(lease, input)) {
       throw new BackendSessionRefusal(

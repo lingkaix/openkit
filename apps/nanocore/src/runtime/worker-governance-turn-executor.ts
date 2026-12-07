@@ -2600,6 +2600,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, input.workspaceId);
     let effectAttempt: ReturnType<typeof requireSchedulerExecutionAttempt> | undefined;
+    let quarantinedRefreshAttempt: typeof effectAttempt;
     let effectPackage: AgentEnvironmentPackage | undefined;
     let loginDeliveryKey: string | undefined;
     try {
@@ -3154,7 +3155,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                     now: () => this.currentTime(),
                     recheck: () => check(expectedReference.currentVersion, true),
                     ...(input.onPermanentLoginRefreshFailure
-                      ? { onPermanentFailure: input.onPermanentLoginRefreshFailure }
+                      ? {
+                          onPermanentFailure: async (witness: object) => {
+                            await input.onPermanentLoginRefreshFailure!(witness);
+                            // A refresh runs inside the holding Turn. Its existing failure owner
+                            // must stop the resident without waiting on this command's own Turn.
+                            if (refresh) quarantinedRefreshAttempt = attempt;
+                          },
+                        }
                       : {}),
                   });
                   await check(expectedReference.currentVersion, true);
@@ -3444,7 +3452,33 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return verified!;
     } catch (cause) {
       const secondary: unknown[] = [];
-      if (effectAttempt && effectPackage) {
+      if (quarantinedRefreshAttempt) {
+        try {
+          // Fence the exact resident before interrupting. Only the submitted Turn owns its
+          // collection and Delete; a second cleanup here would race its journal settlement.
+          const member = requireNanoHostObservation(
+            coreDb,
+            (sqlite) => getWorkerBackendSession({ sqlite }, quarantinedRefreshAttempt!.attemptId),
+            this.readNanoHostEnvironment
+          );
+          if (!member) throw new Error('Quarantined Login has no original resident.');
+          await drainNanoHostSandboxAdmission(this.nanoHostHarnessWriter?.() ?? coreDb, {
+            sandboxBindingRef: member.sandboxBindingRef,
+            originPhysicalEpoch: member.originPhysicalEpoch,
+          });
+          const closing = await markSchedulerExecutionAttemptClosing(coreDb, {
+            attemptId: member.attemptId,
+            cause: 'credential-effect-unproved',
+            ...(this.now ? { now: this.now } : {}),
+          });
+          await acceptSchedulerExecutionObservation(
+            coreDb,
+            await this.executionBackend.cancel(schedulerExecutionCorrelation(closing))
+          );
+        } catch (error) {
+          secondary.push(error);
+        }
+      } else if (effectAttempt && effectPackage) {
         try {
           await markSchedulerExecutionAttemptClosing(coreDb, {
             attemptId: effectAttempt.attemptId,
@@ -3815,8 +3849,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const joined = requireNanoHostObservation(
           coreDb,
           (sqlite) => {
-            const placement = getWorkerBackendSession({ sqlite }, attempt.attemptId);
-            if (!placement || !cleanups.has(placement.sandboxBindingRef)) return 'missing';
+            const native = { sqlite };
+            const placement = getWorkerBackendSession(native, attempt.attemptId);
+            if (!placement) return 'missing';
+            const creator = cleanups.get(placement.sandboxBindingRef);
+            // The effect belongs to B. The placement must still resolve to the selected A creator.
+            if (
+              !creator ||
+              readNanoHostCreatorForSession(native, placement)?.attemptId !== creator.attemptId
+            )
+              return 'missing';
             const result = this.readConsumedContainmentDelete(coreDb, placement);
             if (result !== 'consumed') return result;
             const resident = sqlite
@@ -3933,7 +3975,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             requireNanoHostObservation(
               coreDb,
               (sqlite) => {
-                const placement = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+                const native = { sqlite };
+                const placement = getWorkerBackendSession(native, attempt.attemptId);
                 const anchor = placement && cleanups.get(placement.sandboxBindingRef);
                 return (
                   !!placement &&
@@ -3942,9 +3985,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   placement.threadId === attempt.threadId &&
                   placement.turnId === attempt.turnId &&
                   placement.agentSessionId === agentSessionId &&
-                  placement.runtimeTargetId === anchor.runtimeTargetId &&
-                  placement.deploymentId === anchor.deploymentId &&
-                  placement.originPhysicalEpoch === anchor.originPhysicalEpoch &&
+                  readNanoHostCreatorForSession(native, placement)?.attemptId ===
+                    anchor.attemptId &&
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&

@@ -45,7 +45,10 @@ import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
 } from '../runtime/nanohost-runtime-target-records.js';
-import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
+import {
+  readNanoHostCreatorForSession,
+  type WorkerBackendSessionRecord,
+} from '../runtime/worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from '../runtime/worker-governance-backend.js';
 import {
   getWorkerStorageBinding,
@@ -711,8 +714,13 @@ export function bindBootNanoHostAttemptRecovery(
     },
     settleClaimAbsence: async ({ lease, session, proof, target, identity, now }, retainedOnly) => {
       if (!cleanupOwners || !isDeepStrictEqual(identity, cleanupIdentity(session))) return hold;
+      // The submitted member owns the Stop. Its retained creator, not its own row, owns Create.
+      const creator = owner.readWorkerCompletion((sqlite) =>
+        readNanoHostCreatorForSession({ sqlite }, session)
+      );
+      if (creator.state !== 'ready') return hold;
       if (
-        session.originalPlacement &&
+        creator.value &&
         lease.attempt.phase === 'closing' &&
         lease.attempt.fenceRef &&
         !proof.physicalCleanup
@@ -739,7 +747,7 @@ export function bindBootNanoHostAttemptRecovery(
       const occurrence = proof.cleanupOccurrence;
       const committedFence = lease.attempt.phase === 'closing' ? lease.attempt.fenceRef : null;
       if (
-        session.originalPlacement &&
+        creator.value &&
         lease.attempt.phase === 'closing' &&
         occurrence &&
         !proof.physicalCleanup &&
@@ -1178,12 +1186,17 @@ export function bindBootNanoHostAttemptRecovery(
           !verifyNanoHostCleanupSubmitPlacement(coreDb, sqlite, lease, session)
         )
           return null;
-        return { session, proof, occurrence: proof.cleanupOccurrence };
+        return {
+          session,
+          proof,
+          occurrence: proof.cleanupOccurrence,
+          hasCreator: readNanoHostCreatorForSession({ sqlite }, session) !== null,
+        };
       });
       if (retained.state !== 'ready' || !retained.value)
         throw new ControlProductPreconditionError();
-      const { session, proof, occurrence } = retained.value;
-      if (committedFence && session.originalPlacement) {
+      const { session, proof, occurrence, hasCreator } = retained.value;
+      if (committedFence && hasCreator) {
         const completed = owner.readWorkerCompletion((sqlite) => ({
           cover: readOriginalWorkerRetirementCoverOnRoot(
             { sqlite },
@@ -1403,8 +1416,8 @@ export function bindBootNanoHostAttemptRecovery(
         );
         if (joined.state !== 'ready') throw new ControlProductPreconditionError();
       };
-      // A legacy occurrence without the S5 placement can only read its original legacy result.
-      const saved = session.originalPlacement
+      // An occurrence without a provable physical creator can only read its legacy result.
+      const saved = hasCreator
         ? (() => {
             const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
             try {

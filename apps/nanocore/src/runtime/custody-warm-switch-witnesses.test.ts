@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { deriveEntityId } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
+import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
@@ -30,9 +31,12 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { ensureLayout } from '../storage/fs-layout.js';
+import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
+import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { getVaultGrant } from '../storage/vault-native-codecs.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
 import {
+  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -70,9 +74,15 @@ import {
   getVaultInjectionReceipt,
 } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import {
+  markSchedulerExecutionAttemptClosing,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempts.js';
 import { commandInputHash } from './idempotent-command.js';
-import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
+import {
+  readOriginalNanoHostEffectCensus,
+  readOriginalNanoHostRetirementProof,
+} from './nanohost-create-journal.js';
 import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
@@ -589,6 +599,110 @@ async function observeNextEpoch(f: Awaited<ReturnType<typeof createWarmSwitchFix
     });
   return { attempts, restore: () => observed.mockRestore() };
 }
+
+describe('Carbon custody active-turn recovery and withdrawal', () => {
+  it('retains the active warm member B Stop against A Create on prior-Epoch recovery', async () => {
+    const f = await createWarmSwitchFixture('carbon-active-recovery');
+    try {
+      const a = await f.admit('a', A);
+      await a.complete();
+      const b = await f.admit('b', B);
+      expect(f.incarnationOf(b.attempt.attemptId)).toBe(f.incarnationOf(a.attempt.attemptId));
+      expect(f.store.getTurnById(b.entry.turnId).status).toBe('running');
+      await markSchedulerExecutionAttemptClosing(f.coreDb, {
+        attemptId: b.attempt.attemptId,
+        cause: 'original-unknown-stop',
+      });
+      const epoch = await observeNextEpoch(f);
+      try {
+        const owner = currentAdmittedTestNanoHostOwner(f.coreDb)!;
+        const lease = readRetainedNanoHostSubmission(f.coreDb, b.attempt.attemptId)!.lease;
+        const { session, proof, target } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
+          ...readNanoHostRecoveryLease(sqlite, lease),
+          target: getNanoHostRuntimeTarget({ sqlite }, 'target_local')!,
+        }));
+        expect(session.originalPlacement).toBeUndefined();
+        const boot = bindBootNanoHostAttemptRecovery(
+          owner,
+          { coreDb: f.coreDb, reconcileAcceptedFinalStatus: vi.fn() },
+          {
+            // B stays parked without producing a final. Boot owns the submitted closeout.
+            isTurnExecutionActive: () => false,
+            cleanupClaimedBackendSession: f.native.runtime.cleanupClaimedBackendSession,
+            restoreClaimedCleanupResult: vi.fn(),
+            inspectIdleCleanup: vi.fn(),
+            commitPhysicalTransition: vi.fn(),
+            commitOrphanAudit: vi.fn(),
+            commitOrphanRetirement: vi.fn(),
+          }
+        );
+        await boot.settleClaimAbsence({
+          lease,
+          session,
+          proof,
+          target,
+          identity: {
+            agentSessionId: session.agentSessionId,
+            backendKind: 'openshell',
+            backendSessionId: session.backendSessionId,
+            deploymentId: session.deploymentId,
+            packageSnapshotId: session.packageSnapshotId,
+            runtimeTargetId: session.runtimeTargetId,
+            stagingDirectoryRef: session.stagingDirectoryRef,
+            transientProviderInstanceId: session.transientProviderInstanceId,
+          },
+          now: () => new Date().toISOString(),
+        });
+        const db = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, b.entry.workspaceId);
+        try {
+          expect(readOriginalNanoHostRetirementProof(db, lease.attempt)?.proof).toMatchObject({
+            attemptId: b.attempt.attemptId,
+            createRequestId: f.effects('sandbox.create')[0]?.requestId,
+            stop: {
+              proofKind: 'epoch-fenced',
+              incarnationId: f.incarnationOf(a.attempt.attemptId),
+            },
+          });
+        } finally {
+          closeTestCoreDb(db);
+        }
+        expect(epoch.attempts).toEqual([b.attempt.attemptId]);
+        expect(f.effects('sandbox.delete')).toEqual([]);
+      } finally {
+        epoch.restore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it('joins B consumed physical Stop when B holds the revoked warm mounted credential', async () => {
+    const f = await createWarmSwitchFixture('carbon-live-holder', { mountedFiles: true });
+    try {
+      const a = await f.admit('a', { ...A, mounted: 'a' });
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const b = await f.admit('b', { ...A, mounted: 'b' });
+      expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      expect(f.store.getTurnById(b.entry.turnId).status).toBe('running');
+      const grantId = f.mounted.get('b')!.grantId;
+      await revokeVaultGrant(f.coreDb, { grantId });
+      await closeRevokedCredentialBindings(
+        { coreDb: f.coreDb, store: f.store, turnExecutor: f.native.executor },
+        { grantId }
+      );
+      expect(
+        f.effects('sandbox.delete').map((request) => ({
+          incarnationId: request.input.incarnationId,
+          leaseId: request.input.leaseId,
+        }))
+      ).toEqual([{ incarnationId: incarnation, leaseId: b.attempt.attemptId }]);
+      expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeUndefined();
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+});
 
 describe('Astra custody original retirement regressions', () => {
   it('contains the original resident when A Login receipt survives removal of its binding', async () => {

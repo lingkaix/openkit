@@ -1435,6 +1435,9 @@ export function applyControlVault(
               request.record.now ?? new Date().toISOString(),
               reference.referenceId
             );
+        // Quarantine fences access without revoking the reference or claiming that guest bytes are gone.
+        if (request.record.quarantined)
+          revokeVaultInjectionReceipts(db, { referenceId: reference.referenceId });
         result = { kind: request.kind, value: requireVaultReference(db, reference.referenceId) };
         break;
       }

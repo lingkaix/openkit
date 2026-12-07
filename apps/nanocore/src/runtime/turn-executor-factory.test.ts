@@ -211,6 +211,7 @@ import {
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { readSandboxRuntimeDrainState } from '../test-support/u2-participant-observations.js';
 import { type VaultBackend, VaultBackendError } from '../vault/vault-backend.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import {
@@ -28890,6 +28891,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'departure-ordinary',
     'departure-ordinary-collected',
     'departure-idle',
+    'departure-quarantine-stops-incarnation',
     'departure-prepublication',
     'departure-lost-ack',
     'departure-warm-replay',
@@ -31648,10 +31650,23 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(
               retained.length === 1 &&
                 retained[0]?.receiptId === access.receiptId &&
-                retained[0].revocationStatus === 'active'
+                retained[0].revocationStatus === (permanentRefresh ? 'stale-session' : 'active')
             ).toBe(true);
             expect(JSON.stringify(privateThread().login) === originalAffinity).toBe(true);
-            expect(!startupSettled && native.runtime.isTurnExecutionActive(turn.id)).toBe(true);
+            if (permanentRefresh) {
+              await expect(startup).rejects.toThrow('Native Login attempt was cancelled.');
+              expect(attempts.requireSchedulerExecutionAttempt(coreDb, context.leaseId)).toMatchObject({
+                phase: 'closing', disposition: 'unknown', terminalCause: 'credential-effect-unproved',
+              });
+              const incarnation = native.effects.find((effect) => effect.kind === 'sandbox.create')?.input.incarnationId;
+              expect(typeof incarnation).toBe('string');
+              expect(readSandboxRuntimeDrainState(coreDb, String(incarnation))).toBe('draining');
+              // The dispatched start has no outcome. Do not publish routine release or issue an unowned Delete.
+              expect(retained[0]?.custodyReleasedAt).toBeNull();
+              expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete')).toEqual([]);
+            } else {
+              expect(!startupSettled && native.runtime.isTurnExecutionActive(turn.id)).toBe(true);
+            }
             const afterFailureReference = getVaultReference(coreDb, login.referenceId);
             if (!beforeFailureReference?.login || !afterFailureReference)
               throw new Error('Actual Login reference is absent at the refresh refusal.');
@@ -32282,6 +32297,18 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe(
               'closed'
             );
+            if (ending === 'departure-quarantine-stops-incarnation') {
+              const revoke = createOperationInvocation({ ...operations, turnExecutor: native.executor });
+              const incarnation = native.effects.find((effect) => effect.kind === 'sandbox.create')?.input.incarnationId;
+              expect(incarnation).toBeDefined();
+              const view = await revoke('vault.login-quarantine', { referenceId: login.referenceId }, entry);
+              expect(view.quarantined).toBe(true);
+              expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete').map((effect) => effect.input.incarnationId),
+                'quarantine acknowledged without stopping the incarnation holding the Login').toEqual([incarnation]);
+              expect(listVaultInjectionReceipts(coreDb).find((receipt) => receipt.receiptId === access.receiptId)?.revocationStatus).toBe('stale-session');
+              expect(closeResult).toBeUndefined();
+              return;
+            }
             if (!backend.prepareAgentSessionContinuity)
               throw new Error('Actual continuity close owner is unavailable.');
             const successor = await admitFactoryRetirementSuccessor(
