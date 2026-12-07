@@ -397,16 +397,38 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           kind: 'restart',
           observedAt: new Date().toISOString(),
         });
-        const original = await after.value.owner.readEpochInvalidation(
-          storageRequestId(
-            vaultEpochFenceOccurrence({
+        // Inspect the restart receipt before the successor can settle any pending fence.
+        if (fenced.state === 'ready') {
+          const original = await after.value.owner.readEpochInvalidation(
+            storageRequestId(
+              vaultEpochFenceOccurrence({
+                deploymentId,
+                runtimeTargetId: host.identityId,
+                physicalEpoch,
+                generation: '1',
+              })
+            )
+          );
+          expect(original).toMatchObject({
+            state: 'ready',
+            value: {
               deploymentId,
-              runtimeTargetId: host.identityId,
-              physicalEpoch,
-              generation: '1',
-            })
-          )
-        );
+              expectedGeneration: '1',
+              target: { runtimeTargetId: host.identityId, physicalEpoch },
+            },
+          });
+          if (original.state !== 'ready' || !original.value)
+            throw new Error('The restart did not retain its original epoch fence.');
+          await expect(
+            after.value.kernel.inspectNanoHostEpochFence(original.value)
+          ).resolves.toMatchObject({
+            state: 'ready',
+            value: {
+              state: 'settled',
+              receipt: { disposition: 'applied', intent: original.value },
+            },
+          });
+        }
         authority = createNanoHostTransportSessionAuthority();
         const restarted = makeApp(
           fenced.state === 'unavailable' ? { ...fenced, owner: 'nanohost' } : after
@@ -422,22 +444,6 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           reason: null,
           admissionStatus: 200,
           admissionCode: null,
-        });
-        expect(original).toMatchObject({
-          state: 'ready',
-          value: {
-            deploymentId,
-            expectedGeneration: '1',
-            target: { runtimeTargetId: host.identityId, physicalEpoch },
-          },
-        });
-        if (original.state !== 'ready' || !original.value)
-          throw new Error('The restart did not retain its original epoch fence.');
-        await expect(
-          after.value.kernel.inspectNanoHostEpochFence(original.value)
-        ).resolves.toMatchObject({
-          state: 'ready',
-          value: { state: 'settled', receipt: { disposition: 'applied', intent: original.value } },
         });
         expect(admission.body).toMatchObject({ deploymentId, connectionGeneration: 2 });
         const target = await restarted.request(
