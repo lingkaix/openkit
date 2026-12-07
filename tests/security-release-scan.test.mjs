@@ -1,7 +1,7 @@
 // Release secret scope: the exact head tree, never earlier public history. Values are never asserted or printed.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -67,6 +67,51 @@ test('release scope fails on a credential form in the head tree and reports only
   const diagnostic = secretDiagnostic(matches[0]);
   assert.ok(!diagnostic.includes(genuine));
   assert.ok(!JSON.stringify(matches).includes(genuine));
+});
+
+test('the security snapshot retains reusable workflow input validation', async (t) => {
+  const r = repository(t);
+  mkdirSync(join(r.dir, '.github/workflows'), { recursive: true });
+  writeFileSync(
+    join(r.dir, '.github/workflows/caller.yml'),
+    `name: Caller
+on: push
+permissions: {}
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.yml # zizmor: ignore[self-repository] fixture exercises actionlint reusable metadata
+`
+  );
+  writeFileSync(
+    join(r.dir, '.github/workflows/reusable.yml'),
+    `name: Reusable
+on:
+  workflow_call:
+    inputs:
+      required-input:
+        required: true
+        type: string
+jobs:
+  called:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo fixture
+`
+  );
+  const head = r.commit('workflow caller missing a required input');
+  const report = [];
+  const original = console.error;
+  console.error = (...parts) => report.push(parts.join(' '));
+  try {
+    await assert.rejects(
+      checkSecurity({ repoRoot: r.dir, base: r.base, head }),
+      /Workflow lint refused/u
+    );
+  } finally {
+    console.error = original;
+  }
+  assert.match(report.join('\n'), /input "required-input" is required/u);
+  assert.match(report.join('\n'), /\[workflow-call\]/u);
 });
 
 test('release mode takes no base and refuses a staged index', async () => {

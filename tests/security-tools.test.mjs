@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 
@@ -46,13 +46,18 @@ jobs:
     steps:
 ${steps}`;
 
-/** Lints one synthetic workflow in a throwaway repository and returns the outcome. */
-function lint(source) {
+/** Lints synthetic workflows in a throwaway repository and returns the outcome. */
+function lintFiles(files, { actionlintConfig } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-workflow-lint-'));
   mkdirSync(join(root, '.github/workflows'), { recursive: true });
-  // actionlint walks parents for a .git directory before it will read workflows.
+  // actionlint reads workflow metadata only after discovering the project marker.
   mkdirSync(join(root, '.git'));
-  writeFileSync(join(root, '.github/workflows/fixture.yml'), source);
+  if (actionlintConfig) writeFileSync(join(root, '.github/actionlint.yaml'), actionlintConfig);
+  for (const [name, source] of Object.entries(files)) {
+    const file = join(root, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, source);
+  }
   const report = [];
   const [log, error] = [console.log, console.error];
   console.log = () => {};
@@ -66,6 +71,11 @@ function lint(source) {
     console.log = log;
     console.error = error;
   }
+}
+
+/** Lints one synthetic workflow in a throwaway repository and returns the outcome. */
+function lint(source, options) {
+  return lintFiles({ '.github/workflows/fixture.yml': source }, options);
 }
 
 test('the tool registry binds a full checksum and the verifier admits only matching bytes', () => {
@@ -157,6 +167,77 @@ jobs:
         run: echo fixture
 `);
   assert.equal(admitted.refused, false, admitted.message);
+});
+
+test('actionlint applies the repository config in a project', () => {
+  const result = lint(
+    `name: Fixture
+on: push
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-26.04
+    steps:
+      - run: echo fixture
+`,
+    {
+      actionlintConfig: `self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+`,
+    }
+  );
+  assert.equal(result.refused, false, result.message);
+});
+
+test('actionlint refuses a missing required input to a local reusable workflow', () => {
+  const result = lintFiles({
+    '.github/workflows/caller.yml': `name: Caller
+on: push
+permissions: {}
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.yml # zizmor: ignore[self-repository] fixture exercises actionlint reusable metadata
+`,
+    '.github/workflows/reusable.yml': `name: Reusable
+on:
+  workflow_call:
+    inputs:
+      required-input:
+        required: true
+        type: string
+jobs:
+  called:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo fixture
+`,
+  });
+  assert.equal(result.refused, true);
+  assert.match(result.message, /Workflow lint refused/u);
+  assert.match(result.report, /input "required-input" is required/u);
+  assert.match(result.report, /\[workflow-call\]/u);
+});
+
+test('actionlint recursively reports a nested workflow YAML finding in a project', () => {
+  const result = lintFiles({
+    '.github/workflows/fixture.yml': workflow('      - run: echo fixture\n'),
+    '.github/workflows/nested/bad.yml': `name: Nested
+on: push
+permissions: {}
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    env:
+      CACHE: \${{ runner.temp }}/cache
+    steps:
+      - run: echo fixture
+`,
+  });
+  assert.equal(result.refused, true);
+  assert.match(result.message, /Workflow lint refused/u);
+  assert.match(result.report, /\.github\/workflows\/nested\/bad\.yml/u);
+  assert.match(result.report, /context "runner" is not allowed here/u);
 });
 
 test('a host runner that lints workflows installs pinned actionlint in that job', () => {

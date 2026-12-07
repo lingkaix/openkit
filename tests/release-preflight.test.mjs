@@ -760,6 +760,7 @@ test('the predecessor reader shares the closed manifest transition and attachmen
  */
 function makeReleaseFixture(options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-release-preflight-'));
+  mkdirSync(join(root, '.git'));
   mkdirSync(join(root, 'release-notes'));
   writeJson(join(root, 'release-notes', 'v0.0.1-rc.1.manifest.json'), {
     previousAppImageId: `sha256:${'a'.repeat(64)}`,
