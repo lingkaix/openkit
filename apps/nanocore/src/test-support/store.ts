@@ -66,6 +66,28 @@ export function createTestStore(options: FsStoreOptions = {}): FsStore {
   return new FsStore(options);
 }
 
+/** Adds a distinct active human and ordinary Workspace membership to a private fixture. */
+export function recordTestWorkspaceMember(
+  coreDb: CoreDb,
+  workspaceId: string,
+  userId: string
+): void {
+  const now = Date.now();
+  const joinedAt = new Date(now).toISOString();
+  coreDb.sqlite.transaction(() => {
+    coreDb.sqlite
+      .prepare(`INSERT INTO users
+      (id, kind, display_name, email, email_verified, created_at, updated_at, status)
+      VALUES (?, 'human', 'Workspace member', ?, 0, ?, ?, 'active')`)
+      .run(userId, `${userId}@example.invalid`, now, now);
+    coreDb.sqlite
+      .prepare(`INSERT INTO workspace_members
+      (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+      VALUES (?, ?, 'active', ?, 1, ?, ?)`)
+      .run(workspaceId, userId, joinedAt, joinedAt, joinedAt);
+  })();
+}
+
 const serverWorkReaders = new Set<ControlStoreProductReadHandle>();
 
 /** Follows the current native owner lifetime, including an explicit fixture restart. */

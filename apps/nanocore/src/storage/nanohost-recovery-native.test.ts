@@ -2754,6 +2754,11 @@ it.each(['reusable', 'live sibling'] as const)(
       ...pkg,
       snapshotId: 'successor-idle-harness',
       scope: { ...pkg.scope, threadId: testEntityId('th', 'idle-close-successor') },
+      // Different Threads alone can turn over on one resident. Exercise true physical incompatibility.
+      runtime: {
+        ...pkg.runtime,
+        image: { ...pkg.runtime.image, ref: 'openkit/worker:other-envelope' },
+      },
     });
     const eviction = backend.evictIncompatibleIdleSandbox(successor);
     const reached = await Promise.race([

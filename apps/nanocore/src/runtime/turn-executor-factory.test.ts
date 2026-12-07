@@ -209,6 +209,7 @@ import {
 import {
   createTestUserDb,
   openTestNativeWorkspace,
+  recordTestWorkspaceMember,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { readSandboxRuntimeDrainState } from '../test-support/u2-participant-observations.js';
@@ -28914,6 +28915,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'new-turn-account-exhaustion-after-preparation',
     'replacement-current-release-feasibility',
     'replacement-warm',
+    'replacement-warm-cross-user',
     'replacement-unknown-delete-admission',
     'replacement-grant-revoked-after-pending',
     'replacement-cross-account-refused-before-material',
@@ -28945,7 +28947,11 @@ describe('inert initial private Login exchange through the concrete backend sess
       const refreshMaterials = [randomUUID(), randomUUID(), randomUUID()];
       const sameFamilyRefresh = ending.startsWith('same-family-refresh');
       const replacementEffect = ending.startsWith('replacement-');
-      const warmReplacement = ending === 'replacement-warm';
+      const crossUserReplacement = ending === 'replacement-warm-cross-user';
+      const warmReplacement = ending === 'replacement-warm' || crossUserReplacement;
+      const successorUserId = crossUserReplacement ? testEntityId('usr', randomUUID()) : ownerUserId;
+      if (crossUserReplacement)
+        recordTestWorkspaceMember(coreDb, DEMO_WORKSPACE_ID, successorUserId);
       const preferencePreview = ending.startsWith('new-turn-preference-preview-') || replacementEffect;
       const accountEvidence = ending.startsWith('new-turn-account-exhaustion-');
       const evidenceSessionId = accountEvidence ? testEntityId('as', randomUUID()) : undefined;
@@ -30053,7 +30059,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             return wire;
           });
         // These are new real owner-issued grants, never seeded inventory or AEP records.
-        const reviewedAlternative = async (title: string, candidateAccount = randomUUID()) => {
+        const reviewedAlternative = async (title: string, candidateAccount = randomUUID(), consentActor = entry) => {
           const candidateRefresh = randomUUID();
           const candidateAccess = (generation: number) => [
             Buffer.from('{}').toString('base64'),
@@ -30073,23 +30079,23 @@ describe('inert initial private Login exchange through the concrete backend sess
               access_token: candidateAccess(0), refresh_token: candidateRefresh,
               account_id: candidateAccount,
             } })).toString('base64'),
-          }, entry);
+          }, consentActor);
           const consentThread = await store.createThread(DEMO_WORKSPACE_ID, title);
           const request = await invoke('vault.grant-request', {
             workspaceId: DEMO_WORKSPACE_ID, threadId: consentThread.id, requestId: randomUUID(),
             terms: { referenceId: candidateLogin.referenceId, ownerScope: 'workspace',
               lifetime: 'workspace', injectionPath: 'runtime-token',
               expiresAt: '2099-01-01T00:00:00.000Z' },
-          }, entry);
+          }, consentActor);
           await invoke('approval.respond', {
             workspaceId: DEMO_WORKSPACE_ID, threadId: request.threadId,
             turnId: request.raisingTurnId, approvalRequestId: request.approvalRequestId,
             decision: 'granted', requestId: randomUUID(),
-          }, entry);
+          }, consentActor);
           const grant = await invoke('vault.grant-issue', {
             workspaceId: DEMO_WORKSPACE_ID, threadId: request.threadId,
             approvalRequestId: request.approvalRequestId,
-          }, entry);
+          }, consentActor);
           expect(getVaultGrant(coreDb, grant.grantId)).toMatchObject({
             vaultReferenceId: candidateLogin.referenceId, ownerScope: 'workspace',
             workspaceId: DEMO_WORKSPACE_ID, issuance: 'target', lifetime: 'workspace',
@@ -30696,7 +30702,8 @@ describe('inert initial private Login exchange through the concrete backend sess
 
           const preferred = await reviewedAlternative('Review preferred Login B',
             replacementEffect && ending !== 'replacement-cross-account-refused-before-material'
-              ? accountId : randomUUID());
+              ? accountId : randomUUID(), { ...entry, actor: { ...entry.actor, userId: successorUserId } });
+          expect(getVaultReference(coreDb, preferred.referenceId)?.userId).toBe(successorUserId);
           const fallback = await reviewedAlternative('Review fallback Login C');
           expect(new Set([login.referenceId, preferred.referenceId, fallback.referenceId]).size)
             .toBe(3);
@@ -31093,8 +31100,15 @@ describe('inert initial private Login exchange through the concrete backend sess
                 return successorWire;
               });
             const successorApp = appOwner.createApp({ coreDb, dataRoot: coreDb.dataRoot, store,
-              mode: 'local', localUserId: ownerUserId, runtimeConfigManager: cold,
-              turnExecutor: native.executor, workerControlGateway: native.workerControlGateway });
+              ...(crossUserReplacement ? {
+                mode: 'server' as const,
+                auth: {
+                  api: { getSession: async () => ({ user: { id: successorUserId } }) },
+                  handler: async () => new Response(null, { status: 404 }),
+                },
+              } : { mode: 'local' as const, localUserId: ownerUserId }),
+              runtimeConfigManager: cold, turnExecutor: native.executor,
+              workerControlGateway: native.workerControlGateway });
             const readPreauthorizationBEffects = () => ({
               uses: listVaultUseRecords(db).filter((use) => use.grantId === preferred.grantId),
               receipts: listVaultInjectionReceipts(coreDb)
@@ -31109,10 +31123,11 @@ describe('inert initial private Login exchange through the concrete backend sess
             const crossing = await Promise.race([
               pending.promise.then((value) => ({ kind: 'pending' as const, value })),
               invocation.then(() => ({ kind: 'returned' as const }),
-                () => ({ kind: 'refused' as const })),
+                (cause: unknown) => ({ kind: 'refused' as const, cause })),
             ]);
-            expect(crossing.kind).toBe('pending');
-            if (crossing.kind !== 'pending') throw new Error('B did not reach actual pending start.');
+            if (crossing.kind !== 'pending') throw new Error('B did not reach actual pending start.', {
+              cause: crossing.kind === 'refused' ? crossing.cause : undefined,
+            });
             const nextWire = crossing.value;
             const { departed, predecessorHistory } = coldDeparture ?? observeDeparture();
             expect(successorNative.stockCreatePeer?.providerCreateCalls()).toBe(createsBeforeSuccessor + (warmReplacement ? 0 : 1));
@@ -31153,6 +31168,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(nextPackage.scope).toMatchObject({
               workspaceId: DEMO_WORKSPACE_ID, threadId: thread.id,
               turnId: nextWire.body.turnId, agentSessionId: successorSession.id,
+              triggerActor: { kind: 'user', id: successorUserId },
             });
             expect(nextPackage.credentials.declarations.map((value) => value.vaultGrantId))
               .toEqual([preferred.grantId]);
@@ -31282,7 +31298,7 @@ describe('inert initial private Login exchange through the concrete backend sess
                 material: getVaultReference(coreDb, preferred.referenceId),
                 stockEntries: upstream.mock.calls.length }).toEqual(beforeAcquire);
             }
-            expect(acquired.status).toBe(200);
+            expect(acquired.status, acquired.ok ? undefined : await acquired.clone().text()).toBe(200);
             const delivered = await acquired.json() as { receiptId: string; materialGeneration: number };
             expect(delivered.receiptId).not.toBe(access.receiptId);
             const beforeWrongCompletion = readSuccessorEffects();

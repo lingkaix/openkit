@@ -111,14 +111,12 @@ describe('Sandbox compatibility with unprovable required inputs', () => {
     );
   });
 
-  it.each([
-    'declared Harness set',
-    'Sandbox Integration version',
-    'admitted trust class',
-    'sensitivity class',
-  ])('refuses cross-Thread co-residency when %s is unprovable', () => {
+  it('keeps the sequential envelope across Threads and users only within the Workspace', () => {
     const first = packageFor('a');
-    const second = packageFor('b');
+    const second = packageFor('b', { actorId: testEntityId('usr', 'successor') });
+    // Equality is not a co-residency grant. The native one-member admission owns that decision.
+    expect(nanoHostSandboxCompatibilityKey(first)).toBe(nanoHostSandboxCompatibilityKey(second));
+    second.scope.workspaceId = testEntityId('ws', 'foreign');
     expect(nanoHostSandboxCompatibilityKey(first)).not.toBe(
       nanoHostSandboxCompatibilityKey(second)
     );

@@ -541,7 +541,6 @@ export class PolicyInterception {
       )?.record as ReturnType<ThreadVisibilityReadPort['getThread']> | undefined;
       if (
         contributor.workspaceId !== workspaceId ||
-        contributor.responsibleUserId !== userId ||
         !thread ||
         !target ||
         !isThreadVisible(owner, thread, userId, false, 'thread.read', {

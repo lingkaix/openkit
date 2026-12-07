@@ -3423,7 +3423,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
       }
       // Shared residency does not imply this Thread has a predecessor.
-      // Fresh admission retires the resident through the existing eviction below only after acquiring its attempt.
+      // An admitted successor retires the resident only after acquiring its exact attempt.
       if (input.reuseAllowed && replacesRequestedBinding) return 'sandbox-replacement-required';
     }
     const inspection = replacesRequestedBinding
@@ -3436,8 +3436,30 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       input.environmentPackage !== undefined &&
       input.environmentPackage.scope.agentSessionId !== input.agentSessionId;
     if (!inspection) {
-      if (readOnlyReplacement) return 'absent';
+      const sequentialPredecessor =
+        this.nanoHostOwner &&
+        input.environmentPackage &&
+        retirement &&
+        retirement !== 'capacity-saturated' &&
+        !retirement.priorEpoch &&
+        !retirement.closeCleanupRequired &&
+        retirement.retirementOwner.workspaceId === input.workspaceId &&
+        retirement.bindings.length === 1 &&
+        retirement.bindings[0]!.agentSessionId !== input.agentSessionId &&
+        retirement.sandboxCompatibilityKey ===
+          nanoHostSandboxCompatibilityKey(input.environmentPackage)
+          ? retirement.bindings[0]
+          : undefined;
+      if (readOnlyReplacement)
+        return sequentialPredecessor ? 'sandbox-replacement-required' : 'absent';
       if (input.environmentPackage && input.admissionAttemptId) {
+        if (sequentialPredecessor) {
+          const result = await this.retireAdmittedAgentSession(
+            input,
+            sequentialPredecessor.agentSessionId
+          );
+          return result === 'closed' ? 'absent' : result;
+        }
         const responsibleUserId = responsibleUserIdForActor(
           input.environmentPackage.scope.triggerActor
         );
@@ -3565,13 +3587,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
    * @throws When a matching same-Epoch row exists but cannot restore its attachment or Harness.
    */
   private restoreSameEpochIdleHarness(environmentPackage: AgentEnvironmentPackagePreview): void {
+    // Key equality is not operability. The existing capacity owner handles fenced residents.
     const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
     const row = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(
           `SELECT origin_physical_epoch AS originPhysicalEpoch,
                 runtime_target_id AS runtimeTargetId
-         FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?`
+         FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?
+         AND lifecycle_state='open' AND health_state='ready' AND drain_state='accepting'
+         AND cleanup_state='clean'`
         )
         .get(sandboxCompatibilityKey)
     ) as { readonly originPhysicalEpoch: string; readonly runtimeTargetId: string } | undefined;
@@ -5705,9 +5730,51 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
   }
 
+  /** A narrower direct-grant audience or lost holder authority requires physical containment. */
+  private allowsRoutineDirectCredentialTurnover(
+    original: AgentEnvironmentPackage,
+    successor: AgentEnvironmentPackagePreview
+  ): boolean {
+    const direct = (pkg: AgentEnvironmentPackagePreview) =>
+      pkg.credentials.declarations.filter(
+        (declaration) =>
+          declaration.visibility === 'runtime-file' || declaration.visibility === 'runtime-env'
+      );
+    const sameAudience =
+      original.scope.threadId === successor.scope.threadId &&
+      responsibleUserIdForActor(original.scope.triggerActor) ===
+        responsibleUserIdForActor(successor.scope.triggerActor);
+    try {
+      for (const declaration of direct(original))
+        assertCurrentWorkerCredentialAuthority(
+          this.coreDb,
+          original,
+          () => new Date().toISOString(),
+          declaration
+        );
+      return (
+        sameAudience ||
+        [...direct(original), ...direct(successor)].every(({ vaultGrantId }) => {
+          const grant = getVaultGrant(this.coreDb, vaultGrantId);
+          return (
+            grant?.ownerScope === 'workspace' &&
+            grant.workspaceId === successor.scope.workspaceId &&
+            grant.lifetime === 'workspace' &&
+            grant.targetAgentId === null &&
+            grant.targetAgentSessionId === null &&
+            grant.targetCapabilityId === null
+          );
+        })
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /** Joins the claimed successor to the exact idle predecessor before asking its retirement owner. */
   private async retireAdmittedAgentSession(
-    input: WorkerGovernanceAgentSessionContinuityInput
+    input: WorkerGovernanceAgentSessionContinuityInput,
+    predecessorId = input.agentSessionId
   ): Promise<WorkerGovernanceAgentSessionContinuityDisposition> {
     const { environmentPackage, admissionAttemptId, admissionAgentSessionId } = input;
     if (!environmentPackage || !admissionAttemptId || !admissionAgentSessionId)
@@ -5715,7 +5782,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const { scope } = environmentPackage;
     if (
       !this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope) ||
-      admissionAgentSessionId === input.agentSessionId ||
+      admissionAgentSessionId === predecessorId ||
       scope.workspaceId !== input.workspaceId ||
       scope.threadId !== input.threadId ||
       scope.agentSessionId !== admissionAgentSessionId
@@ -5724,15 +5791,32 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
     const resident = this.inspectIncompatibleIdleSandbox(environmentPackage, true);
     if (!resident || resident === 'capacity-saturated') this.unavailableNanoHostRuntime();
+    const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
+    const original = store.getAgentSession(predecessorId);
+    if (
+      original.workspaceId !== input.workspaceId ||
+      (original.threadId !== input.threadId &&
+        (resident.bindings.length !== 1 || input.loginDeparture !== undefined))
+    )
+      this.unavailableNanoHostRuntime();
+    const originalSubject =
+      original.threadId === input.threadId
+        ? { ...input, agentSessionId: predecessorId }
+        : {
+            workspaceId: original.workspaceId,
+            threadId: original.threadId,
+            agentSessionId: predecessorId,
+          };
     const predecessor = this.readNanoHost((owner) => {
       if (
-        readNanoHostThreadAgentSessionBinding(owner, input)?.agentSessionId !== input.agentSessionId
+        readNanoHostThreadAgentSessionBinding(owner, originalSubject)?.agentSessionId !==
+        predecessorId
       )
         return null;
       // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
       return resident.closeCleanupRequired
-        ? resident.bindings.find((binding) => binding.agentSessionId === input.agentSessionId)
-        : inspectNanoHostAgentSessionContinuity(this.coreDb, input, owner);
+        ? resident.bindings.find((binding) => binding.agentSessionId === predecessorId)
+        : inspectNanoHostAgentSessionContinuity(this.coreDb, originalSubject, owner);
     });
     if (
       !predecessor?.nativeHandleDigest ||
@@ -5750,8 +5834,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       predecessor,
       resident.closeCleanupRequired ? resident : undefined
     );
-    const store = this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot });
-    const original = store.getAgentSession(predecessor.agentSessionId);
     if (
       !proof ||
       original.environmentPackageSnapshotId !== proof.diagnostic.packageSnapshotId ||
@@ -5763,20 +5845,31 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
     const responsibleUserId = responsibleUserIdForActor(scope.triggerActor);
     if (!responsibleUserId) throw new Error('Idle retirement lacks requester authority.');
+    const authorizeContributor = this.workerStorageAudienceAuthorizer(environmentPackage);
     const replacement = this.workerStorageReplacementSelection(
       environmentPackage,
       input.workerStorageChoice,
       responsibleUserId,
-      this.workerStorageAudienceAuthorizer(environmentPackage)
+      authorizeContributor
     );
-    const departureReference = input.loginDeparture?.before.login?.referenceId;
+    const sandbox = this.sharedSandboxes.get(resident.sandboxCompatibilityKey);
+    let departureReference = input.loginDeparture?.before.login?.referenceId;
+    if (!input.loginDeparture && sandbox) {
+      const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, original.workspaceId);
+      try {
+        departureReference = readHarnessLoginThread(db, original.threadId)?.login?.referenceId;
+      } finally {
+        db.sqlite.close();
+      }
+    }
     if (
       !resident.priorEpoch &&
       !resident.closeCleanupRequired &&
       resident.bindings.length === 1 &&
-      (!input.loginDeparture ||
-        (departureReference &&
-          this.readWarmLoginReceipt(predecessor.agentSessionId, departureReference))) &&
+      sandbox &&
+      sandbox.workerStorageBinding.contributors.every(authorizeContributor) &&
+      (!departureReference || this.readWarmLoginReceipt(predecessorId, departureReference)) &&
+      this.allowsRoutineDirectCredentialTurnover(proof.environmentPackage, environmentPackage) &&
       resident.sandboxCompatibilityKey === nanoHostSandboxCompatibilityKey(environmentPackage) &&
       predecessor.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage) &&
       this.hasProcessLocalAgentSession(predecessor) &&
@@ -5817,7 +5910,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       replacement,
       { resident, retainedStorage: proof.retainedStorage },
       input.loginDeparture
-        ? { agentSessionId: input.agentSessionId, observation: input.loginDeparture }
+        ? { agentSessionId: predecessorId, observation: input.loginDeparture }
         : undefined
     );
     return released && input.workerStorageChoice?.kind === 'selected'
@@ -6368,17 +6461,36 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       (contributor) =>
         contributor.workSlotRef === packageWorkerStorageWorkSlotRef(environmentPackage)
     );
-    const existingContributor = sharedSandbox?.workerStorageBinding.contributors.some(
+    const sharedStorage = sharedSandbox?.workerStorageBinding;
+    const existingContributor = sharedStorage?.contributors.some(
       (contributor) =>
         contributor.threadId === environmentPackage.scope.threadId &&
-        contributor.responsibleUserId === responsibleUserId
+        contributor.responsibleUserId === responsibleUserId &&
+        contributor.attachmentGeneration === sharedStorage.attachmentGeneration
     );
     const plannedWorkSlotRef = packageWorkerStorageWorkSlotRef(environmentPackage);
+    // The admitted binding pins the just-retired resident. Do not select a volume from the key alone.
+    const sequentialContributor =
+      !choice &&
+      !existingContributor &&
+      sharedSandbox &&
+      context.sandboxBindingRef === sharedSandbox.sandboxBindingRef &&
+      sharedSandbox.workerStorageBinding.contributors.every(authorizeContributor)
+        ? {
+            storageRef: sharedSandbox.workerStorageBinding.storageRef,
+            expectedRevision: sharedSandbox.workerStorageBinding.revision,
+            workspaceId: environmentPackage.scope.workspaceId,
+            threadId: environmentPackage.scope.threadId,
+            responsibleUserId,
+            purpose: 'work' as const,
+            authorizeContributor,
+          }
+        : undefined;
     let replaceSharedSandbox =
       choice?.kind === 'fresh' ||
       (choice?.kind === 'selected'
         ? choice.storageRef !== sharedSandbox?.workerStorageBinding.storageRef
-        : !existingContributor);
+        : !existingContributor && !sequentialContributor);
     if (
       sharedSandbox &&
       choice?.kind === 'selected' &&
@@ -6523,11 +6635,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw error;
     }
 
-    if (sharedSandbox && choice?.kind === 'selected' && replacementSelection) {
+    const contributorSelection = replacementSelection ?? sequentialContributor;
+    if (sharedSandbox && contributorSelection) {
+      if (
+        resolveWorkerStorageWorkSlotRef(
+          sharedSandbox.workerStorageBinding,
+          contributorSelection
+        ) !== plannedWorkSlotRef
+      )
+        throw new Error('Worker storage work slot changed after package planning.');
       const admitted = await admitWorkerStorageContributor(
         this.coreDb,
         {
-          ...replacementSelection,
+          ...contributorSelection,
           layout: sharedSandbox.workerStorageBinding.layout,
         },
         this.storageAttachmentAdmission(
@@ -11780,7 +11900,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         packageWorkerStorageWorkSlotRef(live.environmentPackage) !== retainedStorage.workSlotRef)
     )
       throw new WorkerNativeProofValidationError('live-storage-association', diagnostic);
-    return { retainedStorage, recorded, ownerAdmitted, diagnostic };
+    return { retainedStorage, recorded, ownerAdmitted, diagnostic, environmentPackage };
   }
 
   /** Publishes recognized accepted proof through its original admitted recorder and cache owner. */
@@ -12616,7 +12736,6 @@ function currentWorkerStorageAudienceAuthorizer(
     if (
       !requesterUserId ||
       contributor.workspaceId !== scope.workspaceId ||
-      contributor.responsibleUserId !== requesterUserId ||
       !currentScheduledTurnWorkspaceAuthority(coreDb, lineage, 'runtime.launch', true)
     )
       return false;

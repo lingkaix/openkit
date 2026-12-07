@@ -4,21 +4,14 @@ import {
   planSessionWorkspaceMaterialization,
   sessionStaticControl,
 } from '@openkit/config-schema';
-import { responsibleUserIdForActor } from '@openkit/protocol';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 
 /**
- * Hashes the proved envelope and confines incomplete co-residency proof to one Thread.
+ * Hashes only the proved physical envelope. Thread and responsible user identify members, not placement.
  *
- * The retained AEP cannot prove the complete Harness set, Integration version,
- * admitted trust class or sensitivity class. Different Threads must therefore
- * never share a Sandbox through equal partial envelopes. Within one Thread,
- * openNanoHostAgentSessionBinding refuses every prior binding until the native
- * close owner deletes it after absence proof; sequential successors can retain
- * the existing Sandbox without admitting co-resident AgentSessions.
- * The opaque digest shape is unchanged; old descriptors mismatch without rewriting.
+ * Equality permits sequential rc2 turnover only. Native admission still requires the sole predecessor's absence and the current Workspace audience. Old opaque digests mismatch without rewriting retained records.
  */
 export function nanoHostSandboxCompatibilityKey(
   environmentPackage: AgentEnvironmentPackagePreview
@@ -26,7 +19,6 @@ export function nanoHostSandboxCompatibilityKey(
   if (!environmentPackage.scope.agentSessionId || !environmentPackage.scope.threadId) {
     throw new Error('Sandbox compatibility requires exact AgentSession and Thread identities.');
   }
-  const responsibleUserId = responsibleUserIdForActor(environmentPackage.scope.triggerActor);
   const {
     root: sessionRoot,
     contextRoot,
@@ -38,7 +30,6 @@ export function nanoHostSandboxCompatibilityKey(
   return createHash('sha256')
     .update(
       stableNanoHostEffectJson({
-        unprovedCoResidency: { threadId: environmentPackage.scope.threadId },
         backend: environmentPackage.backend,
         staticProviders: environmentPackage.credentials.declarations.filter(
           (item) => item.visibility === 'sandbox-provider'
@@ -98,10 +89,6 @@ export function nanoHostSandboxCompatibilityKey(
                 },
               }
             : {}),
-        },
-        responsibleUserTrust: {
-          actorKind: environmentPackage.scope.triggerActor.kind,
-          responsibleUserId,
         },
         resources: environmentPackage.resources,
         runtimeImage: environmentPackage.runtime.image,

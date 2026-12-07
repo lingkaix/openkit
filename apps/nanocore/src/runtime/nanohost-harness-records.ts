@@ -82,6 +82,7 @@ import { hashWorkerRouteToken } from './worker-control-gateway.js';
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  resolveWorkerStorageWorkSlotRef,
 } from './worker-storage-binding-records.js';
 
 type NanoHostHarnessDb = { readonly sqlite: Database.Database };
@@ -1565,6 +1566,30 @@ function claimRc2SandboxParticipant(
     throw new Error('NanoHost rc2 already has a charged participant.');
 
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
+  const principalId = responsibleUserIdForActor(admission.triggerActor);
+  // The retained attachment still names A; the sequential member uses its own admitted slot.
+  let workSlotRef = storage.currentWorkSlotRef;
+  if (storage.currentThreadId !== attempt.threadId) {
+    if (!principalId) throw new Error('Participant claim requires a responsible user.');
+    const choice = admission.workerStorageChoice;
+    workSlotRef = resolveWorkerStorageWorkSlotRef(storage, {
+      threadId: attempt.threadId,
+      responsibleUserId: principalId,
+      ...(choice?.kind === 'selected' && choice.reuseWorkSlotRef
+        ? { reuseWorkSlotRef: choice.reuseWorkSlotRef }
+        : {}),
+    });
+    if (
+      !storage.contributors.some(
+        (contributor) =>
+          contributor.threadId === attempt.threadId &&
+          contributor.responsibleUserId === principalId &&
+          contributor.attachmentGeneration === storage.attachmentGeneration &&
+          contributor.workSlotRef === workSlotRef
+      )
+    )
+      throw new Error('Participant claim has no admitted work slot.');
+  }
   const participantId = allocateEntityId('sp');
   // Locator only. No process group or guest-supplied PID is accepted as an observation.
   const locator = `pg-${sha256CanonicalJson([placement.originalEpoch, incarnationId, participantId])}`;
@@ -1590,7 +1615,7 @@ function claimRc2SandboxParticipant(
       attempt.attemptId,
       admission.workerStorageChoice?.taskId ?? null,
       admission.workerStorageChoice?.goalId ?? null,
-      responsibleUserIdForActor(admission.triggerActor),
+      principalId,
       bindingId,
       claim.exposureDigest,
       backend.packageSnapshotId,
@@ -1603,7 +1628,7 @@ function claimRc2SandboxParticipant(
       placement.attachment.volumeGeneration,
       placement.attachment.storageRef,
       placement.attachment.attachmentGeneration,
-      storage.currentWorkSlotRef,
+      workSlotRef,
       bindingId,
       harness.harness_instance_id,
       command.sequence,

@@ -125,9 +125,12 @@ function requireIdleCaptureAttachment(
     hold.workspaceId !== db.workspaceId ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
-    hold.currentAgentSessionId !== anchor.agentSessionId ||
-    hold.currentThreadId !== anchor.threadId ||
-    hold.currentWorkSlotRef !== input.identity.workSlot ||
+    // The physical writer remains attached under its creator. A warm member captures only its admitted slot.
+    hold.currentAgentSessionId !== creator.agentSessionId ||
+    hold.currentThreadId !== creator.threadId ||
+    !hold.currentWorkSlotRef ||
+    (creator.attemptId === anchor.attemptId &&
+      hold.currentWorkSlotRef !== input.identity.workSlot) ||
     hold.attachmentGeneration !== input.identity.attachmentGeneration ||
     !hold.contributors.some(
       (contributor) =>

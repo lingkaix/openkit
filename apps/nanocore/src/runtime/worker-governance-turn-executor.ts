@@ -1956,6 +1956,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         await finalizeInput();
         return { ...workerStorageChoice, expectedRevision: advance.revision };
       }
+      if (typeof disposition !== 'string' && 'residentBindingRef' in disposition) {
+        // The previous member is proved absent; only the Sandbox writer stays resident.
+        await finalizeInput(disposition.residentBindingRef);
+        return workerStorageChoice;
+      }
       if (workerGovernanceContinuityDisposition(disposition) !== 'absent') {
         throw new TurnStartValidationError(
           'recovery_required',

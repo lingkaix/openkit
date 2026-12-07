@@ -231,7 +231,11 @@ const C: Resources = { ...B, nativeEgress: true };
 /** Creates one Workspace Thread whose runtime configuration changes between participants. */
 async function createWarmSwitchFixture(
   label: string,
-  options: { readonly mountedFiles?: true; readonly beforeIdleStorageRelease?: () => void } = {}
+  options: {
+    readonly mountedFiles?: true;
+    readonly narrowMountedFile?: true;
+    readonly beforeIdleStorageRelease?: () => void;
+  } = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-custody-${label}-`));
   ensureLayout(dataRoot);
@@ -268,7 +272,12 @@ async function createWarmSwitchFixture(
         vaultReferenceId: referenceId,
         ownerScope: 'workspace',
         workspaceId: DEMO_WORKSPACE_ID,
-        lifetime: 'workspace',
+        ...(holder === 'a' && options.narrowMountedFile
+          ? {
+              lifetime: 'agent-session' as const,
+              targetAgentSessionId: testEntityId('as', `custody-${label}-a`),
+            }
+          : { lifetime: 'workspace' as const }),
         allowedInjectionPaths: ['runtime-file'],
       });
       mounted.set(holder, {
@@ -357,7 +366,10 @@ async function createWarmSwitchFixture(
     native,
     store,
     /** Admits the next sequential participant on the same Thread with the named resources. */
-    async admit(name: string, resources: Resources) {
+    async admit(name: string, resources: Resources, otherThread = false) {
+      const admittedThreadId = otherThread
+        ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
+        : threadId;
       configuration = snapshot(resources);
       const index = ordinal++;
       const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
@@ -368,11 +380,11 @@ async function createWarmSwitchFixture(
         requestId,
         requestedAgentId: configuration.agentManifests[0]!.id,
         workspaceId: DEMO_WORKSPACE_ID,
-        threadId,
+        threadId: admittedThreadId,
         turnId: deriveEntityId('tu', [
           JSON.stringify(triggerActor),
           DEMO_WORKSPACE_ID,
-          threadId,
+          admittedThreadId,
           requestId,
           null,
         ]),
@@ -458,52 +470,117 @@ function serve(
 }
 
 describe('Astra custody mounted-file regressions', () => {
-  it('installs B material after the wipe and before the warm child opens', async () => {
-    const f = await createWarmSwitchFixture('astra-file-order', { mountedFiles: true });
+  it.each(['same Thread', 'cross-Thread'] as const)(
+    'installs B material after the wipe and before the warm child opens (%s)',
+    async (scope) => {
+      const crossThread = scope === 'cross-Thread';
+      const f = await createWarmSwitchFixture('astra-file-order', { mountedFiles: true });
+      try {
+        const a = await f.admit('a', { ...A, mounted: 'a' });
+        const incarnation = f.incarnationOf(a.attempt.attemptId);
+        await a.complete();
+        const beforeTurnover = f.native.effects.length;
+        const replacements: unknown[] = [];
+        const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+        const importObservation = vi
+          .spyOn(f.native.sessionDispatch, 'effect')
+          .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+            const request = carried ?? (first as NanoHostSessionEffectRequest);
+            const result = await (carried ? effect(first, carried) : effect(request));
+            if (
+              request.kind === 'reference.import' &&
+              request.input.slot === 'runtime-credential-replace'
+            ) {
+              replacements.push(request.input.sha256);
+            }
+            return result;
+          });
+        const accept = f.native.runtime.acceptNanoHostHarnessCommand.bind(f.native.runtime);
+        let visibleAtOpen: unknown[] | undefined;
+        const openObservation = vi
+          .spyOn(f.native.runtime, 'acceptNanoHostHarnessCommand')
+          .mockImplementation(async (command) => {
+            const wire = await accept(command);
+            if (wire && command.operation === 'session.open') visibleAtOpen = [...replacements];
+            return wire;
+          });
+        try {
+          const b = await f.admit('b', { ...A, mounted: 'b' }, crossThread);
+          expect(b.entry.threadId === a.entry.threadId).toBe(!crossThread);
+          expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+          expect(f.effects('sandbox.delete')).toEqual([]);
+          expect(f.store.getTurnById(a.entry.turnId).status).toBe('completed');
+          expect(f.participant(a.agentSessionId)?.state).toBe('disposed');
+          expect(serve(f, a.authorization).pkg).toBeUndefined();
+          if (crossThread) {
+            const after = f.native.effects.slice(beforeTurnover);
+            const collectedA = after.findIndex(
+              (effect) =>
+                effect.kind === 'workspace.collect' && effect.input.leaseId === a.attempt.attemptId
+            );
+            const wiped = after.findIndex(
+              (effect) =>
+                effect.kind === 'reference.import' &&
+                effect.input.slot === 'runtime-credential-replace'
+            );
+            expect(collectedA).toBeGreaterThanOrEqual(0);
+            expect(wiped).toBeGreaterThan(collectedA);
+            const slotB = f.store.getAgentSession(b.agentSessionId).retainedStorage?.workSlotRef;
+            expect(slotB).toBeDefined();
+            expect(slotB).not.toBe(
+              f.store.getAgentSession(a.agentSessionId).retainedStorage?.workSlotRef
+            );
+            expect(f.participant(b.agentSessionId)?.work_slot_ref).toBe(slotB);
+          }
+          expect(
+            visibleAtOpen,
+            'B starts with the wipe byte or before the final mounted import'
+          ).toEqual([
+            `sha256:${createHash('sha256')
+              .update(Buffer.from([0]))
+              .digest('hex')}`,
+            f.mounted.get('b')!.digest,
+          ]);
+          if (crossThread) {
+            await b.complete();
+            const c = await f.admit('c', { ...A, mounted: 'a' });
+            expect(c.entry.threadId).toBe(a.entry.threadId);
+            expect(f.incarnationOf(c.attempt.attemptId)).toBe(incarnation);
+            expect(f.effects('sandbox.delete')).toEqual([]);
+            expect(f.participant(b.agentSessionId)?.state).toBe('disposed');
+            expect(f.store.getAgentSession(c.agentSessionId).retainedStorage?.workSlotRef).toBe(
+              f.store.getAgentSession(a.agentSessionId).retainedStorage?.workSlotRef
+            );
+          }
+        } finally {
+          openObservation.mockRestore();
+          importObservation.mockRestore();
+        }
+      } finally {
+        await f.dispose();
+      }
+    },
+    60_000
+  );
+
+  it('physically contains a member-scoped mounted grant before a cross-Thread successor', async () => {
+    const f = await createWarmSwitchFixture('d2-narrow-mount', {
+      mountedFiles: true,
+      narrowMountedFile: true,
+    });
     try {
       const a = await f.admit('a', { ...A, mounted: 'a' });
-      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const original = f.incarnationOf(a.attempt.attemptId);
       await a.complete();
-      const replacements: unknown[] = [];
-      const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
-      const importObservation = vi
-        .spyOn(f.native.sessionDispatch, 'effect')
-        .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
-          const request = carried ?? (first as NanoHostSessionEffectRequest);
-          const result = await (carried ? effect(first, carried) : effect(request));
-          if (
-            request.kind === 'reference.import' &&
-            request.input.slot === 'runtime-credential-replace'
-          ) {
-            replacements.push(request.input.sha256);
-          }
-          return result;
-        });
-      const accept = f.native.runtime.acceptNanoHostHarnessCommand.bind(f.native.runtime);
-      let visibleAtOpen: unknown[] | undefined;
-      const openObservation = vi
-        .spyOn(f.native.runtime, 'acceptNanoHostHarnessCommand')
-        .mockImplementation(async (command) => {
-          const wire = await accept(command);
-          if (wire && command.operation === 'session.open') visibleAtOpen = [...replacements];
-          return wire;
-        });
-      try {
-        const b = await f.admit('b', { ...A, mounted: 'b' });
-        expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
-        expect(
-          visibleAtOpen,
-          'B starts with the wipe byte or before the final mounted import'
-        ).toEqual([
-          `sha256:${createHash('sha256')
-            .update(Buffer.from([0]))
-            .digest('hex')}`,
-          f.mounted.get('b')!.digest,
-        ]);
-      } finally {
-        openObservation.mockRestore();
-        importObservation.mockRestore();
-      }
+      expect(getVaultGrant(f.coreDb, f.mounted.get('a')!.grantId)).toMatchObject({
+        status: 'active',
+        targetAgentSessionId: a.agentSessionId,
+      });
+      const b = await f.admit('b', { ...A, mounted: 'b' }, true);
+      expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(original);
+      expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
+        original,
+      ]);
     } finally {
       await f.dispose();
     }

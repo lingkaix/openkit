@@ -5913,11 +5913,23 @@ export function readOriginalWorkerRetirementPin(
   const roster = readRetirementMembers(db, creator);
   if (
     !roster ||
+    // The Volume writer is A's attachment. An admitted successor can own a different work slot.
     !roster.rows.some(
       (row) =>
-        row.work_slot_ref === volume.currentWorkSlotRef &&
+        row.attempt_id === creator.attemptId && row.work_slot_ref === volume.currentWorkSlotRef
+    ) ||
+    !roster.rows.some(
+      (row) =>
         row.agent_session_id === session.agentSessionId &&
-        row.thread_id === session.threadId
+        row.thread_id === session.threadId &&
+        (row.thread_id === volume.currentThreadId
+          ? row.work_slot_ref === volume.currentWorkSlotRef
+          : volume.contributors.some(
+              (contributor) =>
+                contributor.threadId === row.thread_id &&
+                contributor.workSlotRef === row.work_slot_ref &&
+                contributor.attachmentGeneration === volume.attachmentGeneration
+            ))
     )
   )
     return null;

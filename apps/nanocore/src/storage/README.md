@@ -179,7 +179,7 @@ Native writer admission reserves the existing bounded slot before asynchronous p
 
 After kernel readiness, open admitted existing owners and report disabled, missing, unsupported, corrupt, full and migration-failed states distinctly. Hold effects whose authority or evidence cannot commit. Provision only on a fresh deployment, explicit first enable or authorized rebuild. See [Storage Layout And Record Ownership](legacy:docs/specs/20260703-storage_layout_record_ownership.md).
 
-Idle NanoHost handback resolves the retained creator pin and frozen participant roster before releasing the exact attached writer. After an Epoch change the Native writer checks the applied original Epoch fence and the authenticated successor's Stop and writer tuple before it disposes the roster. The disposition is not a scheduler release and does not change the Turn outcome.
+Idle NanoHost handback resolves the retained creator pin and frozen participant roster before releasing the exact attached writer. A warm successor can claim a different admitted contributor work slot; it does not change the retained attachment's creator, work slot, or writer generation. After an Epoch change the Native writer checks the applied original Epoch fence and the authenticated successor's Stop and writer tuple before it disposes the roster. The disposition is not a scheduler release and does not change the Turn outcome.
 
 The admitted Worker heartbeat projects a missing exact Native lease or failed reconnect authority through its typed refusal reply after rollback. The reply carries fixed diagnostics and leaves the original sequence and liveness proof intact.
 

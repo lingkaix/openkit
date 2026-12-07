@@ -86,7 +86,7 @@ The HTTP MCP fixture exposes server-observed header snapshots for exact bearer a
 
 `store.ts.disposeTestStore` disposes a private fixture root after callers join their work. It first closes explicitly supplied read-only Core, User or Workspace handles so they cannot hold the native writer open during shutdown. It then drains the native writer, closes supplied writable handles in order, closes shared Workspace read handles, and removes the root. Other handles remain caller-owned. A failed drain leaves the root intact. It is not a stop/reopen helper and exposes no native command or SQL interface.
 
-`store.ts.createTestUserDb` opens and migrates the actual User storage owner and returns its handle plus an idempotent close callback. It creates no User or authorization facts; tests pass the opaque handle to domain owners and do not access SQLite.
+`store.ts.recordTestWorkspaceMember` records a distinct active human and ordinary membership in a disposable root. `store.ts.createTestUserDb` opens and migrates the actual User storage owner and returns its handle plus an idempotent close callback. It creates no User or authorization facts; tests pass the opaque handle to domain owners and do not access SQLite.
 
 `pending-request.ts.createPendingRequestFixture` owns a caller-selected Workspace handle and exposes the production Pending raise, command-intent resolution and canonical-record read operations. Tests supply the actual request and current actor; the fixture adds no records, decisions or authority. Close it before removing its root.
 
