@@ -66,12 +66,9 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 | Safety Kernel | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
 | Effect domain | A kind of external effect, such as Core storage or a container runtime, owned by one component. | Verification, architecture | Root AGENTS.md (Terms) |
 | Harness Admission | Admitting an executable test harness as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
-| Direction-bearing commitment | A step that changes scope or accepted design, invests substantially in a new route, has an irreversible or external effect, or closes with a scheme that differs from the scrutinized one. | Process | Root AGENTS.md |
 | Turn outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a material turn. | Process | docs/roles/consultant.md (CN-6) |
-| Primary, dispatcher, delegate | Positions relative to one scope of work: the dispatcher hands a scope over, the primary owns its intent, integration, and acceptance, and a delegate does part of it. | Agent coordination | Root AGENTS.md |
 | Capability tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
 | Bounded task contract | The dispatch a primary writes for a fast-tier delegate: inputs, writable paths, completion check, prohibitions, and return shape. | Agent coordination | Root AGENTS.md (P-9) |
-| Context budget | The part of its context window a primary spends; a side task whose detail the main line does not need is delegated so that only its conclusion and evidence pointers return. | Agent coordination | Root AGENTS.md |
 | Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
 | Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | legacy:docs/specs/20260719-verification_calibration.md |
 | Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |
