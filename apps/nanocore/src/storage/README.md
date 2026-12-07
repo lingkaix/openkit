@@ -175,6 +175,8 @@ Native writer admission reserves the existing bounded slot before asynchronous p
 
 ## v0.2.0 Owner Admission And Recovery
 
+M7 stores one `nanohost_physical_epochs` row per enrolled target Epoch. Readiness seeds it, an exact Native close advances its watermark, and the authenticated successor pins the qualification once. Read the full key and required generation before a successor can observe an original Stop. The row does not prove Sandbox Stop or writer detachment. Delegated Vault writers use their separate intent and receipt records; Vault availability does not decide the Native close.
+
 `control-store-worker.ts` is the bounded native writer-pool entry point. Each database has one writer, its own single-baseline journal and file-local transactions. Services and extensions call typed kernel operations. `migrate.ts` verifies the existing Core baseline ledger row against journal entry 0 `when` and the SHA-256 digest of the exact baseline SQL, then checks supported history and required schema. Do this read-only before database creation, DDL or ingress. On an explicitly fresh root, provision the baseline and ledger together.
 
 After kernel readiness, open admitted existing owners and report disabled, missing, unsupported, corrupt, full and migration-failed states distinctly. Hold effects whose authority or evidence cannot commit. Provision only on a fresh deployment, explicit first enable or authorized rebuild. See [Storage Layout And Record Ownership](legacy:docs/specs/20260703-storage_layout_record_ownership.md).

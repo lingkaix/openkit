@@ -6611,15 +6611,19 @@ describe('scheduler restart recovery', () => {
             readAppliedNanoHostPhysicalEpochFence(coreDb, originalFencePlacement, null)
           ).toBeNull();
           expect(
-            readAppliedNanoHostPhysicalEpochFence(
-              coreDb,
-              {
-                ...originalFencePlacement,
-                minimumGeneration: 1,
-              },
-              null
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              sqlite
+                .prepare(`SELECT
+              closed_up_to_generation AS closedUpToGeneration, fenced_by_epoch AS fencedByEpoch,
+              fence_proof_ref AS fenceProofRef FROM nanohost_physical_epochs
+              WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+                .get(
+                  originalFencePlacement.deploymentId,
+                  originalFencePlacement.runtimeTargetId,
+                  originalFencePlacement.physicalEpoch
+                )
             )
-          ).not.toBeNull();
+          ).toEqual({ closedUpToGeneration: 1, fencedByEpoch: null, fenceProofRef: null });
         }
         // Real Workspace source handles hold before physical cleanup; do not turn that hold into a send.
         await drainTestRecovery(coreDb, input);
@@ -6759,10 +6763,15 @@ describe('scheduler restart recovery', () => {
               readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
                 sqlite
                   .prepare(`SELECT
-              closed_generation AS generation FROM nanohost_covered_close_acks`)
-                  .all()
+              closed_up_to_generation AS generation FROM nanohost_physical_epochs
+              WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+                  .get(
+                    originalFencePlacement.deploymentId,
+                    originalFencePlacement.runtimeTargetId,
+                    originalFencePlacement.physicalEpoch
+                  )
               )
-            ).toEqual([{ generation: 2 }]);
+            ).toEqual({ generation: 2 });
             const historical = readAppliedNanoHostPhysicalEpochFence(
               recoveredDb,
               originalFencePlacement,
@@ -6770,7 +6779,8 @@ describe('scheduler restart recovery', () => {
             );
             expect(historical).toMatchObject({
               coveredGeneration: 2,
-              receipt: { disposition: 'applied', intent: { expectedGeneration: '1' } },
+              fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
+              receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
             });
             expect(
               readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, 'foreign')
@@ -6816,12 +6826,17 @@ describe('scheduler restart recovery', () => {
             expect(
               readAdmittedTestNanoHost(recoveredDb, (sqlite) => ({
                 session: getWorkerBackendSession({ sqlite }, attemptId)?.state,
-                acks: sqlite
-                  .prepare('SELECT COUNT(*) FROM nanohost_covered_close_acks')
+                originalClose: sqlite
+                  .prepare(`SELECT closed_up_to_generation FROM nanohost_physical_epochs
+                    WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
                   .pluck()
-                  .get(),
+                  .get(
+                    originalFencePlacement.deploymentId,
+                    originalFencePlacement.runtimeTargetId,
+                    originalFencePlacement.physicalEpoch
+                  ),
               }))
-            ).toEqual({ session: 'physical-cleaned', acks: 0 });
+            ).toEqual({ session: 'physical-cleaned', originalClose: 2 });
           }
           if (waiting) expect(waiting.map(recoveryEntry)).toEqual(waiting);
           await maintenance();
@@ -6831,7 +6846,8 @@ describe('scheduler restart recovery', () => {
             readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, null)
           ).toMatchObject({
             coveredGeneration: 2,
-            receipt: { disposition: 'applied', intent: { expectedGeneration: '1' } },
+            fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
+            receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
           });
           expect(
             readAppliedNanoHostPhysicalEpochFence(

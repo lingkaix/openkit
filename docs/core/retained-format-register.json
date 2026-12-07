@@ -220,14 +220,14 @@
       "gapOrLimit": "A claim and its covering settlement are separate; neither releases scheduler capacity."
     },
     {
-      "family": "NanoHost covered-close acknowledgement",
-      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_covered_close_acks`",
-      "predecessorOwner": "NanoHost extension physical owner; Native RuntimeTarget covered-close owner; docs/decisions/20261206-s5_original_turn_closeout.md",
-      "class": "closed generation keyed by deployment, RuntimeTarget and physical Epoch",
-      "versionMarkerOrIdentity": "J(extensions/nanohost); schema_version 1",
-      "readerBoundary": "Store only the original fence request ID and receipt digest with the exact close. The shared reader validates both against the original applied receipt.",
+      "family": "NanoHost physical Epoch history",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_physical_epochs`",
+      "predecessorOwner": "NanoHost Native RuntimeTarget owner (M7); docs/core/fault-tolerance.md",
+      "class": "Host closure keyed by deployment, RuntimeTarget and physical Epoch",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); exact composite key, no independent payload marker",
+      "readerBoundary": "Use an exact key and a positive original generation at or below the closed watermark. A cross-Epoch read also requires the immutable successor and qualification reference. No Vault receipt can supply a missing Host fact.",
       "fixtureSources": "C/storage/{nanohost-epoch-invalidation,nanohost-store-descriptor}.test.ts; C/runtime/scheduler-restart-recovery.test.ts",
-      "gapOrLimit": "Remove in the last original settlement or cascade when the target is deleted. The acknowledgement authorizes neither work nor release."
+      "gapOrLimit": "Retain one row per admitted target Epoch until lawful target deletion. Closure and successor qualification do not prove Sandbox Stop or writer detachment."
     },
     {
       "family": "NanoHost runtime targets",

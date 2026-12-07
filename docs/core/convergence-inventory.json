@@ -990,10 +990,10 @@
       "schemaTypes": [
         {
           "kind": "typescript-schema",
-          "symbol": "export const nanohostRuntimeTargets",
+          "symbol": "const nanohostRuntimeTargets",
           "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
-          "lineStart": 4,
-          "lineEnd": 4
+          "lineStart": 5,
+          "lineEnd": 5
         }
       ],
       "tests": [
@@ -1943,8 +1943,8 @@
       ]
     },
     {
-      "id": "nanohost_covered_close_acks",
-      "name": "Native covered-close acknowledgement",
+      "id": "nanohost_physical_epochs",
+      "name": "Native Host physical Epoch history",
       "kind": "durable-object",
       "atomicObject": "A6",
       "ownerModule": "M7",
@@ -1957,7 +1957,7 @@
       "schemaTypes": [
         {
           "kind": "sql-ddl",
-          "symbol": "nanohost_covered_close_acks",
+          "symbol": "nanohost_physical_epochs",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
           "lineStart": 92,
           "lineEnd": 92
@@ -1972,9 +1972,9 @@
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 248,
-          "lineEnd": 248,
-          "name": "S5-CLOSE-ACK refuses a conflicting write-once acknowledgement"
+          "lineStart": 298,
+          "lineEnd": 298,
+          "name": "retains g2 closure and its distinct successor through a third Epoch"
         }
       ]
     },

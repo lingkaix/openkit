@@ -2444,6 +2444,9 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
     return 'workspace';
   if (
     input.kind === 'reference-login-observe' ||
+    (input.kind === 'reference-writer' &&
+      input.record.action === 'delegate' &&
+      input.record.placement) ||
     ((input.kind === 'reference-advance' || input.kind === 'receipt-create') &&
       (input.record.loginBinding?.replacement || input.record.loginBinding?.refreshContext)) ||
     (input.kind === 'reference-login-state' &&

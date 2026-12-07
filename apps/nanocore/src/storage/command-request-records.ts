@@ -67,7 +67,8 @@ import {
 } from './db.js';
 import { coreDbPath, resolveDataRootPath, userDbPath, workspaceDbPath } from './fs-layout.js';
 import {
-  readNanoHostAppliedRetirementGeneration,
+  readNanoHostPhysicalEpochHistory,
+  readTarget,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
 import { readNanoHostObservation } from './nanohost-observation-reader.js';
@@ -216,7 +217,11 @@ function insertKernelRequest(
 export { vaultEpochFenceOccurrence } from './nanohost-epoch-invalidation.js';
 
 /** Reconnecting the same physical Epoch does not reopen the retired writer. */
-export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochPlacement): boolean {
+export function vaultEpochMayAuthorizeWriter(
+  db: CoreDb,
+  placement?: VaultEpochPlacement,
+  native?: Database.Database
+): boolean {
   if (!placement) {
     return (
       db.sqlite
@@ -226,6 +231,26 @@ export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochP
         .get() === undefined
     );
   }
+  // A committed Native close already denies new delegated effects while Vault readback is pending.
+  const read = (sqlite: Database.Database) => {
+    const target = readTarget(sqlite, placement.runtimeTargetId);
+    const history = readNanoHostPhysicalEpochHistory(sqlite, placement);
+    return (
+      !!target &&
+      !!history &&
+      target.ready === 1 &&
+      target.freshEmpty === 1 &&
+      target.deploymentId === placement.deploymentId &&
+      target.physicalEpoch === placement.physicalEpoch &&
+      String(target.generation) === placement.generation &&
+      history.fencedByEpoch === null &&
+      history.closedUpToGeneration < target.generation
+    );
+  };
+  const host = native
+    ? { state: 'ready' as const, value: read(native) }
+    : readNanoHostObservation(db.dataRoot, read);
+  if (host.state !== 'ready' || !host.value) return false;
   const key = storageRequestId(vaultEpochFenceOccurrence(placement));
   if (readKernelRequestRow(db, key)) return false;
   return (
@@ -311,7 +336,7 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
-/** Finds a validated applied fence that covers the original physical Epoch and attempt generation. */
+/** Reads Host qualification for the exact original Epoch and covered connection generation. */
 export function readAppliedNanoHostPhysicalEpochFence(
   db: CoreDb,
   placement: {
@@ -323,37 +348,28 @@ export function readAppliedNanoHostPhysicalEpochFence(
   fenceRef: string | null,
   native?: Database.Database
 ): {
-  readonly receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>;
+  readonly receipt: { readonly receiptDigest: string };
   readonly coveredGeneration: number;
+  readonly fencedByEpoch: string;
 } | null {
   if (!Number.isSafeInteger(placement.minimumGeneration) || placement.minimumGeneration < 1)
     return null;
+  const read = (sqlite: Database.Database) => readNanoHostPhysicalEpochHistory(sqlite, placement);
   try {
-    return db.sqlite
-      .transaction(() => {
-        const record = readNanoHostEpochRetirementHistory(db, placement);
-        if (record.state !== 'settled') return null;
-        const { receipt } = record;
-        if (
-          receipt.disposition !== 'applied' ||
-          (fenceRef !== null && receipt.receiptDigest !== fenceRef)
-        )
-          return null;
-        const receiptGeneration = Number(receipt.intent.expectedGeneration);
-        // Keep the logical coverage separate from the receipt's immutable coordinates.
-        // The admitted retirement must retain this exact receipt alongside its closed placement.
-        const read = (sqlite: Database.Database) =>
-          readNanoHostAppliedRetirementGeneration(sqlite, receipt);
-        const observed = native
-          ? { state: 'ready' as const, value: read(native) }
-          : readNanoHostObservation(db.dataRoot, read);
-        const coveredGeneration =
-          observed.state === 'ready' ? (observed.value ?? receiptGeneration) : receiptGeneration;
-        return coveredGeneration >= placement.minimumGeneration
-          ? { receipt, coveredGeneration }
-          : null;
-      })
-      .deferred();
+    const observed = native
+      ? { state: 'ready' as const, value: read(native) }
+      : readNanoHostObservation(db.dataRoot, read);
+    const history = observed.state === 'ready' ? observed.value : null;
+    return history?.fencedByEpoch &&
+      history.fenceProofRef &&
+      history.closedUpToGeneration >= placement.minimumGeneration &&
+      (fenceRef === null || history.fenceProofRef === fenceRef)
+      ? {
+          receipt: { receiptDigest: history.fenceProofRef },
+          coveredGeneration: history.closedUpToGeneration,
+          fencedByEpoch: history.fencedByEpoch,
+        }
+      : null;
   } catch {
     return null;
   }

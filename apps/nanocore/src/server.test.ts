@@ -12160,7 +12160,11 @@ describe('nanocore server', () => {
         minimumGeneration: 1,
       };
       const applied = readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, null);
-      expect(applied).toMatchObject({ receipt: { disposition: 'applied' } });
+      expect(applied).toMatchObject({
+        coveredGeneration: 1,
+        fencedByEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+        receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      });
       expect(
         readAppliedNanoHostPhysicalEpochFence(coreDb, originalFence, applied!.receipt.receiptDigest)
       ).toEqual(applied);

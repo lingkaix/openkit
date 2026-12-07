@@ -10,7 +10,6 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import {
-  type CoveredCloseAck,
   coversLaterNanoHostReadinessClose,
   type EpochTargetRow,
   epochIntent,
@@ -21,6 +20,7 @@ import {
   type NanoHostCoveredReadinessClose,
   type NanoHostEpochPlacement,
   readEpochFence,
+  readNanoHostPhysicalEpochHistory,
   readRetainedTargetState,
   readTarget,
   type retainedTargetState,
@@ -228,13 +228,8 @@ export function hasAcknowledgedNanoHostClosedPlacement(
     target.physicalEpoch !== null
   )
     return false;
-  const fence = readEpochFence(readTarget(sqlite, target.targetId)?.epochFence);
-  return (
-    fence?.receipt?.disposition === 'applied' &&
-    isDeepStrictEqual(fence.placement, placement) &&
-    isDeepStrictEqual(epochPlacementOfIntent(fence.receipt.intent), placement) &&
-    isDeepStrictEqual(fence.lastTransition?.result, target)
-  );
+  const history = readNanoHostPhysicalEpochHistory(sqlite, placement);
+  return !!history && history.closedUpToGeneration >= Number(placement.generation);
 }
 
 /** Independently verifies the exact original intent under the native readiness hold. */
@@ -367,68 +362,87 @@ export function readNanoHostEpochInvalidation(
     : null;
 }
 
-/** Retains only the exact Native close and original Core receipt identity. */
-function checkCoveredCloseAck(
+/** Writes only a new Epoch, a higher closure watermark, or the first successor qualification. */
+function writePhysicalEpochHistory(
   sqlite: Database.Database,
-  placement: NanoHostEpochPlacement,
-  receipt: NanoHostEpochReceipt,
-  write: boolean
-): void {
-  const key = [
-    placement.deploymentId,
-    placement.runtimeTargetId,
-    placement.physicalEpoch,
-    Number(placement.generation),
-  ];
-  const value: CoveredCloseAck = {
-    schemaVersion: 1,
-    fenceRequestId: receipt.intent.requestId,
-    fenceReceiptDigest: receipt.receiptDigest,
-  };
-  const existing = sqlite
-    .prepare(`SELECT schema_version AS schemaVersion,
-    fence_request_id AS fenceRequestId, fence_receipt_digest AS fenceReceiptDigest
-    FROM nanohost_covered_close_acks
-    WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=? AND closed_generation=?`)
-    .get(...key);
-  if (existing) {
-    if (!isDeepStrictEqual(existing, value))
-      throw new RuntimeTargetRefusal('Retained NanoHost covered close acknowledgement conflicts.');
-  } else if (write) {
+  placement: Omit<NanoHostEpochPlacement, 'generation'>,
+  closed: number,
+  qualification?: { readonly successor: string; readonly proof: string }
+): boolean {
+  return (
     sqlite
-      .prepare(`INSERT INTO nanohost_covered_close_acks
-      (deployment_id, runtime_target_id, physical_epoch, closed_generation, schema_version, fence_request_id, fence_receipt_digest)
-      VALUES (?, ?, ?, ?, 1, ?, ?)`)
-      .run(...key, value.fenceRequestId, value.fenceReceiptDigest);
-  }
+      .prepare(`INSERT INTO nanohost_physical_epochs
+    (deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation, fenced_by_epoch, fence_proof_ref)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (deployment_id, runtime_target_id, physical_epoch) DO UPDATE SET
+    closed_up_to_generation=MAX(closed_up_to_generation, excluded.closed_up_to_generation),
+    fenced_by_epoch=COALESCE(fenced_by_epoch, excluded.fenced_by_epoch),
+    fence_proof_ref=COALESCE(fence_proof_ref, excluded.fence_proof_ref)
+    WHERE closed_up_to_generation < excluded.closed_up_to_generation OR
+      (fenced_by_epoch IS NULL AND excluded.fenced_by_epoch IS NOT NULL)`)
+      .run(
+        placement.deploymentId,
+        placement.runtimeTargetId,
+        placement.physicalEpoch,
+        closed,
+        qualification?.successor ?? null,
+        qualification?.proof ?? null
+      ).changes === 1
+  );
 }
 
-/** Reaps only closes with no remaining original dependency, inside the settling owner write. */
-export function pruneNanoHostCoveredCloseAcks(sqlite: Database.Database): void {
-  assertControlProductWriter(sqlite);
-  // An unresolved anchor can cite any closing generation of its own Epoch. A resident
-  // may also need the close after its creator Turn ended. Neither fact grants an exit.
-  sqlite
-    .prepare(`DELETE FROM nanohost_covered_close_acks AS ack
-    WHERE NOT EXISTS (
-      SELECT 1 FROM sandbox_runtime_records AS resident
-      WHERE resident.runtime_target_id=ack.runtime_target_id AND resident.origin_physical_epoch=ack.physical_epoch
-    ) AND NOT EXISTS (
-      SELECT 1 FROM worker_backend_sessions AS original
-      WHERE original.runtime_target_id=ack.runtime_target_id AND original.deployment_id=ack.deployment_id
-        AND original.origin_physical_epoch=ack.physical_epoch
-        AND (original.state NOT IN ('physical-cleaned','cleaned') OR original.physical_cleaned_at IS NULL
-          OR EXISTS (SELECT 1 FROM sandbox_participants AS member
-            WHERE member.state IN ('claimed','closing') AND
-              (member.attempt_id=original.attempt_id OR member.original_placement_ref='worker_backend_sessions:' || original.attempt_id))
-          OR EXISTS (SELECT 1 FROM worker_storage_bindings AS attachment
-            WHERE attachment.runtime_target_id=ack.runtime_target_id AND attachment.deployment_id=ack.deployment_id
-              AND attachment.current_sandbox_binding_ref=original.sandbox_binding_ref))
-    )`)
-    .run();
+/** Grows the Host watermark only for an admitted close, not for a staged Vault retirement. */
+function recordPhysicalEpochClose(
+  sqlite: Database.Database,
+  placement: NanoHostEpochPlacement
+): void {
+  const generation = Number(placement.generation);
+  if (
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    !readNanoHostPhysicalEpochHistory(sqlite, placement)
+  )
+    throw new RuntimeTargetRefusal('NanoHost close has no exact admitted physical Epoch.');
+  writePhysicalEpochHistory(sqlite, placement, generation);
 }
 
-/** Reads by the exact closed placement, not the historical receipt's generation. */
+/** Commits authenticated successor qualification independently of Vault holder receipts. */
+function recordPhysicalEpochReadiness(
+  sqlite: Database.Database,
+  input: Extract<ControlRuntimeTargetInput, { kind: 'ready' }>,
+  predecessor: NanoHostEpochPlacement | null
+): void {
+  const { deploymentId, targetId, physicalEpoch, connectionGeneration, receiptStoreId } = input;
+  const placement = { deploymentId, runtimeTargetId: targetId, physicalEpoch };
+  const current = readNanoHostPhysicalEpochHistory(sqlite, placement);
+  if (current?.fencedByEpoch || (current && current.closedUpToGeneration >= connectionGeneration))
+    throw new RuntimeTargetRefusal('A closed NanoHost placement cannot become ready.');
+  if (!current && !writePhysicalEpochHistory(sqlite, placement, 0))
+    throw new RuntimeTargetRefusal('NanoHost readiness has invalid physical Epoch history.');
+  if (!predecessor || predecessor.physicalEpoch === physicalEpoch) return;
+  if (predecessor.runtimeTargetId !== targetId || predecessor.deploymentId !== deploymentId)
+    throw new RuntimeTargetRefusal('NanoHost successor has a foreign predecessor.');
+  const history = readNanoHostPhysicalEpochHistory(sqlite, predecessor);
+  // A ready Host can observe an older unqualified origin, but may not certify it.
+  if (!history || history.closedUpToGeneration < Number(predecessor.generation)) return;
+  if (history.fencedByEpoch === physicalEpoch) return;
+  if (history.fencedByEpoch !== null)
+    throw new RuntimeTargetRefusal('NanoHost Epoch has a different qualified successor.');
+  const proof = sha256CanonicalJson({
+    original: predecessor,
+    placement,
+    connectionGeneration,
+    receiptStoreId,
+  });
+  if (
+    !writePhysicalEpochHistory(sqlite, predecessor, history.closedUpToGeneration, {
+      successor: physicalEpoch,
+      proof,
+    })
+  )
+    throw new RuntimeTargetRefusal('NanoHost successor qualification changed.');
+}
+
+/** Reads the delegated holder's replay for the staged placement, not Host closure evidence. */
 export function readClosedNanoHostEpochCoverage(
   sqlite: Database.Database,
   placement: NanoHostEpochPlacement
@@ -480,12 +494,10 @@ export function settleNanoHostEpochInvalidation(
         throw new RuntimeTargetRefusal(
           'NanoHost covered close conflicts with its original receipt.'
         );
-      checkCoveredCloseAck(sqlite, placement, receipt, false);
       return;
     }
     assertRetiringTarget(target, placement);
     replaceTargetState(sqlite, target, { ...fence, intent: receipt.intent, receipt });
-    checkCoveredCloseAck(sqlite, placement, receipt, true);
     return;
   }
   if (
@@ -510,7 +522,7 @@ function assertNanoHostEpochTransition(
   retained: z.infer<typeof retainedTargetState> | null,
   input: ControlRuntimeTargetInput
 ): void {
-  if (!target || (input.kind === 'close' && input.closedGeneration !== target.generation)) return;
+  if (!target || input.kind === 'close' || input.kind === 'restart') return;
 
   const fence = retained?.placement;
   if (fence && retained?.receipt?.disposition !== 'applied')
@@ -526,28 +538,53 @@ function assertNanoHostEpochTransition(
     );
 }
 
-/** Applies a target mutation on the extension owner with its required Vault epoch fence. */
+/** Applies one target occurrence, including the Host close/readiness projection, atomically. */
 export function applyNanoHostRuntimeTargetMutation(
   sqlite: Database.Database,
   input: NanoHostRuntimeTargetTransition
 ): StorageResult<'nanohost', ControlRuntimeTargetResult> {
   assertControlProductWriter(sqlite);
   const original = NanoHostRuntimeTargetTransitionSchema.parse(input);
-  const target = readTransitionTarget(sqlite, original.input);
-  const retained = readRetainedTargetState(target?.epochFence);
+  const facts = original.input;
+  let target = readTransitionTarget(sqlite, facts);
+  let retained = readRetainedTargetState(target?.epochFence);
 
   const outcome = readExactTransitionOutcome(original, retained);
   if (outcome) return outcome;
 
-  const fence = retained?.placement ?? null;
+  let fence = retained?.placement ?? null;
   const expectedFence = original.retirement ?? original.predecessor?.fence ?? null;
-  if (!matchesTransitionPredecessor(original, target) || !isDeepStrictEqual(fence, expectedFence)) {
+  const closes = facts.kind === 'close' || facts.kind === 'restart';
+  if (
+    !matchesTransitionPredecessor(original, target) ||
+    (!isDeepStrictEqual(fence, expectedFence) &&
+      (!closes || !isDeepStrictEqual(fence, original.predecessor?.fence ?? null)))
+  ) {
     return recoveryRequired;
   }
 
-  assertNanoHostEpochTransition(target, retained, original.input);
-  const value = mutateNanoHostRuntimeTarget({ sqlite }, original.input);
+  let closedPlacement: NanoHostEpochPlacement | null = null;
+  if (closes && target) {
+    const closingGeneration = facts.kind === 'restart' ? target.generation : facts.closedGeneration;
+    if (target.ready && closingGeneration === target.generation && original.retirement) {
+      // Close readiness and retain the original coordinates for a later Vault owner pass.
+      beginNanoHostEpochRetirement(sqlite, original.retirement);
+      target = readTransitionTarget(sqlite, facts);
+      retained = readRetainedTargetState(target?.epochFence);
+      fence = retained?.placement ?? null;
+    }
+    if (target?.ready === 0 && fence?.generation === String(closingGeneration)) {
+      // The exact retiring placement can still close after an allocation but before readiness.
+      // An unrelated stale disconnect cannot advance any Host history.
+      closedPlacement = fence;
+    }
+  }
+
+  assertNanoHostEpochTransition(target, retained, facts);
+  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts);
   if (value) {
+    if (closedPlacement) recordPhysicalEpochClose(sqlite, closedPlacement);
+    if (facts.kind === 'ready') recordPhysicalEpochReadiness(sqlite, facts, fence);
     replaceTargetState(
       sqlite,
       {

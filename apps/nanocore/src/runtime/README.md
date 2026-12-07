@@ -553,7 +553,7 @@ Scheduler publication proofs use query-only Workspace handles, including the exi
 
 An authenticated historical NanoHost Stop can report `older-epoch-stop-unproved`. Core keeps the original exclusion and data. The diagnostic points to the governed Archived → Deleted (W8) path, or human FenceHost (H3/H4) when its independent proof applies. Neither reconnect nor the hold acknowledges writer absence. The durable historical join is tracked in #1054.
 
-For a qualified immediate-predecessor Stop on a closing attempt, M4 writes the exact applied Epoch receipt digest as an observation on the original attempt journal and rereads it. This does not update disposition, publish a Turn, close the attempt, or wake another claim. The separate retirement owner must still prove permanent effect-ingress closure and complete cover.
+For a qualified immediate-predecessor Stop on a closing attempt, M4 writes the exact Native Host qualification reference as an observation on the original attempt journal and rereads it. This does not update disposition, publish a Turn, close the attempt, or wake another claim. The separate retirement owner must still prove permanent effect-ingress closure and complete cover.
 
 The scheduler attempt close port wakes the dispatch retry service after an acknowledged release. The wake grants no capacity and is not durable. Startup and the retry timer use the same FIFO selection and current authority checks. A no-effect requeue waits for the occupied placement's owner instead of waking itself. `scheduler-dispatch-loop.test.ts` checks ordinary admission after a release wake and after a paused wake followed by a timer pass.
 

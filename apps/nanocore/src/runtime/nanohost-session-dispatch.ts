@@ -2556,22 +2556,25 @@ function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
   );
 }
 
-/** Checks the exact enrolled target and applied original M7 fence for successor observations. */
+/** Checks the enrolled target and Native Host history for successor observations. */
 function requireStopObservation(
   readiness: NanoHostPhysicalReadiness,
   observation: NonNullable<NanoHostSessionEffectRequest['stopObservation']>
-): void {
+) {
   const { original, observer } = observation;
   requireCurrentReadiness(readiness);
-  const fence = readAppliedNanoHostPhysicalEpochFence(
-    readiness.runtimeTarget.coreDb,
-    {
-      deploymentId: original.deploymentId,
-      runtimeTargetId: original.targetId,
-      physicalEpoch: original.physicalEpoch,
-      minimumGeneration: original.connectionGeneration,
-    },
-    null
+  const fence = readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) =>
+    readAppliedNanoHostPhysicalEpochFence(
+      readiness.runtimeTarget.coreDb,
+      {
+        deploymentId: original.deploymentId,
+        runtimeTargetId: original.targetId,
+        physicalEpoch: original.physicalEpoch,
+        minimumGeneration: original.connectionGeneration,
+      },
+      null,
+      readiness.runtimeTarget.nativeStorage ? sqlite : undefined
+    )
   );
   if (
     !matchesCleanupTarget(observer, readiness) ||
@@ -2583,6 +2586,7 @@ function requireStopObservation(
     fence.coveredGeneration >= observer.connectionGeneration
   )
     throw effectTransportError(409, 'NanoHost stop observation lacks the original applied fence.');
+  return fence;
 }
 
 function assertCurrentReadiness(
@@ -2924,8 +2928,13 @@ async function settleNanoHostCorrelatedResult(
         resultBody.proofKind !== 'epoch-fenced')
     )
       throw effectTransportError(409, 'NanoHost stop observation has a conflicting observer.');
-    requireStopObservation(readiness, pending.stopObservation);
+    const fence = requireStopObservation(readiness, pending.stopObservation);
     if (!isExactEffectFailure && resultBody.state !== 'stop-pending') {
+      if (fence.fencedByEpoch !== readiness.physicalEpoch)
+        throw effectTransportError(
+          409,
+          'NanoHost Stop did not come from the qualified successor Epoch.'
+        );
       const selected = pending.stopObservation.originalStorage;
       const writer = resultBody.writerObservation;
       if (!selected || !isDeepStrictEqual(writer, { ...selected, state: 'detached' }))

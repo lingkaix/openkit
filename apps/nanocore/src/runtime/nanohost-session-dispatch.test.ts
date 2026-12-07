@@ -4879,18 +4879,36 @@ describe('private NanoHost Effect result route outside the owner acknowledgement
 });
 
 describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2', () => {
-  async function startW6Http2Host(initialGeneration = 1) {
+  async function startW6Http2Host(priorEpoch?: string) {
     const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w6-'));
     const fixture = openNanoHostTestOwner();
     const coreDb = openCoreDb(root);
     applyMigrations(coreDb);
     const target = { deploymentId: 's4p-w6', identityId: 's4p-w6', targetId: 's4p-w6' };
-    for (let index = 0; index < initialGeneration; index++)
+    const observedAt = new Date().toISOString();
+    const allocate = { kind: 'allocate' as const, ...target, observedAt };
+    await fixture.transition(allocate);
+    if (priorEpoch) {
       await fixture.transition({
-        kind: 'allocate',
+        kind: 'ready',
         ...target,
-        observedAt: new Date().toISOString(),
+        connectionGeneration: 1,
+        physicalEpoch: priorEpoch,
+        ready: true,
+        freshEmpty: true,
+        predecessorFenced: true,
+        observedAt,
       });
+      await fixture.transition({
+        kind: 'close',
+        targetId: target.targetId,
+        closedGeneration: 1,
+        authoritativeGeneration: null,
+        observedAt,
+      });
+      await fixture.transition(allocate);
+    }
+    const initialGeneration = priorEpoch ? 2 : 1;
     const authority = createNanoHostTransportSessionAuthority();
     const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
     const app = new Hono<{ Variables: AuthVariables }>();
@@ -5245,48 +5263,8 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
   });
 
   it('carries only the pinned original storage selector and refuses false historical writer results', async () => {
-    const { sha256CanonicalJson } = await import('@openkit/protocol/digest');
-    const { vaultEpochFenceOccurrence } = await import('../storage/nanohost-epoch-invalidation.js');
-    const { storageReceipt, storageRequestId } = await import('../storage/storage-owner.js');
-    const h = await startW6Http2Host(2);
+    const h = await startW6Http2Host(EPOCH_D);
     try {
-      const placement = {
-        deploymentId: h.target.deploymentId,
-        runtimeTargetId: h.target.targetId,
-        physicalEpoch: EPOCH_D,
-        generation: '1',
-      };
-      const occurrence = vaultEpochFenceOccurrence(placement);
-      const target = {
-        runtimeTargetId: placement.runtimeTargetId,
-        physicalEpoch: placement.physicalEpoch,
-        holderReceiptIds: [],
-      };
-      const intent = {
-        ...occurrence,
-        expectedGeneration: placement.generation,
-        requestId: storageRequestId(occurrence),
-        inputDigest: sha256CanonicalJson(target),
-        target,
-      };
-      const receipt = storageReceipt(intent, {
-        disposition: 'applied',
-        result: { fencedHolderReceiptIds: [] },
-      });
-      // This M7 fixture starts after the Core writer settled the historical fence; production verifies the real retained receipt.
-      h.coreDb.sqlite
-        .prepare(`INSERT INTO idempotency_requests
-        (schema_version, request_key, command_name, request_id, scope_json, input_hash,
-         response_kind, response_id, response_json, created_at, expires_at)
-        VALUES (1, ?, 'fence-vault-epoch', ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, ?, ?, NULL)`)
-        .run(
-          intent.requestId,
-          intent.requestId,
-          intent.inputDigest,
-          placement.runtimeTargetId,
-          JSON.stringify(receipt),
-          new Date().toISOString()
-        );
       const scope = fixtureIncarnation('s5-pinned-original-storage');
       const requestId = 'bd'.repeat(32);
       const originalStorage = {

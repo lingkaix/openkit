@@ -3640,7 +3640,12 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
     const parsed = ControlVaultInputSchema.safeParse(value.input);
     if (!parsed.success) return false;
     if (value.policyRead && parsed.data.kind !== 'thread-login-activate') return false;
-    if (value.nanoHostPeers !== undefined && !vaultNanoHostPeerScope(parsed.data)) return false;
+    if (
+      value.nanoHostPeers !== undefined &&
+      !vaultNanoHostPeerScope(parsed.data) &&
+      parsed.data.kind !== 'receipt-create'
+    )
+      return false;
     if (
       value.nanoHostPeers !== undefined &&
       !nanoHostProofPeers.safeParse(value.nanoHostPeers).success

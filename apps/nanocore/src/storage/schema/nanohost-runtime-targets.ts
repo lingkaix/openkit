@@ -1,7 +1,8 @@
-import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import { check, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable configured NanoHost identity, readiness, and fixed-slot declaration. */
-export const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
+const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
   /** Stable configured scheduler target id. */
   targetId: text('target_id').primaryKey().notNull(),
   /** Configured NanoHost IntegrationIdentity id. */
@@ -27,3 +28,29 @@ export const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
   /** Last accepted fresh-empty readiness boundary, retained across connection close. */
   lastFreshReadyAt: text('last_fresh_ready_at'),
 });
+
+/** Native Host closure and successor qualification for one physical Epoch of the target. */
+export const nanohostPhysicalEpochs = sqliteTable(
+  'nanohost_physical_epochs',
+  {
+    deploymentId: text('deployment_id').notNull(),
+    runtimeTargetId: text('runtime_target_id')
+      .notNull()
+      .references(() => nanohostRuntimeTargets.targetId, { onDelete: 'cascade' }),
+    physicalEpoch: text('physical_epoch').notNull(),
+    closedUpToGeneration: integer('closed_up_to_generation').notNull().default(0),
+    fencedByEpoch: text('fenced_by_epoch'),
+    fenceProofRef: text('fence_proof_ref'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.deploymentId, table.runtimeTargetId, table.physicalEpoch] }),
+    check(
+      'nanohost_epoch_safe_generation',
+      sql`${table.closedUpToGeneration} BETWEEN 0 AND 9007199254740991`
+    ),
+    check(
+      'nanohost_epoch_successor_pair',
+      sql`(${table.fencedByEpoch} IS NULL AND ${table.fenceProofRef} IS NULL) OR (${table.fencedByEpoch} IS NOT NULL AND ${table.fencedByEpoch} <> ${table.physicalEpoch} AND ${table.fenceProofRef} IS NOT NULL)`
+    ),
+  ]
+);

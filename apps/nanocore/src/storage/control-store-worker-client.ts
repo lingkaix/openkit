@@ -443,8 +443,11 @@ import {
   ControlVaultInputSchema,
   type ControlVaultMainInputMap,
   type ControlVaultResultMap,
+  getVaultGrant,
+  getVaultReference,
   isControlVaultRefusal,
   VaultGrantNarrowingError,
+  vaultCredentialWriterOf,
   vaultNanoHostPeerScope,
 } from './vault-native-codecs.js';
 import type {
@@ -7431,7 +7434,14 @@ class ControlStoreWorkerClient {
         if (admission) await admission;
         if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
         try {
-          const peerScope = vaultNanoHostPeerScope(input);
+          let peerScope = vaultNanoHostPeerScope(input);
+          if (!peerScope && db.scope === 'core' && input.kind === 'receipt-create') {
+            // A preflight selects the read pin, not authority. The writer checks the actual holder.
+            const grant = getVaultGrant(db, input.record.grantId);
+            const reference = grant && getVaultReference(db, grant.vaultReferenceId);
+            const writer = reference && vaultCredentialWriterOf(reference);
+            if (writer && writer.mode === 'gateway' && writer.placement) peerScope = 'core';
+          }
           const reply = peerScope
             ? await this.postWithNanoHostProof(
                 database,

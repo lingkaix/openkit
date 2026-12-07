@@ -125,49 +125,34 @@ export function readTarget(sqlite: Database.Database, targetId: string) {
     | undefined;
 }
 
-/** Reads only for the shared fence reader, using its already validated Core receipt. */
-export function readNanoHostAppliedRetirementGeneration(
-  sqlite: Database.Database,
-  receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>
-): number | null {
-  const original = epochPlacementOfIntent(receipt.intent);
-  const target = readTarget(sqlite, original.runtimeTargetId);
-  if (!target || target.deploymentId !== original.deploymentId) return null;
-  const isClosed = (generation: number) =>
-    generation < target.generation ||
-    (generation === target.generation &&
-      target.ready === 0 &&
-      target.freshEmpty === 0 &&
-      target.physicalEpoch === null);
-  const fence = readEpochFence(target.epochFence);
-  if (fence && isDeepStrictEqual(fence.receipt, receipt)) {
-    const generation = Number(fence.placement.generation);
-    return isClosed(generation) ? generation : null;
-  }
-  const acknowledgement = sqlite
-    .prepare(`SELECT closed_generation AS generation,
-    schema_version AS schemaVersion, fence_request_id AS fenceRequestId,
-    fence_receipt_digest AS fenceReceiptDigest
-    FROM nanohost_covered_close_acks WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?
-    ORDER BY closed_generation DESC LIMIT 1`)
-    .get(original.deploymentId, original.runtimeTargetId, original.physicalEpoch) as
-    | (CoveredCloseAck & { generation: number })
-    | undefined;
-  return acknowledgement?.schemaVersion === 1 &&
-    acknowledgement.fenceRequestId === receipt.intent.requestId &&
-    acknowledgement.fenceReceiptDigest === receipt.receiptDigest &&
-    Number.isSafeInteger(acknowledgement.generation) &&
-    acknowledgement.generation > Number(original.generation) &&
-    isClosed(acknowledgement.generation)
-    ? acknowledgement.generation
-    : null;
-}
+const hostEpochHistory = z.object({
+  closedUpToGeneration: z.number().int().nonnegative().safe(),
+  fencedByEpoch: epochPlacement.shape.physicalEpoch.nullable(),
+  fenceProofRef: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable(),
+});
 
-export type CoveredCloseAck = {
-  readonly schemaVersion: 1;
-  readonly fenceRequestId: string;
-  readonly fenceReceiptDigest: string;
-};
+/** Reads Native Host closure by its complete key. A successor is not proof of Sandbox Stop. */
+export function readNanoHostPhysicalEpochHistory(
+  sqlite: Database.Database,
+  original: Omit<NanoHostEpochPlacement, 'generation'>
+): z.infer<typeof hostEpochHistory> | null {
+  const result = hostEpochHistory.safeParse(
+    sqlite
+      .prepare(`SELECT closed_up_to_generation AS closedUpToGeneration,
+      fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+      FROM nanohost_physical_epochs WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+      .get(original.deploymentId, original.runtimeTargetId, original.physicalEpoch)
+  );
+  if (!result.success) return null;
+  const row = result.data;
+  return (row.fencedByEpoch === null) !== (row.fenceProofRef === null) ||
+    row.fencedByEpoch === original.physicalEpoch
+    ? null
+    : row;
+}
 
 /** Physical writer scope of one original NanoHost target generation. */
 export interface NanoHostEpochPlacement {
@@ -271,6 +256,10 @@ export async function transitionNanoHostRuntimeTarget(
   if (observed.value.state === 'committed') {
     return { state: 'ready', value: observed.value.result };
   }
+  // Transport closure belongs to Native. Allocation/readiness may still need the holder
+  // protocol, but a lost Vault reply cannot hold the authenticated close open.
+  if (transition.input.kind === 'close' || transition.input.kind === 'restart')
+    return await store.mutateRuntimeTarget(transition);
   const retirement = transition.retirement;
   if (retirement) {
     const intent = await prepareNanoHostEpochInvalidation(

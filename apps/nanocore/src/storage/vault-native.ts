@@ -806,7 +806,8 @@ function writeVaultCredentialWriter(
 /** Reserves one family, or releases only Core's exact never-dispatched reservation. */
 function changeVaultCredentialWriter(
   db: CoreDb,
-  input: Extract<ControlVaultInput, { kind: 'reference-writer' }>['record']
+  input: Extract<ControlVaultInput, { kind: 'reference-writer' }>['record'],
+  native?: Database.Database
 ): VaultReferenceRecord {
   const reference = getVaultReference(db, input.referenceId);
   if (
@@ -825,7 +826,7 @@ function changeVaultCredentialWriter(
       getVaultInjectionReceipt(db, input.receiptId) ||
       (input.placement &&
         input.placement.deploymentId !== readDataRootLayoutMarker(db.dataRoot).deploymentId) ||
-      !vaultEpochMayAuthorizeWriter(db, input.placement)
+      !vaultEpochMayAuthorizeWriter(db, input.placement, native)
     )
       throw credentialFamilyBusy();
     writeVaultCredentialWriter(
@@ -983,8 +984,7 @@ export function reserveVaultEpochFenceInDb(
         ? { kind: 'covered-close', placement, receipt }
         : { state: 'unknown' };
     }
-    if (history.state !== 'absent' || !vaultEpochMayAuthorizeWriter(db, placement))
-      return { state: 'unknown' };
+    if (history.state !== 'absent') return { state: 'unknown' };
     holders = vaultEpochHolders(db, placement);
   } catch {
     return { state: 'unknown' };
@@ -1053,7 +1053,8 @@ export function fenceNanoHostEpochInDb(
 /** Repeats the exact pending holder and current use authority in the receipt transaction. */
 function activateVaultCredentialWriter(
   db: CoreDb,
-  input: Extract<ControlVaultInput, { kind: 'receipt-create' }>['record']
+  input: Extract<ControlVaultInput, { kind: 'receipt-create' }>['record'],
+  native?: Database.Database
 ): void {
   const plan = getVaultInjectionPlan(db, input.planId);
   const grant = plan && getVaultGrant(db, plan.grantId);
@@ -1071,7 +1072,7 @@ function activateVaultCredentialWriter(
   }
   if (
     writer.state !== 'pending' ||
-    !vaultEpochMayAuthorizeWriter(db, writer.placement) ||
+    !vaultEpochMayAuthorizeWriter(db, writer.placement, native) ||
     writer.holder !== input.receiptId ||
     input.expectedVersion !== reference.currentVersion ||
     input.expectedWriterGeneration !== writer.generation ||
@@ -1380,7 +1381,10 @@ export function applyControlVault(
         };
         break;
       case 'reference-writer':
-        result = { kind: request.kind, value: changeVaultCredentialWriter(db, request.record) };
+        result = {
+          kind: request.kind,
+          value: changeVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native),
+        };
         break;
       case 'reference-advance':
         if (request.record.loginBinding) {
@@ -1601,7 +1605,7 @@ export function applyControlVault(
         }
         if (request.record.attemptId && !loginBinding && !request.record.workerAuthority)
           throw new ControlProductPreconditionError();
-        activateVaultCredentialWriter(db, request.record);
+        activateVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native);
         result = {
           kind: request.kind,
           value: createVaultInjectionReceipt(
