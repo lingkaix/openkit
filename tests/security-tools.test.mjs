@@ -194,20 +194,9 @@ test('a missing gate binary names the environment and the install command', () =
   );
 });
 
-test('no workflow or Dockerfile installs a gate binary with --tool', () => {
+test('no workflow or test-env Dockerfile installs a gate binary with --tool', () => {
   const root = process.cwd();
-  const files = [];
-  const walk = (directory) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name === '.git') continue;
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.name === 'Dockerfile' || entry.name.startsWith('Dockerfile.'))
-        files.push(path);
-    }
-  };
-  walk(join(root, '.github/workflows'));
-  walk(join(root, 'containers'));
+  const files = [join(root, 'containers/test-env/Dockerfile')];
   for (const name of readdirSync(join(root, '.github/workflows'))) {
     if (/\.ya?ml$/u.test(name)) files.push(join(root, '.github/workflows', name));
   }

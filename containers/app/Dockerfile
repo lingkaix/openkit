@@ -24,7 +24,7 @@ RUN apt-get update \
   && rm /tmp/rustup-init \
   && rm -rf /var/lib/apt/lists/*
 COPY scripts/install-security-tools.mjs scripts/security-tools.json /tmp/openkit-security-tools/
-RUN node /tmp/openkit-security-tools/install-security-tools.mjs --all --directory /usr/local/bin
+RUN node /tmp/openkit-security-tools/install-security-tools.mjs --tool cargo-auditable --directory /usr/local/bin
 COPY Cargo.toml Cargo.lock ./
 COPY packages/retrieval-kernel/ packages/retrieval-kernel/
 COPY scripts/retrieval-dictionary.py scripts/retrieval-notices.py scripts/
@@ -158,7 +158,7 @@ FROM runtime-base AS sbom
 ARG TARGETARCH
 ARG OPENKIT_SOURCE_COMMIT
 COPY scripts/install-security-tools.mjs scripts/security-tools.json scripts/security-scan.mjs scripts/release-sbom.mjs scripts/release-sbom-names.mjs /tmp/openkit-security-tools/
-RUN node /tmp/openkit-security-tools/install-security-tools.mjs --all --directory /tmp/security-bin
+RUN node /tmp/openkit-security-tools/install-security-tools.mjs --tool syft --directory /tmp/security-bin
 RUN --network=none --mount=from=runtime-base,target=/image-root,ro \
     export PATH="/tmp/security-bin:${PATH}" \
   && sha_args=() \

@@ -97,6 +97,7 @@ Add or bump a gate binary by editing `scripts/security-tools.json` only. That fi
 | GitHub native jobs, x64 and ARM64 | `jdx/mise-action` (`node npm:pnpm`) | `node scripts/install-security-tools.mjs --all --directory <dir>` |
 | dev box and every lane worktree | mise shims on `PATH` (`scripts/repo-init.sh`) | `pnpm security:tools --all --directory ~/.local/bin` |
 | remote hosts | `~/okexec/toolchain`, values copied from the pins | the same installer, `--all --directory ~/okexec/toolchain/bin` |
+| release-image build stage | the image Node | `--tool` for that stage's one build dependency (`cargo-auditable` in the retrieval builder, `syft` in the SBOM stage) |
 
 Every native job installs the whole manifest, so a per-tool list cannot drift. `pnpm check:workflows --all` runs the pinned, offline workflow linter, and `check:repo` and release preflight include it. The same check runs pinned `actionlint` 1.7.12 from that manifest and refuses an expression context GitHub does not allow there, including `runner` in a job-level `env`. ShellCheck and pyflakes stay disabled so the result does not depend on extra host commands. `.github/actionlint.yaml` admits the GitHub-hosted `ubuntu-26.04` label, which this actionlint release does not list.
 
