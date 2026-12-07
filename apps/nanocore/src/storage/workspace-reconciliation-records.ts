@@ -251,6 +251,33 @@ export function recordWorkspaceCaptureRecovery(
   })();
 }
 
+/** Recognizes an already resolved original capture without requiring its publication owner. */
+export function matchesCompletedWorkspaceCaptureRecovery(
+  record: WorkspaceReconciliationRecord,
+  anchor: WorkspaceCaptureAnchor,
+  identity: WorkspaceCollectionIdentity,
+  receipt: NonNullable<ReturnType<typeof readWorkspaceCollection>>
+): boolean {
+  const summary = record.backendHandleSummary;
+  return (
+    record.stateAfter === 'recovered' &&
+    record.stateBefore === 'requires-human' &&
+    record.requiredHumanDecision === null &&
+    record.retentionDecision === 'teardown-backend' &&
+    record.finishedAt === receipt.result.collectedAt &&
+    record.workspaceId === identity.workspaceId &&
+    [anchor.attemptId, anchor.agentSessionId, anchor.packageSnapshotId].every((id) =>
+      record.affectedRecordIds.includes(id)
+    ) &&
+    summary.attemptId === anchor.attemptId &&
+    summary.backendSessionId === anchor.backendSessionId &&
+    summary.sandboxBindingRef === anchor.sandboxBindingRef &&
+    isDeepStrictEqual(WorkspaceCollectionIdentitySchema.parse(summary.identity), identity) &&
+    (summary.candidateDigest === null ||
+      (!!receipt.candidate && summary.candidateDigest === receipt.result.sha256))
+  );
+}
+
 /** Resolves only from the exact accepted receipt; caller may include this in capture's transaction. */
 export function completeWorkspaceCaptureRecovery(
   db: WorkspaceDb,
@@ -279,14 +306,7 @@ export function completeWorkspaceCaptureRecovery(
       (!receipt.candidate || record.backendHandleSummary.candidateDigest !== receipt.result.sha256)
     )
       throw new Error('Accepted Workspace capture contradicts its recorded original digest.');
-    if (
-      record.stateAfter === 'recovered' &&
-      record.stateBefore === 'requires-human' &&
-      record.requiredHumanDecision === null &&
-      record.retentionDecision === 'teardown-backend' &&
-      record.finishedAt === receipt.result.collectedAt
-    )
-      return record;
+    if (matchesCompletedWorkspaceCaptureRecovery(record, anchor, identity, receipt)) return record;
     if (record.stateAfter !== 'requires-human')
       throw new Error('Workspace capture disposition changed before receipt resolution.');
     return recordWorkspaceReconciliationRecord(db, {

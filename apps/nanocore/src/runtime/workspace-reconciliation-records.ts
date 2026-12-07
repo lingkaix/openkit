@@ -24,6 +24,7 @@ import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
+import { matchesCompletedWorkspaceCaptureRecovery } from '../storage/workspace-reconciliation-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
@@ -311,7 +312,13 @@ export async function hasPendingWorkspaceCapture(
         ))
     )
       throw new Error('Accepted Workspace capture conflicts with its original source.');
-    if (receipt && !prior) continue;
+    if (
+      receipt &&
+      (!prior ||
+        ((!source || prior.backendHandleSummary.candidateDigest !== null) &&
+          matchesCompletedWorkspaceCaptureRecovery(prior, owner, identity, receipt)))
+    )
+      continue;
     if (
       receipt &&
       prior &&

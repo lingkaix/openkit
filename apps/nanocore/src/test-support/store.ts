@@ -1,6 +1,7 @@
 import { existsSync, rmSync } from 'node:fs';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { and, eq, isNull } from 'drizzle-orm';
 import { vi } from 'vitest';
 import { collectionTableName, quoteIdent } from '../generative-kernel/native.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
@@ -23,6 +24,7 @@ import {
 } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
 /** Constructs the genuine storage-owner error class without opening a test database. */
@@ -127,6 +129,22 @@ export function createTestCoreDb(dataRoot: string): CoreDb {
     coreDb.sqlite.close();
     throw error;
   }
+}
+
+/** Binds a modeled exposure receipt to its original attempt in a private, idle test fixture. */
+export function recordTestExposedAttempt(
+  coreDb: CoreDb,
+  receiptId: string,
+  attemptId: string
+): void {
+  const result = coreDb.db
+    .update(vaultInjectionReceipts)
+    .set({ attemptId })
+    .where(
+      and(eq(vaultInjectionReceipts.receiptId, receiptId), isNull(vaultInjectionReceipts.attemptId))
+    )
+    .run();
+  if (result.changes !== 1) throw new Error('Fixture receipt was absent or already bound.');
 }
 
 /**

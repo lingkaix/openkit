@@ -267,13 +267,14 @@ function claimIdleSandboxDrain(
   }
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
-    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch
+    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch, drain_state AS drainState
     FROM sandbox_runtime_records WHERE runtime_target_id=?`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
     binding: string;
     compatibility: string;
     epoch: string;
+    drainState: string;
   }>;
   const sandbox = targets[0];
   const target = owner.sqlite
@@ -385,6 +386,7 @@ function claimIdleSandboxDrain(
   }
   const harnesses = records.readIdleSandboxHarnesses(owner, input.sandboxRuntimeId);
   const warmClose = harnesses.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId;
+  const alreadyDraining = sandbox.drainState === 'draining';
   if (
     (!input.physicalAbsent && harnesses.length === 0) ||
     harnesses.some(
@@ -392,7 +394,9 @@ function claimIdleSandboxDrain(
         h.activeTurnCount !== 0 ||
         (!input.physicalAbsent &&
           ((h.harnessInstanceId !== warmClose && !['idle', 'settled'].includes(h.operationState)) ||
-            ((h.lifecycleState !== 'open' || h.drainState !== 'accepting') &&
+            ((h.lifecycleState !== 'open' ||
+              (h.drainState !== 'accepting' &&
+                !(alreadyDraining && h.drainState === 'draining'))) &&
               !h.closeCleanupRequired)))
     )
   )
@@ -410,7 +414,8 @@ function claimIdleSandboxDrain(
       input.sandboxRuntimeId,
       input.timestamp,
       input.physicalAbsent,
-      warmClose
+      warmClose,
+      alreadyDraining
     )
   )
     refuse();

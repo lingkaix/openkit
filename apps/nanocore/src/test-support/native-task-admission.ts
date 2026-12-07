@@ -97,6 +97,8 @@ export async function createNativeTaskAdmissionFixture(
     retryAmbiguousFinal?: boolean;
     /** Pauses the fixture immediately before the real ordinary scope-release writer. */
     beforeTerminalScopeRelease?: (attemptId: string, fenceRef: string) => Promise<void>;
+    /** Observes Native claims before the real idle attachment handback. */
+    beforeIdleStorageRelease?: () => void;
     /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
@@ -312,8 +314,11 @@ export async function createNativeTaskAdmissionFixture(
             await draining.catch(() => undefined);
           }
         }
-        if (!runtimeTarget.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
-        return stockCreateReceipt(request.input, runtimeTarget.physicalEpoch).consumer;
+        const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getNanoHostRuntimeTarget({ sqlite }, runtimeTarget.targetId)
+        );
+        if (!target?.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
+        return stockCreateReceipt(request.input, target.physicalEpoch).consumer;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
@@ -325,6 +330,8 @@ export async function createNativeTaskAdmissionFixture(
       if (request.kind === 'reference.import')
         return {
           state: 'imported',
+          reference: `sandbox://${request.input.sandboxId}/${request.input.slot}/${request.input.relativePath}`,
+          byteLength: request.input.byteLength,
           ...(request.input.slot === 'runtime-credential' ||
           request.input.slot === 'runtime-credential-replace'
             ? {
@@ -439,7 +446,12 @@ export async function createNativeTaskAdmissionFixture(
       // to the retired Core writer.
       idleSandbox: {
         writeIdleHarnessDrain: owner.writeIdleHarnessDrain,
-        releaseStorage: owner.releaseIdleSandboxStorage,
+        releaseStorage: options.beforeIdleStorageRelease
+          ? (input) => {
+              options.beforeIdleStorageRelease!();
+              return owner.releaseIdleSandboxStorage(input);
+            }
+          : owner.releaseIdleSandboxStorage,
       },
       releaseTerminalScopes: options.beforeTerminalScopeRelease
         ? async (attemptId, fenceRef, mode) => {

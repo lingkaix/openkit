@@ -155,6 +155,7 @@ export async function closeRevokedCredentialBindings(
             .map((grant) => grant.grantId)
     );
     const agentSessionIds = new Set<string>();
+    const unacknowledged = [];
     let missingSession = false;
     let gatewayExposure = false;
     // VaultUse precedes private material delivery; a receipt follows acknowledged completion.
@@ -189,8 +190,17 @@ export async function closeRevokedCredentialBindings(
         released.agentSessionId === evidence.agentSessionId
       )
         continue;
-      if (evidence.agentSessionId) agentSessionIds.add(evidence.agentSessionId);
-      else missingSession = true;
+      if (!evidence.agentSessionId) {
+        missingSession = true;
+        continue;
+      }
+      agentSessionIds.add(evidence.agentSessionId);
+      if ('useId' in evidence && !released)
+        unacknowledged.push({
+          agentSessionId: evidence.agentSessionId,
+          planId: evidence.planId,
+          grantId: evidence.grantId,
+        });
     }
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
@@ -203,9 +213,12 @@ export async function closeRevokedCredentialBindings(
         if (agentSessionIds.size > 0) {
           if (!dependencies.store || !dependencies.turnExecutor?.revokeCredentialBindings)
             throw new Error('Runtime credential revocation is unavailable.');
-          await dependencies.turnExecutor.revokeCredentialBindings(dependencies.store, [
-            ...agentSessionIds,
-          ]);
+          await dependencies.turnExecutor.revokeCredentialBindings(
+            dependencies.store,
+            [...agentSessionIds],
+            'grant',
+            { grantIds: [...grantIds], unacknowledged }
+          );
         }
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),

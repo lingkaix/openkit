@@ -159,7 +159,7 @@ export interface AdmittedNanoHostHarnessTurnLifecycle {
   ): Promise<'settled' | 'replayed'>;
   acknowledge(input: Parameters<typeof Records.acknowledgeNanoHostHarnessResult>[1]): Promise<void>;
   claimIdleCaptureDrain(input: NanoHostIdleCaptureDrainInput): Promise<void>;
-  /** Rereads the consumed idle Stop under the pinned Core peer before disposing the original roster. */
+  /** Checks a consumed idle Stop or exact fenced successor proof before disposing the original roster. */
   disposeIdleMembers(
     input: Omit<
       Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.dispose-idle-members' }>,

@@ -173,7 +173,7 @@ import {
   releaseCoreNanoHostTerminalInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
-import { openAdmittedWorkspaceReadDb, openCoreDb } from './db.js';
+import { openAdmittedWorkspaceReadDb, openCoreDb, readWorkspaceLifecycle } from './db.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
@@ -2561,6 +2561,9 @@ it.each(['reusable', 'live sibling'] as const)(
     if (pkg.runtime.image.kind !== 'reference')
       throw new Error('Expected original reference image.');
     const imageRef = pkg.runtime.image.ref;
+    const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)?.generation;
+    if (!generation)
+      throw new Error('Idle-close fixture requires its original Workspace generation.');
     f.owner.setup((sqlite) => {
       sqlite
         .prepare(
@@ -2593,11 +2596,29 @@ it.each(['reusable', 'live sibling'] as const)(
         );
       sqlite
         .prepare(`UPDATE worker_backend_sessions SET backend_session_id=?, staging_directory_ref=?,
-        backend_lineage_json=?`)
+        backend_lineage_json=?, original_placement_json=?`)
         .run(
           backendSessionId,
           `server/runtime/worker-backend-sessions/${inputRef}`,
-          JSON.stringify({ imageRef })
+          JSON.stringify({ imageRef }),
+          JSON.stringify({
+            schemaVersion: 1,
+            dbGeneration: generation,
+            sandboxId,
+            incarnationId: sandboxIncarnation,
+            hostId: targetId,
+            deploymentId,
+            targetId,
+            hostStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+            originalEpoch: physicalEpoch,
+            attachment: {
+              kind: 'attached',
+              volumeId: attached.targets.find((target) => target.active)!.volumeRef,
+              volumeGeneration: attached.attachmentGeneration,
+              storageRef: attached.storageRef,
+              attachmentGeneration: attached.attachmentGeneration,
+            },
+          })
         );
     });
     const admitted = await openAdmittedTestNanoHost(core);

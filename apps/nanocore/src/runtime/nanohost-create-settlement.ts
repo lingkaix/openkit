@@ -55,6 +55,7 @@ import {
 import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
 import {
   getWorkerBackendSession,
+  readNanoHostCreatorForSession,
   readNanoHostOriginalPlacement,
 } from './worker-backend-session-records.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
@@ -125,7 +126,7 @@ type CreateRecoveryStorage = {
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
 };
 
-/** Reads journal and Native lineage for one exact receipt. Missing or conflicting reads hold. */
+/** Reads one exact Create receipt. Historical observation uses the physical creator's receipt after reuse. */
 export function readCreateReceiptSubject(
   coreDb: CoreDb,
   attempt: SchedulerExecutionAttemptRecord,
@@ -133,6 +134,26 @@ export function readCreateReceiptSubject(
   target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
   requireOriginalPlacement = false
 ) {
+  if (requireOriginalPlacement) {
+    const creator = readNative((sqlite) => {
+      const owner = { sqlite };
+      const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+      if (
+        !anchor ||
+        anchor.workspaceId !== attempt.workspaceId ||
+        anchor.threadId !== attempt.threadId ||
+        anchor.turnId !== attempt.turnId ||
+        anchor.agentSessionId !== attempt.agentSessionId ||
+        anchor.sandboxBindingRef !== attempt.bindingRef ||
+        anchor.packageSnapshotId !== attempt.inputRef
+      )
+        return null;
+      return readNanoHostCreatorForSession(owner, anchor);
+    });
+    if (!creator) return null;
+    if (creator.attemptId !== attempt.attemptId)
+      attempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
+  }
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
   try {
     const create = readCreateOccurrence(workspace, attempt);
@@ -828,7 +849,7 @@ export async function retainOriginalNanoHostRetirementProof(
       const subject = originalRelease(workspace, attempt);
       if (
         !subject ||
-        subject.create.requestId !== proof.createRequestId ||
+        (subject.create !== null && subject.create.requestId !== proof.createRequestId) ||
         attempt.attemptId !== proof.attemptId
       )
         throw new Error('NanoHost Stop has no original release obligation.');

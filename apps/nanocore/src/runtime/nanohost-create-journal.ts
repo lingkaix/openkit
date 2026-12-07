@@ -102,26 +102,37 @@ export function readCreateOccurrence(
   };
 }
 
-/** Reads the original Create and its carried effect leaves without acquiring any write authority. */
+/** Reads the creator's Create and the exact releasing Turn's effect leaves without acquiring write authority. */
 export function readOriginalNanoHostEffectCensus(
   workspace: WorkspaceDb,
-  attempt: SchedulerExecutionAttemptRecord
+  attempt: SchedulerExecutionAttemptRecord,
+  creator: SchedulerExecutionAttemptRecord = attempt
 ) {
   return workspace.sqlite
     .transaction(() => {
-      const create = readCreateOccurrence(workspace, attempt);
-      if (!create) return null;
-      const execution = create.original.ref.execution;
+      const create = readCreateOccurrence(workspace, creator);
+      if (!create || creator.workspaceId !== attempt.workspaceId) return null;
       const rows = workspace.sqlite
-        .prepare(`SELECT step_id AS stepId
-      FROM control_execution_steps WHERE execution_id = ?
-        AND json_extract(control_json, '$.attemptId') = ?
-        AND json_extract(control_json, '$.kind') <> 'consume-receipt'
-        AND json_extract(invocation_json, '$.carriage.requestId') IS NOT NULL
-      ORDER BY ordinal`)
-        .all(execution.executionId, attempt.attemptId) as { stepId: string }[];
-      const leaves = rows.map(({ stepId }) => {
-        const ref = { execution, stepId };
+        .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
+      FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+      WHERE e.work_id=? AND e.definition_version=?
+        AND json_extract(s.control_json, '$.attemptId') = ?
+        AND json_extract(s.control_json, '$.kind') <> 'consume-receipt'
+        AND json_extract(s.invocation_json, '$.carriage.requestId') IS NOT NULL
+      ORDER BY s.ordinal`)
+        .all(attempt.turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attempt.attemptId) as {
+        executionId: string;
+        stepId: string;
+      }[];
+      if (new Set(rows.map((row) => row.executionId)).size !== 1) return null;
+      const leaves = rows.map(({ executionId, stepId }) => {
+        const ref = {
+          execution: {
+            owner: { kind: 'workspace' as const, workspaceId: workspace.workspaceId },
+            executionId,
+          },
+          stepId,
+        };
         const original = readExecutionJournalInvocation(workspace, ref);
         const consumption = readConsumption(
           workspace,
@@ -331,18 +342,28 @@ export function readOriginalNanoHostReleaseSubject(
   workspace: WorkspaceDb,
   attempt: SchedulerExecutionAttemptRecord
 ) {
-  const create = readCreateOccurrence(workspace, attempt);
-  if (!create) return null;
-  const execution = create.original.ref.execution;
   const rows = workspace.sqlite
-    .prepare(`SELECT step_id AS stepId FROM control_execution_steps
-    WHERE execution_id=? AND json_extract(control_json,'$.kind')='release'
-      AND json_extract(control_json,'$.attemptId')=?
-      AND json_extract(invocation_json,'$.carriage.operation')='worker.release'
+    .prepare(`SELECT e.id AS executionId, s.step_id AS stepId
+    FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+    WHERE e.work_id=? AND e.definition_version=?
+      AND json_extract(s.control_json,'$.kind')='release'
+      AND json_extract(s.control_json,'$.attemptId')=?
+      AND json_extract(s.invocation_json,'$.carriage.operation')='worker.release'
     LIMIT 2`)
-    .all(execution.executionId, attempt.attemptId) as { stepId: string }[];
+    .all(attempt.turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attempt.attemptId) as {
+    executionId: string;
+    stepId: string;
+  }[];
   if (rows.length !== 1) return null;
-  const ref = { execution, stepId: rows[0]!.stepId };
+  const { executionId, stepId } = rows[0]!;
+  const create = readCreateOccurrence(workspace, attempt);
+  const ref = {
+    execution: {
+      owner: { kind: 'workspace' as const, workspaceId: workspace.workspaceId },
+      executionId,
+    },
+    stepId,
+  };
   const release = readRetainedExecutionJournalIntent(workspace, ref);
   if (release.carriage.bindingRef !== attempt.bindingRef) return null;
   return { ref, release, create };
@@ -386,7 +407,7 @@ export function readOriginalNanoHostRetirementProof(
     !isDeepStrictEqual(intent.inspectedStep, subject.ref) ||
     intent.parent !== null ||
     proof.attemptId !== attempt.attemptId ||
-    proof.createRequestId !== subject.create.requestId ||
+    (subject.create !== null && proof.createRequestId !== subject.create.requestId) ||
     (invocation.state === 'completed'
       ? !isDeepStrictEqual(control.outputRefs, [fingerprint])
       : invocation.state !== 'intent' || control.outputRefs.length !== 0)

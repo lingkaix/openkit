@@ -10,11 +10,12 @@
  * expired close. These witnesses drive real native admission through the existing native task
  * fixture; only placement effects are modeled.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
+import { deriveEntityId } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -22,10 +23,12 @@ import {
   type RuntimeConfigSnapshot,
 } from '../config/runtime-config.js';
 import { commandRequestExpiresAt, commandRequestKey, type FsStore } from '../lib/store.js';
+import { PolicyInterception } from '../policy/interception.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreDb } from '../storage/db.js';
+import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
+import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { ensureLayout } from '../storage/fs-layout.js';
 import { getVaultGrant } from '../storage/vault-native-codecs.js';
 import { readWorkspaceQueueInput } from '../storage/workspace-queue-inputs.js';
@@ -41,21 +44,43 @@ import {
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import {
+  admitTestNativeEnvironment,
+  transitionTestNativeRuntimeTarget,
+} from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestCoreDb,
+  disposeTestStore,
+  recordTestExposedAttempt,
+} from '../test-support/store.js';
 import {
   readSandboxParticipantObservation,
   readSandboxRuntimeDrainState,
 } from '../test-support/u2-participant-observations.js';
-import { createVaultGrant } from '../vault/vault-grants.js';
+import { createVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
+import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { createVaultInjectionPlan } from '../vault-injection-plans.js';
+import {
+  createVaultInjectionReceipt,
+  getVaultInjectionReceipt,
+} from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
+import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
+import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
-import { NANO_HOST_HARNESS_RESULT_BUDGET_MS } from './nanohost-harness-records.js';
+import {
+  NANO_HOST_HARNESS_RESULT_BUDGET_MS,
+  readNanoHostThreadAgentSessionBinding,
+} from './nanohost-harness-records.js';
+import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
+import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 
@@ -161,6 +186,7 @@ async function publishAdmission(
       status: 'pending',
       agentId: entry.requestedAgentId,
       executorKind: 'worker',
+      triggerSource: { kind: 'user-input', summary: 'Custody witness input.' },
       commandReceipt: {
         key: commandRequestKey('turn.start', entry.requestId, scope),
         command: 'turn.start',
@@ -180,6 +206,7 @@ interface Resources {
   readonly model: string;
   readonly mcp?: true;
   readonly helper?: true;
+  readonly mounted?: 'a' | 'b';
   readonly nativeEgress?: true;
 }
 /** A has the base Gateway model and no MCP server or credential. */
@@ -192,7 +219,10 @@ const B: Resources = { model: B_MODEL, mcp: true, helper: true };
 const C: Resources = { ...B, nativeEgress: true };
 
 /** Creates one Workspace Thread whose runtime configuration changes between participants. */
-async function createWarmSwitchFixture(label: string) {
+async function createWarmSwitchFixture(
+  label: string,
+  options: { readonly mountedFiles?: true; readonly beforeIdleStorageRelease?: () => void } = {}
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-custody-${label}-`));
   ensureLayout(dataRoot);
   const coreDb = createTestCoreDb(dataRoot);
@@ -203,6 +233,40 @@ async function createWarmSwitchFixture(label: string) {
   const threadId = testEntityId('th', `${label}-thread`);
   await store.createThread(DEMO_WORKSPACE_ID, 'Custody warm switch witness', threadId);
   const { grantId: helperGrantId, vault } = await createSharedHelperGrant(coreDb, dataRoot, label);
+  const mounted = new Map<'a' | 'b', { grantId: string; digest: string }>();
+  if (options.mountedFiles) {
+    for (const holder of ['a', 'b'] as const) {
+      const referenceId = testEntityId('vault', `${label}-${holder}-mounted`);
+      const grantId = testEntityId('grant', `${label}-${holder}-mounted`);
+      const material = randomBytes(24).toString('hex');
+      vault.backend().store({
+        referenceId,
+        material,
+        metadata: { ownerScope: 'workspace', workspaceId: DEMO_WORKSPACE_ID },
+      });
+      await createVaultReference(coreDb, {
+        referenceId,
+        ownerScope: 'workspace',
+        workspaceId: DEMO_WORKSPACE_ID,
+        displayName: `Synthetic mounted credential ${holder}`,
+        secretKind: 'opaque',
+        backendKind: 'encrypted-file',
+        backendLocator: `encrypted-file://workspace/vault/${referenceId}`,
+      });
+      await createVaultGrant(coreDb, {
+        grantId,
+        vaultReferenceId: referenceId,
+        ownerScope: 'workspace',
+        workspaceId: DEMO_WORKSPACE_ID,
+        lifetime: 'workspace',
+        allowedInjectionPaths: ['runtime-file'],
+      });
+      mounted.set(holder, {
+        grantId,
+        digest: `sha256:${createHash('sha256').update(material).digest('hex')}`,
+      });
+    }
+  }
   const base = loadRuntimeConfig(dataRoot);
   const snapshot = (resources: Resources): RuntimeConfigSnapshot => {
     const route = { providerProfileId: 'agent-openrouter', providerModel: resources.model };
@@ -213,18 +277,31 @@ async function createWarmSwitchFixture(label: string) {
       requiredCapabilities: ['trusted-worker-inference-relay'],
       ...(resources.nativeEgress ? { network: C_NATIVE_EGRESS } : {}),
       ...(resources.mcp ? { mcpIds: ['custody-b-echo'] } : {}),
-      credentialDeclarations: resources.helper
-        ? [
-            {
-              id: HELPER,
-              requirementId: HELPER,
-              vaultGrantId: helperGrantId,
-              visibility: 'runtime-token' as const,
-              consumer: 'credential-helper' as const,
-              helper: { protocol: 'git' as const, scheme: 'https', host: 'custody.invalid' },
-            },
-          ]
-        : [],
+      credentialDeclarations: [
+        ...(resources.helper
+          ? [
+              {
+                id: HELPER,
+                requirementId: HELPER,
+                vaultGrantId: helperGrantId,
+                visibility: 'runtime-token' as const,
+                consumer: 'credential-helper' as const,
+                helper: { protocol: 'git' as const, scheme: 'https', host: 'custody.invalid' },
+              },
+            ]
+          : []),
+        ...(resources.mounted
+          ? [
+              {
+                id: 'mounted',
+                requirementId: 'mounted',
+                vaultGrantId: mounted.get(resources.mounted)!.grantId,
+                visibility: 'runtime-file' as const,
+                targetPath: '/sandbox/custody-credential',
+              },
+            ]
+          : []),
+      ],
     }).manifest;
     mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
       admitTestNativeEnvironment({ sqlite }, manifest)
@@ -254,8 +331,11 @@ async function createWarmSwitchFixture(label: string) {
     });
   };
   let configuration = snapshot(A);
+  const interception = new PolicyInterception();
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+    beforeIdleStorageRelease: options.beforeIdleStorageRelease,
     readRuntimeConfig: () => configuration,
+    policyInterception: () => interception,
     vaultBackend: () => vault.backend(),
   });
   let ordinal = 0;
@@ -263,25 +343,36 @@ async function createWarmSwitchFixture(label: string) {
   return {
     coreDb,
     helperGrantId,
+    mounted,
     native,
     store,
     /** Admits the next sequential participant on the same Thread with the named resources. */
     async admit(name: string, resources: Resources) {
       configuration = snapshot(resources);
       const index = ordinal++;
+      const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
+      const triggerActor = { kind: 'user' as const, id: ownerUserId };
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:custody-${label}-${index}`,
-        requestId: testEntityId('tu', `custody-${label}-request-${index}`).slice(3),
+        requestId,
         requestedAgentId: configuration.agentManifests[0]!.id,
         workspaceId: DEMO_WORKSPACE_ID,
         threadId,
-        turnId: testEntityId('tu', `custody-${label}-turn-${index}`),
+        turnId: deriveEntityId('tu', [
+          JSON.stringify(triggerActor),
+          DEMO_WORKSPACE_ID,
+          threadId,
+          requestId,
+          null,
+        ]),
         text: `Participant ${name} writes its Turn output.`,
-        triggerActor: { kind: 'user', id: ownerUserId },
+        triggerActor,
       });
       await publishAdmission(store, entry);
       const agentSessionId = testEntityId('as', `custody-${label}-${name}`);
+      // Admission owns the first error; keep the fixture's parallel execution join observed.
+      void native.executionFor(entry.turnId).execution.catch(() => undefined);
       const admitted = await native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `custody-${label}-${name}`),
         agentSessionId,
@@ -355,6 +446,316 @@ function serve(
     return { refusal };
   }
 }
+
+describe('Astra custody mounted-file regressions', () => {
+  it('installs B material after the wipe and before the warm child opens', async () => {
+    const f = await createWarmSwitchFixture('astra-file-order', { mountedFiles: true });
+    try {
+      const a = await f.admit('a', { ...A, mounted: 'a' });
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const replacements: unknown[] = [];
+      const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+      const importObservation = vi
+        .spyOn(f.native.sessionDispatch, 'effect')
+        .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+          const request = carried ?? (first as NanoHostSessionEffectRequest);
+          const result = await (carried ? effect(first, carried) : effect(request));
+          if (
+            request.kind === 'reference.import' &&
+            request.input.slot === 'runtime-credential-replace'
+          ) {
+            replacements.push(request.input.sha256);
+          }
+          return result;
+        });
+      const accept = f.native.runtime.acceptNanoHostHarnessCommand.bind(f.native.runtime);
+      let visibleAtOpen: unknown[] | undefined;
+      const openObservation = vi
+        .spyOn(f.native.runtime, 'acceptNanoHostHarnessCommand')
+        .mockImplementation(async (command) => {
+          const wire = await accept(command);
+          if (wire && command.operation === 'session.open') visibleAtOpen = [...replacements];
+          return wire;
+        });
+      try {
+        const b = await f.admit('b', { ...A, mounted: 'b' });
+        expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+        expect(
+          visibleAtOpen,
+          'B starts with the wipe byte or before the final mounted import'
+        ).toEqual([
+          `sha256:${createHash('sha256')
+            .update(Buffer.from([0]))
+            .digest('hex')}`,
+          f.mounted.get('b')!.digest,
+        ]);
+      } finally {
+        openObservation.mockRestore();
+        importObservation.mockRestore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it('joins the exact original Delete on the next admission after a failed mounted wipe', async () => {
+    const f = await createWarmSwitchFixture('astra-wipe-exit', { mountedFiles: true });
+    try {
+      const a = await f.admit('a', { ...A, mounted: 'a' });
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      let wipeFailed = false;
+      const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+      const failure = vi
+        .spyOn(f.native.sessionDispatch, 'effect')
+        .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+          const request = carried ?? (first as NanoHostSessionEffectRequest);
+          if (
+            request.kind === 'reference.import' &&
+            request.input.slot === 'runtime-credential-replace'
+          ) {
+            wipeFailed = true;
+            throw new Error('Controlled loss of the original mounted wipe result.');
+          }
+          return carried ? effect(first, carried) : effect(request);
+        });
+      try {
+        await expect(f.admit('b', { ...A, mounted: 'b' })).rejects.toThrow();
+      } finally {
+        failure.mockRestore();
+      }
+      expect(wipeFailed, 'B must reach the wipe after A close').toBe(true);
+      expect(f.participant(a.agentSessionId)?.state).toBe('disposed');
+      expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBe('draining');
+      expect(f.effects('sandbox.delete')).toEqual([]);
+      const c = await f.admit('c', { ...A, mounted: 'b' });
+      expect(f.effects('sandbox.delete').map((request) => request.input.incarnationId)).toEqual([
+        incarnation,
+      ]);
+      expect(f.incarnationOf(c.attempt.attemptId)).not.toBe(incarnation);
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+});
+
+/** Advances the admitted target and models only the Host's original writer-detachment result. */
+async function observeNextEpoch(f: Awaited<ReturnType<typeof createWarmSwitchFixture>>) {
+  const original = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    getNanoHostRuntimeTarget({ sqlite }, 'target_local')
+  )!;
+  const next = await transitionTestNativeRuntimeTarget(f.coreDb, {
+    kind: 'allocate',
+    targetId: original.targetId,
+    identityId: original.identityId,
+    deploymentId: original.deploymentId,
+    observedAt: new Date().toISOString(),
+  });
+  await transitionTestNativeRuntimeTarget(f.coreDb, {
+    kind: 'ready',
+    targetId: next.targetId,
+    identityId: next.identityId,
+    deploymentId: next.deploymentId,
+    connectionGeneration: next.connectionGeneration,
+    observedAt: new Date().toISOString(),
+    physicalEpoch: testEntityId('hepoch', 'astra-epoch-successor'),
+    ready: true,
+    freshEmpty: true,
+    predecessorFenced: true,
+  });
+  const attempts: unknown[] = [];
+  const dispatch = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+  const observed = vi
+    .spyOn(f.native.sessionDispatch, 'effect')
+    .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+      const request = carried ?? (first as NanoHostSessionEffectRequest);
+      const stop = request.stopObservation;
+      if (!stop) return carried ? dispatch(first, carried) : dispatch(request);
+      attempts.push(request.input.leaseId);
+      const writer = stop.originalStorage;
+      if (!writer) throw new Error('Historical Stop request lacks its original writer selector.');
+      const assertCarriage = await request.beforeDelivery?.();
+      if (typeof assertCarriage === 'function') assertCarriage();
+      return {
+        state: 'deleted',
+        proofKind: 'epoch-fenced',
+        incarnationId: request.input.incarnationId,
+        sandboxId: request.input.sandboxId,
+        originPhysicalEpoch: stop.original.physicalEpoch,
+        observingPhysicalEpoch: stop.observer.physicalEpoch,
+        writerObservation: { ...writer, state: 'detached' },
+      };
+    });
+  return { attempts, restore: () => observed.mockRestore() };
+}
+
+describe('Astra custody original retirement regressions', () => {
+  it('contains the original resident when A Login receipt survives removal of its binding', async () => {
+    const f = await createWarmSwitchFixture('astra-login-revocation');
+    try {
+      const a = await f.admit('a', A);
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const grantId = f.helperGrantId;
+      const plan = await createVaultInjectionPlan(f.coreDb, {
+        planId: 'astra-original-login-injection',
+        grantId,
+        packageSnapshotId: a.pkg.snapshotId,
+        injectionVisibility: 'runtime-token',
+        backendCapabilityRequirement: 'runtime-token:codex-login',
+        expirationBehavior: 'Original deadline.',
+        revocationBehavior: 'Contain the original guest exposure.',
+        redactionRule: 'Do not retain material.',
+      });
+      // Model the retained direct Login receipt at the cut before the Core custody release ACK.
+      const receipt = await createVaultInjectionReceipt(f.coreDb, {
+        receiptId: 'astra-original-login-receipt',
+        grantId,
+        planId: plan.planId,
+        agentSessionId: a.agentSessionId,
+        backendSummary: 'Synthetic acknowledged Login delivery.',
+        injectedAt: new Date().toISOString(),
+        exposureClass: 'guest-direct-bytes',
+        revocationStatus: 'active',
+      });
+      await a.complete();
+      // The delivery is modeled; the retained receipt still names the real original attempt.
+      recordTestExposedAttempt(f.coreDb, receipt.receiptId, a.attempt.attemptId);
+      const b = await f.admit('b', { ...B, helper: undefined });
+      expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      await b.complete();
+      expect(f.participant(a.agentSessionId)?.state).toBe('disposed');
+      expect(
+        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          readNanoHostThreadAgentSessionBinding({ sqlite }, a.entry)
+        )?.agentSessionId
+      ).toBe(b.agentSessionId);
+      await revokeVaultGrant(f.coreDb, { grantId });
+      expect(getVaultInjectionReceipt(f.coreDb, receipt.receiptId)).toMatchObject({
+        custodyReleasedAt: null,
+        revocationStatus: 'stale-session',
+      });
+      await closeRevokedCredentialBindings(
+        {
+          coreDb: f.coreDb,
+          store: f.store,
+          turnExecutor: f.native.executor,
+        },
+        { grantId }
+      );
+      expect(
+        f.effects('sandbox.delete').map((request) => request.input.incarnationId),
+        'revocation returned success with the original guest exposure unresolved'
+      ).toEqual([incarnation]);
+      expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeUndefined();
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it('reads B recovery effects under B and joins them to the exact retained A Create', async () => {
+    const f = await createWarmSwitchFixture('astra-recovery-creator');
+    try {
+      const a = await f.admit('a', A);
+      await a.complete();
+      const b = await f.admit('b', B);
+      await b.complete();
+      const attempt = requireSchedulerExecutionAttempt(f.coreDb, b.attempt.attemptId);
+      const creator = requireSchedulerExecutionAttempt(f.coreDb, a.attempt.attemptId);
+      const target = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, 'target_local')
+      )!;
+      const subject = readCreateReceiptSubject(
+        f.coreDb,
+        attempt,
+        (read) => readAdmittedTestNanoHost(f.coreDb, read),
+        target,
+        true
+      );
+      expect(subject?.anchor.attemptId, 'B has no Create of its own').toBe(creator.attemptId);
+      expect(
+        readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+          const native = { sqlite };
+          const member = getWorkerBackendSession(native, attempt.attemptId)!;
+          return readOriginalWorkerRetirementMemberClaim(native, member);
+        })?.participantId
+      ).toBe(f.participant(b.agentSessionId)?.participant_id);
+      const db = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, b.entry.workspaceId);
+      try {
+        const census = readOriginalNanoHostEffectCensus(db, attempt, creator);
+        expect(census?.create.requestId).toBe(f.effects('sandbox.create')[0]?.requestId);
+        expect(
+          census?.leaves.some((entry) => entry.original.carriage.operation === 'turn.start')
+        ).toBe(true);
+        expect(new Set(census?.leaves.map((entry) => entry.original.control.attemptId))).toEqual(
+          new Set([attempt.attemptId])
+        );
+      } finally {
+        closeTestCoreDb(db);
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it('uses A creator placement for prior-Epoch idle retirement after B warm reuse', async () => {
+    const f = await createWarmSwitchFixture('astra-original-creator');
+    try {
+      const a = await f.admit('a', A);
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const b = await f.admit('b', B);
+      expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      await b.complete();
+      const observation = await observeNextEpoch(f);
+      try {
+        const admitted = await f.admit('c', B).then(
+          (c) => ({ c }),
+          (error: unknown) => ({ error })
+        );
+        if ('error' in admitted && observation.attempts.length === 0) throw admitted.error;
+        expect(
+          observation.attempts,
+          'the original historical Stop must use the creator, not the last member'
+        ).toEqual([a.attempt.attemptId]);
+        if ('error' in admitted) throw admitted.error;
+        expect(f.incarnationOf(admitted.c.attempt.attemptId)).not.toBe(incarnation);
+      } finally {
+        observation.restore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it('disposes the charged original member before prior-Epoch writer handback', async () => {
+    let stateAtHandback: string | undefined;
+    let readOriginal: () => string | undefined;
+    const f = await createWarmSwitchFixture('astra-original-handback', {
+      beforeIdleStorageRelease: () => {
+        stateAtHandback = readOriginal();
+      },
+    });
+    try {
+      const a = await f.admit('a', A);
+      await a.complete();
+      readOriginal = () => f.participant(a.agentSessionId)?.state;
+      expect(readOriginal()).toBe('claimed');
+      const observation = await observeNextEpoch(f);
+      try {
+        await f.admit('c', B);
+        expect(observation.attempts).toEqual([a.attempt.attemptId]);
+        expect(stateAtHandback, 'the writer handback sees a charged original member').toBe(
+          'disposed'
+        );
+      } finally {
+        observation.restore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+});
 
 describe('custody warm participant switch witnesses', () => {
   it('W1 B takes over the warm incarnation with its own Gateway permission, MCP configuration and credential, and A work stays intact', async () => {

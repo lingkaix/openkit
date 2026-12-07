@@ -175,6 +175,12 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     kind: z.literal('sandbox.dispose-idle-members'),
     attemptId: identity,
     expectedRevision: z.number().int().positive().safe(),
+    priorEpoch: z
+      .strictObject({
+        stop: SandboxPhysicalStopResultSchema,
+        observingGeneration: z.number().int().positive().safe(),
+      })
+      .optional(),
   }),
   z.strictObject({
     kind: z.literal('sandbox.seal-stopped-ingress'),

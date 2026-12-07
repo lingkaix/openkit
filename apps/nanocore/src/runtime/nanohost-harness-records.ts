@@ -4200,6 +4200,7 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
       h.max_open_sessions AS maxOpenSessions, h.operation, h.operation_id AS operationId,
       json_extract(h.result_json, '$.disposition') AS disposition,
       json_extract(h.result_json, '$.body.reasonCode') AS reason,
+      EXISTS(SELECT 1 FROM agent_session_runtime_bindings any_binding WHERE any_binding.harness_instance_id=h.harness_instance_id) AS hasBinding,
       EXISTS(SELECT 1 FROM agent_session_runtime_bindings b
         WHERE b.harness_instance_id=h.harness_instance_id
         AND b.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
@@ -4228,6 +4229,7 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
     operationId: string | null;
     disposition: string | null;
     reason: string | null;
+    hasBinding: number;
     bound: number;
     warmMember: number;
   }>;
@@ -4246,11 +4248,19 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
         failedClose &&
         row.warmMember === 1 &&
         (refused || row.operationState === 'unknown');
+      const emptyFailedDrain =
+        row.lifecycleState === 'failed' &&
+        row.drainState === 'draining' &&
+        row.openSessionCount === 0 &&
+        row.hasBinding === 0 &&
+        ['idle', 'settled'].includes(row.operationState);
       return {
         ...row,
         warmCloseCleanup,
         closeCleanupRequired:
-          warmCloseCleanup || (failedClose && refused && row.reason === 'cleanup_required'),
+          emptyFailedDrain ||
+          warmCloseCleanup ||
+          (failedClose && refused && row.reason === 'cleanup_required'),
       };
     })
   );
@@ -4262,23 +4272,26 @@ export function claimIdleSandboxDrainRecords(
   sandboxRuntimeId: string,
   timestamp: string,
   physicalAbsent: boolean,
-  warmCloseHarnessId?: string
+  warmCloseHarnessId?: string,
+  alreadyDraining = false
 ): boolean {
   const absent = Number(physicalAbsent);
   const warm = warmCloseHarnessId ?? null;
   const sandboxUpdate = owner.sqlite
     .prepare(`UPDATE sandbox_runtime_records SET drain_state='draining',updated_at=?
     WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready'
-      AND cleanup_state='clean' AND drain_state=CASE WHEN ? IS NULL THEN 'accepting' ELSE 'draining' END))`)
-    .run(timestamp, sandboxRuntimeId, absent, warm);
+      AND cleanup_state='clean' AND drain_state=CASE WHEN ?=0 THEN 'accepting' ELSE 'draining' END))`)
+    .run(timestamp, sandboxRuntimeId, absent, Number(alreadyDraining));
   const harnessUpdate = owner.sqlite
     .prepare(`UPDATE harness_instance_records SET drain_state='draining',updated_at=?
     WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (?=1 OR harness_instance_id=? OR (
-      operation_state IN ('idle','settled') AND ((lifecycle_state='open' AND drain_state='accepting')
-      OR (lifecycle_state='failed' AND drain_state='draining' AND operation='session.close'
+      operation_state IN ('idle','settled') AND ((lifecycle_state='open' AND (drain_state='accepting' OR (?=1 AND drain_state='draining')))
+      OR (lifecycle_state='failed' AND drain_state='draining' AND ((operation='session.close'
       AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
-      AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'))))`)
-    .run(timestamp, sandboxRuntimeId, absent, warm);
+      AND json_extract(result_json,'$.body.reasonCode')='cleanup_required')
+      OR (open_session_count=0 AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+        WHERE b.harness_instance_id=harness_instance_records.harness_instance_id)))))))`)
+    .run(timestamp, sandboxRuntimeId, absent, warm, Number(alreadyDraining));
   return sandboxUpdate.changes === 1 && (physicalAbsent || harnessUpdate.changes >= 1);
 }
 

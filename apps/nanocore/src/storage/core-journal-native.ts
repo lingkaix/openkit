@@ -122,6 +122,7 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   markWorkerBackendWorkspaceHandoffComplete,
+  readNanoHostCreatorForSession,
   readNanoHostOriginalPlacement,
   readNanoHostOriginalPlacementForSandbox,
   readNanoHostSubmissionPlacement,
@@ -4284,6 +4285,9 @@ export function reserveCoreIdleCleanupInDb(
   };
   const { operation, requestId } = intent.carriage;
   const cleanup = operation === 'bridge.close' || operation === 'sandbox.delete';
+  // Only the original creator's idle withdrawal can use reference.import without an open Turn.
+  const mountedWithdrawal =
+    operation === 'reference.import' && input.incomingRetirementClaim !== undefined;
   const refusal =
     cleanup &&
     readSandboxReleaseRefusalFence(
@@ -4352,6 +4356,7 @@ export function reserveCoreIdleCleanupInDb(
   if (
     !resident ||
     (cleanup && resident.drain !== 'draining') ||
+    (mountedWithdrawal && (!anchor.originalPlacement || resident.drain !== 'accepting')) ||
     (refusal && (originalDrain?.state !== 'ready' || !originalDrain.value?.refusalDrained)) ||
     (input.sandboxId !== undefined && input.sandboxId !== sandboxId) ||
     nonClosedSandboxAttempts(
@@ -4377,7 +4382,7 @@ export function reserveCoreIdleCleanupInDb(
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 
   const expectedKind =
-    operation === 'bridge.close'
+    operation === 'bridge.close' || mountedWithdrawal
       ? 'inspect-cleanup'
       : operation === 'sandbox.delete'
         ? 'release'
@@ -4385,7 +4390,10 @@ export function reserveCoreIdleCleanupInDb(
   if (
     intent.execution.ref.owner.kind !== 'server' ||
     intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
-    (!cleanup && operation !== 'workspace.collect' && operation !== 'file.export') ||
+    (!cleanup &&
+      !mountedWithdrawal &&
+      operation !== 'workspace.collect' &&
+      operation !== 'file.export') ||
     intent.control.kind !== expectedKind ||
     intent.execution.ref.executionId !== `idle-cleanup:${requestId}` ||
     intent.execution.workId !== requestId ||
@@ -4433,7 +4441,7 @@ export function reserveCoreIdleCleanupInDb(
   if (claim) {
     const incoming = requireSchedulerExecutionAttempt(db, claim.attemptId);
     if (
-      !cleanup ||
+      (!cleanup && !mountedWithdrawal) ||
       input.predecessor !== undefined ||
       incoming.attemptId === attempt.attemptId ||
       incoming.backendId !== input.backendId ||
@@ -5858,15 +5866,37 @@ function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecor
   };
 }
 
+/** Selects the releasing member's original claim from the creator's retained roster. */
+export function readOriginalWorkerRetirementMemberClaim(
+  db: NativeDb,
+  session: WorkerBackendSessionRecord
+) {
+  const creator = readNanoHostCreatorForSession(db, session);
+  const roster = creator && readRetirementMembers(db, creator);
+  const member = roster?.rows.filter(
+    (row) => row.agent_session_id === session.agentSessionId && row.thread_id === session.threadId
+  );
+  if (member?.length !== 1) return null;
+  const original = member[0]!;
+  return {
+    participantId: original.participant_id,
+    originalLaunchRef: original.original_launch_ref,
+    sandboxIncarnation: original.sandbox_incarnation,
+    dbGeneration: original.db_generation,
+  };
+}
+
 /** Rereads the physical creator's pin and frozen membership before retaining the exact Stop. */
 export function readOriginalWorkerRetirementPin(
   db: NativeDb,
   session: WorkerBackendSessionRecord,
   writer: NonNullable<NanoHostRetirementProof['stop']['writerObservation']>
 ) {
-  const placement = session.originalPlacement;
+  const creator = readNanoHostCreatorForSession(db, session);
+  const placement = creator?.originalPlacement;
   const volume = getWorkerStorageBinding(db, { storageRef: writer.storageRef });
   if (
+    !creator ||
     placement?.attachment.kind !== 'attached' ||
     placement.attachment.storageRef !== writer.storageRef ||
     placement.attachment.attachmentGeneration !== writer.attachmentGeneration ||
@@ -5880,8 +5910,16 @@ export function readOriginalWorkerRetirementPin(
     !['attached', 'unknown'].includes(volume.state)
   )
     return null;
-  const roster = readRetirementMembers(db, session);
-  if (!roster || !roster.rows.some((row) => row.work_slot_ref === volume.currentWorkSlotRef))
+  const roster = readRetirementMembers(db, creator);
+  if (
+    !roster ||
+    !roster.rows.some(
+      (row) =>
+        row.work_slot_ref === volume.currentWorkSlotRef &&
+        row.agent_session_id === session.agentSessionId &&
+        row.thread_id === session.threadId
+    )
+  )
     return null;
   return {
     placementDigest: commandInputHash(placement),
@@ -5907,7 +5945,14 @@ export function readWorkerRetirementCoverRequest(
         const original = readOriginalNanoHostRetirementProof(workspace, attempt);
         if (original?.state !== 'completed' || original.proof.fenceRef !== attempt.fenceRef)
           return null;
-        const census = readOriginalNanoHostEffectCensus(workspace, attempt);
+        const member = native && getWorkerBackendSession({ sqlite: native }, attempt.attemptId);
+        const creator =
+          member && native && readNanoHostCreatorForSession({ sqlite: native }, member);
+        const census = readOriginalNanoHostEffectCensus(
+          workspace,
+          attempt,
+          creator ? requireSchedulerExecutionAttempt(coreDb, creator.attemptId) : attempt
+        );
         if (
           !census ||
           census.create.requestId !== original.proof.createRequestId ||
@@ -6011,7 +6056,11 @@ function coordinate(request: WorkerRetirementCoverRequest) {
 }
 
 /** Reads the original cover before inspecting any mutable generation or runtime row. */
-function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCoverRequest) {
+function readWorkerRetirementCoverage(
+  db: NativeDb,
+  request: WorkerRetirementCoverRequest,
+  agentSessionId?: string
+) {
   const { retirementKey, physicalKey } = coordinate(request);
   const rows = db.sqlite
     .prepare(`SELECT member_key AS memberKey, physical_key AS physicalKey,
@@ -6058,6 +6107,7 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
         JSON.parse(member.recordJson) as {
           participant_id: string;
           work_slot_ref: string;
+          agent_session_id?: string;
           disposition?: string;
         }
     );
@@ -6070,7 +6120,14 @@ function readWorkerRetirementCoverage(db: NativeDb, request: WorkerRetirementCov
       (membership && participant.disposition !== 'disposed')
     )
       throw new ControlProductPreconditionError();
-    if (id === claim.participantId) workSlotRef = participant.work_slot_ref;
+    if (
+      membership && agentSessionId
+        ? participant.agent_session_id === agentSessionId
+        : id === claim.participantId
+    ) {
+      if (workSlotRef !== undefined) throw new ControlProductPreconditionError();
+      workSlotRef = participant.work_slot_ref;
+    }
   }
   if (!workSlotRef) throw new ControlProductPreconditionError();
   return { retirementRef: request.retirementRef, disposition, releaseRevision, workSlotRef };
@@ -6109,7 +6166,7 @@ export function readOriginalWorkerRetirementCover(
     memberDigests: _members,
     ...request
   } = stored;
-  const cover = readWorkerRetirementCoverage(db, request);
+  const cover = readWorkerRetirementCoverage(db, request, attempt.agentSessionId ?? undefined);
   if (!cover) return null;
   const acknowledgement = NanoHostWorkerRetirementCoveredSchema.parse({
     kind: 'worker-retirement-covered',
@@ -6159,7 +6216,8 @@ function applyWorkerRetirementCoverage(
     authority.verifyRelease(previous ? 'replay' : 'first');
     if (previous) return { kind: 'already-covered' as const, ...previous };
     const { proof } = request;
-    const original = getWorkerBackendSession(db, proof.attemptId);
+    const member = getWorkerBackendSession(db, proof.attemptId);
+    const original = member && readNanoHostCreatorForSession(db, member);
     const placement = original?.originalPlacement;
     const storage = getWorkerStorageBinding(db, { storageRef: writer.storageRef });
     if (
@@ -6316,16 +6374,16 @@ function sealStoppedSandboxIngress(
 ): void {
   const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
   const anchor = getWorkerBackendSession(owner, input.attemptId);
-  const placement = readNanoHostOriginalPlacement(
-    owner,
-    `worker_backend_sessions:${input.attemptId}`
-  );
+  const creator = anchor && readNanoHostCreatorForSession(owner, anchor);
+  const placement =
+    creator && readNanoHostOriginalPlacement(owner, `worker_backend_sessions:${creator.attemptId}`);
   const stop = input.stop;
   if (
     attempt.phase !== 'closing' ||
     !attempt.backendId ||
     attempt.fenceRef !== input.fenceRef ||
     !anchor ||
+    !creator ||
     !placement ||
     placement.attachment.kind !== 'attached' ||
     stop.state !== 'deleted' ||
@@ -6357,8 +6415,14 @@ function sealStoppedSandboxIngress(
     try {
       return workspace.sqlite
         .transaction(() => {
-          const pin = readCreateOrReservationOccurrence(workspace, generation, attempt, placement);
-          const occurrence = readCreateOccurrence(workspace, attempt);
+          const creatorAttempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
+          const pin = readCreateOrReservationOccurrence(
+            workspace,
+            generation,
+            creatorAttempt,
+            placement
+          );
+          const occurrence = readCreateOccurrence(workspace, creatorAttempt);
           return {
             create: pin.create?.requestId === occurrence?.requestId ? occurrence : null,
             retained: input.retainedReleaseProof
@@ -6385,7 +6449,7 @@ function sealStoppedSandboxIngress(
     (!recorded ||
       recorded.fenceRef !== input.fenceRef ||
       recorded.createRequestId !== create?.requestId ||
-      recorded.placementDigest !== commandInputHash(anchor.originalPlacement) ||
+      recorded.placementDigest !== commandInputHash(creator.originalPlacement) ||
       recorded.claim.sandboxIncarnation !== placement.incarnationId ||
       recorded.claim.dbGeneration !== generation ||
       recorded.observer.targetId !== placement.targetId ||
@@ -6479,12 +6543,16 @@ function sealStoppedSandboxIngress(
     ).some((peer) => peer.attemptId !== attempt.attemptId)
   )
     throw new ControlProductPreconditionError();
-  const frozen = recorded?.membership ? readRetirementMembers(owner, anchor) : null;
+  const frozen =
+    recorded?.membership || creator.attemptId !== anchor.attemptId
+      ? readRetirementMembers(owner, creator)
+      : null;
   if (
-    recorded?.membership &&
-    (!frozen ||
-      !isDeepStrictEqual(frozen.membership, recorded.membership) ||
-      !isDeepStrictEqual(frozen.claim, recorded.claim))
+    (creator.attemptId !== anchor.attemptId && !frozen) ||
+    (recorded?.membership &&
+      (!frozen ||
+        !isDeepStrictEqual(frozen.membership, recorded.membership) ||
+        !isDeepStrictEqual(frozen.claim, recorded.claim)))
   )
     throw new ControlProductPreconditionError();
   if (
@@ -6496,11 +6564,11 @@ function sealStoppedSandboxIngress(
     incarnationId: placement.incarnationId,
     workspaceId: attempt.workspaceId,
     dbGeneration: placement.dbGeneration,
-    creatorAttemptId: attempt.attemptId,
-    agentSessionId: anchor.agentSessionId,
-    threadId: attempt.threadId,
-    turnId: attempt.turnId,
-    placementRef: `worker_backend_sessions:${attempt.attemptId}`,
+    creatorAttemptId: creator.attemptId,
+    agentSessionId: creator.agentSessionId,
+    threadId: creator.threadId,
+    turnId: creator.turnId,
+    placementRef: `worker_backend_sessions:${creator.attemptId}`,
     storageRef,
     generation: attachmentGeneration,
     workSlotRef: binding.currentWorkSlotRef,
@@ -6513,16 +6581,14 @@ function sealStoppedSandboxIngress(
         }
       : {}),
   });
-  if (input.noSendInspection && recorded)
-    expireNanoHostSealedInspectionSlot(
-      owner,
-      recorded.claim,
-      input.noSendInspection,
-      input.timestamp
-    );
+  if (input.noSendInspection && recorded) {
+    const member = readOriginalWorkerRetirementMemberClaim(owner, anchor);
+    if (!member) throw new ControlProductPreconditionError();
+    expireNanoHostSealedInspectionSlot(owner, member, input.noSendInspection, input.timestamp);
+  }
 }
 
-/** Disposes the original idle incarnation's claims only after its exact Core Delete consumption. */
+/** Disposes the original idle incarnation's claims after exact Delete consumption or fenced writer absence. */
 function disposeIdleRetirementMembers(
   core: CoreDb,
   owner: NativeDb,
@@ -6538,13 +6604,13 @@ function disposeIdleRetirementMembers(
     attempt.agentSessionId !== anchor.agentSessionId ||
     attempt.workspaceId !== anchor.workspaceId ||
     attempt.threadId !== anchor.threadId ||
-    attempt.turnId !== anchor.turnId ||
-    !readConsumedIdleDelete(core, anchor)
+    attempt.turnId !== anchor.turnId
   )
     throw new ControlProductPreconditionError();
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   const placement = readNanoHostOriginalPlacementForSandbox(owner, {
     workspaceId: anchor.workspaceId,
+    sandboxBindingRef: anchor.sandboxBindingRef,
     runtimeTargetId: anchor.runtimeTargetId,
     originPhysicalEpoch: anchor.originPhysicalEpoch,
     incarnationId,
@@ -6565,9 +6631,58 @@ function disposeIdleRetirementMembers(
     storage.workspaceId !== placement.workspaceId ||
     storage.runtimeTargetId !== placement.targetId ||
     storage.deploymentId !== placement.deploymentId ||
-    target?.physicalEpoch !== placement.originalEpoch ||
-    target?.identityId !== placement.hostId ||
+    !target ||
+    target.identityId !== placement.hostId ||
+    target.deploymentId !== placement.deploymentId ||
     readWorkspaceLifecycle(core.sqlite, anchor.workspaceId)?.generation !== placement.dbGeneration
+  )
+    throw new ControlProductPreconditionError();
+  const observed = input.priorEpoch;
+  if (observed) {
+    const { stop, observingGeneration } = observed;
+    const fence = readAppliedNanoHostPhysicalEpochFence(
+      core,
+      {
+        deploymentId: placement.deploymentId,
+        runtimeTargetId: placement.targetId,
+        physicalEpoch: placement.originalEpoch,
+        minimumGeneration: 1,
+      },
+      null,
+      owner.sqlite
+    );
+    const sandboxId = nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId);
+    const requestId = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+      attemptId: creator.attemptId,
+      sandboxId,
+    }).requestId;
+    if (
+      creator.attemptId !== anchor.attemptId ||
+      !fence ||
+      fence.coveredGeneration >= observingGeneration ||
+      !target.ready ||
+      !target.freshEmpty ||
+      !target.predecessorFenced ||
+      target.connectionGeneration !== observingGeneration ||
+      target.physicalEpoch === placement.originalEpoch ||
+      stop.state !== 'deleted' ||
+      stop.proofKind !== 'epoch-fenced' ||
+      stop.requestId !== requestId ||
+      stop.sandboxId !== sandboxId ||
+      stop.incarnationId !== placement.incarnationId ||
+      stop.originPhysicalEpoch !== placement.originalEpoch ||
+      stop.observingPhysicalEpoch !== target.physicalEpoch ||
+      !isDeepStrictEqual(stop.writerObservation, {
+        state: 'detached',
+        storageRef: storage.storageRef,
+        attachmentGeneration: storage.attachmentGeneration,
+        scopeDigest: storage.scopeDigest,
+      })
+    )
+      throw new ControlProductPreconditionError();
+  } else if (
+    target.physicalEpoch !== placement.originalEpoch ||
+    !readConsumedIdleDelete(core, anchor)
   )
     throw new ControlProductPreconditionError();
   const roster = readRetirementMembers(owner, creator);

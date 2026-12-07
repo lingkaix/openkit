@@ -12913,7 +12913,7 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it('findDurableSandboxBinding keeps exact projection, uniqueness, worker binding, and AgentSession lineage', async () => {
+  it('findDurableSandboxBinding keeps the retained incarnation when the AgentSession or package points elsewhere', async () => {
     const coreDb = await createFactoryCoreDb();
     try {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -12998,15 +12998,13 @@ describe('createConfiguredTurnExecutor', () => {
         ...nonProjectingIdentity,
         backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_none'),
       })?.sandboxBindingRef).toBe('sandbox-binding-lookup-a');
-      expect(() =>
-        backend.findDurableSandboxBinding({
-          ...nonProjectingIdentity,
-          agentSessionId: ambiguousAgent,
-          backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_ambiguous'),
-          packageSnapshotId: 'aepsnap_lookup_ambiguous',
-          stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
-        })
-      ).toThrow('NanoHost cleanup lineage matches more than one durable Sandbox.');
+      expect(backend.findDurableSandboxBinding({
+        ...nonProjectingIdentity,
+        agentSessionId: ambiguousAgent,
+        backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_ambiguous'),
+        packageSnapshotId: 'aepsnap_lookup_ambiguous',
+        stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
+      })?.sandboxBindingRef).toBe('sandbox-binding-lookup-a');
 
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
@@ -13019,7 +13017,7 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: 'sandbox-binding-lookup-worker',
         sandboxCompatibilityKey: 'b'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-worker',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-worker',
+        sandboxRuntimeId: testEntityId('sbxi', 'lookup_worker'),
         runtimeTargetId: 'target_lookup',
         timestamp: '2026-08-21T00:00:00.000Z',
       });
@@ -13032,9 +13030,9 @@ describe('createConfiguredTurnExecutor', () => {
              staging_directory_ref, workspace_handoff_state, state, created_at, updated_at
            ) VALUES (
              '${testEntityId('attempt', 'lease_lookup_worker')}', 'ws_00000000-0000-7372-b5d3-9ed01d53b7fc', 'th_00000000-0000-75af-a582-f592a850d0e6',
-             'tu_00000000-0000-7963-abd2-3651e8c769fa', 'as_00000000-0000-7076-8b53-ad40211a7a2a', 'aepsnap_lookup_worker', 'openshell',
+             'tu_00000000-0000-7963-abd2-3651e8c769fa', '${testEntityId('as', 'as_lookup_worker')}', 'aepsnap_lookup_worker', 'openshell',
              'deployment_lookup', '${nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_worker'), 'aepsnap_lookup_worker')}', 'target_lookup',
-             '${TEST_NANOHOST_PHYSICAL_EPOCH}', '{}',
+             '${TEST_NANOHOST_PHYSICAL_EPOCH}', '{"imageRef":"registry.example/worker"}',
              'sandbox-binding-lookup-worker',
              'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
              'pending', 'cleanup-pending', ?, ?
@@ -13044,13 +13042,17 @@ describe('createConfiguredTurnExecutor', () => {
       const workerIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
         agentSessionId: testEntityId('as', 'as_lookup_worker'),
-        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_worker'),
+        backendSessionId: nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_worker'), 'aepsnap_lookup_worker'),
         packageSnapshotId: 'aepsnap_lookup_worker',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
       };
       expect(backend.findDurableSandboxBinding(workerIdentity)?.sandboxBindingRef).toBe(
         'sandbox-binding-lookup-worker'
       );
+      expect(() => backend.findDurableSandboxBinding({
+        ...workerIdentity,
+        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_worker'),
+      })).toThrow('NanoHost cleanup lineage does not match the requested runtime owner.');
 
       await createNanoHostHarnessRuntime(coreDb, {
         adapterId: 'codex',
@@ -13063,7 +13065,7 @@ describe('createConfiguredTurnExecutor', () => {
         sandboxBindingRef: 'sandbox-binding-lookup-agent',
         sandboxCompatibilityKey: '9'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-sandbox-binding-lookup-agent',
-        sandboxRuntimeId: 'sandbox-runtime-lookup-agent',
+        sandboxRuntimeId: testEntityId('sbxi', 'lookup_agent'),
         runtimeTargetId: 'target_lookup',
         timestamp: '2026-08-21T00:00:00.000Z',
       });
@@ -13080,13 +13082,17 @@ describe('createConfiguredTurnExecutor', () => {
       const agentIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
         agentSessionId: testEntityId('as', 'as_lookup_agent'),
-        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_agent'),
+        backendSessionId: nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_agent'), 'aepsnap_lookup_agent'),
         packageSnapshotId: 'aepsnap_lookup_agent',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_agent',
       };
       expect(backend.findDurableSandboxBinding(agentIdentity)?.sandboxBindingRef).toBe(
         'sandbox-binding-lookup-agent'
       );
+      expect(backend.findDurableSandboxBinding({
+        ...agentIdentity,
+        backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_agent'),
+      })).toBeNull();
       expect(() =>
         backend.findDurableSandboxBinding({
           ...agentIdentity,

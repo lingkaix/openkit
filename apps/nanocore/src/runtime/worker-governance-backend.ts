@@ -1306,11 +1306,13 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    *
    * @param materialization Materialization record to launch.
    * @param workspaceDb Operation-scoped admitted Workspace owner for original credential evidence.
+   * @param deliverRuntimeFiles Optional Vault delivery to await after binding preparation and before opening a child.
    * @returns Completion of existing supply and Workspace preparation.
    */
   prepareLaunch(
     materialization: WorkerGovernanceMaterializationRecord,
-    workspaceDb: WorkspaceDb
+    workspaceDb: WorkspaceDb,
+    deliverRuntimeFiles?: () => Promise<void>
   ): Promise<void>;
 
   /**

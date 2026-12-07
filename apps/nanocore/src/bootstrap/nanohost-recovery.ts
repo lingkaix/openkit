@@ -67,6 +67,7 @@ import {
   type NanoHostFinalCloseDecision,
   readNanoHostFinalCloseDecision,
   readOriginalWorkerRetirementCoverOnRoot,
+  readOriginalWorkerRetirementMemberClaim,
   readOriginalWorkerRetirementPin,
   readWorkerRetirementCoverRequest,
   verifyNanoHostCleanupSubmitPlacement,
@@ -811,7 +812,7 @@ export function bindBootNanoHostAttemptRecovery(
         observed: NanoHostClaimedCleanupResult,
         requestId: string,
         pinnedFence: string | null,
-        releaseProof?: Pick<NanoHostRetirementProof, 'createRequestId' | 'claim'>
+        releaseProof?: Pick<NanoHostRetirementProof, 'createRequestId'>
       ) => {
         const current = readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
         if (
@@ -840,7 +841,16 @@ export function bindBootNanoHostAttemptRecovery(
           throw new ControlProductPreconditionError();
         const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, session.workspaceId);
         try {
-          const census = readOriginalNanoHostEffectCensus(workspace, current.attempt);
+          const creator = owner.readWorkerCompletion((sqlite) =>
+            readCreateReceiptSubject(coreDb, current.attempt, (read) => read(sqlite), target, true)
+          );
+          if (creator.state !== 'ready' || !creator.value)
+            throw new ControlProductPreconditionError();
+          const census = readOriginalNanoHostEffectCensus(
+            workspace,
+            current.attempt,
+            requireSchedulerExecutionAttempt(coreDb, creator.value.anchor.attemptId)
+          );
           const writer = observed.proof.writerObservation;
           if (
             !census ||
@@ -864,9 +874,11 @@ export function bindBootNanoHostAttemptRecovery(
         await owner.harnessLifecycle(seal);
         if (releaseProof) {
           const readSlot = () =>
-            owner.readWorkerCompletion((sqlite) =>
-              readNanoHostSealedInspectionSlot({ sqlite }, releaseProof.claim)
-            );
+            owner.readWorkerCompletion((sqlite) => {
+              const native = { sqlite };
+              const member = readOriginalWorkerRetirementMemberClaim(native, session);
+              return member && readNanoHostSealedInspectionSlot(native, member);
+            });
           const slot = readSlot();
           if (slot.state !== 'ready') return hold;
           if (slot.value) {
@@ -987,7 +999,7 @@ export function bindBootNanoHostAttemptRecovery(
               scopeDigest: binding.scopeDigest,
               attachmentGeneration: binding.attachmentGeneration,
             };
-            const pin = readOriginalWorkerRetirementPin({ sqlite }, original.anchor, writer);
+            const pin = readOriginalWorkerRetirementPin({ sqlite }, session, writer);
             if (!pin) return null;
             return {
               predecessor,

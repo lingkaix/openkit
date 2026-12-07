@@ -1204,21 +1204,27 @@ export function readNanoHostOriginalPlacement(owner: WorkerBackendSessionDb, pla
 export function readNanoHostOriginalPlacementForSandbox(
   owner: WorkerBackendSessionDb,
   input: {
-    workspaceId: string;
     runtimeTargetId: string;
     originPhysicalEpoch: string;
     incarnationId: string;
-  }
+  } & (
+    | { workspaceId: string; sandboxBindingRef?: string }
+    | { sandboxBindingRef: string; workspaceId?: string }
+  )
 ): ReturnType<typeof readNanoHostOriginalPlacement> {
   if (!isEntityId('sbxi', input.incarnationId))
     throw new BackendSessionRefusal('Original Sandbox incarnation is invalid.');
   const prefix = `${input.incarnationId}-`;
   const rows = owner.sqlite
     .prepare(`SELECT attempt_id FROM worker_backend_sessions
-    WHERE workspace_id = ? AND runtime_target_id = ? AND origin_physical_epoch = ?
+    WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR sandbox_binding_ref = ?)
+      AND runtime_target_id = ? AND origin_physical_epoch = ?
       AND substr(backend_session_id, 1, ?) = ? AND original_placement_json IS NOT NULL LIMIT 2`)
     .all(
-      input.workspaceId,
+      input.workspaceId ?? null,
+      input.workspaceId ?? null,
+      input.sandboxBindingRef ?? null,
+      input.sandboxBindingRef ?? null,
       input.runtimeTargetId,
       input.originPhysicalEpoch,
       prefix.length,
@@ -1228,6 +1234,22 @@ export function readNanoHostOriginalPlacementForSandbox(
   return rows[0]
     ? readNanoHostOriginalPlacement(owner, `worker_backend_sessions:${rows[0].attempt_id}`)
     : null;
+}
+
+/** Resolves this member's exact physical creator without using its current runtime binding. */
+export function readNanoHostCreatorForSession(
+  owner: WorkerBackendSessionDb,
+  session: WorkerBackendSessionRecord
+): WorkerBackendSessionRecord | null {
+  const placement = readNanoHostOriginalPlacementForSandbox(owner, {
+    workspaceId: session.workspaceId,
+    sandboxBindingRef: session.sandboxBindingRef,
+    runtimeTargetId: session.runtimeTargetId,
+    originPhysicalEpoch: session.originPhysicalEpoch,
+    incarnationId: nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId),
+  });
+  if (!placement || placement.deploymentId !== session.deploymentId) return null;
+  return getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
 }
 
 /** Removes the input discriminator before persisting the exact lineage payload. */
