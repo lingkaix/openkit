@@ -22,7 +22,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 | oracle | The source of the expected value that a check compares against. |
 | regression | A check that fails before a fix and passes after it. |
 | Safety Kernel | The eight strict concerns in S-1. |
-| primary, level, brief | Defined in P-1, P-5, and P-9. |
+| primary, level, brief | Defined in P-5 and P-9. |
 | work state | The coordinator's tracked list of units and findings, each with owner, level, and due date (`docs/roles/coordinator.md`). |
 
 ## R. Reading and loading
@@ -40,7 +40,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 |---|---|---|---|
 | H-1 | Authority flows down: the two handles, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to a handle as P-25 defines. | to-build:rule-lint (trace) | FLOW, WCW |
 | H-2 | Do not modify `docs/product-vision.md` or `docs/engineering-doctrine.md` unless the engineer explicitly requests a change to that document. A general design, architecture, implementation, or alignment request does not authorize it. Agents only propose edits to the two handles. | judgment | WCW |
-| H-5 | If two owners of the same concern conflict, or governing intent is ambiguous, do not choose a side. Stop the dependent work and ask the engineer (P-14 `Ask Human`). | judgment | WCW, RT-3 |
+| H-5 | If two owners of the same concern conflict, or governing intent is ambiguous, do not choose a side. Stop the dependent work and ask the engineer. | judgment | WCW, RT-3 |
 | H-6 | Before you change architecture, design, feature behavior, a public contract, or a durable lifecycle, find its accepted owner (H-1). Implementing or restoring what an owner already decided needs no new decision. An engineer delegation of implementation choices authorizes work inside its stated boundary. A new governing decision needs an accepted owner before production code, test infrastructure, or a public contract changes; investigation and independent work continue meanwhile. | to-build:decision-link (partial) | WCW, D-P6 |
 | H-8 | Ask the engineer when P-5 or P-6 makes a question L2, for an important residual risk or an unresolved consequential disagreement, or when no credible route remains after a useful probe. State the choice and your recommendation. When local compliance no longer serves the goal, say so at once; do not wait for the primary to notice. Pause only the dependent work. Do not prolong empty work to avoid asking. A completion report never passes a gate that the engineer reserves. | judgment | WCW, RT-3, D-P16 |
 
@@ -181,8 +181,8 @@ Output follows input. The primary chooses the task type first. The type sets wha
 | P-7a | **derive** (new design, redesign, model) | goal, user need, and the relevant Stories (a pending Story is a plan) -> anchors and premises -> failure facts -> constraints. The worker writes its design before it reads code. A design that anchors on current mechanisms is returned as `Reframe`. | code, current cards, prior designs (given at the compare step) |
 | P-7b | **compare-plan** (map a derived design onto the codebase) | the derived design -> code and current docs -> gap list -> cut plan with units | nothing |
 | P-7c | **build** | contract (anchors, structured truth, acceptance checks) -> paths in scope -> box and done line | unrelated history and discussion |
-| P-7d | **repair** (fix after a failed check or REJECT) | the complete failure list under P-10 (each failure's check or case, safe diagnostic, and authorized run reference) -> the contract -> the diff. Second failure on one premise: the next unit tests the premise, not the fix (P-14). | earlier fix narratives |
-| P-7e | **review** | intent and anchors -> acceptance checks -> the artifact. A finding is proven by a run or a cited line. Reject only for correctness, safety, data loss, a contract or Core anchor violation, an out-of-scope write, or a derive output anchored on current code. Speculative guards and style go to proposals (P-19). | the producer's reasoning and ledger (read after the verdict) |
+| P-7d | **repair** (fix after a failed check or REJECT) | the complete failure list under P-10 (each failure's check or case, safe diagnostic, and authorized run reference) -> the contract -> the diff. Second failure on one premise: the next unit tests the premise, not the fix. | earlier fix narratives |
+| P-7e | **review** | intent and anchors -> acceptance checks -> the artifact. A finding is proven by a run or a cited line. Reject only for correctness, safety, data loss, a contract or Core anchor violation, an out-of-scope write, or a derive output anchored on current code. Speculative guards and style go to proposals. | the producer's reasoning and ledger (read after the verdict) |
 | P-7f | **survey** (inventory, census, facts) | the question -> the sources -> the output schema. Facts only, no proposals unless asked. | design opinions |
 
 | ID | Rule | Enforced-by | Traces to |

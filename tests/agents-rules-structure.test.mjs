@@ -127,14 +127,10 @@ test('rule IDs are unique across the rule files', () => {
 
 test('every cited rule ID exists', () => {
   const defined = definedIds();
-  // Surviving rows in the adopted root still name these removed rows. The root file is not rewritten.
-  const adoptedRootMentions = new Set(['P-1', 'P-14', 'P-19']);
   const missing = [];
   for (const { path, text } of ruleFiles) {
     for (const match of text.matchAll(CITED_ID)) {
-      if (defined.has(match[0])) continue;
-      if (path === 'AGENTS.md' && adoptedRootMentions.has(match[0])) continue;
-      missing.push(`${path}: ${match[0]}`);
+      if (!defined.has(match[0])) missing.push(`${path}: ${match[0]}`);
     }
   }
   assert.deepEqual([...new Set(missing)], []);
