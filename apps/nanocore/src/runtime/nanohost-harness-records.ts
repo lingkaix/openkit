@@ -39,6 +39,7 @@ import {
   AgentSessionRecordSchema,
   AgentSessionRetainedStorageSchema,
 } from '../storage/workspace-file-records.js';
+import { findNamedAgentEnvironmentPackageSnapshotAtDataRoot } from './aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
   isSandboxReleaseRefusalFenced,
@@ -1567,29 +1568,43 @@ function claimRc2SandboxParticipant(
 
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
   const principalId = responsibleUserIdForActor(admission.triggerActor);
-  // The retained attachment still names A; the sequential member uses its own admitted slot.
-  let workSlotRef = storage.currentWorkSlotRef;
-  if (storage.currentThreadId !== attempt.threadId) {
-    if (!principalId) throw new Error('Participant claim requires a responsible user.');
-    const choice = admission.workerStorageChoice;
-    workSlotRef = resolveWorkerStorageWorkSlotRef(storage, {
-      threadId: attempt.threadId,
-      responsibleUserId: principalId,
-      ...(choice?.kind === 'selected' && choice.reuseWorkSlotRef
-        ? { reuseWorkSlotRef: choice.reuseWorkSlotRef }
-        : {}),
-    });
-    if (
-      !storage.contributors.some(
-        (contributor) =>
-          contributor.threadId === attempt.threadId &&
-          contributor.responsibleUserId === principalId &&
-          contributor.attachmentGeneration === storage.attachmentGeneration &&
-          contributor.workSlotRef === workSlotRef
-      )
+  if (!principalId) throw new Error('Participant claim requires a responsible user.');
+  const choice = admission.workerStorageChoice;
+  // The attachment names the creator even when a later member shares its Thread.
+  const workSlotRef =
+    placement.originalCreatorAttemptId === attempt.attemptId
+      ? storage.currentWorkSlotRef
+      : resolveWorkerStorageWorkSlotRef(storage, {
+          threadId: attempt.threadId,
+          responsibleUserId: principalId,
+          ...(choice?.kind === 'selected' && choice.reuseWorkSlotRef
+            ? { reuseWorkSlotRef: choice.reuseWorkSlotRef }
+            : {}),
+        });
+  const pkg = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
+    coreDb.dataRoot,
+    attempt.workspaceId,
+    attempt.agentSessionId,
+    claim.packageSnapshotId
+  )?.snapshot;
+  const openkit = pkg?.extensions.openkit as
+    | { workerStorage?: { workSlotRef?: string } }
+    | undefined;
+  if (
+    openkit?.workerStorage?.workSlotRef !== workSlotRef ||
+    pkg?.scope.threadId !== attempt.threadId ||
+    pkg.scope.turnId !== attempt.turnId ||
+    pkg.agent.agentId !== claim.agentId ||
+    !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
+    !storage.contributors.some(
+      (contributor) =>
+        contributor.threadId === attempt.threadId &&
+        contributor.responsibleUserId === principalId &&
+        contributor.attachmentGeneration === storage.attachmentGeneration &&
+        contributor.workSlotRef === workSlotRef
     )
-      throw new Error('Participant claim has no admitted work slot.');
-  }
+  )
+    throw new Error('Participant claim has no matching admitted package work slot.');
   const participantId = allocateEntityId('sp');
   // Locator only. No process group or guest-supplied PID is accepted as an observation.
   const locator = `pg-${sha256CanonicalJson([placement.originalEpoch, incarnationId, participantId])}`;

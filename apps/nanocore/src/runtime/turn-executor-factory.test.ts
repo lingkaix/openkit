@@ -122,6 +122,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostRecoveryRelease,
   inspectCoreNanoHostTerminalRelease,
+  readOriginalWorkerRetirementPin,
 } from '../storage/core-journal-native.js';
 import {
   openAdmittedWorkspaceReadDb,
@@ -212,7 +213,10 @@ import {
   recordTestWorkspaceMember,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
-import { readSandboxRuntimeDrainState } from '../test-support/u2-participant-observations.js';
+import {
+  readSandboxParticipantObservation,
+  readSandboxRuntimeDrainState,
+} from '../test-support/u2-participant-observations.js';
 import { type VaultBackend, VaultBackendError } from '../vault/vault-backend.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import {
@@ -28916,6 +28920,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'replacement-current-release-feasibility',
     'replacement-warm',
     'replacement-warm-cross-user',
+    'replacement-warm-member-slot',
     'replacement-unknown-delete-admission',
     'replacement-grant-revoked-after-pending',
     'replacement-cross-account-refused-before-material',
@@ -28948,7 +28953,10 @@ describe('inert initial private Login exchange through the concrete backend sess
       const sameFamilyRefresh = ending.startsWith('same-family-refresh');
       const replacementEffect = ending.startsWith('replacement-');
       const crossUserReplacement = ending === 'replacement-warm-cross-user';
-      const warmReplacement = ending === 'replacement-warm' || crossUserReplacement;
+      const memberSlotReplacement = ending === 'replacement-warm-member-slot';
+      const warmReplacement = ending === 'replacement-warm' || crossUserReplacement || memberSlotReplacement;
+      const donorUserId = memberSlotReplacement ? testEntityId('usr', randomUUID()) : ownerUserId;
+      if (memberSlotReplacement) recordTestWorkspaceMember(coreDb, DEMO_WORKSPACE_ID, donorUserId);
       const successorUserId = crossUserReplacement ? testEntityId('usr', randomUUID()) : ownerUserId;
       if (crossUserReplacement)
         recordTestWorkspaceMember(coreDb, DEMO_WORKSPACE_ID, successorUserId);
@@ -29927,6 +29935,86 @@ describe('inert initial private Login exchange through the concrete backend sess
           return;
         }
         const thread = await store.createThread(DEMO_WORKSPACE_ID, 'Pending native Login startup');
+        let donorRuntimeConfig: ReturnType<typeof manager.current> | undefined;
+        const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
+        native = await createNativeTaskAdmissionFixture(coreDb, store, {
+          readRuntimeConfig: () => donorRuntimeConfig ?? (preferenceManager ?? manager).current(),
+          vaultBackend: () => vault.backend(),
+          policyInterception: () => interception,
+          stockCreateTransport: stockTransport(dispatch),
+          requireTerminalSessionClose: () => collectedDeparture,
+        });
+        expect(native.sessionDispatch.bindHarnessLogin).toBe(dispatch.bindHarnessLogin);
+        expect(dispatch.supportsHarnessLogin?.()).toBe(false);
+        const backend = native.executor.executionBackend;
+        if (
+          !backend ||
+          !('validatePackage' in backend) ||
+          typeof backend.validatePackage !== 'function'
+        )
+          throw new Error('Actual backend package validation is unavailable.');
+        const donorPhysical = memberSlotReplacement ? await readyStock(dispatch) : undefined;
+        let donorPlacement: { storageRef: string; workSlotRef: string; incarnationId: unknown; creates: number } | undefined;
+        if (memberSlotReplacement) {
+          const configureDonor = (imageRef?: string) => {
+            const donorSetup = createTestAgentSetup({
+              agentId: 'agent_codex_donor', requiredCapabilities: ['trusted-worker-inference-relay'],
+              ...(imageRef ? { imageRef } : {}),
+            });
+            admitFactoryNativeEnvironment(coreDb, donorSetup.manifest);
+            donorRuntimeConfig = createInMemoryRuntimeConfigSnapshot({
+              ...(preferenceManager ?? manager).current(),
+              agentManifests: [donorSetup.manifest],
+              gatewayConfig: createTestGatewayConfig(),
+              providerRegistry: new ProviderRegistry([{
+                id: 'agent-openrouter', kind: 'local', displayName: 'Slot donor', models: ['openai/gpt-5.2'],
+              }]),
+            });
+            return donorSetup.manifest.id;
+          };
+          // A separate physical envelope makes the donor's first writer detach before A selects X.
+          let donorAgentId = configureDonor(`sha256:${'8'.repeat(64)}`);
+          const donorActor = { kind: 'user' as const, id: donorUserId };
+          const runDonor = async (threadId: string, choice?: SchedulerWorkerStorageChoice) => {
+            const entry = await createTestQueueEntry(coreDb, {
+              backendId: 'nanohost', queueEntryId: `queue:donor:${threadId}`, requestId: randomUUID(),
+              requestedAgentId: donorAgentId, workspaceId: DEMO_WORKSPACE_ID,
+              threadId, turnId: deriveEntityId('tu', ['donor', threadId]),
+              text: 'Establish donor storage before Login admission.', triggerActor: donorActor,
+              ...(choice ? { workerStorageChoice: choice } : {}),
+            });
+            await publishFactoryAdmission(store, entry);
+            void native!.executionFor(entry.turnId).execution.catch(() => undefined);
+            const donorSession = testEntityId('as', `donor:${threadId}`);
+            const run = await native!.admitTurn(entry, {
+              attemptId: testEntityId('attempt', `donor:${threadId}`), agentSessionId: donorSession,
+              candidateAgentSessionId: donorSession,
+            });
+            try {
+              await run.complete();
+              const retained = store.getAgentSession(donorSession).retainedStorage;
+              if (!retained) throw new Error('Slot donor has no retained writer.');
+              return retained;
+            } finally {
+              await run.cleanup();
+            }
+          };
+          const source = await store.createThread(DEMO_WORKSPACE_ID, 'Establish nondefault slot');
+          const retained = await runDonor(source.id);
+          donorAgentId = configureDonor();
+          const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, retained))!;
+          const selectedSlot = retained.workSlotRef;
+          const attached = await runDonor(thread.id, {
+            kind: 'selected', storageRef: storage.storageRef, expectedRevision: storage.revision,
+            reuseWorkSlotRef: selectedSlot, purpose: 'work', goalId: null, taskId: null,
+          });
+          expect(attached.workSlotRef).toBe(selectedSlot);
+          expect(attached.workSlotRef).not.toBe(workerStorageDefaultWorkSlotRef(DEMO_WORKSPACE_ID, thread.id));
+          donorPlacement = { ...attached,
+            incarnationId: native.effects.filter((effect) => effect.kind === 'sandbox.create').at(-1)?.input.incarnationId,
+            creates: native.stockCreatePeer!.providerCreateCalls(), };
+          donorRuntimeConfig = undefined;
+        }
         const requestId = randomUUID();
         const { turn } = await createNativeCommandTurn(
           store,
@@ -29937,6 +30025,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           { kind: 'user', id: ownerUserId },
           null,
           {
+            ...(memberSlotReplacement ? { status: 'pending' as const } : {}),
             executorKind: 'worker',
             agentId: setup.manifest.id,
             captureCoverage: { scope: 'server', value: 'off' },
@@ -29955,23 +30044,6 @@ describe('inert initial private Login exchange through the concrete backend sess
           text: 'Prepare initial Login',
           triggerActor: turn.triggerActor,
         });
-        const dispatch = createNanoHostSessionDispatch({ coreDb, sessionAuthority: authority });
-        native = await createNativeTaskAdmissionFixture(coreDb, store, {
-          readRuntimeConfig: () => (preferenceManager ?? manager).current(),
-          vaultBackend: () => vault.backend(),
-          policyInterception: () => interception,
-          stockCreateTransport: stockTransport(dispatch),
-          requireTerminalSessionClose: () => collectedDeparture,
-        });
-        expect(native.sessionDispatch.bindHarnessLogin).toBe(dispatch.bindHarnessLogin);
-        expect(dispatch.supportsHarnessLogin?.()).toBe(false);
-        const backend = native.executor.executionBackend;
-        if (
-          !backend ||
-          !('validatePackage' in backend) ||
-          typeof backend.validatePackage !== 'function'
-        )
-          throw new Error('Actual backend package validation is unavailable.');
         const preview = resolveAgentEnvironmentPackageMetadata({
           coreDb,
           agentSetup: setup,
@@ -30028,7 +30100,7 @@ describe('inert initial private Login exchange through the concrete backend sess
           })
         );
         await (preferenceManager ?? manager).bindNativePolicyPublication(coreDb);
-        const { physical, target } = await readyStock(dispatch);
+        const { physical, target } = donorPhysical ?? await readyStock(dispatch);
         const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
         const failDelivery = native.runtime.failNanoHostHarnessDelivery.bind(native.runtime);
         observeDeliveryFailure = vi
@@ -30167,7 +30239,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         if (!native.executor.prepareAgentSessionForTurn)
           throw new Error('Actual AgentSession preparation is unavailable.');
         const prepared = await native.executor.prepareAgentSessionForTurn(store, preparation);
-        const attempt = recordTestExecutionAttempt(coreDb, {
+        const manualAttempt = memberSlotReplacement ? undefined : recordTestExecutionAttempt(coreDb, {
           entry: admissionEntry,
           attemptId,
           agentSessionId,
@@ -30176,8 +30248,17 @@ describe('inert initial private Login exchange through the concrete backend sess
           sessionCompatibilityKey: prepared.sessionCompatibilityKey,
           now: () => new Date().toISOString(),
         });
-        startup = native.executor
-          .startTurn(store, turn.id, 'Prepare initial Login', {
+        const originalRun = memberSlotReplacement
+          ? Promise.all([
+              runSchedulerDispatchLoop({
+                ...(preferenceManager ?? manager).current(),
+                coreDb, store, turnExecutor: native.executor, executionBackend: backend,
+                callerQueueEntryId: admissionEntry.queueEntryId, maxDispatches: 1,
+                createAttemptId: () => attemptId, createAgentSessionId: () => agentSessionId,
+              }),
+              native.executionFor(turn.id).execution,
+            ]).then(() => {})
+          : native.executor.startTurn(store, turn.id, 'Prepare initial Login', {
             attemptId,
             agentSessionId,
             harnessLoginSelection: prepared.harnessLoginSelection!,
@@ -30187,25 +30268,35 @@ describe('inert initial private Login exchange through the concrete backend sess
             sessionCompatibilityKey: prepared.sessionCompatibilityKey,
             requestId,
             triggerActor: turn.triggerActor,
-          })
-          .finally(() => {
-            startupSettled = true;
           });
+        startup = originalRun.finally(() => { startupSettled = true; });
         void startup.catch(() => undefined);
         const crossing = await Promise.race([
           startEntered.promise.then((wire) => ({ kind: 'pending-start' as const, wire })),
           startup.then(
             () => ({ kind: 'returned' as const }),
-            () => ({ kind: 'refused' as const })
+            (error: unknown) => ({ kind: 'refused' as const, error })
           ),
         ]);
+        if (memberSlotReplacement && crossing.kind === 'refused') throw crossing.error;
         expect(crossing.kind).toBe('pending-start');
         if (crossing.kind !== 'pending-start')
           throw new Error('Setup did not reach a real pending start.');
-        expect(native.stockCreatePeer?.providerCreateCalls()).toBe(1);
+        expect(native.stockCreatePeer?.providerCreateCalls()).toBe(donorPlacement?.creates ?? 1);
+        const attempt = manualAttempt ?? attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
         const wire = crossing.wire;
         expect(startupSettled).toBe(false);
         expect(native.runtime.isTurnExecutionActive(turn.id)).toBe(true);
+        if (donorPlacement) {
+          const slot = workerStorageDefaultWorkSlotRef(DEMO_WORKSPACE_ID, thread.id);
+          expect(store.getAgentSession(agentSessionId).retainedStorage).toMatchObject({
+            storageRef: donorPlacement.storageRef, workSlotRef: slot,
+          });
+          expect(native.effects.filter((effect) => effect.kind === 'sandbox.create').at(-1)?.input.incarnationId)
+            .toBe(donorPlacement.incarnationId);
+          expect(readSandboxParticipantObservation(coreDb).rows.find((row) => row.agent_session_id === agentSessionId))
+            .toMatchObject({ work_slot_ref: slot, principal_id: ownerUserId, sandbox_incarnation: donorPlacement.incarnationId });
+        }
         const db = repositoryWorkspaceDb(DEMO_WORKSPACE_ID);
         const pkg = requireAgentEnvironmentPackageSnapshot(
           db,
@@ -30694,6 +30785,20 @@ describe('inert initial private Login exchange through the concrete backend sess
           expect(store.getTurnById(turn.id).status).toBe('completed');
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
           expect(store.getAgentSession(agentSessionId).status).toBe('idle');
+          if (donorPlacement) {
+            const pin = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+              const owner = { sqlite };
+              const session = getWorkerBackendSession(owner, attemptId);
+              const volume = getWorkerStorageBinding(owner, donorPlacement);
+              if (!session || !volume) throw new Error('Member Stop lost its original writer.');
+              expect(volume.currentWorkSlotRef).toBe(donorPlacement.workSlotRef);
+              return readOriginalWorkerRetirementPin(owner, session, {
+                state: 'detached', storageRef: volume.storageRef, scopeDigest: volume.scopeDigest,
+                attachmentGeneration: volume.attachmentGeneration,
+              });
+            });
+            expect(pin?.membership.originalMemberSet).toHaveLength(2);
+          }
           expect(NativeThreadLoginSchema.parse(privateThread().login).referenceId).toBe(
             login.referenceId
           );
@@ -31147,7 +31252,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(store.getAgentSession(agentSessionId).status).toBe('closed');
             const newStorage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, oldStorage));
             expect(newStorage?.storageRef).toBe(oldStorage.storageRef);
-            expect(newStorage?.currentWorkSlotRef).toBe(oldStorage.workSlotRef);
+            expect(newStorage?.currentWorkSlotRef).toBe(donorPlacement?.workSlotRef ?? oldStorage.workSlotRef);
             expect(newStorage?.state).toBe('attached');
             if (warmReplacement)
               expect(newStorage?.attachmentGeneration).toBe(oldStorage.attachmentGeneration);

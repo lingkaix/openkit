@@ -30,7 +30,7 @@
     "test-governance": {
       "checkerCommit": "4e3103c6d0fe775489fd91aa554e72e4a182fbe4",
       "counts": {
-        "nanoCoreRawSqlWrites": 1175
+        "nanoCoreRawSqlWrites": 1174
       }
     }
   }

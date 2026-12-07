@@ -5740,32 +5740,25 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         (declaration) =>
           declaration.visibility === 'runtime-file' || declaration.visibility === 'runtime-env'
       );
-    const sameAudience =
-      original.scope.threadId === successor.scope.threadId &&
-      responsibleUserIdForActor(original.scope.triggerActor) ===
-        responsibleUserIdForActor(successor.scope.triggerActor);
+    const now = new Date().toISOString();
     try {
       for (const declaration of direct(original))
-        assertCurrentWorkerCredentialAuthority(
-          this.coreDb,
-          original,
-          () => new Date().toISOString(),
-          declaration
+        assertCurrentWorkerCredentialAuthority(this.coreDb, original, () => now, declaration);
+      return [...direct(original), ...direct(successor)].every(({ vaultGrantId }) => {
+        const grant = getVaultGrant(this.coreDb, vaultGrantId);
+        return (
+          grant?.status === 'active' &&
+          (grant.expiresAt === null || Date.parse(grant.expiresAt) > Date.parse(now)) &&
+          grant.ownerScope === 'workspace' &&
+          grant.workspaceId === successor.scope.workspaceId &&
+          grant.lifetime === 'workspace' &&
+          (grant.targetAgentId === null ||
+            (grant.targetAgentId === original.agent.agentId &&
+              grant.targetAgentId === successor.agent.agentId)) &&
+          grant.targetAgentSessionId === null &&
+          grant.targetCapabilityId === null
         );
-      return (
-        sameAudience ||
-        [...direct(original), ...direct(successor)].every(({ vaultGrantId }) => {
-          const grant = getVaultGrant(this.coreDb, vaultGrantId);
-          return (
-            grant?.ownerScope === 'workspace' &&
-            grant.workspaceId === successor.scope.workspaceId &&
-            grant.lifetime === 'workspace' &&
-            grant.targetAgentId === null &&
-            grant.targetAgentSessionId === null &&
-            grant.targetCapabilityId === null
-          );
-        })
-      );
+      });
     } catch {
       return false;
     }

@@ -2480,8 +2480,9 @@ function provesSelectedVolumeRelease(
     attempt.agentSessionId,
     grant.inputRef
   )?.snapshot;
-  const slot = (pkg?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined)
-    ?.workerStorage?.workSlotRef;
+  const memberWorkSlotRef = (
+    pkg?.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
+  )?.workerStorage?.workSlotRef;
   const retained = product?.retainedStorage;
   const originalScopeMatches =
     turn?.threadId === attempt.threadId &&
@@ -2495,10 +2496,10 @@ function provesSelectedVolumeRelease(
     pkg.scope.agentSessionId === attempt.agentSessionId &&
     pkg.agent.agentId === admission.requestedAgentId &&
     isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) &&
-    !!slot &&
-    (choice.reuseWorkSlotRef === undefined || choice.reuseWorkSlotRef === slot) &&
+    !!memberWorkSlotRef &&
+    (choice.reuseWorkSlotRef === undefined || choice.reuseWorkSlotRef === memberWorkSlotRef) &&
     retained?.storageRef === storageRef &&
-    retained.workSlotRef === slot;
+    retained.workSlotRef === memberWorkSlotRef;
   if (!originalScopeMatches) return false;
   const cleanup = readNanoHostWorkerLease({ sqlite: native }, grant, attempt)
     ? readNanoHostRecoveryLease(native, lease).proof.physicalCleanup
@@ -2513,7 +2514,8 @@ function provesSelectedVolumeRelease(
       isDeepStrictEqual(cover.acknowledgement.retirementRef, cleanup.retirementRef) &&
       cover.proof.stop.writerObservation?.storageRef === storageRef &&
       cover.proof.stop.writerObservation.attachmentGeneration === retained?.attachmentGeneration &&
-      cover.workSlotRef === slot &&
+      // The Stop covers the creator's writer; the receipt must cover this member's package slot.
+      cover.workSlotRef === memberWorkSlotRef &&
       (cover.disposition === 'idle' || cover.disposition === 'detached-unknown')
     );
   }
@@ -2536,7 +2538,7 @@ function provesSelectedVolumeRelease(
         contributor.purpose === choice.purpose &&
         contributor.goalId === choice.goalId &&
         contributor.taskId === choice.taskId &&
-        contributor.workSlotRef === slot &&
+        contributor.workSlotRef === memberWorkSlotRef &&
         contributor.attachmentGeneration === retained?.attachmentGeneration
     ) &&
     (storage.state === 'attached'
@@ -5802,9 +5804,10 @@ function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecor
   const rows = db.sqlite
     .prepare(`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
       participant_id, original_launch_ref, original_placement_ref, attempt_id, role, thread_id,
-      turn_id, agent_session_id, work_slot_ref, agent_session_runtime_binding_id, harness_instance_id,
-      harness_sequence, volume_id, volume_generation, storage_ref, attachment_generation,
-      state, schema_version FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`)
+      turn_id, agent_session_id, work_slot_ref, principal_id, agent_session_runtime_binding_id,
+      harness_instance_id, harness_sequence, volume_id, volume_generation, storage_ref,
+      attachment_generation, state, schema_version
+      FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`)
     .all(placement.incarnationId) as {
     workspace_id: string;
     db_generation: number;
@@ -5819,6 +5822,7 @@ function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecor
     turn_id: string;
     agent_session_id: string;
     work_slot_ref: string;
+    principal_id: string;
     storage_ref: string;
     attachment_generation: number;
     volume_id: string;
@@ -5922,11 +5926,12 @@ export function readOriginalWorkerRetirementPin(
       (row) =>
         row.agent_session_id === session.agentSessionId &&
         row.thread_id === session.threadId &&
-        (row.thread_id === volume.currentThreadId
+        (row.attempt_id === creator.attemptId
           ? row.work_slot_ref === volume.currentWorkSlotRef
           : volume.contributors.some(
               (contributor) =>
                 contributor.threadId === row.thread_id &&
+                contributor.responsibleUserId === row.principal_id &&
                 contributor.workSlotRef === row.work_slot_ref &&
                 contributor.attachmentGeneration === volume.attachmentGeneration
             ))
@@ -6348,8 +6353,10 @@ function applyWorkerRetirementCoverage(
         original.runtimeTargetId,
         original.originPhysicalEpoch
       );
-    const members = roster.rows.map(({ state: _state, schema_version: _version, ...member }) =>
-      proof.membership ? { ...member, disposition: 'disposed' } : member
+    // Principal proves the live pin; it is not part of the retained coverage receipt.
+    const members = roster.rows.map(
+      ({ state: _state, schema_version: _version, principal_id: _principal, ...member }) =>
+        proof.membership ? { ...member, disposition: 'disposed' } : member
     );
     const receipt: StoredOriginal = {
       ...request,

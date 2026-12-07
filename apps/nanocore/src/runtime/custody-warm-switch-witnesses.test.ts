@@ -61,8 +61,10 @@ import {
   recordTestExposedAttempt,
 } from '../test-support/store.js';
 import {
+  countAgentSessionRuntimeBindings,
   readSandboxParticipantObservation,
   readSandboxRuntimeDrainState,
+  withTestChargedParticipant,
 } from '../test-support/u2-participant-observations.js';
 import { createVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
@@ -233,7 +235,7 @@ async function createWarmSwitchFixture(
   label: string,
   options: {
     readonly mountedFiles?: true;
-    readonly narrowMountedFile?: true;
+    readonly narrowMountedFile?: 'session' | 'agent';
     readonly beforeIdleStorageRelease?: () => void;
   } = {}
 ) {
@@ -272,12 +274,15 @@ async function createWarmSwitchFixture(
         vaultReferenceId: referenceId,
         ownerScope: 'workspace',
         workspaceId: DEMO_WORKSPACE_ID,
-        ...(holder === 'a' && options.narrowMountedFile
+        ...(holder === 'a' && options.narrowMountedFile === 'session'
           ? {
               lifetime: 'agent-session' as const,
               targetAgentSessionId: testEntityId('as', `custody-${label}-a`),
             }
           : { lifetime: 'workspace' as const }),
+        ...(holder === 'a' && options.narrowMountedFile === 'agent'
+          ? { targetAgentId: 'agent_codex_host' }
+          : {}),
         allowedInjectionPaths: ['runtime-file'],
       });
       mounted.set(holder, {
@@ -290,6 +295,9 @@ async function createWarmSwitchFixture(
   const snapshot = (resources: Resources): RuntimeConfigSnapshot => {
     const route = { providerProfileId: 'agent-openrouter', providerModel: resources.model };
     const manifest = createTestAgentSetup({
+      ...(options.narrowMountedFile === 'agent' && resources.mounted === 'b'
+        ? { agentId: 'agent_codex_successor' }
+        : {}),
       imageRef: IMAGE,
       logicalModelId: resources.model,
       privateRoute: route,
@@ -563,28 +571,59 @@ describe('Astra custody mounted-file regressions', () => {
     60_000
   );
 
-  it('physically contains a member-scoped mounted grant before a cross-Thread successor', async () => {
-    const f = await createWarmSwitchFixture('d2-narrow-mount', {
-      mountedFiles: true,
-      narrowMountedFile: true,
-    });
-    try {
-      const a = await f.admit('a', { ...A, mounted: 'a' });
-      const original = f.incarnationOf(a.attempt.attemptId);
-      await a.complete();
-      expect(getVaultGrant(f.coreDb, f.mounted.get('a')!.grantId)).toMatchObject({
-        status: 'active',
-        targetAgentSessionId: a.agentSessionId,
+  it.each([
+    ['same Thread', 'session'],
+    ['same Thread', 'agent'],
+    ['cross-Thread', 'session'],
+  ] as const)(
+    'physically contains a member-scoped mounted grant before the successor opens (%s, %s)',
+    async (scope, narrowing) => {
+      const f = await createWarmSwitchFixture('d2-narrow-mount', {
+        mountedFiles: true,
+        narrowMountedFile: narrowing,
       });
-      const b = await f.admit('b', { ...A, mounted: 'b' }, true);
-      expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(original);
-      expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
-        original,
-      ]);
-    } finally {
-      await f.dispose();
-    }
-  }, 60_000);
+      try {
+        const a = await f.admit('a', { ...A, mounted: 'a' });
+        const original = f.incarnationOf(a.attempt.attemptId);
+        await a.complete();
+        expect(getVaultGrant(f.coreDb, f.mounted.get('a')!.grantId)).toMatchObject({
+          status: 'active',
+          ...(narrowing === 'session'
+            ? { targetAgentSessionId: a.agentSessionId }
+            : { targetAgentId: a.entry.requestedAgentId, lifetime: 'workspace' }),
+        });
+        let deletesAtOpen: unknown[] | undefined;
+        const accept = f.native.runtime.acceptNanoHostHarnessCommand.bind(f.native.runtime);
+        const observation = vi
+          .spyOn(f.native.runtime, 'acceptNanoHostHarnessCommand')
+          .mockImplementation(async (command) => {
+            const wire = await accept(command);
+            if (wire && command.operation === 'session.open')
+              deletesAtOpen = f
+                .effects('sandbox.delete')
+                .map((effect) => effect.input.incarnationId);
+            return wire;
+          });
+        try {
+          const b = await f.admit('b', { ...A, mounted: 'b' }, scope === 'cross-Thread');
+          expect(b.entry.threadId === a.entry.threadId).toBe(scope === 'same Thread');
+          expect(b.agentSessionId).not.toBe(a.agentSessionId);
+          if (narrowing === 'agent')
+            expect(b.entry.requestedAgentId).not.toBe(a.entry.requestedAgentId);
+          expect(deletesAtOpen).toEqual([original]);
+          expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(original);
+          expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
+            original,
+          ]);
+        } finally {
+          observation.mockRestore();
+        }
+      } finally {
+        await f.dispose();
+      }
+    },
+    60_000
+  );
 
   it('joins the exact original Delete on the next admission after a failed mounted wipe', async () => {
     const f = await createWarmSwitchFixture('astra-wipe-exit', { mountedFiles: true });
@@ -949,6 +988,61 @@ describe('Astra custody original retirement regressions', () => {
 });
 
 describe('custody warm participant switch witnesses', () => {
+  it('admits only one live member on a reused Sandbox binding', async () => {
+    const f = await createWarmSwitchFixture('custody-single-native-member');
+    try {
+      const a = await f.admit('a', A);
+      await a.complete();
+      expect(requireSchedulerExecutionAttempt(f.coreDb, a.attempt.attemptId).phase).toBe('closed');
+      const owner = currentAdmittedTestNanoHostOwner(f.coreDb)!;
+      const lifecycle = owner.harnessTurnLifecycle;
+      const queue = lifecycle.queue.bind(lifecycle);
+      let rejectedChargedPredecessor = false;
+      const admit = vi.spyOn(lifecycle, 'queue').mockImplementation(async (input) => {
+        if (input.operation === 'session.open') {
+          const predecessor = f.participant(a.agentSessionId);
+          expect(predecessor?.state).toBe('disposed');
+          expect(typeof predecessor?.participant_id).toBe('string');
+          // A lost disposition must remain charged even after A's binding has been removed.
+          // Inject it after the scheduler and restore it before B's real Native enqueue.
+          await withTestChargedParticipant(
+            f.coreDb,
+            String(predecessor?.participant_id),
+            async () => {
+              const before = readSandboxParticipantObservation(f.coreDb);
+              const bindings = countAgentSessionRuntimeBindings(f.coreDb);
+              expect(bindings).toBe(1); // B is prepared; only A is charged.
+              await expect(queue(input)).rejects.toThrow();
+              expect(readSandboxParticipantObservation(f.coreDb)).toEqual(before);
+              expect(countAgentSessionRuntimeBindings(f.coreDb)).toBe(bindings);
+              rejectedChargedPredecessor = true;
+            }
+          );
+        }
+        return queue(input);
+      });
+      try {
+        const b = await f.admit('b', B);
+        expect(rejectedChargedPredecessor).toBe(true);
+        expect(b.attempt.bindingRef).toBe(a.attempt.bindingRef);
+        expect(f.incarnationOf(b.attempt.attemptId)).toBe(f.incarnationOf(a.attempt.attemptId));
+        expect(countAgentSessionRuntimeBindings(f.coreDb)).toBe(1);
+        expect(readSandboxParticipantObservation(f.coreDb).rows).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ attempt_id: a.attempt.attemptId, state: 'disposed' }),
+            expect.objectContaining({ attempt_id: b.attempt.attemptId, state: 'claimed' }),
+          ])
+        );
+        expect(readSandboxParticipantObservation(f.coreDb).rows).toHaveLength(2);
+        expect(f.effects('sandbox.delete')).toEqual([]);
+      } finally {
+        admit.mockRestore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
   it('W1 B takes over the warm incarnation with its own Gateway permission, MCP configuration and credential, and A work stays intact', async () => {
     const fixture = await createWarmSwitchFixture('w1');
     try {

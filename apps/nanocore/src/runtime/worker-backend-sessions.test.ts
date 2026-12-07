@@ -893,38 +893,7 @@ describe('worker backend sessions', () => {
     }
   );
 
-  it('gives one lease exclusive ownership of a sandbox binding', async () => {
-    const coreDb = await createFixture();
-
-    try {
-      await recordWorkerBackendSessionMaterializing(coreDb, materializingInput());
-
-      expect(() =>
-        backendFixtureDb(coreDb)
-          .sqlite.prepare(
-            `INSERT INTO worker_backend_sessions (
-               attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
-               package_snapshot_id, backend_kind, deployment_id, backend_version,
-               runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, backend_session_id,
-               staging_directory_ref, transient_provider_instance_id, workspace_handoff_state,
-               state, created_at, updated_at
-             )
-             SELECT 'attempt_00000000-0000-7000-8000-000000000972', 'ws_00000000-0000-71f5-922f-6fd42f52f580', 'th_00000000-0000-7000-8000-000000000972', 'tu_00000000-0000-7e18-a597-336d92a699e9', 'as_00000000-0000-7436-9246-ac6dd3ca3fe4',
-                    'aepsnap_other', backend_kind, deployment_id, backend_version,
-                    runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, 'openkit-as_other',
-                    'server/runtime/worker-backend-sessions/aepsnap_other',
-                    'provider-other', workspace_handoff_state,
-                    state, created_at, updated_at
-             FROM worker_backend_sessions
-             WHERE attempt_id = '${testEntityId('attempt', 'lease_backend_session')}'`
-          )
-          .run()
-      ).toThrow(/UNIQUE constraint failed/);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
+  // Binding reuse and N=1 are tested at Native enqueue in custody-warm-switch-witnesses.test.ts.
   it('gives one lease exclusive ownership of a transient provider', async () => {
     const coreDb = await createFixture();
 

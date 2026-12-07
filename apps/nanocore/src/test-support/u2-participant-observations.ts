@@ -1,5 +1,26 @@
 import type { CoreDb } from '../storage/db.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { mutateAdmittedTestNanoHost, readAdmittedTestNanoHost } from './admitted-nanohost.js';
+
+/** Forces one disposed claim to stay charged during a Native admission probe in a disposable root. */
+export async function withTestChargedParticipant(
+  coreDb: CoreDb,
+  participantId: string,
+  probe: () => Promise<void>
+): Promise<void> {
+  const change = (from: 'disposed' | 'claimed', to: 'disposed' | 'claimed') =>
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      const result = sqlite
+        .prepare('UPDATE sandbox_participants SET state=? WHERE participant_id=? AND state=?')
+        .run(to, participantId, from);
+      if (result.changes !== 1) throw new Error('Fixture did not isolate the original claim.');
+    });
+  change('disposed', 'claimed');
+  try {
+    await probe();
+  } finally {
+    change('claimed', 'disposed');
+  }
+}
 
 export interface SandboxParticipantObservation {
   readonly rows: Record<string, unknown>[];
