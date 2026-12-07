@@ -1094,10 +1094,10 @@ async function runPublicWorkerMcpTurn(input: {
   const reusableHandle = input.reusableHandle === true;
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
-    cleanupState: !reusableHandle && resumeDigest ? 'dirty' : 'clean',
+    cleanupState: 'clean',
     nativeHandleDigest: reusableHandle ? 'a'.repeat(64) : resumeDigest,
     nativeHandleState: reusableHandle || resumeDigest ? 'ready' : 'pending',
-    state: 'open',
+    state: !reusableHandle && resumeDigest ? 'failed' : 'open',
   });
 
   const taskResponse = await taskPromise;
