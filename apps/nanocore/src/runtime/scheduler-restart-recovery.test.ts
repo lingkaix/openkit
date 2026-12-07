@@ -9129,7 +9129,7 @@ describe('minimal scheduler reconnect contract', () => {
         domain: { code: 'worker_control_lease_not_live', status: 403 },
       });
 
-      const differentGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
+      const sameGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'allocate',
         deploymentId: testDeploymentId(coreDb),
         identityId: 'identity-test',
@@ -9138,13 +9138,13 @@ describe('minimal scheduler reconnect contract', () => {
       });
       await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'ready',
-        connectionGeneration: differentGeneration.connectionGeneration,
-        deploymentId: differentGeneration.deploymentId,
-        identityId: differentGeneration.identityId,
-        targetId: differentGeneration.targetId,
+        connectionGeneration: sameGeneration.connectionGeneration,
+        deploymentId: sameGeneration.deploymentId,
+        identityId: sameGeneration.identityId,
+        targetId: sameGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:03.000Z'),
-        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
@@ -9157,44 +9157,51 @@ describe('minimal scheduler reconnect contract', () => {
           sandboxBindingRef,
           workerSequence: 2,
         })
-      ).rejects.toMatchObject({
-        name: 'ControlStoreWorkerError',
-        commit: 'not-committed',
-        domain: { code: 'worker_control_lease_not_live', status: 403 },
+      ).resolves.toMatchObject({ duplicate: false });
+      expect(requireNanoHostExecutionAttempt(coreDb, leaseId)).toMatchObject({
+        recoveryState: null,
+        phase: 'open',
       });
 
-      const sameGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
+      await transitionTestNativeRuntimeTarget(coreDb, {
+        kind: 'close',
+        authoritativeGeneration: null,
+        closedGeneration: sameGeneration.connectionGeneration,
+        observedAt: at('2026-07-05T00:01:05.000Z'),
+        targetId: runtimeTargetId,
+      });
+      const differentGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'allocate',
         deploymentId: testDeploymentId(coreDb),
         identityId: 'identity-test',
-        observedAt: at('2026-07-05T00:01:05.000Z'),
+        observedAt: at('2026-07-05T00:01:06.000Z'),
         targetId: runtimeTargetId,
       });
       await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'ready',
-        connectionGeneration: sameGeneration.connectionGeneration,
-        deploymentId: sameGeneration.deploymentId,
-        identityId: sameGeneration.identityId,
-        targetId: sameGeneration.targetId,
+        connectionGeneration: differentGeneration.connectionGeneration,
+        deploymentId: differentGeneration.deploymentId,
+        identityId: differentGeneration.identityId,
+        targetId: differentGeneration.targetId,
         freshEmpty: true,
-        observedAt: at('2026-07-05T00:01:06.000Z'),
-        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+        observedAt: at('2026-07-05T00:01:07.000Z'),
+        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });
       await expect(
         presentReconnectHeartbeat(coreDb, {
-          acceptedAt: at('2026-07-05T00:01:07.000Z'),
+          acceptedAt: at('2026-07-05T00:01:08.000Z'),
           lineage: fixture.lineage,
           reconnectKey: fixture.reconnectKey,
           sandboxBindingRef,
-          workerSequence: 2,
+          workerSequence: 3,
         })
-      ).resolves.toMatchObject({ duplicate: false });
-      expect(requireNanoHostExecutionAttempt(coreDb, leaseId)).toMatchObject({
-        recoveryState: null,
-        phase: 'open',
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        commit: 'not-committed',
+        domain: { code: 'worker_control_lease_not_live', status: 403 },
       });
     } finally {
       coreDb.sqlite.close();

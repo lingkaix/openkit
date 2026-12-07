@@ -142,7 +142,7 @@ export async function closeRevokedCredentialBindings(
     OperationInvocationDependencies,
     'coreDb' | 'store' | 'turnExecutor' | 'closeMcpCredentialGrants'
   >,
-  target: { grantId: string } | { referenceId: string }
+  target: { grantId: string } | { referenceId: string; loginQuarantine?: true }
 ): Promise<void> {
   const { coreDb } = dependencies;
   try {
@@ -205,6 +205,9 @@ export async function closeRevokedCredentialBindings(
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
       (async () => {
+        // Personal Login quarantine has no generic MCP grant-revocation effect. Join any
+        // actual Gateway exposure, but otherwise only close the affected Login holders.
+        if ('referenceId' in target && target.loginQuarantine && !gatewayExposure) return;
         if (dependencies.closeMcpCredentialGrants)
           await dependencies.closeMcpCredentialGrants([...grantIds]);
         else if (gatewayExposure) throw new Error('Gateway credential revocation is unavailable.');
@@ -1872,6 +1875,7 @@ export function createVaultOperationImplementations(
         if (operation === 'vault.login-quarantine')
           await closeRevokedCredentialBindings(dependencies, {
             referenceId: reference.referenceId,
+            loginQuarantine: true,
           });
         return projectLogin(reference);
       }

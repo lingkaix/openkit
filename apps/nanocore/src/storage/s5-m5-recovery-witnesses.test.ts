@@ -117,7 +117,6 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-ow
 import { readWorkObservations } from './work-observations.js';
 
 const REQ = (suffix: string) => `019af588-0000-7000-8000-${suffix.padStart(12, '0')}`;
-const rowDSkip = 'rc2 N=1 uses whole Stop; local close before Delete exists only with N>=2 (#1053)';
 
 /**
  * Fixture observer. Only the real Native writer decides replay and changes storage.
@@ -1632,103 +1631,113 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
   // ---------------------------------------------------------------------------
   // 4. Row D, checklist 38 & 43 (P2): stock session.close deleted live binding
   // ---------------------------------------------------------------------------
-  s5RedWitness(
-    'S5-M5-ROW-D-P2-DELETED-BINDING: stock session.close deletes live binding before crash; both Native cleanup writer (38) and final fenced reader (43) accept historical close',
-    async (registerCleanup) => {
-      const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-p2', {
-        requireTerminalSessionClose: () => true,
-      });
-      live.native.executor.failCloseout = true;
-      live.native.peerFaults.failSandboxDelete = true;
-      const turnId = await live.startTask(REQ('105'), 'S5 Row D P2 deleted binding turn');
-      const turnHandle = live.native.executionFor(turnId);
-      await turnHandle.launched.promise;
-      const attempt = live.readOpenAttempts()[0]!;
-      turnHandle.completion.resolve();
+  // Accepted rc2 skip (#1053): N=1 uses whole Stop; local close before Delete exists only with multi-Sandbox (N >= 2).
+  describe.skipIf(process.env.OPENKIT_RUN_MULTI_SANDBOX_1053 !== '1')(
+    'S5-M5-ROW-D-P2-DELETED-BINDING: stock session.close deletes live binding before crash; both Native cleanup writer (38) and final fenced reader (43) accept historical close [DECLARED SKIP: rc2 N=1 uses whole Stop; local close before Delete exists only with multi-Sandbox (issue 1053)]',
+    () => {
+      registerS5WitnessBody(
+        async (registerCleanup) => {
+          const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-p2', {
+            requireTerminalSessionClose: () => true,
+          });
+          live.native.executor.failCloseout = true;
+          live.native.peerFaults.failSandboxDelete = true;
+          const turnId = await live.startTask(REQ('105'), 'S5 Row D P2 deleted binding turn');
+          const turnHandle = live.native.executionFor(turnId);
+          await turnHandle.launched.promise;
+          const attempt = live.readOpenAttempts()[0]!;
+          turnHandle.completion.resolve();
 
-      // Wait until stock session.close succeeds (deleting the live agent_session_runtime_bindings
-      // row) while release/cleanup fails before physical-cleaned.
-      await vi.waitFor(
-        () => {
-          const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
-            readNanoHostThreadAgentSessionBinding(
-              { sqlite: db },
-              { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
-            )
+          // Wait until stock session.close succeeds (deleting the live agent_session_runtime_bindings
+          // row) while release/cleanup fails before physical-cleaned.
+          await vi.waitFor(
+            () => {
+              const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
+                readNanoHostThreadAgentSessionBinding(
+                  { sqlite: db },
+                  { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
+                )
+              );
+              expect(liveBinding).toBeNull();
+              expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+            },
+            { timeout: 15_000 }
           );
-          expect(liveBinding).toBeNull();
-          expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+          await turnHandle.execution.catch(() => undefined);
+          await live.crashCore();
+          const cold = await live.openColdCore(registerCleanup);
+          await cold.boot();
+          return { cold, attemptId: attempt.attemptId, turnId };
         },
-        { timeout: 15_000 }
-      );
-      await turnHandle.execution.catch(() => undefined);
-      await live.crashCore();
-      const cold = await live.openColdCore(registerCleanup);
-      await cold.boot();
-      return { cold, attemptId: attempt.attemptId, turnId };
-    },
-    async ({ cold, attemptId }) => {
-      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
-      expect(e2Ready).toEqual({ status: 204, body: '' });
-      await cold.maintenance();
-      await cold.maintenance();
+        async ({ cold, attemptId }) => {
+          const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+          expect(e2Ready).toEqual({ status: 204, body: '' });
+          await cold.maintenance();
+          await cold.maintenance();
 
-      // Both P2 sites (38 & 43) must accept the settled Harness close + fence + cover,
-      // yielding cleaned backend, idle storage, and closed attempt.
-      expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
-      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
-      expect(cold.readAttempt(attemptId).phase).toBe('closed');
-    },
-    rowDSkip
+          // Both P2 sites (38 & 43) must accept the settled Harness close + fence + cover,
+          // yielding cleaned backend, idle storage, and closed attempt.
+          expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
+          expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+          expect(cold.readAttempt(attemptId).phase).toBe('closed');
+        },
+        true
+      );
+    }
   );
 
   // ---------------------------------------------------------------------------
   // 5. Row D-early: crash after Native settled session.close before Workspace consumption
   // ---------------------------------------------------------------------------
-  s5RedWitness(
-    'S5-M5-ROW-D-EARLY-UNCONSUMED-CLOSE: crash after Native settled session.close before Workspace consumption settles retained result without second command',
-    async (registerCleanup) => {
-      const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-early', {
-        requireTerminalSessionClose: () => true,
-      });
-      live.native.executor.failCloseout = true;
-      live.native.peerFaults.failSandboxDelete = true;
-      const turnId = await live.startTask(REQ('106'), 'S5 Row D-early unconsumed close turn');
-      const turnHandle = live.native.executionFor(turnId);
-      await turnHandle.launched.promise;
-      const attempt = live.readOpenAttempts()[0]!;
-      turnHandle.completion.resolve();
+  // Accepted rc2 skip (#1053): N=1 uses whole Stop; local close before Delete exists only with multi-Sandbox (N >= 2).
+  describe.skipIf(process.env.OPENKIT_RUN_MULTI_SANDBOX_1053 !== '1')(
+    'S5-M5-ROW-D-EARLY-UNCONSUMED-CLOSE: crash after Native settled session.close before Workspace consumption settles retained result without second command [DECLARED SKIP: rc2 N=1 uses whole Stop; local close before Delete exists only with multi-Sandbox (issue 1053)]',
+    () => {
+      registerS5WitnessBody(
+        async (registerCleanup) => {
+          const live = await createS5LiveCoreFixture(registerCleanup, 'row-d-early', {
+            requireTerminalSessionClose: () => true,
+          });
+          live.native.executor.failCloseout = true;
+          live.native.peerFaults.failSandboxDelete = true;
+          const turnId = await live.startTask(REQ('106'), 'S5 Row D-early unconsumed close turn');
+          const turnHandle = live.native.executionFor(turnId);
+          await turnHandle.launched.promise;
+          const attempt = live.readOpenAttempts()[0]!;
+          turnHandle.completion.resolve();
 
-      await vi.waitFor(
-        () => {
-          const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
-            readNanoHostThreadAgentSessionBinding(
-              { sqlite: db },
-              { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
-            )
+          await vi.waitFor(
+            () => {
+              const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
+                readNanoHostThreadAgentSessionBinding(
+                  { sqlite: db },
+                  { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
+                )
+              );
+              expect(liveBinding).toBeNull();
+              expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+            },
+            { timeout: 15_000 }
           );
-          expect(liveBinding).toBeNull();
-          expect(live.readBackendSessions()[0]?.state).not.toBe('cleaned');
+          await turnHandle.execution.catch(() => undefined);
+          await live.crashCore();
+          const cold = await live.openColdCore(registerCleanup);
+          await cold.boot();
+          return { cold, attemptId: attempt.attemptId };
         },
-        { timeout: 15_000 }
-      );
-      await turnHandle.execution.catch(() => undefined);
-      await live.crashCore();
-      const cold = await live.openColdCore(registerCleanup);
-      await cold.boot();
-      return { cold, attemptId: attempt.attemptId };
-    },
-    async ({ cold, attemptId }) => {
-      const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
-      expect(e2Ready).toEqual({ status: 204, body: '' });
-      await cold.maintenance();
-      await cold.maintenance();
+        async ({ cold, attemptId }) => {
+          const e2Ready = await cold.connectAndReady(S5_HEPOCH_E2, S5_RECEIPT_STORE_ID);
+          expect(e2Ready).toEqual({ status: 204, body: '' });
+          await cold.maintenance();
+          await cold.maintenance();
 
-      expect(cold.readAttempt(attemptId).phase).toBe('closed');
-      expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
-      expect(cold.readStorageBindings()[0]?.state).toBe('idle');
-    },
-    rowDSkip
+          expect(cold.readAttempt(attemptId).phase).toBe('closed');
+          expect(cold.readBackendSession(attemptId)?.state).toBe('cleaned');
+          expect(cold.readStorageBindings()[0]?.state).toBe('idle');
+        },
+        true
+      );
+    }
   );
 
   it('rc2 Row D: a failed whole Stop retains the binding, attachment and accepted final [S5-5-ROW-D]', async () => {
@@ -2109,6 +2118,37 @@ function createStockPlacementEffectHandler(
 }
 
 /**
+ * Registers the isolated setup, teardown, and deciding check for one S5 witness inside an
+ * enclosing `describe` or declared `describe.skipIf` suite.
+ */
+function registerS5WitnessBody<Context>(
+  setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
+  decide: (context: Context) => Promise<void> | void,
+  qualified = false
+): void {
+  let context: Context;
+  const cleanups: Array<() => Promise<void>> = [];
+  beforeAll(async () => {
+    context = await setup((fn) => {
+      cleanups.push(fn);
+    });
+  }, 30_000);
+  afterAll(async () => {
+    for (const fn of cleanups.reverse()) {
+      await fn();
+    }
+  }, 30_000);
+  const check = qualified ? it : it.fails;
+  check(
+    'satisfies the S5 deciding invariant',
+    async () => {
+      await decide(context);
+    },
+    30_000
+  );
+}
+
+/**
  * Isolates fixture setup and teardown outside `it.fails` so setup failures fail loudly
  * and never satisfy the expected-failure assertion.
  */
@@ -2116,31 +2156,10 @@ function s5RedWitness<Context>(
   name: string,
   setup: (registerCleanup: (fn: () => Promise<void>) => void) => Promise<Context>,
   decide: (context: Context) => Promise<void> | void,
-  declaredSkip?: string,
   qualified = false
 ): void {
-  const suite = declaredSkip ? describe.skip : describe;
-  suite(declaredSkip ? `${name} [DECLARED SKIP: ${declaredSkip}]` : name, () => {
-    let context: Context;
-    const cleanups: Array<() => Promise<void>> = [];
-    beforeAll(async () => {
-      context = await setup((fn) => {
-        cleanups.push(fn);
-      });
-    }, 30_000);
-    afterAll(async () => {
-      for (const fn of cleanups.reverse()) {
-        await fn();
-      }
-    }, 30_000);
-    const check = declaredSkip || qualified ? it : it.fails;
-    check(
-      'satisfies the S5 deciding invariant',
-      async () => {
-        await decide(context);
-      },
-      30_000
-    );
+  describe(name, () => {
+    registerS5WitnessBody(setup, decide, qualified);
   });
 }
 

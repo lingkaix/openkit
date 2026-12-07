@@ -3466,6 +3466,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           input.environmentPackage.scope.triggerActor
         );
         if (!responsibleUserId) throw new Error('Idle retirement lacks requester authority.');
+        await input.beforeRetirementEffect?.();
         try {
           const released = await this.evictIncompatibleIdleSandbox(
             input.environmentPackage,
@@ -4256,7 +4257,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       (!abandonedCapture ||
         !anchor ||
         anchor.state !== 'cleanup-pending' ||
-        !isDeepStrictEqual(this.durableBackendSessionIdentity(anchor), identity) ||
+        !this.matchesDurableBackendSessionIdentity(anchor, identity) ||
         !durableSandbox ||
         durableSandbox.sandboxBindingRef !== anchor.sandboxBindingRef ||
         durableSandbox.originPhysicalEpoch !== anchor.originPhysicalEpoch)
@@ -5449,17 +5450,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     const warmCloseCleanup = harnesses.some((harness) => harness.warmCloseCleanup);
     const alreadyDraining = sandbox.drainState === 'draining';
+    const drainedForCleanup =
+      alreadyDraining &&
+      harnesses.length > 0 &&
+      harnesses.every((harness) => harness.closeCleanupRequired);
     if (
       !priorEpoch &&
       (sandbox.lifecycleState !== 'open' ||
         sandbox.healthState !== 'ready' ||
-        (!alreadyDraining && sandbox.drainState !== 'accepting') ||
+        (!drainedForCleanup && sandbox.drainState !== 'accepting') ||
         sandbox.cleanupState !== 'clean' ||
         harnesses.some(
           (harness) =>
-            (harness.lifecycleState !== 'open' ||
-              (harness.drainState !== 'accepting' &&
-                !(alreadyDraining && harness.drainState === 'draining'))) &&
+            (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
             !harness.closeCleanupRequired
         ))
     ) {
@@ -5885,6 +5888,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             replacement
           )))
     ) {
+      await input.beforeRetirementEffect?.(resident.sandboxBindingRef);
       await this.handoffDurableAgentSessionProof(predecessor, undefined, resident);
       if (!this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope))
         this.unavailableNanoHostRuntime();
@@ -5902,6 +5906,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       });
       return { disposition: 'closed', residentBindingRef: resident.sandboxBindingRef };
     }
+    await input.beforeRetirementEffect?.();
     const released = await this.evictIncompatibleIdleSandbox(
       environmentPackage,
       admissionAttemptId,
@@ -7008,7 +7013,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (!sharedHarness) {
       const harnessIdentity = createHash('sha256')
-        .update(`${sandboxCompatibilityKey}\0${harnessCompatibilityKey}`)
+        .update(
+          `${sharedSandbox.sandboxRuntimeId}\0${sandboxCompatibilityKey}\0${harnessCompatibilityKey}`
+        )
         .digest('hex')
         .slice(0, 24);
       sharedHarness = {
@@ -11282,7 +11289,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         | undefined,
     }));
     if (
-      (anchor && !isDeepStrictEqual(this.durableBackendSessionIdentity(anchor), identity)) ||
+      (anchor && !this.matchesDurableBackendSessionIdentity(anchor, identity)) ||
       (durableSandbox &&
         (durableSandbox.runtimeTargetId !== identity.runtimeTargetId ||
           durableSandbox.deploymentId !== identity.deploymentId ||
@@ -11315,19 +11322,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!session) {
       return null;
     }
-    if (
-      session.agentSessionId !== identity.agentSessionId ||
-      session.backendKind !== identity.backendKind ||
-      session.backendSessionId !== identity.backendSessionId ||
-      session.deploymentId !== identity.deploymentId ||
-      session.packageSnapshotId !== identity.packageSnapshotId ||
-      session.runtimeTargetId !== identity.runtimeTargetId ||
-      session.stagingDirectoryRef !== identity.stagingDirectoryRef ||
-      session.transientProviderInstanceId !== identity.transientProviderInstanceId
-    ) {
+    if (!this.matchesDurableBackendSessionIdentity(session, identity))
       throw new Error('NanoHost cleanup does not match the requested backend lineage.');
-    }
     return session;
+  }
+
+  /** Compares only the complete identity, not mutable metadata on a retained anchor argument. */
+  private matchesDurableBackendSessionIdentity(
+    anchor: WorkerBackendSessionRecord,
+    identity: WorkerGovernanceBackendSessionIdentity
+  ): boolean {
+    return (
+      anchor.agentSessionId === identity.agentSessionId &&
+      anchor.backendKind === identity.backendKind &&
+      anchor.backendSessionId === identity.backendSessionId &&
+      anchor.deploymentId === identity.deploymentId &&
+      anchor.packageSnapshotId === identity.packageSnapshotId &&
+      anchor.runtimeTargetId === identity.runtimeTargetId &&
+      anchor.stagingDirectoryRef === identity.stagingDirectoryRef &&
+      anchor.transientProviderInstanceId === identity.transientProviderInstanceId
+    );
   }
 
   /** Selects the immutable origin of the Sandbox being cleaned, or its pre-Sandbox anchor. */

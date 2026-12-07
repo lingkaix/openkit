@@ -250,6 +250,8 @@ export interface WorkerGovernanceAgentSessionContinuityInput {
   readonly admissionAgentSessionId?: string;
   /** Newly acquired execution attempt ignored only after exact lineage validation. */
   readonly admissionAttemptId?: string;
+  /** Commits the successor attempt's input and binding write-ahead before any retirement effect. */
+  readonly beforeRetirementEffect?: (residentBindingRef?: string) => Promise<void>;
   /** Current Core AgentSession identity. */
   readonly agentSessionId: string;
   /** Desired compatibility key; absent for proof-only inspection before package planning. */

@@ -53,7 +53,8 @@ it.each([
         (agentId) =>
           createTestAgentSetup({
             agentId,
-            imageRef: `sha256:${'a'.repeat(64)}`,
+            // An Agent name alone no longer requires physical retirement under custody.
+            imageRef: `sha256:${(scenario === 'switch agent' && agentId === 'agent_successor' ? 'b' : 'a').repeat(64)}`,
             requiredCapabilities: ['trusted-worker-inference-relay'],
           }).manifest
       );

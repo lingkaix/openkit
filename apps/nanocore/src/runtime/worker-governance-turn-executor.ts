@@ -1845,6 +1845,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           admissionAttemptId: input.attemptId,
           agentSessionCompatibilityKey,
           agentSessionId,
+          beforeRetirementEffect: (bindingRef) => finalizeInput(bindingRef),
           ...(environmentPackage
             ? {
                 environmentPackage:
@@ -4935,13 +4936,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           )
         )
       );
-      await this.backend.prepareLaunch(
-        materialization,
-        workspaceDb,
+      const deliverRuntimeFiles =
         (recycle || !existingAgentSession) && runtimeFileCredentials.length > 0
           ? () => deliverPreparedBindings(runtimeFileCredentials)
-          : undefined
-      );
+          : undefined;
+      await (deliverRuntimeFiles
+        ? this.backend.prepareLaunch(materialization, workspaceDb, deliverRuntimeFiles)
+        : this.backend.prepareLaunch(materialization, workspaceDb));
       assertCurrentWorkerCredentialAuthority(this.coreDb!, environmentPackage, () =>
         this.currentTime()
       );
