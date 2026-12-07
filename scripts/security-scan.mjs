@@ -1,7 +1,7 @@
 /** Normalize the pinned OSV JSON boundary; retain no advisory prose or reachability analysis. */
 import { spawnSync } from 'node:child_process';
 import { posix } from 'node:path';
-import pins from './security-tools.json' with { type: 'json' };
+import { requireTool } from './install-security-tools.mjs';
 
 function refuse() {
   throw Error('Security scanner returned an invalid observation');
@@ -125,16 +125,7 @@ export function findingsFromOsvSource(source, { artifact, location, knownCves })
 
 /** Only the committed tool version and its two documented result statuses carry findings. */
 export function runOsv(args, { cwd, env }) {
-  const version = spawnSync('osv-scanner', ['--version'], {
-    env,
-    encoding: 'utf8',
-    timeout: 10000,
-  });
-  if (
-    version.status !== 0 ||
-    version.stdout.split('\n')[0].trim() !== `osv-scanner version: ${pins['osv-scanner'].version}`
-  )
-    throw Error('Pinned OSV scanner is required');
+  requireTool('osv-scanner', env);
   // OpenKit treats a named cache as an offline-match selection; upstream's variable only locates it.
   const offline = Boolean(env?.OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY) && !args.includes('--offline');
   const scanned = spawnSync('osv-scanner', offline ? [...args, '--offline'] : args, {

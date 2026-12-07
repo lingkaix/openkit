@@ -14,7 +14,11 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 
 import { checkWorkflows } from '../scripts/check-workflows.mjs';
-import { installSecurityTool, verifyToolDownload } from '../scripts/install-security-tools.mjs';
+import {
+  installSecurityTool,
+  requireTool,
+  verifyToolDownload,
+} from '../scripts/install-security-tools.mjs';
 
 /**
  * Supplemental oracle for Development Security "Supply-Chain Controls".
@@ -166,14 +170,14 @@ test('a host runner that lints workflows installs pinned actionlint in that job'
       let installed = false;
       for (const step of job.steps ?? []) {
         const run = typeof step.run === 'string' ? step.run : '';
-        const installAt = run.search(/install-security-tools\.mjs\s+--tool\s+actionlint\b/u);
+        const installAt = run.search(/install-security-tools\.mjs\s+--all\b/u);
         const lintAt = run.search(/scripts\/check-workflows\.mjs\b/u);
         if (installAt !== -1 && (lintAt === -1 || installAt < lintAt)) installed = true;
         if (lintAt !== -1) {
           hostLints += 1;
           if (!installed)
             failures.push(
-              `${name} job ${id} runs check-workflows.mjs before actionlint is installed`
+              `${name} job ${id} runs check-workflows.mjs before the security-tool manifest is installed`
             );
         }
       }
@@ -181,4 +185,32 @@ test('a host runner that lints workflows installs pinned actionlint in that job'
   }
   assert.deepEqual(failures, []);
   assert.ok(hostLints >= 5, `expected the known host lint steps, found ${hostLints}`);
+});
+
+test('a missing gate binary names the environment and the install command', () => {
+  assert.throws(
+    () => requireTool('actionlint', { PATH: '', OPENKIT_TEST_ENVIRONMENT: 'host' }),
+    /actionlint \d+\.\d+\.\d+ required by this gate; found absent in environment host\. Install: pnpm security:tools --tool actionlint --directory <dir on PATH>\. Pin: scripts\/security-tools\.json/u
+  );
+});
+
+test('no workflow or Dockerfile installs a gate binary with --tool', () => {
+  const root = process.cwd();
+  const files = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name === 'Dockerfile' || entry.name.startsWith('Dockerfile.'))
+        files.push(path);
+    }
+  };
+  walk(join(root, '.github/workflows'));
+  walk(join(root, 'containers'));
+  for (const name of readdirSync(join(root, '.github/workflows'))) {
+    if (/\.ya?ml$/u.test(name)) files.push(join(root, '.github/workflows', name));
+  }
+  const hits = files.filter((file) => /--tool\b/u.test(readFileSync(file, 'utf8')));
+  assert.deepEqual(hits, []);
 });

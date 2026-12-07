@@ -404,7 +404,7 @@ test('release workflow builds NanoHost natively and publishes one checksummed po
     .filter(Boolean)
     .join('\n');
   assert.match(nativeCommands, /cargo auditable build --locked --release/);
-  assert.match(nativeCommands, /install-security-tools\.mjs --tool cargo-auditable/u);
+  assert.match(nativeCommands, /install-security-tools\.mjs --all/u);
   assert.match(nativeCommands, /nanohost --version/);
   assert.doesNotMatch(nativeCommands, /rustup|mise (?:exec|run)/u);
   assert.ok(
@@ -1178,8 +1178,7 @@ test('Worker publication and final verification retain the reviewed cadence step
     'Checkout',
     'Download image release records',
     'Set up pinned release verification tools',
-    'Install the legacy SBOM scanner',
-    'Install checksum-bound workflow tools',
+    'Install checksum-bound security tools',
     'Lint before registry credentials',
     'Set up release Docker Buildx',
     'Read-only release registry login',

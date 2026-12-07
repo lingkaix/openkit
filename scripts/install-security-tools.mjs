@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Install only the committed, checksum-bound development security tools. */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -61,14 +61,54 @@ export async function installSecurityTool({ tool, directory, architecture = proc
   }
 }
 
-/** Install only when the operator supplies both the tool and destination. */
+function toolPins() {
+  return JSON.parse(readFileSync(new URL('./security-tools.json', import.meta.url), 'utf8'));
+}
+
+/** The version line a gate accepts for one pinned binary. */
+function expectedVersion(name, version) {
+  if (name === 'zizmor') return `zizmor ${version}`;
+  if (name === 'osv-scanner') return `osv-scanner version: ${version}`;
+  return version;
+}
+
+/**
+ * Refuse a missing or unpinned gate binary. The gate does not skip and does not download.
+ *
+ * @param {string} name Tool key in scripts/security-tools.json.
+ * @param {NodeJS.ProcessEnv} [env] Environment for the version probe.
+ */
+export function requireTool(name, env = process.env) {
+  const version = toolPins()[name]?.version;
+  if (!version) throw Error(`Unknown security tool ${name}`);
+  const probe = spawnSync(name, ['--version'], { encoding: 'utf8', env, timeout: 10000 });
+  const stdout = (probe.stdout ?? '').trim();
+  const observed = name === 'zizmor' ? stdout : (stdout.split('\n')[0]?.trim() ?? '');
+  const found = probe.error || probe.status !== 0 || !observed ? 'absent' : observed;
+  if (found !== expectedVersion(name, version)) {
+    const environment =
+      env?.OPENKIT_TEST_ENVIRONMENT || process.env.OPENKIT_TEST_ENVIRONMENT || 'unset';
+    throw Error(
+      `${name} ${version} required by this gate; found ${found} in environment ${environment}. Install: pnpm security:tools --tool ${name} --directory <dir on PATH>. Pin: scripts/security-tools.json`
+    );
+  }
+}
+
+/** Install every manifest entry, or one named tool, into the destination. */
 async function main() {
   const { values } = parseArgs({
-    options: { tool: { type: 'string' }, directory: { type: 'string' } },
+    options: {
+      all: { type: 'boolean' },
+      tool: { type: 'string' },
+      directory: { type: 'string' },
+    },
   });
-  if (!values.tool || !values.directory)
-    throw Error('Use --tool <name> --directory <tool-directory>');
-  await installSecurityTool({ tool: values.tool, directory: values.directory });
+  if (!values.directory || Boolean(values.all) === Boolean(values.tool))
+    throw Error(
+      'Use --all --directory <tool-directory> or --tool <name> --directory <tool-directory>'
+    );
+  const names = values.all ? Object.keys(toolPins()) : [values.tool];
+  for (const tool of names) await installSecurityTool({ tool, directory: values.directory });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

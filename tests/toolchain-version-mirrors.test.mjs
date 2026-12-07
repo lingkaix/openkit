@@ -27,7 +27,8 @@ const testImageDockerfile = read('containers/test-env/Dockerfile');
  * @returns {string} Declared version value.
  */
 function misePinFrom(source, relativePath, tool) {
-  const match = source.match(new RegExp(`^${tool}\\s*=\\s*"([^"]+)"`, 'mu'));
+  const escaped = tool.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const match = source.match(new RegExp(`^"?${escaped}"?\\s*=\\s*"([^"]+)"`, 'mu'));
   assert.ok(match, `${relativePath} does not pin ${tool}`);
   return match[1];
 }
@@ -66,7 +67,7 @@ test('.mise.toml stays a version anchor and defines no tasks', () => {
 });
 
 test('every declaration of the pnpm version agrees', () => {
-  const pinned = misePin('pnpm');
+  const pinned = misePin('npm:pnpm');
   assert.match(
     pinned,
     /^\d+\.\d+\.\d+$/u,

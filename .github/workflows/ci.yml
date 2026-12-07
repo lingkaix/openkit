@@ -341,7 +341,7 @@ jobs:
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           cache: false
-          install_args: node pnpm
+          install_args: node npm:pnpm
       - name: Set up Docker Buildx for live immutable identity checks
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Authenticate read-only release registry checks
@@ -941,7 +941,7 @@ jobs:
           install_args: node
       - name: Install checksum-bound auditable Cargo wrapper
         run: |
-          node scripts/install-security-tools.mjs --tool cargo-auditable --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
 
       - name: Build and inspect the pinned NanoHost binary
@@ -988,7 +988,7 @@ jobs:
           install_args: node
       - name: Install checksum-bound auditable Cargo wrapper
         run: |
-          node scripts/install-security-tools.mjs --tool cargo-auditable --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
 
       - name: Build and inspect the pinned NanoHost binary
@@ -1594,12 +1594,10 @@ jobs:
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           cache: false
-          install_args: node pnpm
+          install_args: node npm:pnpm
       - name: Install checksum-bound inventory and workflow tools
         run: |
-          node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
-          node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
-          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Lint before registry credentials
         run: node scripts/check-workflows.mjs --all
@@ -1961,7 +1959,7 @@ jobs:
           path: candidate-diagnostic
       - name: Install checksum-bound scanner
         run: |
-          node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Diagnose current platform digests without granting release admission
         env:
@@ -2018,9 +2016,7 @@ jobs:
       - name: Install checksum-bound security tools and lint before credentials
         if: env.DIRECT == 'false'
         run: |
-          node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
-          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
-          node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
           PATH="${RUNNER_TEMP}/security-tools:${PATH}" node scripts/check-workflows.mjs --all
       - name: Set up Docker Buildx
@@ -2738,14 +2734,10 @@ jobs:
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           cache: false
-          install_args: node pnpm
-      - name: Install the legacy SBOM scanner
-        if: env.DIRECT == 'false'
-        run: node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
-      - name: Install checksum-bound workflow tools
+          install_args: node npm:pnpm
+      - name: Install checksum-bound security tools
         run: |
-          node scripts/install-security-tools.mjs --tool zizmor --directory "${RUNNER_TEMP}/security-tools"
-          node scripts/install-security-tools.mjs --tool actionlint --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Lint before registry credentials
         run: node scripts/check-workflows.mjs --all
@@ -2896,7 +2888,7 @@ jobs:
         uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           cache: false
-          install_args: node pnpm
+          install_args: node npm:pnpm
       - name: Install integrity verifier dependencies without lifecycle scripts
         run: pnpm install --frozen-lockfile --ignore-scripts
 

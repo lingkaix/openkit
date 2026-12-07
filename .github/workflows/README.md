@@ -78,7 +78,7 @@ Run `node --test tests/release-workflow.test.mjs tests/release-preflight.test.mj
 
 Run `git diff --check` before finishing.
 
-If `actionlint` is available locally, run it against workflow files.
+`actionlint` is required. `node scripts/check-workflows.mjs --all` runs the pinned binary and fails when it is missing or the wrong version.
 
 The final candidate registry-admission job has read-only package access. It retains exact-source index and immutable-identity observations for local admission through repository artifacts. Direct stable uses this observation from its complete candidate run. A permitted registry-only retry observation binds to C and the original successful candidate attempt. It rechecks the immutable image identities. [Direct stable candidate admission](legacy:docs/specs/20260829-release_management.md#cut-and-candidate-admission)
 

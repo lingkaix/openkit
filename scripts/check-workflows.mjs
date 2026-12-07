@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import toolPins from './security-tools.json' with { type: 'json' };
+import { requireTool } from './install-security-tools.mjs';
 
 /** Read the selected Git change, including staged file contents at pre-commit. */
 export function changedFiles({
@@ -40,9 +40,7 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
   if (!all && !(files ?? changedFiles({ repoRoot })).some(watches)) return;
   // Offline lint needs no credentials. In particular, an empty token is not an unset token.
   const env = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, ZIZMOR_OFFLINE: 'true' };
-  const version = spawnSync('zizmor', ['--version'], { encoding: 'utf8', env });
-  if (version.status !== 0 || version.stdout.trim() !== `zizmor ${toolPins.zizmor.version}`)
-    throw Error('Pinned zizmor is required; install the committed security tools');
+  requireTool('zizmor', env);
   const result = spawnSync(
     'zizmor',
     ['--offline', '--format', 'json', '--no-progress', '.github/workflows'],
@@ -53,8 +51,8 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
       env,
     }
   );
-  if (result.error || result.status === null)
-    throw Error('Pinned zizmor is required; install the committed security tools');
+  if (result.error) requireTool('zizmor', env);
+  if (result.status === null) throw Error('Workflow lint returned no valid report');
   let findings;
   try {
     findings = JSON.parse(result.stdout);
@@ -73,10 +71,7 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
   }
   if (result.status !== 0 || active.length)
     throw Error(`Workflow lint refused (${active.length} findings)`);
-  const actionlintVersion = spawnSync('actionlint', ['-version'], { encoding: 'utf8', env });
-  const actionlintLine = (actionlintVersion.stdout ?? '').split('\n')[0]?.trim();
-  if (actionlintVersion.status !== 0 || actionlintLine !== toolPins.actionlint.version)
-    throw Error('Pinned actionlint is required; install the committed security tools');
+  requireTool('actionlint', env);
   const contexts = spawnSync(
     'actionlint',
     ['-no-color', '-oneline', '-shellcheck=', '-pyflakes='],
@@ -87,8 +82,8 @@ export function checkWorkflows({ repoRoot = process.cwd(), all = false, files } 
       env,
     }
   );
-  if (contexts.error || contexts.status === null)
-    throw Error('Pinned actionlint is required; install the committed security tools');
+  if (contexts.error) requireTool('actionlint', env);
+  if (contexts.status === null) throw Error('Workflow lint returned no valid report');
   const contextFindings = `${contexts.stdout ?? ''}${contexts.stderr ?? ''}`
     .split('\n')
     .map((line) => line.trim())

@@ -110,10 +110,7 @@ RUN npm ci --prefix /opt/openkit-browser-tools --ignore-scripts --no-audit --no-
   && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/install-security-tools.mjs scripts/security-tools.json /usr/local/lib/openkit/security-tools/
-RUN node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool zizmor --directory /usr/local/bin \
-  && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool actionlint --directory /usr/local/bin \
-  && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool osv-scanner --directory /usr/local/bin \
-  && node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --tool cargo-auditable --directory /usr/local/bin
+RUN node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --all --directory /usr/local/bin
 
 # Deterministic credential tests consume these real CLIs against loopback fake services.
 # Keep every supplier version/hash committed; stage ALL verified bytes before installation.

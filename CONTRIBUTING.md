@@ -64,7 +64,7 @@ Follow [`docs/cookbooks/nanohost-real-use-host.md`](./docs/cookbooks/nanohost-re
 bash scripts/repo-init.sh
 
 # Install the checksum-pinned workflow linter for native Linux checks
-pnpm security:tools --tool zizmor --directory "$HOME/.local/bin"
+pnpm security:tools --all --directory "$HOME/.local/bin"
 
 # Verify the repository baseline
 pnpm verify
