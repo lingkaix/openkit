@@ -1203,7 +1203,10 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(artifact.origin.turnId, task.turn.id);
   }
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
-  assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
+  assert.deepEqual(
+    collections,
+    reusableHandle ? ['baseline', 'capture'] : ['baseline', 'capture', 'capture']
+  );
   assert.ok(importCount >= 1);
   return {
     turnId: task.turn.id,
