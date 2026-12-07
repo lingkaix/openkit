@@ -9,7 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { connect, createServer } from 'node:http2';
+import { type ClientHttp2Session, connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -31,23 +31,36 @@ import type {
   UpsertNanoHostRuntimeTargetInput,
 } from '../runtime/nanohost-runtime-target.js';
 import { mutateNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from '../storage/control-store-worker-client.js';
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
+import { vaultEpochFenceOccurrence } from '../storage/nanohost-epoch-invalidation.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
+import { storageRequestId } from '../storage/storage-owner.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
-import { createAppWithLocalIdentity as createApp } from '../test-support/app.js';
+import {
+  type CreateAppOptions,
+  createAppWithLocalIdentity as createApp,
+} from '../test-support/app.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
-import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import {
+  postStockNanoHost,
+  TEST_CREATE_RECEIPT_STORE_ID,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
+} from '../test-support/stock-nanohost-peer.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import type { BetterAuthServer } from './middleware.js';
 import * as nanoHostOperations from './nanohost-operations.js';
@@ -219,7 +232,11 @@ function configuredNanoHost(slotRoot: string, dataRoot: string) {
 }
 
 /** Runs the App's private listener over a real physical HTTP/2 connection. */
-async function admitEnrolledHost(app: ReturnType<typeof createApp>, token: string) {
+async function admitEnrolledHost(
+  app: ReturnType<typeof createApp>,
+  token: string,
+  onAdmitted?: (client: ClientHttp2Session) => Promise<void>
+) {
   const { nanoHostFetch } = createListenerFetches(app.fetch);
   const listener = serve({ fetch: nanoHostFetch, createServer, hostname: '127.0.0.1', port: 0 });
   await once(listener, 'listening');
@@ -241,7 +258,9 @@ async function admitEnrolledHost(app: ReturnType<typeof createApp>, token: strin
     request.end('{}');
     const [response] = await headers;
     await ended;
-    return { status: response[':status'], body: JSON.parse(Buffer.concat(chunks).toString()) };
+    const status = response[':status'];
+    if (status === 200) await onAdmitted?.(client);
+    return { status, body: JSON.parse(Buffer.concat(chunks).toString()) };
   } finally {
     client.destroy();
     await new Promise<void>((resolve) => listener.close(() => resolve()));
@@ -276,7 +295,7 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
         mkdirSync(join(dataRoot, 'config'), { recursive: true });
         const authored = JSON.stringify({ schemaVersion: 1, mode: 'server', nanohost });
         writeFileSync(configPath, authored);
-        const makeApp = (nanoHostStorage: Awaited<ReturnType<typeof openAdmittedTestNanoHost>>) =>
+        const makeApp = (nanoHostStorage: NonNullable<CreateAppOptions['nanoHostStorage']>) =>
           createApp({
             coreDb,
             dataRoot,
@@ -287,6 +306,9 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
             enableNanoHostEnrollment: true,
           });
         const before = await openAdmittedTestNanoHost(coreDb);
+        const admit = authority.admit;
+        // An abrupt exit loses the old process's close publication. Boot must fence that ready epoch.
+        authority.admit = (input) => admit({ ...input, onClose: () => undefined });
         const app = makeApp(before);
         const response = await app.request(
           ...operationRequest(
@@ -331,9 +353,28 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
         const { secretPath, companionPath } = host.credentialSlots.A;
         expect(readFileSync(companionPath, 'utf8')).toContain(`deployment_id=${deploymentId}\n`);
         const token = readFileSync(secretPath, 'utf8').trim();
-        expect(await admitEnrolledHost(app, token)).toMatchObject({
+        const physicalEpoch = TEST_NANOHOST_PHYSICAL_EPOCH;
+        const initial = await admitEnrolledHost(app, token, async (client) => {
+          const readiness = await postStockNanoHost(
+            client,
+            '/api/nanohost/transport/session/readiness',
+            { physicalEpoch, receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID }
+          );
+          expect(readiness).toEqual({ status: 204, body: '' });
+        });
+        expect(initial).toMatchObject({
           status: 200,
           body: { deploymentId, connectionGeneration: 1 },
+        });
+        expect(before.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
+          state: 'ready',
+          value: {
+            deploymentId,
+            connectionGeneration: 1,
+            ready: true,
+            freshEmpty: true,
+            physicalEpoch,
+          },
         });
 
         // Reopen both owners and run the same restart fence as index.ts before admission.
@@ -341,18 +382,64 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
         coreDb = openCoreDb(dataRoot);
+        const { path, contentMount } = nativeProductScope(dataRoot, { kind: 'server' });
+        await getControlStoreWorkerClient().open({
+          database: `core:${path}`,
+          path,
+          dataRoot,
+          create: false,
+          initialize: 'core',
+          productOwner: { kind: 'server' },
+          contentMount,
+        });
         const after = await reopenAdmittedTestNanoHost(coreDb);
         const fenced = await transitionAdmittedNanoHostRuntimeTarget(after.value, {
           kind: 'restart',
           observedAt: new Date().toISOString(),
         });
-        expect(fenced.state).toBe('ready');
+        const original = await after.value.owner.readEpochInvalidation(
+          storageRequestId(
+            vaultEpochFenceOccurrence({
+              deploymentId,
+              runtimeTargetId: host.identityId,
+              physicalEpoch,
+              generation: '1',
+            })
+          )
+        );
         authority = createNanoHostTransportSessionAuthority();
-        const restarted = makeApp(after);
-        expect(await admitEnrolledHost(restarted, token)).toMatchObject({
-          status: 200,
-          body: { deploymentId, connectionGeneration: 2 },
+        const restarted = makeApp(
+          fenced.state === 'unavailable' ? { ...fenced, owner: 'nanohost' } : after
+        );
+        const admission = await admitEnrolledHost(restarted, token);
+        expect({
+          restart: fenced.state,
+          reason: fenced.state === 'unavailable' ? fenced.reason : null,
+          admissionStatus: admission.status,
+          admissionCode: admission.body.code ?? null,
+        }).toEqual({
+          restart: 'ready',
+          reason: null,
+          admissionStatus: 200,
+          admissionCode: null,
         });
+        expect(original).toMatchObject({
+          state: 'ready',
+          value: {
+            deploymentId,
+            expectedGeneration: '1',
+            target: { runtimeTargetId: host.identityId, physicalEpoch },
+          },
+        });
+        if (original.state !== 'ready' || !original.value)
+          throw new Error('The restart did not retain its original epoch fence.');
+        await expect(
+          after.value.kernel.inspectNanoHostEpochFence(original.value)
+        ).resolves.toMatchObject({
+          state: 'ready',
+          value: { state: 'settled', receipt: { disposition: 'applied', intent: original.value } },
+        });
+        expect(admission.body).toMatchObject({ deploymentId, connectionGeneration: 2 });
         const target = await restarted.request(
           ...operationRequest(
             'nanohost.runtime-target',

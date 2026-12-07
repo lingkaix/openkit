@@ -60,7 +60,6 @@ describe('nanocore e2e server boot', () => {
       secretPath: join(slots, `${name}.token`),
       companionPath: join(slots, `${name}.env`),
     });
-    const deploymentId = 'dep_0190f4c8-0000-7000-8000-000000000602';
     const identityId = 'fresh-enrollment';
     try {
       const port = await findOpenPort();
@@ -77,7 +76,6 @@ describe('nanocore e2e server boot', () => {
             bind: { host: '127.0.0.1', port: nanoHostPort },
             credentialRef: 'nanohost-transport:fresh-enrollment',
             credentialSlots: { A: slot('A'), B: slot('B') },
-            deploymentId,
             identityId,
             rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
           },
@@ -89,6 +87,10 @@ describe('nanocore e2e server boot', () => {
         port,
         useSimulator: false,
       });
+      const { deploymentId } = JSON.parse(
+        await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+      ) as { deploymentId: string };
+      expect(deploymentId).toMatch(/^dep_[0-9a-f-]{36}$/);
       const token = await completeServerBootstrap(harness);
       const url = `${harness.baseUrl}/api/app/operations/nanohost.enroll`;
       const request = {
@@ -102,11 +104,16 @@ describe('nanocore e2e server boot', () => {
       const enrollment = await fetch(url, request);
       const body = (await enrollment.json()) as { code?: string };
       expect(enrollment.status, body.code).toBe(201);
-      expect(body).toMatchObject({ deploymentId, identityId, targetSlot: 'A' });
+      expect(body).toMatchObject({
+        deploymentId,
+        identityId,
+        record: { deploymentId },
+        targetSlot: 'A',
+      });
       expect(await lstat(slot('A').secretPath)).toMatchObject({ mode: 0o100600 });
       const companion = await readFile(slot('A').companionPath, 'utf8');
-      expect(companion).toContain(`=${deploymentId}\n`);
-      expect(companion).toContain(`=${identityId}\n`);
+      expect(companion).toContain(`deployment_id=${deploymentId}\n`);
+      expect(companion).toContain(`identity_id=${identityId}\n`);
       const duplicate = await fetch(url, request);
       expect(duplicate.status).toBe(409);
       await expect(duplicate.json()).resolves.toMatchObject({ code: 'nanohost_already_enrolled' });
