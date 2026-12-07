@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, ContentReferenceSchema, formatReferenceUri } from '@openkit/protocol';
 import { LocalStorage } from '@openkit/storage';
+import { applyEdits, modify } from 'jsonc-parser';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { readDefaultKnowledgeBaseId, readKnowledgeMounts } from '../config/knowledge-base.js';
@@ -675,6 +676,238 @@ describe('Knowledge package public operation round trip', () => {
 });
 
 describe('Independent package boundary probes', () => {
+  it('imports a valid package into a Workspace created through public workspace.create', async () => {
+    const f = await fixture();
+    const capturedAt = '2026-10-20T00:00:00.000Z';
+    const ownerScope = { kind: 'workspace' as const, workspaceId: f.source.id };
+    const content = serializeKnowledgePageFixture(
+      {
+        title: 'Public Workspace import witness',
+        content: 'This page proves package import into a public Workspace.\n',
+        createdAt: capturedAt,
+        updatedAt: capturedAt,
+      },
+      ownerScope
+    );
+    const page = await f.call('knowledge.notebook.create', f.source.id, {
+      baseRevision: f.source.notebook.publishedRevision(),
+      path: 'public-workspace-import.md',
+      content,
+      summary: 'Publish the public Workspace import witness page.',
+    });
+    expect(page.status, JSON.stringify(page.body)).toBe(200);
+    const exported = await f.transfer('export', f.source.id);
+    expect(exported.status, await exported.clone().text()).toBe(200);
+    const archive = Buffer.from(await exported.arrayBuffer());
+
+    const created = await f.app.request(
+      ...operationRequest(
+        'workspace.create',
+        {},
+        {
+          body: JSON.stringify({
+            requestId: randomUUID(),
+            name: 'Public Knowledge package target',
+          }),
+        }
+      )
+    );
+    expect(created.status, await created.clone().text()).toBe(201);
+    const workspace = (await created.json()) as { id: string };
+    const selection = readTestWorkspaceNotebookSelection(f.dataRoot, workspace.id);
+    const seedRevision = selection.notebook.publishedRevision();
+    expect(selection.notebook.readRevision(seedRevision).metadata.producer).toEqual({
+      kind: 'user',
+      id: f.userId,
+    });
+
+    const imported = await f.transfer('import', workspace.id, archive);
+    expect(imported.status, await imported.clone().text()).toBe(200);
+    const result = await imported.json();
+    expect(result).toMatchObject({ workspaceId: workspace.id });
+    const importedSelection = readTestWorkspaceNotebookSelection(f.dataRoot, workspace.id);
+    expect(result.notebookRevision).toBe(importedSelection.head.notebookCommit);
+    expect(importedSelection.notebook.readRevision(result.notebookRevision).parentRevision).toBe(
+      seedRevision
+    );
+    const files = importedSelection.notebook.readRevision(result.notebookRevision).files;
+    const importedContent = files['public-workspace-import.md'];
+    expect(importedContent).toBeDefined();
+    const listed = await f.call('knowledge.notebook.list', workspace.id);
+    expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+    expect(listed.body.notebookRevision).toBe(result.notebookRevision);
+    expect(listed.body.pages).toContainEqual({
+      id: 'public-workspace-import',
+      path: 'public-workspace-import.md',
+      content: importedContent,
+      contentDigest: digest(importedContent!),
+    });
+  });
+
+  it('refuses import when a public Workspace default mount was renamed, preserving configuration bytes', async () => {
+    const f = await fixture();
+    const capturedAt = '2026-10-20T00:00:00.000Z';
+    const ownerScope = { kind: 'workspace' as const, workspaceId: f.source.id };
+    const content = serializeKnowledgePageFixture(
+      {
+        title: 'Renamed mount refusal witness',
+        content: 'This page must not replace an authored mount declaration.\n',
+        createdAt: capturedAt,
+        updatedAt: capturedAt,
+      },
+      ownerScope
+    );
+    const page = await f.call('knowledge.notebook.create', f.source.id, {
+      baseRevision: f.source.notebook.publishedRevision(),
+      path: 'renamed-mount-refusal.md',
+      content,
+      summary: 'Publish the renamed mount refusal witness page.',
+    });
+    expect(page.status, JSON.stringify(page.body)).toBe(200);
+    const exported = await f.transfer('export', f.source.id);
+    expect(exported.status, await exported.clone().text()).toBe(200);
+    const archive = Buffer.from(await exported.arrayBuffer());
+
+    const created = await f.app.request(
+      ...operationRequest(
+        'workspace.create',
+        {},
+        {
+          body: JSON.stringify({
+            requestId: randomUUID(),
+            name: 'Renamed mount Knowledge package target',
+          }),
+        }
+      )
+    );
+    expect(created.status, await created.clone().text()).toBe(201);
+    const workspace = (await created.json()) as { id: string };
+    const configPath = join(f.dataRoot, 'workspaces', workspace.id, 'config', 'workspace.jsonc');
+    const createdConfig = readFileSync(configPath, 'utf8');
+    const renamedConfig = applyEdits(
+      createdConfig,
+      modify(createdConfig, ['workspace', 'knowledgeMounts', 0, 'name'], 'customer-originals', {
+        formattingOptions: { insertSpaces: true, tabSize: 2 },
+      })
+    );
+    expect(renamedConfig).not.toBe(createdConfig);
+    writeFileSync(configPath, renamedConfig);
+    expect(
+      readKnowledgeMounts({
+        dataRoot: f.dataRoot,
+        scope: { kind: 'workspace', workspaceId: workspace.id },
+      })[0]?.name
+    ).toBe('customer-originals');
+    const seedRevision = readTestWorkspaceNotebookSelection(
+      f.dataRoot,
+      workspace.id
+    ).notebook.publishedRevision();
+
+    const refused = await f.transfer('import', workspace.id, archive);
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    const refusal = await refused.json();
+    expect(refusal).toMatchObject({ code: 'conflict' });
+    expect(refusal.message).toContain('creation-owned default managed mount');
+    expect(readFileSync(configPath, 'utf8')).toBe(renamedConfig);
+    expect(
+      readTestWorkspaceNotebookSelection(f.dataRoot, workspace.id).notebook.publishedRevision()
+    ).toBe(seedRevision);
+  });
+
+  it('refuses import when workspace config declares knowledgeMounts twice, preserving bytes and head', async () => {
+    const f = await fixture();
+    const capturedAt = '2026-10-20T00:00:00.000Z';
+    const ownerScope = { kind: 'workspace' as const, workspaceId: f.source.id };
+    const content = serializeKnowledgePageFixture(
+      {
+        title: 'Duplicate mount refusal witness',
+        content: 'This page must not replace an ambiguous mount declaration.\n',
+        createdAt: capturedAt,
+        updatedAt: capturedAt,
+      },
+      ownerScope
+    );
+    const page = await f.call('knowledge.notebook.create', f.source.id, {
+      baseRevision: f.source.notebook.publishedRevision(),
+      path: 'duplicate-mount-refusal.md',
+      content,
+      summary: 'Publish the duplicate mount refusal witness page.',
+    });
+    expect(page.status, JSON.stringify(page.body)).toBe(200);
+    const sourceConfigPath = join(
+      f.dataRoot,
+      'workspaces',
+      f.source.id,
+      'config',
+      'workspace.jsonc'
+    );
+    const sourceConfig = JSON.parse(readFileSync(sourceConfigPath, 'utf8'));
+    const [sourceMount] = readKnowledgeMounts({ dataRoot: f.dataRoot, scope: ownerScope });
+    sourceConfig.workspace.knowledgeMounts = [{ ...sourceMount, name: 'package-originals' }];
+    writeFileSync(sourceConfigPath, `${JSON.stringify(sourceConfig, null, 2)}\n`);
+    const exported = await f.transfer('export', f.source.id);
+    expect(exported.status, await exported.clone().text()).toBe(200);
+    const archive = Buffer.from(await exported.arrayBuffer());
+    const manifest = JSON.parse(
+      tarFiles(archive).get('manifest.json')?.bytes.toString('utf8') ?? ''
+    );
+    expect(manifest.mounts[0].name).toBe('package-originals');
+
+    const created = await f.app.request(
+      ...operationRequest(
+        'workspace.create',
+        {},
+        {
+          body: JSON.stringify({
+            requestId: randomUUID(),
+            name: 'Duplicate mount Knowledge package target',
+          }),
+        }
+      )
+    );
+    expect(created.status, await created.clone().text()).toBe(201);
+    const workspace = (await created.json()) as { id: string };
+    const targetOwnerScope = { kind: 'workspace' as const, workspaceId: workspace.id };
+    const knowledgeBaseId = readDefaultKnowledgeBaseId({
+      dataRoot: f.dataRoot,
+      scope: targetOwnerScope,
+    });
+    const configPath = join(f.dataRoot, 'workspaces', workspace.id, 'config', 'workspace.jsonc');
+    const createdConfig = readFileSync(configPath, 'utf8');
+    const marker = '"knowledgeMounts": [';
+    const insertion = createdConfig.indexOf(marker);
+    expect(insertion).toBeGreaterThanOrEqual(0);
+    const authoredMount = {
+      name: 'customer-originals',
+      backend: 'local',
+      root: 'raw',
+      default: true,
+      knowledgeBaseId,
+    };
+    const duplicatedConfig = `${createdConfig.slice(0, insertion)}"knowledgeMounts": ${JSON.stringify(
+      [authoredMount]
+    )},\n    ${createdConfig.slice(insertion)}`;
+    writeFileSync(configPath, duplicatedConfig);
+    expect(readKnowledgeMounts({ dataRoot: f.dataRoot, scope: targetOwnerScope })[0]?.name).toBe(
+      'managed'
+    );
+    const seedRevision = readTestWorkspaceNotebookSelection(
+      f.dataRoot,
+      workspace.id
+    ).notebook.publishedRevision();
+
+    const refused = await f.transfer('import', workspace.id, archive);
+    expect(refused.status, await refused.clone().text()).toBe(409);
+    const refusal = await refused.json();
+    expect(refusal).toMatchObject({ code: 'conflict' });
+    expect(refusal.message).toContain('unambiguous');
+    expect(refusal.message).toContain('knowledgeMounts');
+    expect(readFileSync(configPath, 'utf8')).toBe(duplicatedConfig);
+    expect(
+      readTestWorkspaceNotebookSelection(f.dataRoot, workspace.id).notebook.publishedRevision()
+    ).toBe(seedRevision);
+  });
+
   it('refuses a differing-schema package after native target maintenance without changing the target', async () => {
     const f = await fixture();
     const importedSchema = `${f.source.selection.scopeSchemaText}\n# Maintained-target refusal package.\n`;
@@ -702,7 +935,10 @@ describe('Independent package boundary probes', () => {
 
     const refused = await f.transfer('import', f.target.id, archive);
     expect(refused.status, await refused.clone().text()).toBe(409);
-    expect(await refused.json()).toMatchObject({ code: 'conflict' });
+    const refusal = await refused.json();
+    expect(refusal).toMatchObject({ code: 'conflict' });
+    expect(refusal.message).toContain('unchanged empty Notebook seed');
+    expect(refusal.message).toContain('only its initial revision');
     expect(f.target.selection.head).toEqual(before.head);
     expect(f.target.selection.scopeSchemaText).toBe(before.scopeSchemaText);
     expect(knowledgeFiles(f.target.root)).toEqual(beforeFiles);

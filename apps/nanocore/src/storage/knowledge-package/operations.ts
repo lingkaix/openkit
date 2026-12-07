@@ -11,9 +11,13 @@ import {
   removeKnowledgePackageFilesSync,
   writePrivateMetadataText,
 } from '@openkit/storage';
-import { applyEdits, modify } from 'jsonc-parser';
+import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { parseJsoncObject } from '../../config/jsonc.js';
-import { readDefaultKnowledgeBaseId, readKnowledgeMounts } from '../../config/knowledge-base.js';
+import {
+  creationManagedKnowledgeMount,
+  readDefaultKnowledgeBaseId,
+  readKnowledgeMounts,
+} from '../../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../../config/runtime-config.js';
 import { findWorkspaceConfig } from '../../config/runtime-config.js';
 import { DEFAULT_NOTEBOOK_INDEX, NotebookError } from '../../knowledge/notebook.js';
@@ -257,20 +261,128 @@ function requireBootstrapOnly(input: {
     (parsedSchema.ok &&
       parsedSchema.schema.createdAt !== undefined &&
       schemaText === createDefaultScopeKnowledgeSchemaText(parsedSchema.schema.createdAt));
-  if (
-    graph.revisions.length !== 1 ||
-    seed.parentRevision !== null ||
-    seed.metadata.producer.kind !== 'system' ||
-    seed.metadata.producer.id !== 'notebook-initializer' ||
-    Object.keys(seed.files).length !== 1 ||
-    seed.files['index.md'] !== DEFAULT_NOTEBOOK_INDEX ||
-    Object.keys(input.selection.notebook.readSourcePointers(seed.revision)).length ||
-    input.store.listKnowledgeProposals(input.workspaceId).length ||
-    !defaultSchema ||
-    (existsSync(join(input.root, 'raw')) && readdirSync(join(input.root, 'raw')).length)
-  )
-    throw new NotebookError('conflict', seed.revision);
+  const emptySeedProducer =
+    seed.metadata.producer.kind === 'user' ||
+    (seed.metadata.producer.kind === 'system' &&
+      seed.metadata.producer.id === 'notebook-initializer');
+  const failures: string[] = [];
+  if (graph.revisions.length !== 1 || seed.parentRevision !== null)
+    failures.push('the Notebook must contain only its initial revision');
+  if (!emptySeedProducer)
+    failures.push(
+      'the initial revision must be attributed to the creating User or the system notebook initializer'
+    );
+  if (Object.keys(seed.files).length !== 1 || seed.files['index.md'] !== DEFAULT_NOTEBOOK_INDEX)
+    failures.push('the initial revision must contain only the default empty index page');
+  if (Object.keys(input.selection.notebook.readSourcePointers(seed.revision)).length)
+    failures.push('the initial revision must not have Source pointers');
+  if (input.store.listKnowledgeProposals(input.workspaceId).length)
+    failures.push('the Workspace must not have Knowledge proposals');
+  if (!defaultSchema) failures.push('the Workspace must retain its default Knowledge schema');
+  if (existsSync(join(input.root, 'raw')) && readdirSync(join(input.root, 'raw')).length)
+    failures.push('the Knowledge Base must not contain raw originals');
+  if (failures.length)
+    throw new OperationError(
+      'conflict',
+      `Knowledge package import requires an unchanged empty Notebook seed: ${failures.join('; ')}.`,
+      409
+    );
   return seed;
+}
+
+/** Returns object values for one key without collapsing duplicate declarations. */
+function jsoncObjectPropertyValues(node: JsoncNode, key: string): JsoncNode[] {
+  if (node.type !== 'object' || !node.children) return [];
+  return node.children.flatMap((property) => {
+    const children = property.children;
+    if (property.type !== 'property' || children?.length !== 2) return [];
+    const [keyNode, valueNode] = children;
+    if (!keyNode || !valueNode) return [];
+    return keyNode.value === key ? [valueNode] : [];
+  });
+}
+
+/** Requires one declaration at every segment of the workspace mount path. */
+function requireUnambiguousPathValue(node: JsoncNode, key: string): JsoncNode | undefined {
+  const matches = jsoncObjectPropertyValues(node, key);
+  if (matches.length > 1)
+    throw new OperationError(
+      'conflict',
+      'Knowledge package import requires an unambiguous config/workspace.jsonc workspace.knowledgeMounts declaration.',
+      409
+    );
+  return matches[0];
+}
+
+/** Converts one JSONC node after its path has been proved unambiguous. */
+function jsoncValue(node: JsoncNode): unknown {
+  if (node.type === 'array') return (node.children ?? []).map(jsoncValue);
+  if (node.type === 'object') {
+    const value: Record<string, unknown> = {};
+    for (const property of node.children ?? []) {
+      const children = property.children;
+      if (property.type !== 'property' || children?.length !== 2)
+        throw new NotebookError('recovery_required');
+      const [keyNode, valueNode] = children;
+      if (!keyNode || !valueNode) throw new NotebookError('recovery_required');
+      value[keyNode.value] = jsoncValue(valueNode);
+    }
+    return value;
+  }
+  return node.value;
+}
+
+/** Finds the sole workspace Knowledge mount declaration, or undefined when absent. */
+function requireUnambiguousKnowledgeMounts(source: string): JsoncNode | undefined {
+  parseJsoncObject(source, 'config/workspace.jsonc');
+  const tree = parseTree(source, [], { allowTrailingComma: true, disallowComments: false });
+  if (!tree) throw new NotebookError('recovery_required');
+  const workspace = requireUnambiguousPathValue(tree, 'workspace');
+  if (!workspace) return undefined;
+  return requireUnambiguousPathValue(workspace, 'knowledgeMounts');
+}
+
+/** Compares a JSONC object with an expected closed primitive shape, including duplicate keys as differences. */
+function matchesExactPrimitiveObject(node: JsoncNode, expected: Record<string, unknown>): boolean {
+  if (node.type !== 'object' || !node.children) return false;
+  const expectedEntries = new Map(Object.entries(expected));
+  if (node.children.length !== expectedEntries.size) return false;
+  const seen = new Set<string>();
+  for (const property of node.children) {
+    const children = property.children;
+    if (property.type !== 'property' || children?.length !== 2) return false;
+    const [keyNode, valueNode] = children;
+    if (!keyNode || !valueNode) return false;
+    if (
+      typeof keyNode.value !== 'string' ||
+      seen.has(keyNode.value) ||
+      !expectedEntries.has(keyNode.value) ||
+      !['string', 'number', 'boolean', 'null'].includes(valueNode.type) ||
+      valueNode.value !== expectedEntries.get(keyNode.value)
+    )
+      return false;
+    seen.add(keyNode.value);
+  }
+  return seen.size === expectedEntries.size;
+}
+
+/** Requires the exact mount declaration written by fresh Workspace creation and returns its JSONC node. */
+function requireCreationManagedMount(source: string, knowledgeBaseId: string): JsoncNode {
+  const mountsNode = requireUnambiguousKnowledgeMounts(source);
+  const creationMount = creationManagedKnowledgeMount(knowledgeBaseId);
+  const firstMount = mountsNode?.children?.[0];
+  const matches =
+    mountsNode?.type === 'array' &&
+    mountsNode.children?.length === 1 &&
+    firstMount !== undefined &&
+    matchesExactPrimitiveObject(firstMount, creationMount);
+  if (!matches)
+    throw new OperationError(
+      'conflict',
+      'Knowledge package import requires the target Knowledge Base to retain its creation-owned default managed mount.',
+      409
+    );
+  return mountsNode;
 }
 
 /** Imports one integrity-verified package through the existing remint, validation, Git/Audit and command owners. */
@@ -379,8 +491,14 @@ export async function importKnowledgePackage(input: {
     };
   }
   const seed = requireBootstrapOnly({ ...input, root, selection });
-  const targetMounts = readKnowledgeMounts(scope);
-  if (targetMounts.length !== 1) throw new NotebookError('conflict');
+  const configPath = join(
+    input.dataRoot,
+    'workspaces',
+    input.workspaceId,
+    'config',
+    'workspace.jsonc'
+  );
+  requireCreationManagedMount(readCanonicalTextFile(configPath), knowledgeBaseId);
   const textEntries = manifest.contentInventory.filter((entry) => !entry.path.startsWith('raw/'));
   if (
     textEntries.some((entry) => entry.byteLength > 2 * 1024 * 1024) ||
@@ -549,26 +667,7 @@ export async function importKnowledgePackage(input: {
   const createdDirectories = new Set<string>();
   const schemaPath = join(root, 'schema', 'scope-schema.yaml');
   const oldSchema = readCanonicalTextFile(schemaPath);
-  const configPath = join(
-    input.dataRoot,
-    'workspaces',
-    input.workspaceId,
-    'config',
-    'workspace.jsonc'
-  );
-  const oldConfig = readCanonicalTextFile(configPath);
-  const mounts = manifest.mounts.map((mount) => ({
-    ...mount,
-    root: mount.default ? 'raw' : mount.root,
-    knowledgeBaseId,
-  }));
-  const config = applyEdits(
-    oldConfig,
-    modify(oldConfig, ['workspace', 'knowledgeMounts'], mounts, {
-      formattingOptions: { insertSpaces: true, tabSize: 2 },
-    })
-  );
-  parseJsoncObject(config);
+  let oldConfig: string | undefined;
   try {
     input.revalidate();
     const current = readWorkspaceNotebookSelection({
@@ -582,6 +681,33 @@ export async function importKnowledgePackage(input: {
     )
       throw new NotebookError('conflict');
     requireBootstrapOnly({ ...input, root, selection: current });
+    const currentConfig = readCanonicalTextFile(configPath);
+    const checkedMountNode = requireCreationManagedMount(currentConfig, knowledgeBaseId);
+    oldConfig = currentConfig;
+    const replacementMounts = manifest.mounts.map((mount) => ({
+      ...mount,
+      root: mount.default ? 'raw' : mount.root,
+      knowledgeBaseId,
+    }));
+    const mountEdits = modify(currentConfig, ['workspace', 'knowledgeMounts'], replacementMounts, {
+      formattingOptions: { insertSpaces: true, tabSize: 2 },
+    });
+    const mountEdit = mountEdits[0];
+    if (
+      mountEdits.length !== 1 ||
+      !mountEdit ||
+      mountEdit.offset !== checkedMountNode.offset ||
+      mountEdit.length !== checkedMountNode.length
+    )
+      throw new NotebookError('recovery_required');
+    const config = applyEdits(currentConfig, mountEdits);
+    const rewrittenMountsNode = requireUnambiguousKnowledgeMounts(config);
+    if (
+      !rewrittenMountsNode ||
+      !isDeepStrictEqual(jsoncValue(rewrittenMountsNode), replacementMounts)
+    )
+      throw new NotebookError('recovery_required');
+    parseJsoncObject(config);
     installKnowledgePackageFilesSync(
       workspaceRoot,
       transfer.payloadFiles,
@@ -640,10 +766,13 @@ export async function importKnowledgePackage(input: {
       current.scopeSchemaText !== selection.scopeSchemaText
     )
       throw new NotebookError('recovery_required');
-    withCanonicalFileWriteAdmission(input.fileAdmission, () => {
-      writeFileAtomic(schemaPath, oldSchema);
-      writeFileAtomic(configPath, oldConfig);
-    });
+    if (oldConfig !== undefined) {
+      const retainedConfig = oldConfig;
+      withCanonicalFileWriteAdmission(input.fileAdmission, () => {
+        writeFileAtomic(schemaPath, oldSchema);
+        writeFileAtomic(configPath, retainedConfig);
+      });
+    }
     removeKnowledgePackageFilesSync(copied, createdDirectories);
     throw error;
   } finally {

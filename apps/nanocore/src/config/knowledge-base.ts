@@ -105,6 +105,11 @@ export function readKnowledgeMounts(input: KnowledgeBaseOwner): readonly Knowled
   }
 }
 
+/** The sole managed mount shape written by fresh scope Knowledge initialization. */
+export function creationManagedKnowledgeMount(knowledgeBaseId: string): KnowledgeMount {
+  return { name: 'managed', backend: 'local', root: 'raw', default: true, knowledgeBaseId };
+}
+
 /** Applies the same reserved mount namespace rule to canonical scopes and captured export roots. */
 export function assertKnowledgeMountNamespaces(
   notebookRoot: string,
@@ -156,20 +161,9 @@ export function initializeDefaultKnowledgeBaseId(
       // This is still fresh native initialization with an explicitly supplied fixed ID, not conversion of an existing notebook.
       const mounted = applyEdits(
         source,
-        modify(
-          source,
-          owner.mountsMember,
-          [
-            {
-              name: 'managed',
-              backend: 'local',
-              root: 'raw',
-              default: true,
-              knowledgeBaseId: retained,
-            },
-          ],
-          { formattingOptions: { insertSpaces: true, tabSize: 2 } }
-        )
+        modify(source, owner.mountsMember, [creationManagedKnowledgeMount(retained)], {
+          formattingOptions: { insertSpaces: true, tabSize: 2 },
+        })
       );
       readBinding(owner, mounted);
       writeFileAtomic(owner.path, mounted);
@@ -185,12 +179,9 @@ export function initializeDefaultKnowledgeBaseId(
     );
     const updated = applyEdits(
       bound,
-      modify(
-        bound,
-        owner.mountsMember,
-        [{ name: 'managed', backend: 'local', root: 'raw', default: true, knowledgeBaseId: id }],
-        { formattingOptions: { insertSpaces: true, tabSize: 2 } }
-      )
+      modify(bound, owner.mountsMember, [creationManagedKnowledgeMount(id)], {
+        formattingOptions: { insertSpaces: true, tabSize: 2 },
+      })
     );
     if (readBinding(owner, updated) !== id) throw new NotebookError('recovery_required');
     writeFileAtomic(owner.path, updated);
