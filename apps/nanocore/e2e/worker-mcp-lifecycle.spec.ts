@@ -359,7 +359,11 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
-      retiringSandboxId: firstTurn.sandboxId,
+      retiringSandbox: {
+        sandboxId: firstTurn.sandboxId,
+        sandboxBindingRef: firstTurn.sandboxBindingRef,
+        integrationBindingRef: firstTurn.integrationBindingRef,
+      },
       reusableHandle: true,
       setMcpServerPid,
     });
@@ -585,7 +589,11 @@ async function runPublicWorkerMcpTurn(input: {
     wait(sequence: number): Promise<void>;
   };
   priorArtifact?: { artifactId: string; turnId: string };
-  retiringSandboxId?: string;
+  retiringSandbox?: {
+    sandboxId: string;
+    sandboxBindingRef: string;
+    integrationBindingRef: string;
+  };
   reusableHandle?: boolean;
   startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
@@ -620,7 +628,9 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.retiringSandboxId) {
+  if (input.retiringSandbox) {
+    const retiring = input.retiringSandbox;
+    let sessionClosed = false;
     let bridgeClosed = false;
     let sandboxDeleted = false;
     const retireDeadline = Date.now() + 30_000;
@@ -636,11 +646,29 @@ async function runPublicWorkerMcpTurn(input: {
         204,
         responseFailure('retire workspace.collect poll', collection)
       );
+      if (!sessionClosed) {
+        const nextHarness = await pollHarness(
+          h2,
+          retiring.integrationBindingRef,
+          retiring.sandboxBindingRef
+        );
+        if (nextHarness.status === 200) {
+          const command = parseJson(nextHarness, 'retire session.close command');
+          assert.equal(command.operation, 'session.close');
+          await settleHarness(h2, retiring.integrationBindingRef, command, {
+            privateState: 'absent',
+            state: 'closed',
+          });
+          sessionClosed = true;
+          continue;
+        }
+        assert.equal(nextHarness.status, 204, responseFailure('retire Harness poll', nextHarness));
+      }
       if (!bridgeClosed) {
         const closing = await pollEffect(h2, 'bridge.close');
         if (closing.status === 200) {
           const command = parseJson(closing, 'retire bridge.close command');
-          assert.equal(command.sandboxId, input.retiringSandboxId);
+          assert.equal(command.sandboxId, retiring.sandboxId);
           await settleJsonEffect(h2, 'bridge.close', {
             requestId: command.requestId,
             sandboxId: command.sandboxId,
@@ -654,7 +682,7 @@ async function runPublicWorkerMcpTurn(input: {
         const deleting = await pollEffect(h2, 'sandbox.delete');
         if (deleting.status === 200) {
           const command = parseJson(deleting, 'retire sandbox.delete command');
-          assert.equal(command.sandboxId, input.retiringSandboxId);
+          assert.equal(command.sandboxId, retiring.sandboxId);
           await settleJsonEffect(h2, 'sandbox.delete', {
             requestId: command.requestId,
             sandboxId: command.sandboxId,
@@ -671,6 +699,7 @@ async function runPublicWorkerMcpTurn(input: {
       }
       await sleep(10);
     }
+    assert.ok(sessionClosed, 'Retiring Sandbox session.close was not dispatched.');
     assert.ok(bridgeClosed, 'Retiring Sandbox bridge.close was not dispatched.');
     assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
   }
@@ -1211,6 +1240,8 @@ async function runPublicWorkerMcpTurn(input: {
   return {
     turnId: task.turn.id,
     sandboxId,
+    sandboxBindingRef,
+    integrationBindingRef,
     incarnationId,
     physicalEpoch: input.physicalEpoch,
     artifactId,
