@@ -288,6 +288,7 @@ import type {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  matchesNanoHostSandboxBindingIncarnation,
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
 } from './worker-backend-session-records.js';
@@ -5873,11 +5874,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           undefined) &&
       input.workerStorageChoice?.kind !== 'fresh' &&
       (!replacement ||
-        this.validateWorkerStorageSelection(
-          environmentPackage,
-          resident.sandboxBindingRef,
-          replacement
-        ).storageRef === proof.retainedStorage.storageRef)
+        (replacement.storageRef === proof.retainedStorage.storageRef &&
+          selectsResidentWorkerStorageSlot(
+            this.validateWorkerStorageSelection(
+              environmentPackage,
+              resident.sandboxBindingRef,
+              replacement
+            ),
+            replacement
+          )))
     ) {
       await this.handoffDurableAgentSessionProof(predecessor, undefined, resident);
       if (!this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope))
@@ -6495,16 +6500,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sharedSandbox.sandboxBindingRef,
         replacementSelection
       );
-      const selectedWorkSlotRef = resolveWorkerStorageWorkSlotRef(
+      replaceSharedSandbox = !selectsResidentWorkerStorageSlot(
         selectedBinding,
         replacementSelection
       );
-      replaceSharedSandbox =
-        selectedWorkSlotRef !==
-        resolveWorkerStorageWorkSlotRef(selectedBinding, {
-          responsibleUserId,
-          threadId: environmentPackage.scope.threadId,
-        });
     } else if (sharedSandbox && !choice && existingContributor) {
       const residentWorkSlotRef = requireWorkerStorageWorkSlot(
         sharedSandbox.workerStorageBinding,
@@ -6514,6 +6513,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (plannedWorkSlotRef !== residentWorkSlotRef) {
         throw new Error('Worker storage work slot changed after package planning.');
       }
+    }
+    const sandboxBindingRef =
+      context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`;
+    // A warm claim cannot become a Create claim when work-slot or audience proof changes.
+    // Refuse before effects so the contender can close without changing the resident's lineage.
+    if (
+      (!sharedSandbox || replaceSharedSandbox) &&
+      !this.readNanoHost((owner) =>
+        matchesNanoHostSandboxBindingIncarnation(
+          owner,
+          sandboxBindingRef,
+          identity.backendSessionId
+        )
+      )
+    ) {
+      this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
+      throw new WorkerStorageBindingError(
+        'authorization_denied',
+        'NanoHost Sandbox binding already names another incarnation.'
+      );
     }
     if (sharedSandbox && replaceSharedSandbox) {
       releasedSelectedBinding = await this.evictIncompatibleIdleSandbox(
@@ -6668,8 +6687,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('New Sandbox requires every declared credential file binding.');
       const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
       const sandboxId = nanoHostSandboxId(incarnationId);
-      const sandboxBindingRef =
-        context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`;
       const selectedChoice =
         choice?.kind === 'selected'
           ? {
@@ -6940,8 +6957,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         maxActiveTurns: this.configuredActiveTurnCapacity(),
         originPhysicalEpoch,
         runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
-        sandboxBindingRef:
-          context.sandboxBindingRef ?? `sandbox-binding-${sandboxCompatibilityKey.slice(0, 24)}`,
+        sandboxBindingRef,
         sandboxId,
         sandboxCompatibilityKey,
         sandboxIntegrationBindingRef: `integration-binding-${sandboxIdentity}`,
@@ -12805,6 +12821,18 @@ function currentWorkerStorageAudienceAuthorizer(
       )
     );
   };
+}
+
+/** An explicit reattachment to a different slot needs a new Sandbox, not a warm member. */
+function selectsResidentWorkerStorageSlot(
+  binding: WorkerStorageBinding,
+  selection: Parameters<typeof resolveWorkerStorageWorkSlotRef>[1]
+): boolean {
+  const { responsibleUserId, threadId } = selection;
+  return (
+    resolveWorkerStorageWorkSlotRef(binding, selection) ===
+    resolveWorkerStorageWorkSlotRef(binding, { responsibleUserId, threadId })
+  );
 }
 
 /** Selects the stable private work slot admitted for one exact Thread and responsible user. */

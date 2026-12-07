@@ -319,6 +319,29 @@ const ALLOWED_TRANSITIONS: Readonly<
   cleaned: [],
 };
 
+/** Checks the physical scope already pinned by earlier materialization under this binding. */
+export function matchesNanoHostSandboxBindingIncarnation(
+  owner: WorkerBackendSessionDb,
+  sandboxBindingRef: string,
+  backendSessionId: string
+): boolean {
+  const incarnationId = backendSessionId.slice(0, backendSessionId.lastIndexOf('-'));
+  const prefix = isEntityId('sbxi', incarnationId) ? `${incarnationId}-` : '';
+  return !owner.sqlite
+    .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
+      UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=?
+      AND backend_session_id<>? AND (?='' OR substr(backend_session_id, 1, ?)<>?) LIMIT 1`)
+    .get(
+      sandboxBindingRef,
+      incarnationId,
+      sandboxBindingRef,
+      backendSessionId,
+      prefix,
+      prefix.length,
+      prefix
+    );
+}
+
 /**
  * Records the deterministic physical session identity before any backend effect.
  *
@@ -460,6 +483,17 @@ export function recordWorkerBackendSessionMaterializing(
       }
       return record;
     }
+
+    if (
+      !matchesNanoHostSandboxBindingIncarnation(
+        owner,
+        input.sandboxBindingRef,
+        input.identity.backendSessionId
+      )
+    )
+      throw new BackendSessionRefusal(
+        'NanoHost Sandbox binding already names another incarnation.'
+      );
 
     owner.sqlite
       .prepare(

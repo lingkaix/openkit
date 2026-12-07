@@ -11625,7 +11625,10 @@ describe('createConfiguredTurnExecutor', () => {
     }
   });
 
-  it('carries a resident predecessor handoff slot into a no-choice successor AEP without a storage-bearing session.open', async () => {
+  it.each([
+    ['carries a resident predecessor handoff slot into a no-choice successor AEP without a storage-bearing session.open', false],
+    ['refuses a new incarnation on a warm binding after contributor authority changes', true],
+  ] as const)('%s', async (_title, loseContributorAuthority) => {
     const coreDb = await createFactoryCoreDb();
     const dataRoot = coreDb.dataRoot;
     const ownerUserId = ensureLocalUser(coreDb);
@@ -11639,12 +11642,34 @@ describe('createConfiguredTurnExecutor', () => {
     });
     const manifest: typeof setup.manifest = {
       ...setup.manifest,
-      workspace: { inputs: [{ access: 'read-write', id: 'repo', sourceRef: 'main-repo' }] },
+      ...(loseContributorAuthority ? {} : {
+        workspace: { inputs: [{ access: 'read-write', id: 'repo', sourceRef: 'main-repo' }] },
+      }),
     };
-    const readRuntimeConfig = () =>
-      createInMemoryRuntimeConfigSnapshot({
-        ...loadRuntimeConfig(dataRoot),
-        agentManifests: [manifest],
+    let workerImage = manifest.runtime.image;
+    let protectedSource: string | undefined;
+    const readRuntimeConfig = () => {
+      const loaded = loadRuntimeConfig(dataRoot);
+      const source = protectedSource;
+      return createInMemoryRuntimeConfigSnapshot({
+        ...loaded,
+        workspaceConfigs: loaded.workspaceConfigs.map((entry) => {
+          if (!source || entry.workspaceId !== workspaceId) return entry;
+          return {
+            ...entry,
+            config: {
+              ...entry.config,
+              requiredFeatures: ['openkit.workspace-resource-policy.v1'],
+              workspace: {
+                ...entry.config.workspace,
+                policy: {
+                  mediation: managedThreadPolicy({ workspaceId, threadId: source, userId: ownerUserId }),
+                },
+              },
+            },
+          };
+        }),
+        agentManifests: [{ ...manifest, runtime: { ...manifest.runtime, image: workerImage } }],
         gatewayConfig: createTestGatewayConfig(),
         providerRegistry: new ProviderRegistry([
           {
@@ -11685,6 +11710,7 @@ describe('createConfiguredTurnExecutor', () => {
           },
         ],
       });
+    };
     const native = await createNativeTaskAdmissionFixture(coreDb, store, {
       readRuntimeConfig,
       workspaceGitBaseline: {
@@ -11714,7 +11740,7 @@ describe('createConfiguredTurnExecutor', () => {
         workerStorageChoice: choice,
         triggerActor: { kind: 'user', id: ownerUserId },
         workspaceCwd: null,
-        workspaceRoots: [
+        workspaceRoots: loseContributorAuthority ? [] : [
           {
             access: 'read-write',
             id: 'repo',
@@ -11793,7 +11819,11 @@ describe('createConfiguredTurnExecutor', () => {
       expect(session).toMatchObject({ status: 'idle', nativeHandleDigest: 'a'.repeat(64) });
       const closed = attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
       expect(closed).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
-      return { entry, pkg, session, start };
+      const backend = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, closed.attemptId)
+      );
+      if (!backend) throw new Error('Expected the retained materialization identity.');
+      return { entry, pkg, session, start, backend };
     };
     const assertWorktree = (pkg: AgentEnvironmentPackage, slot: string) => {
       expect(pkg.workspace.inputs[0]).toMatchObject({
@@ -11812,9 +11842,45 @@ describe('createConfiguredTurnExecutor', () => {
       const original = prior.session.retainedStorage!;
       const selectedWorkSlotRef = original.workSlotRef;
       expect(selectedWorkSlotRef).toBe(workerStorageDefaultWorkSlotRef(workspaceId, p));
-      assertWorktree(prior.pkg, selectedWorkSlotRef);
+      if (loseContributorAuthority) expect(prior.pkg.workspace.inputs).toEqual([]);
+      else assertWorktree(prior.pkg, selectedWorkSlotRef);
       const donor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!;
       const a = await thread('a');
+      if (loseContributorAuthority) {
+        const entry = await entryFor('revoked', a);
+        const attemptId = testEntityId('attempt', `selected_slot_${entry.turnId}`);
+        const backend = native.executor.executionBackend as Pick<WorkerGovernanceBackend, 'materialize'>;
+        const materialize = backend.materialize.bind(backend);
+        const intercepted = vi.spyOn(backend, 'materialize').mockImplementationOnce(async (...args) => {
+          expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).bindingRef)
+            .toBe(prior.backend.sandboxBindingRef);
+          protectedSource = p;
+          return materialize(...args);
+        });
+        const work = native.executionFor(entry.turnId);
+        void work.launched.promise.catch(() => undefined);
+        void work.execution.catch(() => undefined);
+        const before = native.effects.length;
+        try {
+          await expect(dispatch(entry)).rejects.toMatchObject({ code: 'authorization_denied' });
+          expect(intercepted).toHaveBeenCalledOnce();
+        } finally {
+          protectedSource = undefined;
+          intercepted.mockRestore();
+        }
+        expect(native.effects.slice(before).map(({ kind }) => kind)).not.toContain('sandbox.create');
+        expect(store.getTurnById(entry.turnId)).toMatchObject({ status: 'failed' });
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId)))
+          .toBeNull();
+        const incarnation = nanoHostIncarnationIdFromBackendSessionId(prior.backend.backendSessionId);
+        expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(0);
+        workerImage = { kind: 'reference', pullPolicy: 'if-not-present', ref: `sha256:${'7'.repeat(64)}` };
+        const recovered = await run(await entryFor('after_refusal', await thread('after_refusal')));
+        expect(recovered.backend.sandboxBindingRef).not.toBe(prior.backend.sandboxBindingRef);
+        expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete').map(({ input }) => input.sandboxId))
+          .toEqual([nanoHostSandboxId(incarnation)]);
+        return;
+      }
       const first = await run(
         await entryFor('a', a, {
           kind: 'selected',
@@ -11828,6 +11894,15 @@ describe('createConfiguredTurnExecutor', () => {
       );
       expect(workerStorageDefaultWorkSlotRef(workspaceId, a)).not.toBe(selectedWorkSlotRef);
       assertWorktree(first.pkg, selectedWorkSlotRef);
+      const donorIncarnation = nanoHostIncarnationIdFromBackendSessionId(prior.backend.backendSessionId);
+      const firstIncarnation = nanoHostIncarnationIdFromBackendSessionId(first.backend.backendSessionId);
+      expect(firstIncarnation).not.toBe(donorIncarnation);
+      expect(first.backend.sandboxBindingRef).not.toBe(prior.backend.sandboxBindingRef);
+      expect(native.effects.filter(({ kind }) => kind === 'sandbox.delete').map(({ input }) => input.sandboxId))
+        .toEqual([nanoHostSandboxId(donorIncarnation)]);
+      expect(native.effects.some(({ kind, input }) =>
+        kind === 'workspace.collect' && input.sandboxId === nanoHostSandboxId(firstIncarnation) && input.mode !== 'baseline'
+      )).toBe(true);
       expect(first.session.retainedStorage).toEqual({
         ...original,
         attachmentGeneration: readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original))!.attachmentGeneration,
@@ -11903,6 +11978,8 @@ describe('createConfiguredTurnExecutor', () => {
         workerStorageDefaultWorkSlotRef(workspaceId, c)
       );
       assertWorktree(fresh.pkg, workerStorageDefaultWorkSlotRef(workspaceId, c));
+      // Same-Workspace Thread identity is not an incompatibility. Change the physical image.
+      workerImage = { kind: 'reference', pullPolicy: 'if-not-present', ref: `sha256:${'7'.repeat(64)}` };
       const u = await thread('unrelated');
       const unrelated = await run(await entryFor('unrelated', u));
       expect(unrelated.entry.workerStorageChoice).toBeNull();
