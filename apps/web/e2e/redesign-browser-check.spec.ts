@@ -2,7 +2,15 @@ import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type CoreClient, createCoreClient, createRequestId } from '@openkit/core-client';
-import { expect, type Locator, type Page, test } from '@playwright/test';
+import {
+  expect,
+  type Frame,
+  type Locator,
+  type Page,
+  type Request,
+  type Response,
+  test,
+} from '@playwright/test';
 import { hitArea } from './_lib/hit-area.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
@@ -152,8 +160,8 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
         .filter({ has: page.getByText('Recent', { exact: true }) });
       await proveContinuation(page, {
         pathname: '/api/app/operations/conversation.navigation',
+        url: `${stack!.webUrl}/new`,
         ready: async () => {
-          await page.goto(`${stack!.webUrl}/new`);
           await expect(page.getByRole('heading', { name: 'What can we get done?' })).toBeVisible();
         },
         button: () => recent.getByRole('button', { name: 'Load more', exact: true }),
@@ -167,28 +175,74 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
     });
 
     await check(`${viewport.name} governance usage`, async () => {
-      const usage = readCursors(page, '/api/app/operations/usage.read');
-      const audit = readCursors(page, '/api/app/operations/audit.workspace-list');
-      const permission = readCursors(page, '/api/app/operations/permission.workspace-list');
-      await page.goto(`${stack!.webUrl}/workspace/usage`);
-      await expect(page.getByRole('heading', { name: 'Usage & audit', exact: true })).toBeVisible();
-      await expectLoadMoreMatchesCursor(page, 'Load more', [
-        ...(await usage),
-        ...(await audit),
-        ...(await permission),
+      const url = `${stack!.webUrl}/workspace/usage`;
+      const capture = startNavigationCapture(page, url, [
+        {
+          pathname: '/api/app/operations/usage.read',
+          expectNoCursor: true,
+          requireOk: true,
+          timeoutMs: 15_000,
+        },
+        {
+          pathname: '/api/app/operations/audit.workspace-list',
+          expectNoCursor: true,
+          requireOk: true,
+          timeoutMs: 15_000,
+        },
+        {
+          pathname: '/api/app/operations/permission.workspace-list',
+          expectNoCursor: true,
+          requireOk: true,
+          timeoutMs: 15_000,
+        },
       ]);
+      try {
+        await page.goto(url);
+        const [, bodies] = await Promise.all([
+          expect(page.getByRole('heading', { name: 'Usage & audit', exact: true })).toBeVisible(),
+          capture.results,
+        ]);
+        await expectLoadMoreMatchesCursor(
+          page,
+          'Load more',
+          bodies.map((body) => body.nextCursor ?? null)
+        );
+      } finally {
+        capture.dispose();
+      }
       await shot(`${viewport.name}-governance-usage`);
     });
 
     await check(`${viewport.name} governance server audit`, async () => {
-      const audit = readCursors(page, '/api/app/operations/audit.server-list');
-      const permission = readCursors(page, '/api/app/operations/permission.server-list');
-      await page.goto(`${stack!.webUrl}/settings/server-audit`);
-      await expect(page.getByRole('heading', { name: 'Server audit', exact: true })).toBeVisible();
-      await expectLoadMoreMatchesCursor(page, 'Load more', [
-        ...(await audit),
-        ...(await permission),
+      const url = `${stack!.webUrl}/settings/server-audit`;
+      const capture = startNavigationCapture(page, url, [
+        {
+          pathname: '/api/app/operations/audit.server-list',
+          expectNoCursor: true,
+          requireOk: true,
+          timeoutMs: 15_000,
+        },
+        {
+          pathname: '/api/app/operations/permission.server-list',
+          expectNoCursor: true,
+          requireOk: true,
+          timeoutMs: 15_000,
+        },
       ]);
+      try {
+        await page.goto(url);
+        const [, bodies] = await Promise.all([
+          expect(page.getByRole('heading', { name: 'Server audit', exact: true })).toBeVisible(),
+          capture.results,
+        ]);
+        await expectLoadMoreMatchesCursor(
+          page,
+          'Load more',
+          bodies.map((body) => body.nextCursor ?? null)
+        );
+      } finally {
+        capture.dispose();
+      }
       await shot(`${viewport.name}-governance-audit`);
     });
 
@@ -196,8 +250,8 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       const pages = page.getByRole('list', { name: 'Pages' });
       await proveContinuation(page, {
         pathname: '/api/app/operations/knowledge.notebook.list',
+        url: `${stack!.webUrl}/knowledge`,
         ready: async () => {
-          await page.goto(`${stack!.webUrl}/knowledge`);
           await expect(page.getByRole('heading', { name: 'Knowledge', exact: true })).toBeVisible();
         },
         button: () => page.getByRole('button', { name: 'Load earlier', exact: true }),
@@ -253,8 +307,8 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       const phoneList = viewport.name === 'phone';
       await proveContinuation(page, {
         pathname: '/api/app/operations/notification.list',
+        url: `${stack!.webUrl}/settings/channels`,
         ready: async () => {
-          await page.goto(`${stack!.webUrl}/settings/channels`);
           await expect(page.getByRole('heading', { name: 'Channels', exact: true })).toBeVisible();
           if (!phoneList) {
             await region.getByRole('button', { name: 'Records', exact: true }).click();
@@ -356,18 +410,244 @@ async function horizontalOverflow(page: Page): Promise<number> {
   );
 }
 
-function readCursors(page: Page, pathname: string): Promise<unknown[]> {
-  return page
-    .waitForResponse(
-      (response) =>
-        response.request().method() === 'POST' && new URL(response.url()).pathname === pathname,
-      { timeout: 15_000 }
-    )
-    .then(async (response) => {
-      const body = (await response.json()) as { nextCursor?: unknown };
-      return [body.nextCursor ?? null];
-    })
-    .catch(() => ['missing']);
+type NavigationCaptureSpec = {
+  pathname: string;
+  timeoutMs: number;
+  requireOk?: boolean;
+  expectNoCursor?: boolean;
+};
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function readRequestCursor(request: Request): unknown {
+  try {
+    const payload = request.postDataJSON() as { cursor?: unknown } | null;
+    return payload?.cursor;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Installs response capture before a main-frame document navigation.
+ * Accepts only POST requests issued by the newly committed document (including
+ * same-URL reloads), excluding prior-document polls, and reads each qualified
+ * JSON body inside the response handler upon arrival.
+ */
+function startNavigationCapture(
+  page: Page,
+  targetUrl: string,
+  expectations: readonly NavigationCaptureSpec[]
+): {
+  results: Promise<{ nextCursor?: unknown }[]>;
+  dispose: () => void;
+} {
+  const expectedHref = new URL(targetUrl).href;
+  const mainFrame = page.mainFrame();
+  let navRequest: Request | null = null;
+  let navResponseSeen = false;
+  let documentCommitted = false;
+  let listenersAttached = true;
+  let disposed = false;
+  const targetRequests = new WeakSet<Request>();
+
+  const slots = expectations.map((spec) => {
+    let claimed = false;
+    let settled = false;
+    let resolveSlot!: (body: { nextCursor?: unknown }) => void;
+    let rejectSlot!: (error: Error) => void;
+    const promise = new Promise<{ nextCursor?: unknown }>((resolve, reject) => {
+      resolveSlot = resolve;
+      rejectSlot = reject;
+    });
+    void promise.catch(() => {});
+    const timer = setTimeout(() => {
+      if (settled || disposed) return;
+      settled = true;
+      rejectSlot(
+        new Error(
+          `Timed out after ${spec.timeoutMs}ms waiting for ${spec.pathname} after navigating to ${targetUrl}`
+        )
+      );
+    }, spec.timeoutMs);
+    return {
+      spec,
+      promise,
+      get claimed() {
+        return claimed;
+      },
+      claim() {
+        claimed = true;
+      },
+      finish(body: { nextCursor?: unknown }) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveSlot(body);
+      },
+      fail(error: Error) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectSlot(error);
+      },
+      clearTimer() {
+        clearTimeout(timer);
+      },
+    };
+  });
+
+  const detachListeners = () => {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    page.off('request', onRequest);
+    page.off('framenavigated', onFrameNavigated);
+    page.off('response', onResponse);
+  };
+
+  const onRequest = (request: Request) => {
+    if (request.frame() !== mainFrame) return;
+    if (request.isNavigationRequest()) {
+      if (
+        (!navRequest && new URL(request.url()).href === expectedHref) ||
+        (navRequest && request.redirectedFrom() === navRequest)
+      ) {
+        navRequest = request;
+      }
+      return;
+    }
+    if (documentCommitted) {
+      targetRequests.add(request);
+    }
+  };
+
+  const onFrameNavigated = (frame: Frame) => {
+    if (navResponseSeen && frame === mainFrame) {
+      documentCommitted = true;
+    }
+  };
+
+  const onResponse = (response: Response) => {
+    const request = response.request();
+    if (request === navRequest && !REDIRECT_STATUSES.has(response.status())) {
+      navResponseSeen = true;
+      return;
+    }
+    if (!targetRequests.has(request) || request.method() !== 'POST') return;
+    const pathname = new URL(response.url()).pathname;
+    const slot = slots.find((candidate) => {
+      if (candidate.claimed || candidate.spec.pathname !== pathname) return false;
+      if (candidate.spec.requireOk && !response.ok()) return false;
+      if (candidate.spec.expectNoCursor && readRequestCursor(request) !== undefined) return false;
+      return true;
+    });
+    if (!slot) return;
+    slot.claim();
+    if (slots.every((candidate) => candidate.claimed)) {
+      detachListeners();
+    }
+    response.json().then(
+      (body) => slot.finish(body as { nextCursor?: unknown }),
+      (error) => slot.fail(error instanceof Error ? error : new Error(String(error)))
+    );
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    detachListeners();
+    for (const slot of slots) slot.clearTimer();
+  };
+
+  page.on('request', onRequest);
+  page.on('framenavigated', onFrameNavigated);
+  page.on('response', onResponse);
+
+  const results = Promise.all(slots.map((slot) => slot.promise));
+  void results.catch(() => {});
+  return { results, dispose };
+}
+
+/**
+ * Installs response capture before an in-document continuation click.
+ * Matches only the main-frame POST carrying the expected cursor and reads its
+ * JSON body inside the response handler upon arrival.
+ */
+function startContinuationCapture(
+  page: Page,
+  spec: { pathname: string; cursor: string; timeoutMs: number }
+): {
+  result: Promise<{ nextCursor?: unknown }>;
+  dispose: () => void;
+} {
+  const mainFrame = page.mainFrame();
+  let matchedRequest: Request | null = null;
+  let claimed = false;
+  let settled = false;
+  let disposed = false;
+  let resolveResult!: (body: { nextCursor?: unknown }) => void;
+  let rejectResult!: (error: Error) => void;
+  const result = new Promise<{ nextCursor?: unknown }>((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+  void result.catch(() => {});
+
+  const detachListeners = () => {
+    page.off('request', onRequest);
+    page.off('response', onResponse);
+  };
+
+  const timer = setTimeout(() => {
+    if (settled || disposed) return;
+    settled = true;
+    detachListeners();
+    rejectResult(
+      new Error(
+        `Timed out after ${spec.timeoutMs}ms waiting for continuation ${spec.pathname} (cursor=${spec.cursor})`
+      )
+    );
+  }, spec.timeoutMs);
+
+  const onRequest = (request: Request) => {
+    if (matchedRequest || request.frame() !== mainFrame || request.method() !== 'POST') return;
+    if (new URL(request.url()).pathname !== spec.pathname) return;
+    if (readRequestCursor(request) === spec.cursor) {
+      matchedRequest = request;
+    }
+  };
+
+  const onResponse = (response: Response) => {
+    if (claimed) return;
+    if (response.request() !== matchedRequest || !response.ok()) return;
+    claimed = true;
+    detachListeners();
+    response.json().then(
+      (body) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveResult(body as { nextCursor?: unknown });
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        rejectResult(error instanceof Error ? error : new Error(String(error)));
+      }
+    );
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(timer);
+    detachListeners();
+  };
+
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+  return { result, dispose };
 }
 
 async function expectLoadMoreMatchesCursor(page: Page, name: string, cursors: unknown[]) {
@@ -527,20 +807,26 @@ async function proveContinuation(
   page: Page,
   input: {
     pathname: string;
+    url: string;
     ready: () => Promise<void>;
     button: () => Locator;
     names: () => Promise<string[]>;
   }
 ) {
-  const first = page.waitForResponse(
-    (response) =>
-      response.request().method() === 'POST' &&
-      new URL(response.url()).pathname === input.pathname &&
-      response.ok(),
-    { timeout: 20_000 }
-  );
-  await input.ready();
-  const opened = (await (await first).json()) as { nextCursor?: unknown };
+  // Install response capture before navigating so a fast target-document
+  // response cannot finish before listeners attach, while ignoring any
+  // in-flight poll from the previous document (including same-URL reloads).
+  let opened!: { nextCursor?: unknown };
+  const firstCapture = startNavigationCapture(page, input.url, [
+    { pathname: input.pathname, expectNoCursor: true, requireOk: true, timeoutMs: 20_000 },
+  ]);
+  try {
+    await page.goto(input.url, { waitUntil: 'commit' });
+    const [, [firstBody]] = await Promise.all([input.ready(), firstCapture.results]);
+    opened = firstBody;
+  } finally {
+    firstCapture.dispose();
+  }
   expect(typeof opened.nextCursor).toBe('string');
   const cursor = opened.nextCursor as string;
   const control = input.button();
@@ -548,21 +834,18 @@ async function proveContinuation(
   const before = await input.names();
   expect(before.length).toBeGreaterThan(0);
   expect(new Set(before).size).toBe(before.length);
-  const continued = page.waitForRequest((request) => {
-    if (request.method() !== 'POST') return false;
-    if (new URL(request.url()).pathname !== input.pathname) return false;
-    const payload = request.postDataJSON() as { cursor?: unknown };
-    return payload.cursor === cursor;
+  let pageTwo!: { nextCursor?: unknown };
+  const secondCapture = startContinuationCapture(page, {
+    pathname: input.pathname,
+    cursor,
+    timeoutMs: 20_000,
   });
-  const second = page.waitForResponse((response) => {
-    if (response.request().method() !== 'POST' || !response.ok()) return false;
-    if (new URL(response.url()).pathname !== input.pathname) return false;
-    const payload = response.request().postDataJSON() as { cursor?: unknown };
-    return payload.cursor === cursor;
-  });
-  await control.click();
-  await continued;
-  const pageTwo = (await (await second).json()) as { nextCursor?: unknown };
+  try {
+    await control.click();
+    pageTwo = await secondCapture.result;
+  } finally {
+    secondCapture.dispose();
+  }
   expect(pageTwo.nextCursor ?? null).toBeNull();
   await expect(control).toHaveCount(0);
   const after = await input.names();
