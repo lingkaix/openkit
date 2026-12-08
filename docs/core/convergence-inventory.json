@@ -1580,8 +1580,8 @@
           "kind": "wire-schema",
           "symbol": "NanoHostPhysicalEpochSchema",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 818,
-          "lineEnd": 818
+          "lineStart": 820,
+          "lineEnd": 820
         }
       ],
       "tests": [
@@ -1646,8 +1646,8 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 20,
-          "lineEnd": 20
+          "lineStart": 34,
+          "lineEnd": 34
         }
       ],
       "tests": [
@@ -1802,8 +1802,8 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 839,
-          "lineEnd": 839
+          "lineStart": 841,
+          "lineEnd": 841
         }
       ],
       "tests": [

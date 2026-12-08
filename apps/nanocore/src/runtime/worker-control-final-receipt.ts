@@ -76,18 +76,7 @@ export function isWorkerCancellationFinalCause(cause: string | null): boolean {
  * @returns Whether the cancellation-owned first-final opportunity remains available.
  */
 export function hasPendingWorkerCancellationFinal(
-  attempt: Pick<
-    NanoHostExecutionAttemptRecord,
-    | 'lastAcceptedHeartbeatAt'
-    | 'heartbeatDeadline'
-    | 'startupDeadline'
-    | 'phase'
-    | 'terminalCause'
-    | 'recoveryState'
-    | 'fenceRef'
-    | 'workerControlTokenHash'
-    | 'deadline'
-  >,
+  attempt: NanoHostExecutionAttemptRecord,
   timestamp: string
 ): boolean {
   const workerDeadline = attempt.lastAcceptedHeartbeatAt

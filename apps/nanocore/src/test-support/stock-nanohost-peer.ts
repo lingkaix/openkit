@@ -99,7 +99,11 @@ type StockStopObserver = NonNullable<NanoHostSessionEffectRequest['stopObservati
 export async function withStockNanoHostStopPeer<T>(
   coreDb: CoreDb,
   observer: StockStopObserver,
-  use: (dispatch: NanoHostSessionDispatch, client: ClientHttp2Session) => Promise<T>
+  use: (
+    dispatch: NanoHostSessionDispatch,
+    client: ClientHttp2Session,
+    reconnect: (successor: StockStopObserver) => Promise<ClientHttp2Session>
+  ) => Promise<T>
 ): Promise<T> {
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
@@ -112,13 +116,14 @@ export async function withStockNanoHostStopPeer<T>(
   const app = new Hono<{ Variables: AuthVariables }>();
   registerNanoHostSessionEffectRoutes({ app, dispatch });
   const listener = getRequestListener(app.fetch);
-  const physical = Promise.withResolvers<object>();
+  let currentObserver = observer;
+  let physical = Promise.withResolvers<object>();
   const server = createServer((incoming, response) => {
     const connection = readNanoHostPhysicalConnectionContext(incoming);
     if (incoming.url === '/' && connection) {
       sessionAuthority.admit({
-        identityId: observer.identityId,
-        connectionGeneration: observer.connectionGeneration,
+        identityId: currentObserver.identityId,
+        connectionGeneration: currentObserver.connectionGeneration,
         physicalConnection: connection,
       });
       physical.resolve(connection);
@@ -131,22 +136,34 @@ export async function withStockNanoHostStopPeer<T>(
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
-  const client = connect(`http://127.0.0.1:${address.port}`);
-  try {
+  const clients: ClientHttp2Session[] = [];
+  const connectPeer = async (next: StockStopObserver, predecessor?: StockStopObserver) => {
+    currentObserver = next;
+    physical = Promise.withResolvers<object>();
+    const client = connect(`http://127.0.0.1:${address.port}`);
+    clients.push(client);
     expect((await postStockNanoHost(client, '/', {})).status).toBe(204);
+    const connection = await physical.promise;
+    if (predecessor) {
+      sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
+    }
     await dispatch.readiness!(
-      await physical.promise,
+      connection,
       Buffer.from(
         JSON.stringify({
-          physicalEpoch: observer.physicalEpoch,
+          physicalEpoch: next.physicalEpoch,
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         })
       ),
-      { ...observer, nativeStorage, coreDb }
+      { ...next, nativeStorage, coreDb }
     );
-    return await use(dispatch, client);
+    return client;
+  };
+  try {
+    const client = await connectPeer(observer);
+    return await use(dispatch, client, (successor) => connectPeer(successor, currentObserver));
   } finally {
-    client.destroy();
+    for (const client of clients) client.destroy();
     await new Promise<void>((resolve, reject) =>
       server.close((error) => (error ? reject(error) : resolve()))
     );

@@ -14,13 +14,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
-import {
-  isEntityId,
-  PROTOCOL_VERSION,
-  RequestIdSchema,
-  readRetainedV1,
-  writeRetainedV1,
-} from '@openkit/protocol';
+import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -69,7 +63,6 @@ import {
   applyControlNanoHostTransport,
   applyNanoHostTransportMutation,
 } from '../auth/nanohost-transport-native.js';
-import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { assertWritable, mapAppSqliteError } from '../generative-kernel/app-model.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
 import {
@@ -101,11 +94,8 @@ import { AttentionError } from '../notifications/attention-error.js';
 import { OperationError, projectControlCapabilityFailure } from '../operation-error.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
-  isSandboxReleaseRefusalFenced,
-  listSandboxReleaseRefusalOrders,
   readSandboxReleaseRefusalOrder,
   recordCoreIdleHarnessConsumptionInDb,
-  sandboxReleaseRefusalExecutionId,
 } from '../runtime/core-journal-records.js';
 import {
   readReleasedSandboxRefusalPredecessor,
@@ -113,14 +103,12 @@ import {
 } from '../runtime/execution-attempt-records.js';
 import {
   applyControlExecutionJournal,
-  applyOriginalWorkspaceStop,
   decodeExecutionJournalIntent,
   decodeExecutionJournalSettlement,
   encodeExecutionJournalValue,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
-  readNanoHostCreateReservationState,
   readRetainedExecutionJournalIntent,
   settleExecutionJournalStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
@@ -138,28 +126,12 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
-import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
-import {
-  nanoHostRetirementProofOperation as operation,
-  readOriginalNanoHostReleaseSubject as originalRelease,
-  nanoHostRetirementProofRef as proofRef,
-  readOriginalNanoHostInspectionNoSend,
-  readOriginalNanoHostRetirementProof,
-} from '../runtime/nanohost-create-journal.js';
-import {
-  createNanoHostEffectRequest,
-  nanoHostIncarnationIdFromBackendSessionId,
-  nanoHostSandboxIdFromBackendSessionId,
-} from '../runtime/nanohost-effect-identity.js';
 import {
   acknowledgeNanoHostHarnessResult,
   drainNanoHostSandboxAdmission,
-  hasRc2SandboxParticipantClaim,
   inspectNanoHostIdleCloseConsumption,
-  isRc2SandboxIngressSealed,
   readNanoHostReadyBindingCleanup,
   readNanoHostRecoveredHarnessClose,
-  readNanoHostSealedInspectionSlot,
   removeNanoHostSandboxRuntimeByBinding,
 } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -180,13 +152,8 @@ import { ProjectWorkerBackendCleanupCommandSchema } from '../runtime/worker-back
 import { projectWorkerBackendCleanupInDb } from '../runtime/worker-backend-cleanup-projection.js';
 import {
   getWorkerBackendSession,
-  listWorkerBackendSessions,
   pinNanoHostOriginalReservation,
 } from '../runtime/worker-backend-session-records.js';
-import {
-  assertCurrentWorkerCredentialAuthority,
-  assertCurrentWorkerProviderCredentialBinding,
-} from '../runtime/worker-credential-authority.js';
 import {
   settleAdmittedWorkerImageInTransaction,
   WorkerImageSettlementConflict,
@@ -198,9 +165,7 @@ import {
   recordWorkerRuntimeProvenanceMetadata,
 } from '../runtime/worker-runtime-provenance.js';
 import {
-  getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
-  requireWorkspaceCollectionAttachment,
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
@@ -232,7 +197,6 @@ import {
   inspectNanoHostEpochFenceReceipt,
   inspectPairingAuditReceipt,
   inspectServerWorkReceipt,
-  readAppliedNanoHostPhysicalEpochFence,
   recordWorkspaceDeletionReceiptInDb,
 } from './command-request-records.js';
 import { inspectPendingDecision } from './communication-inbound.js';
@@ -367,7 +331,6 @@ import {
   isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
-  isNanoHostOwnerRead,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
   NanoHostOwnerRefusalSchema,
@@ -387,8 +350,6 @@ import {
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
   CoreJournalRefusal,
-  NanoHostCleanupFinalCommitmentSchema,
-  NanoHostPredecessorFinalReadbackSchema,
 } from './core-journal-codecs.js';
 import {
   admitNanoHostFirstSubmissionInDb,
@@ -410,17 +371,13 @@ import {
   readCoreIdleDeleteScope,
   readCoveredInterruptedCollectionAuthority,
   readNanoHostFinalCloseDecision,
-  readOriginalCleanupClaimAbsence,
-  readOriginalCleanupClaimCarriage,
-  readOriginalExactStopPin,
-  readOriginalNanoHostRecoveryCover,
-  readOriginalPredecessorStopPin,
   readOriginalWorkerRetirementCover,
-  readOriginalWorkerRetirementMemberClaim,
   readRetirementInspectionScope,
   receiveRetirementInspectionInDb,
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
+  retainOriginalNanoHostStopInWorkspace,
+  settleSealedInspectionInWorkspace,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
@@ -453,10 +410,7 @@ import {
   workspaceFileDbPath,
   workspaceGenerationPath,
 } from './fs-layout.js';
-import {
-  ControlHarnessLifecycleInputSchema,
-  HarnessLifecycleRefusal,
-} from './harness-lifecycle-codecs.js';
+import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import {
@@ -472,34 +426,22 @@ import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
   applyNanoHostRuntimeTargetMutation,
   beginNanoHostEpochRetirement,
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
   settleNanoHostEpochInvalidation,
   stageNanoHostEpochInvalidation,
   verifyNanoHostRetiringPlacement,
   verifyNanoHostStagedEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
-import {
-  NanoHostCoveredReadinessCloseSchema,
-  type NanoHostEpochKernelReply,
-} from './nanohost-epoch-kernel-codecs.js';
+import type { NanoHostEpochKernelReply } from './nanohost-epoch-kernel-codecs.js';
 import { readUntouchedNanoHostPreparation } from './nanohost-preparation-reuse.js';
-import { NanoHostRetirementProofSchema } from './nanohost-recovery-codecs.js';
 import {
   applyNanoHostAuditedOrphanRetirement,
   applyNanoHostCleanupOnlyMutation,
   applyNanoHostRecoveryMutation,
-  hasExclusiveNanoHostCleanupOnly,
   matchesNanoHostCleanupInspection,
   NanoHostRecoveryRefusal,
-  readNanoHostCleanupBackend,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
   readNanoHostOrphanCleanup,
-  readNanoHostPreparationCreate,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
   readRestartUnusedNanoHostPreparation,
@@ -546,11 +488,7 @@ import {
   fenceNanoHostEpochInDb,
   reserveVaultEpochFenceInDb,
 } from './vault-native.js';
-import {
-  controlVaultRefusal,
-  NanoHostEpochInvalidationSchema,
-  vaultNanoHostPeerScope,
-} from './vault-native-codecs.js';
+import { controlVaultRefusal, vaultNanoHostPeerScope } from './vault-native-codecs.js';
 import {
   type PreparedNativeVaultRead,
   prepareControlVaultRead,
@@ -1907,303 +1845,6 @@ function readActiveWorkspaceFile(core: CoreDb, workspaceId: string) {
   return { workspaceId, generation, path, workspaceIdentity: `${file.dev}:${file.ino}` };
 }
 
-/** Persists the original Stop through the Workspace writer and returns its committed readback. */
-function retainOriginalNanoHostStopInWorkspace(
-  workspace: WorkspaceDb,
-  core: CoreDb,
-  native: Database.Database,
-  input: Extract<WriteCommand, { operation: 'journal' }>['input'] & { kind: 'retain-original-stop' }
-): string {
-  const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-  const proof = NanoHostRetirementProofSchema.parse(JSON.parse(input.proofJson));
-  if (
-    attempt.phase !== 'closing' ||
-    attempt.workspaceId !== workspace.workspaceId ||
-    attempt.turnId !== input.turnId ||
-    proof.attemptId !== attempt.attemptId
-  )
-    throw new ControlProductPreconditionError();
-  const retained = () => readOriginalNanoHostRetirementProof(workspace, attempt);
-  const fingerprint = commandInputHash(proof);
-  let stored = retained();
-  if (!stored) {
-    const lease = readRetainedNanoHostSubmission(core, input.attemptId)?.lease;
-    if (!lease) throw new ControlProductPreconditionError();
-    const original = readNanoHostRecoveryLease(native, lease);
-    const coordinates = {
-      attemptId: input.attemptId,
-      sessionDigest: commandInputHash(original.session),
-      recoveryDigest: commandInputHash(original.proof),
-    };
-    if (proof.stop.proofKind === 'exact') {
-      const selected = readOriginalExactStopPin(
-        core,
-        { sqlite: native },
-        {
-          ...coordinates,
-          newResult: false,
-          stop: proof.stop,
-        }
-      );
-      if (!selected || !isDeepStrictEqual(selected.proof, proof))
-        throw new ControlProductPreconditionError();
-    } else {
-      const target = getNanoHostRuntimeTarget({ sqlite: native }, original.session.runtimeTargetId);
-      const sandboxId = nanoHostSandboxIdFromBackendSessionId(original.session.backendSessionId);
-      const selected =
-        target &&
-        readOriginalPredecessorStopPin(core, { sqlite: native }, { ...coordinates, target });
-      if (
-        !target ||
-        !selected ||
-        proof.stop.sandboxId !== sandboxId ||
-        proof.stop.incarnationId !== selected.claim.sandboxIncarnation ||
-        proof.stop.requestId !==
-          createNanoHostEffectRequest(original.session, attempt.attemptId, 'sandbox.delete', {
-            attemptId: attempt.attemptId,
-            sandboxId,
-          }).requestId ||
-        proof.createRequestId !== selected.createRequestId ||
-        proof.fenceRef !== selected.fenceRef ||
-        proof.placementDigest !== selected.placementDigest ||
-        !isDeepStrictEqual(proof.claim, selected.claim) ||
-        !isDeepStrictEqual(proof.membership, selected.membership) ||
-        !isDeepStrictEqual(proof.stop.writerObservation, selected.writer) ||
-        proof.stop.originPhysicalEpoch !== selected.predecessor.physicalEpoch ||
-        proof.stop.observingPhysicalEpoch !== target.physicalEpoch ||
-        proof.observer.targetId !== target.targetId ||
-        proof.observer.identityId !== target.identityId ||
-        proof.observer.deploymentId !== target.deploymentId ||
-        proof.observer.connectionGeneration !== target.connectionGeneration
-      )
-        throw new ControlProductPreconditionError();
-    }
-    const intent: ExecutionJournalIntent = (() => {
-      const subject = originalRelease(workspace, attempt);
-      if (
-        !subject ||
-        (subject.create !== null && subject.create.requestId !== proof.createRequestId) ||
-        attempt.attemptId !== proof.attemptId
-      )
-        throw new Error('NanoHost Stop has no original release obligation.');
-      const { ref, release } = subject;
-      const step = proofRef(ref);
-      return {
-        execution: release.execution,
-        stepId: step.stepId,
-        parentStepId: null,
-        parent: null,
-        inspectedStep: ref,
-        carriage: {
-          operation,
-          requestId: step.stepId,
-          sequence: null,
-          bindingRef: release.carriage.bindingRef,
-        },
-        control: {
-          ...release.control,
-          kind: 'inspect-cleanup',
-          target: null,
-          operationId: null,
-          deadlineUnixNano: null,
-          invocationId: step.stepId,
-          inputRefs: [JSON.stringify(proof)],
-          outputRefs: [],
-          fingerprint,
-          retryPermitted: false,
-        },
-        span: {
-          ...release.span,
-          spanId: commandInputHash(step).slice(7, 23),
-          parentSpanId: release.execution.span.spanId,
-          name: operation,
-          startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
-          endTimeUnixNano: null,
-          status: { code: 'UNSET' },
-          events: [],
-          links: [
-            {
-              traceId: release.span.traceId,
-              spanId: release.span.spanId,
-              flags: release.span.flags,
-              attributes: [],
-              droppedAttributesCount: 0,
-            },
-          ],
-        },
-      };
-    })();
-    applyOriginalWorkspaceStop(
-      workspace,
-      { kind: 'intent', inputJson: encodeExecutionJournalValue(intent) },
-      requireOriginalWorkspaceTurnOwner
-    );
-    stored = retained();
-  }
-  if (!stored || !isDeepStrictEqual(stored.proof, proof))
-    throw new ControlProductPreconditionError();
-  if (stored.state === 'intent') {
-    const root = readExecutionJournalRoot(workspace, stored.ref.execution);
-    if (root.phase === 'closed') throw new ControlProductPreconditionError();
-    const start = stored.intent.span.startTimeUnixNano;
-    const now = BigInt(Date.now()) * 1_000_000n;
-    applyOriginalWorkspaceStop(
-      workspace,
-      {
-        kind: 'settle',
-        inputJson: encodeExecutionJournalValue({
-          ref: stored.ref,
-          expectedExecutionRevision: root.revision,
-          state: 'completed',
-          outputRefs: [fingerprint],
-          span: {
-            ...stored.intent.span,
-            // biome-ignore lint/complexity/useMathMinMax: Journal times are bigints.
-            endTimeUnixNano: now < start ? start : now,
-            status: { code: 'OK' },
-          },
-          nextPhase: root.phase,
-          terminalCause: root.terminalCause,
-          exclusionRefs: root.exclusionRefs,
-        }),
-      },
-      requireOriginalWorkspaceTurnOwner
-    );
-  }
-  const committed = retained();
-  if (committed?.state !== 'completed' || !isDeepStrictEqual(committed.proof, proof))
-    throw new ControlProductPreconditionError();
-  return 'true';
-}
-
-/** Settles one original inspection intent and leaves the other acknowledgement independently replayable. */
-function settleSealedInspectionInWorkspace(
-  workspace: WorkspaceDb,
-  core: CoreDb,
-  native: Database.Database,
-  input: Extract<WriteCommand, { operation: 'journal' }>['input'] & {
-    kind: 'settle-sealed-inspection';
-  }
-): string {
-  const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-  if (
-    attempt.phase !== 'closing' ||
-    !attempt.fenceRef ||
-    attempt.workspaceId !== workspace.workspaceId ||
-    attempt.turnId !== input.turnId
-  )
-    throw new ControlProductPreconditionError();
-  const owner = { sqlite: native };
-  const session = getWorkerBackendSession(owner, attempt.attemptId);
-  const member = session && readOriginalWorkerRetirementMemberClaim(owner, session);
-  const slot = member && readNanoHostSealedInspectionSlot(owner, member);
-  if (!slot) return 'null';
-  const plan = readOriginalNanoHostInspectionNoSend(workspace, attempt, slot);
-  if (!plan) return 'null';
-  const child = input.stage.kind === 'child';
-  if (
-    input.stage.kind === 'wait' &&
-    (plan.child.state !== 'cancelled' || commandInputHash(slot) !== input.stage.slotDigest)
-  )
-    throw new ControlProductPreconditionError();
-  const step = child ? plan.child : plan.wait;
-  const intent = child ? plan.childIntent : plan.waitIntent;
-  if (step.state !== 'cancelled') {
-    const root = readExecutionJournalRoot(workspace, step.ref.execution);
-    const now = BigInt(Date.now()) * 1_000_000n;
-    const start = intent.span.startTimeUnixNano;
-    applyOriginalWorkspaceStop(
-      workspace,
-      {
-        kind: 'settle',
-        inputJson: encodeExecutionJournalValue({
-          ref: step.ref,
-          expectedExecutionRevision: root.revision,
-          state: 'cancelled',
-          outputRefs: [plan.noSendRef],
-          span: {
-            ...intent.span,
-            // biome-ignore lint/complexity/useMathMinMax: Journal times are bigints.
-            endTimeUnixNano: now < start ? start : now,
-            status: { code: 'ERROR' },
-          },
-          nextPhase: root.phase,
-          terminalCause: root.terminalCause,
-          exclusionRefs: root.exclusionRefs,
-          ...(child && root.phase === 'open'
-            ? {
-                observedChild: {
-                  control: intent.control,
-                  parent: intent.parent,
-                  carriage: intent.carriage,
-                  inspectedStep: intent.inspectedStep,
-                },
-              }
-            : {}),
-        }),
-      },
-      requireOriginalWorkspaceTurnOwner
-    );
-  }
-  const retained = readOriginalNanoHostInspectionNoSend(workspace, attempt, slot);
-  if (retained?.child.state !== 'cancelled' || (!child && retained.wait.state !== 'cancelled'))
-    throw new ControlProductPreconditionError();
-  return JSON.stringify(slot);
-}
-
-/** Projects the original preparation proof without carrying package data or a database handle. */
-function readPreparationCreateProof(
-  workspace: WorkspaceDb,
-  owner: { readonly sqlite: Database.Database },
-  subject: NonNullable<ReturnType<typeof readNanoHostPreparationCreate>>
-) {
-  const { original, storageRef, generation, originPhysicalEpoch, connectionGeneration } =
-    subject.create;
-  const binding = getWorkerStorageBinding(owner, { storageRef });
-  let retirement = null;
-  if (
-    subject.preGrant &&
-    ['intent', 'failed'].includes(original.state) &&
-    !original.control.outputRefs.length
-  ) {
-    const reservation = readNanoHostCreateReservationState(original.control, original.carriage);
-    let settlementJson = null;
-    if (original.state === 'intent') {
-      const intent = readRetainedExecutionJournalIntent(workspace, original.ref);
-      const root = readExecutionJournalRoot(workspace, original.ref.execution);
-      if (readNanoHostCreateReservationState(intent.control, intent.carriage) !== reservation)
-        throw new ControlProductPreconditionError();
-      const now = BigInt(Date.now()) * 1_000_000n;
-      settlementJson = encodeExecutionJournalValue({
-        ref: original.ref,
-        expectedExecutionRevision: root.revision,
-        state: 'failed',
-        outputRefs: [],
-        span: {
-          ...intent.span,
-          // biome-ignore lint/complexity/useMathMinMax: Journal times are bigints.
-          endTimeUnixNano:
-            now < intent.span.startTimeUnixNano ? intent.span.startTimeUnixNano : now,
-          status: { code: 'ERROR' },
-        },
-        nextPhase: root.phase,
-        terminalCause: root.terminalCause,
-        exclusionRefs: root.exclusionRefs,
-      });
-    }
-    retirement = { reservation, settlementJson };
-  }
-  return {
-    storageRef,
-    generation,
-    originPhysicalEpoch,
-    connectionGeneration,
-    binding,
-    preGrant: subject.preGrant,
-    retirement,
-  };
-}
-
 /** Keeps one query-only peer connection so a yielding reader can compare its own revisions. */
 function openCurrentPeerRead(path: string, ownerIdentity: string, assertOpening?: () => void) {
   const assertCurrent = () => {
@@ -2650,158 +2291,6 @@ function applySandboxReleaseRefusalDrain(
     .immediate();
 }
 
-/** Matches the durable Harness command, participant and live Turn before first carriage. */
-function isOriginalHarnessLaunchCurrent(
-  core: CoreDb,
-  owner: OwnedDatabase,
-  input: Extract<NanoHostOwnerMutation, { kind: 'read-harness-carriage' }>,
-  incarnationId: string
-): boolean {
-  const { launch } = input;
-  if (!launch) return true;
-  const attempt = requireSchedulerExecutionAttempt(core, launch.attemptId);
-  const workspace = readWorkspaceLifecycle(core.sqlite, attempt.workspaceId);
-  if (
-    attempt.phase !== 'open' ||
-    attempt.workspaceId !== launch.workspaceId ||
-    !attempt.inputRef ||
-    attempt.bindingRef !== input.sandboxBindingRef ||
-    attempt.agentSessionId !== launch.agentSessionId ||
-    (attempt.deadline !== null && !(Date.parse(attempt.deadline) > Date.now())) ||
-    workspace?.state !== 'active' ||
-    workspace.generation === null ||
-    !hasRc2SandboxParticipantClaim(owner, {
-      workspaceId: attempt.workspaceId,
-      dbGeneration: workspace.generation,
-      incarnationId,
-      agentSessionId: launch.agentSessionId,
-      bindingId: launch.bindingId,
-      harnessInstanceId: launch.harnessInstanceId,
-      ...(launch.turnStart ? {} : { originalLaunchRef: launch.operationId }),
-    })
-  )
-    return false;
-  const binding = owner.sqlite
-    .prepare(`SELECT h.schema_version AS schemaVersion, b.schema_version AS bindingSchemaVersion,
-      b.runtime_env_check_versions_json AS versions
-    FROM harness_instance_records h
-    JOIN agent_session_runtime_bindings b ON b.harness_instance_id=h.harness_instance_id
-    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-    WHERE s.sandbox_runtime_id=? AND h.harness_instance_id=? AND h.harness_binding_ref=?
-      AND h.operation=? AND h.operation_id=? AND h.operation_sequence=?
-      AND h.operation_state='dispatched' AND b.agent_session_runtime_binding_id=?
-      AND b.agent_session_id=? AND h.lifecycle_state='open' AND h.drain_state='accepting'
-      AND s.lifecycle_state='open' AND s.health_state='ready' AND s.drain_state='accepting'
-      AND s.cleanup_state='clean'
-      AND (SELECT count(*) FROM harness_instance_records peer
-        JOIN agent_session_runtime_bindings member ON member.harness_instance_id=peer.harness_instance_id
-        JOIN sandbox_runtime_records sandbox ON sandbox.sandbox_runtime_id=peer.sandbox_runtime_id
-        WHERE sandbox.sandbox_binding_ref=s.sandbox_binding_ref)=1`)
-    .get(
-      incarnationId,
-      launch.harnessInstanceId,
-      launch.harnessBindingRef,
-      launch.turnStart ? 'turn.start' : 'session.open',
-      launch.operationId,
-      launch.sequence,
-      launch.bindingId,
-      launch.agentSessionId
-    ) as
-    | { schemaVersion: unknown; bindingSchemaVersion: unknown; versions: string | null }
-    | undefined;
-  if (!binding) return false;
-  readRetainedV1(binding, () => binding);
-  readRetainedV1({ schemaVersion: binding.bindingSchemaVersion }, () => binding);
-  const file = readActiveWorkspaceFile(core, attempt.workspaceId);
-  if (!input.workspaceIdentity || file.workspaceIdentity !== input.workspaceIdentity) return false;
-  const packageId = attempt.inputRef;
-  const current = withCurrentPeerRead(file.path, file.workspaceIdentity, (peer) =>
-    peer
-      .transaction(() => {
-        const consumer = findNamedAgentEnvironmentPackageSnapshot(
-          bindWorkspaceSqlite(peer, core.dataRoot, attempt.workspaceId),
-          attempt.workspaceId,
-          launch.agentSessionId,
-          packageId
-        )?.snapshot;
-        if (
-          !consumer ||
-          consumer.scope.turnId !== attempt.turnId ||
-          consumer.scope.threadId !== attempt.threadId
-        )
-          return false;
-        return hasCurrentHarnessLaunchCredentials(core, launch, consumer, binding.versions);
-      })
-      .deferred()
-  );
-  if (!current) return false;
-  if (!launch.turnStart) return true;
-  const lease = readRetainedNanoHostSubmission(core, launch.attemptId)?.lease;
-  const submitted = lease && readNanoHostRecoveryLease(owner.sqlite, lease).attempt;
-  return (
-    !!submitted &&
-    submitted.workerControlTokenHash === launch.turnStart.controlTokenHash &&
-    submitted.workerInferenceTokenHash === launch.turnStart.inferenceTokenHash &&
-    submitted.workerCapabilityTokenHash === launch.turnStart.capabilityTokenHash &&
-    submitted.recoveryState === null &&
-    submitted.heartbeatDeadline > new Date().toISOString()
-  );
-}
-
-/** Reads current Vault authority and compares it with the actual binding's retained material. */
-function hasCurrentHarnessLaunchCredentials(
-  core: CoreDb,
-  launch: NonNullable<Extract<NanoHostOwnerMutation, { kind: 'read-harness-carriage' }>['launch']>,
-  consumer: NonNullable<ReturnType<typeof findNamedAgentEnvironmentPackageSnapshot>>['snapshot'],
-  versions: string | null
-): boolean {
-  const now = () => new Date().toISOString();
-  try {
-    assertCurrentWorkerCredentialAuthority(core, consumer, now);
-    const carried = (versions ? JSON.parse(versions) : []) as unknown;
-    if (!Array.isArray(carried)) return false;
-    const retained = carried.map((row) =>
-      ControlHarnessLifecycleInputSchema.retainedRuntimeEnvCheckVersion.parse(row)
-    );
-    for (const declaration of consumer.credentials.declarations) {
-      if (declaration.visibility === 'runtime-env' || declaration.visibility === 'runtime-file') {
-        const material = retained.findLast(
-          (row) =>
-            row.grantId === declaration.vaultGrantId &&
-            (declaration.visibility === 'runtime-env'
-              ? row.targetEnvVarName === declaration.targetEnvVarName
-              : row.targetPath === declaration.targetPath)
-        );
-        const { reference } = assertCurrentWorkerCredentialAuthority(
-          core,
-          consumer,
-          now,
-          declaration
-        );
-        if (
-          material?.vaultReferenceId !== reference.referenceId ||
-          material.materialVersion !== reference.currentVersion
-        )
-          return false;
-      }
-    }
-    const providers = consumer.credentials.declarations.filter(
-      (declaration) => declaration.visibility === 'sandbox-provider'
-    );
-    if (providers.length !== launch.providerBindings.length) return false;
-    for (const declaration of providers) {
-      const bindings = launch.providerBindings.filter(
-        (binding) => binding.declarationId === declaration.id
-      );
-      if (bindings.length !== 1) return false;
-      assertCurrentWorkerProviderCredentialBinding(core, consumer, bindings[0]!, now);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Applies one local owner tuple. Host history survives until lawful target deletion. */
 function applyNanoHostOwnerMutation(
   owner: OwnedDatabase,
@@ -2820,530 +2309,6 @@ function applyNanoHostOwnerMutation(
 
   const { sqlite } = owner;
   switch (mutation.kind) {
-    case 'read-runtime-target':
-      return {
-        kind: mutation.kind,
-        value:
-          mutation.unsealedIncarnationId &&
-          isRc2SandboxIngressSealed(owner, mutation.unsealedIncarnationId)
-            ? null
-            : getNanoHostRuntimeTarget(owner, mutation.targetId),
-      };
-    case 'prepare-runtime-target-transition':
-      return {
-        kind: mutation.kind,
-        value: prepareNanoHostRuntimeTargetTransition(
-          sqlite,
-          mutation.input,
-          mutation.occurrenceId
-        ),
-      };
-    case 'inspect-runtime-target-transition':
-      return {
-        kind: mutation.kind,
-        value: inspectNanoHostRuntimeTargetTransition(sqlite, mutation.input),
-      };
-    case 'read-epoch-invalidation':
-      return {
-        kind: mutation.kind,
-        value: NanoHostEpochInvalidationSchema.nullable().parse(
-          readNanoHostEpochInvalidation(sqlite, mutation.requestId)
-        ),
-      };
-    case 'read-covered-epoch-retirement':
-      return {
-        kind: mutation.kind,
-        value: NanoHostCoveredReadinessCloseSchema.nullable().parse(
-          readClosedNanoHostEpochCoverage(sqlite, mutation.placement)
-        ),
-      };
-    case 'read-pending-epoch-retirement':
-      return { kind: mutation.kind, value: readPendingNanoHostEpochRetirement(sqlite) };
-    case 'read-release-refusal-orders':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: listSandboxReleaseRefusalOrders(core),
-      }));
-    case 'read-capture-anchors':
-      return {
-        kind: mutation.kind,
-        value: readNanoHostWorkspaceCaptureAnchors(owner, mutation.sandboxBindingRef),
-      };
-    case 'read-cleanup-only':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const attempt = requireSchedulerExecutionAttempt(core, mutation.attemptId);
-        if (commandInputHash(attempt) !== mutation.attemptDigest)
-          return { kind: mutation.kind, value: null };
-        if (mutation.unused) {
-          if (!attempt.agentSessionId || !attempt.inputRef)
-            return { kind: mutation.kind, value: null };
-          const workspace = openAdmittedWorkspaceReadDb(core.dataRoot, attempt.workspaceId);
-          try {
-            const pkg = findNamedAgentEnvironmentPackageSnapshot(
-              workspace,
-              attempt.workspaceId,
-              attempt.agentSessionId,
-              attempt.inputRef
-            )?.snapshot;
-            return {
-              kind: mutation.kind,
-              value:
-                (pkg &&
-                  readRestartUnusedNanoHostPreparation(core, sqlite, workspace, pkg, attempt)) ??
-                null,
-            };
-          } finally {
-            workspace.sqlite.close();
-          }
-        }
-        if (mutation.preparation) {
-          const { readyBinding, unenqueued, observedAt, originalCreate } = mutation.preparation;
-          const original = readNanoHostCleanupOnly(sqlite, attempt);
-          const target =
-            original && getNanoHostRuntimeTarget(owner, original.session.runtimeTargetId);
-          if (
-            !original ||
-            !target?.ready ||
-            !target.freshEmpty ||
-            !target.predecessorFenced ||
-            !target.physicalEpoch ||
-            core.sqlite
-              .prepare(`SELECT 1 FROM scheduler_execution_attempts
-                WHERE attempt_id<>? AND phase<>'closed' AND
-                  (turn_id=? OR agent_session_id=? OR binding_ref=?) LIMIT 1`)
-              .get(attempt.attemptId, attempt.turnId, attempt.agentSessionId, attempt.bindingRef) ||
-            (unenqueued
-              ? !readUnenqueuedNanoHostCleanup(sqlite, attempt, original, target, unenqueued)
-              : !readyBinding && !hasExclusiveNanoHostCleanupOnly(sqlite, original.session))
-          )
-            return { kind: mutation.kind, value: null };
-          if (!readyBinding && observedAt === undefined && !originalCreate)
-            return { kind: mutation.kind, value: { ...original, target } };
-          const { session } = original;
-          const file = readActiveWorkspaceFile(core, attempt.workspaceId);
-          if (mutation.workspaceIdentity && file.workspaceIdentity !== mutation.workspaceIdentity)
-            throw new ControlProductPreconditionError();
-          return withCurrentPeerRead(file.path, file.workspaceIdentity, (peer) => {
-            const workspace = bindWorkspaceSqlite(peer, core.dataRoot, attempt.workspaceId);
-            const value = workspace.sqlite
-              .transaction(() => {
-                const pkg = findNamedAgentEnvironmentPackageSnapshot(
-                  workspace,
-                  attempt.workspaceId,
-                  session.agentSessionId,
-                  session.packageSnapshotId
-                )?.snapshot;
-                if (
-                  readyBinding &&
-                  (!pkg ||
-                    !readNanoHostReadyBindingCleanup(
-                      core,
-                      sqlite,
-                      workspace,
-                      pkg,
-                      attempt,
-                      original,
-                      target
-                    ))
-                )
-                  return null;
-                if (originalCreate) {
-                  const subject = readNanoHostPreparationCreate(
-                    workspace,
-                    attempt,
-                    session,
-                    target,
-                    () => pkg
-                  );
-                  const createProof =
-                    subject && readPreparationCreateProof(workspace, owner, subject);
-                  return { ...original, target, createProof };
-                }
-                if (observedAt === undefined) return { ...original, target };
-                if (!pkg) return null;
-                const occurrence = readNanoHostPreparationOccurrence(
-                  workspace,
-                  sqlite,
-                  pkg,
-                  attempt,
-                  session,
-                  target,
-                  original
-                );
-                if (!occurrence) return null;
-                const imageDecision =
-                  occurrence === 'image'
-                    ? readNanoHostInitialImageDecision(
-                        workspace,
-                        pkg,
-                        attempt,
-                        session,
-                        target,
-                        observedAt
-                      )
-                    : undefined;
-                return { ...original, target, preparation: { occurrence, imageDecision } };
-              })
-              .deferred();
-            return { kind: mutation.kind, value };
-          });
-        }
-        return {
-          kind: mutation.kind,
-          value: readNanoHostCleanupOnly(sqlite, attempt),
-        };
-      });
-    case 'read-cleanup-only-workspace':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const attempt = requireSchedulerExecutionAttempt(core, mutation.attemptId);
-        if (!readNanoHostCleanupOnly(sqlite, attempt)) throw new ControlProductPreconditionError();
-        const { path, ...value } = readActiveWorkspaceFile(core, attempt.workspaceId);
-        return { kind: mutation.kind, value };
-      });
-    case 'read-recovery-lease':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const lease = readRetainedNanoHostSubmission(core, mutation.attemptId)?.lease;
-        if (!lease || commandInputHash(lease) !== mutation.attemptDigest)
-          throw new ControlProductPreconditionError();
-        const { session, proof, attempt } = readNanoHostRecoveryLease(sqlite, lease);
-        return {
-          kind: mutation.kind,
-          value: { session, proof, controlTokenHash: attempt.workerControlTokenHash },
-        };
-      });
-    case 'read-recovery-sessions':
-      return { kind: mutation.kind, value: listWorkerBackendSessions(owner) };
-    case 'read-cleanup-backend':
-      return {
-        kind: mutation.kind,
-        value: readNanoHostCleanupBackend(
-          owner,
-          mutation.packageSnapshotId,
-          mutation.incarnationId
-        ),
-      };
-    case 'read-cleanup-absence':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: readOriginalCleanupClaimAbsence(core, owner, mutation.input),
-      }));
-    case 'read-cleanup-carriage':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const value = readOriginalCleanupClaimCarriage(core, owner, mutation.input);
-        return {
-          kind: mutation.kind,
-          value:
-            value && value !== 'dispatch'
-              ? NanoHostCleanupFinalCommitmentSchema.parse(value)
-              : value,
-        };
-      });
-    case 'read-predecessor-final':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: NanoHostPredecessorFinalReadbackSchema.parse(
-          inspectAcceptedNanoHostFinalInDb(core, sqlite, mutation.attemptId)
-        ),
-      }));
-    case 'read-orphan-retirement':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const lease = readRetainedNanoHostSubmission(core, mutation.attemptId)?.lease;
-        if (!lease) return { kind: mutation.kind, value: null };
-        const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
-        const observationHash = hashNanoHostRecoveryObservation({ lease, session, proof });
-        if (observationHash !== mutation.observationHash)
-          return { kind: mutation.kind, value: null };
-        const cleanup = readNanoHostOrphanCleanup(
-          sqlite,
-          { lease, expectedSession: session, expectedRecovery: proof },
-          observationHash,
-          (original) => verifyNanoHostCleanupSubmitPlacement(core, sqlite, lease, original)
-        );
-        return {
-          kind: mutation.kind,
-          value: cleanup && { cleanup, audit: inspectCoreNanoHostOrphanAudit(core, cleanup) },
-        };
-      });
-    case 'read-collection-attachment': {
-      requireWorkspaceCollectionAttachment(owner, mutation.input);
-      const { carriage, runtimeTargetId, deploymentId, workspaceId, threadId, sandboxBindingRef } =
-        mutation.input;
-      if (carriage) {
-        const session = getWorkerBackendSession(owner, carriage.attemptId);
-        const target = getNanoHostRuntimeTarget(owner, runtimeTargetId);
-        if (
-          !session ||
-          session.packageSnapshotId !== carriage.packageSnapshotId ||
-          session.workspaceId !== workspaceId ||
-          session.threadId !== threadId ||
-          session.sandboxBindingRef !== sandboxBindingRef ||
-          session.runtimeTargetId !== runtimeTargetId ||
-          session.deploymentId !== deploymentId ||
-          session.originPhysicalEpoch !== carriage.physicalEpoch ||
-          target?.physicalEpoch !== carriage.physicalEpoch ||
-          target.deploymentId !== deploymentId ||
-          !target.ready ||
-          !target.predecessorFenced ||
-          !target.freshEmpty
-        )
-          throw new ControlProductPreconditionError();
-      }
-      return { kind: mutation.kind, value: null };
-    }
-    case 'read-harness-carriage':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const resident = sqlite
-          .prepare(`SELECT sandbox_runtime_id AS incarnationId,
-          runtime_target_id AS targetId, origin_physical_epoch AS epoch,
-          sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
-          WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`)
-          .get(mutation.integrationBindingRef, mutation.sandboxBindingRef) as
-          | { incarnationId: string; targetId: string; epoch: string; bindingRef: string }
-          | undefined;
-        if (!resident) return { kind: mutation.kind, value: true };
-        const expected = mutation.target;
-        if (expected) {
-          const target = getNanoHostRuntimeTarget(owner, resident.targetId);
-          if (
-            !target?.ready ||
-            !target.freshEmpty ||
-            !target.predecessorFenced ||
-            resident.targetId !== expected.targetId ||
-            resident.epoch !== expected.physicalEpoch ||
-            target.identityId !== expected.identityId ||
-            target.deploymentId !== expected.deploymentId ||
-            target.physicalEpoch !== expected.physicalEpoch ||
-            target.connectionGeneration !== expected.connectionGeneration ||
-            target.receiptStoreId !== expected.receiptStoreId
-          )
-            return { kind: mutation.kind, value: true };
-        }
-        if (mutation.attachment) {
-          if (mutation.attachment.sandboxBindingRef !== resident.bindingRef)
-            throw new ControlProductPreconditionError();
-          requireWorkspaceCollectionAttachment(owner, mutation.attachment);
-        }
-        if (!isOriginalHarnessLaunchCurrent(core, owner, mutation, resident.incarnationId))
-          return { kind: mutation.kind, value: true };
-        const executionId = sandboxReleaseRefusalExecutionId(
-          resident.targetId,
-          resident.epoch,
-          resident.bindingRef
-        );
-        return { kind: mutation.kind, value: isSandboxReleaseRefusalFenced(core, executionId) };
-      });
-    case 'read-harness-binding': {
-      const binding = sqlite
-        .prepare(`SELECT h.schema_version AS schemaVersion,
-        b.schema_version AS bindingSchemaVersion
-        FROM harness_instance_records h JOIN agent_session_runtime_bindings b
-          ON b.harness_instance_id=h.harness_instance_id
-        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-        WHERE h.harness_instance_id=? AND h.harness_binding_ref=? AND h.operation_id=?
-          AND h.operation_sequence=? AND h.operation_state='dispatched'
-          AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?`)
-        .get(
-          mutation.harnessInstanceId,
-          mutation.harnessBindingRef,
-          mutation.operationId,
-          mutation.sequence,
-          mutation.bindingId,
-          mutation.agentSessionId
-        ) as { schemaVersion: unknown; bindingSchemaVersion: unknown } | undefined;
-      if (!binding) return { kind: mutation.kind, value: false };
-      readRetainedV1(binding, () => binding);
-      readRetainedV1({ schemaVersion: binding.bindingSchemaVersion }, () => binding);
-      return { kind: mutation.kind, value: true };
-    }
-    case 'read-cleaned-delete': {
-      const { observer, result } = mutation.input;
-      if (result.proofKind !== 'exact' || result.observingPhysicalEpoch !== observer.physicalEpoch)
-        return { kind: mutation.kind, value: false };
-      const target = getNanoHostRuntimeTarget(owner, observer.targetId);
-      if (
-        !target?.ready ||
-        !target.freshEmpty ||
-        !target.predecessorFenced ||
-        target.identityId !== observer.identityId ||
-        target.deploymentId !== observer.deploymentId ||
-        target.physicalEpoch !== observer.physicalEpoch ||
-        target.connectionGeneration !== observer.connectionGeneration ||
-        target.receiptStoreId !== observer.receiptStoreId
-      )
-        throw new ControlProductPreconditionError();
-      const matches = listWorkerBackendSessions(owner).filter((session) => {
-        if (
-          session.backendKind !== 'openshell' ||
-          session.deploymentId !== target.deploymentId ||
-          session.runtimeTargetId !== target.targetId ||
-          session.originPhysicalEpoch !== result.originPhysicalEpoch ||
-          session.originPhysicalEpoch !== observer.physicalEpoch
-        )
-          return false;
-        if (!session.attemptId.trim() || !session.packageSnapshotId.trim())
-          throw new ControlProductPreconditionError();
-        const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
-        return (
-          sandboxId === result.sandboxId &&
-          nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ===
-            result.incarnationId &&
-          createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-            attemptId: session.attemptId,
-            sandboxId,
-          }).requestId === result.requestId
-        );
-      });
-      return {
-        kind: mutation.kind,
-        value: matches.length === 1 && ['physical-cleaned', 'cleaned'].includes(matches[0]!.state),
-      };
-    }
-    case 'read-stop-observation':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const { original, observer, fenceRef } = mutation.input;
-        if (observer) {
-          const target = getNanoHostRuntimeTarget(owner, observer.targetId);
-          if (
-            !target?.ready ||
-            !target.freshEmpty ||
-            !target.predecessorFenced ||
-            target.identityId !== observer.identityId ||
-            target.deploymentId !== observer.deploymentId ||
-            target.physicalEpoch !== observer.physicalEpoch ||
-            target.connectionGeneration !== observer.connectionGeneration ||
-            target.receiptStoreId !== observer.receiptStoreId
-          )
-            return { kind: mutation.kind, value: null };
-        }
-        const proof = readAppliedNanoHostPhysicalEpochFence(
-          core,
-          {
-            deploymentId: original.deploymentId,
-            runtimeTargetId: original.targetId,
-            physicalEpoch: original.physicalEpoch,
-            minimumGeneration: original.connectionGeneration,
-          },
-          fenceRef ?? null,
-          sqlite
-        );
-        return {
-          kind: mutation.kind,
-          value: proof && {
-            coveredGeneration: proof.coveredGeneration,
-            fencedByEpoch: proof.fencedByEpoch,
-          },
-        };
-      });
-    case 'read-retirement-cover':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: readOriginalNanoHostRecoveryCover(core, owner, mutation),
-      }));
-    case 'read-retirement-exact-pin':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: readOriginalExactStopPin(core, owner, mutation.input),
-      }));
-    case 'read-retirement-predecessor-pin':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => ({
-        kind: mutation.kind,
-        value: readOriginalPredecessorStopPin(core, owner, mutation.input),
-      }));
-    case 'read-create-placement':
-      return withNanoHostCore(owner, mutation.coreIdentity, (core) => {
-        const input = mutation.input;
-        const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-        const session = getWorkerBackendSession(owner, input.attemptId);
-        const pin = session?.originalPlacement;
-        const target = getNanoHostRuntimeTarget(owner, input.targetId);
-        const workspace = readWorkspaceLifecycle(core.sqlite, attempt.workspaceId);
-        const storage = input.storage && getWorkerStorageBinding(owner, input.storage);
-        if (
-          !pin ||
-          attempt.phase !== 'open' ||
-          attempt.workspaceId !== input.workspaceId ||
-          session.packageSnapshotId !== attempt.inputRef ||
-          session.turnId !== attempt.turnId ||
-          session.workspaceId !== attempt.workspaceId ||
-          session.threadId !== attempt.threadId ||
-          session.agentSessionId !== attempt.agentSessionId ||
-          session.originPhysicalEpoch !== input.physicalEpoch ||
-          workspace?.state !== 'active' ||
-          workspace.generation !== pin.dbGeneration ||
-          !target?.ready ||
-          !target.predecessorFenced ||
-          !target.freshEmpty ||
-          (input.connectionGeneration !== undefined &&
-            target.connectionGeneration !== input.connectionGeneration) ||
-          target.identityId !== pin.hostId ||
-          target.deploymentId !== pin.deploymentId ||
-          target.receiptStoreId !== pin.hostStoreId ||
-          target.physicalEpoch !== pin.originalEpoch ||
-          pin.targetId !== input.targetId ||
-          pin.deploymentId !== input.deploymentId ||
-          pin.originalEpoch !== input.physicalEpoch ||
-          pin.incarnationId !== input.incarnationId ||
-          pin.sandboxId !== input.sandboxId ||
-          isRc2SandboxIngressSealed(owner, input.incarnationId) ||
-          (pin.attachment.kind === 'compute-only'
-            ? input.storage !== undefined
-            : input.storage?.storageRef !== pin.attachment.storageRef ||
-              input.storage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
-              storage?.state !== 'reserved' ||
-              storage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
-              storage.workspaceId !== attempt.workspaceId ||
-              storage.runtimeTargetId !== input.targetId ||
-              storage.currentAgentSessionId !== attempt.agentSessionId ||
-              storage.currentThreadId !== attempt.threadId)
-        )
-          throw new ControlProductPreconditionError();
-        if (
-          !currentSchedulerAdmissionWorkspaceAuthority(
-            core,
-            requireSchedulerExecutionAttemptAdmissionContext(core, input.attemptId),
-            'runtime.launch',
-            true
-          )
-        )
-          return { kind: mutation.kind, value: 'launch-refused' };
-        withCurrentPeerRead(
-          workspaceDbPath(core.dataRoot, input.workspaceId),
-          mutation.workspaceIdentity,
-          (peer) =>
-            peer
-              .transaction(() => {
-                const current = readExecutionJournalInvocation(
-                  bindWorkspaceSqlite(peer, core.dataRoot, input.workspaceId),
-                  {
-                    execution: {
-                      owner: { kind: 'workspace', workspaceId: input.workspaceId },
-                      executionId: input.executionId,
-                    },
-                    stepId: input.stepId,
-                  }
-                );
-                const expiry = current.control.deadlineUnixNano;
-                const elapsed = process.hrtime.bigint() - current.clock.admittedMonotonicNano;
-                const wall = BigInt(Date.now()) * 1_000_000n;
-                if (
-                  current.state !== 'intent' ||
-                  current.control.attemptId !== attempt.attemptId ||
-                  current.control.workId !== attempt.turnId ||
-                  current.carriage.requestId !== input.requestId ||
-                  readNanoHostCreateReservationState(current.control, current.carriage) !==
-                    'requested' ||
-                  expiry === null ||
-                  elapsed < 0n ||
-                  wall < current.clock.admittedUnixNano ||
-                  wall >= expiry ||
-                  current.clock.admittedUnixNano + elapsed >= expiry
-                )
-                  throw new ControlProductPreconditionError();
-              })
-              .deferred()
-        );
-        return { kind: mutation.kind, value: null };
-      });
     case 'transport': {
       const input = mutation.input;
       if (
@@ -3493,9 +2458,7 @@ function applyNanoHostOwnerMutation(
           const lease = requireNanoHostRecoveryLease(core, input.attemptId);
           const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
           if (
-            (input.retirementCoverWorkspace
-              ? lease.attempt.phase === 'open'
-              : lease.attempt.phase !== input.expectedPhase) ||
+            lease.attempt.phase !== input.expectedPhase ||
             hashNanoHostRecoveryObservation({ lease, session, proof }) !== input.observationHash
           )
             throw new ServerOwnerAdmissionError('recovery-required');
@@ -3588,33 +2551,18 @@ function applyNanoHostOwnerMutation(
             return value;
           };
           const workspaceId = lease.attempt.workspaceId;
-          let workspaceIdentity = input.workspaceIdentity;
-          const workspacePath = workspaceDbPath(core.dataRoot, workspaceId);
-          if (input.retirementCoverWorkspace) {
-            if (
-              classification.kind !== 'transition' ||
-              classification.cleanupResult?.kind !== 'worker-retirement-covered' ||
-              readWorkspaceLifecycle(core.sqlite, workspaceId)?.state !== 'active'
-            )
-              throw new ControlProductPreconditionError();
-            if (!workspaceIdentity) {
-              const file = lstatSync(workspacePath, { throwIfNoEntry: false });
-              if (
-                !file?.isFile() ||
-                file.nlink !== 1 ||
-                realpathSync(workspacePath) !== workspacePath
-              )
-                throw new ServerOwnerAdmissionError('recovery-required');
-              workspaceIdentity = `${file.dev}:${file.ino}`;
-            }
-          }
           return {
             kind: mutation.kind,
-            value: workspaceIdentity
-              ? withCurrentPeerRead(workspacePath, workspaceIdentity, (peer) =>
-                  peer
-                    .transaction(() => apply(bindWorkspaceSqlite(peer, core.dataRoot, workspaceId)))
-                    .deferred()
+            value: input.workspaceIdentity
+              ? withCurrentPeerRead(
+                  workspaceDbPath(core.dataRoot, workspaceId),
+                  input.workspaceIdentity,
+                  (peer) =>
+                    peer
+                      .transaction(() =>
+                        apply(bindWorkspaceSqlite(peer, core.dataRoot, workspaceId))
+                      )
+                      .deferred()
                 )
               : apply(),
           };
@@ -3626,9 +2574,6 @@ function applyNanoHostOwnerMutation(
       return withNanoHostCore(owner, input.coreIdentity, (core) => {
         if (core.dataRoot !== input.dataRoot) throw new ControlProductPreconditionError();
         const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-        const file = readActiveWorkspaceFile(core, attempt.workspaceId);
-        if (file.workspaceIdentity !== input.workspaceIdentity)
-          throw new ControlProductPreconditionError();
         if (
           (input.classification.kind === 'retire-unused') !==
           (attempt.terminalCause === 'restart-before-effects')
@@ -3659,145 +2604,153 @@ function applyNanoHostOwnerMutation(
             .get(attempt.attemptId, attempt.turnId, attempt.agentSessionId, attempt.bindingRef)
         )
           throw new ControlProductPreconditionError();
-        return withCurrentPeerRead(file.path, input.workspaceIdentity, (peer) =>
-          peer
-            .transaction(() => {
-              const workspace = bindWorkspaceSqlite(peer, core.dataRoot, attempt.workspaceId);
-              const pkg = findNamedAgentEnvironmentPackageSnapshot(
-                workspace,
-                attempt.workspaceId,
-                session.agentSessionId,
-                session.packageSnapshotId
-              );
-              if (
-                !pkg ||
-                pkg.snapshot.scope.turnId !== attempt.turnId ||
-                pkg.snapshot.scope.threadId !== attempt.threadId ||
-                pkg.snapshot.scope.requestId !== (admission.requestId ?? null) ||
-                pkg.snapshot.agent.agentId !== admission.requestedAgentId ||
-                !isDeepStrictEqual(pkg.snapshot.scope.triggerActor, admission.triggerActor)
-              )
-                throw new ControlProductPreconditionError();
-              if (
-                input.classification.kind === 'retire-unused' &&
-                (input.readyBinding ||
-                  input.unenqueued ||
-                  !readRestartUnusedNanoHostPreparation(
-                    core,
-                    sqlite,
-                    workspace,
-                    pkg.snapshot,
-                    attempt
-                  ))
-              )
-                throw new ControlProductPreconditionError();
-              const readyBindingProof = input.unenqueued
-                ? readUnenqueuedNanoHostCleanup(
-                    sqlite,
-                    attempt,
-                    coordinates,
-                    input.target,
-                    input.unenqueued
-                  )
-                : input.readyBinding === true
-                  ? readNanoHostReadyBindingCleanup(
+        return withCurrentPeerRead(
+          workspaceDbPath(core.dataRoot, attempt.workspaceId),
+          input.workspaceIdentity,
+          (peer) =>
+            peer
+              .transaction(() => {
+                const workspace = bindWorkspaceSqlite(peer, core.dataRoot, attempt.workspaceId);
+                const pkg = findNamedAgentEnvironmentPackageSnapshot(
+                  workspace,
+                  attempt.workspaceId,
+                  session.agentSessionId,
+                  session.packageSnapshotId
+                );
+                if (
+                  !pkg ||
+                  pkg.snapshot.scope.turnId !== attempt.turnId ||
+                  pkg.snapshot.scope.threadId !== attempt.threadId ||
+                  pkg.snapshot.scope.requestId !== (admission.requestId ?? null) ||
+                  pkg.snapshot.agent.agentId !== admission.requestedAgentId ||
+                  !isDeepStrictEqual(pkg.snapshot.scope.triggerActor, admission.triggerActor)
+                )
+                  throw new ControlProductPreconditionError();
+                if (
+                  input.classification.kind === 'retire-unused' &&
+                  (input.readyBinding ||
+                    input.unenqueued ||
+                    !readRestartUnusedNanoHostPreparation(
                       core,
                       sqlite,
                       workspace,
                       pkg.snapshot,
+                      attempt
+                    ))
+                )
+                  throw new ControlProductPreconditionError();
+                const readyBindingProof = input.unenqueued
+                  ? readUnenqueuedNanoHostCleanup(
+                      sqlite,
                       attempt,
                       coordinates,
-                      input.target
+                      input.target,
+                      input.unenqueued
                     )
+                  : input.readyBinding === true
+                    ? readNanoHostReadyBindingCleanup(
+                        core,
+                        sqlite,
+                        workspace,
+                        pkg.snapshot,
+                        attempt,
+                        coordinates,
+                        input.target
+                      )
+                    : undefined;
+                if ((input.readyBinding || input.unenqueued) && !readyBindingProof)
+                  throw new ControlProductPreconditionError();
+                const completeHandoffBeforeSubmit =
+                  input.classification.kind === 'claim' &&
+                  !readyBindingProof &&
+                  session.workspaceHandoffState === 'complete' &&
+                  attempt.phase === 'closing' &&
+                  attempt.operationId !== null &&
+                  attempt.deadline === null &&
+                  !grant;
+                const handoffCleanup = completeHandoffBeforeSubmit
+                  ? attempt.terminalCause === 'authority-revoked' &&
+                    attempt.disposition === 'accepted'
+                    ? 'revoked-before-submit'
+                    : attempt.terminalCause === 'restart-native-recovery'
+                      ? 'restart-before-submit'
+                      : undefined
                   : undefined;
-              if ((input.readyBinding || input.unenqueued) && !readyBindingProof)
-                throw new ControlProductPreconditionError();
-              const completeHandoffBeforeSubmit =
-                input.classification.kind === 'claim' &&
-                !readyBindingProof &&
-                session.workspaceHandoffState === 'complete' &&
-                attempt.phase === 'closing' &&
-                attempt.operationId !== null &&
-                attempt.deadline === null &&
-                !grant;
-              const handoffCleanup = completeHandoffBeforeSubmit
-                ? attempt.terminalCause === 'authority-revoked' &&
-                  attempt.disposition === 'accepted'
-                  ? 'revoked-before-submit'
-                  : attempt.terminalCause === 'restart-native-recovery'
-                    ? 'restart-before-submit'
-                    : undefined
-                : undefined;
-              if (handoffCleanup) {
-                try {
-                  requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg.snapshot, {
-                    backendKind: session.backendKind,
-                    backendVersion: session.backendVersion,
-                    workerSessionId: session.backendSessionId,
-                  });
-                } catch {
-                  throw new ControlProductPreconditionError();
+                if (handoffCleanup) {
+                  try {
+                    requireCompleteBackendWorkspaceHandleHandoff(workspace, pkg.snapshot, {
+                      backendKind: session.backendKind,
+                      backendVersion: session.backendVersion,
+                      workerSessionId: session.backendSessionId,
+                    });
+                  } catch {
+                    throw new ControlProductPreconditionError();
+                  }
                 }
-              }
-              if (!readyBindingProof && attempt.operationId !== null && attempt.deadline === null) {
-                const occurrence = readNanoHostPreparationOccurrence(
-                  workspace,
-                  sqlite,
-                  pkg.snapshot,
-                  attempt,
-                  session,
-                  input.target,
-                  coordinates,
-                  handoffCleanup ?? 'current'
-                );
                 if (
-                  !occurrence ||
-                  (occurrence === 'image'
-                    ? input.classification.kind === 'image'
-                      ? readNanoHostInitialImageDecision(
-                          workspace,
-                          pkg.snapshot,
-                          attempt,
-                          session,
-                          input.target,
-                          input.observedAt
-                        ) !== input.classification.decision
-                      : input.classification.kind !== 'finish' || !coordinates.proof?.imageDecision
-                    : occurrence === 'create-failed'
-                      ? input.classification.kind !== 'create-failed' &&
-                        input.classification.kind !== 'finish'
-                      : input.classification.kind === 'image' ||
-                        input.classification.kind === 'create-failed')
+                  !readyBindingProof &&
+                  attempt.operationId !== null &&
+                  attempt.deadline === null
+                ) {
+                  const occurrence = readNanoHostPreparationOccurrence(
+                    workspace,
+                    sqlite,
+                    pkg.snapshot,
+                    attempt,
+                    session,
+                    input.target,
+                    coordinates,
+                    handoffCleanup ?? 'current'
+                  );
+                  if (
+                    !occurrence ||
+                    (occurrence === 'image'
+                      ? input.classification.kind === 'image'
+                        ? readNanoHostInitialImageDecision(
+                            workspace,
+                            pkg.snapshot,
+                            attempt,
+                            session,
+                            input.target,
+                            input.observedAt
+                          ) !== input.classification.decision
+                        : input.classification.kind !== 'finish' ||
+                          !coordinates.proof?.imageDecision
+                      : occurrence === 'create-failed'
+                        ? input.classification.kind !== 'create-failed' &&
+                          input.classification.kind !== 'finish'
+                        : input.classification.kind === 'image' ||
+                          input.classification.kind === 'create-failed')
+                  )
+                    throw new ControlProductPreconditionError();
+                }
+                if (
+                  input.classification.kind === 'finish' &&
+                  !listWorkspaceRuntimeEvidence(workspace, attempt.workspaceId).some(
+                    (evidence) =>
+                      evidence.phase === 'teardown' &&
+                      evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
+                      evidence.turnId === attempt.turnId &&
+                      evidence.agentSessionId === session.agentSessionId &&
+                      evidence.outcome === 'succeeded' &&
+                      evidence.completedAt === session.physicalCleanedAt
+                  )
                 )
                   throw new ControlProductPreconditionError();
-              }
-              if (
-                input.classification.kind === 'finish' &&
-                !listWorkspaceRuntimeEvidence(workspace, attempt.workspaceId).some(
-                  (evidence) =>
-                    evidence.phase === 'teardown' &&
-                    evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
-                    evidence.turnId === attempt.turnId &&
-                    evidence.agentSessionId === session.agentSessionId &&
-                    evidence.outcome === 'succeeded' &&
-                    evidence.completedAt === session.physicalCleanedAt
-                )
-              )
-                throw new ControlProductPreconditionError();
-              return {
-                kind: mutation.kind,
-                value: applyNanoHostCleanupOnlyMutation(
-                  sqlite,
-                  attempt,
-                  input.classification,
-                  input.target,
-                  input.observedAt,
-                  readyBindingProof,
-                  handoffCleanup !== undefined
-                ),
-              };
-            })
-            .deferred()
+                return {
+                  kind: mutation.kind,
+                  value: applyNanoHostCleanupOnlyMutation(
+                    sqlite,
+                    attempt,
+                    input.classification,
+                    input.target,
+                    input.observedAt,
+                    readyBindingProof,
+                    handoffCleanup !== undefined
+                  ),
+                };
+              })
+              .deferred()
         );
       });
     }
@@ -3972,10 +2925,9 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(request.input.requestId);
       } else if (request.input.kind === 'retirement-inspection-result') {
         lanes.add(request.input.receipt.requestId);
-      } else if (
-        request.input.kind === 'retirement-inspection-intent' ||
-        request.input.kind === 'read-original-stop-workspace'
-      ) {
+      } else if (request.input.kind === 'retirement-inspection-intent') {
+        lanes.add(request.input.incarnationId);
+      } else if (request.input.kind === 'read-original-stop-workspace') {
         if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
         lanes.add(requireSchedulerExecutionAttempt(owner.scopeDb, request.input.attemptId).turnId);
       } else if (
@@ -5228,8 +4180,20 @@ function flush(owner: OwnedDatabase): void {
                       request.nanoHostPeers,
                       ({ core, native }) =>
                         input.kind === 'retain-original-stop'
-                          ? retainOriginalNanoHostStopInWorkspace(workspace, core, native, input)
-                          : settleSealedInspectionInWorkspace(workspace, core, native, input)
+                          ? retainOriginalNanoHostStopInWorkspace(
+                              workspace,
+                              core,
+                              native,
+                              requireOriginalWorkspaceTurnOwner,
+                              input
+                            )
+                          : settleSealedInspectionInWorkspace(
+                              workspace,
+                              core,
+                              native,
+                              requireOriginalWorkspaceTurnOwner,
+                              input
+                            )
                     );
                   })()
                 : input.kind === 'resolve-covered-collection-loss'
@@ -7867,24 +6831,6 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
     }
     if (owner.poisoned) {
       reply(failure(value.id, 'unavailable'));
-      return;
-    }
-    if (value.operation === 'nanohost-owner' && isNanoHostOwnerRead(value.mutation)) {
-      const { mutation } = value;
-      const result = withCurrentPeerRead(owner.path, owner.identity, (sqlite) =>
-        sqlite
-          .transaction(() =>
-            applyNanoHostOwnerMutation({ ...owner, sqlite }, value.openingRequestId, mutation)
-          )
-          .deferred()
-      );
-      reply({
-        version: CONTROL_WORKER_VERSION,
-        id: value.id,
-        status: 'ok',
-        operation: 'nanohost-owner',
-        result,
-      });
       return;
     }
     if (value.operation === 'backend-session' && !simulatorMutation) {

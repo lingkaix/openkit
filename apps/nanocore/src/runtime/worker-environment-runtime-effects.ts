@@ -14,13 +14,13 @@ import {
   canonicalNativeEnvironment,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
-import type { RetirementInspectionIntent } from '../storage/core-journal-codecs.js';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import { commandInputHash } from './idempotent-command.js';
 import { workerEnvironmentEffectRequestId as effectRequestId } from './nanohost-effect-identity.js';
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionDispatch,
+  type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
 import {
   projectWorkerReleaseIdentity,
@@ -79,7 +79,7 @@ export type WorkerStorageInspector = (input: {
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
   >;
   readonly commandRequestId: string;
-  readonly retirementInspection?: RetirementInspectionIntent;
+  readonly retirementInspection?: NanoHostSessionEffectRequest['retirementInspection'];
   readonly signal?: AbortSignal;
 }) => Promise<WorkerEnvironmentStorageInspection>;
 
@@ -315,8 +315,6 @@ export function createWorkerEnvironmentRuntimeEffects(
     },
   };
 }
-
-export { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 
 /** Derives the exact preparation identity from immutable authored Artifact and image input. */
 export function workerEnvironmentPreparationIdentity(

@@ -48,6 +48,7 @@ import {
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { traceMainIo } from '../test-support/main-io-trace.js';
 import {
   admitTestNativeEnvironment,
   transitionTestNativeRuntimeTarget,
@@ -95,6 +96,12 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
+
+vi.mock('better-sqlite3', async (load) => {
+  const actual = await load<typeof import('better-sqlite3')>();
+  const { traceMainDatabase } = await import('../test-support/main-io-trace.js');
+  return { ...actual, default: traceMainDatabase(actual.default) };
+});
 
 const IMAGE = `sha256:${'a'.repeat(64)}`;
 const A_MODEL = 'openai/gpt-5.2';
@@ -1049,7 +1056,8 @@ describe('custody warm participant switch witnesses', () => {
       const a = await fixture.admit('a', A);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
-      const b = await fixture.admit('b', B);
+      const { counts, value: b } = await traceMainIo(() => fixture.admit('b', B));
+      process.stdout.write(`S5-V4-L2-F8-MAIN-IO ${JSON.stringify({ warm: counts })}\n`);
 
       expect(fixture.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       expect(fixture.effects('sandbox.create')).toHaveLength(1);

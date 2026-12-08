@@ -102,7 +102,12 @@ import {
   OperationError,
   restoreControlCapabilityFailure,
 } from '../operation-error.js';
-import { readSandboxReleaseRefusalOrder } from '../runtime/core-journal-records.js';
+import {
+  isSandboxReleaseRefusalFenced,
+  listSandboxReleaseRefusalOrders,
+  readSandboxReleaseRefusalOrder,
+  sandboxReleaseRefusalExecutionId,
+} from '../runtime/core-journal-records.js';
 import {
   requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
@@ -288,14 +293,12 @@ import {
   isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
-  isNanoHostOwnerRead,
   type NanoHostFinalGuard,
   type NanoHostLocalBackendSessionInput,
   type NanoHostLocalWorkerImageInput,
   type NanoHostLocalWorkerStorageInput,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
-  type NanoHostOwnerRead,
   type NanoHostProofPeers,
   type ServerOwnerDescriptor,
   type ServerWorkKernelInput,
@@ -356,11 +359,11 @@ import {
   resolveDataRootPath,
   userDbPath,
   workspaceDbPath,
-  workspaceGenerationPath,
 } from './fs-layout.js';
-import type {
-  ControlHarnessLifecycleInput,
-  ControlHarnessLifecycleResult,
+import {
+  type ControlHarnessLifecycleInput,
+  ControlHarnessLifecycleInputSchema,
+  type ControlHarnessLifecycleResult,
 } from './harness-lifecycle-codecs.js';
 import { hasPendingUserMigrations, ServerOwnerAdmissionError } from './migrate.js';
 import {
@@ -371,11 +374,17 @@ import {
 } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
 import type {
+  inspectNanoHostRuntimeTargetTransition,
+  prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
+  readNanoHostEpochInvalidation,
+  readPendingNanoHostEpochRetirement,
+} from './nanohost-epoch-invalidation-native.js';
+import type {
   NanoHostEpochKernelInput,
   NanoHostEpochKernelReply,
 } from './nanohost-epoch-kernel-codecs.js';
 import type { NanoHostStore } from './nanohost-port.js';
-import { NanoHostSealedInspectionSlotSchema } from './nanohost-recovery-codecs.js';
 import type {
   NanoHostRecoveryMutation,
   readNanoHostTerminalPhysicalCleanup,
@@ -667,12 +676,7 @@ interface WriterHost {
 interface NanoHostJournalReceiverBinding {
   readonly native: Opening;
   readonly inspections: WeakMap<RetirementInspectionIntent, string>;
-  readonly receive:
-    | import('./nanohost-transport-owner.js').ReceiveNanoHostResult<
-        | import('./nanohost-transport-owner.js').NanoHostIdleDeletePayload
-        | import('./nanohost-transport-owner.js').NanoHostRetirementInspectionPayload
-      >
-    | undefined;
+  readonly receive: import('./nanohost-transport-owner.js').ReceiveNanoHostEffectResult | undefined;
   suspend(): void;
   resume(): void;
 }
@@ -766,13 +770,18 @@ interface NanoHostOwnerReaders {
     now?: Date
   ) => boolean;
   readonly listNanoHostTransportTokenRecords: typeof listNanoHostTransportTokenRecords;
+  readonly prepareNanoHostRuntimeTargetTransition: typeof prepareNanoHostRuntimeTargetTransition;
+  readonly readNanoHostEpochInvalidation: typeof readNanoHostEpochInvalidation;
+  readonly readClosedNanoHostEpochCoverage?: typeof readClosedNanoHostEpochCoverage;
   readonly isRc2SandboxIngressSealed?: typeof isRc2SandboxIngressSealed;
+  readonly inspectNanoHostRuntimeTargetTransition: typeof inspectNanoHostRuntimeTargetTransition;
   readonly getWorkerBackendSession: typeof getWorkerBackendSession;
   readonly hasQueuedNanoHostHarnessOperation?: typeof hasQueuedNanoHostHarnessOperation;
   readonly inspectIdleHarnessClose?: (
     owner: { readonly sqlite: Database.Database },
     input: Parameters<AdmittedNanoHostHarnessTurnLifecycle['settle']>[0]
   ) => boolean;
+  readonly readPendingNanoHostEpochRetirement: typeof readPendingNanoHostEpochRetirement;
 }
 
 /** Serving composition supplies current proofs from the deciding owners immediately before posting. */
@@ -791,12 +800,13 @@ export interface NanoHostOwnerBinding
     NanoHostStore,
     'stageEpochInvalidation' | 'readEpochInvalidation' | 'settleEpochInvalidation'
   > {
-  readonly receiveIdleDelete?:
-    | import('./nanohost-transport-owner.js').ReceiveNanoHostIdleDelete
+  readonly receiveEffectResult?:
+    | import('./nanohost-transport-owner.js').ReceiveNanoHostEffectResult
     | undefined;
-  readonly receiveRetirementInspection?:
-    | import('./nanohost-transport-owner.js').ReceiveNanoHostRetirementInspection
-    | undefined;
+  takeRetirementInspectionCarriage(intent: RetirementInspectionIntent): boolean;
+  admitRetirementInspection(
+    input: Omit<ControlCoreRetirementInspectionIntent, 'kind' | 'openingRequestId'>
+  ): Promise<RetirementInspectionIntent | null>;
   transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
   enrollTransport: NanoHostAdministratorEnroll;
   /** Rechecks the current Core administrator, then commits the actor-free Native Token stage. */
@@ -806,165 +816,6 @@ export interface NanoHostOwnerBinding
   readRuntimeTarget(
     targetId: string
   ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
-  readRuntimeTargetOffMain(
-    targetId: string,
-    unsealedIncarnationId?: string
-  ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
-  /** Holds the selected Native opening through a synchronous original-effect continuation. */
-  withOriginalEffectTarget<Value>(
-    targetId: string,
-    unsealedIncarnationId: string | undefined,
-    commit: (target: NanoHostRuntimeTargetRecord | null) => Value
-  ): Promise<Value>;
-  /** Reads the original Native capture identities without opening a Workspace on Main. */
-  readWorkspaceCaptureAnchors(
-    sandboxBindingRef: string
-  ): Promise<Extract<NanoHostOwnerMutationResult, { kind: 'read-capture-anchors' }>['value']>;
-  /** Reads the exact unused preparation or its acknowledged cleanup. */
-  readCleanupOnly(
-    attempt: SchedulerExecutionAttemptRecord,
-    selection?:
-      | true
-      | NonNullable<Extract<NanoHostOwnerMutation, { kind: 'read-cleanup-only' }>['preparation']>
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-cleanup-only' }>['value']
-    >
-  >;
-  /** Holds the original preparation authority through its once-only first carriage. */
-  withCleanupOnlyCarriage<Value>(
-    attempt: SchedulerExecutionAttemptRecord,
-    preparation: NonNullable<
-      Extract<NanoHostOwnerMutation, { kind: 'read-cleanup-only' }>['preparation']
-    >,
-    commit: (
-      value: Extract<NanoHostOwnerMutationResult, { kind: 'read-cleanup-only' }>['value']
-    ) => Value
-  ): Promise<Value>;
-  /** Rejoins the original Core grant and current Native session and liveness. */
-  readRecoveryLease(
-    lease: import('./nanohost-recovery-native.js').NanoHostRecoveryLease
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-recovery-lease' }>['value']
-    >
-  >;
-  /** Lists retained Native sessions while the selected owner file remains current. */
-  readRecoverySessions(): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-recovery-sessions' }>['value']
-    >
-  >;
-  /** Reads the exact current backend and its durable Sandbox and bridge attachment. */
-  readCleanupBackend(
-    packageSnapshotId: string,
-    incarnationId: string
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-cleanup-backend' }>['value']
-    >
-  >;
-  /** Holds the exact non-launch command binding through its local carriage continuation. */
-  withHarnessCommand<Value>(
-    input: Omit<Extract<NanoHostOwnerMutation, { kind: 'read-harness-binding' }>, 'kind'>,
-    commit: () => Value
-  ): Promise<Value>;
-  /** Reads the retained cleanup claim and any earned Harness close acknowledgement. */
-  readCleanupAbsence(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-cleanup-absence' }>['input']
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-cleanup-absence' }>['value']
-    >
-  >;
-  /** Holds the original Core and Native decisions through the cleanup continuation. */
-  withCleanupCarriage<Value>(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-cleanup-carriage' }>['input'],
-    commit: (
-      decision: Extract<NanoHostOwnerMutationResult, { kind: 'read-cleanup-carriage' }>['value']
-    ) => Value
-  ): Promise<Value>;
-  /** Rejoins the original accepted final through the held Core and Native snapshots. */
-  readPredecessorFinal(
-    attemptId: string
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-predecessor-final' }>['value']
-    >
-  >;
-  /** Reads the immutable orphan cleanup and its exact Core Audit acknowledgement. */
-  readOrphanRetirement(
-    attemptId: string,
-    observationHash: string
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-orphan-retirement' }>['value']
-    >
-  >;
-  canDiscardCleanedDelete: NonNullable<
-    import('./nanohost-transport-owner.js').AdmittedNanoHostTransportStorage['owner']['canDiscardCleanedDelete']
-  >;
-  readStopObservation: NonNullable<
-    import('./nanohost-transport-owner.js').AdmittedNanoHostTransportStorage['owner']['readStopObservation']
-  >;
-  /** Holds the exact attachment's Native owner until the first-write continuation returns. */
-  withCollectionAttachment<Value>(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-collection-attachment' }>['input'],
-    commit: () => Value
-  ): Promise<Value>;
-  /** Checks one selected collection attachment in the admitted Native worker. */
-  verifyCollectionAttachment(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-collection-attachment' }>['input']
-  ): Promise<void>;
-  /** Reads the original cover and optional cover request in the admitted worker. */
-  readRetirementCover(
-    attemptId: string,
-    options?: Omit<
-      Extract<NanoHostOwnerMutation, { kind: 'read-retirement-cover' }>,
-      'kind' | 'coreIdentity' | 'attemptId'
-    >
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-retirement-cover' }>['value']
-    >
-  >;
-  /** Reads the exact Stop subject from the original authorizing owners. */
-  readRetirementExactPin(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-retirement-exact-pin' }>['input']
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-retirement-exact-pin' }>['value']
-    >
-  >;
-  /** Selects the predecessor and any saved observation against the admitted workers. */
-  readRetirementPredecessorPin(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-retirement-predecessor-pin' }>['input']
-  ): Promise<
-    StorageResult<
-      'nanohost',
-      Extract<NanoHostOwnerMutationResult, { kind: 'read-retirement-predecessor-pin' }>['value']
-    >
-  >;
-  /** Holds Core and Native postings through the Create first write. */
-  withCreatePlacement<Value>(
-    input: Extract<NanoHostOwnerMutation, { kind: 'read-create-placement' }>['input'],
-    commit: () => Value
-  ): Promise<Value>;
-  /** Confirms that this opening's journal admitted the exact read-only carriage. */
-  isRetirementInspectionAdmitted(input: RetirementInspectionIntent): boolean;
-  /** Records the original detached Volume inspection before releasing Native posting authority. */
-  admitRetirementInspection(
-    input: Omit<ControlCoreRetirementInspectionIntent, 'kind' | 'openingRequestId'>
-  ): Promise<RetirementInspectionIntent | null>;
   readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
   firstSubmission(
     input: Pick<ControlNanoHostFirstSubmissionInput, 'attemptId' | 'observedAt'>
@@ -1168,6 +1019,13 @@ const communicationHeld = {
   owner: 'communication',
   reason: 'recovery-required',
 } as const;
+
+/** Uses the Native seal contract to decode the Workspace acknowledgement of the same slot. */
+const sealedInspectionSlot = ControlHarnessLifecycleInputSchema.options
+  .map(({ shape }) => shape)
+  .find((shape) => 'noSendInspection' in shape)!
+  .noSendInspection.unwrap()
+  .nullable();
 
 /** Treats only a missing entry as absent. Other metadata failures leave ownership unknown. */
 function absentOnEnoent(error: unknown): undefined {
@@ -2268,12 +2126,6 @@ class ControlStoreWorkerClient {
     creditedCloseout: boolean
   ): readonly NativeCapacityReservation[] {
     if (['shutdown', 'close', 'checkpoint', 'reclaim'].includes(command.operation)) return [];
-    if (command.operation === 'nanohost-owner' && isNanoHostOwnerRead(command.mutation)) return [];
-    if (
-      command.operation === 'core-journal' &&
-      command.input.kind === 'read-original-stop-workspace'
-    )
-      return [];
     const path = command.operation === 'open' ? command.path : opening?.path;
     const database = 'database' in command ? command.database : undefined;
     if (!path || database === undefined) return [];
@@ -3800,6 +3652,7 @@ class ControlStoreWorkerClient {
           if (!gate.enabled()) return disabled;
           if (opening.nanoHostTargetTransition)
             throw new ControlStoreWorkerError('busy', 'not-committed');
+          // These serving mutations leave the selected RuntimeTarget unchanged.
           return {
             state: 'ready',
             value: readCurrent(
@@ -3811,126 +3664,6 @@ class ControlStoreWorkerClient {
           return serverOwnerUnavailable(owner, error);
         }
       };
-      /** Posts a typed NanoHost read after rechecking the current process opening. */
-      const requestNanoHostRead = (mutation: NanoHostOwnerRead, verifyRead: () => boolean) =>
-        this.request(
-          { operation: 'nanohost-owner', database, openingRequestId, mutation },
-          undefined,
-          undefined,
-          false,
-          undefined,
-          [],
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          verifyRead
-        );
-
-      const readRuntimeTargetOffMain: NanoHostOwnerBinding['readRuntimeTargetOffMain'] = async (
-        targetId,
-        unsealedIncarnationId
-      ) => {
-        try {
-          if (!gate.enabled()) return disabled;
-          const verifyRead = () => {
-            assertCurrent(true);
-            return !opening.nanoHostTargetTransition;
-          };
-          if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-          const reply = await requestNanoHostRead(
-            {
-              kind: 'read-runtime-target',
-              targetId,
-              ...(unsealedIncarnationId ? { unsealedIncarnationId } : {}),
-            },
-            verifyRead
-          );
-          if (reply.operation !== 'nanohost-owner' || reply.result.kind !== 'read-runtime-target')
-            throw new ControlStoreWorkerError('integrity', 'unknown');
-          if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-          return { state: 'ready', value: reply.result.value };
-        } catch (error) {
-          return serverOwnerUnavailable(owner, error);
-        }
-      };
-      const verifyCollectionAttachment: NanoHostOwnerBinding['verifyCollectionAttachment'] = async (
-        input
-      ) => {
-        const verifyRead = () => {
-          assertCurrent(opening.nanoHostWritePending === 'core-owner-read');
-          return !opening.nanoHostTargetTransition;
-        };
-        const reply = await requestNanoHostRead(
-          { kind: 'read-collection-attachment', input },
-          verifyRead
-        );
-        if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-        if (
-          reply.operation !== 'nanohost-owner' ||
-          reply.result.kind !== 'read-collection-attachment'
-        )
-          throw new ControlStoreWorkerError('integrity', 'unknown');
-      };
-      /** Excludes other Native posts while a verified read authorizes the synchronous continuation. */
-      const withStableNanoHostRead = async <Value>(
-        handoff: (verifyRead: () => boolean) => Promise<Value>
-      ): Promise<Value> => {
-        assertCurrent();
-        if (opening.nanoHostTargetTransition)
-          throw new ControlStoreWorkerError('busy', 'not-committed');
-        const acknowledged = Promise.withResolvers<void>();
-        opening.nanoHostWritePending = 'core-owner-read';
-        opening.nanoHostWriteAcknowledgement = acknowledged.promise;
-        const verifyRead = () => {
-          assertCurrent(true);
-          return !opening.nanoHostTargetTransition;
-        };
-        try {
-          return await handoff(verifyRead);
-        } finally {
-          delete opening.nanoHostWritePending;
-          delete opening.nanoHostWriteAcknowledgement;
-          acknowledged.resolve();
-        }
-      };
-
-      const withCollectionAttachment: NanoHostOwnerBinding['withCollectionAttachment'] = (
-        input,
-        commit
-      ) =>
-        withStableNanoHostRead(async (verifyRead) => {
-          await verifyCollectionAttachment(input);
-          if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-          return commit();
-        });
-
-      const withOriginalEffectTarget: NanoHostOwnerBinding['withOriginalEffectTarget'] = (
-        targetId,
-        unsealedIncarnationId,
-        commit
-      ) =>
-        withStableNanoHostRead(async (verifyRead) => {
-          const read = await readRuntimeTargetOffMain(targetId, unsealedIncarnationId);
-          if (read.state !== 'ready' || !verifyRead())
-            throw new ControlStoreWorkerError('busy', 'not-committed');
-          return commit(read.value);
-        });
-
-      const readWorkspaceCaptureAnchors: NanoHostOwnerBinding['readWorkspaceCaptureAnchors'] = (
-        sandboxBindingRef
-      ) =>
-        withStableNanoHostRead(async (verifyRead) => {
-          const reply = await requestNanoHostRead(
-            { kind: 'read-capture-anchors', sandboxBindingRef },
-            verifyRead
-          );
-          if (reply.operation !== 'nanohost-owner' || reply.result.kind !== 'read-capture-anchors')
-            throw new ControlStoreWorkerError('integrity', 'unknown');
-          if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-          return reply.result.value;
-        });
-
       // Only the fixed backend format refusal may leave this read as a domain fact.
       const readBackendSession = (handle: Database.Database, attemptId: string) => {
         try {
@@ -3943,8 +3676,18 @@ class ControlStoreWorkerClient {
       };
       const verifyPost = (mutation: NanoHostOwnerMutation, owedClose?: () => boolean): boolean => {
         if (owedClose) {
-          assertCurrent(true, owedClose);
-          return owedClose();
+          return readCurrent(
+            (handle) => {
+              if (mutation.kind !== 'runtime-target') return true;
+              const transition = readers.inspectNanoHostRuntimeTargetTransition(
+                handle,
+                mutation.input
+              );
+              return transition.state === 'ready' && transition.value.state === 'pending';
+            },
+            true,
+            owedClose
+          );
         }
         assertCurrent(true);
         switch (mutation.kind) {
@@ -3979,7 +3722,8 @@ class ControlStoreWorkerClient {
         owedClose?: () => boolean,
         authorizePost?: () => boolean
       ): Promise<Extract<NanoHostOwnerMutationResult, { kind: Kind }>> => {
-        assertCurrent(false, owedClose);
+        if (owedClose) readCurrent(() => undefined, false, owedClose);
+        else assertCurrent();
         opening.nanoHostWritePending =
           mutation.kind === 'backend-session-materialize' ||
           mutation.kind === 'backend-session' ||
@@ -4141,10 +3885,7 @@ class ControlStoreWorkerClient {
       );
 
       // Drain Core postings while the original authority is used by the Native writer.
-      const withCoreHold = <Value>(
-        submit: (identity: string) => Promise<Value>,
-        verifyPhysicalInWorker = false
-      ) =>
+      const withCoreHold = <Value>(submit: (identity: string) => Promise<Value>) =>
         afterWorkerControlAcknowledgement(async () => {
           const corePath = serverStoragePath(root, 'control-kernel');
           const coreKey = `core:${corePath}`;
@@ -4169,22 +3910,22 @@ class ControlStoreWorkerClient {
               async () => {
                 const resume = await this.pauseForDataRootBackup(coreKey);
                 try {
-                  if (this.openings.get(coreKey) !== core || core.host.failed || core.retirement)
+                  let physical: ReturnType<typeof readPhysicalDatabaseIdentity>;
+                  try {
+                    physical = readPhysicalDatabaseIdentity(corePath);
+                  } catch {
                     throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-                  if (!verifyPhysicalInWorker) {
-                    try {
-                      const physical = readPhysicalDatabaseIdentity(corePath);
-                      if (
-                        !physical.file.isFile() ||
-                        physical.file.nlink !== 1 ||
-                        physical.path !== corePath ||
-                        physical.identity !== identity
-                      )
-                        throw new ServerOwnerAdmissionError('recovery-required');
-                    } catch {
-                      throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-                    }
                   }
+                  if (
+                    this.openings.get(coreKey) !== core ||
+                    core.host.failed ||
+                    core.retirement ||
+                    !physical.file.isFile() ||
+                    physical.file.nlink !== 1 ||
+                    physical.path !== corePath ||
+                    physical.identity !== identity
+                  )
+                    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
                   return await submit(identity);
                 } finally {
                   if (opening.host.failed) await opening.host.exited.promise;
@@ -4199,208 +3940,6 @@ class ControlStoreWorkerClient {
             acknowledged.resolve();
           }
         });
-
-      const withCreatePlacement: NanoHostOwnerBinding['withCreatePlacement'] = (input, commit) =>
-        withCoreHold(async (coreIdentity) => {
-          assertCurrent();
-          const workspaces = [...this.openings.values()].filter(
-            (candidate) =>
-              candidate.command.dataRoot === root &&
-              candidate.command.productOwner?.kind === 'workspace' &&
-              candidate.command.productOwner.workspaceId === input.workspaceId &&
-              !candidate.retirement
-          );
-          const workspace = workspaces.length === 1 ? workspaces[0] : undefined;
-          const workspaceIdentity = workspace?.identity;
-          if (
-            !workspace?.acknowledged ||
-            !workspaceIdentity ||
-            workspace.host.failed ||
-            workspace.retirement
-          )
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          const workspaceKey = workspace.command.database;
-          const leaveWorkspace = this.enterScope(
-            this.workspaceMutations(root),
-            input.workspaceId,
-            'ordinary'
-          );
-          if (!leaveWorkspace) throw new ControlStoreWorkerError('busy', 'not-committed');
-          const acknowledged = Promise.withResolvers<void>();
-          opening.nanoHostWritePending = 'core-owner-read';
-          opening.nanoHostWriteAcknowledgement = acknowledged.promise;
-          let resumeWorkspace: (() => void) | undefined;
-          const verifyRead = () => {
-            assertCurrent(true);
-            return (
-              !opening.nanoHostTargetTransition &&
-              this.openings.get(workspaceKey) === workspace &&
-              !workspace.host.failed &&
-              !workspace.retirement
-            );
-          };
-          try {
-            assertScopeAdmitted(root, 'workspace', input.workspaceId);
-            resumeWorkspace = await this.pauseForDataRootBackup(workspaceKey);
-            if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-            const reply = await this.request(
-              {
-                operation: 'nanohost-owner',
-                database,
-                openingRequestId,
-                mutation: { kind: 'read-create-placement', coreIdentity, workspaceIdentity, input },
-              },
-              undefined,
-              undefined,
-              false,
-              undefined,
-              [],
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              verifyRead
-            );
-            if (
-              reply.operation !== 'nanohost-owner' ||
-              reply.result.kind !== 'read-create-placement'
-            )
-              throw new ControlStoreWorkerError('integrity', 'unknown');
-            if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-            if (reply.result.value === 'launch-refused')
-              throw new Error('NanoHost Create launch authority was revoked before delivery.');
-            return commit();
-          } finally {
-            resumeWorkspace?.();
-            leaveWorkspace();
-            delete opening.nanoHostWritePending;
-            delete opening.nanoHostWriteAcknowledgement;
-            acknowledged.resolve();
-          }
-        }, true);
-
-      const readRetirementCover: NanoHostOwnerBinding['readRetirementCover'] = async (
-        attemptId,
-        options
-      ) => {
-        try {
-          const value = await withCoreHold(async (coreIdentity) => {
-            const verifyRead = () => {
-              assertCurrent(true);
-              return !opening.nanoHostWritePending && !opening.nanoHostTargetTransition;
-            };
-            const reply = await requestNanoHostRead(
-              {
-                kind: 'read-retirement-cover',
-                coreIdentity,
-                attemptId,
-                ...options,
-              },
-              verifyRead
-            );
-            if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-            if (
-              reply.operation !== 'nanohost-owner' ||
-              reply.result.kind !== 'read-retirement-cover'
-            )
-              throw new ControlStoreWorkerError('integrity', 'unknown');
-            return reply.result.value;
-          }, true);
-          return { state: 'ready', value };
-        } catch (error) {
-          return serverOwnerUnavailable(owner, error);
-        }
-      };
-
-      const canDiscardCleanedDelete: NanoHostOwnerBinding['canDiscardCleanedDelete'] = (input) =>
-        withStableNanoHostRead(async (verifyRead) => {
-          const reply = await requestNanoHostRead(
-            { kind: 'read-cleaned-delete', input },
-            verifyRead
-          );
-          if (reply.operation !== 'nanohost-owner' || reply.result.kind !== 'read-cleaned-delete')
-            throw new ControlStoreWorkerError('integrity', 'unknown');
-          if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-          return reply.result.value;
-        });
-
-      const readStopObservation: NanoHostOwnerBinding['readStopObservation'] = async (input) => {
-        try {
-          const value = await withCoreHold(
-            (coreIdentity) =>
-              withStableNanoHostRead(async (verifyRead) => {
-                const reply = await requestNanoHostRead(
-                  { kind: 'read-stop-observation', coreIdentity, input },
-                  verifyRead
-                );
-                if (
-                  reply.operation !== 'nanohost-owner' ||
-                  reply.result.kind !== 'read-stop-observation'
-                )
-                  throw new ControlStoreWorkerError('integrity', 'unknown');
-                if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                return reply.result.value;
-              }),
-            true
-          );
-          return { state: 'ready', value };
-        } catch (error) {
-          return serverOwnerUnavailable(owner, error);
-        }
-      };
-
-      const readRetirementExactPin: NanoHostOwnerBinding['readRetirementExactPin'] = async (
-        input
-      ) => {
-        try {
-          const value = await withCoreHold(
-            (coreIdentity) =>
-              withStableNanoHostRead(async (verifyRead) => {
-                const reply = await requestNanoHostRead(
-                  { kind: 'read-retirement-exact-pin', coreIdentity, input },
-                  verifyRead
-                );
-                if (
-                  reply.operation !== 'nanohost-owner' ||
-                  reply.result.kind !== 'read-retirement-exact-pin'
-                )
-                  throw new ControlStoreWorkerError('integrity', 'unknown');
-                if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                return reply.result.value;
-              }),
-            true
-          );
-          return { state: 'ready', value };
-        } catch (error) {
-          return serverOwnerUnavailable(owner, error);
-        }
-      };
-
-      const readRetirementPredecessorPin: NanoHostOwnerBinding['readRetirementPredecessorPin'] =
-        async (input) => {
-          try {
-            const value = await withCoreHold(
-              (coreIdentity) =>
-                withStableNanoHostRead(async (verifyRead) => {
-                  const reply = await requestNanoHostRead(
-                    { kind: 'read-retirement-predecessor-pin', coreIdentity, input },
-                    verifyRead
-                  );
-                  if (
-                    reply.operation !== 'nanohost-owner' ||
-                    reply.result.kind !== 'read-retirement-predecessor-pin'
-                  )
-                    throw new ControlStoreWorkerError('integrity', 'unknown');
-                  if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                  return reply.result.value;
-                }),
-              true
-            );
-            return { state: 'ready', value };
-          } catch (error) {
-            return serverOwnerUnavailable(owner, error);
-          }
-        };
 
       /** Rechecks the current Core administrator under the Core hold before the Native Token tuple. */
       const asTransportAdministrator = <Value>(
@@ -4518,11 +4057,13 @@ class ControlStoreWorkerClient {
           }
         });
 
-      const isRetirementInspectionAdmitted: NanoHostOwnerBinding['isRetirementInspectionAdmitted'] =
+      const takeRetirementInspectionCarriage: NanoHostOwnerBinding['takeRetirementInspectionCarriage'] =
         (input) => {
           assertCurrent(true);
-          const fingerprint = journalReceiver?.inspections.get(input);
-          return !this.backupHold && !!fingerprint && commandInputHash(input) === fingerprint;
+          const grants = journalReceiver?.inspections;
+          if (this.backupHold || !grants || grants.get(input) !== commandInputHash(input))
+            return false;
+          return grants.delete(input);
         };
 
       const admitRetirementInspection: NanoHostOwnerBinding['admitRetirementInspection'] = (
@@ -4586,10 +4127,8 @@ class ControlStoreWorkerClient {
       // that proof in these pinned files, while Core postings and other Native writers wait.
       opening.withNanoHostProofHold = (submit, allowCoreWrites) =>
         allowCoreWrites
-          ? withNativeReadForCore(
-              (core, _, nanoHostIdentity) =>
-                submit({ coreIdentity: core.identity!, nanoHostIdentity }),
-              true
+          ? withNativeReadForCore((core, _, nanoHostIdentity) =>
+              submit({ coreIdentity: core.identity!, nanoHostIdentity })
             )
           : withCoreHold(async (coreIdentity) => {
               const nanoHostIdentity = opening.identity;
@@ -4605,7 +4144,7 @@ class ControlStoreWorkerClient {
               } finally {
                 delete opening.nanoHostWritePending;
               }
-            }, true);
+            });
 
       opening.verifyRunBoundAccessToken = (input) =>
         withNativeReadForCore(async (core, openingRequestId, ownerIdentity) => {
@@ -5035,8 +4574,7 @@ class ControlStoreWorkerClient {
         const original = structuredClone(input);
         return withCoreHold(
           async (coreIdentity) =>
-            (await write({ kind: 'harness-turn-lifecycle', input: original, coreIdentity })).value,
-          true
+            (await write({ kind: 'harness-turn-lifecycle', input: original, coreIdentity })).value
         );
       };
       const readRefusalCore = <Value>(identity: string, read: (db: CoreDb) => Value): Value => {
@@ -5115,22 +4653,8 @@ class ControlStoreWorkerClient {
           );
         },
         reconcile: async () => {
-          const orders = await withCoreHold(
-            (coreIdentity) =>
-              withStableNanoHostRead(async (verifyRead) => {
-                const reply = await requestNanoHostRead(
-                  { kind: 'read-release-refusal-orders', coreIdentity },
-                  verifyRead
-                );
-                if (
-                  reply.operation !== 'nanohost-owner' ||
-                  reply.result.kind !== 'read-release-refusal-orders'
-                )
-                  throw new ControlStoreWorkerError('integrity', 'unknown');
-                if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                return reply.result.value;
-              }),
-            true
+          const orders = await withCoreHold(async (identity) =>
+            readRefusalCore(identity, listSandboxReleaseRefusalOrders)
           );
           const completed: string[] = [];
           for (const executionId of orders) {
@@ -5144,71 +4668,28 @@ class ControlStoreWorkerClient {
           }
           return completed;
         },
-        withCarriage: (
-          integrationBindingRef,
-          sandboxBindingRef,
-          handoff,
-          attachment,
-          target,
-          launch
-        ) =>
-          withCoreHold(async (coreIdentity) => {
-            const run = (workspaceIdentity?: string) =>
-              withStableNanoHostRead(async (verifyRead) => {
-                const reply = await requestNanoHostRead(
-                  {
-                    kind: 'read-harness-carriage',
-                    coreIdentity,
-                    integrationBindingRef,
-                    sandboxBindingRef,
-                    ...(attachment ? { attachment } : {}),
-                    ...(target ? { target } : {}),
-                    ...(launch ? { launch } : {}),
-                    ...(workspaceIdentity ? { workspaceIdentity } : {}),
-                  },
-                  verifyRead
-                );
-                if (
-                  reply.operation !== 'nanohost-owner' ||
-                  reply.result.kind !== 'read-harness-carriage'
-                )
-                  throw new ControlStoreWorkerError('integrity', 'unknown');
-                if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                return handoff(reply.result.value);
-              });
-            if (!launch) return run();
-            const candidates = [...this.openings.values()].filter(
-              (workspace) =>
-                workspace.command.dataRoot === root &&
-                workspace.command.productOwner?.kind === 'workspace' &&
-                workspace.command.productOwner.workspaceId === launch.workspaceId &&
-                !workspace.retirement
+        withCarriage: (integrationBindingRef, sandboxBindingRef, handoff) =>
+          withCoreHold(async (identity) => {
+            const resident = readCurrent(
+              (sqlite) =>
+                sqlite
+                  .prepare(`SELECT runtime_target_id AS targetId, origin_physical_epoch AS epoch,
+                sandbox_binding_ref AS bindingRef FROM sandbox_runtime_records
+                WHERE sandbox_integration_binding_ref=? AND sandbox_binding_ref=?`)
+                  .get(integrationBindingRef, sandboxBindingRef) as
+                  | { targetId: string; epoch: string; bindingRef: string }
+                  | undefined
             );
-            const workspace = candidates.length === 1 ? candidates[0] : undefined;
-            if (!workspace?.acknowledged || !workspace.identity || workspace.host.failed)
-              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-            const leave = this.enterScope(
-              this.workspaceMutations(root),
-              launch.workspaceId,
-              'ordinary'
+            if (!resident) return handoff(true);
+            const executionId = sandboxReleaseRefusalExecutionId(
+              resident.targetId,
+              resident.epoch,
+              resident.bindingRef
             );
-            if (!leave) throw new ControlStoreWorkerError('busy', 'not-committed');
-            let resume: (() => void) | undefined;
-            try {
-              const key = workspace.command.database;
-              resume = await this.pauseForDataRootBackup(key);
-              if (
-                this.openings.get(key) !== workspace ||
-                workspace.host.failed ||
-                workspace.retirement
-              )
-                throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-              return await run(workspace.identity);
-            } finally {
-              resume?.();
-              leave();
-            }
-          }, true),
+            return readRefusalCore(identity, (db) =>
+              handoff(isSandboxReleaseRefusalFenced(db, executionId))
+            );
+          }),
       };
       const writeStorageAttachment: WriteNanoHostStorageAttachment = (input, authority) => {
         const original = structuredClone(input);
@@ -5451,63 +4932,6 @@ class ControlStoreWorkerClient {
           return writeUnavailable(error);
         }
       };
-      /** Observes the admitted Native opening through its query-only request path. */
-      const readOwnerObservation = async <Mutation extends NanoHostOwnerRead>(
-        mutation: Mutation,
-        owedClose?: () => boolean
-      ) => {
-        const verifyRead = () => {
-          assertCurrent(false, owedClose);
-          return true;
-        };
-        const reply = await requestNanoHostRead(mutation, verifyRead);
-        if (reply.operation !== 'nanohost-owner' || reply.result.kind !== mutation.kind)
-          throw new ControlStoreWorkerError('integrity', 'unknown');
-        verifyRead();
-        return reply.result as Extract<NanoHostOwnerMutationResult, { kind: Mutation['kind'] }>;
-      };
-
-      /** Holds the current preparation Workspace without opening or resolving it on Main. */
-      const withCleanupOnlyWorkspace = async <Value>(
-        coreIdentity: string,
-        attemptId: string,
-        run: (workspaceIdentity: string) => Promise<Value>
-      ): Promise<Value> => {
-        const selected = await readOwnerObservation({
-          kind: 'read-cleanup-only-workspace',
-          coreIdentity,
-          attemptId,
-        });
-        const { workspaceId, generation, workspaceIdentity } = selected.value;
-        const path = workspaceGenerationPath(
-          join(root, 'workspaces', workspaceId),
-          workspaceId,
-          generation
-        );
-        const key = `workspace:${path}`;
-        const workspace = this.openings.get(key);
-        const leave = this.enterScope(this.workspaceMutations(root), workspaceId, 'ordinary');
-        if (!leave) throw new ControlStoreWorkerError('busy', 'not-committed');
-        let resume: (() => void) | undefined;
-        try {
-          assertScopeAdmitted(root, 'workspace', workspaceId);
-          resume = await this.pauseForDataRootBackup(key);
-          if (
-            this.openings.get(key) !== workspace ||
-            (workspace &&
-              (!workspace.acknowledged ||
-                workspace.identity !== workspaceIdentity ||
-                workspace.host.failed ||
-                workspace.retirement))
-          )
-            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-          return await run(workspaceIdentity);
-        } finally {
-          resume?.();
-          leave();
-        }
-      };
-
       const epochForTransition = (owedClose?: () => boolean): NanoHostRuntimeTargetEpochStore => ({
         beginEpochRetirement: (input) =>
           result(async () => {
@@ -5529,38 +4953,26 @@ class ControlStoreWorkerClient {
               owedClose
             );
           }),
-        readCoveredRetirement: (placement) =>
-          result(
-            async () =>
-              (
-                await readOwnerObservation(
-                  { kind: 'read-covered-epoch-retirement', placement },
+        ...(readers.readClosedNanoHostEpochCoverage
+          ? {
+              readCoveredRetirement: async (placement: NanoHostEpochPlacement) =>
+                readForTransition(
+                  (handle) => readers.readClosedNanoHostEpochCoverage!(handle, placement),
                   owedClose
-                )
-              ).value
-          ),
-        readEpochInvalidation: (requestId) =>
-          result(
-            async () =>
-              (
-                await readOwnerObservation(
-                  { kind: 'read-epoch-invalidation', requestId },
-                  owedClose
-                )
-              ).value
+                ),
+            }
+          : {}),
+        readEpochInvalidation: async (requestId) =>
+          readForTransition(
+            (handle) => readers.readNanoHostEpochInvalidation(handle, requestId),
+            owedClose
           ),
         inspectRuntimeTargetTransition: async (original) => {
-          try {
-            return (
-              await readOwnerObservation(
-                { kind: 'inspect-runtime-target-transition', input: original },
-                owedClose
-              )
-            ).value;
-          } catch (error) {
-            if (owedClose) throw error;
-            return serverOwnerUnavailable(owner, error);
-          }
+          const inspected = readForTransition(
+            (handle) => readers.inspectNanoHostRuntimeTargetTransition(handle, original),
+            owedClose
+          );
+          return inspected.state === 'ready' ? inspected.value : inspected;
         },
         mutateRuntimeTarget: async (original) => {
           try {
@@ -5574,27 +4986,6 @@ class ControlStoreWorkerClient {
       });
 
       const epoch = epochForTransition();
-      const prepareRuntimeTarget = async (
-        input: ControlRuntimeTargetInput,
-        occurrenceId: string,
-        owedClose?: () => boolean
-      ) => {
-        const verifyRead = () => {
-          assertCurrent(false, owedClose);
-          return !opening.nanoHostTargetTransition;
-        };
-        const reply = await requestNanoHostRead(
-          { kind: 'prepare-runtime-target-transition', input, occurrenceId },
-          verifyRead
-        );
-        if (
-          reply.operation !== 'nanohost-owner' ||
-          reply.result.kind !== 'prepare-runtime-target-transition'
-        )
-          throw new ControlStoreWorkerError('integrity', 'unknown');
-        if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-        return reply.result.value;
-      };
       const transitionTarget = async (
         kernel: NanoHostRuntimeTargetEpochKernel,
         original: NanoHostRuntimeTargetTransition,
@@ -5642,10 +5033,15 @@ class ControlStoreWorkerClient {
           const core = this.openings.get(coreKey);
           const originalCoreOpening = core?.acknowledged ? core : undefined;
           const prepare = (facts: ControlRuntimeTargetInput, owedClose?: () => boolean) =>
-            prepareRuntimeTarget(facts, randomUUID(), owedClose);
+            readCurrent(
+              (handle) =>
+                readers.prepareNanoHostRuntimeTargetTransition(handle, facts, randomUUID()),
+              false,
+              owedClose
+            );
           const { observedAt } = input;
-          const allocation = await afterAcknowledgement(false, async () =>
-            transitionTarget(kernel, await prepare(input))
+          const allocation = await afterAcknowledgement(false, () =>
+            transitionTarget(kernel, prepare(input))
           );
           if (allocation.state !== 'ready' || !allocation.value)
             throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
@@ -5666,7 +5062,7 @@ class ControlStoreWorkerClient {
               const result = await afterAcknowledgement(
                 true,
                 async () => {
-                  const original = await prepare(
+                  const original = prepare(
                     {
                       kind: 'close',
                       targetId,
@@ -5678,7 +5074,7 @@ class ControlStoreWorkerClient {
                   );
                   if (!original.retirement) return transitionTarget(kernel, original, owedClose);
                   const verifyCore = () => {
-                    assertCurrent(false, owedClose);
+                    readCurrent(() => undefined, false, owedClose);
                     if (
                       !originalCoreOpening ||
                       this.openings.get(coreKey) !== originalCoreOpening ||
@@ -5723,167 +5119,12 @@ class ControlStoreWorkerClient {
           enrollTransport,
           administerTransport,
           readWorkerCompletion,
-          get receiveIdleDelete() {
+          get receiveEffectResult() {
             return journalReceiver?.receive;
           },
-          get receiveRetirementInspection() {
-            return journalReceiver?.receive;
-          },
-          readRuntimeTarget,
-          readRuntimeTargetOffMain,
-          withOriginalEffectTarget,
-          readWorkspaceCaptureAnchors,
-          readCleanupOnly: async (attempt, selection) =>
-            result(() =>
-              withCoreHold(async (coreIdentity) => {
-                const observed = await readOwnerObservation({
-                  kind: 'read-cleanup-only',
-                  attemptId: attempt.attemptId,
-                  attemptDigest: commandInputHash(attempt),
-                  coreIdentity,
-                  ...(selection === true
-                    ? { unused: true as const }
-                    : selection
-                      ? { preparation: selection }
-                      : {}),
-                });
-                return observed.value;
-              }, true)
-            ),
-          withCleanupOnlyCarriage: (attempt, preparation, commit) =>
-            withCoreHold(
-              (coreIdentity) =>
-                withCleanupOnlyWorkspace(coreIdentity, attempt.attemptId, (workspaceIdentity) =>
-                  withStableNanoHostRead(async (verifyRead) => {
-                    const reply = await requestNanoHostRead(
-                      {
-                        kind: 'read-cleanup-only',
-                        attemptId: attempt.attemptId,
-                        attemptDigest: commandInputHash(attempt),
-                        coreIdentity,
-                        preparation,
-                        workspaceIdentity,
-                      },
-                      verifyRead
-                    );
-                    if (
-                      reply.operation !== 'nanohost-owner' ||
-                      reply.result.kind !== 'read-cleanup-only'
-                    )
-                      throw new ControlStoreWorkerError('integrity', 'unknown');
-                    if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                    return commit(reply.result.value);
-                  })
-                ),
-              true
-            ),
-          readRecoveryLease: (lease) =>
-            result(() =>
-              withCoreHold(
-                async (coreIdentity) =>
-                  (
-                    await readOwnerObservation({
-                      kind: 'read-recovery-lease',
-                      coreIdentity,
-                      attemptId: lease.attempt.attemptId,
-                      attemptDigest: commandInputHash(lease),
-                    })
-                  ).value,
-                true
-              )
-            ),
-          readRecoverySessions: () =>
-            result(
-              async () => (await readOwnerObservation({ kind: 'read-recovery-sessions' })).value
-            ),
-          readCleanupBackend: (packageSnapshotId, incarnationId) =>
-            result(
-              async () =>
-                (
-                  await readOwnerObservation({
-                    kind: 'read-cleanup-backend',
-                    packageSnapshotId,
-                    incarnationId,
-                  })
-                ).value
-            ),
-          withHarnessCommand: (input, commit) =>
-            withStableNanoHostRead(async (verifyRead) => {
-              const reply = await requestNanoHostRead(
-                { kind: 'read-harness-binding', ...input },
-                verifyRead
-              );
-              if (
-                reply.operation !== 'nanohost-owner' ||
-                reply.result.kind !== 'read-harness-binding'
-              )
-                throw new ControlStoreWorkerError('integrity', 'unknown');
-              if (!verifyRead() || !reply.result.value)
-                throw new ControlStoreWorkerError('precondition', 'not-committed');
-              return commit();
-            }),
-          readCleanupAbsence: (input) =>
-            result(() =>
-              withCoreHold(async (coreIdentity) => {
-                const observed = await readOwnerObservation({
-                  kind: 'read-cleanup-absence',
-                  input,
-                  coreIdentity,
-                });
-                return observed.value;
-              }, true)
-            ),
-          withCleanupCarriage: (input, commit) =>
-            withCoreHold(
-              (coreIdentity) =>
-                withStableNanoHostRead(async (verifyRead) => {
-                  const reply = await requestNanoHostRead(
-                    { kind: 'read-cleanup-carriage', coreIdentity, input },
-                    verifyRead
-                  );
-                  if (
-                    reply.operation !== 'nanohost-owner' ||
-                    reply.result.kind !== 'read-cleanup-carriage'
-                  )
-                    throw new ControlStoreWorkerError('integrity', 'unknown');
-                  if (!verifyRead()) throw new ControlStoreWorkerError('busy', 'not-committed');
-                  return commit(reply.result.value);
-                }),
-              true
-            ),
-          readPredecessorFinal: (attemptId) =>
-            result(() =>
-              withCoreHold(async (coreIdentity) => {
-                const observed = await readOwnerObservation({
-                  kind: 'read-predecessor-final',
-                  coreIdentity,
-                  attemptId,
-                });
-                return observed.value;
-              }, true)
-            ),
-          readOrphanRetirement: (attemptId, observationHash) =>
-            result(() =>
-              withCoreHold(async (coreIdentity) => {
-                const observed = await readOwnerObservation({
-                  kind: 'read-orphan-retirement',
-                  coreIdentity,
-                  attemptId,
-                  observationHash,
-                });
-                return observed.value;
-              }, true)
-            ),
-          readStopObservation,
-          canDiscardCleanedDelete,
-          verifyCollectionAttachment,
-          withCollectionAttachment,
-          readRetirementCover,
-          readRetirementExactPin,
-          readRetirementPredecessorPin,
-          withCreatePlacement,
-          isRetirementInspectionAdmitted,
+          takeRetirementInspectionCarriage,
           admitRetirementInspection,
+          readRuntimeTarget,
           readIngressSealed: (incarnationId) => {
             const inspect = readers.isRc2SandboxIngressSealed;
             return inspect
@@ -6092,31 +5333,22 @@ class ControlStoreWorkerClient {
           commitCleanupOnly: (input, authorize) => {
             const original = structuredClone(input);
             return result(() =>
-              withCoreHold(
-                (coreIdentity) =>
-                  withCleanupOnlyWorkspace(
-                    coreIdentity,
-                    original.attemptId,
-                    async (workspaceIdentity) => {
-                      if (authorize && !authorize())
-                        throw new ControlStoreWorkerError(
-                          'owner-recovery-required',
-                          'not-committed'
-                        );
-                      return (
-                        await write(
-                          {
-                            kind: 'cleanup-only-classification',
-                            input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
-                          },
-                          undefined,
-                          undefined,
-                          original.classification.kind === 'retire-unused' ? authorize : undefined
-                        )
-                      ).value;
-                    }
-                  ),
-                true
+              withCoreHold((coreIdentity) =>
+                withWorkspaceForAttempt(input.attemptId, async (workspaceIdentity) => {
+                  if (authorize && !authorize())
+                    throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+                  return (
+                    await write(
+                      {
+                        kind: 'cleanup-only-classification',
+                        input: { ...original, dataRoot: root, coreIdentity, workspaceIdentity },
+                      },
+                      undefined,
+                      undefined,
+                      original.classification.kind === 'retire-unused' ? authorize : undefined
+                    )
+                  ).value;
+                })
               )
             );
           },
@@ -6155,11 +5387,7 @@ class ControlStoreWorkerClient {
             const release = this.enterScope(scope, workspaceId, 'capture');
             if (!release) return { state: 'unavailable', owner, reason: 'recovery-required' };
             try {
-              const commit = async (
-                identity: string,
-                workspaceIdentity?: string,
-                retirementCoverWorkspace?: true
-              ) => {
+              const commit = async (identity: string, workspaceIdentity?: string) => {
                 if (cleanup && !cleanup.authorize())
                   throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
                 return result(
@@ -6180,7 +5408,6 @@ class ControlStoreWorkerClient {
                           expectedSession,
                           expectedRecovery,
                           ...(workspaceIdentity === undefined ? {} : { workspaceIdentity }),
-                          ...(retirementCoverWorkspace ? { retirementCoverWorkspace } : {}),
                           observedAt,
                           classification,
                         },
@@ -6192,36 +5419,8 @@ class ControlStoreWorkerClient {
                 () => {
                   if (
                     classification.kind === 'transition' &&
-                    classification.cleanupResult?.kind === 'worker-retirement-covered'
-                  ) {
-                    return withCoreHold(async (identity) => {
-                      const workspaceKey = `workspace:${workspaceDbPath(root, workspaceId)}`;
-                      const workspace = this.openings.get(workspaceKey);
-                      const resume = await this.pauseForDataRootBackup(workspaceKey);
-                      try {
-                        if (
-                          this.openings.get(workspaceKey) !== workspace ||
-                          workspace?.host.failed ||
-                          workspace?.retirement
-                        )
-                          throw new ControlStoreWorkerError(
-                            'owner-recovery-required',
-                            'not-committed'
-                          );
-                        assertScopeAdmitted(root, 'workspace', workspaceId);
-                        return await commit(
-                          identity,
-                          workspace?.acknowledged ? workspace.identity : undefined,
-                          true
-                        );
-                      } finally {
-                        resume();
-                      }
-                    }, true);
-                  }
-                  if (
-                    classification.kind === 'transition' &&
                     (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+                      classification.cleanupResult?.kind === 'worker-retirement-covered' ||
                       classification.cleanupResult?.kind === 'harness-close')
                   )
                     return withCoreHold((identity) =>
@@ -6285,23 +5484,16 @@ class ControlStoreWorkerClient {
                 .value;
             });
           },
-          prepareRuntimeTarget: async (input, occurrenceId) => {
-            try {
-              return { state: 'ready', value: await prepareRuntimeTarget(input, occurrenceId) };
-            } catch (error) {
-              return serverOwnerUnavailable(owner, error);
-            }
-          },
+          prepareRuntimeTarget: async (input, occurrenceId) =>
+            read((handle) =>
+              readers.prepareNanoHostRuntimeTargetTransition(handle, input, occurrenceId)
+            ),
           transitionRuntimeTarget: (kernel, original) => transitionTarget(kernel, original),
           beginEpochRetirement: epoch.beginEpochRetirement,
           stageEpochInvalidation: epoch.stageEpochInvalidation,
           settleEpochInvalidation: epoch.settleEpochInvalidation,
           readEpochInvalidation: epoch.readEpochInvalidation,
-          readPendingEpochRetirement: () =>
-            result(
-              async () =>
-                (await readOwnerObservation({ kind: 'read-pending-epoch-retirement' })).value
-            ),
+          readPendingEpochRetirement: async () => read(readers.readPendingNanoHostEpochRetirement),
           listTransportTokens: (signal) =>
             result(() =>
               afterAcknowledgement(
@@ -8864,7 +8056,7 @@ class ControlStoreWorkerClient {
   async retainOriginalNanoHostStop(
     dataRoot: string,
     attempt: SchedulerExecutionAttemptRecord,
-    proof: import('./nanohost-recovery-codecs.js').NanoHostRetirementProof
+    proof: import('../runtime/nanohost-create-journal.js').NanoHostRetirementProof
   ): Promise<void> {
     const result = await this.#postOriginalWorkspaceStop(dataRoot, attempt, {
       kind: 'retain-original-stop',
@@ -8890,13 +8082,13 @@ class ControlStoreWorkerClient {
       ...input,
       stage: { kind: 'child' },
     });
-    const slot = NanoHostSealedInspectionSlotSchema.nullable().parse(JSON.parse(child));
+    const slot = sealedInspectionSlot.parse(JSON.parse(child));
     if (!slot) return null;
     const result = await this.#postOriginalWorkspaceStop(dataRoot, attempt, {
       ...input,
       stage: { kind: 'wait', slotDigest: commandInputHash(slot) },
     });
-    return NanoHostSealedInspectionSlotSchema.nullable().parse(JSON.parse(result));
+    return sealedInspectionSlot.parse(JSON.parse(result));
   }
 
   /** Borrows the exact admitted Workspace for a protected Stop journal operation. */
@@ -10389,7 +9581,7 @@ class ControlStoreWorkerClient {
             return reply.result;
           };
           const workspaceId = await post(
-            'receiptStoreId' in input
+            input.kind === 'idle-delete-result'
               ? {
                   kind: 'idle-delete-scope',
                   openingRequestId,
@@ -10426,17 +9618,8 @@ class ControlStoreWorkerClient {
               try {
                 return await this.runOperation(
                   async () =>
-                    (await post(
-                      'receiptStoreId' in input
-                        ? { kind: 'idle-delete-result', openingRequestId, workspaceId, ...input }
-                        : {
-                            kind: 'retirement-inspection-result',
-                            openingRequestId,
-                            workspaceId,
-                            ...input,
-                          },
-                      native.identity
-                    )) === 'consumed',
+                    (await post({ openingRequestId, workspaceId, ...input }, native.identity)) ===
+                    'consumed',
                   undefined,
                   nativeDatabase
                 );

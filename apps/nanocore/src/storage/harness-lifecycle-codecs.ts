@@ -1,7 +1,6 @@
 import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import { NanoHostSealedInspectionSlotSchema } from './nanohost-recovery-codecs.js';
 
 const identity = z.string().min(1);
 const timestamp = identity;
@@ -47,6 +46,15 @@ const retainedRuntimeEnvCheckVersionSchema = RuntimeEnvCheckVersionCoreSchema.pa
   (value) =>
     Number(value.targetEnvVarName !== undefined) + Number(value.targetPath !== undefined) === 1
 );
+
+/** The existing sealed inspection cell shared by the original command and wait owners. */
+const NanoHostSealedInspectionSlotSchema = z.strictObject({
+  harnessInstanceId: identity,
+  bindingRef: identity,
+  operationId: z.string().regex(/^[0-9a-f]{64}$/),
+  sequence: z.number().int().nonnegative().safe(),
+  commandFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+});
 
 const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z

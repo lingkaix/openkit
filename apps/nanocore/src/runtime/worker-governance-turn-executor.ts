@@ -8157,18 +8157,12 @@ export async function beginWorkerTurnJournalStep(
     target?: ExecutionStepControl['target'];
     inputRefs?: ExecutionStepControl['inputRefs'];
     additionalAuthorityRef?: string;
-  },
-  admittedWorkspace?: WorkspaceDb
+  }
 ): Promise<ExecutionJournalIntent> {
-  if (
-    admittedWorkspace &&
-    (admittedWorkspace.dataRoot !== workspaceScope.dataRoot ||
-      admittedWorkspace.workspaceId !== workspaceScope.workspaceId)
-  )
-    throw new Error('Worker invocation reader belongs to a different Workspace.');
-  const workspaceDb =
-    admittedWorkspace ??
-    openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId);
+  const workspaceDb = openAdmittedWorkspaceReadDb(
+    workspaceScope.dataRoot,
+    workspaceScope.workspaceId
+  );
   let intent: ExecutionJournalIntent;
   try {
     const original = await readWorkerTurnJournalObligation(
@@ -8284,7 +8278,7 @@ export async function beginWorkerTurnJournalStep(
     )
       throw new Error('Worker child invocation cannot renew its original parent allowance.');
   } finally {
-    if (!admittedWorkspace) workspaceDb.sqlite.close();
+    workspaceDb.sqlite.close();
   }
   await store.writeWorkspaceExecutionJournalIntent(workspaceScope.workspaceId, intent);
   return intent;
@@ -8297,18 +8291,12 @@ export async function endWorkerTurnJournalStep(
   intent: ExecutionJournalIntent,
   state: 'completed' | 'failed' | 'unknown' | 'cancelled',
   outputRefs: readonly string[] = [],
-  consumeIntent?: ExecutionJournalIntent,
-  admittedWorkspace?: WorkspaceDb
+  consumeIntent?: ExecutionJournalIntent
 ): Promise<void> {
-  if (
-    admittedWorkspace &&
-    (admittedWorkspace.dataRoot !== workspaceScope.dataRoot ||
-      admittedWorkspace.workspaceId !== workspaceScope.workspaceId)
-  )
-    throw new Error('Worker settlement reader belongs to a different Workspace.');
-  const workspaceDb =
-    admittedWorkspace ??
-    openAdmittedWorkspaceReadDb(workspaceScope.dataRoot, workspaceScope.workspaceId);
+  const workspaceDb = openAdmittedWorkspaceReadDb(
+    workspaceScope.dataRoot,
+    workspaceScope.workspaceId
+  );
   let settlement: Parameters<FsStore['settleWorkspaceExecutionJournalStep']>[1];
   try {
     const { root, reader } = await readWorkerTurnJournal(workspaceDb, intent.execution.workId);
@@ -8365,7 +8353,7 @@ export async function endWorkerTurnJournalStep(
       ...(observedChild ? { observedChild } : {}),
     };
   } finally {
-    if (!admittedWorkspace) workspaceDb.sqlite.close();
+    workspaceDb.sqlite.close();
   }
   await store.settleWorkspaceExecutionJournalStep(
     workspaceScope.workspaceId,

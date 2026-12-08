@@ -1624,7 +1624,7 @@
           "to": "Linked Stop proof retained",
           "guard": "Read the exact original Create pin, authenticated Stop, detached writer and sole claim; no effect or waiter is admitted. For a submitted Turn, the historical Stop read does not require decoding a current named package.",
           "owner": "Core Workspace Runtime",
-          "path": "storage/control-store-worker.ts",
+          "path": "storage/core-journal-native.ts",
           "symbol": "retainOriginalNanoHostStopInWorkspace",
           "write": "applyOriginalWorkspaceStop"
         },
@@ -1654,7 +1654,7 @@
           "to": "Workspace command and wait ended with no-send",
           "guard": "Match the still-queued slot, original binding, invocation and sequence; dispatched or unknown is not no-send.",
           "owner": "Core Workspace Runtime",
-          "path": "storage/control-store-worker.ts",
+          "path": "storage/core-journal-native.ts",
           "symbol": "settleSealedInspectionInWorkspace",
           "write": "plan.noSendRef"
         },

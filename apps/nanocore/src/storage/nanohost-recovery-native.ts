@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText, isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsByTurnId,
@@ -42,7 +42,6 @@ import {
   compareAndSetWorkerBackendRecovery,
   compareAndSetWorkerBackendUpdatedAt,
   getWorkerBackendSession,
-  getWorkerBackendSessionByPackage,
   markWorkerBackendWorkspaceHandoffComplete,
   type NanoHostSubmissionPlacement,
   readNanoHostSubmissionPlacement,
@@ -52,10 +51,7 @@ import {
   workerBackendLineageFromRuntimeImage,
   writeWorkerBackendCleanupRecovery,
 } from '../runtime/worker-backend-session-records.js';
-import {
-  getWorkerStorageBinding,
-  getWorkerStorageBindingForSandbox,
-} from '../runtime/worker-storage-binding-records.js';
+import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { commandInputHash } from './control-store-input.js';
@@ -69,15 +65,13 @@ import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
   NanoHostCleanupOccurrenceSchema,
-  type NanoHostCleanupOnlyRecovery,
-  NanoHostCleanupOnlyRecoverySchema,
   type NanoHostHarnessCloseProofSchema,
   type NanoHostUnenqueuedTurnStart,
   NanoHostWorkerRecoveryState,
   type NanoHostWorkerRetirementCovered,
   type NanoHostWorkspaceCleanupProof,
   nanoHostPhysicalCleanupFenceRef,
-  type nanoHostPhysicalCleanupSchema,
+  nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
 } from './nanohost-recovery-codecs.js';
 import {
@@ -85,49 +79,19 @@ import {
   listWorkspaceMaterializationRecords,
 } from './workspace-handoff-read.js';
 
-/** Selects the durable backend and Sandbox used by the original bridge cleanup. */
-export function readNanoHostCleanupBackend(
-  owner: { readonly sqlite: Database.Database },
-  packageSnapshotId: string,
-  incarnationId: string,
-  includeBridge = true
-) {
-  const anchor = getWorkerBackendSessionByPackage(owner, packageSnapshotId);
-  const sandbox = owner.sqlite
-    .prepare(`SELECT s.sandbox_binding_ref AS sandboxBindingRef,
-      s.sandbox_runtime_id AS sandboxRuntimeId, s.sandbox_compatibility_key AS sandboxCompatibilityKey,
-      s.runtime_target_id AS runtimeTargetId, t.deployment_id AS deploymentId,
-      s.lifecycle_state AS lifecycleState, s.health_state AS healthState,
-      s.drain_state AS drainState, s.cleanup_state AS cleanupState,
-      s.origin_physical_epoch AS originPhysicalEpoch, s.updated_at AS updatedAt
-    FROM sandbox_runtime_records s
-    LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-    WHERE s.sandbox_runtime_id = ?`)
-    .get(incarnationId) as
-    | {
-        cleanupState: string;
-        deploymentId: string | null;
-        drainState: string;
-        healthState: string;
-        lifecycleState: string;
-        originPhysicalEpoch: string;
-        runtimeTargetId: string;
-        sandboxBindingRef: string;
-        sandboxCompatibilityKey: string;
-        sandboxRuntimeId: string;
-        updatedAt: string;
-      }
-    | undefined;
-  return {
-    anchor,
-    sandbox: sandbox ?? null,
-    bridge: Boolean(
-      includeBridge &&
-        sandbox &&
-        getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: sandbox.sandboxBindingRef })
-    ),
-  };
-}
+/** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
+const cleanupOnlyRecovery = z.strictObject({
+  version: z.literal(1),
+  kind: z.literal('cleanup-only'),
+  occurrence: NanoHostCleanupOccurrenceSchema.nullable(),
+  physicalCleanup: nanoHostPhysicalCleanupSchema.optional(),
+  readyBindingProof: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .optional(),
+  imageDecision: z.enum(['not-enqueued', 'result-consumed', 'origin-ended']).optional(),
+});
+type CleanupOnlyRecovery = z.output<typeof cleanupOnlyRecovery>;
 
 /** Reads the exact unused preparation and keeps unresolved prior claims inspectable. */
 export function readNanoHostCleanupOnly(
@@ -178,54 +142,9 @@ export function readNanoHostCleanupOnly(
       .get(attempt.attemptId, attempt.turnId)
   )
     return null;
-  const proof = row.proof
-    ? NanoHostCleanupOnlyRecoverySchema.safeParse(JSON.parse(row.proof))
-    : null;
+  const proof = row.proof ? cleanupOnlyRecovery.safeParse(JSON.parse(row.proof)) : null;
   if (proof && !proof.success) return null;
   return { session, proof: proof?.data ?? null };
-}
-
-/** Selects the original Create for the same admitted preparation and its retained package. */
-export function readNanoHostPreparationCreate(
-  workspace: WorkspaceDb,
-  attempt: SchedulerExecutionAttemptRecord,
-  session: WorkerBackendSessionRecord,
-  target: Pick<NanoHostRuntimeTargetRecord, 'identityId' | 'targetId' | 'deploymentId'>,
-  readPackage: () => AgentEnvironmentPackage | undefined
-) {
-  const create = readCreateOccurrence(workspace, attempt);
-  if (
-    !create ||
-    create.identityId !== target.identityId ||
-    create.targetId !== target.targetId ||
-    session.workspaceId !== attempt.workspaceId ||
-    session.threadId !== attempt.threadId ||
-    session.turnId !== attempt.turnId ||
-    session.agentSessionId !== attempt.agentSessionId ||
-    session.sandboxBindingRef !== attempt.bindingRef ||
-    session.packageSnapshotId !== create.packageSnapshotId ||
-    session.deploymentId !== target.deploymentId ||
-    session.runtimeTargetId !== target.targetId ||
-    session.originPhysicalEpoch !== create.originPhysicalEpoch
-  )
-    return null;
-  const pkg = attempt.deadline === null ? readPackage() : undefined;
-  const laterEffect = workspace.sqlite
-    .prepare(`SELECT 1 FROM control_execution_steps
-      WHERE execution_id=? AND ordinal > ?
-        AND json_extract(control_json,'$.attemptId')=?
-        AND json_extract(control_json,'$.kind')<>'consume-receipt'
-        AND json_extract(invocation_json,'$.carriage.operation') IN ('sandbox.create','bridge.open','sandbox.delete')
-      LIMIT 1`)
-    .get(create.original.ref.execution.executionId, create.ordinal, attempt.attemptId);
-  const preGrant =
-    !!pkg &&
-    attempt.deadline === null &&
-    !laterEffect &&
-    (attempt.operationId === null ||
-      createNanoHostInitialImageRequest(session, attempt.attemptId, pkg).requestId ===
-        attempt.operationId);
-  return { create, anchor: session, preGrant };
 }
 
 /** Proves local retirement or its readback without deriving physical absence from a closed attempt. */
@@ -615,7 +534,7 @@ export function readNanoHostInitialImageDecision(
   session: WorkerBackendSessionRecord,
   target: NanoHostRuntimeTargetRecord,
   observedAt: string
-): NanoHostCleanupOnlyRecovery['imageDecision'] | 'unknown-hold' {
+): CleanupOnlyRecovery['imageDecision'] | 'unknown-hold' {
   if (attempt.deadline !== null || !attempt.operationId || !attempt.bindingRef) return;
   const { kind, requestId } = createNanoHostInitialImageRequest(session, attempt.attemptId, pkg);
   if (requestId !== attempt.operationId) return;
@@ -808,10 +727,7 @@ export type CleanupOnlyNanoHostMutation =
       readonly kind: 'result';
       readonly result: Extract<NanoHostClaimedCleanupResult, { kind: 'deleted' }>;
     }
-  | {
-      readonly kind: 'image';
-      readonly decision: NonNullable<NanoHostCleanupOnlyRecovery['imageDecision']>;
-    }
+  | { readonly kind: 'image'; readonly decision: NonNullable<CleanupOnlyRecovery['imageDecision']> }
   | { readonly kind: 'finish' };
 
 /** Extends the existing classification write to the unused, non-submitted anchor. */
@@ -880,7 +796,7 @@ export function applyNanoHostCleanupOnlyMutation(
     attemptId: attempt.attemptId,
     now: () => nanoHostRecoveryClockSchema.parse(observedAt),
   };
-  const write = (value: NanoHostCleanupOnlyRecovery) => {
+  const write = (value: CleanupOnlyRecovery) => {
     writeWorkerBackendCleanupRecovery(owner, attempt.attemptId, canonicalJsonText(value));
   };
   if (mutation.kind === 'create-failed') {

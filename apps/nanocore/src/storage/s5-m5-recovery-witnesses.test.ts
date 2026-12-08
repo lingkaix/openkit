@@ -34,7 +34,11 @@ import {
   readOriginalNanoHostRetirementProof,
 } from '../runtime/nanohost-create-journal.js';
 import { bindCreateReceiptRecovery } from '../runtime/nanohost-create-settlement.js';
-import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostIncarnationIdFromBackendSessionId,
+  nanoHostSandboxId,
+} from '../runtime/nanohost-effect-identity.js';
 import { readNanoHostThreadAgentSessionBinding } from '../runtime/nanohost-harness.js';
 import { prepareNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
@@ -72,6 +76,7 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import {
+  currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
@@ -86,6 +91,7 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import {
   stockCreateReceipt,
+  stockExactStopProof,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
 import {
@@ -112,7 +118,10 @@ import {
 import { openAdmittedWorkspaceReadDb, openWorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { NanoHostWorkerRetirementCoveredSchema } from './nanohost-recovery-codecs.js';
-import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
+import {
+  prepareNanoHostCleanupOccurrence,
+  readNanoHostRecoveryLease,
+} from './nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import { readWorkObservations } from './work-observations.js';
@@ -946,34 +955,14 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
               .map(({ target, volumeRef }) => ({ target, volumeRef, initialized: true })),
           };
           const native = cold.recovery.admittedNanoHostRecovery.value.owner;
-          if (cut === 'M6 P4 native quarantine') {
-            await native.harnessLifecycle(input); // Proved writer gone, no positive byte inspection.
-            await cold.crashCore();
-            const reopened = await live.openColdCore(register);
-            const [quarantine] = reopened.readStorageBindings();
-            expect(quarantine).toMatchObject({
-              state: 'unknown',
-              revision: binding!.revision + 1,
-              attachmentGeneration: binding!.attachmentGeneration,
-              currentSandboxBindingRef: null,
-              currentAgentSessionId: null,
-              currentThreadId: null,
-              currentWorkSlotRef: null,
-              contributors: binding!.contributors,
-            });
-            expect(readWorkerRetirementCoverage(reopened.coreDb, request)).toEqual({
-              ...expectCover(),
-              disposition: 'detached-unknown',
-            });
-            await reopened.recovery.admittedNanoHostRecovery.value.owner.harnessLifecycle(input);
-            expect(reopened.readStorageBindings()[0]).toEqual(quarantine);
-            return;
-          }
-          if (!selectedQuarantine) {
+          const noInspection = cut === 'M6 P4 native quarantine';
+          if (!selectedQuarantine && !noInspection) {
             const inspection = await native.admitRetirementInspection({
               workspaceId: attempt.workspaceId,
-              attemptId: attempt.attemptId,
-              expectedRevision: binding!.revision,
+              incarnationId: selected.incarnationId,
+              targetId: binding!.runtimeTargetId,
+              originPhysicalEpoch: origin,
+              releaseAttemptId: attempt.attemptId,
               timestamp: afterDeadline,
             });
             expect(inspection).not.toBeNull();
@@ -1010,6 +999,29 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
               status: 204,
               body: '',
             });
+          }
+          if (noInspection) {
+            await native.harnessLifecycle(input); // Proved writer gone, no positive byte inspection.
+            await cold.crashCore();
+            const reopened = await live.openColdCore(register);
+            const [quarantine] = reopened.readStorageBindings();
+            expect(quarantine).toMatchObject({
+              state: 'unknown',
+              revision: binding!.revision + 1,
+              attachmentGeneration: binding!.attachmentGeneration,
+              currentSandboxBindingRef: null,
+              currentAgentSessionId: null,
+              currentThreadId: null,
+              currentWorkSlotRef: null,
+              contributors: binding!.contributors,
+            });
+            expect(readWorkerRetirementCoverage(reopened.coreDb, request)).toEqual({
+              ...expectCover(),
+              disposition: 'detached-unknown',
+            });
+            await reopened.recovery.admittedNanoHostRecovery.value.owner.harnessLifecycle(input);
+            expect(reopened.readStorageBindings()[0]).toEqual(quarantine);
+            return;
           }
           const before = readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
             sqlite
@@ -1417,6 +1429,135 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
     },
     60_000
   );
+
+  it('refuses cover when the authenticated inspection reports the writer attached [S5-V4-D12]', async () => {
+    const cleanups: Array<() => Promise<void>> = [];
+    const register = (cleanup: () => Promise<void>) => cleanups.push(cleanup);
+    try {
+      const live = await createS5LiveCoreFixture(register, 'm6-attached-result');
+      const turnId = await live.startTask(
+        REQ('207'),
+        'Retain an exact Stop for the attached control'
+      );
+      await live.native.executionFor(turnId).launched.promise;
+      const [attempt] = live.readOpenAttempts();
+      const [binding] = live.readStorageBindings();
+      if (!attempt || !binding || binding.state !== 'attached')
+        throw new Error('Missing original worker attachment.');
+      const { attemptId, workspaceId } = attempt;
+      await vi.waitFor(
+        () => {
+          const workspace = openAdmittedWorkspaceReadDb(live.dataRoot, workspaceId);
+          try {
+            const census = readOriginalNanoHostEffectCensus(workspace, attempt);
+            expect(
+              census?.leaves.find(
+                ({ original }) => original.carriage.operation === 'worker.turn.start.wait'
+              )?.original.state
+            ).toBe('completed');
+          } finally {
+            workspace.sqlite.close();
+          }
+        },
+        { timeout: 8000 }
+      );
+      await attemptOwner.markSchedulerExecutionAttemptClosing(live.coreDb, {
+        attemptId,
+        cause: 'restart-native-recovery',
+      });
+      const lease = readRetainedNanoHostSubmission(live.coreDb, attemptId)!.lease;
+      const original = readAdmittedTestNanoHost(live.coreDb, (sqlite) => ({
+        ...readNanoHostRecoveryLease(sqlite, lease),
+        target: getNanoHostRuntimeTarget({ sqlite }, binding.runtimeTargetId)!,
+      }));
+      const owner = currentAdmittedTestNanoHostOwner(live.coreDb);
+      if (!owner || !original.target.physicalEpoch)
+        throw new Error('Missing original NanoHost target.');
+      const occurrence = prepareNanoHostCleanupOccurrence(
+        original.session,
+        original.target,
+        'bridge.close'
+      );
+      const clock = new Date(
+        Math.max(Date.now(), Date.parse(attempt.deadline!) + 10)
+      ).toISOString();
+      await expect(
+        owner.classifyRecovery({
+          kind: 'transition',
+          toState: 'cleanup-pending',
+          lease,
+          expectedSession: original.session,
+          expectedRecovery: original.proof,
+          target: original.target,
+          cleanupOccurrence: occurrence,
+          observedAt: clock,
+        })
+      ).resolves.toMatchObject({ state: 'ready', value: { state: 'cleanup-pending' } });
+      await live.crashCore();
+      const cold = await createS5ColdCoreRecovery(live.dataRoot, register, true);
+      await cold.boot();
+      expect((await cold.connectAndReady(occurrence.physicalEpoch)).status).toBe(204);
+      const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
+        original.session.backendSessionId
+      );
+      const sandboxId = nanoHostSandboxId(incarnationId);
+      const stop = stockExactStopProof({ incarnationId, sandboxId }, occurrence.physicalEpoch);
+      expect(
+        await cold.post('/api/nanohost/transport/effects/sandbox.delete/result', {
+          ...stop,
+          requestId: occurrence.deleteRequestId,
+          writerObservation: {
+            state: 'detached',
+            storageRef: binding.storageRef,
+            scopeDigest: binding.scopeDigest,
+            attachmentGeneration: binding.attachmentGeneration,
+          },
+        })
+      ).toEqual({ status: 204, body: '' });
+      const cover = readWorkerRetirementCoverRequest(cold.coreDb, attemptId, binding.revision);
+      expect(cover).not.toBeNull();
+      const recovering = runNanoHostAttemptRecoveryMaintenance(cold.coreDb, {
+        ...cold.recovery,
+        now: () => clock,
+      }).then(
+        () => null,
+        (error: unknown) => error
+      );
+      const route = '/api/nanohost/transport/effects/storage.inspect';
+      const command = await vi.waitFor(async () => {
+        const response = await cold.post(route, {});
+        expect(response.status).toBe(200);
+        return JSON.parse(response.body);
+      });
+      expect(
+        await cold.post(`${route}/result`, {
+          requestId: command.requestId,
+          state: 'attached',
+          attachment: { generation: binding.attachmentGeneration, sandboxId: stop.sandboxId },
+          storageRef: binding.storageRef,
+          scopeDigest: binding.scopeDigest,
+          layoutDigest: binding.layoutDigest,
+          capacity: { availableBytes: 1, totalBytes: 1 },
+          targets: binding.targets
+            .filter(({ active }) => active)
+            .map(({ target, volumeRef }) => ({ target, volumeRef, initialized: true })),
+        })
+      ).toEqual({ status: 204, body: '' });
+      expect(await recovering).toBeInstanceOf(AggregateError);
+      const inspection = readExecutionJournalInvocation(cold.coreDb, {
+        execution: {
+          owner: { kind: 'server' },
+          executionId: `storage-inspect:${command.requestId}`,
+        },
+        stepId: `effect:${command.requestId}`,
+      });
+      expect(inspection.state).toBe('completed');
+      expect(cold.readStorageBindings()[0]).toEqual(binding);
+      expect(readWorkerRetirementCoverage(cold.coreDb, cover!)).toBeNull();
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    }
+  }, 60_000);
 
   it('admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1 [S5-ORDINARY-RELEASE / S5-FIFO-WAKE]', async () => {
     const cleanups: Array<() => Promise<void>> = [];
@@ -2057,11 +2198,8 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
 });
 
 const S5_RECEIPT_STORE_ID = TEST_CREATE_RECEIPT_STORE_ID;
-const S5_HEPOCH_E1 = 'hepoch_019af587-0001-7abc-8123-456789abcdef';
 const S5_HEPOCH_E2 = 'hepoch_019af587-0002-7abc-8123-456789abcdef';
 const S5_HEPOCH_E3 = 'hepoch_019af587-0003-7abc-8123-456789abcdef';
-const S5_SBXI_ONE = 'sbxi_019af587-0001-7abc-8123-456789abcdef';
-const S5_SBXI_TWO = 'sbxi_019af587-0002-7abc-8123-456789abcdef';
 
 /**
  * Default placement effect responder for `actualWorker` tests that want to intercept specific
@@ -2196,7 +2334,8 @@ function s5RedWitness<Context>(
  */
 async function createS5ColdCoreRecovery(
   dataRoot: string,
-  registerCleanup: (fn: () => Promise<void>) => void
+  registerCleanup: (fn: () => Promise<void>) => void,
+  inspectDetachedStorage = false
 ) {
   const coreDb = createTestCoreDb(dataRoot);
   const store = createTestStore({ dataRoot });
@@ -2250,6 +2389,12 @@ async function createS5ColdCoreRecovery(
               transition,
               authorize ? { authorize } : undefined
             ),
+          ...(inspectDetachedStorage && {
+            inspectDetachedStorage: createWorkerEnvironmentRuntimeEffects(
+              dispatch,
+              TEST_WORKER_RELEASE_IDENTITY
+            ).inspectStorage,
+          }),
           commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
           commitOrphanRetirement: (retirement, audit) =>
             nanoHostStorage.value.owner.classifyRecovery({ ...retirement, audit }),

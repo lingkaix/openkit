@@ -1,8 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  SandboxOriginalStorageSelectorSchema,
-  SandboxPhysicalStopResultSchema,
-} from '@openkit/protocol';
+import type { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { NanoHostAcceptedFinalCommitment } from '../storage/core-journal-native.js';
 import type {
@@ -54,10 +51,6 @@ export interface NanoHostCleanupCarriage {
   readonly target: NanoHostRuntimeTargetRecord;
   readonly admit: (command: NanoHostCleanupCommand) => void;
   readonly assertCurrent: () => void;
-  /** Rechecks the acknowledged owners before a read-only successor observation. */
-  readonly verifyCurrent?: () => Promise<void>;
-  /** Holds the original durable claim through queue admission and first carriage. */
-  readonly withAdmission?: <Value>(commit: () => Value) => Promise<Value>;
   /** The original admitted occurrence permits an observation after an applied Epoch fence. */
   readonly stopOccurrence?: NanoHostCleanupOccurrence;
   /** Native-only expiry must preserve capture sources without publishing them. */
@@ -74,11 +67,7 @@ export interface NanoHostTransientPredecessorInspection {
     NanoHostRuntimeTargetRecord,
     'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration'
   > & { readonly physicalEpoch: string };
-  /** Exact storage selector read by the predecessor owner. */
-  readonly originalStorage: z.output<typeof SandboxOriginalStorageSelectorSchema>;
   readonly assertCurrent: () => void;
-  /** Rejoins the durable predecessor with the admitted worker before observation. */
-  readonly verifyCurrent: () => Promise<void>;
 }
 
 /** Reuses the existing cleanup port without granting a transient inspection command authority. */
@@ -128,7 +117,6 @@ export function createNanoHostCleanupContinuation(
   const claim = structuredClone(input);
   let state: 'available' | 'admitted' | 'withdrawn' | 'consumed' = 'available';
   let lastCommand: NanoHostCleanupCommand | undefined;
-  let insideAdmission = false;
   const admitNext = (command: NanoHostCleanupCommand) => {
     const expected = lastCommand === undefined && isDeepStrictEqual(command, claim.firstCommand);
     const next =
@@ -141,16 +129,6 @@ export function createNanoHostCleanupContinuation(
   const admittedDelete = (requestId: string) =>
     lastCommand?.kind === 'sandbox.delete' && lastCommand.requestId === requestId;
   return {
-    /** Runs the synchronous carriage only while the deciding owner holds its readback. */
-    withAdmission<Value>(commit: () => Value): Value {
-      if (insideAdmission) throw new Error('NanoHost cleanup admission is already held.');
-      insideAdmission = true;
-      try {
-        return commit();
-      } finally {
-        insideAdmission = false;
-      }
-    },
     /** The original physical producer owns any work that has already entered the queue. */
     hasAdmittedCommand(): boolean {
       return state === 'admitted';
@@ -161,7 +139,7 @@ export function createNanoHostCleanupContinuation(
     },
     /** Runs synchronously in the actual transport immediately before inserting the command. */
     admit(command: NanoHostCleanupCommand): void {
-      if (!insideAdmission || (state !== 'available' && state !== 'admitted'))
+      if (state !== 'available' && state !== 'admitted')
         throw new Error('NanoHost cleanup has no live dispatch right.');
       admitNext(command);
       state = 'admitted';

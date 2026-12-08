@@ -105,6 +105,22 @@ export function mutateAdmittedTestNanoHost<Value>(
   }
 }
 
+/** Changes only the original storage revision for the inspection use-site control. */
+export function bumpAdmittedTestStorageRevision(
+  coreDb: CoreDb,
+  { storageRef, revision }: { storageRef: string; revision: number }
+): number {
+  return mutateAdmittedTestNanoHost(
+    coreDb,
+    (sqlite) =>
+      sqlite
+        .prepare(
+          'UPDATE worker_storage_bindings SET revision=revision+1 WHERE storage_ref=? AND revision=?'
+        )
+        .run(storageRef, revision).changes
+  );
+}
+
 function openStoppedTestNanoHost(coreDb: Pick<CoreDb, 'dataRoot'>) {
   // A stopped root has no admitted generation; refuse to bypass a running owner.
   const opening = getControlStoreWorkerClient().readAdmittedNanoHost(

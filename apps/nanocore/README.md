@@ -85,9 +85,7 @@ The Core execution journal now persists administrative image-acquisition intent 
 
 The Core writer records the authenticated idle Delete result on its original consumption before NanoCore acknowledges it. This includes a failed Delete. The writer checks the delivering RuntimeTarget while it holds the original Workspace gate. A busy owner returns a retryable response for the same result.
 
-The Native worker reads RuntimeTarget readiness and checks the original placement before the first Create data. It checks the selected storage contributor before Harness launch and Workspace collection.
-
-After positive writer detachment, Core records the original storage inspection before NanoCore sends it to the selected Host. The authenticated result joins that inspection. The Native cover writer compares the receipt with the original storage generation and installed revision before reuse.
+After positive writer detachment, Core records the original storage inspection before NanoCore sends it to the selected Host. The shared authenticated effect receiver commits the result before it acknowledges the Host, including after a reconnect or NanoCore restart. The Native cover writer compares the receipt with the original detached Stop, storage generation and installed revision before reuse.
 
 C2-B2 routes the declared Workspace and Server product families through the existing database worker. Scope SQL owns mutable metadata and ordered history; independently durable immutable bytes precede their SQL references. Store producers await native acknowledgement before publishing results or notifying listeners. Original command receipts and their Audits share the owning native transaction. User-owned receipts and unmoved families keep their existing writers under the [mixed-family exception](legacy:docs/decisions/20261020-control_store_mixed_writer_exception.md). The [storage guide](src/storage/README.md) states the writer boundary; mixed-load qualification remains separate.
 

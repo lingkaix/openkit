@@ -14,7 +14,7 @@
       "counts": {
         "filesWithoutModule": 147,
         "filesInTwoModules": 23,
-        "forbiddenEdges": 1373,
+        "forbiddenEdges": 1372,
         "nonPublicCrossModuleImports": 2108
       }
     },

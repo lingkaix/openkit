@@ -25551,7 +25551,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     originalOutcome: 'intent' | 'unknown',
     resultCase: 'deleted' | 'effect-failed' = 'deleted',
     freezeBeforeResult = false,
-    closeNativeBeforeReplay = false
+    closeNativeBeforeReplay = false,
+    inspectBeforeRetirement = false
   ) {
     let workspaceRef: ExecutionJournalRef | undefined;
     const baseLabel =
@@ -25565,7 +25566,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           ? '_frozen'
           : closeNativeBeforeReplay
             ? '_native_closed'
-            : ''
+            : inspectBeforeRetirement
+              ? '_detached_inspection'
+              : ''
     }`;
     const attemptId = testEntityId('attempt', `lease_${label}`);
     // This case needs an actually closed Worker Turn root, beyond the backend-only idle fixture.
@@ -25819,6 +25822,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     let bridgeRef: ExecutionInvocation['ref'] | undefined;
     let bridgeRequest: NanoHostSessionEffectRequest | undefined;
     let deleteRequest: NanoHostSessionEffectRequest | undefined;
+    let idleWriter: ReturnType<typeof getWorkerStorageBindingForSandbox> | null = null;
     const queued = Promise.withResolvers<void>();
     const pendingAbort = new AbortController();
     const recoveryAbort = new AbortController();
@@ -25940,6 +25944,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           result: {
             requestId: deleteRequest!.requestId,
             ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+            ...(idleWriter && {
+              writerObservation: {
+                state: 'detached',
+                storageRef: idleWriter.storageRef,
+                scopeDigest: idleWriter.scopeDigest,
+                attachmentGeneration: idleWriter.attachmentGeneration,
+              },
+            }),
           },
         });
       });
@@ -26771,6 +26783,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         refusedEffects.mockRestore();
       }
       const deleteQueued = Promise.withResolvers<void>();
+      let idleInspection: unknown;
+      idleWriter = inspectBeforeRetirement
+        ? readAdmittedTestNanoHost(currentDb, (sqlite) =>
+            getWorkerStorageBindingForSandbox({ sqlite }, anchor)
+          )
+        : null;
+      if (inspectBeforeRetirement) expect(idleWriter).not.toBeNull();
       const forward = reopened.effect.bind(reopened);
       const resumed = vi.spyOn(reopened, 'effect').mockImplementation((...args) => {
         const request = (args[1] ?? args[0]) as NanoHostSessionEffectRequest;
@@ -26778,6 +26797,32 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         deleteRequest = request;
         const pending = forward({
           ...request,
+          ...(inspectBeforeRetirement
+            ? {
+                async consumeResult(result: Readonly<Record<string, unknown>>) {
+                  if (nativeStorage?.state !== 'ready')
+                    throw new Error('Idle inspection has no admitted Native owner.');
+                  expect(readConsumedIdleDelete(currentDb, anchor)?.result).toMatchObject({
+                    writerObservation: { state: 'detached' },
+                  });
+                  const owner = nativeStorage.value.owner;
+                  const subject = {
+                    workspaceId: anchor.workspaceId,
+                    incarnationId: String(request.input.incarnationId),
+                    targetId: anchor.runtimeTargetId,
+                    originPhysicalEpoch: anchor.originPhysicalEpoch,
+                    timestamp: new Date().toISOString(),
+                  };
+                  await expect(owner.admitRetirementInspection({
+                    ...subject,
+                    incarnationId: testEntityId('sbxi', 'unrelated-idle-detachment'),
+                  })).resolves.toBeNull();
+                  idleInspection = await owner.admitRetirementInspection(subject);
+                  await expect(owner.admitRetirementInspection(subject)).resolves.toBeNull();
+                  await request.consumeResult?.(result);
+                },
+              }
+            : {}),
           signal: AbortSignal.any([
             ...(request.signal ? [request.signal] : []),
             recoveryAbort.signal,
@@ -26822,6 +26867,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           : {
               requestId: deleteRequest!.requestId,
               ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+              ...(idleWriter
+                ? { writerObservation: {
+                    state: 'detached' as const,
+                    storageRef: idleWriter.storageRef,
+                    scopeDigest: idleWriter.scopeDigest,
+                    attachmentGeneration: idleWriter.attachmentGeneration,
+                  } }
+                : {}),
             };
       const deleteIntent = journalInputs.find(
         (input) =>
@@ -26888,16 +26941,16 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       if (freezeBeforeResult) {
         if (nativeStorage?.state !== 'ready')
           throw new Error('Workspace result fixture has no admitted Native owner.');
-        const receiverBeforeBackup = nativeStorage.value.owner.receiveIdleDelete;
+        const receiverBeforeBackup = nativeStorage.value.owner.receiveEffectResult;
         expect(receiverBeforeBackup).toEqual(expect.any(Function));
         const resumeBackup = await coreClientForBypass.pauseForDataRootBackup();
         try {
-          expect(nativeStorage.value.owner.receiveIdleDelete).toBeUndefined();
+          expect(nativeStorage.value.owner.receiveEffectResult).toBeUndefined();
         } finally {
           resumeBackup();
         }
-        expect(nativeStorage.value.owner.receiveIdleDelete).toEqual(expect.any(Function));
-        expect(nativeStorage.value.owner.receiveIdleDelete).not.toBe(receiverBeforeBackup);
+        expect(nativeStorage.value.owner.receiveEffectResult).toEqual(expect.any(Function));
+        expect(nativeStorage.value.owner.receiveEffectResult).not.toBe(receiverBeforeBackup);
         const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
           dataRoot,
           DEMO_WORKSPACE_ID,
@@ -26919,8 +26972,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         }
       }
       const acceptedDeleteResult = await post(`${deletePath}/result`, exactDeleteResult);
-      expect(acceptedDeleteResult.status, acceptedDeleteResult.body).toBe(204);
       if (routeError) throw routeError;
+      expect(acceptedDeleteResult.status, acceptedDeleteResult.body).toBe(204);
       const acceptedReader = createExecutionStepJournalReader(currentDb, { kind: 'server' });
       const acceptedInvocation = await acceptedReader.readInvocation(deleteRef);
       const acceptedRoot = await acceptedReader.readExecution(deleteRef.execution);
@@ -27070,6 +27123,15 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           result: exactDeleteResult,
         });
         await closing;
+        if (inspectBeforeRetirement) {
+          expect(idleInspection).toMatchObject({
+            incarnationId: deleteRequest!.input.incarnationId,
+            storageRef: idleWriter?.storageRef,
+            attachmentGeneration: idleWriter?.attachmentGeneration,
+            revision: idleWriter?.revision,
+            detachedStopDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+          });
+        }
         expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe(
           closeNativeBeforeReplay ? 'capacity-saturated' : 'available'
         );
@@ -27130,6 +27192,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
   it('refuses a genuine idle delete receipt while the Workspace freeze is active', async () => {
     await assertIdleResultConsumption('intent', 'deleted', true);
+  }, 55_000);
+
+  it('admits D09 directly from an authenticated idle Delete without a Workspace release', async () => {
+    await assertIdleResultConsumption('intent', 'deleted', false, false, true);
   }, 55_000);
 
   it('lets the Native writer refuse retained idle delete replay after its RuntimeTarget closes', async () => {

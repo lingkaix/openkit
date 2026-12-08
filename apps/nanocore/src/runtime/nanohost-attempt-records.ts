@@ -371,10 +371,7 @@ export function bindNanoHostAttemptPreparation(
 
 /** Rechecks the existing reconnect eligibility from current native and backend records. */
 export function isNanoHostAttemptReconnectEligible(
-  native: Omit<
-    NanoHostExecutionAttemptRecord,
-    'workerInferenceTokenHash' | 'workerCapabilityTokenHash'
-  >,
+  native: NanoHostExecutionAttemptRecord,
   session: NonNullable<ReturnType<typeof getWorkerBackendSession>>,
   timestamp: string
 ): boolean {

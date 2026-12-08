@@ -64,6 +64,7 @@ export const ControlCoreIdleDeleteScopeSchema = z.strictObject({
 /** Original storage and Host selection recorded before the read-only system request. */
 export const RetirementInspectionIntentSchema = z.object({
   requestId: z.string().regex(/^[0-9a-f]{64}$/),
+  incarnationId: text,
   target: imageTarget.extend({ receiptStoreId: text }),
   storageRef: text,
   workspaceId: text,
@@ -72,7 +73,7 @@ export const RetirementInspectionIntentSchema = z.object({
   scopeDigest: text,
   layoutDigest: text,
   targets: z.array(z.object({ target: text, volumeRef: text })),
-  retirementDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  detachedStopDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
 });
 export type RetirementInspectionIntent = z.output<typeof RetirementInspectionIntentSchema>;
 
@@ -114,7 +115,6 @@ export const ControlCoreRetirementInspectionResultSchema = z.strictObject({
   kind: z.literal('retirement-inspection-result'),
   openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
   workspaceId: text,
-  resultOnly: z.boolean(),
   receipt: RetirementInspectionReceiptSchema,
 });
 export type ControlCoreRetirementInspectionResult = z.output<
@@ -129,8 +129,10 @@ const ControlCoreRetirementInspectionIntentSchema = z.strictObject({
   kind: z.literal('retirement-inspection-intent'),
   openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
   workspaceId: WorkspaceIdSchema,
-  attemptId: ExecutionAttemptIdSchema,
-  expectedRevision: z.number().int().positive().safe(),
+  incarnationId: text,
+  targetId: text,
+  originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+  releaseAttemptId: ExecutionAttemptIdSchema.optional(),
   timestamp: z.iso.datetime(),
 });
 export type ControlCoreRetirementInspectionIntent = z.output<
@@ -233,40 +235,6 @@ export const ControlCoreNanoHostAcceptedFinalResultSchema = z.union([
 export type ControlCoreNanoHostAcceptedFinalResult = z.infer<
   typeof ControlCoreNanoHostAcceptedFinalResultSchema
 >;
-
-/** Retained accepted final returned when it wins before cleanup enters the queue. */
-export const NanoHostCleanupFinalCommitmentSchema = z.strictObject({
-  state: z.literal('settled'),
-  grant: KernelExecutionGrantSchema.options[1],
-  lineage: ControlWorkerFinalStatusInputSchema.shape.lineage,
-  sandboxBindingRef: text,
-  sequence: ControlWorkerFinalStatusPayloadSchema.shape.sequence,
-  terminalData: ControlWorkerFinalStatusPayloadSchema.shape.terminalData,
-  fingerprint: finalFingerprint,
-  finalFingerprint,
-  eventFingerprint: finalFingerprint,
-  ...finalClocks,
-  session: z.strictObject({
-    runtimeTargetId: text,
-    deploymentId: text,
-    originPhysicalEpoch: text,
-    backendSessionId: text,
-  }),
-  receipt: ControlCoreNanoHostAcceptedFinalResultSchema.options[0].shape.receipt,
-});
-
-/** Reports only the original accepted final or the reason its proof cannot be joined. */
-export const NanoHostPredecessorFinalReadbackSchema = z.discriminatedUnion('state', [
-  NanoHostCleanupFinalCommitmentSchema,
-  NanoHostCleanupFinalCommitmentSchema.extend({
-    state: z.literal('native-only'),
-    receipt: z.null(),
-  }),
-  z.strictObject({
-    state: z.literal('held'),
-    reason: z.enum(['missing', 'duplicate', 'conflict', 'unknown']),
-  }),
-]);
 
 /** Exact original claim and the Native placement of the proposed materialization. */
 export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObject({

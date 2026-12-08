@@ -15,15 +15,12 @@ import {
   deriveEntityId,
   GatewayRouteLineageEntrySchema,
   ItemSchema,
-  isEntityId,
   KernelAuditEvidenceSchema,
   KnowledgeBaseIdSchema,
   NanoHostPhysicalEpochSchema,
   PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
-  SandboxPhysicalStopResultSchema,
-  SandboxStoppedWriterObservationSchema,
   SseEventEnvelopeSchema,
   TimestampSchema,
   UserActorRefSchema,
@@ -220,7 +217,6 @@ import type {
   ControlRecoverySafetyResult,
 } from './control-store-recovery.js';
 import {
-  ControlAttemptWorkspaceFileSchema,
   type ControlCoreImageResult,
   ControlCoreImageResultSchema,
   type ControlCoreJournalInput,
@@ -236,7 +232,6 @@ import {
   ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
   ControlNanoHostFirstSubmissionResultSchema,
-  ControlNanoHostOrphanRetirementInputSchema,
   type ControlNanoHostPreparationReleaseInput,
   ControlNanoHostPreparationReleaseInputSchema,
   type ControlNanoHostReadyBindingPreparationReleaseInput,
@@ -246,8 +241,6 @@ import {
   type ControlNanoHostUnusedPreparationReleaseInput,
   ControlNanoHostUnusedPreparationReleaseInputSchema,
   ControlSandboxReleaseRefusalHandoffSchema,
-  NanoHostCleanupFinalCommitmentSchema,
-  NanoHostPredecessorFinalReadbackSchema,
   SandboxReleaseRefusalAttachmentSchema,
   UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
@@ -273,12 +266,10 @@ import {
 import { SPLIT_STORAGE_JOURNALS, type SplitStorageOwner } from './migrate.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import {
-  NanoHostEpochPlacementSchema,
   type NanoHostRuntimeTargetTransition,
   NanoHostRuntimeTargetTransitionSchema,
 } from './nanohost-epoch-invalidation-codecs.js';
 import {
-  NanoHostCoveredReadinessCloseSchema,
   type NanoHostEpochKernelInput,
   NanoHostEpochKernelInputSchema,
   type NanoHostEpochKernelReply,
@@ -287,9 +278,7 @@ import {
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import {
   NanoHostCleanupOccurrenceSchema,
-  NanoHostCleanupOnlyRecoverySchema,
   NanoHostHarnessCloseProofSchema,
-  NanoHostRetirementProofSchema,
   NanoHostUnenqueuedTurnStartSchema,
   NanoHostWorkerRecoveryState,
   NanoHostWorkerRetirementCoveredSchema,
@@ -364,7 +353,6 @@ import {
   type ControlVaultResult,
   ControlVaultResultSchema,
   isControlVaultRefusal,
-  NanoHostEpochInvalidationSchema,
   vaultNanoHostPeerScope,
 } from './vault-native-codecs.js';
 import {
@@ -948,7 +936,6 @@ const nanoHostRecoveryClassificationInput = z
       .string()
       .regex(/^\d+:\d+$/)
       .optional(),
-    retirementCoverWorkspace: z.literal(true).optional(),
     observedAt: z.iso.datetime({ precision: 3 }),
     classification: nanoHostRecoveryClassification,
   })
@@ -960,19 +947,15 @@ const nanoHostRecoveryClassificationInput = z
       (expectedPhase === 'open' &&
         (classification.kind === 'arm-reconnect' || classification.kind === 'needs-evidence'))
   )
-  .refine(({ workspaceIdentity, retirementCoverWorkspace, classification }) => {
-    const covered =
-      classification.kind === 'transition' &&
-      classification.cleanupResult?.kind === 'worker-retirement-covered';
-    if (retirementCoverWorkspace && !covered) return false;
-    const needsWorkspace =
-      classification.kind === 'transition' &&
-      (classification.cleanupResult?.kind === 'workspace-cleaned' ||
-        covered ||
-        (classification.toState === 'physical-cleaned' &&
-          classification.cleanupResult?.kind === 'harness-close'));
-    return Boolean(workspaceIdentity || retirementCoverWorkspace) === needsWorkspace;
-  });
+  .refine(
+    ({ workspaceIdentity, classification }) =>
+      Boolean(workspaceIdentity) ===
+      (classification.kind === 'transition' &&
+        (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+          classification.cleanupResult?.kind === 'worker-retirement-covered' ||
+          (classification.toState === 'physical-cleaned' &&
+            classification.cleanupResult?.kind === 'harness-close')))
+  );
 
 const cleanupOnlyClassification = z.strictObject({
   dataRoot: z.string().min(1),
@@ -1061,273 +1044,6 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
     })
     .optional(),
 });
-
-const workspaceCollectionAttachmentSchema = z.strictObject({
-  storageRef: z.string().min(1),
-  attachmentGeneration: z.number().int().positive().safe(),
-  scopeDigest: z.string().min(1),
-  workspaceId: z.string().min(1),
-  threadId: z.string().min(1),
-  runtimeTargetId: z.string().min(1),
-  deploymentId: z.string().min(1),
-  sandboxBindingRef: z.string().min(1),
-  workSlotRef: z.string().min(1),
-});
-
-const nanoHostStopTarget = ControlRuntimeTargetResultSchema.unwrap()
-  .pick({
-    targetId: true,
-    identityId: true,
-    deploymentId: true,
-    connectionGeneration: true,
-  })
-  .extend({ physicalEpoch: NanoHostPhysicalEpochSchema })
-  .strict();
-const nanoHostObservedTarget = nanoHostStopTarget.extend({
-  receiptStoreId: ControlRuntimeTargetResultSchema.unwrap().shape.receiptStoreId.unwrap(),
-});
-
-const nanoHostOwnerReadSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('read-runtime-target'),
-    targetId: z.string().min(1),
-    unsealedIncarnationId: z.string().min(1).optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('prepare-runtime-target-transition'),
-    input: ControlRuntimeTargetInputSchema,
-    occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
-  }),
-  z.strictObject({
-    kind: z.literal('inspect-runtime-target-transition'),
-    input: NanoHostRuntimeTargetTransitionSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('read-epoch-invalidation'),
-    requestId: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-covered-epoch-retirement'),
-    placement: NanoHostEpochPlacementSchema,
-  }),
-  z.strictObject({ kind: z.literal('read-pending-epoch-retirement') }),
-  z.strictObject({
-    kind: z.literal('read-release-refusal-orders'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('read-capture-anchors'),
-    sandboxBindingRef: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-only'),
-    attemptId: z.string().min(1),
-    attemptDigest: z.string().min(1),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    unused: z.literal(true).optional(),
-    workspaceIdentity: z
-      .string()
-      .regex(/^\d+:\d+$/)
-      .optional(),
-    preparation: z
-      .strictObject({
-        readyBinding: z.literal(true).optional(),
-        unenqueued: NanoHostUnenqueuedTurnStartSchema.optional(),
-        observedAt: z.string().optional(),
-        originalCreate: z.literal(true).optional(),
-      })
-      .optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-absence'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      attemptId: z.string().min(1),
-      sessionDigest: z.string().min(1),
-      recoveryDigest: z.string().min(1),
-      target: ControlRuntimeTargetResultSchema.unwrap(),
-      inspectClose: z.boolean(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-only-workspace'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    attemptId: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-recovery-lease'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    attemptId: z.string().min(1),
-    attemptDigest: z.string().min(1),
-  }),
-  z.strictObject({ kind: z.literal('read-recovery-sessions') }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-backend'),
-    packageSnapshotId: z.string().min(1),
-    incarnationId: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-carriage'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      attemptId: z.string().min(1),
-      sessionDigest: z.string().min(1),
-      recoveryDigest: z.string().min(1),
-      target: ControlRuntimeTargetResultSchema.unwrap(),
-      finalDigest: z.string().nullable(),
-      admittedCommand: z.boolean(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-predecessor-final'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    attemptId: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-orphan-retirement'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    attemptId: z.string().min(1),
-    observationHash: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-collection-attachment'),
-    input: workspaceCollectionAttachmentSchema.extend({
-      carriage: z
-        .strictObject({
-          attemptId: z.string().min(1),
-          packageSnapshotId: z.string().min(1),
-          physicalEpoch: NanoHostPhysicalEpochSchema,
-        })
-        .optional(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-harness-carriage'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    integrationBindingRef: z.string().min(1),
-    sandboxBindingRef: z.string().min(1),
-    attachment: workspaceCollectionAttachmentSchema.optional(),
-    target: nanoHostObservedTarget.optional(),
-    workspaceIdentity: z
-      .string()
-      .regex(/^\d+:\d+$/)
-      .optional(),
-    launch: z
-      .strictObject({
-        attemptId: z.string().min(1),
-        workspaceId: WorkspaceIdSchema,
-        harnessInstanceId: z.string().min(1),
-        harnessBindingRef: z.string().min(1),
-        operationId: z.string().min(1),
-        sequence: z.number().int().nonnegative().safe(),
-        bindingId: z.string().min(1),
-        agentSessionId: z.string().min(1),
-        providerBindings: z.array(
-          z.strictObject({
-            declarationId: z.string().min(1),
-            grantId: z.string().refine((value) => isEntityId('grant', value)),
-            planId: z.string().min(1),
-            vaultReferenceId: z.string().refine((value) => isEntityId('vault', value)),
-            materialVersion: z.number().int().positive().safe(),
-            credentialKey: z.string().min(1),
-          })
-        ),
-        turnStart: z
-          .strictObject({
-            controlTokenHash: z.string().min(1),
-            inferenceTokenHash: z.string().min(1),
-            capabilityTokenHash: z.string().min(1),
-          })
-          .optional(),
-      })
-      .optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-harness-binding'),
-    harnessInstanceId: z.string().min(1),
-    harnessBindingRef: z.string().min(1),
-    operationId: z.string().min(1),
-    sequence: z.number().int().nonnegative().safe(),
-    bindingId: z.string().min(1),
-    agentSessionId: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleaned-delete'),
-    input: z.strictObject({
-      observer: nanoHostObservedTarget,
-      result: SandboxPhysicalStopResultSchema.refine(
-        (
-          value
-        ): value is Extract<
-          z.output<typeof SandboxPhysicalStopResultSchema>,
-          { state: 'deleted' }
-        > => value.state === 'deleted' && value.proofKind === 'exact'
-      ),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-stop-observation'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      original: nanoHostStopTarget,
-      observer: nanoHostObservedTarget.optional(),
-      fenceRef: z.string().min(1).optional(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-retirement-cover'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    attemptId: z.string().min(1),
-    expectedRevision: z.number().int().positive().safe().optional(),
-    restoreOriginal: z.literal(true).optional(),
-    cleanupTarget: ControlRuntimeTargetResultSchema.unwrap().optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-retirement-predecessor-pin'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      attemptId: z.string().min(1),
-      sessionDigest: z.string().min(1),
-      recoveryDigest: z.string().min(1),
-      target: ControlRuntimeTargetResultSchema.unwrap(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-retirement-exact-pin'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      attemptId: z.string().min(1),
-      sessionDigest: z.string().min(1),
-      recoveryDigest: z.string().min(1),
-      newResult: z.boolean(),
-      stop: NanoHostRetirementProofSchema.shape.stop,
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-create-placement'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    workspaceIdentity: z.string().regex(/^\d+:\d+$/),
-    input: z.strictObject({
-      attemptId: z.string().min(1),
-      workspaceId: z.string().min(1),
-      executionId: z.string().min(1),
-      stepId: z.string().min(1),
-      requestId: z.string().min(1),
-      incarnationId: z.string().min(1),
-      sandboxId: z.string().min(1),
-      targetId: z.string().min(1),
-      deploymentId: z.string().min(1),
-      physicalEpoch: z.string().min(1),
-      connectionGeneration: z.number().int().positive().safe().optional(),
-      storage: z
-        .strictObject({
-          storageRef: z.string().min(1),
-          attachmentGeneration: z.number().int().positive().safe(),
-        })
-        .optional(),
-    }),
-  }),
-]);
 
 const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),
@@ -1431,7 +1147,6 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
   | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
-  | NanoHostOwnerRead
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
   | { readonly kind: 'stage-invalidation'; readonly input: NanoHostEpochInvalidation }
@@ -1512,19 +1227,6 @@ export type NanoHostOwnerMutation =
       readonly coreIdentity: string;
     };
 
-const nanoHostOwnerReadKinds = new Set<string>(
-  nanoHostOwnerReadSchema.options.map((schema) => schema.shape.kind.value)
-);
-
-/** Selects only typed observations that run on the owner's query-only file. */
-export type NanoHostOwnerRead = z.output<typeof nanoHostOwnerReadSchema>;
-
-export function isNanoHostOwnerRead(
-  mutation: NanoHostOwnerMutation
-): mutation is NanoHostOwnerRead {
-  return nanoHostOwnerReadKinds.has(mutation.kind);
-}
-
 const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('ready'), value: ControlRuntimeTargetResultSchema }),
   z.strictObject({
@@ -1541,250 +1243,6 @@ const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
     ]),
   }),
 ]) satisfies z.ZodType<StorageResult<'nanohost', ControlRuntimeTargetResult>>;
-
-const nanoHostOwnerReadResultSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('read-runtime-target'),
-    value: ControlRuntimeTargetResultSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('prepare-runtime-target-transition'),
-    value: NanoHostRuntimeTargetTransitionSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('inspect-runtime-target-transition'),
-    value: z.discriminatedUnion('state', [
-      z.strictObject({
-        state: z.literal('ready'),
-        value: z.discriminatedUnion('state', [
-          z.strictObject({ state: z.literal('pending') }),
-          z.strictObject({
-            state: z.literal('committed'),
-            result: ControlRuntimeTargetResultSchema,
-          }),
-        ]),
-      }),
-      nanoHostTargetResultSchema.options[1],
-    ]),
-  }),
-  z.strictObject({
-    kind: z.literal('read-release-refusal-orders'),
-    value: z.array(z.string().min(1)),
-  }),
-  z.strictObject({
-    kind: z.literal('read-epoch-invalidation'),
-    value: NanoHostEpochInvalidationSchema.nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-covered-epoch-retirement'),
-    value: NanoHostCoveredReadinessCloseSchema.nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-pending-epoch-retirement'),
-    value: NanoHostEpochPlacementSchema.nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-capture-anchors'),
-    value: z.array(
-      ControlBackendSessionResultSchema.pick({
-        attemptId: true,
-        workspaceId: true,
-        packageSnapshotId: true,
-        backendSessionId: true,
-        runtimeTargetId: true,
-        originPhysicalEpoch: true,
-        agentSessionId: true,
-        sandboxBindingRef: true,
-      })
-    ),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-only'),
-    value: z
-      .strictObject({
-        session: ControlBackendSessionResultSchema,
-        proof: NanoHostCleanupOnlyRecoverySchema.nullable(),
-        target: ControlRuntimeTargetResultSchema.unwrap().optional(),
-        createProof: z
-          .strictObject({
-            originPhysicalEpoch: z.string().min(1),
-            connectionGeneration: z.number().int().positive().safe(),
-            storageRef: z.string().min(1),
-            generation: z.number().int().positive().safe(),
-            binding: ControlWorkerStorageResultSchema.nullable(),
-            preGrant: z.boolean(),
-            retirement: z
-              .strictObject({
-                reservation: z.enum(['prepared', 'requested']).nullable(),
-                settlementJson: z.string().nullable(),
-              })
-              .nullable(),
-          })
-          .nullable()
-          .optional(),
-        preparation: z
-          .strictObject({
-            occurrence: z.enum(['image', 'sandbox-create', 'create-failed']),
-            imageDecision: z
-              .union([
-                NanoHostCleanupOnlyRecoverySchema.shape.imageDecision.unwrap(),
-                z.literal('unknown-hold'),
-              ])
-              .optional(),
-          })
-          .optional(),
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-absence'),
-    value: z
-      .strictObject({
-        close: z
-          .strictObject({
-            operationId: z.string().min(1),
-            sequence: z.number().int().nonnegative().safe(),
-            absence: z.boolean(),
-          })
-          .nullable(),
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-only-workspace'),
-    value: ControlAttemptWorkspaceFileSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('read-recovery-lease'),
-    value: z.strictObject({
-      session: ControlBackendSessionResultSchema,
-      proof: NanoHostWorkerRecoveryState,
-      controlTokenHash: z.string().nullable(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-recovery-sessions'),
-    value: z.array(ControlBackendSessionResultSchema),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-backend'),
-    value: z.strictObject({
-      anchor: ControlBackendSessionResultSchema.nullable(),
-      bridge: z.boolean(),
-      sandbox: z
-        .strictObject({
-          cleanupState: z.string(),
-          deploymentId: z.string().nullable(),
-          drainState: z.string(),
-          healthState: z.string(),
-          lifecycleState: z.string(),
-          originPhysicalEpoch: z.string(),
-          runtimeTargetId: z.string(),
-          sandboxBindingRef: z.string(),
-          sandboxCompatibilityKey: z.string(),
-          sandboxRuntimeId: z.string(),
-          updatedAt: z.string(),
-        })
-        .nullable(),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('read-cleanup-carriage'),
-    value: z.union([z.literal('dispatch'), NanoHostCleanupFinalCommitmentSchema]).nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-predecessor-final'),
-    value: NanoHostPredecessorFinalReadbackSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('read-orphan-retirement'),
-    value: z
-      .strictObject({
-        cleanup: ControlNanoHostOrphanRetirementInputSchema.omit({ observedAt: true }),
-        audit: z
-          .strictObject({
-            auditEventId: z.string().min(1),
-            requestId: z.string().min(1),
-            acceptedAt: z.string().min(1),
-          })
-          .nullable(),
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-retirement-predecessor-pin'),
-    value: z
-      .strictObject({
-        predecessor: nanoHostStopTarget,
-        fenceRef: NanoHostRetirementProofSchema.shape.fenceRef,
-        placementDigest: NanoHostRetirementProofSchema.shape.placementDigest,
-        claim: NanoHostRetirementProofSchema.shape.claim,
-        membership: NanoHostRetirementProofSchema.shape.membership.unwrap(),
-        expectedRevision: z.number().int().positive().safe(),
-        createRequestId: z.string().min(1),
-        writer: SandboxStoppedWriterObservationSchema,
-        saved: NanoHostRetirementProofSchema.nullable(),
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-retirement-exact-pin'),
-    value: z
-      .strictObject({
-        target: ControlRuntimeTargetResultSchema,
-        expectedRevision: z.number().int().positive().safe(),
-        proof: NanoHostRetirementProofSchema,
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    kind: z.literal('read-create-placement'),
-    value: z.literal('launch-refused').nullable(),
-  }),
-  z.strictObject({ kind: z.literal('read-collection-attachment'), value: z.null() }),
-  z.strictObject({ kind: z.literal('read-cleaned-delete'), value: z.boolean() }),
-  z.strictObject({
-    kind: z.literal('read-stop-observation'),
-    value: z
-      .strictObject({
-        coveredGeneration: z.number().int().nonnegative().safe(),
-        fencedByEpoch: NanoHostPhysicalEpochSchema,
-      })
-      .nullable(),
-  }),
-  z.strictObject({ kind: z.literal('read-harness-carriage'), value: z.boolean() }),
-  z.strictObject({ kind: z.literal('read-harness-binding'), value: z.boolean() }),
-  z.strictObject({
-    kind: z.literal('read-retirement-cover'),
-    value: z.strictObject({
-      target: ControlRuntimeTargetResultSchema,
-      hasCreator: z.boolean(),
-      cover: NanoHostWorkerRetirementCoveredSchema.nullable(),
-      savedStop: NanoHostRetirementProofSchema.shape.stop.nullable(),
-      claim: z
-        .strictObject({
-          session: ControlBackendSessionResultSchema,
-          proof: NanoHostWorkerRecoveryState,
-          occurrence: NanoHostCleanupOccurrenceSchema,
-          hasCreator: z.boolean(),
-        })
-        .nullable(),
-      cleanup: z
-        .strictObject({
-          session: ControlBackendSessionResultSchema,
-          target: ControlRuntimeTargetResultSchema.unwrap(),
-          cleanup: NanoHostWorkerRecoveryState.shape.physicalCleanup.unwrap(),
-          occurrence: NanoHostCleanupOccurrenceSchema.nullable(),
-          observedAt: z.string().min(1),
-        })
-        .nullable(),
-      requestDigest: z
-        .string()
-        .regex(/^sha256:[0-9a-f]{64}$/)
-        .nullable(),
-    }),
-  }),
-]);
 
 const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('transport'), value: ControlNanoHostTransportResultSchema }),
@@ -1828,7 +1286,6 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
 
 /** Correlates the original tuple's local result with the covering FULL acknowledgement. */
 export type NanoHostOwnerMutationResult =
-  | z.output<typeof nanoHostOwnerReadResultSchema>
   | Exclude<
       z.infer<typeof nanoHostOwnerResultSchema>,
       { kind: 'worker-storage-binding' | 'worker-storage-purge' }
@@ -3540,8 +2997,7 @@ export function isControlWorkerReply(value: unknown): value is ControlWorkerRepl
   if (reply.operation === 'nanohost-owner')
     return (
       exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      (nanoHostOwnerReadResultSchema.safeParse(reply.result).success ||
-        nanoHostOwnerResultSchema.safeParse(reply.result).success)
+      nanoHostOwnerResultSchema.safeParse(reply.result).success
     );
   if (reply.operation === 'communication-kernel')
     return (
@@ -4307,8 +3763,7 @@ export function isControlWorkerRequest(
       exactFields(value, [...scoped, 'openingRequestId', 'mutation']) &&
       Number.isSafeInteger(value.openingRequestId) &&
       (value.openingRequestId as number) >= 0 &&
-      (nanoHostOwnerReadSchema.safeParse(value.mutation).success ||
-        nanoHostOwnerMutationSchema.safeParse(value.mutation).success)
+      nanoHostOwnerMutationSchema.safeParse(value.mutation).success
     );
   if (value.operation === 'communication-kernel')
     return (

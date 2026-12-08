@@ -13,6 +13,7 @@ const coreJournalRecords = `${nanoCore}runtime/core-journal-records.ts`;
 const coreJournalWriter = `${nanoCore}storage/core-journal-native.ts`;
 const storeWorker = `${nanoCore}storage/control-store-worker.ts`;
 const storeClient = `${nanoCore}storage/control-store-worker-client.ts`;
+const transportDispatch = `${nanoCore}runtime/nanohost-session-dispatch.ts`;
 const protectedCoreJournalOwners = new Map([
   ['applyCoreIdleDeleteResult', [coreJournalWriter, storeWorker]],
   ['settleCoreIdleDeleteReceipt', [coreJournalRecords, coreJournalWriter]],
@@ -21,27 +22,17 @@ const protectedCoreJournalOwners = new Map([
   ['receiveRetirementInspectionInDb', [coreJournalWriter, storeWorker]],
   ['writeRetirementInspectionStep', [executionJournal, coreJournalWriter]],
   ['settleRetirementInspectionResult', [executionJournal, coreJournalWriter]],
-  ['applyOriginalWorkspaceStop', [executionJournal, storeWorker]],
+  ['applyOriginalWorkspaceStop', [executionJournal, coreJournalWriter]],
+  ['retainOriginalNanoHostStopInWorkspace', [coreJournalWriter, storeWorker]],
+  ['settleSealedInspectionInWorkspace', [coreJournalWriter, storeWorker]],
   ['retainOriginalNanoHostStop', [storeClient, `${nanoCore}runtime/nanohost-create-settlement.ts`]],
   [
     'settleOriginalNanoHostInspection',
     [storeClient, `${nanoCore}runtime/nanohost-create-settlement.ts`],
   ],
   [
-    'receiveIdleDelete',
-    [
-      `${nanoCore}runtime/nanohost-session-dispatch.ts`,
-      `${nanoCore}storage/nanohost-transport-owner.ts`,
-      storeClient,
-    ],
-  ],
-  [
-    'receiveRetirementInspection',
-    [
-      `${nanoCore}runtime/nanohost-session-dispatch.ts`,
-      `${nanoCore}storage/nanohost-transport-owner.ts`,
-      storeClient,
-    ],
+    'receiveEffectResult',
+    [transportDispatch, `${nanoCore}storage/nanohost-transport-owner.ts`, storeClient],
   ],
 ]);
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
@@ -328,7 +319,12 @@ export function checkProtectedCoreJournalWriters(
           'retirement-inspection-intent',
           'retirement-inspection-result',
         ].includes(node.text) &&
-        ![storeClient, storeWorker, `${nanoCore}storage/core-journal-codecs.ts`].includes(name)
+        ![
+          storeClient,
+          storeWorker,
+          transportDispatch,
+          `${nanoCore}storage/core-journal-codecs.ts`,
+        ].includes(name)
       )
         throw Error(`Unmapped protected Core journal frame at ${here()}`);
       if (
@@ -336,6 +332,7 @@ export function checkProtectedCoreJournalWriters(
         ['retain-original-stop', 'settle-sealed-inspection'].includes(node.text) &&
         ![
           executionJournal,
+          coreJournalWriter,
           storeClient,
           storeWorker,
           `${nanoCore}storage/control-store-worker-protocol.ts`,
