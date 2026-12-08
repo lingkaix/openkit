@@ -1246,6 +1246,12 @@ export function isUsablePresentedServerAdminToken(
   );
 }
 
+function readPresentedAuthSession(coreDb: CoreDb, sessionId: string) {
+  return coreDb.sqlite
+    .prepare('SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?')
+    .get(sessionId) as { userId: string; expiresAt: number } | undefined;
+}
+
 /**
  * Rechecks current presented Token and AuthSession usability at the original durable owners.
  *
@@ -1263,9 +1269,7 @@ export function isUsablePresentedCredential(
   now = new Date()
 ): boolean {
   if (actor.kind === 'session' && actor.sessionId) {
-    const session = coreDb.sqlite
-      .prepare('SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?')
-      .get(actor.sessionId) as { userId: string; expiresAt: number } | undefined;
+    const session = readPresentedAuthSession(coreDb, actor.sessionId);
     return (
       session?.userId === actor.userId &&
       session.expiresAt > now.getTime() &&
@@ -1350,6 +1354,31 @@ export function isCurrentDeploymentAdministrator(
   }
 }
 
+/** Returns the unauthenticated failure when a denied presented credential no longer selects a principal. */
+export function unusablePresentedCredentialError(
+  coreDb: CoreDb | undefined,
+  actor: Actor
+): OperationError | null {
+  if (!coreDb || actor.kind !== 'session' || !actor.sessionId) return null;
+  const session = readPresentedAuthSession(coreDb, actor.sessionId);
+  if (session?.userId === actor.userId && session.expiresAt > Date.now()) return null;
+  return new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
+}
+
+/** Reclassifies only authorization denials for a monotonically invalidated presented credential. */
+export function classifyUnusableCredentialDenial(
+  coreDb: CoreDb | undefined,
+  actor: Actor,
+  error: unknown
+): unknown {
+  if (
+    !(error instanceof OperationError) ||
+    (error.code !== 'workspace_access_denied' && error.code !== 'deployment_admin_required')
+  )
+    return error;
+  return unusablePresentedCredentialError(coreDb, actor) ?? error;
+}
+
 /** Candidate-first collection admission shared by catalog guards and native operation invocation. */
 export function authorizedWorkspaceSet(
   coreDb: CoreDb,
@@ -1360,12 +1389,15 @@ export function authorizedWorkspaceSet(
   const candidates = isCurrentDeploymentAdministrator(coreDb, actor)
     ? listActiveWorkspaceIds(coreDb)
     : listActiveWorkspaceIdsForActor(coreDb, actor.userId);
-  return candidates.filter(
+  const workspaceIds = candidates.filter(
     (workspaceId) =>
       !nativeScope.isWorkspaceLifecycleClosed(coreDb.dataRoot, workspaceId) &&
       isScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId) &&
       authorizeWorkspace(coreDb, actor, workspaceId, access) !== null
   );
+  const unauthenticated = unusablePresentedCredentialError(coreDb, actor);
+  if (unauthenticated) throw unauthenticated;
+  return workspaceIds;
 }
 
 /** The canonical User lifecycle predicate remains owned by User lifecycle. */

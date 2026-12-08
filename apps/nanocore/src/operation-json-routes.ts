@@ -24,6 +24,7 @@ import {
   isCanonicalUserOperationAuthorized,
   requireCurrentDeploymentAdmin,
   requireThreadAudience,
+  unusablePresentedCredentialError,
 } from './auth/operation-authorizer.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
 import { submitConversationFiles } from './conversation-file-routes.js';
@@ -282,6 +283,18 @@ export function registerRetainedOperationRoutes(input: {
 
       const denied = await authorizeOperation(context, route, input);
       if (denied) {
+        if (denied.status === 403) {
+          const actor = context.get('actor');
+          const unauthenticated = actor
+            ? unusablePresentedCredentialError(input.coreDb, actor)
+            : null;
+          if (unauthenticated)
+            return asApiError(
+              unauthenticated.message,
+              unauthenticated.code,
+              unauthenticated.status
+            );
+        }
         return denied;
       }
       if (input.operationAvailable && !input.operationAvailable(route.operationKey))

@@ -138,7 +138,15 @@ describe('retained Workspace operation administrator admission', () => {
         coreDb: {
           dataRoot: '/unused',
           sqlite: {
-            prepare: () => ({ get: () => ({ status: 'active' }) }),
+            prepare: (sql: string) => ({
+              get: () =>
+                sql.includes('FROM session')
+                  ? {
+                      userId: requestActor.userId,
+                      expiresAt: Date.parse('2999-01-01T00:00:00.000Z'),
+                    }
+                  : { status: 'active' },
+            }),
           },
         } as unknown as CoreDb,
         quickChatWorkspaceIdForUser: () => 'ws_00000000-0000-7000-8000-000000000001',
