@@ -195,6 +195,7 @@ import {
   WorkOwnershipViolationError,
   workspaceDbPath,
   workspaceFileDbPath,
+  workspaceGenerationPath,
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
@@ -835,7 +836,8 @@ export function writeWorkspaceProductRevision(
 export function nativeProductScope(
   dataRoot: string,
   owner: ControlProductOwner,
-  workspaceRoot?: string
+  workspaceRoot?: string,
+  selectedWorkspaceGeneration?: number
 ): NativeProductScope {
   const root =
     owner.kind === 'workspace'
@@ -844,9 +846,11 @@ export function nativeProductScope(
   return {
     path:
       owner.kind === 'workspace'
-        ? workspaceRoot === undefined
-          ? workspaceDbPath(dataRoot, owner.workspaceId)
-          : workspaceFileDbPath(workspaceRoot, owner.workspaceId)
+        ? selectedWorkspaceGeneration !== undefined
+          ? workspaceGenerationPath(root, owner.workspaceId, selectedWorkspaceGeneration)
+          : workspaceRoot === undefined
+            ? workspaceDbPath(dataRoot, owner.workspaceId)
+            : workspaceFileDbPath(workspaceRoot, owner.workspaceId)
         : join(root, 'db', 'core.sqlite'),
     owner,
     contentMount: {

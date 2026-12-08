@@ -315,13 +315,6 @@ import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { registerKnowledgePackageRoutes } from './storage/knowledge-package/routes.js';
 import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './storage/nanohost-epoch-invalidation-native.js';
-import {
   readAdmittedNanoHostAttempt,
   readNanoHostTerminalPhysicalCleanup,
 } from './storage/nanohost-recovery-native.js';
@@ -898,15 +891,10 @@ export async function prepareNanoHostOwner(
       isRc2SandboxIngressSealed,
       inspectIdleHarnessClose: (native, input) =>
         inspectNanoHostIdleCloseConsumption(coreDb, input, native) !== null,
-      inspectNanoHostRuntimeTargetTransition,
       listNanoHostTransportTokenRecords,
-      prepareNanoHostRuntimeTargetTransition,
-      readClosedNanoHostEpochCoverage,
-      readNanoHostEpochInvalidation,
-      readPendingNanoHostEpochRetirement,
     },
     {
-      idleDeleteResults: true,
+      journalResults: true,
       // Activation has already rechecked its Administrator and exact candidate audiences.
       verifyImagePublication: (input) => input.kind === 'environment',
       // Only transitions after the caller's own decision: proved cleanup, an uncertain-contact

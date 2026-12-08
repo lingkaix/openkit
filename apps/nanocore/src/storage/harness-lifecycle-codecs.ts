@@ -1,9 +1,11 @@
 import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { NanoHostSealedInspectionSlotSchema } from './nanohost-recovery-codecs.js';
 
 const identity = z.string().min(1);
 const timestamp = identity;
+
 const operation = z.enum([
   'session.open',
   'session.inspect',
@@ -144,32 +146,6 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     expectedRevision: z.number().int().positive().safe(),
     requestDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     timestamp,
-    storageInspection: z
-      .strictObject({
-        storageRef: identity,
-        state: z.enum([
-          'missing',
-          'initializing',
-          'available',
-          'attached',
-          'incomplete',
-          'unknown',
-          'conflicted',
-        ]),
-        layoutDigest: identity.nullable(),
-        scopeDigest: identity.nullable(),
-        attachment: z
-          .strictObject({ generation: z.number().int().positive().safe(), sandboxId: identity })
-          .nullable(),
-        capacity: z.strictObject({
-          availableBytes: z.number().int().nonnegative().safe(),
-          totalBytes: z.number().int().nonnegative().safe(),
-        }),
-        targets: z.array(
-          z.strictObject({ target: identity, volumeRef: identity, initialized: z.boolean() })
-        ),
-      })
-      .optional(),
   }),
   z.strictObject({
     kind: z.literal('sandbox.dispose-idle-members'),
@@ -188,15 +164,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     observingGeneration: z.number().int().positive().safe(),
     retainedReleaseProof: z.literal(true).optional(),
-    noSendInspection: z
-      .strictObject({
-        harnessInstanceId: identity,
-        bindingRef: identity,
-        operationId: z.string().regex(/^[0-9a-f]{64}$/),
-        sequence: z.number().int().nonnegative().safe(),
-        commandFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
-      })
-      .optional(),
+    noSendInspection: NanoHostSealedInspectionSlotSchema.optional(),
     stop: SandboxPhysicalStopResultSchema,
     timestamp,
   }),

@@ -95,11 +95,13 @@ export function readNanoHostWorkspaceCaptureAnchors(
     incarnationId,
   });
   // Closed warm members still own their original capture proofs. A live binding is not a filter.
-  return anchors.filter(
-    (anchor) =>
-      anchor.runtimeTargetId === target &&
-      anchor.originPhysicalEpoch === epoch &&
-      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === incarnationId &&
-      (!placement || anchor.workspaceId === placement.workspaceId)
-  );
+  return anchors
+    .filter(
+      (anchor) =>
+        anchor.runtimeTargetId === target &&
+        anchor.originPhysicalEpoch === epoch &&
+        nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === incarnationId &&
+        (!placement || anchor.workspaceId === placement.workspaceId)
+    )
+    .map(({ schemaVersion: _schemaVersion, ...anchor }) => anchor);
 }

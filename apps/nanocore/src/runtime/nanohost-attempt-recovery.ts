@@ -15,6 +15,7 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
+import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { hashNanoHostFinalDecision } from '../storage/control-store-worker-protocol.js';
 import type { UndeliveredRefusalSuccessorSchema } from '../storage/core-journal-codecs.js';
 import {
@@ -94,7 +95,16 @@ import { publishWorkspaceTakeoverEvaluation } from './workspace-takeover-publica
 
 /** A2 binds the selected read handle and the original Core decision plus Native FULL writer. */
 export interface AdmittedNanoHostAttemptRecovery {
-  readonly owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'>;
+  readonly owner: Pick<AdmittedNanoHostTransportStorage['owner'], 'read'> &
+    Partial<
+      Pick<
+        NanoHostOwnerBinding,
+        | 'readRecoveryLease'
+        | 'readRecoverySessions'
+        | 'readRuntimeTargetOffMain'
+        | 'readCleanupOnly'
+      >
+    >;
   readonly claimCleanup?: BootNanoHostRecovery['claimCleanup'];
   readonly restoreClaimResult?: BootNanoHostRecovery['restoreClaimResult'];
   readonly restorePreparationResult?: BootNanoHostRecovery['restorePreparationResult'];
@@ -159,7 +169,7 @@ export interface RunNanoHostAttemptRecoveryInput extends RunSchedulerRestartReco
   /** Selects the first fixed cleanup command from the original bridge owner. */
   readonly firstClaimedCleanupOperation?: (
     identity: WorkerGovernanceBackendSessionIdentity
-  ) => 'bridge.close' | 'sandbox.delete';
+  ) => 'bridge.close' | 'sandbox.delete' | Promise<'bridge.close' | 'sandbox.delete'>;
   /** Calls the existing Core scope release with the original recovery proof. */
   readonly releaseRecoveryScopes?: (
     attemptId: string,
@@ -201,13 +211,63 @@ function retainedLease(coreDb: CoreDb, attemptId: string): NanoHostRecoveryLease
   return retained.lease;
 }
 
+type NativeRecoveryAttempt = Omit<
+  NanoHostExecutionAttemptRecord,
+  'workerInferenceTokenHash' | 'workerCapabilityTokenHash'
+>;
+type NativeRecoveryObservation = Pick<
+  ReturnType<typeof readNanoHostRecoveryLease>,
+  'session' | 'proof'
+> & {
+  readonly attempt: NativeRecoveryAttempt;
+};
+
+/** Rejoins the exact submitted attempt with its current acknowledged Native liveness. */
+async function readAdmittedLease(
+  recovery: AdmittedNanoHostAttemptRecovery,
+  lease: NanoHostRecoveryLease
+): Promise<NativeRecoveryObservation> {
+  if (!recovery.owner.readRecoveryLease)
+    return readRecovery(recovery, (sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+  const observed = await recovery.owner.readRecoveryLease(lease);
+  if (observed.state !== 'ready') throw new Error('NanoHost recovery owner is unavailable.');
+  const { session, proof, controlTokenHash } = observed.value;
+  const { version, cleanupOccurrence, cleanupUnknownAt, physicalCleanup, ...liveness } = proof;
+  return {
+    session,
+    proof,
+    attempt: { ...lease.attempt, ...liveness, workerControlTokenHash: controlTokenHash },
+  };
+}
+
+/** Lists the sessions from the selected Native worker or the explicit fixture reader. */
+async function readAdmittedSessions(recovery: AdmittedNanoHostAttemptRecovery) {
+  if (!recovery.owner.readRecoverySessions)
+    return readRecovery(recovery, (sqlite) => listWorkerBackendSessions({ sqlite }));
+  const result = await recovery.owner.readRecoverySessions();
+  if (result.state !== 'ready') throw new Error('NanoHost recovery owner is unavailable.');
+  return result.value;
+}
+
+/** Looks up only the original preparation admitted to its Native cleanup owner. */
+async function readAdmittedCleanupOnly(
+  recovery: AdmittedNanoHostAttemptRecovery,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  if (!recovery.owner.readCleanupOnly)
+    return readRecovery(recovery, (sqlite) => readNanoHostCleanupOnly(sqlite, attempt));
+  const result = await recovery.owner.readCleanupOnly(attempt);
+  if (result.state !== 'ready') throw new Error('NanoHost recovery owner is unavailable.');
+  return result.value;
+}
+
 function observeAdmittedAttempt(
   coreDb: CoreDb,
   recovery: AdmittedNanoHostAttemptRecovery,
   attemptId: string
 ) {
   const lease = retainedLease(coreDb, attemptId);
-  return readRecovery(recovery, (sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+  return readAdmittedLease(recovery, lease);
 }
 
 type RecoveryStage = NanoHostRecoveryMutation extends infer Mutation
@@ -226,7 +286,7 @@ async function commitRecoveryStage(
   cleanup?: Parameters<AdmittedNanoHostAttemptRecovery['commit']>[1]
 ): Promise<WorkerBackendSessionRecord> {
   const lease = retainedLease(coreDb, expectedSession.attemptId);
-  const current = readRecovery(recovery, (sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+  const current = await readAdmittedLease(recovery, lease);
   if (
     !isDeepStrictEqual(current.session, expectedSession) ||
     (originalProof && !isDeepStrictEqual(current.proof, originalProof))
@@ -248,7 +308,7 @@ async function commitRecoveryStage(
 async function closeAdmittedAttempt(
   coreDb: CoreDb,
   recovery: AdmittedNanoHostAttemptRecovery,
-  current: ReturnType<typeof readNanoHostRecoveryLease>,
+  current: NativeRecoveryObservation,
   cause: string,
   observedAt: string,
   outcomeRef?: string,
@@ -296,7 +356,7 @@ async function recoverUndeliveredRefusalSuccessor(
     return;
   }
   if (session.state !== 'cleaned') {
-    const target = requireRecoveryTarget(recovery, session);
+    const target = await requireRecoveryTarget(recovery, session);
     if (target.physicalEpoch === session.originPhysicalEpoch) return;
     if (session.state === 'cleanup-pending') {
       try {
@@ -356,14 +416,11 @@ export async function classifyNanoHostAttemptsAfterRestart(
           workspace.sqlite.close();
         }
       }
-      if (
-        admitted.restorePreparationResult &&
-        readRecovery(admitted, (sqlite) => readNanoHostCleanupOnly(sqlite, attempt))
-      ) {
+      if (admitted.restorePreparationResult && (await readAdmittedCleanupOnly(admitted, attempt))) {
         await admitted.restorePreparationResult(attempt, now);
         continue;
       }
-      const observation = observeAdmittedAttempt(coreDb, admitted, attempt.attemptId);
+      const observation = await observeAdmittedAttempt(coreDb, admitted, attempt.attemptId);
       const { session, proof, attempt: native } = observation;
       assertSessionMatchesAttempt(session, native);
       // Restart must preserve the bounded cancellation final without arming ordinary reconnect.
@@ -434,7 +491,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
       ) {
         await admitted.restoreClaimResult?.(retainedLease(coreDb, session.attemptId), now);
       } else if (!['physical-cleaned', 'cleaned'].includes(session.state)) {
-        requireRecoveryTarget(admitted, session);
+        await requireRecoveryTarget(admitted, session);
       }
       if (restoreFailed) failedAttemptIds.push(attempt.attemptId);
     } catch (error) {
@@ -445,9 +502,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
     }
   }
   if (recovery?.state === 'ready') {
-    for (const session of readRecovery(recovery.value, (sqlite) =>
-      listWorkerBackendSessions({ sqlite })
-    )) {
+    for (const session of await readAdmittedSessions(recovery.value)) {
       if (
         !['cleanup-pending', 'cleanup-failed'].includes(session.state) ||
         !isScopeAdmitted(coreDb.dataRoot, 'workspace', session.workspaceId)
@@ -460,7 +515,7 @@ export async function classifyNanoHostAttemptsAfterRestart(
           await recovery.value.restorePreparationResult?.(attempt, now);
           continue;
         }
-        const original = observeAdmittedAttempt(coreDb, recovery.value, session.attemptId);
+        const original = await observeAdmittedAttempt(coreDb, recovery.value, session.attemptId);
         if (
           original.proof.cleanupOccurrence &&
           !original.proof.physicalCleanup &&
@@ -509,7 +564,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
         continue;
       }
       if (await cleanupOriginalPreparation(coreDb, input, recovery, attempt, now)) continue;
-      const observation = observeAdmittedAttempt(coreDb, recovery, attempt.attemptId);
+      const observation = await observeAdmittedAttempt(coreDb, recovery, attempt.attemptId);
       let { session } = observation;
       const native = observation.attempt;
       assertSessionMatchesAttempt(session, native);
@@ -555,7 +610,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           recovery.settleClaimAbsence &&
           ['cleanup-pending', 'cleanup-failed'].includes(session.state)
         ) {
-          const target = requireRecoveryTarget(recovery, session);
+          const target = await requireRecoveryTarget(recovery, session);
           const settled = await recovery.settleClaimAbsence({
             lease,
             session,
@@ -643,9 +698,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
         finalDecision.state === 'absent' &&
         !observation.proof.physicalCleanup
       ) {
-        const target = readRecovery(recovery, (sqlite) =>
-          getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
-        );
+        const target = await readRecoveryTarget(recovery, session.runtimeTargetId);
         if (
           target?.ready &&
           target.predecessorFenced &&
@@ -709,7 +762,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
             continue;
           // Empty tables and a Turn-local cleanup marker cannot authorize deleting surviving Workspace output.
           // Require a different fresh Epoch before asking the existing cleanup owner to prove physical absence; that owner rechecks the exact proof.
-          const target = requireRecoveryTarget(recovery, session);
+          const target = await requireRecoveryTarget(recovery, session);
           if (
             !target ||
             target.deploymentId !== session.deploymentId ||
@@ -835,7 +888,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           ? await closeAdmittedAttempt(
               coreDb,
               recovery,
-              observeAdmittedAttempt(coreDb, recovery, native.attemptId),
+              await observeAdmittedAttempt(coreDb, recovery, native.attemptId),
               `turn-${terminal.status}`,
               now(),
               `turn:${terminal.id}:${terminal.status}`
@@ -880,7 +933,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
   }
   const untouchedPreparations = new Set<string>();
   // Closed attempts can retain idle native bindings. No incoming Turn or synthetic attempt owns their retirement.
-  for (const session of readRecovery(recovery, (sqlite) => listWorkerBackendSessions({ sqlite }))) {
+  for (const session of await readAdmittedSessions(recovery)) {
     if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', session.workspaceId)) continue;
     try {
       const owner = requireSchedulerExecutionAttempt(coreDb, session.attemptId);
@@ -917,7 +970,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           untouchedPreparations.add(owner.attemptId);
         continue;
       }
-      const original = observeAdmittedAttempt(coreDb, recovery, session.attemptId);
+      const original = await observeAdmittedAttempt(coreDb, recovery, session.attemptId);
       if (!isDeepStrictEqual(original.session, session))
         throw new Error('Orphan recovery backend changed.');
       // Exact journal ownership excludes orphan cleanup even outside the current candidate page.
@@ -926,7 +979,7 @@ export async function runNanoHostAttemptRecoveryMaintenance(
           lease: retainedLease(coreDb, session.attemptId),
           session,
           proof: original.proof,
-          target: requireRecoveryTarget(recovery, session),
+          target: await requireRecoveryTarget(recovery, session),
           identity: toRestartBackendIdentity(session),
           now,
         });
@@ -1036,7 +1089,7 @@ async function cleanupOriginalPreparation(
 ): Promise<boolean | 'untouched-resident'> {
   const cleanup = input.cleanupPreparation;
   if (!cleanup) return false;
-  const original = readRecovery(recovery, (sqlite) => readNanoHostCleanupOnly(sqlite, attempt));
+  const original = await readAdmittedCleanupOnly(recovery, attempt);
   if (!original) return false;
   const authorize = () => !input.isTurnExecutionActive?.(attempt.turnId);
   if (!authorize()) return true;
@@ -1175,13 +1228,25 @@ function logNativeRecoveryFailure(
 }
 
 /** Reads the current physical authority from the same admitted Native owner. */
-function requireRecoveryTarget(
+async function readRecoveryTarget(
+  recovery: AdmittedNanoHostAttemptRecovery,
+  runtimeTargetId: string
+) {
+  if (!recovery.owner.readRuntimeTargetOffMain)
+    return readRecovery(recovery, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId)
+    );
+  const read = await recovery.owner.readRuntimeTargetOffMain(runtimeTargetId);
+  if (read.state !== 'ready') throw new Error('NanoHost recovery owner is unavailable.');
+  return read.value;
+}
+
+/** Requires the current target to own the same deployment and a qualified physical Epoch. */
+async function requireRecoveryTarget(
   recovery: AdmittedNanoHostAttemptRecovery,
   session: WorkerBackendSessionRecord
-): NanoHostRuntimeTargetRecord {
-  const target = readRecovery(recovery, (sqlite) =>
-    getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
-  );
+): Promise<NanoHostRuntimeTargetRecord> {
+  const target = await readRecoveryTarget(recovery, session.runtimeTargetId);
   if (
     !target ||
     target.deploymentId !== session.deploymentId ||
@@ -1196,7 +1261,7 @@ function requireRecoveryTarget(
 
 /** The first final keeps precedence while its exact original cancellation window is open. */
 function hasOriginalCancellationWindow(
-  attempt: NanoHostExecutionAttemptRecord,
+  attempt: NativeRecoveryAttempt,
   session: WorkerBackendSessionRecord,
   timestamp: string
 ): boolean {
@@ -1221,7 +1286,7 @@ async function cleanupPhysicalSession(
   },
   selectFirstOperation?: RunNanoHostAttemptRecoveryInput['firstClaimedCleanupOperation']
 ): Promise<WorkerBackendSessionRecord | null> {
-  const target = requireRecoveryTarget(recovery, originalSession);
+  const target = await requireRecoveryTarget(recovery, originalSession);
   if (expectedTarget && !isDeepStrictEqual(target, expectedTarget))
     throw new Error('NanoHost recovery RuntimeTarget changed.');
   if (['physical-cleaned', 'cleaned'].includes(originalSession.state)) {
@@ -1305,7 +1370,7 @@ async function cleanupPhysicalSession(
         ? await recovery.settleClaimAbsence?.(claim)
         : await recovery.claimCleanup({
             ...claim,
-            firstOperation: selectFirstOperation(identity),
+            firstOperation: await selectFirstOperation(identity),
             finalDecision: authority?.finalDecision ?? null,
             authorize,
           });
@@ -1321,8 +1386,8 @@ async function cleanupPhysicalSession(
       );
     return settled.value === 'delegated-final' ? null : settled.value.session;
   }
-  const handoff = (session: WorkerBackendSessionRecord) => {
-    if (!isDeepStrictEqual(requireRecoveryTarget(recovery, session), target))
+  const handoff = async (session: WorkerBackendSessionRecord) => {
+    if (!isDeepStrictEqual(await requireRecoveryTarget(recovery, session), target))
       throw new Error('NanoHost recovery RuntimeTarget changed before physical cleanup.');
     return recovery.cleanup(
       toRestartBackendIdentity(session),
@@ -1954,7 +2019,9 @@ async function settleTerminalFailedStart(
       throw new Error('Failed-start preparation has no exact committed release.');
     const preparationRelease = proofSource === 'preparation-release';
     const observation =
-      proofSource === 'submitted' ? observeAdmittedAttempt(coreDb, recovery, attemptId) : null;
+      proofSource === 'submitted'
+        ? await observeAdmittedAttempt(coreDb, recovery, attemptId)
+        : null;
     const bindings = readRecovery(recovery, (sqlite) =>
       sqlite
         .prepare(
@@ -2144,7 +2211,7 @@ function withoutItemDisplayFields(turn: ReturnType<FsStore['getTurnById']>) {
 
 /** Correlates the initial image effect, which precedes Sandbox and Workspace materialization. */
 function isInitialImagePreparation(
-  attempt: NanoHostExecutionAttemptRecord,
+  attempt: NativeRecoveryAttempt,
   session: WorkerBackendSessionRecord,
   pkg: AgentEnvironmentPackage
 ): boolean {

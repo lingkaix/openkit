@@ -273,7 +273,7 @@
     },
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.postChecked": {
       "raw": 1,
-      "hash": "1a08e60c80a22619dbd0c72402fda4ed0c036c840823cb21331394a26c7500c0"
+      "hash": "a029432e7daf2021bc911b0f6a4ed6799f21ac04a76a3c634cec0b7324239edb"
     },
     "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.postPolicyFrame": {
       "raw": 1,
@@ -299,7 +299,7 @@
     "apps/nanocore/src/storage/control-store-worker.ts#flush": {
       "raw": 3,
       "opaque": 4,
-      "hash": "23d4e75b741be1bdfdcde9453a8dd1fdfff30e0c6ea75286c42d2ed2c71334c3"
+      "hash": "dcbd4fa031a503aa82b628251e1c8f990d53519bad0970a361194c5004d92812"
     },
     "apps/nanocore/src/storage/core-journal-native.ts#hasSurvivingNanoHostFinalEvidence": {
       "opaque": 1,
@@ -537,8 +537,8 @@
     "apps/nanocore/src/storage/control-store-products.ts#import:tables": "40af157d5d69978a37be08d5c2ef3f6bfd9aaf33f4bdf863f82a137c928a31ee",
     "apps/nanocore/src/storage/control-store-recovery.ts#prepareControlRecoverySafety": "1674dc58407e11a285a65f8f4e064df43038c295f122b24da8ba899f6ae65889",
     "apps/nanocore/src/storage/control-store-recovery.ts#readControlRecoverySafety": "a277b4b98ce7f8f68dfdd598cfa7d996144640f6092b054e798aa3b51a3766a2",
-    "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.request": "9f648dc88cc6942ae2d91d026fb956dddb5e6969e0bbe565580280281fa38600",
-    "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.startWorker": "bbd62ff3e574f2ec3796e5e29ca32e30e0995cc71b4a23815123a650711d76a1",
+    "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.request": "27a1008981fbbcd5247f776542567f7ba83217646f865eb5f1a8e091e3483324",
+    "apps/nanocore/src/storage/control-store-worker-client.ts#ControlStoreWorkerClient.startWorker": "499de9cbb9928a43f18316a623280b7c2a5a71a1dd1d99b2fbd2669684435d49",
     "apps/nanocore/src/storage/control-store-worker-client.ts#import:ControlPhysicalForecastDecisionSchema": "a2c099176104c38c2a4e5204465ad84d27426343cf70610b0db4a527f1211d0c",
     "apps/nanocore/src/storage/control-store-worker-client.ts#import:ControlPolicyBridgeMessageSchema": "c240c83168a7925658cb5a62b66083afb8d4759b34c67020edd31dfc3a52dabb",
     "apps/nanocore/src/storage/control-store-worker-client.ts#import:isControlWorkerRequest": "e0c94e10c90660f6485e7ec276bb906118a0361c268e45ab5210e0d53b689c40",
@@ -548,13 +548,13 @@
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyFrame": "a35bcd27a6e706efa0cf9b2c324cea0cd5350626d683f1cf5eae5a8a228ca96f",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyReturn": "3a7dfbd09c4005de6fb8dd1767971ce391a6059669af56d6850f8d713b8e63ed",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#const:policyWorkspaceFrame": "ed854252ddc442f39562a1c3f72ab42c095187b796a2a3e34dd45dedf538f49d",
-    "apps/nanocore/src/storage/control-store-worker-protocol.ts#isControlWorkerRequest": "73823a6d5ede72b6e5e93f237b9420e16fced457e6d85859d387d4d26f14af2a",
+    "apps/nanocore/src/storage/control-store-worker-protocol.ts#isControlWorkerRequest": "804f1e9545dd63cf6c8a9387ff1ef1841ab9f57aaedab009c9a70e25aad3fd69",
     "apps/nanocore/src/storage/control-store-worker-protocol.ts#isSqlStatement": "3e4f000a882ff4e6939b858fd312d01d393b375bf8b25be6f9bfbf5899703c8d",
     "apps/nanocore/src/storage/control-store-worker.ts#const:port": "89a787ec7b6c907e5bef3e3913a1dbeed95997b252c97651a0c89365607969fa",
     "apps/nanocore/src/storage/control-store-worker.ts#import:isControlWorkerRequest": "e0c94e10c90660f6485e7ec276bb906118a0361c268e45ab5210e0d53b689c40",
     "apps/nanocore/src/storage/control-store-worker.ts#import:prepareAuditEventStatement": "c0c03faa5188041673bdc4a22ab988e18f9f7f1ab6c912c06013646c6837903b",
     "apps/nanocore/src/storage/control-store-worker.ts#import:prepareNativeSchemaApplication": "4c311431e2de57f0dd3afb7dde2800defd690dc9924ede321574ba5d03f77e63",
-    "apps/nanocore/src/storage/control-store-worker.ts#receive": "981322a1655f8745925189174b0bc0775b64e60c697b6796132bd41713d3d543",
+    "apps/nanocore/src/storage/control-store-worker.ts#receive": "4f46b8b8a18bee1a28539cedd83bc564882f27080143efe2bad84bcc5a580c69",
     "apps/nanocore/src/storage/migrate.ts#import:prepareAuditEventStatement": "c0c03faa5188041673bdc4a22ab988e18f9f7f1ab6c912c06013646c6837903b",
     "apps/nanocore/src/storage/recurring-portable-history.ts#readRecurringPortableCoreCut": "edb4c66f2512de1dd8410a837efd952f214c9c24dd4adaf39fbb396c712116cd",
     "apps/nanocore/src/storage/recurring-records.ts#const:deleteWorkspaceRecurringOccurrencesSql": "db2384a6f9938e1af403d618858b6c46dcf91498578336a5293127414d0083c6",

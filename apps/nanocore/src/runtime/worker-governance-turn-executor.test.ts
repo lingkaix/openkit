@@ -671,7 +671,9 @@ function modeledPreparationCleanup(
           (sqlite) => readNanoHostCleanupOnly(sqlite, attempt)?.proof?.occurrence?.deleteRequestId
         );
         if (!requestId) throw new Error('Preparation cleanup needs its admitted delete.');
-        carriage.admit({ kind: 'sandbox.delete', requestId });
+        await carriage.withAdmission!(() =>
+          carriage.admit({ kind: 'sandbox.delete', requestId })
+        );
         await backend.cleanupSession();
         return { kind: 'deleted', requestId };
       },

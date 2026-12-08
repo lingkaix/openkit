@@ -61,11 +61,91 @@ export const ControlCoreIdleDeleteScopeSchema = z.strictObject({
   openingRequestId: z.number().int().nonnegative().safe(),
   requestId: z.string().regex(/^[0-9a-f]{64}$/),
 });
-export const ControlCoreIdleDeleteInputSchema = z.discriminatedUnion('kind', [
+/** Original storage and Host selection recorded before the read-only system request. */
+export const RetirementInspectionIntentSchema = z.object({
+  requestId: z.string().regex(/^[0-9a-f]{64}$/),
+  target: imageTarget.extend({ receiptStoreId: text }),
+  storageRef: text,
+  workspaceId: text,
+  attachmentGeneration: z.number().int().positive().safe(),
+  revision: z.number().int().positive().safe(),
+  scopeDigest: text,
+  layoutDigest: text,
+  targets: z.array(z.object({ target: text, volumeRef: text })),
+  retirementDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+});
+export type RetirementInspectionIntent = z.output<typeof RetirementInspectionIntentSchema>;
+
+/** Normalized byte verdict carried only by the authenticated NanoHost result channel. */
+export const RetirementInspectionReceiptSchema = z.object({
+  observer: RetirementInspectionIntentSchema.shape.target,
+  requestId: RetirementInspectionIntentSchema.shape.requestId,
+  result: z.union([
+    z.strictObject({ failureCode: z.literal('effect_failed') }),
+    z.object({
+      storageRef: text,
+      state: z.enum([
+        'missing',
+        'initializing',
+        'available',
+        'attached',
+        'incomplete',
+        'unknown',
+        'conflicted',
+      ]),
+      layoutDigest: text.nullable(),
+      scopeDigest: text.nullable(),
+      attachment: z
+        .object({ generation: z.number().int().positive().safe(), sandboxId: text })
+        .nullable(),
+      capacity: z
+        .object({
+          availableBytes: z.number().int().nonnegative().safe(),
+          totalBytes: z.number().int().nonnegative().safe(),
+        })
+        .refine(({ availableBytes, totalBytes }) => availableBytes <= totalBytes),
+      targets: z.array(z.object({ target: text, volumeRef: text, initialized: z.boolean() })),
+    }),
+  ]),
+});
+
+/** First-use byte evidence can enter the journal only through the private result channel. */
+export const ControlCoreRetirementInspectionResultSchema = z.strictObject({
+  kind: z.literal('retirement-inspection-result'),
+  openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
+  workspaceId: text,
+  resultOnly: z.boolean(),
+  receipt: RetirementInspectionReceiptSchema,
+});
+export type ControlCoreRetirementInspectionResult = z.output<
+  typeof ControlCoreRetirementInspectionResultSchema
+>;
+const ControlCoreRetirementInspectionScopeSchema = ControlCoreIdleDeleteScopeSchema.extend({
+  kind: z.literal('retirement-inspection-scope'),
+});
+
+/** A private writer request bound to the original Workspace lease and Core opening. */
+const ControlCoreRetirementInspectionIntentSchema = z.strictObject({
+  kind: z.literal('retirement-inspection-intent'),
+  openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
+  workspaceId: WorkspaceIdSchema,
+  attemptId: ExecutionAttemptIdSchema,
+  expectedRevision: z.number().int().positive().safe(),
+  timestamp: z.iso.datetime(),
+});
+export type ControlCoreRetirementInspectionIntent = z.output<
+  typeof ControlCoreRetirementInspectionIntentSchema
+>;
+
+/** These requests are admitted only on the opening-bound transport result port. */
+export const ControlCoreNanoHostResultInputSchema = z.discriminatedUnion('kind', [
   ControlCoreIdleDeleteScopeSchema,
   ControlCoreIdleDeleteResultSchema,
+  ControlCoreRetirementInspectionScopeSchema,
+  ControlCoreRetirementInspectionIntentSchema,
+  ControlCoreRetirementInspectionResultSchema,
 ]);
-export type ControlCoreIdleDeleteInput = z.output<typeof ControlCoreIdleDeleteInputSchema>;
+export type ControlCoreNanoHostResultInput = z.output<typeof ControlCoreNanoHostResultInputSchema>;
 
 /** The original normalized Harness result and its exact idle consumer. */
 export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({
@@ -153,6 +233,40 @@ export const ControlCoreNanoHostAcceptedFinalResultSchema = z.union([
 export type ControlCoreNanoHostAcceptedFinalResult = z.infer<
   typeof ControlCoreNanoHostAcceptedFinalResultSchema
 >;
+
+/** Retained accepted final returned when it wins before cleanup enters the queue. */
+export const NanoHostCleanupFinalCommitmentSchema = z.strictObject({
+  state: z.literal('settled'),
+  grant: KernelExecutionGrantSchema.options[1],
+  lineage: ControlWorkerFinalStatusInputSchema.shape.lineage,
+  sandboxBindingRef: text,
+  sequence: ControlWorkerFinalStatusPayloadSchema.shape.sequence,
+  terminalData: ControlWorkerFinalStatusPayloadSchema.shape.terminalData,
+  fingerprint: finalFingerprint,
+  finalFingerprint,
+  eventFingerprint: finalFingerprint,
+  ...finalClocks,
+  session: z.strictObject({
+    runtimeTargetId: text,
+    deploymentId: text,
+    originPhysicalEpoch: text,
+    backendSessionId: text,
+  }),
+  receipt: ControlCoreNanoHostAcceptedFinalResultSchema.options[0].shape.receipt,
+});
+
+/** Reports only the original accepted final or the reason its proof cannot be joined. */
+export const NanoHostPredecessorFinalReadbackSchema = z.discriminatedUnion('state', [
+  NanoHostCleanupFinalCommitmentSchema,
+  NanoHostCleanupFinalCommitmentSchema.extend({
+    state: z.literal('native-only'),
+    receipt: z.null(),
+  }),
+  z.strictObject({
+    state: z.literal('held'),
+    reason: z.enum(['missing', 'duplicate', 'conflict', 'unknown']),
+  }),
+]);
 
 /** Exact original claim and the Native placement of the proposed materialization. */
 export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObject({
@@ -352,7 +466,19 @@ export const SandboxReleaseRefusalAttachmentSchema = z.strictObject({
   revision: z.number().int().safe().positive(),
 });
 
+/** Exact registered file selected by an attempt's Core authority for a query-only peer. */
+export const ControlAttemptWorkspaceFileSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  workspaceIdentity: z.string().regex(/^\d+:\d+$/),
+  generation: z.number().int().safe().positive(),
+});
+
 export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('read-original-stop-workspace'),
+    workspaceId: WorkspaceIdSchema,
+    attemptId: ExecutionAttemptIdSchema,
+  }),
   z
     .object({
       kind: z.literal('containment-inspect'),

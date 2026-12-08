@@ -8,6 +8,20 @@ import type {
 } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
+/** Derives one fixed NanoHost effect request from its original environment command. */
+export function workerEnvironmentEffectRequestId(
+  commandRequestId: string,
+  operation: NanoHostEffectOperation
+): string {
+  if (
+    typeof commandRequestId !== 'string' ||
+    commandRequestId.length < 1 ||
+    commandRequestId.length > 4096
+  )
+    throw new Error('NanoHost command request is invalid.');
+  return createHash('sha256').update(`${operation}\0${commandRequestId}`, 'utf8').digest('hex');
+}
+
 /**
  * Re-derives the complete fixed-effect identity shared by dispatch and retained-delivery correlation.
  *

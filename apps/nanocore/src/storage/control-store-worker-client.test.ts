@@ -144,13 +144,6 @@ import {
   type NanoHostRuntimeTargetEpochKernel,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
-import {
-  inspectNanoHostRuntimeTargetTransition,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  readPendingNanoHostEpochRetirement,
-} from './nanohost-epoch-invalidation-native.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
 import type { ControlRuntimeTargetInput } from './runtime-target-codecs.js';
@@ -1319,11 +1312,6 @@ const nanoHostReaders = {
   hasQueuedNanoHostHarnessOperation,
   isEnrollmentAdministrator: isCurrentDeploymentAdministrator,
   listNanoHostTransportTokenRecords,
-  prepareNanoHostRuntimeTargetTransition,
-  readClosedNanoHostEpochCoverage,
-  readNanoHostEpochInvalidation,
-  inspectNanoHostRuntimeTargetTransition,
-  readPendingNanoHostEpochRetirement,
 };
 
 /** Uses the shipped journals and intercepts only the NanoHost file's real FULL commit. */

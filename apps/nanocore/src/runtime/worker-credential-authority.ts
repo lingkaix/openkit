@@ -16,11 +16,13 @@ import type { CoreDb } from '../storage/db.js';
 import type { VaultBindingRequester } from '../storage/vault-native-codecs.js';
 import {
   getVaultGrant,
+  getVaultInjectionPlan,
   getVaultReference,
   type VaultGrantRecord,
   type VaultReferenceRecord,
 } from '../storage/vault-native-codecs.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import type { WorkerProviderCredentialBinding } from './provider-credential-binding.js';
 /** The original current predicate reads only consumer identity, never unrelated package bytes. */
 export type WorkerCredentialConsumer = Pick<AgentEnvironmentPackage, 'scope' | 'snapshotId'> & {
   readonly agent: Pick<AgentEnvironmentPackage['agent'], 'agentId'>;
@@ -247,6 +249,55 @@ export function assertCurrentWorkerCredentialAuthority(
     }
     if (originalDeclaration) return { grant, reference };
   }
+}
+
+/** Checks the durable provider authority and exact material version for the selected original plan. */
+export function assertCurrentWorkerProviderCredentialBinding(
+  coreDb: CoreDb,
+  environmentPackage: AgentEnvironmentPackage,
+  binding: Pick<
+    WorkerProviderCredentialBinding,
+    | 'declarationId'
+    | 'grantId'
+    | 'planId'
+    | 'vaultReferenceId'
+    | 'materialVersion'
+    | 'credentialKey'
+  >,
+  now: () => string = () => new Date().toISOString()
+) {
+  const declaration = environmentPackage.credentials.declarations.find(
+    (value) => value.id === binding.declarationId
+  );
+  if (!declaration || declaration.visibility !== 'sandbox-provider')
+    throw new Error('Provider declaration is unavailable.');
+  const current = assertCurrentWorkerCredentialAuthority(
+    coreDb,
+    environmentPackage,
+    now,
+    declaration
+  );
+  const plan = getVaultInjectionPlan(coreDb, binding.planId);
+  if (
+    current.reference.referenceId !== binding.vaultReferenceId ||
+    current.reference.currentVersion !== binding.materialVersion ||
+    !plan ||
+    plan.status !== 'active' ||
+    plan.grantId !== binding.grantId ||
+    plan.packageSnapshotId !== environmentPackage.snapshotId ||
+    plan.injectionVisibility !== 'backend-provider' ||
+    plan.targetEnvVarName !== binding.credentialKey ||
+    !currentWorkerLineageWorkspaceAuthority(
+      coreDb,
+      { ...environmentPackage.scope, packageSnapshotId: environmentPackage.snapshotId },
+      'network.egress',
+      true
+    )
+  )
+    throw new Error(
+      'Provider supply has no current exact grant, generation and network authority.'
+    );
+  return current;
 }
 
 /**

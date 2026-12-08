@@ -46,17 +46,20 @@ export type NanoHostEpochKernelInput =
 const hold = z.strictObject({ state: z.enum(['conflict', 'unknown']) });
 const settled = z.strictObject({ state: z.literal('settled'), receipt });
 
+/** Acknowledges an exact staged placement using its original applied receipt. */
+export const NanoHostCoveredReadinessCloseSchema = z.strictObject({
+  kind: z.literal('covered-close'),
+  placement: NanoHostEpochPlacementSchema.strict(),
+  receipt: receipt.options[0],
+});
+
 export const NanoHostEpochKernelReplySchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('reserve'),
     value: z.union([
       hold,
       z.strictObject({ state: z.literal('settled'), receipt: intent }),
-      z.strictObject({
-        kind: z.literal('covered-close'),
-        placement: NanoHostEpochPlacementSchema.strict(),
-        receipt: receipt.options[0],
-      }),
+      NanoHostCoveredReadinessCloseSchema,
     ]),
   }),
   z.strictObject({ kind: z.literal('fence'), value: hold.or(settled) }),

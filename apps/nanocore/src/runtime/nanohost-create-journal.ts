@@ -1,17 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  canonicalJsonText,
-  isEntityId,
-  SandboxParticipantFrozenCensusKeySchema,
-  SandboxPhysicalStopResultSchema,
-} from '@openkit/protocol';
-import { z } from 'zod';
+import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { NanoHostRetirementProofSchema } from '../storage/nanohost-recovery-codecs.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import {
+  originalWorkspaceStopPrefix,
   readExecutionJournalInvocation,
   readRetainedExecutionJournalIntent,
+  sealedWorkspaceInspectionPrefix,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent, ExecutionStepRef } from './execution-step-journal.js';
@@ -285,59 +282,6 @@ export function readCreateSettlementDecision(
 }
 
 export const nanoHostRetirementProofOperation = 'worker.inspect-original-stop';
-const text = z.string().min(1);
-const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const committedStop = SandboxPhysicalStopResultSchema.refine(
-  (
-    value
-  ): value is Extract<z.output<typeof SandboxPhysicalStopResultSchema>, { state: 'deleted' }> =>
-    value.state === 'deleted' &&
-    value.writerObservation !== undefined &&
-    (value.proofKind === 'exact'
-      ? value.originPhysicalEpoch === value.observingPhysicalEpoch
-      : value.originPhysicalEpoch !== value.observingPhysicalEpoch)
-);
-const claimRef = z.strictObject({
-  participantId: text,
-  originalLaunchRef: text,
-  sandboxIncarnation: text,
-  dbGeneration: z.number().int().positive().safe(),
-});
-/** Roster pinned by the Native owner, independent from the original physical Stop. */
-const RetirementMembershipSchema = SandboxParticipantFrozenCensusKeySchema.pick({
-  membershipRevision: true,
-  originalMemberSet: true,
-});
-
-/** Retains the original creator and Stop, plus the frozen roster for new covers. */
-export const NanoHostRetirementProofSchema = z
-  .strictObject({
-    attemptId: text,
-    createRequestId: text,
-    placementDigest: digest,
-    fenceRef: digest,
-    claim: claimRef,
-    membership: RetirementMembershipSchema.optional(),
-    stop: committedStop,
-    observer: z.strictObject({
-      targetId: text,
-      identityId: text,
-      deploymentId: text,
-      connectionGeneration: z.number().int().positive().safe(),
-    }),
-  })
-  .refine(
-    ({ claim, membership }) =>
-      membership === undefined ||
-      (membership.originalMemberSet.includes(claim.participantId) &&
-        membership.originalMemberSet.length === membership.membershipRevision &&
-        membership.originalMemberSet.every(
-          (id, index, members) => index === 0 || members[index - 1]! < id
-        )),
-    'Frozen membership must name the original creator and every contributor in canonical order.'
-  );
-export type NanoHostRetirementProof = z.output<typeof NanoHostRetirementProofSchema>;
-
 export function readOriginalNanoHostReleaseSubject(
   workspace: WorkspaceDb,
   attempt: SchedulerExecutionAttemptRecord
@@ -370,7 +314,10 @@ export function readOriginalNanoHostReleaseSubject(
 }
 
 export function nanoHostRetirementProofRef(release: ExecutionStepRef): ExecutionStepRef {
-  return { execution: release.execution, stepId: `s5-stop:${commandInputHash(release).slice(7)}` };
+  return {
+    execution: release.execution,
+    stepId: `${originalWorkspaceStopPrefix}${commandInputHash(release).slice(7)}`,
+  };
 }
 
 /** Reads one local proof under the original owner-scoped release; this is never a command intent. */
@@ -468,7 +415,7 @@ export function readOriginalNanoHostInspectionNoSend(
     .pluck()
     .get(execution.executionId, wait.ref.stepId);
   if (childCount !== 1) return null;
-  const noSendRef = `worker.no-send/v1:${canonicalJsonText({
+  const noSendRef = `${sealedWorkspaceInspectionPrefix}${canonicalJsonText({
     retirementRef: retained.retirementRef,
     fenceRef: retained.proof.fenceRef,
     slot,

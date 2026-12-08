@@ -221,10 +221,13 @@ export async function commitClosingSchedulerAttemptFence(
   correlation: ExecutionBackendCorrelation,
   fenceRef: string
 ) {
-  await publishAttempt(db, { kind: 'observe-closing-fence', correlation, fenceRef });
-  const committed = records.requireSchedulerExecutionAttempt(db, correlation.attemptId);
+  const committed = await publishAttempt(db, {
+    kind: 'observe-closing-fence',
+    correlation,
+    fenceRef,
+  });
   if (
-    committed.phase !== 'closing' ||
+    committed?.phase !== 'closing' ||
     committed.fenceRef !== fenceRef ||
     !isDeepStrictEqual(records.schedulerExecutionCorrelation(committed), correlation)
   )

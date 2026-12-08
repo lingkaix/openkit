@@ -538,6 +538,24 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
     turnId: z.string().min(1),
     fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   }),
+  z.strictObject({
+    kind: z.literal('retain-original-stop'),
+    attemptId: z.string().min(1),
+    turnId: z.string().min(1),
+    proofJson: z.string().min(1),
+  }),
+  z.strictObject({
+    kind: z.literal('settle-sealed-inspection'),
+    attemptId: z.string().min(1),
+    turnId: z.string().min(1),
+    stage: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('child') }),
+      z.strictObject({
+        kind: z.literal('wait'),
+        slotDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      }),
+    ]),
+  }),
   z.object({ kind: z.literal('intent'), inputJson: z.string().min(1) }).strict(),
   z
     .object({
@@ -673,19 +691,37 @@ export function hasCancelledNanoHostPreparation(
   );
 }
 
+/** Identifies the local Stop proof linked to one original Workspace release. */
+export const originalWorkspaceStopPrefix = 's5-stop:';
+/** Prefix of the exact local no-carriage proof attached to a sealed inspection. */
+export const sealedWorkspaceInspectionPrefix = 'worker.no-send/v1:';
+const verifiedWorkspaceStop = Symbol('verified-workspace-stop');
+
+/** Applies original Stop or sealed-command evidence after the Workspace worker verifies its peers. */
+export function applyOriginalWorkspaceStop(
+  db: WorkspaceDb,
+  value: Extract<ControlExecutionJournalInput, { kind: 'intent' | 'settle' }>,
+  verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, agentSessionId: string) => void
+): string {
+  return applyControlExecutionJournal(db, value, verifyIntent, undefined, verifiedWorkspaceStop);
+}
+
 /** Applies one existing Workspace journal mutation on the admitted writer, with exact Turn lineage. */
 export function applyControlExecutionJournal(
   db: WorkspaceDb,
   value: ControlExecutionJournalInput,
   verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, agentSessionId: string) => void,
-  verifiedUntouchedPreparation?: true
+  verifiedUntouchedPreparation?: true,
+  authority?: typeof verifiedWorkspaceStop
 ): string {
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
   if (
     command.kind === 'cancel-untouched-preparation' ||
-    command.kind === 'resolve-covered-collection-loss'
+    command.kind === 'resolve-covered-collection-loss' ||
+    command.kind === 'retain-original-stop' ||
+    command.kind === 'settle-sealed-inspection'
   )
     throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
@@ -693,9 +729,17 @@ export function applyControlExecutionJournal(
       ? decodeExecutionJournalIntent(command.inputJson)
       : decodeExecutionJournalSettlement(command.inputJson);
   const ref = 'execution' in input ? input.execution.ref : input.ref.execution;
+  const stepId = 'stepId' in input ? input.stepId : input.ref.stepId;
   if (
-    ('stepId' in input ? input.stepId : input.ref.stepId).startsWith(`${workerCollectionLossKind}:`)
+    authority === verifiedWorkspaceStop &&
+    !stepId.startsWith(originalWorkspaceStopPrefix) &&
+    !(
+      'outputRefs' in input &&
+      input.outputRefs?.some((value) => value.startsWith(sealedWorkspaceInspectionPrefix))
+    )
   )
+    throw new Error('The protected Workspace entry requires its original Stop step.');
+  if (stepId.startsWith(`${workerCollectionLossKind}:`))
     throw new Error('Collection loss belongs to the guarded native journal owner.');
   const workId = 'execution' in input ? input.execution.workId : readRoot(db, ref).workId;
   if (ref.owner.kind !== 'workspace' || ref.owner.workspaceId !== db.workspaceId)
@@ -718,7 +762,9 @@ export function applyControlExecutionJournal(
   if (command.kind === 'intent') {
     const intent = input as ExecutionJournalIntent;
     verifyIntent(db, intent, record.agentSessionId);
-    return encodeExecutionJournalValue(writeExecutionJournalIntent(db, intent));
+    return encodeExecutionJournalValue(
+      writeExecutionJournalIntent(db, intent, undefined, authority)
+    );
   }
   const settlement = input as ExecutionJournalSettlement;
   if (settlement.outputRefs?.some((value) => value.startsWith(`${workerCollectionLossKind}:`)))
@@ -746,7 +792,8 @@ export function applyControlExecutionJournal(
           settlement.observedChild,
           record.agentSessionId
         )
-      : settlement
+      : settlement,
+    authority
   );
   if (command.consumeIntentJson) {
     const consume = decodeExecutionJournalIntent(command.consumeIntentJson);
@@ -1013,7 +1060,11 @@ function storedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef) {
     throw new Error('Core idle cleanup step has no admitted producer.');
   if (
     root.definitionVersion === CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION &&
-    !['admit', 'inspect-cleanup'].includes(control.kind)
+    !['admit', 'inspect-cleanup'].includes(control.kind) &&
+    !(
+      control.kind === 'consume-receipt' &&
+      root.ref.executionId.startsWith(retirementInspectionPrefix)
+    )
   )
     throw new Error('Core recovery step has no admitted producer.');
   if (
@@ -1379,6 +1430,37 @@ export function readNanoHostCreateReservationState(
 
 const verifiedKernelStep = Symbol('verified-kernel-step');
 const verifiedIdleDelete = Symbol('verified-idle-delete');
+const verifiedRetirementInspection = Symbol('verified-retirement-inspection');
+const retirementInspectionPrefix = 'storage-inspect:';
+
+/** Addresses the original inspection on the existing Core recovery journal. */
+export function retirementInspectionRef(requestId: string): ExecutionStepRef {
+  return {
+    execution: {
+      owner: { kind: 'server' },
+      executionId: `${retirementInspectionPrefix}${requestId}`,
+    },
+    stepId: `effect:${requestId}`,
+  };
+}
+
+/** Writes the original admitted inspection or its authenticated linked consumption. */
+export function writeRetirementInspectionStep(db: CoreDb, intent: ExecutionJournalIntent) {
+  const ref = intent.carriage.requestId && retirementInspectionRef(intent.carriage.requestId);
+  if (
+    !ref ||
+    intent.execution.definitionVersion !== CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION ||
+    intent.carriage.operation !== 'storage.inspect' ||
+    !isDeepStrictEqual(ref.execution, intent.execution.ref) ||
+    (intent.control.kind === 'consume-receipt'
+      ? intent.stepId !== `${ref.stepId}:consume` || !isDeepStrictEqual(intent.inspectedStep, ref)
+      : intent.control.kind !== 'inspect-cleanup' ||
+        intent.stepId !== ref.stepId ||
+        intent.inspectedStep !== null)
+  )
+    throw new Error('Retirement inspection requires its original request identity.');
+  return writeExecutionJournalIntent(db, intent, undefined, verifiedRetirementInspection);
+}
 
 /** Records carriage only on the server journal's authenticated Delete consumption. */
 export function writeCoreIdleDeleteConsumption(
@@ -1409,7 +1491,11 @@ export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
   producerProcessWitness?: string,
-  authority?: typeof verifiedKernelStep | typeof verifiedIdleDelete
+  authority?:
+    | typeof verifiedKernelStep
+    | typeof verifiedIdleDelete
+    | typeof verifiedRetirementInspection
+    | typeof verifiedWorkspaceStop
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
   const admission = input.execution;
@@ -1418,6 +1504,13 @@ export function writeExecutionJournalIntent(
   const span = spanSchema.parse(input.span);
   if (input.carriage.idleDeleteReceipt && authority !== verifiedIdleDelete)
     throw new Error('Idle Delete receipt requires its authenticated result writer.');
+  if (input.stepId.startsWith(originalWorkspaceStopPrefix) && authority !== verifiedWorkspaceStop)
+    throw new Error('The original Workspace Stop requires its native journal owner.');
+  if (
+    admission.ref.executionId.startsWith(retirementInspectionPrefix) &&
+    authority !== verifiedRetirementInspection
+  )
+    throw new Error('Retirement inspection requires its original writer.');
   if (
     (admission.definitionVersion === CORE_REPAIR_EXECUTION_DEFINITION ||
       admission.definitionVersion === CORE_SCHEDULER_LIFECYCLE_DEFINITION ||
@@ -1465,7 +1558,8 @@ export function writeExecutionJournalIntent(
     throw new Error('Core Sandbox release refusal has no admitted producer.');
   if (
     admission.definitionVersion === CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION &&
-    !['admit', 'inspect-cleanup'].includes(control.kind)
+    !['admit', 'inspect-cleanup'].includes(control.kind) &&
+    !(control.kind === 'consume-receipt' && authority === verifiedRetirementInspection)
   )
     throw new Error('Core recovery step has no admitted producer.');
   if (
@@ -1642,6 +1736,13 @@ export function writeExecutionJournalIntent(
 
 const verifiedKernelRelease = Symbol('verified-core-scheduler-release');
 
+/** Ends the original inspection after its authenticated Host result has been checked. */
+export function settleRetirementInspectionResult(db: CoreDb, input: ExecutionJournalSettlement) {
+  if (!input.ref.execution.executionId.startsWith(retirementInspectionPrefix))
+    throw new Error('Retirement inspection result has no original intent.');
+  return settleExecutionJournalStep(db, input, verifiedRetirementInspection);
+}
+
 /**
  * Ends exactly one intent and advances its root inside the existing receipt-owning transaction.
  * @param db Existing owning Core or Workspace connection inside its write transaction.
@@ -1652,9 +1753,24 @@ const verifiedKernelRelease = Symbol('verified-core-scheduler-release');
 export function settleExecutionJournalStep(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalSettlement,
-  releaseAuthority?: typeof verifiedKernelRelease | typeof verifiedKernelStep
+  releaseAuthority?:
+    | typeof verifiedKernelRelease
+    | typeof verifiedKernelStep
+    | typeof verifiedRetirementInspection
+    | typeof verifiedWorkspaceStop
 ): EndedExecutionStep {
   requireWriter(db, input.ref.execution);
+  if (
+    (input.ref.stepId.startsWith(originalWorkspaceStopPrefix) ||
+      input.outputRefs?.some((value) => value.startsWith(sealedWorkspaceInspectionPrefix))) &&
+    releaseAuthority !== verifiedWorkspaceStop
+  )
+    throw new Error('The original Workspace Stop requires its native journal owner.');
+  if (
+    input.ref.execution.executionId.startsWith(retirementInspectionPrefix) &&
+    releaseAuthority !== verifiedRetirementInspection
+  )
+    throw new Error('Retirement inspection requires its authenticated result writer.');
   const stored = storedStep(db, input.ref);
   const span = spanSchema.parse(input.span);
   const outcome = state.exclude(['intent']).parse(input.state);

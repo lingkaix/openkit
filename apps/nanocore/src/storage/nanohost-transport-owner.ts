@@ -7,10 +7,13 @@ import type {
 } from '../auth/nanohost-transport-codecs.js';
 import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
+import type { WorkspaceCollectionAttachment } from '../runtime/worker-storage-binding-records.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
   ControlCoreJournalInput,
+  ControlCoreRetirementInspectionResult,
+  RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
@@ -25,6 +28,22 @@ import type {
 } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
 
+/** Exact physical readiness selected for the Harness first write. */
+export type NanoHostHarnessCarriageTarget = NonNullable<
+  Extract<
+    import('./control-store-worker-protocol.js').NanoHostOwnerMutation,
+    { kind: 'read-harness-carriage' }
+  >['target']
+>;
+
+/** Original journal and participant coordinates for a launch. */
+export type NanoHostHarnessCarriageLaunch = NonNullable<
+  Extract<
+    import('./control-store-worker-protocol.js').NanoHostOwnerMutation,
+    { kind: 'read-harness-carriage' }
+  >['launch']
+>;
+
 export interface NanoHostReleaseRefusal {
   record(
     input: Extract<ControlCoreJournalInput, { kind: 'sandbox-release-refusal' }>
@@ -37,24 +56,63 @@ export interface NanoHostReleaseRefusal {
   withCarriage<Value>(
     integrationBindingRef: string,
     sandboxBindingRef: string,
-    handoff: (fenced: boolean) => Value
+    handoff: (fenced: boolean) => Value,
+    attachment?: WorkspaceCollectionAttachment,
+    target?: NanoHostHarnessCarriageTarget,
+    launch?: NanoHostHarnessCarriageLaunch
   ): Promise<Value>;
 }
 
 /** The private receiver carries only actual session authority and normalized Host bytes. */
-export type ReceiveNanoHostIdleDelete = (
+export type ReceiveNanoHostResult<Payload> = (
   connection: object,
   authority: NanoHostTransportSessionAuthority,
-  input: Pick<ControlCoreIdleDeleteResult, 'receipt' | 'receiptStoreId' | 'resultOnly'>,
+  input: Payload,
   assertCurrent: () => void,
   signal?: AbortSignal
 ) => Promise<boolean>;
 
+export type NanoHostIdleDeletePayload = Pick<
+  ControlCoreIdleDeleteResult,
+  'receipt' | 'receiptStoreId' | 'resultOnly'
+>;
+export type NanoHostRetirementInspectionPayload = Pick<
+  ControlCoreRetirementInspectionResult,
+  'receipt' | 'resultOnly'
+>;
+export type ReceiveNanoHostIdleDelete = ReceiveNanoHostResult<NanoHostIdleDeletePayload>;
+export type ReceiveNanoHostRetirementInspection =
+  ReceiveNanoHostResult<NanoHostRetirementInspectionPayload>;
+
 /** The private A2 binding keeps all transport reads on its acknowledged NanoHost generation. */
 export interface AdmittedNanoHostTransportStorage {
   readonly owner: {
+    /** Checks disposal of the exact original without creating a receipt or new authority. */
+    canDiscardCleanedDelete?(
+      input: Extract<
+        import('./control-store-worker-protocol.js').NanoHostOwnerMutation,
+        { kind: 'read-cleaned-delete' }
+      >['input']
+    ): Promise<boolean>;
+    /** Reads the applied original fence and verifies the actual selected observer in the worker. */
+    readStopObservation?(
+      input: Extract<
+        import('./control-store-worker-protocol.js').NanoHostOwnerMutation,
+        { kind: 'read-stop-observation' }
+      >['input']
+    ): Promise<
+      StorageResult<
+        'nanohost',
+        Extract<
+          import('./control-store-worker-protocol.js').NanoHostOwnerMutationResult,
+          { kind: 'read-stop-observation' }
+        >['value']
+      >
+    >;
     /** Opening-bound Core receipt entry for the authenticated transport. */
     readonly receiveIdleDelete?: ReceiveNanoHostIdleDelete | undefined;
+    readonly receiveRetirementInspection?: ReceiveNanoHostRetirementInspection | undefined;
+    isRetirementInspectionAdmitted?(input: RetirementInspectionIntent): boolean;
     /** Allocates a transport generation and returns its single original disconnected close. */
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,
@@ -75,6 +133,21 @@ export interface AdmittedNanoHostTransportStorage {
     readRuntimeTarget?(
       targetId: string
     ): StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>;
+    readRuntimeTargetOffMain?(
+      targetId: string,
+      unsealedIncarnationId?: string
+    ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
+    /** Captures the original RuntimeTarget transition on the admitted worker. */
+    prepareRuntimeTarget?(
+      input: ControlRuntimeTargetInput,
+      occurrenceId: string
+    ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetTransition>>;
+    /** Holds Native authority until the first effect write returns. */
+    withOriginalEffectTarget?<Value>(
+      targetId: string,
+      unsealedIncarnationId: string | undefined,
+      commit: (target: NanoHostRuntimeTargetRecord | null) => Value
+    ): Promise<Value>;
     readonly releaseRefusal?: NanoHostReleaseRefusal;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(
@@ -117,9 +190,9 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
   const occurrenceId = randomUUID();
   const submit = async () => {
-    const original = owner.read((sqlite) =>
-      prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId)
-    );
+    const original = owner.prepareRuntimeTarget
+      ? await owner.prepareRuntimeTarget(input, occurrenceId)
+      : owner.read((sqlite) => prepareNanoHostRuntimeTargetTransition(sqlite, input, occurrenceId));
     if (original.state === 'ready') return owner.transitionRuntimeTarget(kernel, original.value);
     // This close could not prepare a post. Its refusal says nothing about an earlier write.
     if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');

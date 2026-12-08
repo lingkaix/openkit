@@ -231,6 +231,46 @@ export function getWorkerStorageBinding(
   return row ? bindingFromRow(owner, row) : null;
 }
 
+/** Identifies the original contributor and its attached storage. */
+export type WorkspaceCollectionAttachment = Pick<
+  WorkerStorageBinding,
+  | 'storageRef'
+  | 'attachmentGeneration'
+  | 'scopeDigest'
+  | 'workspaceId'
+  | 'runtimeTargetId'
+  | 'deploymentId'
+> & {
+  readonly sandboxBindingRef: string;
+  readonly threadId: string;
+  readonly workSlotRef: string;
+};
+
+/** Requires the original member's current contributor and attached storage selection. */
+export function requireWorkspaceCollectionAttachment(
+  owner: WorkerStorageBindingDb,
+  input: WorkspaceCollectionAttachment
+): void {
+  const current = getWorkerStorageBinding(owner, input);
+  if (
+    !current ||
+    current.state !== 'attached' ||
+    current.workspaceId !== input.workspaceId ||
+    current.runtimeTargetId !== input.runtimeTargetId ||
+    current.deploymentId !== input.deploymentId ||
+    current.scopeDigest !== input.scopeDigest ||
+    current.attachmentGeneration !== input.attachmentGeneration ||
+    current.currentSandboxBindingRef !== input.sandboxBindingRef ||
+    !current.contributors.some(
+      (item) =>
+        item.workSlotRef === input.workSlotRef &&
+        item.threadId === input.threadId &&
+        item.attachmentGeneration === input.attachmentGeneration
+    )
+  )
+    throw new Error('Workspace collection attachment association is unavailable.');
+}
+
 /** Reads the sole association currently attached to one exact Sandbox binding. */
 export function getWorkerStorageBindingForSandbox(
   owner: WorkerStorageBindingDb,

@@ -52,6 +52,7 @@ import {
   listWorkerBackendSessions,
 } from '../runtime/worker-backend-sessions.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
+import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   beginWorkerTurnJournalStep,
   endWorkerTurnJournalStep,
@@ -968,19 +969,48 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             expect(reopened.readStorageBindings()[0]).toEqual(quarantine);
             return;
           }
-          await expect(
-            native.harnessLifecycle({
-              ...input,
-              storageInspection: {
-                ...storageInspection,
-                state: 'attached',
-                attachment: {
-                  generation: binding!.attachmentGeneration,
-                  sandboxId: selected.sandboxId,
-                },
-              },
-            })
-          ).rejects.toThrow();
+          if (!selectedQuarantine) {
+            const inspection = await native.admitRetirementInspection({
+              workspaceId: attempt.workspaceId,
+              attemptId: attempt.attemptId,
+              expectedRevision: binding!.revision,
+              timestamp: afterDeadline,
+            });
+            expect(inspection).not.toBeNull();
+            const effects = createWorkerEnvironmentRuntimeEffects(
+              cold.dispatch,
+              TEST_WORKER_RELEASE_IDENTITY
+            );
+            const inspected = effects.inspectStorage({
+              binding: inspection!,
+              commandRequestId: selected.incarnationId,
+              authorize: () => true,
+              retirementInspection: inspection!,
+              signal: AbortSignal.timeout(5000),
+            });
+            void inspected.catch(() => undefined);
+            const inspectRoute = '/api/nanohost/transport/effects/storage.inspect';
+            const poll = await vi.waitFor(async () => {
+              const response = await cold.post(inspectRoute, {});
+              expect(response.status).toBe(200);
+              return JSON.parse(response.body);
+            });
+            expect(poll).toMatchObject({
+              requestId: inspection!.requestId,
+              storageRef: binding!.storageRef,
+              attachmentGeneration: binding!.attachmentGeneration,
+            });
+            const observedBytes = { requestId: poll.requestId, ...storageInspection };
+            expect(await cold.post(`${inspectRoute}/result`, observedBytes)).toEqual({
+              status: 204,
+              body: '',
+            });
+            expect(await inspected).toEqual(storageInspection);
+            expect(await cold.post(`${inspectRoute}/result`, observedBytes)).toEqual({
+              status: 204,
+              body: '',
+            });
+          }
           const before = readAdmittedTestNanoHost(cold.coreDb, (sqlite) =>
             sqlite
               .prepare(`SELECT p.state,
@@ -993,9 +1023,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             BEFORE INSERT ON worker_retirement_coverage BEGIN SELECT RAISE(ABORT, 'fixture rollback before cover acknowledgement'); END`)
           );
           try {
-            await expect(
-              native.harnessLifecycle({ ...input, storageInspection })
-            ).rejects.toThrow();
+            await expect(native.harnessLifecycle(input)).rejects.toThrow();
             expect(cold.readStorageBindings()[0]).toEqual(binding);
             expect(readWorkerRetirementCoverage(cold.coreDb, request)).toBeNull();
             expect(
@@ -1017,10 +1045,9 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
             await cover(tuple);
             throw new Error('Lost original M6 acknowledgement after commit.');
           });
-          // This is the M6 owner test: the admitted inspection result is supplied independently of Stop.
-          await expect(
-            native.harnessLifecycle(selectedQuarantine ? input : { ...input, storageInspection })
-          ).rejects.toThrow('Lost original M6 acknowledgement after commit.');
+          await expect(native.harnessLifecycle(input)).rejects.toThrow(
+            'Lost original M6 acknowledgement after commit.'
+          );
           cutFence?.mockRestore();
           cutFence = undefined;
           await cold.crashCore();

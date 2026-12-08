@@ -14,8 +14,10 @@ import {
   canonicalNativeEnvironment,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
+import type { RetirementInspectionIntent } from '../storage/core-journal-codecs.js';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import { commandInputHash } from './idempotent-command.js';
+import { workerEnvironmentEffectRequestId as effectRequestId } from './nanohost-effect-identity.js';
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionDispatch,
@@ -72,8 +74,12 @@ export interface WorkerEnvironmentStorageInspection {
 /** Admitted read-only inspection of one exact Core storage association. */
 export type WorkerStorageInspector = (input: {
   readonly authorize: () => boolean;
-  readonly binding: WorkerStorageBinding;
+  readonly binding: Pick<
+    WorkerStorageBinding,
+    'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
+  >;
   readonly commandRequestId: string;
+  readonly retirementInspection?: RetirementInspectionIntent;
   readonly signal?: AbortSignal;
 }) => Promise<WorkerEnvironmentStorageInspection>;
 
@@ -253,6 +259,9 @@ export function createWorkerEnvironmentRuntimeEffects(
           },
           kind: 'storage.inspect',
           requestId: effectRequestId(input.commandRequestId, 'storage.inspect'),
+          ...(input.retirementInspection
+            ? { retirementInspection: input.retirementInspection }
+            : {}),
           ...(input.signal ? { signal: input.signal } : {}),
         })
       );
@@ -307,13 +316,7 @@ export function createWorkerEnvironmentRuntimeEffects(
   };
 }
 
-/** Derives one stable fixed-effect identity from its existing command receipt. */
-export function workerEnvironmentEffectRequestId(
-  preparationIdentity: string,
-  operation: 'image.acquire' | 'image.build' | 'image.inspect' | 'storage.inspect' | 'storage.purge'
-): string {
-  return effectRequestId(preparationIdentity, operation);
-}
+export { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 
 /** Derives the exact preparation identity from immutable authored Artifact and image input. */
 export function workerEnvironmentPreparationIdentity(
@@ -448,12 +451,6 @@ function deliveryAuthority(authorize: () => boolean): () => () => void {
 
 function requireAuthorized(authorize: () => boolean): void {
   if (!authorize()) throw new Error('Worker environment operation is not authorized.');
-}
-
-/** Derives one lowercase effect correlation digest. */
-function effectRequestId(commandRequestId: string, operation: string): string {
-  const requestId = requiredString(commandRequestId, 'command request');
-  return createHash('sha256').update(`${operation}\0${requestId}`, 'utf8').digest('hex');
 }
 
 /** Requires one JSON object. */

@@ -14,7 +14,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript6';
-import { checkCoreIdleDeleteWriters } from './check-workspace-lifecycle-writers.mjs';
+import { checkProtectedCoreJournalWriters } from './check-workspace-lifecycle-writers.mjs';
 
 /** Production roots. */
 export const SCOPE_ROOTS = ['apps', 'packages'];
@@ -141,7 +141,7 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.root === REPO_ROOT) {
     try {
-      checkCoreIdleDeleteWriters();
+      checkProtectedCoreJournalWriters();
     } catch (error) {
       console.error(error.message);
       return 1;

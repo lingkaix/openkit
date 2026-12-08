@@ -1,5 +1,71 @@
-import { NanoHostPhysicalEpochSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  NanoHostPhysicalEpochSchema,
+  SandboxParticipantFrozenCensusKeySchema,
+  SandboxPhysicalStopResultSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
+
+const text = z.string().min(1);
+const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+/** The original queued inspection matched by the Native seal decision. */
+export const NanoHostSealedInspectionSlotSchema = z.strictObject({
+  harnessInstanceId: text,
+  bindingRef: text,
+  operationId: z.string().regex(/^[0-9a-f]{64}$/),
+  sequence: z.number().int().nonnegative().safe(),
+  commandFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+});
+const committedStop = SandboxPhysicalStopResultSchema.refine(
+  (
+    value
+  ): value is Extract<z.output<typeof SandboxPhysicalStopResultSchema>, { state: 'deleted' }> =>
+    value.state === 'deleted' &&
+    value.writerObservation !== undefined &&
+    (value.proofKind === 'exact'
+      ? value.originPhysicalEpoch === value.observingPhysicalEpoch
+      : value.originPhysicalEpoch !== value.observingPhysicalEpoch)
+);
+const claimRef = z.strictObject({
+  participantId: text,
+  originalLaunchRef: text,
+  sandboxIncarnation: text,
+  dbGeneration: z.number().int().positive().safe(),
+});
+/** Roster pinned by the Native owner, independent from the original physical Stop. */
+const RetirementMembershipSchema = SandboxParticipantFrozenCensusKeySchema.pick({
+  membershipRevision: true,
+  originalMemberSet: true,
+});
+
+/** Retains the original creator and Stop, plus the frozen roster for new covers. */
+export const NanoHostRetirementProofSchema = z
+  .strictObject({
+    attemptId: text,
+    createRequestId: text,
+    placementDigest: digest,
+    fenceRef: digest,
+    claim: claimRef,
+    membership: RetirementMembershipSchema.optional(),
+    stop: committedStop,
+    observer: z.strictObject({
+      targetId: text,
+      identityId: text,
+      deploymentId: text,
+      connectionGeneration: z.number().int().positive().safe(),
+    }),
+  })
+  .refine(
+    ({ claim, membership }) =>
+      membership === undefined ||
+      (membership.originalMemberSet.includes(claim.participantId) &&
+        membership.originalMemberSet.length === membership.membershipRevision &&
+        membership.originalMemberSet.every(
+          (id, index, members) => index === 0 || members[index - 1]! < id
+        )),
+    'Frozen membership must name the original creator and every contributor in canonical order.'
+  );
+export type NanoHostRetirementProof = z.output<typeof NanoHostRetirementProofSchema>;
 
 /** Millisecond precision for retained NanoHost recovery evidence. */
 export const nanoHostRecoveryClockSchema = z.iso.datetime({ precision: 3 });
@@ -67,6 +133,20 @@ export const nanoHostPhysicalCleanupSchema = z.union([
     ...coverReferenceFields,
   }),
 ]);
+
+/** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
+export const NanoHostCleanupOnlyRecoverySchema = z.strictObject({
+  version: z.literal(1),
+  kind: z.literal('cleanup-only'),
+  occurrence: NanoHostCleanupOccurrenceSchema.nullable(),
+  physicalCleanup: nanoHostPhysicalCleanupSchema.optional(),
+  readyBindingProof: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .optional(),
+  imageDecision: z.enum(['not-enqueued', 'result-consumed', 'origin-ended']).optional(),
+});
+export type NanoHostCleanupOnlyRecovery = z.output<typeof NanoHostCleanupOnlyRecoverySchema>;
 
 /** Covered cleanup reuses the original M4 fence, never a cleanup-clock substitute. */
 export function nanoHostPhysicalCleanupFenceRef(
