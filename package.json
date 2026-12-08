@@ -55,6 +55,7 @@
     "init": "bash scripts/test-env.sh host bash scripts/repo-init.sh",
     "clean": "turbo run clean && rm -rf node_modules .turbo",
     "check:convergence": "node scripts/check-convergence-ratchet.mjs",
+    "measure:object-model-cut": "node scripts/measure-object-model-cut.mjs",
     "generate:truth-index": "node scripts/generate-truth-index.mjs",
     "check:generated-truth-index": "node scripts/generate-truth-index.mjs --check",
     "check:truth-envelope": "node scripts/check-truth-envelope.mjs",
