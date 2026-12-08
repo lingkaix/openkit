@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -29,8 +29,31 @@ const RULE_ID = /^[A-Z]{1,3}(?:-[A-Z]+)?-[A-Z]?\d+[a-f]?$/u;
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.turbo', 'temp', 'target']);
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs']);
 
+/** Classifies a repository path with lstat; a symlink, a symlinked parent, or any non-regular entry is 'unsupported'. */
+function admit(root, path) {
+  const absolute = resolve(root, path);
+  const inside = relative(root, absolute);
+  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return 'unsupported';
+  let stat;
+  try {
+    stat = lstatSync(absolute);
+  } catch {
+    return 'missing';
+  }
+  if (!stat.isFile() || realpathSync(absolute) !== join(realpathSync(root), inside))
+    return 'unsupported';
+  return 'file';
+}
+
+/** The one reader of this module: returns the text of an admitted regular file, otherwise null. */
+function readRepoFile(root, path) {
+  return admit(root, path) === 'file' ? readFileSync(join(root, path), 'utf8') : null;
+}
+
 function read(root, path) {
-  return readFileSync(join(root, path), 'utf8');
+  const text = readRepoFile(root, path);
+  if (text === null) throw new Error(`${path}: not a regular file inside the repository`);
+  return text;
 }
 
 function walk(root, dir, files = []) {
@@ -239,7 +262,15 @@ export function collectTruthModel(repoRoot) {
     ...walk(repoRoot, 'docs/roles').filter((file) => file.endsWith('.md')),
   ];
   for (const file of ruleFiles) {
-    for (const { cells, line } of rows(read(repoRoot, file))) {
+    const text = readRepoFile(repoRoot, file);
+    if (text === null) {
+      diagnostics.push({
+        class: 'unsupported',
+        message: `${file}: unsupported rule file entry, not read`,
+      });
+      continue;
+    }
+    for (const { cells, line } of rows(text)) {
       const [id, , enforcedBy, traces] = cells;
       if (!RULE_ID.test(id)) continue;
       const source = `${file}:${line}`;
@@ -364,5 +395,152 @@ export function checkTruthModel(repoRoot) {
     });
   const counts = {};
   for (const diagnostic of out) counts[diagnostic.class] = (counts[diagnostic.class] ?? 0) + 1;
-  return { ok: out.length === 0, counts, diagnostics: out, model };
+  // The authority census is advisory: it never changes `ok`, `counts`, or `diagnostics`.
+  const authorityClaims = findUnregisteredAuthorityClaims(repoRoot);
+  return { ok: out.length === 0, counts, diagnostics: out, model, authorityClaims };
+}
+
+// Authority homes by family, as root AGENTS.md section DM defines them. Only these register a claim.
+const GENERATED_FILES = new Set([
+  'docs/INDEX.md',
+  'docs/core/truth-index.md',
+  'docs/core/truth-index.json',
+]);
+const AUTHORITY_HOMES = [
+  /^docs\/(?:product-vision|engineering-doctrine)\.md$/u, // Intent
+  /^AGENTS\.md$|^docs\/roles\/[a-z][a-z-]*\.md$/u, // Rules (local AGENTS.md files own path rules only)
+  /^docs\/core\/[a-z][a-z0-9-]*\.md$/u, // Core (README.md and AGENTS.md there are Reference)
+  /^docs\/core\/[a-z][a-z0-9-]*\.json$|^tests\/stories\/.+\.story\.md$/u, // Contract
+];
+// DM-8: the legacy archive tag and the directories it preserves.
+const LEGACY_TAG = 'legacy-docs-20261205';
+const LEGACY_DIRS = ['docs/specs', 'docs/changes', 'docs/decisions'];
+// A rule-ID-shaped token; standard identifiers such as UTF-8 or SHA-256 are not rule IDs.
+const INLINE_RULE_ID = `(?<![\\w-])(?!(?:UTF|SHA|CRC|GPT|MPL)-)${RULE_ID.source.slice(1, -1)}(?![\\w-])`;
+const CLAIM_KINDS = [
+  ['must', /\b(?:must|shall)\b/iu],
+  ['owns', /\b(?:owns|owned by|owner (?:of|for)|ownership of)\b/iu],
+  [
+    'source-of-truth',
+    /\b(?:source[- ]of[- ]truth|authoritative|(?:sole|single|only|design|final) authority|authority (?:is|for|over))\b/iu,
+  ],
+  ['rule-id', new RegExp(INLINE_RULE_ID, 'u')],
+];
+// R-4 local workflow: a local scope phrase, only commands from this list, only words from this list.
+const LOCAL_SCOPE =
+  /\b(?:this (?:directory|package|folder|file)|locally|local (?:tests?|setup))\b/iu;
+const LOCAL_COMMAND =
+  /^(?:pnpm|node)(?: (?:test|install|build|lint|typecheck|format|run|--test|--frozen-lockfile|--prefer-offline))+$/u;
+const LOCAL_WORDS = new Set(
+  'a an the to you must not run use in from for before after this its it here directory package folder file files local locally test tests setup set up install build lint typecheck format command commands first only when and or of with inside names lowercase judgment'.split(
+    ' '
+  )
+);
+
+function isAuthorityHome(path) {
+  return !GENERATED_FILES.has(path) && AUTHORITY_HOMES.some((home) => home.test(path));
+}
+
+function legacyArchive(root) {
+  try {
+    const args = ['ls-tree', '-r', '--name-only', LEGACY_TAG, '--', ...LEGACY_DIRS];
+    return new Set(
+      execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: 'pipe' }).split('\n')
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/** Splits Markdown into sentences: wrapped lines join, while table rows, headings and fences stand alone. */
+function sentences(text) {
+  const units = [];
+  let current = null;
+  for (const [index, raw] of text.split('\n').entries()) {
+    const line = raw.trim();
+    const standalone = /^(?:\||#|```)/u.test(line);
+    if (line === '' || standalone || /^(?:[-*+] |\d+[.)] |>)/u.test(line)) current = null;
+    if (line === '') continue;
+    const body =
+      standalone && line.startsWith('|')
+        ? line.replace(/^\||\|$/gu, '').replace(/ \| /gu, ' ')
+        : line;
+    if (current) current.text += ` ${body}`;
+    else {
+      current = { line: index + 1, text: body };
+      units.push(current);
+    }
+    if (standalone) current = null;
+  }
+  return units.flatMap(({ line, text }) =>
+    text.split(/(?<=[.!?])\s+(?=[A-Z0-9`*_[(])/u).map((sentence) => ({ line, sentence }))
+  );
+}
+
+function citedTargets(path, sentence) {
+  const dir = posix.dirname(path);
+  const raw = [];
+  for (const [, target] of sentence.matchAll(/\]\(([^)\s]+)[^)]*\)/gu))
+    if (!/^[a-z][a-z0-9+.-]+:|^#/iu.test(target))
+      raw.push(target.startsWith('/') ? target.slice(1) : posix.join(dir, target));
+  for (const [, target] of sentence.matchAll(/`([^`\s]+)`/gu))
+    if (!target.startsWith('legacy:') && /\/|\.(?:md|json)(?:[#:]|$)/u.test(target))
+      raw.push(target.startsWith('.') ? posix.join(dir, target) : target);
+  for (const [, target] of sentence.matchAll(/legacy:([^\s`)\]>,;]*)/gu))
+    raw.push(`legacy:${target}`);
+  return raw.map((target) => {
+    const legacy = target.startsWith('legacy:') ? 'legacy:' : '';
+    const bare = target
+      .slice(legacy.length)
+      .replace(/\.$/u, '')
+      .replace(/[#?].*$/u, '')
+      .replace(/:\d+(?:-\d+)?$/u, '');
+    return legacy + (bare === '' ? '' : posix.normalize(bare));
+  });
+}
+
+function isLocalWorkflow(sentence, kinds) {
+  if (kinds.some((kind) => kind === 'owns' || kind === 'source-of-truth')) return false;
+  if (!LOCAL_SCOPE.test(sentence)) return false;
+  for (const [, code] of sentence.matchAll(/`([^`]*)`/gu))
+    if (!LOCAL_COMMAND.test(code.trim())) return false;
+  return sentence
+    .replace(/`[^`]*`/gu, ' ')
+    .replace(new RegExp(INLINE_RULE_ID, 'gu'), ' ')
+    .toLowerCase()
+    .split(/[^a-z]+/u)
+    .every((word) => word === '' || LOCAL_WORDS.has(word));
+}
+
+/**
+ * Advisory census of authority claims in documents outside the authority and generated families.
+ * A claim is registered only by a citation in the same sentence that normalizes to an existing
+ * authority home or to a file in the legacy archive (DM-8). Returns unregistered claims and
+ * unsupported entries.
+ */
+export function findUnregisteredAuthorityClaims(repoRoot) {
+  const archive = legacyArchive(repoRoot);
+  const owns = (target) =>
+    target.startsWith('legacy:')
+      ? archive.has(target.slice('legacy:'.length))
+      : isAuthorityHome(target) && admit(repoRoot, target) === 'file';
+  const findings = [];
+  for (const path of walk(repoRoot, '').sort()) {
+    if (!path.endsWith('.md') || isAuthorityHome(path) || GENERATED_FILES.has(path)) continue;
+    const text = readRepoFile(repoRoot, path);
+    if (text === null) {
+      findings.push({ path, kind: 'unsupported' });
+      continue;
+    }
+    for (const { line, sentence } of sentences(text)) {
+      const kinds = CLAIM_KINDS.filter(([, pattern]) => pattern.test(sentence)).map(
+        ([kind]) => kind
+      );
+      if (kinds.length === 0 || isLocalWorkflow(sentence, kinds)) continue;
+      const cited = citedTargets(path, sentence);
+      if (cited.some(owns)) continue;
+      findings.push({ path, line, kind: kinds[0], claim: sentence, cited });
+    }
+  }
+  return findings;
 }

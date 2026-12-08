@@ -27,7 +27,15 @@ result.counts = {};
 for (const diagnostic of result.diagnostics)
   result.counts[diagnostic.class] = (result.counts[diagnostic.class] ?? 0) + 1;
 const ok = result.diagnostics.length === 0;
+// The authority census is advisory and never changes the exit status.
+const authorityClaims = { total: result.authorityClaims.length };
+for (const { kind } of result.authorityClaims)
+  authorityClaims[kind] = (authorityClaims[kind] ?? 0) + 1;
 console.log(
-  JSON.stringify({ ok, counts: result.counts, diagnostics: result.diagnostics }, null, 2)
+  JSON.stringify(
+    { ok, counts: result.counts, diagnostics: result.diagnostics, advisory: { authorityClaims } },
+    null,
+    2
+  )
 );
 if (!ok) process.exit(1);
