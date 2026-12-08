@@ -42,6 +42,14 @@ Run root JavaScript unit tests, including Story parser tests, through the root u
 pnpm -w test:unit
 ```
 
+The direct root-file form is a focused local shard, not a replacement for that gate. Run it with the repository-pinned Node and pnpm already resolvable, as `docs/toolchain.md` requires. From a clean checkout, install dependencies and build the compiled workspace packages, NanoCore, and bundled CLI artifacts that the root files import before invoking Node directly:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm -w build:openkit
+node --test tests/*.test.mjs
+```
+
 Run the Story schema L0 check and focused parser unit test directly:
 
 ```bash

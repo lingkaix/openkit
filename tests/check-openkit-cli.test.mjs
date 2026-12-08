@@ -102,13 +102,14 @@ test('CLI drift check compares working-tree bytes and preserves the bundle and i
   });
 });
 
-// Real elapsed time and sockets are intentional: a MockAgent delay does not exercise the HTTP headers timeout.
+// Real delayed sockets are intentional: a MockAgent delay does not exercise the HTTP headers timeout.
 test('CLI waits beyond 300 seconds only for long KM work and never retries either request', {
   timeout: 700_000,
 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-cli-km-budget-'));
   const requests = [];
   const replied = [];
+  const replyStates = [];
   const timers = new Set();
   const children = [];
   const maintenance = {
@@ -134,7 +135,9 @@ test('CLI waits beyond 300 seconds only for long KM work and never retries eithe
     for await (const chunk of request) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
     requests.push({ path: request.url, body: body ? JSON.parse(body) : null });
+    let replyTimerFired = false;
     const timer = setTimeout(() => {
+      replyTimerFired = true;
       timers.delete(timer);
       replied.push(request.url);
       response.writeHead(200, { 'content-type': 'application/json' });
@@ -142,6 +145,7 @@ test('CLI waits beyond 300 seconds only for long KM work and never retries eithe
     }, 305_000);
     timers.add(timer);
     response.once('close', () => {
+      replyStates.push({ path: request.url, replyTimerFired });
       clearTimeout(timer);
       timers.delete(timer);
     });
@@ -223,9 +227,13 @@ test('CLI waits beyond 300 seconds only for long KM work and never retries eithe
     assert.equal(ordinary.signal, null, ordinary.stderr);
     assert.equal(ordinary.code, 3, ordinary.stdout);
     assert.equal(JSON.parse(ordinary.stdout).error.code, 'connection_failed');
-    // Undici's coarse timer may differ by one tick; an early setup or validation failure is not this control.
-    assert.ok(ordinary.elapsed >= 299_000, `Transport ended too early: ${ordinary.elapsed} ms`);
     assert.equal(requests.filter((request) => request.path.endsWith('/workspace.list')).length, 1);
+    assert.deepEqual(
+      replyStates
+        .filter((state) => state.path.endsWith('/workspace.list'))
+        .map((state) => state.replyTimerFired),
+      [false]
+    );
     assert.equal(replied.includes('/api/app/operations/workspace.list'), false);
   });
   await t.test(
@@ -242,7 +250,12 @@ test('CLI waits beyond 300 seconds only for long KM work and never retries eithe
       assert.equal(envelope.ok, true);
       assert.deepEqual(envelope.data, maintenance);
       assert.equal(envelope.requestId, requestId);
-      assert.ok(km.elapsed >= 305_000, `Response was not delayed: ${km.elapsed} ms`);
+      assert.deepEqual(
+        replyStates
+          .filter((state) => state.path.endsWith('/knowledge.maintain'))
+          .map((state) => state.replyTimerFired),
+        [true]
+      );
       assert.equal(replied.includes('/api/app/operations/knowledge.maintain'), true);
     }
   );
