@@ -10,7 +10,7 @@ import {
   parseStoryDocument,
   validateStoryDocument,
 } from './story-metadata.mjs';
-import { readContractTargets } from './truth-targets.mjs';
+import { contractTargets, LIFECYCLE_CONTRACT } from './truth-targets.mjs';
 
 const IMPLEMENTATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const BIOME = resolve(IMPLEMENTATION_ROOT, 'node_modules/.bin/biome');
@@ -45,14 +45,18 @@ function admit(root, path) {
   return 'file';
 }
 
-/** The one reader of this module: returns the text of an admitted regular file, otherwise null. */
-function readRepoFile(root, path) {
+/** The one reader of the truth checker: returns the text of an admitted regular file, otherwise null. */
+export function readRepoFile(root, path) {
   return admit(root, path) === 'file' ? readFileSync(join(root, path), 'utf8') : null;
 }
 
-function read(root, path) {
+/** Reads a truth source through the shared reader; a missing or unsupported entry becomes a diagnostic. */
+function readSource(root, path, diagnostics) {
   const text = readRepoFile(root, path);
-  if (text === null) throw new Error(`${path}: not a regular file inside the repository`);
+  if (text === null) {
+    const entry = admit(root, path);
+    diagnostics.push({ class: entry, message: `${path}: ${entry} entry, not read` });
+  }
   return text;
 }
 
@@ -91,8 +95,8 @@ function rows(text) {
   return out;
 }
 
-function doctrineTargets(root) {
-  const text = read(root, 'docs/engineering-doctrine.md');
+function doctrineTargets(root, diagnostics) {
+  const text = readSource(root, 'docs/engineering-doctrine.md', diagnostics) ?? '';
   const targets = [];
   for (const match of text.matchAll(/\*\*(D-P\d+)\*\*/gu))
     targets.push({ id: match[1], kind: 'principle' });
@@ -106,7 +110,7 @@ function doctrineTargets(root) {
   const count = [...ranked.matchAll(/^\d+\. /gmu)].length;
   for (let index = 1; index <= count; index += 1)
     targets.push({ id: `RT-${index}`, kind: 'doctrine-section' });
-  const vision = read(root, 'docs/product-vision.md');
+  const vision = readSource(root, 'docs/product-vision.md', diagnostics) ?? '';
   for (const match of vision.matchAll(/^##+ ((?:\d+(?:\.\d+)?)\.?) +(.+)$/gmu)) {
     targets.push({ id: `PV:${match[1]}`, kind: 'vision-section' });
     targets.push({ id: `PV:${match[2].trim()}`, kind: 'vision-section' });
@@ -123,10 +127,12 @@ function storyFiles(root) {
   if (!existsSync(join(root, dir))) return [];
   const files = [];
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
-    if (entry.isFile() && entry.name.endsWith('.story.md')) files.push(`${dir}/${entry.name}`);
+    // Non-directory entries of any type are listed so that the shared reader reports a link.
+    if (!entry.isDirectory() && entry.name.endsWith('.story.md'))
+      files.push(`${dir}/${entry.name}`);
     if (entry.isDirectory()) {
       for (const nested of readdirSync(join(root, dir, entry.name), { withFileTypes: true })) {
-        if (nested.isFile() && nested.name.endsWith('.story.md'))
+        if (!nested.isDirectory() && nested.name.endsWith('.story.md'))
           files.push(`${dir}/${entry.name}/${nested.name}`);
       }
     }
@@ -144,13 +150,15 @@ function addTarget(map, target, diagnostics) {
   else map.set(target.id, target);
 }
 
-function scanTestTags(root, edges) {
+function scanTestTags(root, edges, diagnostics) {
   const files = ['apps', 'packages'].flatMap((dir) =>
     existsSync(join(root, dir)) ? walk(root, dir) : []
   );
   for (const file of files.sort()) {
     if (![...SOURCE_EXTS].some((ext) => file.endsWith(ext)) || file.endsWith('.story.md')) continue;
-    const lines = read(root, file).split('\n');
+    const text = readSource(root, file, diagnostics);
+    if (text === null) continue;
+    const lines = text.split('\n');
     for (const [index, line] of lines.entries()) {
       for (const match of line.matchAll(
         /\[(C-[A-Za-z0-9][A-Za-z0-9._-]*(?:\s*[,/]\s*[A-Za-z0-9][A-Za-z0-9._-]*)*)\]/gu
@@ -164,8 +172,7 @@ function scanTestTags(root, edges) {
   }
 }
 
-function checkEnforcers(root, cell, source, diagnostics) {
-  const packageJson = JSON.parse(read(root, 'package.json'));
+function checkEnforcers(root, scripts, cell, source, diagnostics) {
   for (const segment of cell.split('+').map((part) => part.trim())) {
     const ci = /^CI\s*(?:\((.*)\))?$/u.exec(segment.replace(/`/g, ''));
     if (!ci) continue;
@@ -183,7 +190,7 @@ function checkEnforcers(root, cell, source, diagnostics) {
     if (/^CI(?:\b|$)/u.test(value)) continue;
     if (/^pnpm\s+/u.test(value)) {
       const key = value.split(/\s+/u)[1];
-      if (!packageJson.scripts?.[key])
+      if (!scripts[key])
         diagnostics.push({
           class: 'enforcer',
           message: `${source}: missing package command ${key}`,
@@ -213,14 +220,22 @@ export function collectTruthModel(repoRoot) {
   const storyTraces = new Map();
   const storyIds = new Map();
 
-  for (const target of doctrineTargets(repoRoot)) addTarget(targets, target, diagnostics);
-  for (const target of readContractTargets(repoRoot))
+  for (const target of doctrineTargets(repoRoot, diagnostics))
+    addTarget(targets, target, diagnostics);
+  const contract = readSource(repoRoot, LIFECYCLE_CONTRACT, diagnostics);
+  const contractTargetList = contract === null ? [] : contractTargets(JSON.parse(contract));
+  for (const target of contractTargetList)
     addTarget(targets, { ...target, projection: true }, diagnostics);
+  const contractIds = new Set(contractTargetList.map((target) => target.id));
+  const scripts =
+    JSON.parse(readSource(repoRoot, 'package.json', diagnostics) ?? '{}').scripts ?? {};
 
   for (const file of storyFiles(repoRoot)) {
+    const text = readSource(repoRoot, file, diagnostics);
+    if (text === null) continue;
     try {
-      const story = parseStoryDocument(read(repoRoot, file), file);
-      validateStoryDocument(story, repoRoot, file);
+      const story = parseStoryDocument(text, file);
+      validateStoryDocument(story, repoRoot, file, contractIds);
       const envelope = deriveStoryEnvelope(story.metadata);
       const anchors = parseStoryAnchors(story.metadata, file);
       if (targets.has(envelope.id)) {
@@ -262,14 +277,8 @@ export function collectTruthModel(repoRoot) {
     ...walk(repoRoot, 'docs/roles').filter((file) => file.endsWith('.md')),
   ];
   for (const file of ruleFiles) {
-    const text = readRepoFile(repoRoot, file);
-    if (text === null) {
-      diagnostics.push({
-        class: 'unsupported',
-        message: `${file}: unsupported rule file entry, not read`,
-      });
-      continue;
-    }
+    const text = readSource(repoRoot, file, diagnostics);
+    if (text === null) continue;
     for (const { cells, line } of rows(text)) {
       const [id, , enforcedBy, traces] = cells;
       if (!RULE_ID.test(id)) continue;
@@ -279,7 +288,7 @@ export function collectTruthModel(repoRoot) {
         { id, kind: 'rule', source, projection: true, enforcedBy, traces },
         diagnostics
       );
-      checkEnforcers(repoRoot, enforcedBy, source, diagnostics);
+      checkEnforcers(repoRoot, scripts, enforcedBy, source, diagnostics);
       const traceTokens = traces
         .split(',')
         .map((token) => token.trim())
@@ -291,7 +300,7 @@ export function collectTruthModel(repoRoot) {
     }
   }
 
-  scanTestTags(repoRoot, edges);
+  scanTestTags(repoRoot, edges, diagnostics);
 
   const incoming = new Map();
   for (const [story, traces] of storyTraces)
@@ -335,7 +344,7 @@ export function collectTruthModel(repoRoot) {
         });
     }
     for (const enforcer of unit.envelope.enforced_by) {
-      checkEnforcers(repoRoot, enforcer, unit.source, diagnostics);
+      checkEnforcers(repoRoot, scripts, enforcer, unit.source, diagnostics);
       if (!/\b(?:judgment|to-build:|check:)/u.test(enforcer)) {
         diagnostics.push({
           class: 'enforcer',
@@ -436,6 +445,21 @@ const LOCAL_WORDS = new Set(
     ' '
   )
 );
+// C3: the sentence must also be positively a local instruction or a file-naming convention.
+const LOCAL_INSTRUCTION = /\byou (?:must|shall)(?: not)? (?:run|install) `[^`]+`/iu;
+const LOCAL_CONVENTION =
+  /\bfiles in this (?:directory|folder|package) (?:must|shall)(?: not)? use (?:lowercase|kebab-case) names\b/iu;
+// C2: a citation is a Markdown link, a backtick span, or a legacy marker; only these forms name the
+// owner of the claim, and an adjacent negation or contrast disclaims it.
+const CITE = '(?:\\[[^\\]]*\\]\\([^)\\s]+\\)|`[^`\\s]+`|legacy:[^\\s`)\\],;]+)';
+const OWNER_FORMS = [
+  `\\((?:see )?${CITE}(?:(?:, |; | and )${CITE})*\\)`,
+  `\\b(?:owned by|owners? (?:is|are)|defined (?:in|by)|specified in|governed by|stated in|see|per|according to) (?:the )?${CITE}`,
+  `${CITE} (?:owns|defines|governs|is the (?:owner|source of truth))\\b`,
+].map((form) => new RegExp(form, 'giu'));
+const RULE_LINK = new RegExp(`\\[(${INLINE_RULE_ID})\\]\\([^)\\s]+\\)`, 'gu');
+const DISCLAIMER =
+  /\b(?:not|never|unlike|instead of|rather than|other than|except|nor|no)[\s,:]*$/iu;
 
 function isAuthorityHome(path) {
   return !GENERATED_FILES.has(path) && AUTHORITY_HOMES.some((home) => home.test(path));
@@ -499,9 +523,23 @@ function citedTargets(path, sentence) {
   });
 }
 
+/** Citations in an owner form; a rule-ID link also carries the ID that its home must define. */
+function ownerCitations(path, sentence) {
+  const owners = [];
+  const named = (match) => !DISCLAIMER.test(sentence.slice(0, match.index));
+  for (const form of OWNER_FORMS)
+    for (const match of sentence.matchAll(form))
+      if (named(match)) owners.push(...citedTargets(path, match[0]).map((target) => ({ target })));
+  for (const match of sentence.matchAll(RULE_LINK))
+    if (named(match))
+      owners.push(...citedTargets(path, match[0]).map((target) => ({ target, id: match[1] })));
+  return owners;
+}
+
 function isLocalWorkflow(sentence, kinds) {
   if (kinds.some((kind) => kind === 'owns' || kind === 'source-of-truth')) return false;
   if (!LOCAL_SCOPE.test(sentence)) return false;
+  if (!LOCAL_INSTRUCTION.test(sentence) && !LOCAL_CONVENTION.test(sentence)) return false;
   for (const [, code] of sentence.matchAll(/`([^`]*)`/gu))
     if (!LOCAL_COMMAND.test(code.trim())) return false;
   return sentence
@@ -514,32 +552,41 @@ function isLocalWorkflow(sentence, kinds) {
 
 /**
  * Advisory census of authority claims in documents outside the authority and generated families.
- * A claim is registered only by a citation in the same sentence that normalizes to an existing
- * authority home or to a file in the legacy archive (DM-8). Returns unregistered claims and
- * unsupported entries.
+ * A claim is registered only by a citation in the same sentence that names its owner (an owner
+ * form, not disclaimed) and normalizes to an existing authority home or to a file in the legacy
+ * archive (DM-8). Returns unregistered claims and every unsupported entry of the repository walk.
  */
 export function findUnregisteredAuthorityClaims(repoRoot) {
   const archive = legacyArchive(repoRoot);
-  const owns = (target) =>
+  const owns = ({ target, id }) =>
     target.startsWith('legacy:')
       ? archive.has(target.slice('legacy:'.length))
-      : isAuthorityHome(target) && admit(repoRoot, target) === 'file';
+      : isAuthorityHome(target) &&
+        (id
+          ? (readRepoFile(repoRoot, target) ?? '').includes(`| ${id} |`)
+          : admit(repoRoot, target) === 'file');
   const findings = [];
   for (const path of walk(repoRoot, '').sort()) {
-    if (!path.endsWith('.md') || isAuthorityHome(path) || GENERATED_FILES.has(path)) continue;
-    const text = readRepoFile(repoRoot, path);
-    if (text === null) {
+    if (admit(repoRoot, path) === 'unsupported') {
       findings.push({ path, kind: 'unsupported' });
       continue;
     }
+    if (!path.endsWith('.md') || isAuthorityHome(path) || GENERATED_FILES.has(path)) continue;
+    const text = readRepoFile(repoRoot, path);
+    if (text === null) continue;
     for (const { line, sentence } of sentences(text)) {
       const kinds = CLAIM_KINDS.filter(([, pattern]) => pattern.test(sentence)).map(
         ([kind]) => kind
       );
       if (kinds.length === 0 || isLocalWorkflow(sentence, kinds)) continue;
-      const cited = citedTargets(path, sentence);
-      if (cited.some(owns)) continue;
-      findings.push({ path, line, kind: kinds[0], claim: sentence, cited });
+      if (ownerCitations(path, sentence).some(owns)) continue;
+      findings.push({
+        path,
+        line,
+        kind: kinds[0],
+        claim: sentence,
+        cited: citedTargets(path, sentence),
+      });
     }
   }
   return findings;

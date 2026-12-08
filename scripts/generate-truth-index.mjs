@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { collectTruthModel, serializeTruthModel } from './lib/truth-model.mjs';
+import { collectTruthModel, readRepoFile, serializeTruthModel } from './lib/truth-model.mjs';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -19,10 +19,7 @@ if (blocking.length > 0) {
 }
 const text = serializeTruthModel(model);
 if (check) {
-  let current = null;
-  try {
-    current = readFileSync(output, 'utf8');
-  } catch {}
+  const current = readRepoFile(repoRoot, 'docs/core/truth-index.json');
   if (current !== text) {
     console.error(
       'docs/core/truth-index.json is not current; run node scripts/generate-truth-index.mjs'

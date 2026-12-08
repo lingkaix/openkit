@@ -324,11 +324,13 @@ test('census: a legacy citation registers only inside the DM-8 archive and a sym
   git('tag', 'legacy-docs-20261205', git('write-tree')); // DM-8 archive tag
   rmSync(join(root, 'docs/specs'), { recursive: true });
   symlinkSync('storage.md', join(root, 'docs/core/linked.md'));
-  // DM-8: only an archived file resolves; C1: a symlink is not a regular file, so it is no owner.
+  // DM-8: only an archived file resolves; C1: a symlink is not a regular file, so it is no owner,
+  // and the census reports it as an unsupported entry.
   assert.deepEqual(claimsByPath(root), [
     'apps/absent/README.md must',
     'apps/linked/README.md must',
     'apps/live-path/README.md must',
+    'docs/core/linked.md unsupported',
   ]);
 });
 
@@ -340,4 +342,74 @@ test('census: the public checker stays green and reports the census count as adv
   // C4: the census is advisory while the live count is above 30.
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).advisory.authorityClaims, { total: 1, must: 1 });
+});
+
+test('census fix r1: linked truth sources of every reader end in a structured unsupported result, unread', (t) => {
+  const root = fixture();
+  const outside = mkdtempSync(join(tmpdir(), 'truth-outside-'));
+  t.after(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  // Each linked target lies outside the repository and carries a marker that would surface if read.
+  writeFileSync(join(outside, 'doctrine.md'), '# Doctrine\n\n**D-P999** outside principle\n');
+  writeFileSync(join(outside, 'source.ts'), 'it("[C-OUTSIDE] witness", () => {});\n');
+  writeFileSync(join(outside, 'story.story.md'), story(['C-OUTSIDE']));
+  rmSync(join(root, 'docs/engineering-doctrine.md'));
+  symlinkSync(join(outside, 'doctrine.md'), join(root, 'docs/engineering-doctrine.md'));
+  symlinkSync(join(outside, 'source.ts'), join(root, 'apps/linked.ts'));
+  symlinkSync(join(outside, 'story.story.md'), join(root, 'tests/stories/linked.story.md'));
+  const result = run('check-truth-envelope.mjs', ['--root', root]);
+  // C1/C4: the public envelope completes with structured output and never reads a linked target.
+  const output = JSON.parse(result.stdout);
+  assert.equal(result.status, 1);
+  assert.deepEqual(
+    output.diagnostics
+      .filter(({ class: kind }) => kind === 'unsupported')
+      .map(({ message }) => message.split(':')[0])
+      .sort(),
+    ['apps/linked.ts', 'docs/engineering-doctrine.md', 'tests/stories/linked.story.md']
+  );
+  assert.doesNotMatch(result.stdout, /D-P999|C-OUTSIDE/u);
+});
+
+test('census fix r1: only a citation that names the owner of the claim registers it', (t) => {
+  const root = censusRoot(t, {
+    'AGENTS.md':
+      '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| DA-2 | Retained data extends additively. | judgment | D-P4 |',
+    'docs/core/storage.md': '# Storage',
+    // C2 + DM: owner phrases and a rule-ID link to its home identify the owner.
+    'apps/defined/README.md': 'Storage MUST keep receipts as defined in `docs/core/storage.md`.',
+    'apps/rule-link/README.md': 'Receipts MUST follow [DA-2](../../AGENTS.md) when they change.',
+    // C2: an expressly disclaimed, contrasted or incidental reference does not name the owner.
+    'apps/disclaimed/README.md':
+      'Storage MUST rotate keys, which is not owned by [Storage](../../docs/core/storage.md).',
+    'apps/contrast/README.md':
+      'Storage MUST drop receipts after a day, unlike (`docs/core/storage.md`).',
+    'apps/incidental/README.md':
+      'Core MUST keep receipts the way [storage](../../docs/core/storage.md) keeps sessions.',
+    // C2: a rule-ID link registers only at the home that defines that rule ID.
+    'apps/wrong-home/README.md': 'Receipts MUST follow [DA-3](../../AGENTS.md) when they change.',
+  });
+  assert.deepEqual(claimsByPath(root), [
+    'apps/contrast/README.md must',
+    'apps/disclaimed/README.md must',
+    'apps/incidental/README.md must',
+    'apps/wrong-home/README.md must',
+  ]);
+});
+
+test('census fix r1: R-4 local words without a local development instruction stay reported', (t) => {
+  const root = censusRoot(t, {
+    // C3: run-time requirements phrased only with local-workflow vocabulary.
+    'apps/confined/README.md':
+      'Test files in this directory MUST only use files in this directory.',
+    'apps/no-use/README.md': 'This package MUST NOT use files from this directory for local tests.',
+    // R-4: a positively identified local tooling instruction stays exempt.
+    'apps/tooling/README.md': 'You MUST NOT run `pnpm build` from this directory.',
+  });
+  assert.deepEqual(claimsByPath(root), [
+    'apps/confined/README.md must',
+    'apps/no-use/README.md must',
+  ]);
 });

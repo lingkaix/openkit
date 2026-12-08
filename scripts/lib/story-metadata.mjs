@@ -137,16 +137,16 @@ function validateGapPath(repoRoot, entry, sourceName) {
   }
 }
 
-/** Validates one parsed Story, its gap markers, and its owning contract IDs. */
-export function validateStoryDocument(story, repoRoot, sourceName) {
+/** Validates one parsed Story, its gap markers, and its owning contract IDs (read unless supplied). */
+export function validateStoryDocument(story, repoRoot, sourceName, targetIds = null) {
   validateStoryMetadata(story.metadata, sourceName);
   validateStoryBodySections(story.body, sourceName);
   validateStoryHasNoFencedCode(story.body, sourceName);
   const anchors = parseStoryAnchors(story.metadata, sourceName);
   for (const entry of anchors) validateGapPath(repoRoot, entry, sourceName);
-  const targetIds = new Set(readContractTargets(repoRoot).map((target) => target.id));
+  const ids = targetIds ?? new Set(readContractTargets(repoRoot).map((target) => target.id));
   for (const id of anchors.filter(isAnchorId)) {
-    if (!targetIds.has(id)) throw new Error(`${sourceName} references unknown owning ID: ${id}`);
+    if (!ids.has(id)) throw new Error(`${sourceName} references unknown owning ID: ${id}`);
   }
   deriveStoryEnvelope(story.metadata);
 }
