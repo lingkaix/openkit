@@ -24,8 +24,46 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { retainPreparedTestNanoHostSubmission } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { createTestStore, disposeTestStore } from './test-support/store.js';
+import { createTestStore, deleteTestAuthSession, disposeTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+
+describe('credential-current operation admission', () => {
+  it('classifies a deleted AuthSession at repeated admission as unauthenticated', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'resolver-session-currentness-'));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    const ownerUserId = ensureLocalUser(coreDb);
+    const store = createTestStore({ dataRoot });
+    const workspace = await store.createWorkspace('Session currentness');
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId });
+    const auth = createBetterAuth(coreDb, { env: {} });
+    const session = await (await auth.$context).internalAdapter.createSession(ownerUserId);
+    const actor: Actor = {
+      kind: 'session',
+      userId: ownerUserId,
+      sessionId: session!.id,
+    };
+    const admit = () =>
+      admitOperation(
+        OPERATION_DEFINITIONS['workspace.list'],
+        {},
+        { kind: 'public', actor },
+        { coreDb, store, dataRoot }
+      );
+    try {
+      const initial = await admit();
+      initial.release?.();
+      deleteTestAuthSession(coreDb, session!.id);
+      await expect(admit()).rejects.toMatchObject({
+        code: 'core.auth.unauthenticated',
+        message: 'Authentication required.',
+        status: 401,
+      });
+    } finally {
+      await disposeTestStore(dataRoot, coreDb);
+    }
+  });
+});
 
 describe('quarantined Workspace native admission', () => {
   it('diagnoses only an eligible viewer and preserves the outsider response before history reads', async () => {
