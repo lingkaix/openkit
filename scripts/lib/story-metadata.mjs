@@ -1,24 +1,40 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { parseFrontmatter, storyFrontmatterSchema, truthEnvelopeSchema } from './doc-fields.mjs';
+import { admit, parseRepoJson, readRepoFile, truthError } from './repo-reader.mjs';
 import { readContractTargets } from './truth-targets.mjs';
 
-const STORY_ACCEPTANCE_PATH = new URL('../../docs/core/story-acceptance.json', import.meta.url);
-const storyAcceptance = JSON.parse(readFileSync(STORY_ACCEPTANCE_PATH, 'utf8'));
+const IMPLEMENTATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+export const STORY_ACCEPTANCE = 'docs/core/story-acceptance.json';
 
-if (
-  storyAcceptance.schemaVersion !== 1 ||
-  storyAcceptance.kind !== 'openkit-story-acceptance/v1' ||
-  typeof storyAcceptance.owner !== 'string' ||
-  !Array.isArray(storyAcceptance.requiredSections) ||
-  !Array.isArray(storyAcceptance.optionalSections)
-) {
-  throw new Error('docs/core/story-acceptance.json is not an owned story-acceptance contract.');
+/** Validates the owned Story acceptance table text. */
+export function parseStoryAcceptance(text) {
+  const table = parseRepoJson(STORY_ACCEPTANCE, text);
+  if (
+    table?.schemaVersion !== 1 ||
+    table.kind !== 'openkit-story-acceptance/v1' ||
+    typeof table.owner !== 'string' ||
+    !Array.isArray(table.requiredSections) ||
+    !Array.isArray(table.optionalSections)
+  ) {
+    throw truthError('schema', STORY_ACCEPTANCE, 'is not an owned story-acceptance contract');
+  }
+  return table;
 }
 
-export const REQUIRED_STORY_SECTIONS = Object.freeze([...storyAcceptance.requiredSections]);
-export const OPTIONAL_STORY_SECTIONS = Object.freeze([...storyAcceptance.optionalSections]);
+/** Reads the Story acceptance table at call time through the confined repository reader. */
+export function readStoryAcceptance(root) {
+  const text = readRepoFile(root, STORY_ACCEPTANCE);
+  if (text === null)
+    throw truthError(
+      admit(root, STORY_ACCEPTANCE) === 'missing' ? 'missing' : 'unsupported',
+      STORY_ACCEPTANCE,
+      'entry, not read'
+    );
+  return parseStoryAcceptance(text);
+}
 
 const ANCHOR_ID = /^[AC]-[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 const LEGACY_GAP = /^legacy:docs\/specs\/20\d{6}-[a-z0-9_]+\.md(?:#[^\s]+)?$/u;
@@ -95,7 +111,13 @@ export function validateStoryHasNoFencedCode(body, sourceName = 'story') {
 }
 
 /** Validates the owned Story body section list. */
-export function validateStoryBodySections(body, sourceName = 'story') {
+export function validateStoryBodySections(
+  body,
+  sourceName = 'story',
+  acceptance = readStoryAcceptance(IMPLEMENTATION_ROOT)
+) {
+  const required = acceptance.requiredSections;
+  const optional = acceptance.optionalSections;
   const seen = new Set();
   let insideFence = false;
   for (const line of body.split('\n')) {
@@ -107,13 +129,13 @@ export function validateStoryBodySections(body, sourceName = 'story') {
     const match = /^## (.+)$/.exec(line);
     if (!match) continue;
     const section = match[1].trim();
-    if (!REQUIRED_STORY_SECTIONS.includes(section) && !OPTIONAL_STORY_SECTIONS.includes(section)) {
+    if (!required.includes(section) && !optional.includes(section)) {
       throw new Error(`${sourceName} has unknown section: ${section}`);
     }
     if (seen.has(section)) throw new Error(`${sourceName} has duplicate section: ${section}`);
     seen.add(section);
   }
-  for (const section of REQUIRED_STORY_SECTIONS) {
+  for (const section of required) {
     if (!seen.has(section))
       throw new Error(`${sourceName} is missing required section: ${section}`);
   }
@@ -138,9 +160,15 @@ function validateGapPath(repoRoot, entry, sourceName) {
 }
 
 /** Validates one parsed Story, its gap markers, and its owning contract IDs (read unless supplied). */
-export function validateStoryDocument(story, repoRoot, sourceName, targetIds = null) {
+export function validateStoryDocument(
+  story,
+  repoRoot,
+  sourceName,
+  targetIds = null,
+  acceptance = null
+) {
   validateStoryMetadata(story.metadata, sourceName);
-  validateStoryBodySections(story.body, sourceName);
+  validateStoryBodySections(story.body, sourceName, acceptance ?? readStoryAcceptance(repoRoot));
   validateStoryHasNoFencedCode(story.body, sourceName);
   const anchors = parseStoryAnchors(story.metadata, sourceName);
   for (const entry of anchors) validateGapPath(repoRoot, entry, sourceName);

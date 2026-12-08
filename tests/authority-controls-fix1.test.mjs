@@ -77,9 +77,11 @@ test('R-4 preserves three product rules, including runtime restrictions with loc
   const actual = findUnregisteredAuthorityClaims(root)
     .map((c) => c.path)
     .sort();
+  // Ruling CENSUS-SYNTAX S3: the local setup instruction is reported too (TA-7 disposition).
   assert.deepEqual(actual, [
     'apps/runtime-read/README.md',
     'apps/runtime-run/README.md',
     'apps/runtime-start/README.md',
+    'apps/setup/README.md',
   ]);
 });

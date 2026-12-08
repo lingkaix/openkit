@@ -60,8 +60,10 @@ test('R-4 leaves product ownership and serving preconditions in the census', (t)
   const actual = findUnregisteredAuthorityClaims(root)
     .map(({ path }) => path)
     .sort();
+  // Ruling CENSUS-SYNTAX S3: the local setup instruction is reported too (TA-7 disposition).
   assert.deepEqual(actual, [
     'apps/file-mention/README.md',
+    'apps/local-setup/README.md',
     'apps/ownership/README.md',
     'apps/runtime-command/README.md',
   ]);

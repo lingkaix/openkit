@@ -92,10 +92,12 @@ test('file-local workflow exemption does not hide explicit product authority', (
   const actual = findUnregisteredAuthorityClaims(root)
     .map(({ path }) => path)
     .sort();
+  // Ruling CENSUS-SYNTAX: S3 reports the local instruction in README.md; S2(b) registers the
+  // WEB-D1 and WEB-D2 defining rows in their own home (TA-7 disposition in the unit ledger).
   assert.deepEqual(actual, [
+    'README.md',
     'apps/command-word/README.md',
     'apps/hyphenated-id/README.md',
     'apps/inline-owner/README.md',
-    'apps/local/AGENTS.md',
   ]);
 });

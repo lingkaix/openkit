@@ -54,6 +54,11 @@ function fixture() {
     })
   );
   write(root, 'docs/core/vault.md', '# Vault\n');
+  write(
+    root,
+    'docs/core/story-acceptance.json',
+    readFileSync(join(repoRoot, 'docs/core/story-acceptance.json'), 'utf8')
+  );
   write(root, 'tests/stories/fixture-story.story.md', story());
   write(root, 'apps/core/contract.test.ts', 'it("[C-W4/W6/W9] witness", () => {});\n');
   return root;
@@ -286,7 +291,7 @@ test('census: each claim kind without an owner is reported and an owner in each 
   ]);
 });
 
-test('census: R-4 local workflow stays out, local-looking product claims stay in', (t) => {
+test('census: local workflow and local-looking product claims are both reported', (t) => {
   const root = censusRoot(t, {
     'apps/green/README.md':
       'Before you run the local tests, you MUST run `pnpm install` in this directory.',
@@ -301,8 +306,10 @@ test('census: R-4 local workflow stays out, local-looking product claims stay in
     'apps/wrapped/README.md':
       'To run the local tests in this directory you must\nkeep every Workspace receipt in Core storage.',
   });
+  // Ruling CENSUS-SYNTAX S3: no locality exemption; S2(b): the LOC-1 row is its own home.
   assert.deepEqual(claimsByPath(root), [
     'apps/effect/README.md must',
+    'apps/green/README.md must',
     'apps/serving/README.md must',
     'apps/wrapped/README.md must',
     'apps/writer/README.md must',
@@ -378,38 +385,124 @@ test('census fix r1: only a citation that names the owner of the claim registers
     'AGENTS.md':
       '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| DA-2 | Retained data extends additively. | judgment | D-P4 |',
     'docs/core/storage.md': '# Storage',
-    // C2 + DM: owner phrases and a rule-ID link to its home identify the owner.
+    // Ruling CENSUS-SYNTAX S2: an owner phrase is prose and never registers.
     'apps/defined/README.md': 'Storage MUST keep receipts as defined in `docs/core/storage.md`.',
+    // S2(b): a rule-ID link to the home that defines it registers.
     'apps/rule-link/README.md': 'Receipts MUST follow [DA-2](../../AGENTS.md) when they change.',
-    // C2: an expressly disclaimed, contrasted or incidental reference does not name the owner.
     'apps/disclaimed/README.md':
       'Storage MUST rotate keys, which is not owned by [Storage](../../docs/core/storage.md).',
+    // S2(a): a sentence-final parenthetical of citations registers whatever the prose says.
     'apps/contrast/README.md':
       'Storage MUST drop receipts after a day, unlike (`docs/core/storage.md`).',
     'apps/incidental/README.md':
       'Core MUST keep receipts the way [storage](../../docs/core/storage.md) keeps sessions.',
-    // C2: a rule-ID link registers only at the home that defines that rule ID.
+    // S2(b): a rule-ID link registers only at the home that defines that rule ID.
     'apps/wrong-home/README.md': 'Receipts MUST follow [DA-3](../../AGENTS.md) when they change.',
   });
   assert.deepEqual(claimsByPath(root), [
-    'apps/contrast/README.md must',
+    'apps/defined/README.md must',
     'apps/disclaimed/README.md must',
     'apps/incidental/README.md must',
     'apps/wrong-home/README.md must',
   ]);
 });
 
-test('census fix r1: R-4 local words without a local development instruction stay reported', (t) => {
+test('census fix r1: local vocabulary never hides a normative sentence', (t) => {
   const root = censusRoot(t, {
-    // C3: run-time requirements phrased only with local-workflow vocabulary.
     'apps/confined/README.md':
       'Test files in this directory MUST only use files in this directory.',
     'apps/no-use/README.md': 'This package MUST NOT use files from this directory for local tests.',
-    // R-4: a positively identified local tooling instruction stays exempt.
+    // Ruling CENSUS-SYNTAX S3: a local tooling instruction with MUST NOT is reported too.
     'apps/tooling/README.md': 'You MUST NOT run `pnpm build` from this directory.',
   });
   assert.deepEqual(claimsByPath(root), [
     'apps/confined/README.md must',
     'apps/no-use/README.md must',
+    'apps/tooling/README.md must',
   ]);
+});
+
+// Ruling CENSUS-SYNTAX controls (S1 envelope boundary, S2 two registration forms, S3 no locality).
+test('census syntax S1: enumeration, parse and acceptance-table failures end in structured JSON', (t) => {
+  const cases = [
+    [
+      'docs/roles',
+      (root) => {
+        rmSync(join(root, 'docs/roles'), { recursive: true });
+        write(root, 'docs/roles', 'not a directory\n');
+      },
+      'unsupported',
+    ],
+    [
+      'docs/core/lifecycle-contract.json',
+      (root) => {
+        write(root, 'docs/core/lifecycle-contract.json', '{ "transitions": [\n');
+      },
+      'parse',
+    ],
+    [
+      'docs/core/story-acceptance.json',
+      (root) => {
+        rmSync(join(root, 'docs/core/story-acceptance.json'));
+        mkdirSync(join(root, 'docs/core/story-acceptance.json'));
+      },
+      'unsupported',
+    ],
+  ];
+  for (const [path, breakIt, diagnosticClass] of cases) {
+    const root = fixture();
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    breakIt(root);
+    const result = run('check-truth-envelope.mjs', ['--root', root]);
+    // S1: the envelope prints its JSON and names the failing path with a class.
+    assert.equal(result.status, 1, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.ok(
+      output.diagnostics.some((d) => d.path === path && d.class === diagnosticClass),
+      `${path}: ${result.stdout}`
+    );
+  }
+});
+
+test('census syntax S2: only an owner parenthetical or a rule-ID home link registers a claim', (t) => {
+  const root = censusRoot(t, {
+    'AGENTS.md':
+      '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| DA-2 | Retained data extends additively. | judgment | D-P4 |',
+    'docs/core/storage.md': '# Storage',
+    'apps/web/AGENTS.md':
+      '| ID | Rule | Enforced-by | Traces to |\n|---|---|---|---|\n| WEB-D9 | Components MUST use bridge tokens. | judgment | D-P6 |',
+    // S2(a) and S2(b) register.
+    'apps/paren/README.md':
+      'Storage MUST keep receipts ([Storage](../../docs/core/storage.md); `AGENTS.md`).',
+    'apps/rule-link/README.md': 'Retained data MUST follow [DA-2](../../AGENTS.md).',
+    // Every other form stays in the census.
+    'apps/see/README.md': 'Storage MUST keep receipts; see [Storage](../../docs/core/storage.md).',
+    'apps/inline/README.md': 'The [Storage](../../docs/core/storage.md) layer MUST keep receipts.',
+    'apps/specified/README.md':
+      'Storage MUST keep receipts as specified in [Storage](../../docs/core/storage.md).',
+    'apps/not-governed/README.md':
+      'Storage MUST keep receipts, not governed by [Storage](../../docs/core/storage.md).',
+    'apps/extra-words/README.md': 'Storage MUST keep receipts (see `docs/core/storage.md`).',
+    'apps/mid-sentence/README.md':
+      'Storage MUST keep receipts (`docs/core/storage.md`) for every Workspace.',
+  });
+  assert.deepEqual(claimsByPath(root), [
+    'apps/extra-words/README.md must',
+    'apps/inline/README.md must',
+    'apps/mid-sentence/README.md must',
+    'apps/not-governed/README.md must',
+    'apps/see/README.md must',
+    'apps/specified/README.md must',
+  ]);
+});
+
+test('census syntax S3: a local instruction with MUST and a mixed local and product sentence are reported', (t) => {
+  const root = censusRoot(t, {
+    'apps/local/README.md': 'You MUST run `pnpm test` in this directory.',
+    'apps/mixed/README.md':
+      'You MUST run `pnpm test` in this directory, and this package MUST NOT run files from this directory.',
+    'apps/plain/README.md': 'Run `pnpm test` in this directory.',
+  });
+  // S3: no locality exemption; a plain imperative without a normative keyword is no claim.
+  assert.deepEqual(claimsByPath(root), ['apps/local/README.md must', 'apps/mixed/README.md must']);
 });

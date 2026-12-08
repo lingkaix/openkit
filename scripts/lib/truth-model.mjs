@@ -1,16 +1,21 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { admit, parseRepoJson, readRepoFile, truthError } from './repo-reader.mjs';
 import {
   deriveStoryEnvelope,
   isAnchorId,
+  parseStoryAcceptance,
   parseStoryAnchors,
   parseStoryDocument,
+  STORY_ACCEPTANCE,
   validateStoryDocument,
 } from './story-metadata.mjs';
 import { contractTargets, LIFECYCLE_CONTRACT } from './truth-targets.mjs';
+
+export { readRepoFile };
 
 const IMPLEMENTATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const BIOME = resolve(IMPLEMENTATION_ROOT, 'node_modules/.bin/biome');
@@ -29,38 +34,20 @@ const RULE_ID = /^[A-Z]{1,3}(?:-[A-Z]+)?-[A-Z]?\d+[a-f]?$/u;
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.turbo', 'temp', 'target']);
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs']);
 
-/** Classifies a repository path with lstat; a symlink, a symlinked parent, or any non-regular entry is 'unsupported'. */
-function admit(root, path) {
-  const absolute = resolve(root, path);
-  const inside = relative(root, absolute);
-  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return 'unsupported';
-  let stat;
-  try {
-    stat = lstatSync(absolute);
-  } catch {
-    return 'missing';
-  }
-  if (!stat.isFile() || realpathSync(absolute) !== join(realpathSync(root), inside))
-    return 'unsupported';
-  return 'file';
-}
-
-/** The one reader of the truth checker: returns the text of an admitted regular file, otherwise null. */
-export function readRepoFile(root, path) {
-  return admit(root, path) === 'file' ? readFileSync(join(root, path), 'utf8') : null;
-}
-
 /** Reads a truth source through the shared reader; a missing or unsupported entry becomes a diagnostic. */
 function readSource(root, path, diagnostics) {
   const text = readRepoFile(root, path);
   if (text === null) {
-    const entry = admit(root, path);
-    diagnostics.push({ class: entry, message: `${path}: ${entry} entry, not read` });
+    const entry = admit(root, path) === 'missing' ? 'missing' : 'unsupported';
+    diagnostics.push({ class: entry, path, message: `${path}: ${entry} entry, not read` });
   }
   return text;
 }
 
+/** Lists non-directory entries below an admitted directory; symlinked directories are entries. */
 function walk(root, dir, files = []) {
+  if (dir !== '' && admit(root, dir) !== 'directory')
+    throw truthError('unsupported', dir, 'not a directory inside the repository');
   for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
     const path = dir ? `${dir}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
@@ -124,20 +111,11 @@ function doctrineTargets(root, diagnostics) {
 
 function storyFiles(root) {
   const dir = 'tests/stories';
-  if (!existsSync(join(root, dir))) return [];
-  const files = [];
-  for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
-    // Non-directory entries of any type are listed so that the shared reader reports a link.
-    if (!entry.isDirectory() && entry.name.endsWith('.story.md'))
-      files.push(`${dir}/${entry.name}`);
-    if (entry.isDirectory()) {
-      for (const nested of readdirSync(join(root, dir, entry.name), { withFileTypes: true })) {
-        if (!nested.isDirectory() && nested.name.endsWith('.story.md'))
-          files.push(`${dir}/${entry.name}/${nested.name}`);
-      }
-    }
-  }
-  return files.sort();
+  if (admit(root, dir) === 'missing') return [];
+  // Every non-directory entry is listed so that the shared reader reports a link; depth stays two.
+  return walk(root, dir)
+    .filter((file) => file.endsWith('.story.md') && file.split('/').length <= 4)
+    .sort();
 }
 
 function addTarget(map, target, diagnostics) {
@@ -152,7 +130,7 @@ function addTarget(map, target, diagnostics) {
 
 function scanTestTags(root, edges, diagnostics) {
   const files = ['apps', 'packages'].flatMap((dir) =>
-    existsSync(join(root, dir)) ? walk(root, dir) : []
+    admit(root, dir) === 'missing' ? [] : walk(root, dir)
   );
   for (const file of files.sort()) {
     if (![...SOURCE_EXTS].some((ext) => file.endsWith(ext)) || file.endsWith('.story.md')) continue;
@@ -210,6 +188,30 @@ function checkEnforcers(root, scripts, cell, source, diagnostics) {
   }
 }
 
+/** Rule rows with an ID from every AGENTS.md and role file; each row's file is that ID's home. */
+function ruleRows(repoRoot, diagnostics) {
+  const out = [];
+  const missingRoles = admit(repoRoot, 'docs/roles') === 'missing';
+  const roles = missingRoles ? [] : walk(repoRoot, 'docs/roles');
+  if (missingRoles)
+    diagnostics.push({
+      class: 'missing',
+      path: 'docs/roles',
+      message: 'docs/roles: missing entry',
+    });
+  const ruleFiles = [
+    ...walk(repoRoot, '').filter((file) => file.endsWith('AGENTS.md')),
+    ...roles.filter((file) => file.endsWith('.md')),
+  ];
+  for (const file of ruleFiles) {
+    const text = readSource(repoRoot, file, diagnostics);
+    if (text === null) continue;
+    for (const { cells, line } of rows(text))
+      if (RULE_ID.test(cells[0])) out.push({ id: cells[0], file, line, cells });
+  }
+  return out;
+}
+
 /** Collects the truth registry inputs without mutating their owning sources. */
 export function collectTruthModel(repoRoot) {
   const diagnostics = [];
@@ -223,19 +225,25 @@ export function collectTruthModel(repoRoot) {
   for (const target of doctrineTargets(repoRoot, diagnostics))
     addTarget(targets, target, diagnostics);
   const contract = readSource(repoRoot, LIFECYCLE_CONTRACT, diagnostics);
-  const contractTargetList = contract === null ? [] : contractTargets(JSON.parse(contract));
+  const contractTargetList =
+    contract === null ? [] : contractTargets(parseRepoJson(LIFECYCLE_CONTRACT, contract));
   for (const target of contractTargetList)
     addTarget(targets, { ...target, projection: true }, diagnostics);
   const contractIds = new Set(contractTargetList.map((target) => target.id));
-  const scripts =
-    JSON.parse(readSource(repoRoot, 'package.json', diagnostics) ?? '{}').scripts ?? {};
+  const packageJson = readSource(repoRoot, 'package.json', diagnostics) ?? '{}';
+  const scripts = parseRepoJson('package.json', packageJson).scripts ?? {};
+  const stories = storyFiles(repoRoot);
+  const acceptanceText = stories.length
+    ? readSource(repoRoot, STORY_ACCEPTANCE, diagnostics)
+    : null;
+  const acceptance = acceptanceText === null ? null : parseStoryAcceptance(acceptanceText);
 
-  for (const file of storyFiles(repoRoot)) {
+  for (const file of acceptance ? stories : []) {
     const text = readSource(repoRoot, file, diagnostics);
     if (text === null) continue;
     try {
       const story = parseStoryDocument(text, file);
-      validateStoryDocument(story, repoRoot, file, contractIds);
+      validateStoryDocument(story, repoRoot, file, contractIds, acceptance);
       const envelope = deriveStoryEnvelope(story.metadata);
       const anchors = parseStoryAnchors(story.metadata, file);
       if (targets.has(envelope.id)) {
@@ -272,31 +280,22 @@ export function collectTruthModel(repoRoot) {
   }
 
   const ruleOrphans = [];
-  const ruleFiles = [
-    ...walk(repoRoot, '').filter((file) => file.endsWith('AGENTS.md')),
-    ...walk(repoRoot, 'docs/roles').filter((file) => file.endsWith('.md')),
-  ];
-  for (const file of ruleFiles) {
-    const text = readSource(repoRoot, file, diagnostics);
-    if (text === null) continue;
-    for (const { cells, line } of rows(text)) {
-      const [id, , enforcedBy, traces] = cells;
-      if (!RULE_ID.test(id)) continue;
-      const source = `${file}:${line}`;
-      addTarget(
-        targets,
-        { id, kind: 'rule', source, projection: true, enforcedBy, traces },
-        diagnostics
-      );
-      checkEnforcers(repoRoot, scripts, enforcedBy, source, diagnostics);
-      const traceTokens = traces
-        .split(',')
-        .map((token) => token.trim())
-        .filter(Boolean);
-      if (traceTokens.length === 0) ruleOrphans.push({ kind: 'rule-without-trace', id, source });
-      for (const trace of traceTokens) {
-        edges.push({ kind: 'rule-trace', from: id, to: trace, source });
-      }
+  for (const { id, file, line, cells } of ruleRows(repoRoot, diagnostics)) {
+    const [, , enforcedBy, traces] = cells;
+    const source = `${file}:${line}`;
+    addTarget(
+      targets,
+      { id, kind: 'rule', source, projection: true, enforcedBy, traces },
+      diagnostics
+    );
+    checkEnforcers(repoRoot, scripts, enforcedBy, source, diagnostics);
+    const traceTokens = traces
+      .split(',')
+      .map((token) => token.trim())
+      .filter(Boolean);
+    if (traceTokens.length === 0) ruleOrphans.push({ kind: 'rule-without-trace', id, source });
+    for (const trace of traceTokens) {
+      edges.push({ kind: 'rule-trace', from: id, to: trace, source });
     }
   }
 
@@ -391,22 +390,54 @@ export function collectTruthModel(repoRoot) {
   };
 }
 
-/** Validates the generated registry and returns normalized diagnostics. */
+const EMPTY_MODEL = {
+  schemaVersion: 1,
+  kind: 'openkit-truth-index/v1',
+  units: [],
+  targets: [],
+  edges: [],
+  gaps: [],
+  orphans: [],
+};
+
+/** S1: one structured diagnostic (class, repository path, message) for any error that escaped. */
+function boundaryDiagnostic(repoRoot, error) {
+  const absolute = typeof error?.path === 'string' ? error.path : null;
+  const path = error?.truthPath ?? (absolute ? relative(repoRoot, absolute) : '');
+  const message = (error instanceof Error ? error.message : String(error)).replaceAll(
+    `${resolve(repoRoot)}/`,
+    ''
+  );
+  return { class: error?.diagnosticClass ?? 'error', path, message };
+}
+
+/** Validates the generated registry and returns normalized diagnostics; it never throws. */
 export function checkTruthModel(repoRoot) {
-  const { diagnostics, model } = collectTruthModel(repoRoot);
-  const out = [...diagnostics];
-  for (const orphan of model.orphans)
-    out.push({ class: 'orphan', message: `${orphan.source}: ${orphan.kind} ${orphan.id}` });
-  for (const gap of model.gaps)
-    out.push({
-      class: gap.kind,
-      message: `${gap.source}: gap ${gap.id}${gap.story ? ` in ${gap.story}` : ''}`,
-    });
-  const counts = {};
-  for (const diagnostic of out) counts[diagnostic.class] = (counts[diagnostic.class] ?? 0) + 1;
-  // The authority census is advisory: it never changes `ok`, `counts`, or `diagnostics`.
-  const authorityClaims = findUnregisteredAuthorityClaims(repoRoot);
-  return { ok: out.length === 0, counts, diagnostics: out, model, authorityClaims };
+  try {
+    const { diagnostics, model } = collectTruthModel(repoRoot);
+    const out = [...diagnostics];
+    for (const orphan of model.orphans)
+      out.push({ class: 'orphan', message: `${orphan.source}: ${orphan.kind} ${orphan.id}` });
+    for (const gap of model.gaps)
+      out.push({
+        class: gap.kind,
+        message: `${gap.source}: gap ${gap.id}${gap.story ? ` in ${gap.story}` : ''}`,
+      });
+    const counts = {};
+    for (const diagnostic of out) counts[diagnostic.class] = (counts[diagnostic.class] ?? 0) + 1;
+    // The authority census is advisory: it never changes `ok`, `counts`, or `diagnostics`.
+    const authorityClaims = findUnregisteredAuthorityClaims(repoRoot);
+    return { ok: out.length === 0, counts, diagnostics: out, model, authorityClaims };
+  } catch (error) {
+    const diagnostic = boundaryDiagnostic(repoRoot, error);
+    return {
+      ok: false,
+      counts: { [diagnostic.class]: 1 },
+      diagnostics: [diagnostic],
+      model: EMPTY_MODEL,
+      authorityClaims: [],
+    };
+  }
 }
 
 // Authority homes by family, as root AGENTS.md section DM defines them. Only these register a claim.
@@ -435,31 +466,11 @@ const CLAIM_KINDS = [
   ],
   ['rule-id', new RegExp(INLINE_RULE_ID, 'u')],
 ];
-// R-4 local workflow: a local scope phrase, only commands from this list, only words from this list.
-const LOCAL_SCOPE =
-  /\b(?:this (?:directory|package|folder|file)|locally|local (?:tests?|setup))\b/iu;
-const LOCAL_COMMAND =
-  /^(?:pnpm|node)(?: (?:test|install|build|lint|typecheck|format|run|--test|--frozen-lockfile|--prefer-offline))+$/u;
-const LOCAL_WORDS = new Set(
-  'a an the to you must not run use in from for before after this its it here directory package folder file files local locally test tests setup set up install build lint typecheck format command commands first only when and or of with inside names lowercase judgment'.split(
-    ' '
-  )
-);
-// C3: the sentence must also be positively a local instruction or a file-naming convention.
-const LOCAL_INSTRUCTION = /\byou (?:must|shall)(?: not)? (?:run|install) `[^`]+`/iu;
-const LOCAL_CONVENTION =
-  /\bfiles in this (?:directory|folder|package) (?:must|shall)(?: not)? use (?:lowercase|kebab-case) names\b/iu;
-// C2: a citation is a Markdown link, a backtick span, or a legacy marker; only these forms name the
-// owner of the claim, and an adjacent negation or contrast disclaims it.
-const CITE = '(?:\\[[^\\]]*\\]\\([^)\\s]+\\)|`[^`\\s]+`|legacy:[^\\s`)\\],;]+)';
-const OWNER_FORMS = [
-  `\\((?:see )?${CITE}(?:(?:, |; | and )${CITE})*\\)`,
-  `\\b(?:owned by|owners? (?:is|are)|defined (?:in|by)|specified in|governed by|stated in|see|per|according to) (?:the )?${CITE}`,
-  `${CITE} (?:owns|defines|governs|is the (?:owner|source of truth))\\b`,
-].map((form) => new RegExp(form, 'giu'));
+// S2: a citation is a backticked span or a Markdown link; (a) a sentence-final parenthetical that
+// holds only citations, (b) a Markdown link whose text is a rule ID.
+const CITE = '(?:`[^`\\s]+`|\\[[^\\]]*\\]\\([^)\\s]+\\))';
+const OWNER_PARENTHETICAL = new RegExp(`\\((${CITE}(?:[,;] ?${CITE})*)\\)[.!?]?$`, 'u');
 const RULE_LINK = new RegExp(`\\[(${INLINE_RULE_ID})\\]\\([^)\\s]+\\)`, 'gu');
-const DISCLAIMER =
-  /\b(?:not|never|unlike|instead of|rather than|other than|except|nor|no)[\s,:]*$/iu;
 
 function isAuthorityHome(path) {
   return !GENERATED_FILES.has(path) && AUTHORITY_HOMES.some((home) => home.test(path));
@@ -523,48 +534,41 @@ function citedTargets(path, sentence) {
   });
 }
 
-/** Citations in an owner form; a rule-ID link also carries the ID that its home must define. */
-function ownerCitations(path, sentence) {
-  const owners = [];
-  const named = (match) => !DISCLAIMER.test(sentence.slice(0, match.index));
-  for (const form of OWNER_FORMS)
-    for (const match of sentence.matchAll(form))
-      if (named(match)) owners.push(...citedTargets(path, match[0]).map((target) => ({ target })));
-  for (const match of sentence.matchAll(RULE_LINK))
-    if (named(match))
-      owners.push(...citedTargets(path, match[0]).map((target) => ({ target, id: match[1] })));
-  return owners;
-}
-
-function isLocalWorkflow(sentence, kinds) {
-  if (kinds.some((kind) => kind === 'owns' || kind === 'source-of-truth')) return false;
-  if (!LOCAL_SCOPE.test(sentence)) return false;
-  if (!LOCAL_INSTRUCTION.test(sentence) && !LOCAL_CONVENTION.test(sentence)) return false;
-  for (const [, code] of sentence.matchAll(/`([^`]*)`/gu))
-    if (!LOCAL_COMMAND.test(code.trim())) return false;
-  return sentence
-    .replace(/`[^`]*`/gu, ' ')
-    .replace(new RegExp(INLINE_RULE_ID, 'gu'), ' ')
-    .toLowerCase()
-    .split(/[^a-z]+/u)
-    .every((word) => word === '' || LOCAL_WORDS.has(word));
-}
-
 /**
  * Advisory census of authority claims in documents outside the authority and generated families.
- * A claim is registered only by a citation in the same sentence that names its owner (an owner
- * form, not disclaimed) and normalizes to an existing authority home or to a file in the legacy
- * archive (DM-8). Returns unregistered claims and every unsupported entry of the repository walk.
+ * Exactly two syntactic forms register a claim: (a) the sentence ends with a parenthetical that
+ * holds only citations, and every cited target normalizes to an existing authority home or to a
+ * file in the legacy archive (DM-8); (b) the sentence links a rule ID to that ID's home in the rule
+ * collection, or is the defining row of that rule ID in its home. The meaning of the surrounding
+ * prose is out of scope by definition. Returns unregistered claims and every unsupported entry of
+ * the repository walk.
  */
 export function findUnregisteredAuthorityClaims(repoRoot) {
   const archive = legacyArchive(repoRoot);
-  const owns = ({ target, id }) =>
-    target.startsWith('legacy:')
+  const homes = new Map();
+  const homeRows = new Set();
+  for (const { id, file, line } of ruleRows(repoRoot, [])) {
+    if (!homes.has(id)) homes.set(id, file);
+    homeRows.add(`${file}:${line}`);
+  }
+  const owns = (path, cite) => {
+    const targets = citedTargets(path, cite);
+    if (targets.length !== 1) return false;
+    const [target] = targets;
+    return target.startsWith('legacy:')
       ? archive.has(target.slice('legacy:'.length))
-      : isAuthorityHome(target) &&
-        (id
-          ? (readRepoFile(repoRoot, target) ?? '').includes(`| ${id} |`)
-          : admit(repoRoot, target) === 'file');
+      : isAuthorityHome(target) && admit(repoRoot, target) === 'file';
+  };
+  const registered = (path, line, sentence) => {
+    if (homeRows.has(`${path}:${line}`)) return true;
+    for (const match of sentence.matchAll(RULE_LINK))
+      if (homes.get(match[1]) === citedTargets(path, match[0])[0]) return true;
+    const citations = OWNER_PARENTHETICAL.exec(sentence.trim())?.[1];
+    return (
+      citations !== undefined &&
+      [...citations.matchAll(new RegExp(CITE, 'gu'))].every(([cite]) => owns(path, cite))
+    );
+  };
   const findings = [];
   for (const path of walk(repoRoot, '').sort()) {
     if (admit(repoRoot, path) === 'unsupported') {
@@ -575,18 +579,9 @@ export function findUnregisteredAuthorityClaims(repoRoot) {
     const text = readRepoFile(repoRoot, path);
     if (text === null) continue;
     for (const { line, sentence } of sentences(text)) {
-      const kinds = CLAIM_KINDS.filter(([, pattern]) => pattern.test(sentence)).map(
-        ([kind]) => kind
-      );
-      if (kinds.length === 0 || isLocalWorkflow(sentence, kinds)) continue;
-      if (ownerCitations(path, sentence).some(owns)) continue;
-      findings.push({
-        path,
-        line,
-        kind: kinds[0],
-        claim: sentence,
-        cited: citedTargets(path, sentence),
-      });
+      const kind = CLAIM_KINDS.find(([, pattern]) => pattern.test(sentence))?.[0];
+      if (!kind || registered(path, line, sentence)) continue;
+      findings.push({ path, line, kind, claim: sentence, cited: citedTargets(path, sentence) });
     }
   }
   return findings;
