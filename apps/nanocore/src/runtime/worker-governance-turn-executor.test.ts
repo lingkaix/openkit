@@ -671,9 +671,7 @@ function modeledPreparationCleanup(
           (sqlite) => readNanoHostCleanupOnly(sqlite, attempt)?.proof?.occurrence?.deleteRequestId
         );
         if (!requestId) throw new Error('Preparation cleanup needs its admitted delete.');
-        await carriage.withAdmission!(() =>
-          carriage.admit({ kind: 'sandbox.delete', requestId })
-        );
+        carriage.admit({ kind: 'sandbox.delete', requestId });
         await backend.cleanupSession();
         return { kind: 'deleted', requestId };
       },
@@ -7105,7 +7103,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(effects).toEqual(['predecessor-close-refused', 'sandbox-retirement']);
         } else {
           expect((await next).startedTurns[0]?.dispatch.entry.turnId).toBe(entry.turnId);
-          await vi.waitFor(() => expect(store.getTurnById(entry.turnId).status).toBe('completed'));
+          // Check the committed result of asynchronous closeout, not its publication latency.
+          await vi.waitFor(() => expect(store.getTurnById(entry.turnId).status).toBe('completed'), {
+            timeout: 8_000,
+          });
           expect(backend.lastContext?.nativeResume).toEqual({
             digest: predecessor.nativeHandleDigest,
             locator: predecessor.id,

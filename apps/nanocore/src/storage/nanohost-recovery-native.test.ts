@@ -154,7 +154,6 @@ import {
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { readAppliedNanoHostPhysicalEpochFence } from './command-request-records.js';
 import { commandInputHash } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import {
@@ -173,8 +172,6 @@ import {
   inspectCoreNanoHostTerminalRelease,
   nanoHostTerminalReleaseWorkspaceStep,
   observeAcceptedNanoHostFinalInDb,
-  readOriginalCleanupClaimAbsence,
-  readOriginalNanoHostRecoveryCover,
   releaseCoreNanoHostTerminalInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
@@ -1146,28 +1143,6 @@ function cleanupFixtureBoot(
     {
       ...f.owner.storage.owner,
       readWorkerCompletion: read,
-      readCleanupOnly: async (attempt) =>
-        read((sqlite) => readNanoHostCleanupOnly(sqlite, attempt)),
-      readCleanupAbsence: async (input) =>
-        read((sqlite) => readOriginalCleanupClaimAbsence(core, { sqlite }, input)),
-      readRetirementCover: async (attemptId, options) =>
-        read((sqlite) =>
-          readOriginalNanoHostRecoveryCover(core, { sqlite }, { attemptId, ...options })
-        ),
-      readStopObservation: async ({ original, fenceRef }) =>
-        read((sqlite) =>
-          readAppliedNanoHostPhysicalEpochFence(
-            core,
-            {
-              deploymentId: original.deploymentId,
-              runtimeTargetId: original.targetId,
-              physicalEpoch: original.physicalEpoch,
-              minimumGeneration: original.connectionGeneration,
-            },
-            fenceRef ?? null,
-            sqlite
-          )
-        ),
       afterWorkerControlAcknowledgement: async (next) => next(),
     } as NanoHostOwnerBinding,
     { coreDb: core, reconcileAcceptedFinalStatus },
@@ -1228,9 +1203,7 @@ it.each(['acknowledged', 'lost'] as const)(
           request.target,
           request.firstOperation
         );
-        await carriage.withAdmission!(() =>
-          carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId })
-        );
+        carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
         throw new Error('Fault after first dispatch.');
       }
     );
@@ -1414,9 +1387,7 @@ it.each(['exists before cleanup', 'appears just before delivery'] as const)(
     };
     const send = vi.fn();
     const enqueue = vi.fn(async (effect: NanoHostSessionEffectRequest) => {
-      await effect.cleanupCarriage!.withAdmission!(() =>
-        effect.cleanupCarriage!.admit({ kind: 'bridge.close', requestId: effect.requestId! })
-      );
+      effect.cleanupCarriage!.admit({ kind: 'bridge.close', requestId: effect.requestId! });
       const assertDelivery = await effect.beforeDelivery!();
       await stage();
       assertDelivery();
@@ -1469,9 +1440,7 @@ it('r1 settles the already-admitted delete after the original Native-only final 
         request.target,
         request.firstOperation
       );
-      await carriage.withAdmission!(() =>
-        carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId })
-      );
+      carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
       expect(
         core.sqlite
           .transaction(() =>
@@ -2006,11 +1975,7 @@ it.each([false, true])(
       });
     });
     const boot = bindBootNanoHostAttemptRecovery(
-      {
-        ...f.owner.storage.owner,
-        readRuntimeTargetOffMain: async (targetId: string) =>
-          f.owner.storage.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, targetId)),
-      } as NanoHostOwnerBinding,
+      f.owner.storage.owner as NanoHostOwnerBinding,
       {
         coreDb: core,
         reconcileAcceptedFinalStatus: vi.fn(),
@@ -3527,11 +3492,9 @@ it.each([
       expect(state.value.session.state).toBe('cleanup-pending');
       ready.resolve();
       await first.promise;
-      await carriage.withAdmission!(() => {
-        carriage.assertCurrent();
-        carriage.admit({ kind: 'sandbox.delete', requestId: deleteRequestId });
-        frames.push(deleteRequestId);
-      });
+      carriage.assertCurrent();
+      carriage.admit({ kind: 'sandbox.delete', requestId: deleteRequestId });
+      frames.push(deleteRequestId);
       if (cut === 'reopen')
         throw new Error('Original preparation cleanup result did not reach Core.');
       return { kind: 'deleted', requestId: deleteRequestId };
@@ -3808,7 +3771,7 @@ it('holds contradictory preparation cleanup coordinates and releases the origina
         );
         const requestId = original?.proof?.occurrence?.deleteRequestId;
         if (!requestId) throw new Error('The original preparation cleanup claim is absent.');
-        await carriage.withAdmission!(() => carriage.admit({ kind: 'sandbox.delete', requestId }));
+        carriage.admit({ kind: 'sandbox.delete', requestId });
         return { kind: 'deleted', requestId };
       },
       () => true,

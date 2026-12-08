@@ -263,7 +263,7 @@ import {
 const fixtureDatabases: ReturnType<typeof openCoreDb>[] = [];
 let failedStartBaseRoot: string | undefined;
 vi.mock('better-sqlite3', async (load) => {
-  const actual = await load<typeof import('better-sqlite3')>();
+  const actual = await load<{ default: typeof Database }>();
   const { traceMainDatabase } = await import('../test-support/main-io-trace.js');
   return { ...actual, default: traceMainDatabase(actual.default) };
 });
@@ -3020,11 +3020,9 @@ function testClaimedRecovery(
           observer: carriage.target,
         };
       }
-      await carriage.withAdmission!(() => {
-        if (occurrence.firstOperation === 'bridge.close')
-          carriage.admit({ kind: 'bridge.close', requestId: occurrence.firstRequestId });
-        carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
-      });
+      if (occurrence.firstOperation === 'bridge.close')
+        carriage.admit({ kind: 'bridge.close', requestId: occurrence.firstRequestId });
+      carriage.admit({ kind: 'sandbox.delete', requestId: occurrence.deleteRequestId });
       return { kind: 'deleted', requestId: occurrence.deleteRequestId };
     }
   );
@@ -3113,7 +3111,7 @@ function testFixtureClaimedRecovery(coreDb: Awaited<ReturnType<typeof createMigr
         carriage.target,
         'sandbox.delete'
       );
-      await carriage.withAdmission!(() => carriage.admit({ kind: 'sandbox.delete', requestId }));
+      carriage.admit({ kind: 'sandbox.delete', requestId });
       return { kind: 'deleted', requestId };
     });
     return drainTestRecovery(db, {
@@ -3158,7 +3156,7 @@ function fixturePreparationCleanup(
           (sqlite) => readNanoHostCleanupOnly(sqlite, attempt)?.proof?.occurrence?.deleteRequestId
         );
         if (!requestId) throw new Error('Fixture needs its original preparation delete.');
-        await carriage.withAdmission!(() => carriage.admit({ kind: 'sandbox.delete', requestId }));
+        carriage.admit({ kind: 'sandbox.delete', requestId });
         return { kind: 'deleted', requestId };
       },
       authorize,
@@ -5882,9 +5880,7 @@ describe('scheduler restart recovery', () => {
             async (_identity, carriage) => {
               const requestId = readPreparation()?.proof?.occurrence?.deleteRequestId;
               if (!requestId) throw new Error('Fixture needs the original cleanup claim.');
-              await carriage.withAdmission!(() =>
-                carriage.admit({ kind: 'sandbox.delete', requestId })
-              );
+              carriage.admit({ kind: 'sandbox.delete', requestId });
               await cleanup();
               return { kind: 'deleted', requestId };
             },
@@ -6704,13 +6700,14 @@ describe('scheduler restart recovery', () => {
           initial.session.backendSessionId
         );
         const [expectation] = expectResultOnly.mock.calls[0]![0];
-        if (!expectation?.consumeResult)
-          throw new Error('Fixture requires the original result consumer.');
+        if (expectation?.kind !== 'sandbox.delete' || !expectation.consumeResult)
+          throw new Error('Fixture requires the original Stop consumer.');
+        const { consumeResult } = expectation;
         const exact = stockExactStopProof(
           { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
           initial.session.originPhysicalEpoch
         );
-        await expect(expectation.consumeResult(exact)).rejects.toThrow();
+        await expect(consumeResult(exact)).rejects.toThrow();
         expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).fenceRef).toBeNull();
         expect(live.readStorageBindings()[0]).toEqual(binding);
         expect(teardown()).toEqual([]);
@@ -6727,9 +6724,9 @@ describe('scheduler restart recovery', () => {
         let recoveredDb = coreDb;
         let recovered = boot;
         if (cut === 'ordinary') {
-          await traceCoverMainIo('exact-stop', () => expectation.consumeResult!(reply));
+          await traceCoverMainIo('exact-stop', () => consumeResult(reply));
         } else if (inspectsStorage) {
-          await expectation.consumeResult(reply);
+          await consumeResult(reply);
         } else {
           if (cut === 'before release') {
             restoreFault = vi
@@ -6750,7 +6747,7 @@ describe('scheduler restart recovery', () => {
                   throw new Error('Controlled Core loss at the exact Stop cut.');
               });
           }
-          await expect(expectation.consumeResult(reply)).rejects.toThrow(
+          await expect(consumeResult(reply)).rejects.toThrow(
             'Controlled Core loss at the exact Stop cut.'
           );
           restoreFault.mockRestore();
