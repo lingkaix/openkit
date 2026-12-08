@@ -4,9 +4,7 @@ import {
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
-import Database from 'better-sqlite3';
 import type { z } from 'zod';
-import { classifyUnusableCredentialDenial } from './auth/operation-authorizer.js';
 import { withMainLoopOperation } from './main-loop-observer.js';
 import type {
   AssistantOperationInvocationContext,
@@ -46,56 +44,34 @@ export function createOperationEngine<const T extends Partial<OperationImplement
       throw new OperationError('unsupported_operation', 'Unknown operation.', 400);
     const recheckEntry = entry.recheckEntry;
     return withMainLoopOperation(id, async () => {
+      if (recheckEntry) await recheckEntry();
+      const admitted = await admitOperation(definition, value, entry, dependencies);
       try {
         if (recheckEntry) await recheckEntry();
-        const admitted = await admitOperation(definition, value, entry, dependencies);
-        try {
-          if (recheckEntry) await recheckEntry();
-          // A native credential ACK can wait after admission; never carry its earlier availability.
-          await admitted.assertExposureAvailable?.();
-          const implementation = implementations[id] as OperationImplementations[K];
-          const context = {
-            ...admitted.context,
-            recheckAdmission: async () => {
+        // A native credential ACK can wait after admission; never carry its earlier availability.
+        await admitted.assertExposureAvailable?.();
+        const implementation = implementations[id] as OperationImplementations[K];
+        const context = {
+          ...admitted.context,
+          recheckAdmission: async () => {
+            if (recheckEntry) await recheckEntry();
+            const current = await admitOperation(definition, admitted.input, entry, dependencies);
+            try {
               if (recheckEntry) await recheckEntry();
-              const current = await admitOperation(definition, admitted.input, entry, dependencies);
-              try {
-                if (recheckEntry) await recheckEntry();
-                await current.assertExposureAvailable?.();
-              } finally {
-                current.release?.();
-              }
-            },
-          };
-          return (await invokeDefinedOperation(definition, () =>
-            implementation(
-              admitted.input as OperationInput<K>,
-              context as Parameters<OperationImplementations[K]>[1]
-            )
-          )) as OperationOutput<K>;
-        } finally {
-          admitted.release?.();
-        }
-      } catch (error) {
-        if (entry.kind !== 'public') throw error;
-        let classified = error;
-        try {
-          classified = classifyUnusableCredentialDenial(dependencies.coreDb, entry.actor, error);
-        } catch (classificationError) {
-          if (
-            definition.scope.kind === 'server' &&
-            (classificationError instanceof Database.SqliteError ||
-              !dependencies.coreDb?.sqlite.open)
+              await current.assertExposureAvailable?.();
+            } finally {
+              current.release?.();
+            }
+          },
+        };
+        return (await invokeDefinedOperation(definition, () =>
+          implementation(
+            admitted.input as OperationInput<K>,
+            context as Parameters<OperationImplementations[K]>[1]
           )
-            throw new OperationError(
-              'operation_storage_unavailable',
-              'Operation authority storage is unavailable.',
-              503,
-              { cause: classificationError }
-            );
-          throw classificationError;
-        }
-        throw classified;
+        )) as OperationOutput<K>;
+      } finally {
+        admitted.release?.();
       }
     });
   };

@@ -53,15 +53,6 @@ export function setTestWorkspaceRevision(
 }
 
 /**
- * Deletes one existing AuthSession as a deliberate credential-currentness fault after valid owner setup.
- * Callers use this only in disposable fixtures and retain root and writer cleanup ownership.
- */
-export function deleteTestAuthSession(coreDb: CoreDb, sessionId: string): void {
-  const changed = coreDb.sqlite.prepare('DELETE FROM session WHERE id = ?').run(sessionId);
-  if (changed.changes !== 1) throw new Error('AuthSession fault requires one existing session.');
-}
-
-/**
  * Creates a Store after initializing the native Core schema in a caller-owned fixture root.
  * Existing databases are never repaired or replaced. Callers retain root and writer cleanup ownership.
  *
