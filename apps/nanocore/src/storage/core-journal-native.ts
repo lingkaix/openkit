@@ -101,7 +101,6 @@ import {
 } from '../runtime/nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
@@ -4715,8 +4714,7 @@ function requireReleaseRefusalHandoff(
       original.carriage.bindingRef !== order.bindingRef ||
       original.control.attemptId !== attempt.attemptId ||
       !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
-      !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(anchor)]) ||
-      !hasCoreIdleCleanupConsumption(db, original)
+      !readConsumedIdleDelete(db, anchor)
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
   }
@@ -5218,6 +5216,11 @@ export function applyControlCoreJournal(
       throw new CoreJournalRefusal(
         'Core idle cleanup result does not match its admitted invocation.'
       );
+    if (
+      intent.carriage.operation === 'sandbox.delete' &&
+      (input.resultFingerprint !== undefined || input.state === 'completed')
+    )
+      throw new CoreJournalRefusal('Core idle Delete result requires its authenticated receiver.');
     if (
       input.candidateDigest !== undefined &&
       (intent.carriage.operation !== 'workspace.collect' || input.resultFingerprint === undefined)

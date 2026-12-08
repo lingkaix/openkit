@@ -202,6 +202,8 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import {
   postStockNanoHost,
+  withStockIdleDeleteReception,
+  withStockNanoHostStopPeer,
   stockCreateReceipt,
   stockExactStopProof,
   TEST_NANOHOST_PHYSICAL_EPOCH,
@@ -1396,43 +1398,7 @@ async function observeFactoryPriorEpochStop(
   const observation = request.stopObservation;
   if (!observation) throw new Error('Expected a read-only historical Stop.');
   const { original, observer } = observation;
-  const sessionAuthority = createNanoHostTransportSessionAuthority();
-  const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
-  if (!nativeStorage) throw new Error('The fixture has no admitted NanoHost storage.');
-  const dispatch = createNanoHostSessionDispatch({ coreDb, nativeStorage, sessionAuthority });
-  const app = new Hono<{ Variables: AuthVariables }>();
-  registerNanoHostSessionEffectRoutes({ app, dispatch });
-  const listener = getRequestListener(app.fetch);
-  const physical = Promise.withResolvers<object>();
-  const server = createHttp2Server((incoming, response) => {
-    const connection = readNanoHostPhysicalConnectionContext(incoming);
-    if (incoming.url === '/' && connection) {
-      sessionAuthority.admit({
-        identityId: observer.identityId,
-        connectionGeneration: observer.connectionGeneration,
-        physicalConnection: connection,
-      });
-      physical.resolve(connection);
-      response.writeHead(204).end();
-    } else {
-      void listener(incoming, response);
-    }
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
-  const client = connectHttp2(`http://127.0.0.1:${address.port}`);
-  try {
-    expect((await postStockNanoHost(client, '/', {})).status).toBe(204);
-    await dispatch.readiness!(
-      await physical.promise,
-      Buffer.from(JSON.stringify({
-        physicalEpoch: observer.physicalEpoch,
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      })),
-      { ...observer, nativeStorage, coreDb }
-    );
+  return withStockNanoHostStopPeer(coreDb, observer, async (dispatch, client) => {
     const result = dispatch.effect(request);
     void result.catch(() => undefined);
     const path = '/api/nanohost/transport/effects/sandbox.delete';
@@ -1467,12 +1433,7 @@ async function observeFactoryPriorEpochStop(
       ...proof,
     })).status).toBe(204);
     return await result;
-  } finally {
-    client.destroy();
-    await new Promise<void>((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve()))
-    );
-  }
+  });
 }
 
 /** Seeds one ready RuntimeTarget row and its monotone Host history row in Native SQLite. */
@@ -1882,7 +1843,7 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
     readRuntimeConfig: () => currentConfiguration,
     coreDb,
     env: {},
-    nanoHostSessionDispatch: createFactoryNanoHostDispatch(effects, hooks),
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, createFactoryNanoHostDispatch(effects, hooks)),
     workerControlGateway: new WorkerControlGateway(),
   });
   const backend = (runtime.turnExecutor as unknown as { readonly backend: WorkerGovernanceBackend })
@@ -3668,7 +3629,7 @@ describe('createConfiguredTurnExecutor', () => {
         ? { policyInterception: () => options.policyInterception! }
         : {}),
       env: {},
-      nanoHostSessionDispatch: sessionDispatch,
+      nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, sessionDispatch),
       workerControlGateway: new WorkerControlGateway(),
     });
     const backend = (
@@ -25599,6 +25560,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     const store = await createDemoStore({ dataRoot });
     const journalScopes: { kind: string; phase: string; status: string }[] = [];
     const journalRequests = new Map<number, string>();
+    const journalInputs: Array<{
+      kind: 'idle-intent';
+      intentJson: string;
+      processWitness: string;
+    }> = [];
     const observeJournalScope = (kind: string, phase: string) => {
       const cut = getControlStoreWorkerClient().tryFreezeWorkspace(dataRoot, DEMO_WORKSPACE_ID, () => []);
       journalScopes.push({ kind, phase, status: cut.status });
@@ -25614,6 +25580,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const message = args[0];
         if (message?.operation === 'core-journal' && message.input.kind.startsWith('idle-')) {
           journalRequests.set(message.id, message.input.kind);
+          if (message.input.kind === 'idle-intent') {
+            journalInputs.push(structuredClone(message.input));
+          }
           observeJournalScope(message.input.kind, 'post');
         }
         return Reflect.apply(postJournal, this, args);
@@ -25767,6 +25736,43 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         stepId: matches[0]!.step_id,
       };
     };
+    const readIdleDeleteConsumption = (
+      db: ReturnType<typeof openCoreDb>,
+      request: NanoHostSessionEffectRequest
+    ) => {
+      const ref = originalRef(db, request);
+      const rows = db.sqlite
+        .prepare(`SELECT execution_id AS executionId, step_id AS stepId,
+            invocation_json AS invocationJson
+          FROM control_execution_steps
+          WHERE inspected_execution_id = ? AND inspected_step_id = ?
+            AND state = 'completed'
+            AND json_extract(control_json, '$.kind') = 'consume-receipt'
+          ORDER BY ordinal`)
+        .all(ref.execution.executionId, ref.stepId) as Array<{
+        executionId: string;
+        stepId: string;
+        invocationJson: string;
+      }>;
+      expect(rows).toHaveLength(1);
+      return {
+        ref: rows[0]!,
+        invocation: JSON.parse(rows[0]!.invocationJson) as {
+          carriage: {
+            idleDeleteReceipt?: {
+              observer: {
+                connectionGeneration: number;
+                deploymentId: string;
+                identityId: string;
+                physicalEpoch: string;
+                targetId: string;
+              };
+              result: Record<string, unknown>;
+            };
+          };
+        },
+      };
+    };
     let expectedDeleteRequest: NanoHostSessionEffectRequest | undefined;
     let bridgeRef: ExecutionInvocation['ref'] | undefined;
     let bridgeRequest: NanoHostSessionEffectRequest | undefined;
@@ -25866,6 +25872,21 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               inspection.control.inputRefs[0] === invocation.control.outputRefs[0]
           )
         ).toBe(true);
+        const receipt = readIdleDeleteConsumption(currentDb, deleteRequest!).invocation.carriage
+          .idleDeleteReceipt;
+        expect(receipt).toEqual({
+          observer: {
+            connectionGeneration: target.connectionGeneration,
+            deploymentId: target.deploymentId,
+            identityId: target.identityId,
+            physicalEpoch: anchor.originPhysicalEpoch,
+            targetId: target.targetId,
+          },
+          result: {
+            requestId: deleteRequest!.requestId,
+            ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+          },
+        });
       });
       registerNanoHostSessionSemanticRoutes({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -26474,7 +26495,26 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(await readCleanup(cold)).toEqual(retained);
       expect(journalOwners.hasIdleCleanupExecution(cold, anchor)).toBe(true);
       expect(await readHistorical()).toEqual(historical);
+      const reopenedCoreClient = getControlStoreWorkerClient();
+      type IdleDeleteReceiver = ReturnType<typeof reopenedCoreClient.bindCoreIdleDeleteReceiver>;
+      let receiptIntervention:
+        | ((input: Parameters<IdleDeleteReceiver>[1]) => Parameters<IdleDeleteReceiver>[1])
+        | undefined;
+      const bindIdleDeleteReceiver =
+        reopenedCoreClient.bindCoreIdleDeleteReceiver.bind(reopenedCoreClient);
+      const receiverBinding = vi
+        .spyOn(reopenedCoreClient, 'bindCoreIdleDeleteReceiver')
+        .mockImplementation((db, receiverAuthority) => {
+          const receive = bindIdleDeleteReceiver(db, receiverAuthority);
+          return (connection, input, assertCurrent) =>
+            receive(
+              connection,
+              receiptIntervention?.(structuredClone(input)) ?? input,
+              assertCurrent
+            );
+        });
       const reopened = createNanoHostSessionDispatch({ coreDb: cold, sessionAuthority: authority });
+      receiverBinding.mockRestore();
       dispatch = reopened;
       runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -26506,7 +26546,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       await expect(reopened.poll(physical!, 'sandbox.delete')).resolves.toBeNull();
       currentDb.sqlite.exec('DROP TRIGGER reject_idle_delete_intent');
       const refusedEffects = vi.spyOn(reopened, 'effect');
-      const coreClient = getControlStoreWorkerClient();
+      const coreClient = reopenedCoreClient;
       const coreJournal = coreClient.coreJournal.bind(coreClient);
       try {
         for (const fact of [
@@ -26737,15 +26777,146 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe(
         'capacity-saturated'
       );
+      const exactDeleteResult = {
+        requestId: deleteRequest!.requestId,
+        ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+      };
+      const deleteIntent = journalInputs.find(
+        (input) =>
+          input.kind === 'idle-intent' &&
+          JSON.parse(input.intentJson).carriage.requestId === deleteRequest!.requestId
+      );
+      if (!deleteIntent) throw new Error('Idle Delete has no retained Core intent input.');
+      const deleteRef = originalRef(currentDb, deleteRequest!);
+      const deleteReader = createExecutionStepJournalReader(currentDb, {
+        kind: 'server',
+      });
+      const beforeGenericPublication = await deleteReader.readInvocation(deleteRef);
+      expect(beforeGenericPublication.state).toBe('intent');
+      const deleteRoot = await deleteReader.readExecution(deleteRef.execution);
+      const retainedDelete = currentDb.sqlite
+        .prepare(`SELECT parent_step_id AS parentStepId, control_json AS controlJson,
+          invocation_json AS invocationJson, span_json AS spanJson
+          FROM control_execution_steps WHERE execution_id = ? AND step_id = ?`)
+        .get(deleteRef.execution.executionId, deleteRef.stepId) as {
+        controlJson: string;
+        invocationJson: string;
+        parentStepId: string | null;
+        spanJson: string;
+      };
+      const retainedInvocation = JSON.parse(retainedDelete.invocationJson);
+      const exactRetainedIntent = journalOwners.encodeExecutionJournalValue({
+        execution: {
+          ref: deleteRoot.ref,
+          definitionVersion: deleteRoot.definitionVersion,
+          workId: deleteRoot.workId,
+          fingerprint: deleteRoot.fingerprint,
+          exclusionRefs: deleteRoot.exclusionRefs,
+          span: { ...deleteRoot.span, endTimeUnixNano: null, status: { code: 'UNSET' } },
+        },
+        stepId: deleteRef.stepId,
+        parentStepId: retainedDelete.parentStepId,
+        parent: retainedInvocation.parent,
+        carriage: retainedInvocation.carriage,
+        inspectedStep: null,
+        control: { ...JSON.parse(retainedDelete.controlJson), outputRefs: [] },
+        span: {
+          ...JSON.parse(retainedDelete.spanJson),
+          endTimeUnixNano: null,
+          status: { code: 'UNSET' },
+        },
+      });
+      const coreClientForBypass = getControlStoreWorkerClient();
+      await expect(
+        coreClientForBypass.coreJournal(`core:${currentDb.sqlite.name}`, {
+          kind: 'idle-settle',
+          intentJson: exactRetainedIntent,
+          state: 'completed',
+          resultFingerprint: commandInputHash(
+            stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch)
+          ),
+          processWitness: deleteIntent.processWitness,
+        })
+      ).rejects.toBeDefined();
+      expect(
+        await createExecutionStepJournalReader(currentDb, { kind: 'server' }).readInvocation(
+          deleteRef
+        )
+      ).toEqual({ ...beforeGenericPublication, remainingMs: expect.any(Number) });
+      const receiptFaults = [
+        {
+          name: 'sibling occurrence',
+          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
+            ...input,
+            receipt: {
+              ...input.receipt,
+              result: { ...input.receipt.result, requestId: bridgeRequest!.requestId },
+            },
+          }),
+        },
+        {
+          name: 'foreign observer target',
+          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
+            ...input,
+            receipt: {
+              ...input.receipt,
+              observer: { ...input.receipt.observer, targetId: 'nanohost-target-sibling' },
+            },
+          }),
+        },
+        {
+          name: 'foreign authenticated connection',
+          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
+            ...input,
+            receipt: {
+              ...input.receipt,
+              observer: {
+                ...input.receipt.observer,
+                connectionGeneration: input.receipt.observer.connectionGeneration + 1,
+              },
+            },
+          }),
+        },
+      ];
+      for (const fault of receiptFaults) {
+        receiptIntervention = fault.change;
+        const refused = await post(`${deletePath}/result`, exactDeleteResult);
+        expect(refused.status, fault.name).toBeGreaterThanOrEqual(400);
+        expect(
+          await createExecutionStepJournalReader(currentDb, { kind: 'server' }).readInvocation(
+            deleteRef
+          ),
+          fault.name
+        ).toEqual({ ...beforeGenericPublication, remainingMs: expect.any(Number) });
+        expect(readConsumedIdleDelete(currentDb, anchor), fault.name).toBeNull();
+      }
+      receiptIntervention = undefined;
+      expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(204);
+      if (routeError) throw routeError;
+      // A lost response ACK rejoins the exact receipt. A sibling request cannot consume it.
+      expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(204);
       expect(
         (
           await post(`${deletePath}/result`, {
-            requestId: deleteRequest!.requestId,
-            ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+            ...exactDeleteResult,
+            requestId: bridgeRequest!.requestId,
           })
         ).status
-      ).toBe(204);
-      if (routeError) throw routeError;
+      ).toBeGreaterThanOrEqual(400);
+      const deleteReceipt = readConsumedIdleDelete(currentDb, anchor);
+      expect(deleteReceipt).toEqual({
+        kind: 'idle-deleted',
+        observedAt: expect.any(String),
+        observer: {
+          connectionGeneration: target.connectionGeneration,
+          deploymentId: target.deploymentId,
+          identityId: target.identityId,
+          physicalEpoch: anchor.originPhysicalEpoch,
+          targetId: target.targetId,
+        },
+        requestId: deleteRequest!.requestId,
+        result: exactDeleteResult,
+      });
       await closing;
       expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe('available');
       expect(resumed).toHaveBeenCalledTimes(1);
@@ -26815,7 +26986,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         store,
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         env: {},
-        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+        nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, createFactoryNanoHostDispatch(f.effects)),
         workerControlGateway: new WorkerControlGateway(),
       });
     };
@@ -27332,7 +27503,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
         store,
         env: {},
-        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+        nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, createFactoryNanoHostDispatch(f.effects)),
         workerControlGateway: new WorkerControlGateway(),
       });
       const owner = currentAdmittedTestNanoHostOwner(coreDb);
@@ -27545,7 +27716,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb: cold,
         store: coldStore,
         env: {},
-        nanoHostSessionDispatch: createFactoryNanoHostDispatch(f.effects),
+        nanoHostSessionDispatch: withStockIdleDeleteReception(cold, createFactoryNanoHostDispatch(f.effects)),
         workerControlGateway: new WorkerControlGateway(),
       });
       const reopenedSession = readAdmittedTestNanoHost(cold, (sqlite) =>

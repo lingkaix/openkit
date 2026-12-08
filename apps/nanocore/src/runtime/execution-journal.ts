@@ -54,6 +54,7 @@ import {
 } from '../storage/storage-owner.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
 import {
+  CoreIdleDeleteReceiptSchema,
   type EndedExecutionStep,
   type ExecutionInvocation,
   type ExecutionJournalAnyValue,
@@ -464,6 +465,7 @@ const invocationSchema = z.object({
       .optional(),
     kernelInput: KernelInputStepSchema.optional(),
     kernelEvidence: KernelExecutionEvidenceSchema.optional(),
+    idleDeleteReceipt: CoreIdleDeleteReceiptSchema.optional(),
   }),
   clock: z.object({ processWitness: text, admittedUnixNano: nano, admittedMonotonicNano: nano }),
 });
@@ -1028,6 +1030,13 @@ function storedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef) {
     throw new Error('Core Sandbox release refusal has no admitted producer.');
   const invocation = decode(invocationSchema, row.invocation_json);
   if (
+    invocation.carriage.idleDeleteReceipt &&
+    (root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+      control.kind !== 'consume-receipt' ||
+      invocation.carriage.operation !== 'sandbox.delete')
+  )
+    throw new Error('Idle Delete receipt is outside its owning consumption.');
+  if (
     invocation.carriage.kernelInput &&
     (root.definitionVersion !== CORE_SCHEDULER_EXECUTION_DEFINITION ||
       (invocation.carriage.kernelInput.kind === 'input-obligation'
@@ -1368,6 +1377,24 @@ export function readNanoHostCreateReservationState(
 }
 
 const verifiedKernelStep = Symbol('verified-kernel-step');
+const verifiedIdleDelete = Symbol('verified-idle-delete');
+
+/** Records carriage only on the server journal's authenticated Delete consumption. */
+export function writeCoreIdleDeleteConsumption(
+  db: CoreDb,
+  intent: ExecutionJournalIntent,
+  processWitness: string
+): ExecutionInvocation {
+  if (
+    intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+    intent.control.kind !== 'consume-receipt' ||
+    intent.carriage.operation !== 'sandbox.delete' ||
+    !intent.carriage.idleDeleteReceipt ||
+    !intent.inspectedStep
+  )
+    throw new Error('Idle Delete receipt is outside its owning consumption.');
+  return writeExecutionJournalIntent(db, intent, processWitness, verifiedIdleDelete);
+}
 
 /**
  * Persists the original intent in its owning transaction and advances the exact Create reservation reference.
@@ -1380,13 +1407,15 @@ export function writeExecutionJournalIntent(
   db: CoreDb | WorkspaceDb,
   input: ExecutionJournalIntent,
   producerProcessWitness?: string,
-  authority?: typeof verifiedKernelStep
+  authority?: typeof verifiedKernelStep | typeof verifiedIdleDelete
 ): ExecutionInvocation {
   requireWriter(db, input.execution.ref);
   const admission = input.execution;
   const control = controlSchema.parse(input.control);
   requireContainmentControl(control);
   const span = spanSchema.parse(input.span);
+  if (input.carriage.idleDeleteReceipt && authority !== verifiedIdleDelete)
+    throw new Error('Idle Delete receipt requires its authenticated result writer.');
   if (
     (admission.definitionVersion === CORE_REPAIR_EXECUTION_DEFINITION ||
       admission.definitionVersion === CORE_SCHEDULER_LIFECYCLE_DEFINITION ||

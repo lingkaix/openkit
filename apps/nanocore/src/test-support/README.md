@@ -4,6 +4,8 @@ This directory owns explicit reusable NanoCore test fixtures and no production b
 
 The stock NanoHost Create peer carries revision 3 readiness, compact Create results and receipt lookup and retirement through a supplied native HTTP/2 connection. It counts provider entry independently of result delivery.
 
+The stock Stop peer sends modeled server idle Delete results through the authenticated HTTP/2 receiver. Fixture effect hooks run before the peer delivers a result. The existing Core writer decides whether the original occurrence can consume that result.
+
 ## Boundaries
 
 - `demo-store.ts` imports an empty Demo conversation. Tests that continue retained shared Assistant history call `retainSharedAssistantTurn` for that exact Thread, or explicitly call `retainDemoSharedConversation` when their legacy Demo history has an empty completed reply; unrelated inventory, ordering, revision and refusal fixtures remain empty. New Assistant requests use the canonical private Timeline.

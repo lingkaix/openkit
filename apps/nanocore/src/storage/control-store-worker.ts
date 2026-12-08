@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isMainThread, parentPort } from 'node:worker_threads';
+import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
@@ -95,6 +95,7 @@ import { OperationError, projectControlCapabilityFailure } from '../operation-er
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   readSandboxReleaseRefusalOrder,
+  receiveCoreIdleDeleteResult,
   recordCoreIdleHarnessConsumptionInDb,
 } from '../runtime/core-journal-records.js';
 import {
@@ -2870,7 +2871,9 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
       lanes.add(`session:${request.input.lineage.agentSessionId}`);
       break;
     case 'core-journal':
-      if (
+      if (request.input.kind === 'idle-delete-result') {
+        lanes.add(request.input.receipt.result.requestId);
+      } else if (
         request.input.kind === 'containment-inspect' ||
         request.input.kind === 'containment-intent' ||
         request.input.kind === 'containment-check' ||
@@ -4380,9 +4383,36 @@ function flush(owner: OwnedDatabase): void {
             // Split commands use the admitted NanoHost owner. The mixed decisions require the
             // original Core and Native acknowledgements before they can enter either writer.
             throw new ServerOwnerAdmissionError('recovery-required');
+          } else if (
+            request.operation === 'core-journal' &&
+            request.input.kind === 'idle-delete-result'
+          ) {
+            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+            const db = owner.scopeDb;
+            const input = request.input;
+            const result = request.nanoHostOwnerIdentity
+              ? withCurrentPeerRead(
+                  serverStoragePath(db.dataRoot, 'nanohost'),
+                  request.nanoHostOwnerIdentity,
+                  (sqlite) =>
+                    sqlite
+                      .transaction(() => receiveCoreIdleDeleteResult(db, input, sqlite))
+                      .deferred()
+                )
+              : receiveCoreIdleDeleteResult(db, input);
+            outcome = {
+              version: CONTROL_WORKER_VERSION,
+              id: request.id,
+              status: 'ok',
+              operation: 'core-journal',
+              result,
+            };
           } else if (request.operation === 'core-journal') {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
             const db = owner.scopeDb;
+            const journalInput = request.input;
+            if (journalInput.kind === 'idle-delete-result')
+              throw new ControlProductPreconditionError();
             const result = request.nanoHostOwnerIdentity
               ? withCurrentPeerRead(
                   serverStoragePath(db.dataRoot, 'nanohost'),
@@ -4401,7 +4431,7 @@ function flush(owner: OwnedDatabase): void {
                         }
                       },
                     });
-                    const input = request.input;
+                    const input = journalInput;
                     if (input.kind === 'orphan-retirement') {
                       const { kind: _kind, ...audit } = input;
                       const lease = readRetainedNanoHostSubmission(db, audit.attemptId)?.lease;
@@ -4461,15 +4491,12 @@ function flush(owner: OwnedDatabase): void {
                         }
                       );
                     }
-                    if (
-                      request.input.kind === 'idle-intent' ||
-                      request.input.kind === 'sandbox-release-refusal'
-                    ) {
+                    if (input.kind === 'idle-intent' || input.kind === 'sandbox-release-refusal') {
                       return sqlite
                         .transaction(() =>
                           applyControlCoreJournal(
                             db,
-                            request.input,
+                            input,
                             owner.runtimePolicy,
                             nanoHostReads,
                             sqlite
@@ -4477,15 +4504,10 @@ function flush(owner: OwnedDatabase): void {
                         )
                         .deferred();
                     }
-                    return applyControlCoreJournal(
-                      db,
-                      request.input,
-                      owner.runtimePolicy,
-                      nanoHostReads
-                    );
+                    return applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads);
                   }
                 )
-              : applyControlCoreJournal(db, request.input, owner.runtimePolicy);
+              : applyControlCoreJournal(db, journalInput, owner.runtimePolicy);
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
@@ -6469,7 +6491,7 @@ function receivePolicyBridge(frame: ControlPolicyBridgeMessage): void {
 }
 
 /** Routes trusted protocol messages without transporting connections or executing caller code. */
-function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
+function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultPort = false): void {
   if (
     value &&
     typeof value === 'object' &&
@@ -6558,7 +6580,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
   if (typeof id === 'number' && pendingIds.has(id)) {
     throw new Error('Duplicate database writer message identity.');
   }
-  if (!isControlWorkerRequest(value)) {
+  if (!isControlWorkerRequest(value, privateResultPort)) {
     if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) {
       // An uncorrelatable message cannot safely complete any caller's promise.
       throw new Error('Invalid database writer protocol.');
@@ -7472,7 +7494,20 @@ function receive(value: unknown, cohort?: WriteRequest['cohort']): void {
 }
 
 port.on('message', receive);
+const idleDeleteResultPort: unknown = workerData?.idleDeleteResultPort;
+if (idleDeleteResultPort instanceof MessagePort) {
+  idleDeleteResultPort.on('message', (value: unknown) => {
+    if (
+      isControlWorkerRequest(value, true) &&
+      value.operation === 'core-journal' &&
+      value.input.kind === 'idle-delete-result'
+    )
+      receive(value, undefined, true);
+  });
+  idleDeleteResultPort.unref();
+}
 port.on('close', () => {
+  if (idleDeleteResultPort instanceof MessagePort) idleDeleteResultPort.close();
   stopping = true;
   for (const owner of databases.values()) {
     unschedule(owner);

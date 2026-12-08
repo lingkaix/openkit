@@ -76,8 +76,8 @@
       "class": "durable intent, progress, outcome and control truth",
       "versionMarkerOrIdentity": "schema_version 1; definition_version separately closed; J(scope)",
       "readerBoundary": "C/runtime/execution-journal.ts checks markers, definitions, closed state/outcome and exact timing/control fields; receiver receipts remain effect truth",
-      "fixtureSources": "C/runtime/workspace-execution-journal.test.ts",
-      "gapOrLimit": "Retained journal timing/control is not disposable telemetry. Workspace journal version 1 retains immutable original Stop and queued no-send proofs with the original release, command and wait refs. `applyWorkerCollectionLoss` retains `output-not-collected-sandbox-cleaned-first` under that release with the operation, fence and cover digest. The Core attempt journal retains the original closing fence observation with its `fence` output ref. No release-pair fixture is qualified."
+      "fixtureSources": "C/runtime/workspace-execution-journal.test.ts; C/runtime/turn-executor-factory.test.ts",
+      "gapOrLimit": "Retained journal timing/control is not disposable telemetry. Core idle Delete consumption retains `idleDeleteReceipt` on the existing linked step: the normalized original result and authenticated delivering connection. The outcome digest and consumption fingerprint bind both to the exact examined step. Workspace journal version 1 retains immutable original Stop and queued no-send proofs with the original release, command and wait refs. `applyWorkerCollectionLoss` retains `output-not-collected-sandbox-cleaned-first` under that release with the operation, fence and cover digest. The Core attempt journal retains the original closing fence observation with its `fence` output ref. No release-pair fixture is qualified."
     },
     {
       "family": "Workspace recovery decisions and proofs",

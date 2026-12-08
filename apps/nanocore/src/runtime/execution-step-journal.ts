@@ -1,5 +1,10 @@
 import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-schema';
-import type { ActorRef, WorkOwner } from '@openkit/protocol';
+import {
+  type ActorRef,
+  NanoHostPhysicalEpochSchema,
+  SandboxPhysicalStopResultSchema,
+  type WorkOwner,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { RepairCallOutcome } from '../storage/control-kernel-port.js';
 import type {
@@ -7,6 +12,25 @@ import type {
   KernelExecutionGrant,
   KernelInputStep,
 } from '../storage/control-kernel-proof-codecs.js';
+
+/** Authenticated idle Delete outcome retained on the existing linked consumption. */
+export const CoreIdleDeleteReceiptSchema = z.strictObject({
+  observer: z.strictObject({
+    targetId: z.string().min(1),
+    identityId: z.string().min(1),
+    deploymentId: z.string().min(1),
+    connectionGeneration: z.number().int().positive().safe(),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
+  }),
+  result: z.union([
+    SandboxPhysicalStopResultSchema.options[1].extend({ proofKind: z.literal('exact') }),
+    z.strictObject({
+      requestId: z.string().regex(/^[0-9a-f]{64}$/),
+      failureCode: z.literal('effect_failed'),
+    }),
+  ]),
+});
+export type CoreIdleDeleteReceipt = z.output<typeof CoreIdleDeleteReceiptSchema>;
 
 /** Bounded pre-AEP claim. The Work owner retains the original input bytes. */
 export const SchedulerPreparationClaimSchema = z.strictObject({
@@ -120,6 +144,8 @@ export interface ExecutionInvocationCarriage {
   readonly kernelInput?: KernelInputStep | undefined;
   /** Verified local or backend evidence retained independently on the original execution. */
   readonly kernelEvidence?: KernelExecutionEvidence | undefined;
+  /** Authenticated result on the exact server-owned idle Delete consumption. */
+  readonly idleDeleteReceipt?: CoreIdleDeleteReceipt | undefined;
 }
 
 /** Original local clock anchor; a missing process witness after restart cannot authorize a fresh allowance. */

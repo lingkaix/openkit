@@ -28,8 +28,8 @@ import { FsStore } from '../lib/store.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
+  receiveCoreIdleDeleteResult,
   recordCoreHarnessConsumption,
-  settleCoreIdleJournal,
 } from '../runtime/core-journal-records.js';
 import {
   bindSchedulerExecutionAttemptSession,
@@ -65,7 +65,6 @@ import {
 import {
   createNanoHostEffectRequest,
   nanoHostBackendSessionId,
-  nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
@@ -1744,7 +1743,7 @@ it('r1 settles the already-consumed same-Epoch idle delete once and retires it w
     attemptId,
     invocationId: requestId,
     actor,
-    inputRefs: [inputRef],
+    inputRefs: [inputRef, commandInputHash({ attemptId, sandboxId })],
     outputRefs: [],
     fingerprint: commandInputHash({ requestId }),
     permittingDecisionRef: null,
@@ -1779,12 +1778,32 @@ it('r1 settles the already-consumed same-Epoch idle delete once and retires it w
   const processWitness = executionJournalProcessWitness();
   core.sqlite.transaction(() => {
     writeExecutionJournalIntent(core, intent, processWitness);
-    settleCoreIdleJournal(
+    const observer = getNanoHostRuntimeTarget(f.owner, targetId)!;
+    receiveCoreIdleDeleteResult(
       core,
-      intent,
-      'completed',
-      nanoHostExactDeleteDigest(before.session),
-      processWitness
+      {
+        kind: 'idle-delete-result',
+        resultOnly: false,
+        receipt: {
+          observer: {
+            targetId,
+            deploymentId: observer.deploymentId,
+            identityId: observer.identityId,
+            physicalEpoch,
+            connectionGeneration: observer.connectionGeneration,
+          },
+          result: {
+            requestId,
+            state: 'deleted',
+            proofKind: 'exact',
+            sandboxId,
+            incarnationId: sandboxIncarnation,
+            originPhysicalEpoch: physicalEpoch,
+            observingPhysicalEpoch: physicalEpoch,
+          },
+        },
+      },
+      f.owner.sqlite
     );
   })();
   const original = readConsumedIdleDelete(core, before.session)!;

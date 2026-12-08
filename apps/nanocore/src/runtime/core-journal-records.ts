@@ -4,6 +4,7 @@ import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
+  type ControlCoreIdleDeleteResult,
   type ControlCoreIdleHarnessConsumptionInput,
   type CoreIdleHarnessConsumptionEvidence,
   CoreJournalRefusal,
@@ -11,15 +12,20 @@ import {
 import type { CoreDb } from '../storage/db.js';
 import {
   CORE_HARNESS_CONSUME_EXECUTION_DEFINITION,
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   type CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
+  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
+  readRetainedExecutionJournalIntent,
   settleExecutionJournalStep,
+  writeCoreIdleDeleteConsumption,
   writeExecutionJournalIntent,
 } from './execution-journal.js';
 import type {
+  CoreIdleDeleteReceipt,
   ExecutionInvocation,
   ExecutionInvocationCarriage,
   ExecutionJournalExecution,
@@ -27,6 +33,8 @@ import type {
   ExecutionJournalSpan,
   ExecutionStepRef,
 } from './execution-step-journal.js';
+import { nanoHostSandboxId } from './nanohost-effect-identity.js';
+import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 /** Builds only local Core acknowledgement/recovery decisions, never contact or retry authority. */
 export function localCoreJournalIntent(input: {
@@ -273,6 +281,8 @@ export function recordCoreIdleHarnessConsumptionInDb(
 
 /** Identifies the exact linked receipt, including a late read of an immutable unknown result. */
 export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInvocation): boolean {
+  if (original.carriage.operation === 'sandbox.delete')
+    return readCoreIdleDeleteReceipt(db, original) !== null;
   return readExecutionJournalLinkedInspections(db, original.ref).some(({ inspection }) => {
     const outputRefs = inspection.control.outputRefs;
     return (
@@ -290,6 +300,133 @@ export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInv
   });
 }
 
+/** Confirms that normalized Stop and its delivering connection match the admitted occurrence. */
+function isIdleDeleteReceiptFor(original: ExecutionInvocation, receipt: CoreIdleDeleteReceipt) {
+  const { observer, result } = receipt;
+  return (
+    original.control.definitionVersion === CORE_IDLE_CLEANUP_EXECUTION_DEFINITION &&
+    original.control.kind === 'release' &&
+    original.carriage.operation === 'sandbox.delete' &&
+    original.carriage.requestId === result.requestId &&
+    original.control.operationId === result.requestId &&
+    original.ref.execution.executionId === `idle-cleanup:${result.requestId}` &&
+    original.ref.stepId === `effect:${result.requestId}` &&
+    original.control.target?.targetId === observer.targetId &&
+    original.control.target.allocationRef === original.carriage.bindingRef &&
+    isDeepStrictEqual(original.control.physicalFenceRefs, [observer.physicalEpoch]) &&
+    (!('state' in result) ||
+      (result.sandboxId === nanoHostSandboxId(result.incarnationId) &&
+        result.originPhysicalEpoch === observer.physicalEpoch &&
+        result.observingPhysicalEpoch === observer.physicalEpoch &&
+        original.control.inputRefs.at(-1) ===
+          commandInputHash({ attemptId: original.control.attemptId, sandboxId: result.sandboxId })))
+  );
+}
+
+/** Anchors receiver facts independently from the original normalized outcome digest. */
+function idleCleanupConsumptionFingerprint(
+  requestId: string,
+  resultFingerprint: string,
+  receipt?: CoreIdleDeleteReceipt
+): string {
+  return commandInputHash({
+    operation: requestId,
+    resultFingerprint,
+    ...(receipt ? { receipt } : {}),
+  });
+}
+
+/** Reads the linked receipt by exact original step and verifies the outcome and observer. */
+export function readCoreIdleDeleteReceipt(
+  db: CoreDb,
+  original: ExecutionInvocation
+): CoreIdleDeleteReceipt | null {
+  const stepId = `${original.ref.stepId}:consume`;
+  const linked = readExecutionJournalLinkedInspections(db, original.ref).find(
+    ({ inspection }) =>
+      inspection.ref.execution.executionId === original.ref.execution.executionId &&
+      inspection.ref.stepId === stepId &&
+      inspection.control.kind === 'consume-receipt' &&
+      inspection.state === 'completed'
+  );
+  if (!linked) return null;
+  const consumed = readExecutionJournalInvocation(db, linked.inspection.ref);
+  const { idleDeleteReceipt: receipt, ...carriage } = consumed.carriage;
+  if (!receipt || !isIdleDeleteReceiptFor(original, receipt)) return null;
+  const { requestId, ...body } = receipt.result;
+  const fingerprint = commandInputHash(body);
+  return isDeepStrictEqual(carriage, original.carriage) &&
+    consumed.control.operationId === requestId &&
+    consumed.control.invocationId === `${original.control.invocationId}:consume` &&
+    consumed.control.fingerprint ===
+      idleCleanupConsumptionFingerprint(requestId, fingerprint, receipt) &&
+    isDeepStrictEqual(consumed.control.inputRefs, [fingerprint]) &&
+    isDeepStrictEqual(consumed.control.outputRefs, [fingerprint]) &&
+    (isDeepStrictEqual(original.control.outputRefs, [fingerprint]) ||
+      (original.state === 'unknown' && original.control.outputRefs.length === 0))
+    ? receipt
+    : null;
+}
+
+/** Selects and settles the exact idle receipt on the server journal's writer transaction. */
+export function receiveCoreIdleDeleteResult(
+  db: CoreDb,
+  input: ControlCoreIdleDeleteResult,
+  native?: CoreDb['sqlite']
+): 'consumed' | null {
+  if (!db.sqlite.inTransaction || db.sqlite.readonly)
+    throw new CoreJournalRefusal('Idle Delete requires the Core writer transaction.');
+  const { receipt } = input;
+  const { requestId, ...result } = receipt.result;
+  const ref = {
+    execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${requestId}` },
+    stepId: `effect:${requestId}`,
+  };
+  if (
+    !db.sqlite
+      .prepare('SELECT 1 FROM control_executions WHERE id = ?')
+      .get(ref.execution.executionId)
+  )
+    return null;
+  const original = readExecutionJournalInvocation(db, ref);
+  const { observer } = receipt;
+  if (!isIdleDeleteReceiptFor(original, receipt))
+    throw new CoreJournalRefusal('Core idle Delete result does not match its admitted occurrence.');
+  const previous = readCoreIdleDeleteReceipt(db, original);
+  if (previous) {
+    if (
+      !isDeepStrictEqual(previous.result, receipt.result) ||
+      previous.observer.identityId !== receipt.observer.identityId ||
+      previous.observer.deploymentId !== receipt.observer.deploymentId ||
+      previous.observer.connectionGeneration > observer.connectionGeneration
+    )
+      throw new CoreJournalRefusal('Core idle Delete receipt replay conflicts.');
+    return 'consumed';
+  }
+  if (input.resultOnly)
+    throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
+  const target = native && getNanoHostRuntimeTarget({ sqlite: native }, observer.targetId);
+  if (
+    !target?.ready ||
+    target.identityId !== observer.identityId ||
+    target.deploymentId !== observer.deploymentId ||
+    target.physicalEpoch !== observer.physicalEpoch ||
+    target.connectionGeneration !== observer.connectionGeneration
+  )
+    throw new CoreJournalRefusal('Core idle Delete delivering connection is unavailable.');
+  const intent = readRetainedExecutionJournalIntent(db, ref);
+  settleCoreIdleJournal(
+    db,
+    { ...intent, control: { ...intent.control, outputRefs: [] } },
+    'failureCode' in result ? 'failed' : 'completed',
+    commandInputHash(result),
+    executionJournalProcessWitness(),
+    undefined,
+    receipt
+  );
+  return 'consumed';
+}
+
 /** Settles the existing complete idle outcome plus linked consumption tuple on the deciding Core connection. */
 export function settleCoreIdleJournal(
   db: CoreDb,
@@ -297,7 +434,8 @@ export function settleCoreIdleJournal(
   state: 'completed' | 'failed' | 'unknown',
   resultFingerprint: string | undefined,
   processWitness: string,
-  candidateDigest?: string
+  candidateDigest?: string,
+  idleDeleteReceipt?: CoreIdleDeleteReceipt
 ): void {
   const resultRefs =
     resultFingerprint === undefined
@@ -328,10 +466,11 @@ export function settleCoreIdleJournal(
           invocationId: `${intent.control.invocationId}:consume`,
           inputRefs: [resultFingerprint],
           outputRefs: [],
-          fingerprint: commandInputHash({
-            operation: intent.carriage.requestId,
+          fingerprint: idleCleanupConsumptionFingerprint(
+            intent.carriage.requestId,
             resultFingerprint,
-          }),
+            idleDeleteReceipt
+          ),
           deadlineUnixNano: null,
         };
   if (original.state !== 'intent') {
@@ -353,7 +492,10 @@ export function settleCoreIdleJournal(
       if (
         consumed.state !== 'completed' ||
         !isDeepStrictEqual({ ...consumed.control, outputRefs: [] }, consumeControl) ||
-        !isDeepStrictEqual(consumed.carriage, intent.carriage) ||
+        !isDeepStrictEqual(
+          consumed.carriage,
+          idleDeleteReceipt ? { ...intent.carriage, idleDeleteReceipt } : intent.carriage
+        ) ||
         !isDeepStrictEqual(consumed.control.outputRefs, [resultFingerprint]) ||
         !linked.some((entry) => entry.inspection.ref.stepId === consumed.ref.stepId)
       )
@@ -375,6 +517,7 @@ export function settleCoreIdleJournal(
           parentStepId: null,
           parent: null,
           inspectedStep: ref,
+          carriage: idleDeleteReceipt ? { ...intent.carriage, idleDeleteReceipt } : intent.carriage,
           control: consumeControl,
           span: {
             ...intent.span,
@@ -412,7 +555,8 @@ export function settleCoreIdleJournal(
       });
     }
     if (consume !== undefined) {
-      writeExecutionJournalIntent(coreDb, consume, processWitness);
+      if (idleDeleteReceipt) writeCoreIdleDeleteConsumption(coreDb, consume, processWitness);
+      else writeExecutionJournalIntent(coreDb, consume, processWitness);
       root = readExecutionJournalRoot(coreDb, ref.execution);
       settleExecutionJournalStep(coreDb, {
         ref: { execution: ref.execution, stepId: consume.stepId },

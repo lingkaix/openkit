@@ -135,7 +135,7 @@ Native requests reserve affected-filesystem bytes through the existing `FileStor
 
 The WAL growth forecast is shared by outstanding requests for one database and releases after its last acknowledgement or actual host disposal. Queued JSON and binary backing are bounded per database, including deferred capture requests; a sibling's backlog cannot spend that budget. New ordinary work rechecks the physical watermark even when borrowing a database forecast first admitted for control closeout.
 
-Worker physical-result settlement carries the linked journal consumption intent through the existing native journal request. The outcome and that intent share the supplied connection and savepoint; receipt acknowledgement follows the covering FULL commit. Idle Core cleanup retains its separate owning transaction and existing journal tables. No worker protocol extension or second product writer is required for this join.
+Worker physical-result settlement carries the linked journal consumption intent through the existing native journal request. The outcome and that intent share the supplied connection and savepoint. Receipt acknowledgement follows the covering FULL commit. Idle Core cleanup uses its own transaction in the existing journal tables. The [runtime guide](../runtime/README.md) describes the idle Delete receiver and its private worker binding.
 
 The native terminal input can carry the original submission command and one waiting internal Stop. Both receipts and Audits commit with the same Turn tuple or neither; the second command is limited to the exact interrupted or cancelled Turn. Worker Stop retains its existing accepted-cancellation boundary.
 

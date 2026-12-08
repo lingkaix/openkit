@@ -1,3 +1,4 @@
+import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type {
   ControlCoreImageResult,
@@ -26,4 +27,12 @@ export async function publishCoreJournal(
     });
     return client.coreJournal(database, snapshot);
   });
+}
+
+/** Composes the NanoHost receiver with its separate, opening-bound Core result entry. */
+export function bindCoreIdleDeleteReceiver(
+  db: CoreDb,
+  authority: NanoHostTransportSessionAuthority
+) {
+  return getControlStoreWorkerClient().bindCoreIdleDeleteReceiver(db, authority);
 }

@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { CoreIdleDeleteReceiptSchema } from '../runtime/execution-step-journal.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   KernelExecutionGrantSchema,
@@ -42,6 +43,14 @@ const imageTarget = z
     physicalEpoch: text,
   })
   .strict();
+
+/** Private transport-worker frame. The receiver decides whether first settlement is still allowed. */
+export const ControlCoreIdleDeleteResultSchema = z.strictObject({
+  kind: z.literal('idle-delete-result'),
+  receipt: CoreIdleDeleteReceiptSchema,
+  resultOnly: z.boolean(),
+});
+export type ControlCoreIdleDeleteResult = z.output<typeof ControlCoreIdleDeleteResultSchema>;
 
 /** The original normalized Harness result and its exact idle consumer. */
 export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({

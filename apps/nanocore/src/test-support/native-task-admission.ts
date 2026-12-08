@@ -51,7 +51,11 @@ import {
 } from './native-environment.js';
 import { operationRequest } from './operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
-import { createStockNanoHostPeer, stockCreateReceipt } from './stock-nanohost-peer.js';
+import {
+  createStockNanoHostPeer,
+  stockCreateReceipt,
+  withStockIdleDeleteReception,
+} from './stock-nanohost-peer.js';
 import {
   createTestCoreDb,
   createTestStore,
@@ -436,7 +440,7 @@ export async function createNativeTaskAdmissionFixture(
           dataRoot: coreDb.dataRoot,
           workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
         })),
-    nanoHostSessionDispatch: sessionDispatch,
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, sessionDispatch),
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,

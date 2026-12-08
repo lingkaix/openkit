@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { isMainThread, Worker } from 'node:worker_threads';
+import { isMainThread, MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
 import type {
   ApplyKnowledgeSchemaResponse,
   ServerEvidenceBundleRecord,
@@ -73,7 +73,11 @@ import {
   NANOHOST_TRANSPORT_ADMIN_REFUSAL,
   nanoHostTransportAdminFacts,
 } from '../auth/nanohost-transport-codecs.js';
-import { hasConsumedNanoHostPhysicalAdmission } from '../auth/nanohost-transport-session.js';
+import {
+  hasConsumedNanoHostPhysicalAdmission,
+  isNanoHostPhysicalConnectionContext,
+  type NanoHostTransportSessionAuthority,
+} from '../auth/nanohost-transport-session.js';
 import type {
   listNanoHostTransportTokenRecords,
   NanoHostTransportTokenRecord,
@@ -304,6 +308,7 @@ import {
   type UnscopedOpenFile,
 } from './control-store-worker-protocol.js';
 import {
+  type ControlCoreIdleDeleteResult,
   type ControlCoreImageResult,
   type ControlCoreJournalInput,
   type ControlNanoHostAttemptAbandonmentInput,
@@ -1133,6 +1138,8 @@ interface Pending {
   /** A forecast is resolved once within this request's existing slot. */
   physicalForecasted?: boolean;
   readonly verifyNanoHostPost?: (mutation: NanoHostOwnerMutation) => boolean;
+  /** The authenticated result receiver rechecks its original connection at posting. */
+  readonly verifyIdleDeletePost?: () => void;
   /** Original owner capture; neither the supplier nor facts are sent back in a forecast decision. */
   readonly schemaApplicationFacts?: {
     readonly captured: ControlSchemaApplicationFacts;
@@ -1417,6 +1424,7 @@ class ControlStoreWorkerClient {
   private readonly pending = new Map<number, Pending>();
   private readonly outstanding = new Map<string, number>();
   private readonly openings = new Map<string, Opening>();
+  readonly #idleDeleteResultPorts = new WeakMap<WriterHost, MessagePort>();
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -2243,12 +2251,24 @@ class ControlStoreWorkerClient {
   /** Starts the native host on first command; retaining a shutdown owner alone needs no thread. */
   private startWorker(host: WriterHost): Worker {
     if (host.worker) return host.worker;
+    const resultChannel = host === this.hosts[0] ? new MessageChannel() : undefined;
+    if (resultChannel) {
+      resultChannel.port1.unref();
+      this.#idleDeleteResultPorts.set(host, resultChannel.port1);
+    }
+    const resultOptions = resultChannel
+      ? {
+          workerData: { idleDeleteResultPort: resultChannel.port2 },
+          transferList: [resultChannel.port2],
+        }
+      : {};
     if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
       // Vitest global setup compiles this same entry once in its owned private directory; missing setup fails closed.
       host.worker = new Worker(
         pathToFileURL(
           join(tmpdir(), 'nanocore-worker', 'dist', 'storage', 'control-store-worker.mjs')
-        )
+        ),
+        resultOptions
       );
     } else if (import.meta.url.endsWith('.ts')) {
       const require = createRequire(import.meta.url);
@@ -2257,15 +2277,19 @@ class ControlStoreWorkerClient {
       host.worker = new Worker(
         // This thread is already isolated. A second tsImport namespace adds synchronous CommonJS loader round trips for the complete owner graph.
         `import(${JSON.stringify(loader)}).then(({register}) => { register(); return import(${JSON.stringify(entry)}); });`,
-        { eval: true }
+        { ...resultOptions, eval: true }
       );
     } else {
-      host.worker = new Worker(new URL('./control-store-worker.bundle.mjs', import.meta.url));
+      host.worker = new Worker(
+        new URL('./control-store-worker.bundle.mjs', import.meta.url),
+        resultOptions
+      );
     }
     host.worker.on('message', (value: unknown) => this.receive(value, host));
     host.worker.on('messageerror', () => this.fail(host));
     host.worker.on('error', () => this.fail(host));
     host.worker.on('exit', () => {
+      this.#idleDeleteResultPorts.get(host)?.close();
       // Even during producer drain, exit cannot leave a host eligible for later causal work.
       this.fail(host);
       // A failed channel alone cannot prove the worker released its queued bytes. Exit can.
@@ -9202,6 +9226,94 @@ class ControlStoreWorkerClient {
     );
   }
 
+  /** Binds the transport receiver to one Core opening and its private worker port. */
+  bindCoreIdleDeleteReceiver(db: CoreDb, authority: NanoHostTransportSessionAuthority) {
+    const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
+    const database = `core:${scope.path}`;
+    let originalOpening: Opening | undefined;
+    return (connection: object, input: ControlCoreIdleDeleteResult, assertCurrent: () => void) =>
+      this.runOperation(async () => {
+        const assertAuthority = () => {
+          assertCurrent();
+          const { observer } = input.receipt;
+          if (
+            !db.sqlite.open ||
+            this.backupHold ||
+            !isNanoHostPhysicalConnectionContext(connection) ||
+            !authority.mayCarryWork(connection) ||
+            authority.connectionGeneration(connection) !== observer.connectionGeneration ||
+            authority.authoritativeGeneration(observer.identityId) !== observer.connectionGeneration
+          )
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+        };
+        assertAuthority();
+        await this.open({
+          database,
+          path: scope.path,
+          dataRoot: db.dataRoot,
+          create: false,
+          initialize: 'core',
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        });
+        originalOpening ??= this.openings.get(database);
+        const nativeDatabase = `server-owner:${serverStoragePath(db.dataRoot, 'nanohost')}`;
+        const native = this.openings.get(nativeDatabase);
+        const nativeRead =
+          !input.resultOnly &&
+          native?.acknowledged &&
+          native.identity &&
+          !native.retirement &&
+          !native.host.failed &&
+          !native.nanoHostWritePending &&
+          !native.nanoHostTargetTransition
+            ? native
+            : undefined;
+        if (nativeRead) nativeRead.nanoHostWritePending = 'core-owner-read';
+        try {
+          const reply = await this.runOperation(
+            () =>
+              this.request(
+                {
+                  operation: 'core-journal',
+                  database,
+                  input,
+                  ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
+                },
+                undefined,
+                undefined,
+                false,
+                undefined,
+                [],
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                () => {
+                  assertAuthority();
+                  if (
+                    !originalOpening ||
+                    originalOpening !== this.openings.get(database) ||
+                    !db.sqlite.open ||
+                    this.backupHold ||
+                    (nativeRead && this.openings.get(nativeDatabase) !== nativeRead)
+                  )
+                    throw new ControlStoreWorkerError('precondition', 'not-committed');
+                }
+              ),
+            undefined,
+            nativeRead ? nativeDatabase : undefined
+          );
+          if (reply.operation !== 'core-journal')
+            throw new ControlStoreWorkerError('integrity', 'unknown');
+          return reply.result === 'consumed';
+        } finally {
+          if (nativeRead) delete nativeRead.nanoHostWritePending;
+        }
+      });
+  }
+
   /** Returns only after the exact Core journal tuple is covered by FULL. */
   async coreJournal(
     database: string,
@@ -10835,7 +10947,8 @@ class ControlStoreWorkerClient {
     policyCall?: PolicyCall,
     publicationGuard?: ControlStorePublicationGuard,
     schedulerWorkspaceId?: string,
-    verifyNanoHostPost?: Pending['verifyNanoHostPost']
+    verifyNanoHostPost?: Pending['verifyNanoHostPost'],
+    verifyIdleDeletePost?: Pending['verifyIdleDeletePost']
   ): Promise<Success> {
     if (publicationGuard?.signal.aborted)
       return Promise.reject(new ControlStoreWorkerError('precondition', 'not-committed'));
@@ -11079,7 +11192,7 @@ class ControlStoreWorkerClient {
         version: CONTROL_WORKER_VERSION,
         id: this.nextId,
       };
-      if (!isControlWorkerRequest(request)) {
+      if (!isControlWorkerRequest(request, verifyIdleDeletePost !== undefined)) {
         return Promise.reject(new ControlStoreWorkerError('invalid-request', 'not-committed'));
       }
       // Posting normally transfers ownership immediately. A capture hold must take the same
@@ -11172,6 +11285,7 @@ class ControlStoreWorkerClient {
           ...(fundsProgress ? { progressCopy: { credit: fundsProgress, bytes: inputBytes } } : {}),
           ...(schemaApplicationFacts ? { schemaApplicationFacts } : {}),
           ...(verifyNanoHostPost ? { verifyNanoHostPost } : {}),
+          ...(verifyIdleDeletePost ? { verifyIdleDeletePost } : {}),
           ...(policyCall ? { policyCall } : {}),
           ...(schedulerWorkspaceId === undefined ? {} : { schedulerWorkspaceId }),
           ...(publicationGuard && cancelUnposted
@@ -11407,6 +11521,28 @@ class ControlStoreWorkerClient {
         return;
       }
     }
+    const isIdleDeleteResult =
+      entry.command.operation === 'core-journal' &&
+      entry.command.input.kind === 'idle-delete-result';
+    const idleDeleteResultPort = isIdleDeleteResult
+      ? this.#idleDeleteResultPorts.get(entry.host)
+      : undefined;
+    if (isIdleDeleteResult) {
+      try {
+        if (!idleDeleteResultPort || !entry.verifyIdleDeletePost)
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        entry.verifyIdleDeletePost();
+      } catch (error) {
+        this.complete(
+          entry.request.id,
+          undefined,
+          error instanceof ControlStoreWorkerError
+            ? error
+            : new ControlStoreWorkerError('precondition', 'not-committed')
+        );
+        return;
+      }
+    }
     if (publication && performance.now() >= publication.guard.deadline) {
       this.complete(
         entry.request.id,
@@ -11420,7 +11556,10 @@ class ControlStoreWorkerClient {
       const request = entry.request;
       const transferList =
         'content' in request && request.content !== undefined ? [request.content] : [];
-      entry.host.worker!.postMessage(entry.cohort?.frame ?? request, transferList);
+      (idleDeleteResultPort ?? entry.host.worker!).postMessage(
+        entry.cohort?.frame ?? request,
+        transferList
+      );
     } catch {
       // A clone/post failure enqueues none of this one frame, including every cohort member.
       for (const member of members) {

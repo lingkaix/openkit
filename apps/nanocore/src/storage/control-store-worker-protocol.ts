@@ -217,6 +217,8 @@ import type {
   ControlRecoverySafetyResult,
 } from './control-store-recovery.js';
 import {
+  type ControlCoreIdleDeleteResult,
+  ControlCoreIdleDeleteResultSchema,
   type ControlCoreImageResult,
   ControlCoreImageResultSchema,
   type ControlCoreJournalInput,
@@ -1940,7 +1942,10 @@ export type ControlWorkerCommand =
       | { readonly operation: 'worker-storage-binding'; readonly input: ControlWorkerStorageInput }
       | {
           readonly operation: 'core-journal';
-          readonly input: ControlCoreJournalInput | ControlCoreImageResult;
+          readonly input:
+            | ControlCoreJournalInput
+            | ControlCoreImageResult
+            | ControlCoreIdleDeleteResult;
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;
         }
@@ -3343,7 +3348,10 @@ export function controlWorkObservationTransferSize(
  * @param value Proposed message including its transient correlation header.
  * @returns Whether every effect/assertion is supported; unknown fields fail closed.
  */
-export function isControlWorkerRequest(value: unknown): value is ControlWorkerRequest {
+export function isControlWorkerRequest(
+  value: unknown,
+  allowIdleDeleteResult = false
+): value is ControlWorkerRequest {
   if (
     !isRecord(value) ||
     value.version !== CONTROL_WORKER_VERSION ||
@@ -3910,7 +3918,9 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         (typeof value.workspaceOwnerIdentity === 'string' &&
           /^\d+:\d+$/.test(value.workspaceOwnerIdentity))) &&
       (ControlCoreJournalInputSchema.safeParse(value.input).success ||
-        ControlCoreImageResultSchema.safeParse(value.input).success) &&
+        ControlCoreImageResultSchema.safeParse(value.input).success ||
+        (allowIdleDeleteResult &&
+          ControlCoreIdleDeleteResultSchema.safeParse(value.input).success)) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'worker-image')

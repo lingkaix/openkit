@@ -209,7 +209,6 @@ import {
 import {
   createNanoHostEffectRequest,
   nanoHostBackendSessionId,
-  nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
@@ -4855,8 +4854,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (selection.action === 'delete' ? 'bridge.close' : 'sandbox.delete') ||
         original.control.outputRefs.length !== 1 ||
         !/^sha256:[0-9a-f]{64}$/.test(original.control.outputRefs[0]!) ||
-        (selection.action === 'release' &&
-          original.control.outputRefs[0] !== nanoHostExactDeleteDigest(anchor)) ||
         !linked.some(
           ({ inspection }) =>
             inspection.state === 'completed' &&
@@ -4945,6 +4942,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               throw new Error(
                 'Retained Sandbox delete result disagrees with its original binding.'
               );
+            if (operation === 'sandbox.delete') return;
             const { resourceSummary: _diagnostic, stagingPath: _temporary, ...core } = value;
             await this.settleIdleCleanupJournal(
               intent,
@@ -11146,6 +11144,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (operation === 'file.export' && value.reasonCode === 'binding_conflict');
         const outcome = refused ? 'failed' : 'completed';
         if (!workspaceScope) {
+          if (operation === 'sandbox.delete') {
+            this.idleCleanup.onCommit();
+            return;
+          }
           await this.settleIdleCleanupJournal(journal, outcome, actual, candidateDigest);
           return;
         }
