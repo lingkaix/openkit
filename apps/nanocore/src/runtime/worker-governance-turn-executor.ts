@@ -1279,9 +1279,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       ) => Promise<AcceptedWorkerFinalStatus>)
     | null;
   private readonly goalTaskPolicy: import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy'];
-  private readonly policyInterception:
-    | (() => import('../policy/interception.js').PolicyInterception)
-    | null;
+  private policyInterception: (() => import('../policy/interception.js').PolicyInterception) | null;
   private readonly readRuntimeConfig: (() => PublicNetworkConfiguration) | null;
   private readonly backend: WorkerGovernanceBackend;
   /** Configured four-operation boundary; the executor retains its existing preparation and closeout responsibility. */
@@ -1352,6 +1350,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       options.runtimeProvenanceImporter ?? importWorkerRuntimeProvenance;
     this.vaultBackend = options.vaultBackend ?? null;
     this.workerControlGateway = options.workerControlGateway ?? null;
+  }
+
+  /**
+   * Joins the app-owned live Policy interception after boot-time construction.
+   *
+   * Stock boot must construct the Worker lifecycle before the App composition owns its
+   * interception. This one-time composition binding supplies that exact object; it is not a
+   * replacement policy mechanism and cannot rebind or weaken an already configured executor.
+   *
+   * @param policyInterception Live app-owned operation interception instance.
+   * @throws Error when the executor already has Policy interception.
+   */
+  public bindPolicyInterception(
+    policyInterception: import('../policy/interception.js').PolicyInterception
+  ): void {
+    if (this.policyInterception) throw new Error('Worker Policy interception is already bound.');
+    this.policyInterception = () => policyInterception;
   }
 
   /** Samples Main observations while keeping an absent override absent for native deciding clocks. */

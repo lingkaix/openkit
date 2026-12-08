@@ -17,7 +17,7 @@ import {
   type WorkerCredentialReceipt,
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
-import { deriveEntityId, isRecord } from '@openkit/protocol';
+import { deriveEntityId, isRecord, type PolicyDocumentV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
@@ -388,7 +388,7 @@ async function start(
   runtimeOptions: Pick<
     NonNullable<Parameters<typeof createNativeTaskAdmissionFixture>[2]>,
     'readRuntimeConfig' | 'policyInterception'
-  > = {}
+  > & { stockBoot?: boolean } = {}
 ) {
   const effects: NanoHostSessionEffectRequest[] = [];
   let crossedFault = false;
@@ -424,18 +424,44 @@ async function start(
       failedExportPaths: [],
     },
   };
-  const interception = runtimeOptions.policyInterception?.() ?? new PolicyInterception();
+  const interception = runtimeOptions.stockBoot
+    ? null
+    : (runtimeOptions.policyInterception?.() ?? new PolicyInterception());
+  const readRuntimeConfig =
+    runtimeOptions.readRuntimeConfig ?? (() => loadRuntimeConfig(f.coreDb.dataRoot));
   const native = await createNativeTaskAdmissionFixture(
     f.coreDb,
     f.store,
     {
       vaultBackend: () => f.vault.backend(),
-      policyInterception: () => interception,
-      readRuntimeConfig:
-        runtimeOptions.readRuntimeConfig ?? (() => loadRuntimeConfig(f.coreDb.dataRoot)),
+      ...(interception ? { policyInterception: () => interception } : {}),
+      readRuntimeConfig,
     },
     outside
   );
+  if (runtimeOptions.stockBoot) {
+    const configuration = readRuntimeConfig();
+    const runtimeConfigManager = createRuntimeConfigManager({
+      dataRoot: f.coreDb.dataRoot,
+      captureCoverage: f.store,
+      initialSnapshot: createInMemoryRuntimeConfigSnapshot({
+        ...configuration,
+        dataRoot: f.coreDb.dataRoot,
+        agentManifests: [f.agentSetup.manifest],
+      }),
+    });
+    createProductionApp({
+      coreDb: f.coreDb,
+      dataRoot: f.coreDb.dataRoot,
+      store: f.store,
+      vaultUnlockState: f.vault,
+      fileAdmission: native.fileAdmission,
+      workerControlGateway: native.workerControlGateway,
+      workerLifecycleRuntime: native.runtime,
+      runtimeConfigManager,
+      agentManifests: [f.agentSetup.manifest],
+    });
+  }
   let execution: Promise<void> | undefined;
   let admitted: Awaited<ReturnType<typeof native.admitTurn>> | undefined;
   cleanup.push(async () => {
@@ -1266,6 +1292,100 @@ describe('credential carrier slice 1: Core acceptance', () => {
       'capture lacks comparison proof for the exposed file generation'
     ).toBe(true);
   });
+
+  it('delivers one approved runtime-file credential through the shipped boot composition', async () => {
+    const f = await fixture();
+    expect(getVaultGrant(f.coreDb, f.grantId)?.status, 'approved authority is not active').toBe(
+      'active'
+    );
+    const launched = await start(f, undefined, { stockBoot: true });
+    await launched.ready;
+    await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
+    const creates = launched.native.effects.filter((effect) => effect.kind === 'sandbox.create');
+    expect(creates.length).toBe(1);
+    const bindings = creates[0]!.input.credentialBindings;
+    const parsed = WorkerCredentialBindingsSchema.safeParse(bindings);
+    expect(parsed.success, 'stock boot lost the neutral runtime-file binding').toBe(true);
+    const retainedReceipts = receipts.listVaultInjectionReceipts(f.coreDb);
+    expect(retainedReceipts.length).toBe(1);
+    expect(retainedReceipts[0]?.grantId === f.grantId).toBe(true);
+    expect(
+      retainedReceipts[0]?.agentSessionId === f.agentSessionId &&
+        retainedReceipts[0]?.attemptId === f.attemptId,
+      'receipt does not retain the exact approved authority and consuming attempt'
+    ).toBe(true);
+    const proof: unknown = JSON.parse(retainedReceipts[0]!.backendSummary);
+    expect(
+      parsed.success && acceptsPlacementReceipt(parsed.data[0]!, [proof]),
+      'stock boot receipt lacks exact carrier protection evidence'
+    ).toBe(true);
+    expect(
+      launched.native.effects.some(
+        (effect) => effect.kind === 'reference.import' && effect.input.slot === 'runtime-credential'
+      ),
+      'stock boot never delivered the approved file material to its native sink'
+    ).toBe(true);
+    safe(
+      [
+        listVaultInjectionPlans(f.coreDb),
+        receipts.listVaultInjectionReceipts(f.coreDb),
+        listVaultUseRecords(f.coreDb),
+      ],
+      f.material
+    );
+    launched.native.executionFor(f.turn.id).completion.resolve();
+    await launched.execution;
+  }, 60_000);
+
+  it('keeps shipped-boot runtime-file delivery failed closed while Server Policy is unadmitted', async () => {
+    const f = await fixture();
+    const userId = ensureLocalUser(f.coreDb);
+    const server = { owner: { kind: 'server' }, kind: 'server', id: 'server' } as const;
+    const unadmittedPolicy: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'unadmitted-vault-use-policy',
+          kind: 'permission',
+          state: 'active',
+          effect: 'allow',
+          author: { kind: 'human', id: userId },
+          authority: { kind: 'human', userId },
+          authoredAt: '2026-10-18T00:00:00Z',
+          scope: {
+            subjects: [{ kind: 'human', id: userId }],
+            actions: ['vault.use'],
+            resources: [{ kind: 'container', container: server }],
+          },
+          lifetime: { anchor: server },
+          grant: { kind: 'ordinary' },
+        },
+      ],
+    };
+    const loaded = loadRuntimeConfig(f.coreDb.dataRoot);
+    const configuration = createInMemoryRuntimeConfigSnapshot({
+      ...loaded,
+      dataRoot: f.coreDb.dataRoot,
+      openKitConfig: {
+        ...loaded.openKitConfig,
+        policy: { ...loaded.openKitConfig.policy, mediation: unadmittedPolicy },
+      },
+    });
+    const launched = await start(f, undefined, {
+      stockBoot: true,
+      readRuntimeConfig: () => configuration,
+    });
+    await expect(launched.ready).rejects.toThrow();
+    expect(receipts.listVaultInjectionReceipts(f.coreDb)).toEqual([]);
+    expect(listVaultUseRecords(f.coreDb)).toEqual([]);
+    expect(
+      launched.native.effects.some(
+        (effect) => effect.kind === 'reference.import' && effect.input.slot === 'runtime-credential'
+      ),
+      'unadmitted Policy still reached the native credential sink'
+    ).toBe(false);
+    safe([listVaultInjectionPlans(f.coreDb), launched.native.effects], f.material);
+  }, 60_000);
 
   it.each(['mount', 'import'] as const)(
     'issues no receipt when %s acknowledgement is unavailable',

@@ -2649,6 +2649,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         providerCredentialConfigured,
       })
     );
+  configuredWorkerRuntime?.bindPolicyInterception?.(policyInterception);
   const workerMcpRouteInput: RegisterWorkerMcpRoutesInput = {
     interception: policyInterception,
     goalTaskPolicy,

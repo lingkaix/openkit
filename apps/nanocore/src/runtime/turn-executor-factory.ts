@@ -547,6 +547,16 @@ export interface ConfiguredWorkerLifecycleRuntime {
     requestSignal: AbortSignal,
     currentCheck: () => Promise<void>
   ) => Promise<void>;
+  /**
+   * One-time composition binding for the exact app-owned Policy interception.
+   *
+   * Present only when this lifecycle runtime was constructed before that App object existed.
+   * It joins the existing Worker executor to the same live interception used by the App's
+   * operation routes; it does not create a second Policy participant, store, or decision path.
+   */
+  readonly bindPolicyInterception?: (
+    policyInterception: import('../policy/interception.js').PolicyInterception
+  ) => void;
   /** Same selected Core next-step owner used by normal cleanup, boot and maintenance. */
   readonly executionReconciler: ExecutionReconciler;
   /** Advances only the selected physical leaf; it never re-enters normal cleanup classification. */
@@ -866,6 +876,13 @@ function createNanoHostWorkerLifecycleRuntime(
     );
   }
 
+  const bindPolicyInterception:
+    | ((policyInterception: import('../policy/interception.js').PolicyInterception) => void)
+    | undefined =
+    !policyInterception && turnExecutor instanceof WorkerGovernanceTurnExecutor
+      ? (interception) => turnExecutor.bindPolicyInterception(interception)
+      : undefined;
+
   /** Restores the existing immutable package and read-only backend handle. */
   async function restoreDurableSession(
     session: WorkerBackendSessionRecord
@@ -894,6 +911,7 @@ function createNanoHostWorkerLifecycleRuntime(
   }
 
   return {
+    ...(bindPolicyInterception ? { bindPolicyInterception } : {}),
     executionReconciler,
     acquireHarnessLogin: (...args) => backend.acquireHarnessLogin(...args),
     readHarnessLoginNativeResume: (context) => backend.readHarnessLoginNativeResume(context),
