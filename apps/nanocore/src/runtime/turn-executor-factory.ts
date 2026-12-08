@@ -548,15 +548,19 @@ export interface ConfiguredWorkerLifecycleRuntime {
     currentCheck: () => Promise<void>
   ) => Promise<void>;
   /**
-   * One-time composition binding for the exact app-owned Policy interception.
+   * One-time composition binding for the exact App-owned Policy interception and Goal Task Policy.
    *
-   * Present only when this lifecycle runtime was constructed before that App object existed.
-   * It joins the existing Worker executor to the same live interception used by the App's
-   * operation routes; it does not create a second Policy participant, store, or decision path.
+   * Present only when this lifecycle runtime was constructed without Policy interception or
+   * Goal Task Policy and uses the governance turn executor. It joins the existing Worker
+   * executor and NanoHost backend to the same live App owners used by operation routes; it
+   * cannot be replaced or cleared and creates no second Policy participant, store, or path.
    */
-  readonly bindPolicyInterception?: (
-    policyInterception: import('../policy/interception.js').PolicyInterception
-  ) => void;
+  readonly bindAppDependencies?: (dependencies: {
+    readonly policyInterception: import('../policy/interception.js').PolicyInterception;
+    readonly goalTaskPolicy: NonNullable<
+      import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy']
+    >;
+  }) => void;
   /** Same selected Core next-step owner used by normal cleanup, boot and maintenance. */
   readonly executionReconciler: ExecutionReconciler;
   /** Advances only the selected physical leaf; it never re-enters normal cleanup classification. */
@@ -732,6 +736,43 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostOwner?.state === 'ready'
       ? (nanoHostRecovery?.readWorkerCompletion ?? readNanoHostEnvironment)
       : readNanoHostEnvironment;
+  const canBindAppDependencies =
+    !policyInterception && !goalTaskPolicy && env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR !== '1';
+  let boundAppDependencies:
+    | {
+        readonly policyInterception: import('../policy/interception.js').PolicyInterception;
+        readonly goalTaskPolicy: NonNullable<
+          import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy']
+        >;
+      }
+    | undefined;
+  const backendPolicyInterception:
+    | (() => import('../policy/interception.js').PolicyInterception)
+    | undefined =
+    policyInterception ??
+    (canBindAppDependencies
+      ? () => {
+          if (!boundAppDependencies) {
+            throw new Error('Worker Policy interception is unavailable.');
+          }
+          return boundAppDependencies.policyInterception;
+        }
+      : undefined);
+  const executorPolicyInterception:
+    | (() => import('../policy/interception.js').PolicyInterception | undefined)
+    | undefined =
+    policyInterception ??
+    (canBindAppDependencies ? () => boundAppDependencies?.policyInterception : undefined);
+  const executorGoalTaskPolicy: import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy'] =
+    goalTaskPolicy ??
+    (canBindAppDependencies
+      ? (db, responsibleUserId) => {
+          if (!boundAppDependencies) {
+            throw new Error('Goal Task Policy is unavailable.');
+          }
+          return boundAppDependencies.goalTaskPolicy(db, responsibleUserId);
+        }
+      : undefined);
   let executionReconciler: ExecutionReconciler;
   const backend = new NanoHostWorkerGovernanceBackend(
     coreDb,
@@ -764,7 +805,7 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostRecovery?.harnessTurnLifecycle,
     nanoHostRecovery?.writeStorageAttachment,
     nanoHostRecovery?.idleSandbox,
-    policyInterception
+    backendPolicyInterception
   );
   const advanceIdleCleanup = async (selection: IdleCleanupSelection): Promise<void> => {
     if (nanoHostRecovery?.advanceIdleCleanup)
@@ -858,8 +899,8 @@ function createNanoHostWorkerLifecycleRuntime(
               }
             : undefined,
           ...(readRuntimeConfig ? { readRuntimeConfig } : {}),
-          ...(policyInterception ? { policyInterception } : {}),
-          ...(goalTaskPolicy ? { goalTaskPolicy } : {}),
+          ...(executorPolicyInterception ? { policyInterception: executorPolicyInterception } : {}),
+          ...(executorGoalTaskPolicy ? { goalTaskPolicy: executorGoalTaskPolicy } : {}),
           resolveResidentWorkerStorageWorkSlotRef: (environmentPackage) =>
             backend.resolveResidentWorkerStorageWorkSlotRef(environmentPackage),
           ...(vaultBackend ? { vaultBackend } : {}),
@@ -876,11 +917,17 @@ function createNanoHostWorkerLifecycleRuntime(
     );
   }
 
-  const bindPolicyInterception:
-    | ((policyInterception: import('../policy/interception.js').PolicyInterception) => void)
-    | undefined =
-    !policyInterception && turnExecutor instanceof WorkerGovernanceTurnExecutor
-      ? (interception) => turnExecutor.bindPolicyInterception(interception)
+  const bindAppDependencies: ConfiguredWorkerLifecycleRuntime['bindAppDependencies'] =
+    canBindAppDependencies
+      ? (dependencies) => {
+          if (boundAppDependencies) {
+            throw new Error('Worker App dependencies are already bound.');
+          }
+          boundAppDependencies = {
+            policyInterception: dependencies.policyInterception,
+            goalTaskPolicy: dependencies.goalTaskPolicy,
+          };
+        }
       : undefined;
 
   /** Restores the existing immutable package and read-only backend handle. */
@@ -911,7 +958,7 @@ function createNanoHostWorkerLifecycleRuntime(
   }
 
   return {
-    ...(bindPolicyInterception ? { bindPolicyInterception } : {}),
+    ...(bindAppDependencies ? { bindAppDependencies } : {}),
     executionReconciler,
     acquireHarnessLogin: (...args) => backend.acquireHarnessLogin(...args),
     readHarnessLoginNativeResume: (context) => backend.readHarnessLoginNativeResume(context),

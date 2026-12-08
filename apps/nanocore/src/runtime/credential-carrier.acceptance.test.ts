@@ -1,5 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatWithOptions } from 'node:util';
@@ -18,6 +26,7 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import { deriveEntityId, isRecord, type PolicyDocumentV1 } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
@@ -34,15 +43,19 @@ import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
+import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import {
   createStructuredWorkerDelegationRequest,
   serializeStructuredWorkerDelegationRequest,
 } from '../internal-agents/delegation.js';
 import { createTaskKnowledgePreparation } from '../knowledge-operations.js';
 import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
+import { OperationError } from '../operation-error-core.js';
 import * as operationRoutes from '../operation-json-routes.js';
+import { createGoalDomainPolicyService } from '../policy/goal-domains.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { listExportableWorkspacePermissionDecisions } from '../policy/permission-decisions.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -95,6 +108,7 @@ import {
 } from './agent-environment.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { requireExecutionCredentialReceipts } from './execution-backend.js';
+import { executeGoalOperation } from './goal-owner.js';
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
 import { commandInputHash, runIdempotentCommand } from './idempotent-command.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
@@ -118,7 +132,7 @@ afterEach(async () => {
 async function fixture(
   allowedInjectionPaths: string[] = ['runtime-file'],
   ownerScope: 'server' | 'workspace' = 'server',
-  options: { helper?: boolean } = {}
+  options: { helper?: boolean; skipDefaultAttempt?: boolean } = {}
 ) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-carrier-acceptance-'));
   const coreDb = createTestCoreDb(root);
@@ -265,7 +279,7 @@ async function fixture(
   }
   const attemptId = testEntityId('attempt', randomUUID());
   const sandboxBindingRef = `binding:${randomUUID()}`;
-  if (!options.helper)
+  if (!options.helper && !options.skipDefaultAttempt)
     recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId,
@@ -383,7 +397,7 @@ async function throwsWithCode(action: () => unknown, code: string): Promise<bool
 
 /** Starts the real Core executor against the existing external NanoHost peer fixture. */
 async function start(
-  f: Awaited<ReturnType<typeof fixture>>,
+  f: Awaited<ReturnType<typeof fixture>> & { readonly turnInput?: string },
   fault?: 'mount' | 'import',
   runtimeOptions: Pick<
     NonNullable<Parameters<typeof createNativeTaskAdmissionFixture>[2]>,
@@ -478,7 +492,7 @@ async function start(
     });
     execution = admitted.execution;
   } else {
-    execution = native.executor.startTurn(f.store, f.turn.id, 'Use synthetic file', {
+    execution = native.executor.startTurn(f.store, f.turn.id, f.turnInput ?? 'Use synthetic file', {
       agentSetup: f.agentSetup,
       agentSessionId: f.agentSessionId,
       attemptId: f.attemptId,
@@ -1337,27 +1351,322 @@ describe('credential carrier slice 1: Core acceptance', () => {
     await launched.execution;
   }, 60_000);
 
+  it('delivers one approved runtime-file credential for a goal-linked Worker turn through the shipped boot composition', async () => {
+    const f = await fixture(['runtime-file'], 'workspace', { skipDefaultAttempt: true });
+    const userId = ensureLocalUser(f.coreDb);
+    const actor = { kind: 'local' as const, userId };
+    const db = createTestWorkspaceDb(f.coreDb.dataRoot, DEMO_WORKSPACE_ID);
+    cleanup.push(async () => closeTestCoreDb(db));
+    mkdirSync(join(f.coreDb.dataRoot, 'config'), { recursive: true });
+    writeFileSync(
+      join(f.coreDb.dataRoot, 'config/server.jsonc'),
+      JSON.stringify({ schemaVersion: 1 })
+    );
+    const manager = createRuntimeConfigManager({ dataRoot: f.coreDb.dataRoot });
+    const files = new RuntimeConfigFileService({
+      dataRoot: f.coreDb.dataRoot,
+      userId,
+      workspaceIds: [DEMO_WORKSPACE_ID],
+      runtimeConfigManager: manager,
+      readRuntimeConfigStatus: () => manager.status(),
+    });
+    const domains = createGoalDomainPolicyService({
+      coreDb: f.coreDb,
+      store: f.store,
+      repositoryWorkspaceDb: () => db,
+      files,
+      currentPolicy: () => manager.current().openKitConfig.policy?.mediation,
+      reload: async () => await manager.reload({ mode: 'safe', dryRun: false }),
+    });
+    const services = {
+      coreDb: f.coreDb,
+      goalDomain: {
+        forActor: () => domains,
+        currentRevision: () =>
+          policyDigest(manager.current().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT),
+      },
+    };
+    const goal = (
+      await executeGoalOperation(
+        'goal.create',
+        { workspaceId: DEMO_WORKSPACE_ID, requestId: randomUUID(), intent: 'Deliver runtime file' },
+        { actor },
+        f.store,
+        db,
+        services
+      )
+    ).goal!;
+    const scope = { workspaceId: DEMO_WORKSPACE_ID, threadId: goal.threadId, goalId: goal.goalId };
+    const coordinator = await f.store.createTurn(
+      DEMO_WORKSPACE_ID,
+      goal.threadId,
+      'Coordinate',
+      { kind: 'user', id: userId },
+      null,
+      { executorKind: 'coordinator', agentId: 'goal-coordinator' }
+    );
+    const coordinatorContext = { actor, coordinatorTurnId: coordinator.id };
+    const cards = await executeGoalOperation(
+      'goal.card.create',
+      { ...scope, requestId: randomUUID(), description: 'Deliver approved file', priority: 1 },
+      { actor },
+      f.store,
+      db,
+      services
+    );
+    const card = cards.cards[0]!;
+    const workspaceResource = {
+      kind: 'container' as const,
+      container: {
+        owner: { kind: 'workspace' as const, workspaceId: DEMO_WORKSPACE_ID },
+        kind: 'workspace',
+        id: DEMO_WORKSPACE_ID,
+      },
+    };
+    const proposed = await executeGoalOperation(
+      'goal.plan.propose',
+      {
+        ...scope,
+        requestId: randomUUID(),
+        expectedRevision: cards.goal!.changeRevision,
+        commitment: {
+          intentBasis: { revision: 0, intent: goal.intent },
+          cards: [
+            {
+              cardId: card.cardId,
+              revision: card.revision,
+              description: card.description,
+              priority: card.priority,
+            },
+          ],
+          permittedAdjustments: 'Refine delivery only',
+          completionEvidence: ['Delivered runtime file'],
+          boundaries: 'Bounded workspace credential',
+        },
+        goalDomain: {
+          id: 'goal-runtime-file-domain',
+          scope: {
+            subjects: [{ kind: 'agent', id: f.agentSetup.manifest.id }],
+            actions: ['vault.use'],
+            resources: [workspaceResource],
+          },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId: DEMO_WORKSPACE_ID },
+              kind: 'goal',
+              id: goal.goalId,
+            },
+          },
+        },
+      },
+      coordinatorContext,
+      f.store,
+      db,
+      services
+    );
+    const plan = proposed.versions[0]!;
+    const approval = {
+      ...scope,
+      pendingRequestId: plan.pendingRequestId,
+      decision: 'granted' as const,
+    };
+    await executeGoalOperation(
+      'goal.plan.approve',
+      { ...approval, requestId: randomUUID() },
+      { actor },
+      f.store,
+      db,
+      services
+    );
+    await executeGoalOperation(
+      'goal.plan.approve',
+      { ...approval, requestId: randomUUID() },
+      coordinatorContext,
+      f.store,
+      db,
+      services
+    );
+    expect(domains.read(scope)).not.toBeNull();
+    const { reporting: _coreReporting, ...delegationRequest } =
+      createStructuredWorkerDelegationRequest({
+        objective: 'Deliver runtime file',
+        acceptanceCriteria: ['Deliver runtime file'],
+        contextRefs: [{ kind: 'workspace', id: DEMO_WORKSPACE_ID }],
+        resources: [
+          {
+            kind: 'policy',
+            resource: workspaceResource,
+            reason: 'Deliver the approved workspace runtime file',
+          },
+        ],
+        expectedArtifacts: [],
+        constraints: { maxContextTokens: 1000, maxWorkerIterations: 1 },
+        verification: [{ kind: 'manual', description: 'Verify delivery receipt' }],
+        reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Inspect receipt' },
+        escalationConditions: [],
+        reviewContext: null,
+      });
+    const taskRequestId = randomUUID();
+    const taskThread = await f.store.createThread(
+      DEMO_WORKSPACE_ID,
+      'Goal-linked runtime file task',
+      deriveEntityId('th', ['task', taskRequestId]),
+      'conversation',
+      { visibility: 'workspace', threadSource: 'worker' }
+    );
+    const prompt = serializeStructuredWorkerDelegationRequest(delegationRequest);
+    const taskTurnId = deriveEntityId('tu', {
+      command: 'task.start',
+      actorId: userId,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: taskThread.id,
+      requestId: taskRequestId,
+    });
+    const taskTurn = await f.store.createTurn(
+      DEMO_WORKSPACE_ID,
+      taskThread.id,
+      prompt,
+      { kind: 'user', id: userId },
+      null,
+      {
+        turnId: taskTurnId,
+        status: 'pending',
+        executorKind: 'worker',
+        agentId: f.agentSetup.manifest.id,
+      }
+    );
+    const taskEntry = await createTestQueueEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:${taskTurn.id}`,
+      requestedAgentId: f.agentSetup.manifest.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: taskThread.id,
+      turnId: taskTurn.id,
+      text: prompt,
+      triggerActor: taskTurn.triggerActor,
+      requestId: taskRequestId,
+    });
+    const taskAttemptId = testEntityId('attempt', randomUUID());
+    recordTestExecutionAttempt(f.coreDb, {
+      entry: taskEntry,
+      attemptId: taskAttemptId,
+      agentSessionId: f.agentSessionId,
+      inputRef: `aepsnap_${taskTurn.id}_${f.agentSessionId}`,
+      bindingRef: f.sandboxBindingRef,
+      sessionCompatibilityKey: 'synthetic-static-file',
+      now: () => new Date().toISOString(),
+    });
+    await getControlStoreWorkerClient().workspaceCapability(db, {
+      kind: 'checkpoint',
+      input: {
+        kind: 'reserve',
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: taskThread.id,
+        turnId: taskTurn.id,
+        goalId: goal.goalId,
+        taskId: card.cardId,
+        requestId: taskRequestId,
+        requestInputHash: commandInputHash({ input: prompt }),
+        contextDigest: commandInputHash(delegationRequest),
+        diagnosticsSummary: null,
+        now: new Date().toISOString(),
+        goalTaskCitation: {
+          goalId: goal.goalId,
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          intentRevision: 0,
+          planVersionId: plan.planVersionId,
+          withinCurrentIntent: true,
+          withinPermittedAdjustments: true,
+          rationale: 'Deliver approved runtime file',
+        },
+      },
+    });
+    expect(getVaultGrant(f.coreDb, f.grantId)?.status, 'approved authority is not active').toBe(
+      'active'
+    );
+    const launched = await start(
+      {
+        ...f,
+        turn: taskTurn,
+        entry: taskEntry,
+        attemptId: taskAttemptId,
+        turnInput: prompt,
+      },
+      undefined,
+      { stockBoot: true, readRuntimeConfig: () => manager.current() }
+    );
+    await launched.ready;
+    await vi.waitFor(() => expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1));
+    const creates = launched.native.effects.filter((effect) => effect.kind === 'sandbox.create');
+    expect(creates.length).toBe(1);
+    const parsed = WorkerCredentialBindingsSchema.safeParse(creates[0]!.input.credentialBindings);
+    expect(parsed.success, 'goal-linked stock boot lost the neutral runtime-file binding').toBe(
+      true
+    );
+    const retainedReceipts = receipts.listVaultInjectionReceipts(f.coreDb);
+    expect(retainedReceipts.length).toBe(1);
+    expect(retainedReceipts[0]?.grantId === f.grantId).toBe(true);
+    expect(
+      retainedReceipts[0]?.agentSessionId === f.agentSessionId &&
+        retainedReceipts[0]?.attemptId === taskAttemptId,
+      'receipt does not retain the exact approved authority and consuming goal-linked attempt'
+    ).toBe(true);
+    const proof: unknown = JSON.parse(retainedReceipts[0]!.backendSummary);
+    expect(
+      parsed.success && acceptsPlacementReceipt(parsed.data[0]!, [proof]),
+      'goal-linked stock boot receipt lacks exact carrier protection evidence'
+    ).toBe(true);
+    expect(
+      launched.native.effects.some(
+        (effect) => effect.kind === 'reference.import' && effect.input.slot === 'runtime-credential'
+      ),
+      'goal-linked stock boot never delivered the approved file material to its native sink'
+    ).toBe(true);
+    safe(
+      [
+        listVaultInjectionPlans(f.coreDb),
+        receipts.listVaultInjectionReceipts(f.coreDb),
+        listVaultUseRecords(f.coreDb),
+      ],
+      f.material
+    );
+    launched.native.executionFor(taskTurn.id).completion.resolve();
+    await launched.execution;
+  }, 60_000);
+
   it('keeps shipped-boot runtime-file delivery failed closed while Server Policy is unadmitted', async () => {
     const f = await fixture();
     const userId = ensureLocalUser(f.coreDb);
-    const server = { owner: { kind: 'server' }, kind: 'server', id: 'server' } as const;
+    const workspace = {
+      owner: { kind: 'workspace', workspaceId: DEMO_WORKSPACE_ID },
+      kind: 'workspace',
+      id: DEMO_WORKSPACE_ID,
+    } as const;
     const unadmittedPolicy: PolicyDocumentV1 = {
       schemaVersion: 1,
       statements: [
         {
-          id: 'unadmitted-vault-use-policy',
+          id: 'unadmitted-tool-prohibit-policy',
           kind: 'permission',
           state: 'active',
-          effect: 'allow',
+          effect: 'prohibit',
           author: { kind: 'human', id: userId },
           authority: { kind: 'human', userId },
           authoredAt: '2026-10-18T00:00:00Z',
           scope: {
             subjects: [{ kind: 'human', id: userId }],
-            actions: ['vault.use'],
-            resources: [{ kind: 'container', container: server }],
+            actions: ['tool.use'],
+            resources: [
+              {
+                kind: 'mcp-tool',
+                workspaceId: DEMO_WORKSPACE_ID,
+                serverId: 'issues',
+                toolName: 'read',
+              },
+            ],
           },
-          lifetime: { anchor: server },
+          lifetime: { anchor: workspace },
           grant: { kind: 'ordinary' },
         },
       ],
@@ -1375,7 +1684,17 @@ describe('credential carrier slice 1: Core acceptance', () => {
       stockBoot: true,
       readRuntimeConfig: () => configuration,
     });
-    await expect(launched.ready).rejects.toThrow();
+    const refusal = await launched.ready.then(
+      () => null,
+      (error: unknown) => error
+    );
+    const primary = refusal instanceof AggregateError ? refusal.cause : refusal;
+    expect(primary).toBeInstanceOf(OperationError);
+    expect((primary as OperationError).code).toBe('recovery_required');
+    expect((primary as OperationError).cause).toBeInstanceOf(Error);
+    expect(((primary as OperationError).cause as Error).message).toBe(
+      'Loaded Policy revision has no admitted native Policy change.'
+    );
     expect(receipts.listVaultInjectionReceipts(f.coreDb)).toEqual([]);
     expect(listVaultUseRecords(f.coreDb)).toEqual([]);
     expect(

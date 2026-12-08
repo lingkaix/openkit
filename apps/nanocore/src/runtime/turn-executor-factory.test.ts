@@ -27896,6 +27896,52 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
     expect(executor).toBeInstanceOf(SimulatedTurnExecutor);
   });
+
+  it('exposes bindAppDependencies once only when constructed without App Policy dependencies', () => {
+    const interception = new PolicyInterception();
+    const goalTaskPolicy: NonNullable<
+      Parameters<typeof createConfiguredWorkerLifecycleRuntime>[0]
+    >['goalTaskPolicy'] = () => {
+      throw new Error('Unused fixture Goal Task Policy.');
+    };
+    const stockRuntime = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb: factoryCoreDb,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    expect(stockRuntime.bindAppDependencies).toBeTypeOf('function');
+    stockRuntime.bindAppDependencies!({ policyInterception: interception, goalTaskPolicy });
+    expect(() =>
+      stockRuntime.bindAppDependencies!({
+        policyInterception: new PolicyInterception(),
+        goalTaskPolicy,
+      })
+    ).toThrow('Worker App dependencies are already bound.');
+
+    const withInterception = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb: factoryCoreDb,
+      policyInterception: () => interception,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    expect(withInterception.bindAppDependencies).toBeUndefined();
+
+    const withGoalTaskPolicy = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb: factoryCoreDb,
+      goalTaskPolicy,
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    expect(withGoalTaskPolicy.bindAppDependencies).toBeUndefined();
+
+    const selfCheckRuntime = createConfiguredWorkerLifecycleRuntime({
+      releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+      coreDb: factoryCoreDb,
+      env: { OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR: '1' },
+      workerControlGateway: new WorkerControlGateway(),
+    });
+    expect(selfCheckRuntime.bindAppDependencies).toBeUndefined();
+  });
 });
 
 /** Establishes a positively fenced predecessor, using the native release owner when the fixture has live backend handles. */
@@ -29101,6 +29147,7 @@ describe('inert initial private Login exchange through the concrete backend sess
     'new-turn-account-exhaustion-after-preparation',
     'replacement-current-release-feasibility',
     'replacement-warm',
+    'replacement-warm-stock-boot',
     'replacement-warm-cross-user',
     'replacement-warm-member-slot',
     'replacement-unknown-delete-admission',
@@ -29134,7 +29181,11 @@ describe('inert initial private Login exchange through the concrete backend sess
       const refreshMaterials = [randomUUID(), randomUUID(), randomUUID()];
       const sameFamilyRefresh = ending.startsWith('same-family-refresh');
       const replacementEffect = ending.startsWith('replacement-');
+      const stockBootReplacement = ending === 'replacement-warm-stock-boot';
       const crossUserReplacement = ending === 'replacement-warm-cross-user';
+      const routineCloseSpy = stockBootReplacement
+        ? vi.spyOn(interception, 'allowsRoutineLoginClose')
+        : undefined;
       const memberSlotReplacement = ending === 'replacement-warm-member-slot';
       const warmReplacement =
         replacementEffect &&
@@ -30125,7 +30176,7 @@ describe('inert initial private Login exchange through the concrete backend sess
         native = await createNativeTaskAdmissionFixture(coreDb, store, {
           readRuntimeConfig: () => donorRuntimeConfig ?? (preferenceManager ?? manager).current(),
           vaultBackend: () => vault.backend(),
-          policyInterception: () => interception,
+          ...(stockBootReplacement ? {} : { policyInterception: () => interception }),
           stockCreateTransport: stockTransport(dispatch),
           requireTerminalSessionClose: () => collectedDeparture,
         });
@@ -31032,6 +31083,9 @@ describe('inert initial private Login exchange through the concrete backend sess
           const app = appOwner.createApp({ coreDb, dataRoot: coreDb.dataRoot, store,
             mode: 'local', localUserId: ownerUserId, runtimeConfigManager: cold,
             turnExecutor: native.executor, workerControlGateway: native.workerControlGateway,
+            ...(stockBootReplacement
+              ? { workerLifecycleRuntime: native.runtime, policyInterception: interception }
+              : {}),
           });
           const fileId = `workspaces/${DEMO_WORKSPACE_ID}/workspace.jsonc`;
           const readResponse = await app.request(...operationRequest('runtime.file-read', {
@@ -31304,6 +31358,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(departed.lastLeftAt[login.referenceId]).toEqual(expect.any(String));
               if (warmReplacement)
                 expect(originalReceipt?.custodyReleasedAt).toBe(departed.lastLeftAt[login.referenceId]);
+              if (routineCloseSpy) expect(routineCloseSpy).toHaveBeenCalled();
               return { departed, predecessorHistory };
             };
             const coldDeparture = warmReplacement ? null : observeDeparture();
