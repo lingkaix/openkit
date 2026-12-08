@@ -5,9 +5,11 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
+import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
+  ControlCoreIdleDeleteResult,
   ControlCoreJournalInput,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
@@ -39,9 +41,20 @@ export interface NanoHostReleaseRefusal {
   ): Promise<Value>;
 }
 
+/** The private receiver carries only actual session authority and normalized Host bytes. */
+export type ReceiveNanoHostIdleDelete = (
+  connection: object,
+  authority: NanoHostTransportSessionAuthority,
+  input: Pick<ControlCoreIdleDeleteResult, 'receipt' | 'receiptStoreId' | 'resultOnly'>,
+  assertCurrent: () => void,
+  signal?: AbortSignal
+) => Promise<boolean>;
+
 /** The private A2 binding keeps all transport reads on its acknowledged NanoHost generation. */
 export interface AdmittedNanoHostTransportStorage {
   readonly owner: {
+    /** Opening-bound Core receipt entry for the authenticated transport. */
+    readonly receiveIdleDelete?: ReceiveNanoHostIdleDelete | undefined;
     /** Allocates a transport generation and returns its single original disconnected close. */
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,

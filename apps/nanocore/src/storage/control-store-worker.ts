@@ -95,7 +95,6 @@ import { OperationError, projectControlCapabilityFailure } from '../operation-er
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   readSandboxReleaseRefusalOrder,
-  receiveCoreIdleDeleteResult,
   recordCoreIdleHarnessConsumptionInDb,
 } from '../runtime/core-journal-records.js';
 import {
@@ -354,6 +353,7 @@ import {
   admitNanoHostFirstSubmissionInDb,
   admitNanoHostWorkerFinalInDb,
   applyControlCoreJournal,
+  applyCoreIdleDeleteResult,
   applyCoreNanoHostAttemptAbandonmentInDb,
   applyCoreNanoHostRecoveryReleaseInDb,
   applyOriginalNanoHostRetirement,
@@ -365,6 +365,7 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   inspectCoreNanoHostOrphanAudit,
   observeAcceptedNanoHostFinalInDb,
+  readCoreIdleDeleteScope,
   readCoveredInterruptedCollectionAuthority,
   readNanoHostFinalCloseDecision,
   readOriginalWorkerRetirementCover,
@@ -2873,6 +2874,8 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'core-journal':
       if (request.input.kind === 'idle-delete-result') {
         lanes.add(request.input.receipt.result.requestId);
+      } else if (request.input.kind === 'idle-delete-scope') {
+        lanes.add(request.input.requestId);
       } else if (
         request.input.kind === 'containment-inspect' ||
         request.input.kind === 'containment-intent' ||
@@ -4385,21 +4388,34 @@ function flush(owner: OwnedDatabase): void {
             throw new ServerOwnerAdmissionError('recovery-required');
           } else if (
             request.operation === 'core-journal' &&
-            request.input.kind === 'idle-delete-result'
+            (request.input.kind === 'idle-delete-result' ||
+              request.input.kind === 'idle-delete-scope')
           ) {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+            const file = lstatSync(owner.path, { throwIfNoEntry: false });
+            if (
+              owner.scopeDb?.scope !== 'core' ||
+              owner.openingRequestId !== request.input.openingRequestId ||
+              !file?.isFile() ||
+              file.nlink !== 1 ||
+              `${file.dev}:${file.ino}` !== owner.identity ||
+              realpathSync(owner.path) !== owner.path
+            )
+              throw new ServerOwnerAdmissionError('recovery-required');
             const db = owner.scopeDb;
             const input = request.input;
-            const result = request.nanoHostOwnerIdentity
-              ? withCurrentPeerRead(
-                  serverStoragePath(db.dataRoot, 'nanohost'),
-                  request.nanoHostOwnerIdentity,
-                  (sqlite) =>
-                    sqlite
-                      .transaction(() => receiveCoreIdleDeleteResult(db, input, sqlite))
-                      .deferred()
-                )
-              : receiveCoreIdleDeleteResult(db, input);
+            if (input.kind === 'idle-delete-result' && !request.nanoHostOwnerIdentity)
+              throw new ServerOwnerAdmissionError('recovery-required');
+            const result =
+              input.kind === 'idle-delete-scope'
+                ? readCoreIdleDeleteScope(db, input.requestId)
+                : withCurrentPeerRead(
+                    serverStoragePath(db.dataRoot, 'nanohost'),
+                    request.nanoHostOwnerIdentity!,
+                    (sqlite) =>
+                      sqlite
+                        .transaction(() => applyCoreIdleDeleteResult(db, input, sqlite))
+                        .deferred()
+                  );
             outcome = {
               version: CONTROL_WORKER_VERSION,
               id: request.id,
@@ -4411,7 +4427,10 @@ function flush(owner: OwnedDatabase): void {
             if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
             const db = owner.scopeDb;
             const journalInput = request.input;
-            if (journalInput.kind === 'idle-delete-result')
+            if (
+              journalInput.kind === 'idle-delete-result' ||
+              journalInput.kind === 'idle-delete-scope'
+            )
               throw new ControlProductPreconditionError();
             const result = request.nanoHostOwnerIdentity
               ? withCurrentPeerRead(
@@ -7500,7 +7519,7 @@ if (idleDeleteResultPort instanceof MessagePort) {
     if (
       isControlWorkerRequest(value, true) &&
       value.operation === 'core-journal' &&
-      value.input.kind === 'idle-delete-result'
+      (value.input.kind === 'idle-delete-result' || value.input.kind === 'idle-delete-scope')
     )
       receive(value, undefined, true);
   });

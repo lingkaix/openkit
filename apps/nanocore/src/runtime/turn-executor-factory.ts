@@ -4927,6 +4927,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           kind: operation,
           originPhysicalEpoch,
           requestId: intent.carriage.requestId,
+          ...(operation === 'sandbox.delete' ? { idleDeleteReceiptRequired: true as const } : {}),
           consumeResult: async (value) => {
             if (
               operation === 'sandbox.delete' &&
@@ -11218,6 +11219,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ...request,
           input: carriage,
           ...(cleanupCarriage ? { cleanupCarriage } : {}),
+          ...(!workspaceScope && operation === 'sandbox.delete'
+            ? { idleDeleteReceiptRequired: true }
+            : {}),
           signal: effectSignal,
           beforeDelivery,
           consumeResult,

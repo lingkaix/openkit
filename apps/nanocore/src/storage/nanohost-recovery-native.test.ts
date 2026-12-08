@@ -28,7 +28,6 @@ import { FsStore } from '../lib/store.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
-  receiveCoreIdleDeleteResult,
   recordCoreHarnessConsumption,
 } from '../runtime/core-journal-records.js';
 import {
@@ -147,7 +146,11 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import {
+  postStockNanoHost,
+  TEST_CREATE_RECEIPT_STORE_ID,
+  withStockNanoHostStopPeer,
+} from '../test-support/stock-nanohost-peer.js';
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -189,6 +192,7 @@ import {
   nanoHostWorkerFinalDecisionFingerprint,
   readRetainedNanoHostSubmission,
 } from './nanohost-submitted-lease.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import {
   inspectNanoHostWorkerBinding,
   nanoHostWorkerBindingLiveness,
@@ -1776,36 +1780,46 @@ it('r1 settles the already-consumed same-Epoch idle delete once and retires it w
     },
   };
   const processWitness = executionJournalProcessWitness();
-  core.sqlite.transaction(() => {
-    writeExecutionJournalIntent(core, intent, processWitness);
-    const observer = getNanoHostRuntimeTarget(f.owner, targetId)!;
-    receiveCoreIdleDeleteResult(
-      core,
-      {
-        kind: 'idle-delete-result',
-        resultOnly: false,
-        receipt: {
-          observer: {
-            targetId,
-            deploymentId: observer.deploymentId,
-            identityId: observer.identityId,
-            physicalEpoch,
-            connectionGeneration: observer.connectionGeneration,
-          },
-          result: {
-            requestId,
-            state: 'deleted',
-            proofKind: 'exact',
-            sandboxId,
-            incarnationId: sandboxIncarnation,
-            originPhysicalEpoch: physicalEpoch,
-            observingPhysicalEpoch: physicalEpoch,
-          },
-        },
-      },
-      f.owner.sqlite
-    );
-  })();
+  core.sqlite.transaction(() => writeExecutionJournalIntent(core, intent, processWitness))();
+  const observer = getNanoHostRuntimeTarget(f.owner, targetId)!;
+  const storage = await openAdmittedTestNanoHost(core);
+  expect(
+    await transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      kind: 'allocate',
+      targetId,
+      deploymentId: observer.deploymentId,
+      identityId: observer.identityId,
+      observedAt: classifiedAt,
+    })
+  ).toMatchObject({
+    state: 'ready',
+    value: { connectionGeneration: observer.connectionGeneration },
+  });
+  await withStockNanoHostStopPeer(
+    core,
+    { ...observer, physicalEpoch },
+    async (dispatch, client) => {
+      const settlement = dispatch.expectResultOnly!([
+        { kind: 'sandbox.delete', requestId, originPhysicalEpoch: physicalEpoch },
+      ]);
+      void settlement.catch(() => undefined);
+      const acknowledgement = await postStockNanoHost(
+        client,
+        '/api/nanohost/transport/effects/sandbox.delete/result',
+        {
+          requestId,
+          state: 'deleted',
+          proofKind: 'exact',
+          sandboxId,
+          incarnationId: sandboxIncarnation,
+          originPhysicalEpoch: physicalEpoch,
+          observingPhysicalEpoch: physicalEpoch,
+        }
+      );
+      expect(acknowledgement.status).toBe(204);
+      await settlement;
+    }
+  );
   const original = readConsumedIdleDelete(core, before.session)!;
   expect(original).toMatchObject({ kind: 'idle-deleted', requestId });
   f.owner.setup((sqlite) => {

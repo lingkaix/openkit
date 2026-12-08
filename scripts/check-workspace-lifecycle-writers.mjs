@@ -7,6 +7,25 @@ import { WorkspaceLifecycleSqlBaseline } from './workspace-lifecycle-sql-baselin
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
+const nanoCore = 'apps/nanocore/src/';
+const executionJournal = `${nanoCore}runtime/execution-journal.ts`;
+const coreJournalRecords = `${nanoCore}runtime/core-journal-records.ts`;
+const coreJournalWriter = `${nanoCore}storage/core-journal-native.ts`;
+const storeWorker = `${nanoCore}storage/control-store-worker.ts`;
+const storeClient = `${nanoCore}storage/control-store-worker-client.ts`;
+const idleDeleteOwners = new Map([
+  ['applyCoreIdleDeleteResult', [coreJournalWriter, storeWorker]],
+  ['settleCoreIdleDeleteReceipt', [coreJournalRecords, coreJournalWriter]],
+  ['writeCoreIdleDeleteConsumption', [executionJournal, coreJournalRecords]],
+  [
+    'receiveIdleDelete',
+    [
+      `${nanoCore}runtime/nanohost-session-dispatch.ts`,
+      `${nanoCore}storage/nanohost-transport-owner.ts`,
+      storeClient,
+    ],
+  ],
+]);
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
 const unknown = Symbol('nonconstant SQL');
 const compilerOptions = {
@@ -255,6 +274,71 @@ function* sources(directory) {
     ) {
       yield path;
     }
+  }
+}
+
+/** Enforces D06i on its own so unrelated Workspace SQL findings cannot skip it. */
+export function checkCoreIdleDeleteWriters(readSource = (path) => readFileSync(path, 'utf8')) {
+  const { program, files } = sourceProgram(readSource);
+  const checker = program.getTypeChecker();
+  for (const path of files.keys()) {
+    const name = relative(root, path);
+    const source = program.getSourceFile(path);
+    function inspect(node) {
+      const here = () =>
+        `${name}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
+      const reference = ts.isIdentifier(node)
+        ? node.text
+        : ts.isElementAccessExpression(node)
+          ? constantValue(node.argumentExpression, checker)
+          : undefined;
+      const allowedOwners = idleDeleteOwners.get(reference);
+      if (
+        (allowedOwners && !allowedOwners.includes(name)) ||
+        reference === 'bindCoreIdleDeleteReceiver'
+      )
+        throw Error(`Unmapped Core idle Delete authority at ${here()}`);
+      if (
+        ts.isStringLiteralLike(node) &&
+        ['idle-delete-scope', 'idle-delete-result'].includes(node.text) &&
+        ![storeClient, storeWorker, `${nanoCore}storage/core-journal-codecs.ts`].includes(name)
+      )
+        throw Error(`Unmapped Core idle Delete frame at ${here()}`);
+      if (
+        ts.isCallExpression(node) &&
+        /\.(?:insert|update|delete)\(\s*(?:\w+\.)?(?:controlExecutions|controlExecutionSteps)\b/.test(
+          node.getText(source)
+        )
+      )
+        throw Error(`Unmapped execution journal writer at ${here()}`);
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isTemplateExpression(node) ||
+        (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      ) {
+        const statement = constantValue(node, checker);
+        if (typeof statement === 'string') {
+          for (const [, command, , table] of statement.matchAll(writeSql)) {
+            const tableName = table.replace(/^["'`[]|["'`\]]$/g, '').toLowerCase();
+            if (tableName !== 'control_executions' && tableName !== 'control_execution_steps')
+              continue;
+            let writer = node.parent;
+            while (writer && !ts.isFunctionDeclaration(writer)) writer = writer.parent;
+            const operation = command.split(/\W/, 1)[0].toUpperCase();
+            if (
+              name !== executionJournal ||
+              !['writeExecutionJournalIntent', 'settleExecutionJournalStep'].includes(
+                writer?.name?.text
+              ) ||
+              !['INSERT', 'UPDATE'].includes(operation)
+            )
+              throw Error(`Unmapped execution journal writer at ${here()}`);
+          }
+        }
+      }
+      ts.forEachChild(node, inspect);
+    }
+    inspect(source);
   }
 }
 

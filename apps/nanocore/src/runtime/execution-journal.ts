@@ -44,6 +44,7 @@ import {
   type WorkerCollectionOperation,
   workerCollectionLossKind,
 } from '../storage/control-store-input.js';
+import { assertControlProductWriter } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -1385,6 +1386,7 @@ export function writeCoreIdleDeleteConsumption(
   intent: ExecutionJournalIntent,
   processWitness: string
 ): ExecutionInvocation {
+  assertControlProductWriter(db.sqlite);
   if (
     intent.execution.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     intent.control.kind !== 'consume-receipt' ||

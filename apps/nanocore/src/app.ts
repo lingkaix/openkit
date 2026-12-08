@@ -906,6 +906,7 @@ export async function prepareNanoHostOwner(
       readPendingNanoHostEpochRetirement,
     },
     {
+      idleDeleteResults: true,
       // Activation has already rechecked its Administrator and exact candidate audiences.
       verifyImagePublication: (input) => input.kind === 'environment',
       // Only transitions after the caller's own decision: proved cleanup, an uncertain-contact

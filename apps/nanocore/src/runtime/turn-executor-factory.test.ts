@@ -28,7 +28,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { Worker as NativeWorker } from 'node:worker_threads';
+import { MessagePort, Worker as NativeWorker } from 'node:worker_threads';
 import { getRequestListener } from '@hono/node-server';
 import Database from 'better-sqlite3';
 import {
@@ -139,6 +139,7 @@ import {
 } from '../storage/native-thread-login.js';
 import { readNanoHostCleanupOnly, readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nanoHostWorkerLineage } from '../storage/nanohost-worker-binding.js';
 import { StoredAgentSessionV1Schema } from '../storage/retained-work-metadata-v1.js';
 import type { CoreSchedulerInput } from '../storage/control-store-admission-codecs.js';
@@ -25546,12 +25547,26 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   );
 
   /** Proves the real idle result handoff with either an unfinished or an ended unknown original. */
-  async function assertIdleResultConsumption(originalOutcome: 'intent' | 'unknown') {
+  async function assertIdleResultConsumption(
+    originalOutcome: 'intent' | 'unknown',
+    resultCase: 'deleted' | 'effect-failed' = 'deleted',
+    freezeBeforeResult = false,
+    closeNativeBeforeReplay = false
+  ) {
     let workspaceRef: ExecutionJournalRef | undefined;
-    const label =
+    const baseLabel =
       originalOutcome === 'unknown'
         ? 'bridge_unknown_late_result'
         : 'bridge_closed_delete_refused_live';
+    const label = `${baseLabel}${
+      resultCase === 'effect-failed'
+        ? '_effect_failed'
+        : freezeBeforeResult
+          ? '_frozen'
+          : closeNativeBeforeReplay
+            ? '_native_closed'
+            : ''
+    }`;
     const attemptId = testEntityId('attempt', `lease_${label}`);
     // This case needs an actually closed Worker Turn root, beyond the backend-only idle fixture.
     const coreDb = await createFactoryCoreDb();
@@ -25587,6 +25602,32 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         }
         return Reflect.apply(postJournal, this, args);
       });
+    const postPrivateResult = MessagePort.prototype.postMessage;
+    const privateResultPosts = vi
+      .spyOn(MessagePort.prototype, 'postMessage')
+      .mockImplementation(function (
+        this: MessagePort,
+        ...args: Parameters<MessagePort['postMessage']>
+      ) {
+        const message = args[0];
+        if (
+          message &&
+          typeof message === 'object' &&
+          'operation' in message &&
+          message.operation === 'core-journal' &&
+          'input' in message &&
+          message.input &&
+          typeof message.input === 'object' &&
+          'kind' in message.input &&
+          message.input.kind === 'idle-delete-result' &&
+          'id' in message &&
+          typeof message.id === 'number'
+        ) {
+          journalRequests.set(message.id, message.input.kind);
+          observeJournalScope(message.input.kind, 'post');
+        }
+        return Reflect.apply(postPrivateResult, this, args);
+      });
     const emitJournal = NativeWorker.prototype.emit;
     const journalAcks = vi.spyOn(NativeWorker.prototype, 'emit').mockImplementation(function (
       this: NativeWorker,
@@ -25602,6 +25643,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     // A setup failure before the case's `finally` must not leave these prototype spies for later cases.
     onTestFinished(() => {
       journalPosts.mockRestore();
+      privateResultPosts.mockRestore();
       journalAcks.mockRestore();
     });
     recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId: DEMO_WORKSPACE_ID });
@@ -25841,6 +25883,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       return { bridge, consumed, root, ended };
     };
     let beforeAck: Awaited<ReturnType<typeof readCleanup>> | undefined;
+    let failureBeforeAck: { receiptCount: number; state: string } | undefined;
     let routeError: Error | undefined;
     const path = '/api/nanohost/transport/effects/bridge.close';
     // Rebind the ordinary routes to each cold Core and its real receiver.
@@ -25860,6 +25903,18 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         if (context.res.status !== 204) return;
         const reader = createExecutionStepJournalReader(currentDb, { kind: 'server' });
         const invocation = await reader.readInvocation(originalRef(currentDb, deleteRequest!));
+        if (resultCase === 'effect-failed') {
+          const receiptCount = currentDb.sqlite
+            .prepare(`SELECT COUNT(*) AS total FROM control_execution_steps
+              WHERE inspected_execution_id = ? AND inspected_step_id = ?
+                AND state = 'completed'
+                AND json_extract(control_json, '$.kind') = 'consume-receipt'`)
+            .get(invocation.ref.execution.executionId, invocation.ref.stepId) as {
+            total: number;
+          };
+          failureBeforeAck = { receiptCount: receiptCount.total, state: invocation.state };
+          return;
+        }
         expect(invocation.state).toBe('completed');
         expect(invocation.carriage.requestId).toBe(deleteRequest!.requestId);
         const linked = await reader.readLinkedInspections(invocation.ref);
@@ -25914,12 +25969,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         },
       });
     let physical: object | undefined;
+    let connectionGeneration = target.connectionGeneration;
     const server = createHttp2Server(async (request, response) => {
-      if (!physical) {
-        physical = readNanoHostPhysicalConnectionContext(request)!;
+      const acceptedPhysical = readNanoHostPhysicalConnectionContext(request)!;
+      if (physical !== acceptedPhysical) {
+        physical = acceptedPhysical;
         authority.admit({
           identityId: target.identityId,
-          connectionGeneration: target.connectionGeneration,
+          connectionGeneration,
           physicalConnection: physical,
         });
         await dispatch.readiness!(
@@ -26496,25 +26553,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(journalOwners.hasIdleCleanupExecution(cold, anchor)).toBe(true);
       expect(await readHistorical()).toEqual(historical);
       const reopenedCoreClient = getControlStoreWorkerClient();
-      type IdleDeleteReceiver = ReturnType<typeof reopenedCoreClient.bindCoreIdleDeleteReceiver>;
-      let receiptIntervention:
-        | ((input: Parameters<IdleDeleteReceiver>[1]) => Parameters<IdleDeleteReceiver>[1])
-        | undefined;
-      const bindIdleDeleteReceiver =
-        reopenedCoreClient.bindCoreIdleDeleteReceiver.bind(reopenedCoreClient);
-      const receiverBinding = vi
-        .spyOn(reopenedCoreClient, 'bindCoreIdleDeleteReceiver')
-        .mockImplementation((db, receiverAuthority) => {
-          const receive = bindIdleDeleteReceiver(db, receiverAuthority);
-          return (connection, input, assertCurrent) =>
-            receive(
-              connection,
-              receiptIntervention?.(structuredClone(input)) ?? input,
-              assertCurrent
-            );
-        });
       const reopened = createNanoHostSessionDispatch({ coreDb: cold, sessionAuthority: authority });
-      receiverBinding.mockRestore();
       dispatch = reopened;
       runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -26777,10 +26816,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe(
         'capacity-saturated'
       );
-      const exactDeleteResult = {
-        requestId: deleteRequest!.requestId,
-        ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
-      };
+      const exactDeleteResult =
+        resultCase === 'effect-failed'
+          ? { requestId: deleteRequest!.requestId, failureCode: 'effect_failed' as const }
+          : {
+              requestId: deleteRequest!.requestId,
+              ...stockExactStopProof(deleteRequest!.input, anchor.originPhysicalEpoch),
+            };
       const deleteIntent = journalInputs.find(
         (input) =>
           input.kind === 'idle-intent' &&
@@ -26843,58 +26885,156 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           deleteRef
         )
       ).toEqual({ ...beforeGenericPublication, remainingMs: expect.any(Number) });
-      const receiptFaults = [
-        {
-          name: 'sibling occurrence',
-          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
-            ...input,
-            receipt: {
-              ...input.receipt,
-              result: { ...input.receipt.result, requestId: bridgeRequest!.requestId },
-            },
-          }),
-        },
-        {
-          name: 'foreign observer target',
-          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
-            ...input,
-            receipt: {
-              ...input.receipt,
-              observer: { ...input.receipt.observer, targetId: 'nanohost-target-sibling' },
-            },
-          }),
-        },
-        {
-          name: 'foreign authenticated connection',
-          change: (input: Parameters<IdleDeleteReceiver>[1]) => ({
-            ...input,
-            receipt: {
-              ...input.receipt,
-              observer: {
-                ...input.receipt.observer,
-                connectionGeneration: input.receipt.observer.connectionGeneration + 1,
-              },
-            },
-          }),
-        },
-      ];
-      for (const fault of receiptFaults) {
-        receiptIntervention = fault.change;
-        const refused = await post(`${deletePath}/result`, exactDeleteResult);
-        expect(refused.status, fault.name).toBeGreaterThanOrEqual(400);
-        expect(
-          await createExecutionStepJournalReader(currentDb, { kind: 'server' }).readInvocation(
-            deleteRef
-          ),
-          fault.name
-        ).toEqual({ ...beforeGenericPublication, remainingMs: expect.any(Number) });
-        expect(readConsumedIdleDelete(currentDb, anchor), fault.name).toBeNull();
+      if (freezeBeforeResult) {
+        if (nativeStorage?.state !== 'ready')
+          throw new Error('Workspace result fixture has no admitted Native owner.');
+        const receiverBeforeBackup = nativeStorage.value.owner.receiveIdleDelete;
+        expect(receiverBeforeBackup).toEqual(expect.any(Function));
+        const resumeBackup = await coreClientForBypass.pauseForDataRootBackup();
+        try {
+          expect(nativeStorage.value.owner.receiveIdleDelete).toBeUndefined();
+        } finally {
+          resumeBackup();
+        }
+        expect(nativeStorage.value.owner.receiveIdleDelete).toEqual(expect.any(Function));
+        expect(nativeStorage.value.owner.receiveIdleDelete).not.toBe(receiverBeforeBackup);
+        const frozen = getControlStoreWorkerClient().tryFreezeWorkspace(
+          dataRoot,
+          DEMO_WORKSPACE_ID,
+          () => []
+        );
+        expect(frozen.status).toBe('frozen');
+        if (frozen.status !== 'frozen') throw new Error('Workspace result fixture did not freeze.');
+        try {
+          const refused = await post(`${deletePath}/result`, exactDeleteResult);
+          expect(refused.status, refused.body).toBe(503);
+          expect(
+            await createExecutionStepJournalReader(currentDb, { kind: 'server' }).readInvocation(
+              deleteRef
+            )
+          ).toEqual({ ...beforeGenericPublication, remainingMs: expect.any(Number) });
+          expect(readConsumedIdleDelete(currentDb, anchor)).toBeNull();
+        } finally {
+          frozen.release();
+        }
       }
-      receiptIntervention = undefined;
-      expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(204);
+      const acceptedDeleteResult = await post(`${deletePath}/result`, exactDeleteResult);
+      expect(acceptedDeleteResult.status, acceptedDeleteResult.body).toBe(204);
       if (routeError) throw routeError;
-      // A lost response ACK rejoins the exact receipt. A sibling request cannot consume it.
-      expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(204);
+      const acceptedReader = createExecutionStepJournalReader(currentDb, { kind: 'server' });
+      const acceptedInvocation = await acceptedReader.readInvocation(deleteRef);
+      const acceptedRoot = await acceptedReader.readExecution(deleteRef.execution);
+      const acceptedLinks = await acceptedReader.readLinkedInspections(deleteRef);
+      const { requestId: _acceptedRequestId, ...acceptedOutcome } = exactDeleteResult;
+      expect(acceptedInvocation).toMatchObject({
+        state: resultCase === 'effect-failed' ? 'failed' : 'completed',
+        carriage: { requestId: deleteRequest!.requestId },
+        control: { outputRefs: [commandInputHash(acceptedOutcome)] },
+      });
+      expect(acceptedRoot.phase).toBe(resultCase === 'effect-failed' ? 'closing' : 'closed');
+      expect(
+        acceptedLinks.filter(
+          ({ inspection }) =>
+            inspection.state === 'completed' && inspection.control.kind === 'consume-receipt'
+        )
+      ).toHaveLength(1);
+      if (resultCase === 'effect-failed') {
+        expect(failureBeforeAck).toEqual({ receiptCount: 1, state: 'failed' });
+        expect(
+          readIdleDeleteConsumption(currentDb, deleteRequest!).invocation.carriage
+            .idleDeleteReceipt
+        ).toEqual({
+          observer: {
+            connectionGeneration: target.connectionGeneration,
+            deploymentId: target.deploymentId,
+            identityId: target.identityId,
+            physicalEpoch: anchor.originPhysicalEpoch,
+            targetId: target.targetId,
+          },
+          result: exactDeleteResult,
+        });
+        await expect(closing).rejects.toSatisfy((failure: unknown) => {
+          const causes = (error: unknown, depth = 0): unknown[] => {
+            if (depth >= 4) return [error];
+            if (error instanceof AggregateError)
+              return [error, ...error.errors.flatMap((cause) => causes(cause, depth + 1))];
+            if (error instanceof Error && error.cause)
+              return [error, ...causes(error.cause, depth + 1)];
+            return [error];
+          };
+          return causes(failure).some(
+            (error) => error instanceof Error && error.message.includes('effect_failed')
+          );
+        });
+        await runtime.executionReconciler.stop();
+      }
+      if (closeNativeBeforeReplay) {
+        await closing;
+        await runtime.executionReconciler.stop();
+        if (nativeStorage?.state !== 'ready') {
+          throw new Error('Native close witness has no admitted RuntimeTarget owner.');
+        }
+        const privatePostsBeforeClose = journalScopes.filter(
+          ({ kind, phase }) => kind === 'idle-delete-result' && phase === 'post'
+        ).length;
+        await expect(
+          transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+            kind: 'close',
+            authoritativeGeneration: null,
+            closedGeneration: target.connectionGeneration,
+            observedAt: new Date().toISOString(),
+            targetId: target.targetId,
+          })
+        ).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
+        const refusedAfterNativeClose = await post(`${deletePath}/result`, exactDeleteResult);
+        expect(refusedAfterNativeClose.status, refusedAfterNativeClose.body).toBe(409);
+        expect(
+          journalScopes.filter(
+            ({ kind, phase }) => kind === 'idle-delete-result' && phase === 'post'
+          ).length
+        ).toBeGreaterThan(privatePostsBeforeClose);
+      } else {
+        // A lost response ACK rejoins a successful proof, while a failure needs a new generation.
+        expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(
+          resultCase === 'effect-failed' ? 409 : 204
+        );
+      }
+      if (resultCase === 'effect-failed') {
+        const predecessorPhysical = physical;
+        const predecessorClosed = once(predecessorPhysical as NodeJS.EventEmitter, 'close');
+        client!.destroy();
+        await predecessorClosed;
+        expect(authority.authoritativeGeneration(target.identityId)).toBeNull();
+        if (nativeStorage?.state !== 'ready') {
+          throw new Error('Failure reconnect has no admitted RuntimeTarget owner.');
+        }
+        await expect(
+          transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+            kind: 'close',
+            authoritativeGeneration: null,
+            closedGeneration: connectionGeneration,
+            observedAt: new Date().toISOString(),
+            targetId: target.targetId,
+          })
+        ).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
+        const successor = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+          kind: 'allocate',
+          deploymentId: target.deploymentId,
+          identityId: target.identityId,
+          observedAt: new Date().toISOString(),
+          targetId: target.targetId,
+        });
+        expect(successor).toMatchObject({ state: 'ready' });
+        if (successor.state !== 'ready' || !successor.value) {
+          throw new Error('Failure reconnect did not allocate a Native successor.');
+        }
+        connectionGeneration = successor.value.connectionGeneration;
+        client = connectHttp2(`http://127.0.0.1:${address.port}`);
+        expect((await post('/fixture/readiness', {})).status).toBe(404);
+        expect(authority.mayCarryWork(predecessorPhysical!)).toBe(false);
+        expect(authority.connectionGeneration(physical!)).toBe(connectionGeneration);
+        expect((await post(`${deletePath}/result`, exactDeleteResult)).status).toBe(204);
+      }
       expect(
         (
           await post(`${deletePath}/result`, {
@@ -26903,10 +27043,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           })
         ).status
       ).toBeGreaterThanOrEqual(400);
-      const deleteReceipt = readConsumedIdleDelete(currentDb, anchor);
-      expect(deleteReceipt).toEqual({
-        kind: 'idle-deleted',
-        observedAt: expect.any(String),
+      const retainedDeleteReceipt = readIdleDeleteConsumption(currentDb, deleteRequest!).invocation
+        .carriage.idleDeleteReceipt;
+      expect(retainedDeleteReceipt).toEqual({
         observer: {
           connectionGeneration: target.connectionGeneration,
           deploymentId: target.deploymentId,
@@ -26914,11 +27053,27 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           physicalEpoch: anchor.originPhysicalEpoch,
           targetId: target.targetId,
         },
-        requestId: deleteRequest!.requestId,
         result: exactDeleteResult,
       });
-      await closing;
-      expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe('available');
+      if (resultCase === 'effect-failed') {
+        expect(readConsumedIdleDelete(currentDb, anchor)).toBeNull();
+        expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe(
+          'capacity-saturated'
+        );
+      } else {
+        const deleteReceipt = readConsumedIdleDelete(currentDb, anchor);
+        expect(deleteReceipt).toEqual({
+          kind: 'idle-deleted',
+          observedAt: expect.any(String),
+          observer: retainedDeleteReceipt!.observer,
+          requestId: deleteRequest!.requestId,
+          result: exactDeleteResult,
+        });
+        await closing;
+        expect(await recoveryBackend.inspectMaterializationCapacity?.(pkg)).toBe(
+          closeNativeBeforeReplay ? 'capacity-saturated' : 'available'
+        );
+      }
       expect(resumed).toHaveBeenCalledTimes(1);
       expect(await readCleanup(currentDb)).toEqual(retained);
       expect(await readHistorical()).toEqual(historical);
@@ -26932,11 +27087,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           { kind: 'idle-intent', phase: 'ack', status: 'busy' },
           { kind: 'idle-settle', phase: 'post', status: 'busy' },
           { kind: 'idle-settle', phase: 'ack', status: 'busy' },
+          { kind: 'idle-delete-result', phase: 'post', status: 'busy' },
+          { kind: 'idle-delete-result', phase: 'ack', status: 'busy' },
         ])
       );
       expect(journalScopes.every(({ status }) => status === 'busy')).toBe(true);
     } finally {
       journalPosts.mockRestore();
+      privateResultPosts.mockRestore();
       journalAcks.mockRestore();
       releaseCommit();
       const executionsStopped = Promise.allSettled([runtime.executionReconciler.stop()]);
@@ -26964,6 +27122,18 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
   // Same owner, unknown original. Local 14652ms, under the same 55000 budget.
   it('retains a real unknown idle original while later bridge consumption rolls back and survives cold reopen', async () => {
     await assertIdleResultConsumption('unknown');
+  }, 55_000);
+
+  it('retains an accepted idle delete failure, refuses its duplicate, and replays after reconnect', async () => {
+    await assertIdleResultConsumption('intent', 'effect-failed');
+  }, 55_000);
+
+  it('refuses a genuine idle delete receipt while the Workspace freeze is active', async () => {
+    await assertIdleResultConsumption('intent', 'deleted', true);
+  }, 55_000);
+
+  it('lets the Native writer refuse retained idle delete replay after its RuntimeTarget closes', async () => {
+    await assertIdleResultConsumption('intent', 'deleted', false, true);
   }, 55_000);
 
   it('recovers an unacknowledged native proof after consumed idle deletion without repeating physical effects', async () => {

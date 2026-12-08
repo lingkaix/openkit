@@ -61,6 +61,7 @@ export function readConsumedIdleDelete(db: CoreDb, session: WorkerBackendSession
     !requestId ||
     root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     root.workId !== requestId ||
+    root.phase !== 'closed' ||
     original.state !== 'completed' ||
     original.control.kind !== 'release' ||
     original.control.attemptId !== session.attemptId ||

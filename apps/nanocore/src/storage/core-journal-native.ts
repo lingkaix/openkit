@@ -33,12 +33,15 @@ import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapsho
 import {
   abandonCoreImageJournal,
   hasCoreIdleCleanupConsumption,
+  isIdleDeleteReceiptFor,
   isSandboxReleaseRefusalFenced,
   localCoreJournalIntent,
   readCoreHarnessConsumption,
+  readCoreIdleDeleteReceipt,
   readSandboxReleaseRefusalFence,
   readSandboxReleaseRefusalOrder,
   sandboxReleaseRefusalExecutionId,
+  settleCoreIdleDeleteReceipt,
   settleCoreIdleJournal,
 } from '../runtime/core-journal-records.js';
 import {
@@ -74,6 +77,7 @@ import {
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
   readNanoHostCreateReservationState,
+  readRetainedExecutionJournalIntent,
   releaseKernelExecutionScopesInDb,
   schedulerPreparationClockAllowsOperation,
   settleExecutionJournalStep,
@@ -169,6 +173,7 @@ import {
   terminalEventMatchesTerminal,
 } from './control-store-products.js';
 import {
+  type ControlCoreIdleDeleteResult,
   type ControlCoreImageResult,
   type ControlCoreJournalInput,
   type ControlCoreNanoHostAcceptedFinalResult,
@@ -5171,6 +5176,92 @@ export function refuseOrdinaryLinkedBackendFinish(db: CoreDb, attemptId: string)
       readReleasedSandboxRefusalPredecessor(db, attempt, attemptId))
   )
     throw new BackendSessionRefusal('Sandbox release refusal owns the linked backend finish.');
+}
+
+/** Decides one original Core journal tuple against current rows inside its savepoint and FULL commit. */
+function readCoreIdleDeleteOccurrence(db: CoreDb, requestId: string) {
+  const execution = {
+    owner: { kind: 'server' as const },
+    executionId: `idle-cleanup:${requestId}`,
+  };
+  if (!db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(execution.executionId))
+    return null;
+  const root = readExecutionJournalRoot(db, execution);
+  const original = readExecutionJournalInvocation(db, { execution, stepId: `effect:${requestId}` });
+  if (
+    root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+    root.workId !== requestId ||
+    original.control.kind !== 'release' ||
+    original.carriage.operation !== 'sandbox.delete' ||
+    original.carriage.requestId !== requestId ||
+    !original.control.attemptId
+  )
+    throw new CoreJournalRefusal('The Core idle Delete occurrence conflicts.');
+  const attempt = requireSchedulerExecutionAttempt(db, original.control.attemptId);
+  return { original, workspaceId: attempt.workspaceId };
+}
+
+/** Selects the Workspace gate for this immutable original in the admitted Core worker. */
+export function readCoreIdleDeleteScope(db: CoreDb, requestId: string): string | null {
+  assertControlProductWriter(db.sqlite);
+  return readCoreIdleDeleteOccurrence(db, requestId)?.workspaceId ?? null;
+}
+
+/** Consumes a normalized result received on the protected port with its held Native peer. */
+export function applyCoreIdleDeleteResult(
+  db: CoreDb,
+  input: ControlCoreIdleDeleteResult,
+  native: CoreDb['sqlite']
+): 'consumed' {
+  assertControlProductWriter(db.sqlite);
+  if (!native.readonly || !native.inTransaction) throw new ControlProductPreconditionError();
+  const { receipt } = input;
+  const { requestId, ...outcome } = receipt.result;
+  const { observer } = receipt;
+  const occurrence = readCoreIdleDeleteOccurrence(db, requestId);
+  if (
+    !occurrence ||
+    occurrence.workspaceId !== input.workspaceId ||
+    !isIdleDeleteReceiptFor(occurrence.original, receipt)
+  )
+    throw new CoreJournalRefusal('Core idle Delete result does not match its admitted occurrence.');
+  const target = getNanoHostRuntimeTarget({ sqlite: native }, observer.targetId);
+  if (
+    !target?.ready ||
+    !target.predecessorFenced ||
+    !target.freshEmpty ||
+    target.identityId !== observer.identityId ||
+    target.deploymentId !== observer.deploymentId ||
+    target.physicalEpoch !== observer.physicalEpoch ||
+    target.connectionGeneration !== observer.connectionGeneration ||
+    target.receiptStoreId !== input.receiptStoreId
+  )
+    throw new CoreJournalRefusal('Core idle Delete delivering connection is unavailable.');
+  const previous = readCoreIdleDeleteReceipt(db, occurrence.original);
+  if (previous) {
+    if (
+      !isDeepStrictEqual(previous.result, receipt.result) ||
+      previous.observer.identityId !== observer.identityId ||
+      previous.observer.deploymentId !== observer.deploymentId ||
+      previous.observer.connectionGeneration > observer.connectionGeneration ||
+      ('failureCode' in previous.result &&
+        previous.observer.connectionGeneration === observer.connectionGeneration)
+    )
+      throw new CoreJournalRefusal('Core idle Delete receipt replay conflicts.');
+    return 'consumed';
+  }
+  if (input.resultOnly)
+    throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
+  const intent = readRetainedExecutionJournalIntent(db, occurrence.original.ref);
+  settleCoreIdleDeleteReceipt(
+    db,
+    { ...intent, control: { ...intent.control, outputRefs: [] } },
+    'failureCode' in outcome ? 'failed' : 'completed',
+    commandInputHash(outcome),
+    executionJournalProcessWitness(),
+    receipt
+  );
+  return 'consumed';
 }
 
 /** Decides one original Core journal tuple against current rows inside its savepoint and FULL commit. */

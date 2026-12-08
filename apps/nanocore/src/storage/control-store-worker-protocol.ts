@@ -217,8 +217,8 @@ import type {
   ControlRecoverySafetyResult,
 } from './control-store-recovery.js';
 import {
-  type ControlCoreIdleDeleteResult,
-  ControlCoreIdleDeleteResultSchema,
+  type ControlCoreIdleDeleteInput,
+  ControlCoreIdleDeleteInputSchema,
   type ControlCoreImageResult,
   ControlCoreImageResultSchema,
   type ControlCoreJournalInput,
@@ -1945,7 +1945,7 @@ export type ControlWorkerCommand =
           readonly input:
             | ControlCoreJournalInput
             | ControlCoreImageResult
-            | ControlCoreIdleDeleteResult;
+            | ControlCoreIdleDeleteInput;
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;
         }
@@ -3920,7 +3920,7 @@ export function isControlWorkerRequest(
       (ControlCoreJournalInputSchema.safeParse(value.input).success ||
         ControlCoreImageResultSchema.safeParse(value.input).success ||
         (allowIdleDeleteResult &&
-          ControlCoreIdleDeleteResultSchema.safeParse(value.input).success)) &&
+          ControlCoreIdleDeleteInputSchema.safeParse(value.input).success)) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'worker-image')

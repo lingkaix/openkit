@@ -47,10 +47,25 @@ const imageTarget = z
 /** Private transport-worker frame. The receiver decides whether first settlement is still allowed. */
 export const ControlCoreIdleDeleteResultSchema = z.strictObject({
   kind: z.literal('idle-delete-result'),
+  openingRequestId: z.number().int().nonnegative().safe(),
+  workspaceId: WorkspaceIdSchema,
+  receiptStoreId: z.string().regex(/^[a-f0-9]{64}$/),
   receipt: CoreIdleDeleteReceiptSchema,
   resultOnly: z.boolean(),
 });
 export type ControlCoreIdleDeleteResult = z.output<typeof ControlCoreIdleDeleteResultSchema>;
+
+/** Finds the original Workspace gate without a Main database reader. */
+export const ControlCoreIdleDeleteScopeSchema = z.strictObject({
+  kind: z.literal('idle-delete-scope'),
+  openingRequestId: z.number().int().nonnegative().safe(),
+  requestId: z.string().regex(/^[0-9a-f]{64}$/),
+});
+export const ControlCoreIdleDeleteInputSchema = z.discriminatedUnion('kind', [
+  ControlCoreIdleDeleteScopeSchema,
+  ControlCoreIdleDeleteResultSchema,
+]);
+export type ControlCoreIdleDeleteInput = z.output<typeof ControlCoreIdleDeleteInputSchema>;
 
 /** The original normalized Harness result and its exact idle consumer. */
 export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({

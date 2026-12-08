@@ -44,6 +44,7 @@ import {
 import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
@@ -59,7 +60,7 @@ import {
   injectTelemetryContext,
   recordNanoHostEffectAcceptance,
 } from '../telemetry.js';
-import { bindCoreIdleDeleteReceiver, publishCoreJournal } from './core-journal-owner.js';
+import { publishCoreJournal } from './core-journal-owner.js';
 import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
@@ -344,6 +345,8 @@ export interface NanoHostSessionEffectRequest {
   };
   /** Prepares the original owner's proof and returns its synchronous first-write recheck. */
   readonly beforeDelivery?: (() => (() => void) | Promise<() => void>) | undefined;
+  /** Holds HTTP acknowledgement until the original server idle Delete receipt commits. */
+  readonly idleDeleteReceiptRequired?: true;
   /** Original wall deadline of the producer supplying the bounded wait signal. */
   readonly deliveryDeadlineUnixMs?: number;
   /** Commits the actual owner's outcome and receipt obligation before receiver acknowledgement. */
@@ -365,6 +368,7 @@ interface NanoHostCleanupResultOnlyExpectation {
   /** Immutable origin of the physical cleanup target. */
   readonly originPhysicalEpoch: string;
   readonly requestId: string;
+  readonly idleDeleteReceiptRequired?: true;
   /** Consumes the retained result only on the original recovery transport pin. */
   readonly cleanupTarget?: NanoHostCleanupTarget;
   /** Settles a poll-first unknown only under this exact registered target pin. */
@@ -641,6 +645,7 @@ interface PendingNanoHostEffect {
   /** Dispatcher-owned collection or live capture wait, independent of timer scheduling. */
   readonly deliveryDeadlineMonotonicMs?: number | undefined;
   readonly beforeDelivery?: NanoHostSessionEffectRequest['beforeDelivery'];
+  readonly idleDeleteReceiptRequired?: true;
   readonly consumeResult?:
     | ((result: Readonly<Record<string, unknown>>) => Promise<void>)
     | undefined;
@@ -877,9 +882,6 @@ export function createNanoHostSessionDispatch(
   const pendingEffects = new Map<string, PendingNanoHostEffect>();
   const completedEffects = new Map<NanoHostEffectOperation, CompletedNanoHostEffect>();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
-  const receiveIdleDelete = input.coreDb
-    ? bindCoreIdleDeleteReceiver(input.coreDb, input.sessionAuthority)
-    : undefined;
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
   let currentReadiness: NanoHostPhysicalReadiness | null = null;
@@ -1413,6 +1415,7 @@ export function createNanoHostSessionDispatch(
                     ? performance.now() + LIVE_FILE_EXPORT_WAIT_MS
                     : undefined,
               beforeDelivery: request.beforeDelivery,
+              ...(request.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
               consumeResult: request.consumeResult,
               ...(request.imageSettlement ? { imageSettlement: request.imageSettlement } : {}),
               ...(imageExecution ? { imageExecution } : {}),
@@ -1610,6 +1613,10 @@ export function createNanoHostSessionDispatch(
                 : {}),
               reject,
               requestId: expectation.requestId,
+              ...('idleDeleteReceiptRequired' in expectation &&
+              expectation.idleDeleteReceiptRequired
+                ? { idleDeleteReceiptRequired: true as const }
+                : {}),
               ...('consumeResult' in expectation
                 ? { consumeResult: expectation.consumeResult }
                 : {}),
@@ -2221,7 +2228,6 @@ export function createNanoHostSessionDispatch(
         result,
         telemetryHeaders,
         input.settlePreparedImage,
-        receiveIdleDelete,
         signal
       );
     },
@@ -2721,17 +2727,29 @@ async function settleNanoHostCorrelatedResult(
   result: Readonly<Record<string, unknown>>,
   telemetryHeaders: Headers | undefined,
   settlePreparedImage: SettleNanoHostPreparedImage | undefined,
-  receiveIdleDelete: ReturnType<typeof bindCoreIdleDeleteReceiver> | undefined,
   signal?: AbortSignal
 ): Promise<void> {
   requireAuthoritativeSession(sessionAuthority, physicalConnection);
   const isPreparedImageOperation = operation === 'image.acquire' || operation === 'image.build';
   const resultReadiness = readyPhysicalConnections.get(physicalConnection);
   const imageReadiness = isPreparedImageOperation ? resultReadiness : undefined;
+  const idleDeleteOwner = resultReadiness?.runtimeTarget.nativeStorage?.owner;
+  const hasIdleDeletePort = idleDeleteOwner !== undefined && 'receiveIdleDelete' in idleDeleteOwner;
+  const receiveIdleDelete = idleDeleteOwner?.receiveIdleDelete;
+  let privateIdleDelete: boolean | undefined;
   const assertResultReadiness = () => {
     requireAuthoritativeSession(sessionAuthority, physicalConnection);
     if (!resultReadiness)
       throw effectTransportError(409, 'NanoHost result readiness is unavailable.');
+    if (privateIdleDelete !== false && hasIdleDeletePort && operation === 'sandbox.delete') {
+      if (
+        readyPhysicalConnections.get(physicalConnection) !== resultReadiness ||
+        sessionAuthority.connectionGeneration(physicalConnection) !==
+          resultReadiness.connectionGeneration
+      )
+        throw effectTransportError(409, 'NanoHost effect result readiness changed.');
+      return resultReadiness.physicalEpoch;
+    }
     return requireCurrentReadiness(resultReadiness);
   };
   if (isPreparedImageOperation && !imageReadiness) throw new WorkerImageSettlementDeferred();
@@ -2792,25 +2810,34 @@ async function settleNanoHostCorrelatedResult(
   const resultBody = Object.fromEntries(
     Object.entries(result).filter(([name]) => name !== 'requestId')
   );
+  const pending = pendingEffects.get(key);
+  if (
+    operation !== 'sandbox.delete' ||
+    (resultBody.proofKind !== 'exact' && !isExactEffectFailure) ||
+    pending?.stopObservation
+  )
+    privateIdleDelete = false;
   if (operation === 'sandbox.delete' && resultBody.state === 'deleted') {
-    const readiness = readyPhysicalConnections.get(physicalConnection);
-    if (!readiness || requireCurrentReadiness(readiness) !== resultBody.observingPhysicalEpoch)
+    if (assertResultReadiness() !== resultBody.observingPhysicalEpoch)
       throw effectTransportError(
         409,
         'NanoHost stop proof observer does not match authenticated readiness.'
       );
   }
   const resultJson = JSON.stringify(resultBody);
-  const pending = pendingEffects.get(key);
-  const admitIdleDelete = (resultOnly: boolean, verifyOccurrence: () => void) => {
+  const admitIdleDelete = async (resultOnly: boolean, verifyOccurrence: () => void) => {
     if (
       operation !== 'sandbox.delete' ||
       !receiveIdleDelete ||
       !resultReadiness ||
+      privateIdleDelete === false ||
       (resultBody.proofKind !== 'exact' && !isExactEffectFailure)
-    )
+    ) {
+      if (pending?.idleDeleteReceiptRequired || (privateIdleDelete !== false && hasIdleDeletePort))
+        throw effectTransportError(503, 'NanoHost idle Delete receipt owner is unavailable.');
       return false;
-    const { runtimeTarget, connectionGeneration, physicalEpoch } = resultReadiness;
+    }
+    const { runtimeTarget, connectionGeneration, physicalEpoch, receiptStoreId } = resultReadiness;
     const receipt = CoreIdleDeleteReceiptSchema.parse({
       result,
       observer: {
@@ -2821,21 +2848,62 @@ async function settleNanoHostCorrelatedResult(
         connectionGeneration,
       },
     });
-    return receiveIdleDelete(
-      physicalConnection,
-      { kind: 'idle-delete-result', receipt, resultOnly },
-      () => {
-        signal?.throwIfAborted();
-        requireAuthoritativeSession(sessionAuthority, physicalConnection);
-        if (
-          readyPhysicalConnections.get(physicalConnection) !== resultReadiness ||
-          sessionAuthority.connectionGeneration(physicalConnection) !== connectionGeneration
+    try {
+      privateIdleDelete = await receiveIdleDelete(
+        physicalConnection,
+        sessionAuthority,
+        { receipt, receiptStoreId, resultOnly },
+        () => {
+          signal?.throwIfAborted();
+          requireAuthoritativeSession(sessionAuthority, physicalConnection);
+          if (
+            readyPhysicalConnections.get(physicalConnection) !== resultReadiness ||
+            sessionAuthority.connectionGeneration(physicalConnection) !== connectionGeneration
+          )
+            throw effectTransportError(409, 'NanoHost idle Delete delivering connection changed.');
+          verifyOccurrence();
+        },
+        signal
+      );
+      if (!privateIdleDelete && pending?.idleDeleteReceiptRequired)
+        throw effectTransportError(503, 'NanoHost idle Delete occurrence is unavailable.');
+      return privateIdleDelete;
+    } catch (error) {
+      if (
+        error instanceof ControlStoreWorkerError &&
+        ['busy', 'unavailable', 'owner-recovery-required', 'owner-missing', 'not-open'].includes(
+          error.code
         )
-          throw effectTransportError(409, 'NanoHost idle Delete delivering connection changed.');
-        verifyOccurrence();
-      }
-    );
+      )
+        throw new NanoHostAcknowledgementUnavailable(error);
+      throw error;
+    }
   };
+  const completed = completedEffects.get(operation);
+  if (
+    operation === 'sandbox.delete' &&
+    (!pending || (pending.acceptedConnection && pending.acceptedConnection !== physicalConnection))
+  ) {
+    if (
+      operation === 'sandbox.delete' &&
+      isExactEffectFailure &&
+      completed?.requestId === requestId &&
+      completed.redeliveredConnection === physicalConnection
+    )
+      throw effectTransportError(
+        409,
+        'NanoHost settled effect failure cannot repeat on one generation.'
+      );
+    if (await admitIdleDelete(true, () => {})) {
+      if (isExactEffectFailure)
+        completedEffects.set(operation, {
+          requestId,
+          resultJson,
+          redeliveredConnection: physicalConnection,
+        });
+      return;
+    }
+  }
   if (!pending) {
     if (imageReadiness) {
       const known = await retainedImageReceipt(imageReadiness, requestId);
@@ -2850,7 +2918,7 @@ async function settleNanoHostCorrelatedResult(
         return;
       }
     }
-    if (await admitIdleDelete(true, () => {})) return;
+    if (operation === 'sandbox.delete' && resultBody.state === 'deleted') assertResultReadiness();
     if (sessionCoreDb && !imageReadiness && operation !== 'sandbox.delete') {
       const retained = sessionCoreDb.sqlite
         .prepare(`SELECT execution_id, step_id
@@ -2903,7 +2971,6 @@ async function settleNanoHostCorrelatedResult(
         return;
       }
     }
-    const completed = completedEffects.get(operation);
     if (completed?.requestId === requestId && completed.resultJson === resultJson) {
       assertResultReadiness();
       if (
@@ -2953,7 +3020,7 @@ async function settleNanoHostCorrelatedResult(
   // A retained reply can arrive before an effect poll checks the original Epoch.
   if (pending.resultOnlyGroup && pending.originPhysicalEpoch !== undefined) {
     const readiness = readyPhysicalConnections.get(physicalConnection);
-    if (!readiness || requireCurrentReadiness(readiness) !== pending.originPhysicalEpoch)
+    if (!readiness || assertResultReadiness() !== pending.originPhysicalEpoch)
       throw effectTransportError(
         409,
         'NanoHost retained effect result has a different physical Epoch.'
@@ -2997,7 +3064,7 @@ async function settleNanoHostCorrelatedResult(
         409,
         'NanoHost cleanup result does not match its original target pin.'
       );
-    requireCurrentReadiness(readiness);
+    assertResultReadiness();
   }
   if (
     isExactFileRefusal &&
@@ -3028,6 +3095,15 @@ async function settleNanoHostCorrelatedResult(
     if (original.key !== receipt)
       throw effectTransportError(409, 'NanoHost result conflicts with its in-progress receipt.');
     await original.done;
+    if (
+      operation === 'sandbox.delete' &&
+      isExactEffectFailure &&
+      completedEffects.get(operation)?.redeliveredConnection === physicalConnection
+    )
+      throw effectTransportError(
+        409,
+        'NanoHost settled effect failure cannot repeat on one generation.'
+      );
     assertReadiness();
     return;
   }
@@ -3114,6 +3190,8 @@ async function settleNanoHostCorrelatedResult(
       return;
     }
     if (isExactEffectFailure) {
+      await admitIdleDelete(false, assertOccurrence);
+      assertOccurrence();
       await pending.consumeResult?.(resultBody);
       assertOccurrence();
       removePendingEffectGroup(pendingEffects, operation, pending, false);
@@ -3163,6 +3241,7 @@ async function settleNanoHostCorrelatedResult(
       if (pendingEffects.get(key) !== pending)
         throw effectTransportError(409, 'NanoHost idle Delete occurrence changed before posting.');
     });
+    assertOccurrence();
     await pending.consumeResult?.(callerResult);
     // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
     const adopter = pending.resultOnlyGroup?.expectations.find(

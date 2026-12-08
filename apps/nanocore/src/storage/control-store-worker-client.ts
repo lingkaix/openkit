@@ -76,7 +76,6 @@ import {
 import {
   hasConsumedNanoHostPhysicalAdmission,
   isNanoHostPhysicalConnectionContext,
-  type NanoHostTransportSessionAuthority,
 } from '../auth/nanohost-transport-session.js';
 import type {
   listNanoHostTransportTokenRecords,
@@ -308,7 +307,7 @@ import {
   type UnscopedOpenFile,
 } from './control-store-worker-protocol.js';
 import {
-  type ControlCoreIdleDeleteResult,
+  type ControlCoreIdleDeleteInput,
   type ControlCoreImageResult,
   type ControlCoreJournalInput,
   type ControlNanoHostAttemptAbandonmentInput,
@@ -668,6 +667,14 @@ interface WriterHost {
   terminated: boolean;
 }
 
+/** The existing transport gets a fresh capability only when its admitted opening resumes. */
+interface IdleDeleteReceiverBinding {
+  readonly native: Opening;
+  readonly receive: import('./nanohost-transport-owner.js').ReceiveNanoHostIdleDelete | undefined;
+  suspend(): void;
+  resume(): void;
+}
+
 interface PolicyCall {
   id: number;
   readonly core: Opening;
@@ -774,6 +781,8 @@ interface NanoHostOwnerReaders {
 /** Serving composition supplies current proofs from the deciding owners immediately before posting. */
 interface NanoHostServingGate {
   enabled(): boolean;
+  /** Admits the Core receipt opening during serving setup. */
+  readonly idleDeleteResults?: boolean;
   verifyImagePublication?(input: NanoHostLocalWorkerImageInput): boolean;
   verifyWorkspaceHandoff?(session: ControlBackendSessionResult): boolean;
   verifyStorageBinding?(input: NanoHostLocalWorkerStorageInput): boolean;
@@ -785,6 +794,9 @@ export interface NanoHostOwnerBinding
     NanoHostStore,
     'stageEpochInvalidation' | 'readEpochInvalidation' | 'settleEpochInvalidation'
   > {
+  readonly receiveIdleDelete?:
+    | import('./nanohost-transport-owner.js').ReceiveNanoHostIdleDelete
+    | undefined;
   transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
   enrollTransport: NanoHostAdministratorEnroll;
   /** Rechecks the current Core administrator, then commits the actor-free Native Token stage. */
@@ -1425,6 +1437,7 @@ class ControlStoreWorkerClient {
   private readonly outstanding = new Map<string, number>();
   private readonly openings = new Map<string, Opening>();
   readonly #idleDeleteResultPorts = new WeakMap<WriterHost, MessagePort>();
+  readonly #idleDeleteReceivers = new WeakMap<Opening, IdleDeleteReceiverBinding>();
   private nextId = 0;
   private readonly backing = new Map<string | undefined, DatabaseBacking>();
   private stopping = false;
@@ -3514,6 +3527,19 @@ class ControlStoreWorkerClient {
       const root = await realpath(dataRoot);
       const status = await this.openServerOwner(root, nanoHostStoreDescriptor);
       if (status.state !== 'ready') return status;
+      const coreScope = nativeProductScope(root, { kind: 'server' });
+      const coreDatabase = `core:${coreScope.path}`;
+      if (gate.idleDeleteResults) {
+        await this.open({
+          database: coreDatabase,
+          path: coreScope.path,
+          dataRoot: root,
+          create: false,
+          initialize: 'core',
+          productOwner: coreScope.owner,
+          contentMount: coreScope.contentMount,
+        });
+      }
 
       const database = `server-owner:${serverStoragePath(root, owner)}`;
       const opening = this.openings.get(database);
@@ -3539,6 +3565,7 @@ class ControlStoreWorkerClient {
           throw new ControlStoreWorkerError('busy', 'not-committed');
       };
       assertCurrent();
+
       opening.nanoHostReader ??= this.openAcknowledgedServerOwnerReadDb(database, owner, opening);
       const sqlite = await opening.nanoHostReader;
       assertCurrent();
@@ -3823,6 +3850,15 @@ class ControlStoreWorkerClient {
 
       const afterWorkerControlAcknowledgement: NanoHostOwnerBinding['afterWorkerControlAcknowledgement'] =
         (next, signal) => afterAcknowledgement(false, next, signal);
+
+      const idleDeleteBinding = this.#bindCoreIdleDeleteReceiver(
+        root,
+        coreDatabase,
+        database,
+        opening,
+        () => assertCurrent(true),
+        (next, signal) => afterAcknowledgement(true, next, signal)
+      );
 
       // Drain Core postings while the original authority is used by the Native writer.
       const withCoreHold = <Value>(submit: (identity: string) => Promise<Value>) =>
@@ -4991,6 +5027,9 @@ class ControlStoreWorkerClient {
           enrollTransport,
           administerTransport,
           readWorkerCompletion,
+          get receiveIdleDelete() {
+            return idleDeleteBinding?.receive;
+          },
           readRuntimeTarget,
           readIngressSealed: (incarnationId) => {
             const inspect = readers.isRc2SandboxIngressSealed;
@@ -9226,92 +9265,167 @@ class ControlStoreWorkerClient {
     );
   }
 
-  /** Binds the transport receiver to one Core opening and its private worker port. */
-  bindCoreIdleDeleteReceiver(db: CoreDb, authority: NanoHostTransportSessionAuthority) {
-    const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
-    const database = `core:${scope.path}`;
-    let originalOpening: Opening | undefined;
-    return (connection: object, input: ControlCoreIdleDeleteResult, assertCurrent: () => void) =>
-      this.runOperation(async () => {
-        const assertAuthority = () => {
-          assertCurrent();
-          const { observer } = input.receipt;
-          if (
-            !db.sqlite.open ||
-            this.backupHold ||
-            !isNanoHostPhysicalConnectionContext(connection) ||
-            !authority.mayCarryWork(connection) ||
-            authority.connectionGeneration(connection) !== observer.connectionGeneration ||
-            authority.authoritativeGeneration(observer.identityId) !== observer.connectionGeneration
-          )
-            throw new ControlStoreWorkerError('precondition', 'not-committed');
-        };
-        assertAuthority();
-        await this.open({
-          database,
-          path: scope.path,
-          dataRoot: db.dataRoot,
-          create: false,
-          initialize: 'core',
-          productOwner: scope.owner,
-          contentMount: scope.contentMount,
-        });
-        originalOpening ??= this.openings.get(database);
-        const nativeDatabase = `server-owner:${serverStoragePath(db.dataRoot, 'nanohost')}`;
-        const native = this.openings.get(nativeDatabase);
-        const nativeRead =
-          !input.resultOnly &&
-          native?.acknowledged &&
-          native.identity &&
-          !native.retirement &&
+  /** Pins both acknowledged openings at composition and keeps the private posting port. */
+  #bindCoreIdleDeleteReceiver(
+    dataRoot: string,
+    database: string,
+    nativeDatabase: string,
+    native: Opening,
+    assertNativeOpening: () => void,
+    afterNativeAcknowledgement: (
+      next: () => Promise<boolean>,
+      signal?: AbortSignal
+    ) => Promise<boolean>
+  ): IdleDeleteReceiverBinding | undefined {
+    const core = this.openings.get(database);
+    const openingRequestId = core?.openingRequestId;
+    if (
+      !core?.acknowledged ||
+      openingRequestId === undefined ||
+      core.host.failed ||
+      core.retirement ||
+      this.backupHold
+    )
+      return undefined;
+    const existing = this.#idleDeleteReceivers.get(core);
+    if (existing) return existing.native === native ? existing : undefined;
+    let receive: IdleDeleteReceiverBinding['receive'];
+    const binding: IdleDeleteReceiverBinding = {
+      native,
+      get receive() {
+        return receive;
+      },
+      suspend() {
+        receive = undefined;
+      },
+      resume: () => {
+        if (
+          this.openings.get(database) === core &&
+          !core.host.failed &&
+          !core.retirement &&
+          this.openings.get(nativeDatabase) === native &&
           !native.host.failed &&
-          !native.nanoHostWritePending &&
-          !native.nanoHostTargetTransition
-            ? native
-            : undefined;
-        if (nativeRead) nativeRead.nanoHostWritePending = 'core-owner-read';
-        try {
-          const reply = await this.runOperation(
-            () =>
-              this.request(
-                {
-                  operation: 'core-journal',
-                  database,
-                  input,
-                  ...(nativeRead?.identity ? { nanoHostOwnerIdentity: nativeRead.identity } : {}),
-                },
-                undefined,
-                undefined,
-                false,
-                undefined,
-                [],
-                undefined,
-                undefined,
-                undefined,
-                undefined,
-                undefined,
-                () => {
-                  assertAuthority();
-                  if (
-                    !originalOpening ||
-                    originalOpening !== this.openings.get(database) ||
-                    !db.sqlite.open ||
-                    this.backupHold ||
-                    (nativeRead && this.openings.get(nativeDatabase) !== nativeRead)
-                  )
-                    throw new ControlStoreWorkerError('precondition', 'not-committed');
-                }
-              ),
-            undefined,
-            nativeRead ? nativeDatabase : undefined
+          !native.retirement
+        )
+          receive = createReceiver();
+      },
+    };
+    const createReceiver = () => {
+      const active: NonNullable<IdleDeleteReceiverBinding['receive']> = (
+        connection,
+        authority,
+        input,
+        assertCurrent,
+        signal
+      ) =>
+        this.runOperation(async () => {
+          const authorize = () => {
+            assertCurrent();
+            assertNativeOpening();
+            const { observer } = input.receipt;
+            if (
+              !isNanoHostPhysicalConnectionContext(connection) ||
+              !authority.mayCarryWork(connection) ||
+              authority.connectionGeneration(connection) !== observer.connectionGeneration ||
+              authority.authoritativeGeneration(observer.identityId) !==
+                observer.connectionGeneration
+            )
+              throw new ControlStoreWorkerError('precondition', 'not-committed');
+            if (
+              binding.receive !== active ||
+              this.openings.get(database) !== core ||
+              core.host.failed ||
+              core.retirement ||
+              this.openings.get(nativeDatabase) !== native ||
+              native.host.failed ||
+              native.retirement ||
+              this.backupHold ||
+              this.databaseHolds.has(database)
+            )
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          };
+          const post = async (
+            command: ControlCoreIdleDeleteInput,
+            nanoHostOwnerIdentity?: string
+          ) => {
+            authorize();
+            const reply = await this.request(
+              {
+                operation: 'core-journal',
+                database,
+                input: command,
+                ...(nanoHostOwnerIdentity ? { nanoHostOwnerIdentity } : {}),
+              },
+              undefined,
+              undefined,
+              false,
+              undefined,
+              [],
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              authorize
+            );
+            if (reply.operation !== 'core-journal')
+              throw new ControlStoreWorkerError('integrity', 'unknown');
+            return reply.result;
+          };
+          const workspaceId = await post({
+            kind: 'idle-delete-scope',
+            openingRequestId,
+            requestId: input.receipt.result.requestId,
+          });
+          if (workspaceId === null) return false;
+          authorize();
+          const release = this.enterScope(
+            this.workspaceMutations(dataRoot),
+            workspaceId,
+            'capture'
           );
-          if (reply.operation !== 'core-journal')
-            throw new ControlStoreWorkerError('integrity', 'unknown');
-          return reply.result === 'consumed';
-        } finally {
-          if (nativeRead) delete nativeRead.nanoHostWritePending;
-        }
-      });
+          if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
+          try {
+            return await afterNativeAcknowledgement(async () => {
+              authorize();
+              if (
+                !native.identity ||
+                native.nanoHostWritePending ||
+                native.nanoHostTargetTransition ||
+                native.nanoHostCoreHoldPending
+              )
+                throw new ControlStoreWorkerError('busy', 'not-committed');
+              const acknowledged = Promise.withResolvers<void>();
+              native.nanoHostWritePending = 'core-owner-read';
+              native.nanoHostWriteAcknowledgement = acknowledged.promise;
+              native.nanoHostCoreHoldPending = acknowledged.promise;
+              try {
+                return await this.runOperation(
+                  async () =>
+                    (await post(
+                      { kind: 'idle-delete-result', openingRequestId, workspaceId, ...input },
+                      native.identity
+                    )) === 'consumed',
+                  undefined,
+                  nativeDatabase
+                );
+              } finally {
+                if (core.host.failed) await core.host.exited.promise;
+                delete native.nanoHostWritePending;
+                delete native.nanoHostWriteAcknowledgement;
+                delete native.nanoHostCoreHoldPending;
+                acknowledged.resolve();
+              }
+            }, signal);
+          } finally {
+            release();
+          }
+        });
+      return active;
+    };
+    this.#idleDeleteReceivers.set(core, binding);
+    binding.resume();
+    return binding;
   }
 
   /** Returns only after the exact Core journal tuple is covered by FULL. */
@@ -10836,8 +10950,11 @@ class ControlStoreWorkerClient {
     });
     const hold = previous ?? { released, drain: undefined };
     hold.released = released;
-    if (database === undefined) this.backupHold = hold;
-    else this.databaseHolds.set(database, hold);
+    if (database === undefined) {
+      this.backupHold = hold;
+      for (const opening of this.openings.values())
+        this.#idleDeleteReceivers.get(opening)?.suspend();
+    } else this.databaseHolds.set(database, hold);
     // Filesystem results from before this hold cannot authorize posting after it.
     for (const entry of this.pending.values()) {
       if (
@@ -10848,8 +10965,11 @@ class ControlStoreWorkerClient {
         entry.checkingPost.obsolete = true;
     }
     const resume = () => {
-      if (database === undefined) this.backupHold = undefined;
-      else if (hold.released === released) this.databaseHolds.delete(database);
+      if (database === undefined) {
+        this.backupHold = undefined;
+        for (const opening of this.openings.values())
+          this.#idleDeleteReceivers.get(opening)?.resume();
+      } else if (hold.released === released) this.databaseHolds.delete(database);
       release();
       for (const entry of this.pending.values()) if (!entry.posted) this.post(entry);
       resumeCommunication?.();
@@ -11523,7 +11643,8 @@ class ControlStoreWorkerClient {
     }
     const isIdleDeleteResult =
       entry.command.operation === 'core-journal' &&
-      entry.command.input.kind === 'idle-delete-result';
+      (entry.command.input.kind === 'idle-delete-result' ||
+        entry.command.input.kind === 'idle-delete-scope');
     const idleDeleteResultPort = isIdleDeleteResult
       ? this.#idleDeleteResultPorts.get(entry.host)
       : undefined;

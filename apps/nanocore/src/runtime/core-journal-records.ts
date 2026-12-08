@@ -3,8 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { assertControlProductWriter } from '../storage/control-store-product-records.js';
 import {
-  type ControlCoreIdleDeleteResult,
   type ControlCoreIdleHarnessConsumptionInput,
   type CoreIdleHarnessConsumptionEvidence,
   CoreJournalRefusal,
@@ -15,11 +15,9 @@ import {
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   type CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
-  executionJournalProcessWitness,
   readExecutionJournalInvocation,
   readExecutionJournalLinkedInspections,
   readExecutionJournalRoot,
-  readRetainedExecutionJournalIntent,
   settleExecutionJournalStep,
   writeCoreIdleDeleteConsumption,
   writeExecutionJournalIntent,
@@ -34,7 +32,6 @@ import type {
   ExecutionStepRef,
 } from './execution-step-journal.js';
 import { nanoHostSandboxId } from './nanohost-effect-identity.js';
-import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 
 /** Builds only local Core acknowledgement/recovery decisions, never contact or retry authority. */
 export function localCoreJournalIntent(input: {
@@ -301,7 +298,10 @@ export function hasCoreIdleCleanupConsumption(db: CoreDb, original: ExecutionInv
 }
 
 /** Confirms that normalized Stop and its delivering connection match the admitted occurrence. */
-function isIdleDeleteReceiptFor(original: ExecutionInvocation, receipt: CoreIdleDeleteReceipt) {
+export function isIdleDeleteReceiptFor(
+  original: ExecutionInvocation,
+  receipt: CoreIdleDeleteReceipt
+) {
   const { observer, result } = receipt;
   return (
     original.control.definitionVersion === CORE_IDLE_CLEANUP_EXECUTION_DEFINITION &&
@@ -368,67 +368,33 @@ export function readCoreIdleDeleteReceipt(
     : null;
 }
 
-/** Selects and settles the exact idle receipt on the server journal's writer transaction. */
-export function receiveCoreIdleDeleteResult(
-  db: CoreDb,
-  input: ControlCoreIdleDeleteResult,
-  native?: CoreDb['sqlite']
-): 'consumed' | null {
-  if (!db.sqlite.inTransaction || db.sqlite.readonly)
-    throw new CoreJournalRefusal('Idle Delete requires the Core writer transaction.');
-  const { receipt } = input;
-  const { requestId, ...result } = receipt.result;
-  const ref = {
-    execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${requestId}` },
-    stepId: `effect:${requestId}`,
-  };
-  if (
-    !db.sqlite
-      .prepare('SELECT 1 FROM control_executions WHERE id = ?')
-      .get(ref.execution.executionId)
-  )
-    return null;
-  const original = readExecutionJournalInvocation(db, ref);
-  const { observer } = receipt;
-  if (!isIdleDeleteReceiptFor(original, receipt))
-    throw new CoreJournalRefusal('Core idle Delete result does not match its admitted occurrence.');
-  const previous = readCoreIdleDeleteReceipt(db, original);
-  if (previous) {
-    if (
-      !isDeepStrictEqual(previous.result, receipt.result) ||
-      previous.observer.identityId !== receipt.observer.identityId ||
-      previous.observer.deploymentId !== receipt.observer.deploymentId ||
-      previous.observer.connectionGeneration > observer.connectionGeneration
-    )
-      throw new CoreJournalRefusal('Core idle Delete receipt replay conflicts.');
-    return 'consumed';
-  }
-  if (input.resultOnly)
-    throw new CoreJournalRefusal('Core idle Delete has no retained authenticated receipt.');
-  const target = native && getNanoHostRuntimeTarget({ sqlite: native }, observer.targetId);
-  if (
-    !target?.ready ||
-    target.identityId !== observer.identityId ||
-    target.deploymentId !== observer.deploymentId ||
-    target.physicalEpoch !== observer.physicalEpoch ||
-    target.connectionGeneration !== observer.connectionGeneration
-  )
-    throw new CoreJournalRefusal('Core idle Delete delivering connection is unavailable.');
-  const intent = readRetainedExecutionJournalIntent(db, ref);
-  settleCoreIdleJournal(
-    db,
-    { ...intent, control: { ...intent.control, outputRefs: [] } },
-    'failureCode' in result ? 'failed' : 'completed',
-    commandInputHash(result),
-    executionJournalProcessWitness(),
-    undefined,
-    receipt
-  );
-  return 'consumed';
-}
-
 /** Settles the existing complete idle outcome plus linked consumption tuple on the deciding Core connection. */
 export function settleCoreIdleJournal(
+  db: CoreDb,
+  intent: ExecutionJournalIntent,
+  state: 'completed' | 'failed' | 'unknown',
+  resultFingerprint: string | undefined,
+  processWitness: string,
+  candidateDigest?: string
+): void {
+  settleIdleJournal(db, intent, state, resultFingerprint, processWitness, candidateDigest);
+}
+
+/** Applies the authenticated Delete receipt selected by the native Core journal writer. */
+export function settleCoreIdleDeleteReceipt(
+  db: CoreDb,
+  intent: ExecutionJournalIntent,
+  state: 'completed' | 'failed',
+  resultFingerprint: string,
+  processWitness: string,
+  receipt: CoreIdleDeleteReceipt
+): void {
+  assertControlProductWriter(db.sqlite);
+  settleIdleJournal(db, intent, state, resultFingerprint, processWitness, undefined, receipt);
+}
+
+/** Keeps ordinary and authenticated settlements on the same journal transitions. */
+function settleIdleJournal(
   db: CoreDb,
   intent: ExecutionJournalIntent,
   state: 'completed' | 'failed' | 'unknown',
