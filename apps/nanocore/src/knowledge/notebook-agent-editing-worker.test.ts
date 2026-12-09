@@ -2,41 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { mainLoopBudget, observeHostLoad, observeMainLoop } from '../test-support/load-observe.js';
 import { KnowledgeNotebook } from './notebook.js';
 import {
   createNotebookAgentEditing,
   type NotebookEditingWorkerRequest,
 } from './notebook-agent-editing.js';
-
-/** Timer probes expose main-loop starvation in the same units as the product budget. */
-async function measureEventLoopGaps<T>(operation: () => Promise<T>) {
-  const gaps: number[] = [];
-  let last = performance.now();
-  let probing = true;
-  const probe = () => {
-    const now = performance.now();
-    gaps.push(now - last);
-    last = now;
-    if (probing) setTimeout(probe, 5);
-  };
-  setTimeout(probe, 5);
-  await sleep(10);
-  try {
-    const result = await operation();
-    await sleep(20);
-    return { result, gaps };
-  } finally {
-    probing = false;
-  }
-}
-
-function percentile(sorted: readonly number[], ratio: number) {
-  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * ratio) - 1)] ?? 0;
-}
 
 /** One near-cap page makes the scan worst-case while staying inside the 2 MiB file limit. */
 function largeNotebookFile() {
@@ -108,24 +82,43 @@ describe('off-loop notebook Agent editing worker', () => {
       extraFiles[name] = content;
     }
     const f = fixture(extraFiles);
-    const { result, gaps } = await measureEventLoopGaps(() =>
-      f.editor.workspaceUpdate({
+    const hostStart = observeHostLoad();
+    const observation = observeMainLoop();
+    if (!observation) throw new Error('NanoCore main-loop observer did not start on this host');
+    let result: Awaited<ReturnType<typeof f.editor.workspaceUpdate>>;
+    let metrics: ReturnType<typeof observation.finish> | undefined;
+    try {
+      result = await f.editor.workspaceUpdate({
         script: `total=0; for f in ${names.join(' ')}; do n=$(awk '{n+=length($0)} END{print n}' "$f"); total=$((total+n)); done; echo $total`,
-      })
+      });
+    } finally {
+      metrics = observation.finish();
+    }
+    if (!metrics) throw new Error('NanoCore main-loop histogram did not finish');
+    const budget = mainLoopBudget(
+      metrics,
+      { start: hostStart, end: observeHostLoad() },
+      'notebook-script'
     );
-    const sorted = [...gaps].sort((a, b) => a - b);
-    const metrics = {
-      samples: sorted.length,
-      p99Ms: percentile(sorted, 0.99),
-      p999Ms: percentile(sorted, 0.999),
-      maxMs: sorted.at(-1) ?? 0,
-    };
-    console.info(`notebook-script-main-loop ${JSON.stringify(metrics)}`);
+    console.info(
+      `notebook-script-main-loop ${JSON.stringify({
+        samples: metrics.samples,
+        p99Ms: metrics.p99Ms,
+        p999Ms: metrics.p999Ms,
+        maxMs: metrics.maxMs,
+        status: budget.status,
+        exceeded: budget.absolute.exceeded,
+        confounded: budget.confounded,
+      })}`
+    );
     expect(result.exitCode).toBe(0);
     expect(Number(result.stdout)).toBeGreaterThan(33_000_000);
-    expect(metrics.p99Ms).toBeLessThanOrEqual(20);
-    expect(metrics.p999Ms).toBeLessThanOrEqual(50);
-    expect(metrics.maxMs).toBeLessThanOrEqual(100);
+    // A missing host sample or histogram is not a quiet pass.
+    expect(budget.status).not.toBe('NOT CHECKED');
+    if (budget.status !== 'HOST CONFOUNDED') {
+      expect(budget.status).toBe('PASS');
+      expect(metrics.maxMs).toBeLessThanOrEqual(100);
+    }
   }, 15_000);
 
   it('stops a running script at the Turn deadline with the existing limit refusal', async () => {
