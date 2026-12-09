@@ -75,17 +75,26 @@ test('the retained result is explicitly incomplete while execution has not finis
 });
 
 if (process.platform === 'linux') {
+  // scripts/README.md (ci-shard-run.sh): byte and inode capacity is sampled during execution.
   test('instrumented evidence keeps periodic byte and inode samples', () => {
     const { root } = fixture();
     const bin = join(root, 'bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'sleep'), '#!/bin/sh\n/bin/sleep 0.02\n', { mode: 0o755 });
-    const result = run(root, 'nanocore-1', ['/bin/sleep', '0.3'], {
+    // The sampler interval elapses at once; the command ends on the observed second sample.
+    writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const waitForSamples = [
+      'log=temp/ci-shards/nanocore-1-disk-evidence.log',
+      'for _ in $(seq 20000); do',
+      '  [ "$(grep -c -e "^--- sample " "$log")" -ge 2 ] && exit 0',
+      'done',
+      'exit 9',
+    ].join('\n');
+    const result = run(root, 'nanocore-1', ['sh', '-c', waitForSamples], {
       env: { PATH: `${bin}:${process.env.PATH}` },
     });
     assert.equal(result.status, 0, result.stderr);
-    const samples = evidence(root, 'nanocore-1').match(/--- sample /gu) ?? [];
-    assert.ok(samples.length >= 2, `expected repeated samples, got ${samples.length}`);
+    const first = evidence(root, 'nanocore-1').split(/^--- sample [^\n]+ ---\n/mu)[1] ?? '';
+    assert.match(first, /^df -B1 root size=\d+ used=\d+ avail=\d+\ndf -i root inodes=\d+ /u);
   });
 }
 
