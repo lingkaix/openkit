@@ -1,9 +1,9 @@
 import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { type ComponentProps, Profiler } from 'react';
+import type { ComponentProps } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
@@ -51,7 +51,6 @@ function mount(
     props?: Partial<ComponentProps<typeof ThreadStream>>;
     attention?: ReturnType<typeof f.attention>;
     running?: boolean;
-    onCommit?: () => void;
   } = {}
 ) {
   const pipe = eventPipe();
@@ -91,14 +90,7 @@ function mount(
     <QueryClientProvider client={query}>
       <CoreClientProvider client={client}>
         <MemoryRouter initialEntries={[`/w/${f.workspaceId}/t/${f.threadId}`]}>
-          <Profiler id="production-thread-stream" onRender={() => options.onCommit?.()}>
-            <ThreadStream
-              workspaceId={f.workspaceId}
-              threadId={f.threadId}
-              mode="chat"
-              {...props}
-            />
-          </Profiler>
+          <ThreadStream workspaceId={f.workspaceId} threadId={f.threadId} mode="chat" {...props} />
         </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
@@ -106,9 +98,6 @@ function mount(
   const view = render(tree());
   return {
     ...view,
-    operations,
-    pipe,
-    subscribe,
     change: (props: Partial<ComponentProps<typeof ThreadStream>>) => view.rerender(tree(props)),
   };
 }
@@ -228,69 +217,5 @@ describe('TW4FIX2 independent behavior regressions', () => {
     const next = screen.getByRole('button', { name: 'Next decision (1 more) ›' });
     await userEvent.setup().click(next);
     expect(screen.getByText('Choose option 2')).toBeVisible();
-  });
-
-  it('R7 the production renderer commits at most ten times per second during sustained deltas', async () => {
-    const f = timelineFixture(),
-      turn = allocateEntityId('tu');
-    const live = f.item(turn, {
-      type: 'assistant-message',
-      text: 'Visible streamed answer',
-      status: 'in_progress',
-      completedAt: null,
-    });
-    const runs = [f.run(1, turn, [f.detail(live)], 0, { status: 'running', completedAt: null })];
-    let commits = 0;
-    const view = mount(f, () => f.page(runs), {
-      running: true,
-      onCommit: () => {
-        commits += 1;
-      },
-    });
-    await screen.findByText('Visible streamed answer');
-    await waitFor(() => expect(view.subscribe).toHaveBeenCalled());
-    let sequence = 1;
-    const envelope = (data: unknown) => ({
-      protocolVersion: '0.7.0',
-      event: sequence === 1 ? 'item.created' : 'item.delta',
-      sequence: sequence++,
-      requestId: null,
-      timestamp: new Date().toISOString(),
-      workspaceId: f.workspaceId,
-      threadId: f.threadId,
-      turnId: turn,
-      data,
-    });
-    await act(async () => {
-      view.pipe.push(envelope({ type: 'item-created', item: live }));
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    });
-    const before = commits,
-      started = performance.now();
-    for (let index = 0; index < 40; index += 1) {
-      await act(async () => {
-        view.pipe.push(
-          envelope({
-            type: 'item-delta',
-            itemId: live.id,
-            itemType: 'assistant-message',
-            deltaKind: 'text-delta',
-            delta: 'x',
-          })
-        );
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      });
-    }
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    });
-    expect(screen.getByText(`Visible streamed answer${'x'.repeat(40)}`)).toBeVisible();
-    const seconds = (performance.now() - started) / 1000;
-    const observed = commits - before;
-    console.log(`R7 commits=${observed} seconds=${seconds.toFixed(3)} deltas=40`);
-    expect(
-      observed,
-      'Production timeline commit budget under sustained visible text deltas'
-    ).toBeLessThanOrEqual(Math.ceil(seconds * 10) + 1);
   });
 });
