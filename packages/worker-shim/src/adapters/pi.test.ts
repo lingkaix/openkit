@@ -29,7 +29,7 @@ import {
   PiTurnOutcomeTracker,
 } from '../../../pi-runtime-host/src/outcome.ts';
 import type { SandboxIntegrationClient } from '../integration-client.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from '../lifecycle-deadline.js';
 import type { RuntimeObservation } from '../runtime-capture.js';
 import { waitForPiHostReadiness } from '../test-support/pi-host-readiness.js';
 import { runResidentTurn } from '../turn.js';
@@ -108,6 +108,7 @@ import {
 } from '../test-support/pi-inference.js';
 import {
   createPiResidentAdapter,
+  createPiResidentAdapterWithClock,
   PI_RUNTIME_HOST_EXECUTABLE,
   type PiResidentBinding,
   type PiTurnSettledFrame,
@@ -582,6 +583,81 @@ async function waitFor(condition: () => boolean, timeoutMs = 30_000): Promise<vo
   }
 }
 
+interface ManualWorkerClock extends WorkerClock {
+  advance(ms: number, stopWhen?: () => boolean): Promise<void>;
+  pendingTimers(): number;
+}
+
+/** Deterministic per-case WorkerClock that leaves real process spawn, I/O, and exit on real timers. */
+function createManualWorkerClock(initialEpochMs = 1_700_000_000_000): ManualWorkerClock {
+  let nowMs = 0;
+  let nextOrder = 0;
+  const timers = new Set<{
+    readonly dueAt: number;
+    readonly order: number;
+    readonly fire: () => void;
+  }>();
+  return {
+    now: () => nowMs,
+    epochMs: () => initialEpochMs + nowMs,
+    pendingTimers: () => timers.size,
+    sleep: (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+          return;
+        }
+        if (ms <= 0) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          timers.delete(entry);
+          reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        const entry = {
+          dueAt: nowMs + ms,
+          order: nextOrder++,
+          fire: () => {
+            timers.delete(entry);
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+        };
+        timers.add(entry);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    advance: async (ms, stopWhen) => {
+      const target = nowMs + Math.max(0, ms);
+      while (!stopWhen?.()) {
+        let next: {
+          readonly dueAt: number;
+          readonly order: number;
+          readonly fire: () => void;
+        } | null = null;
+        for (const entry of timers) {
+          if (entry.dueAt > target) continue;
+          if (
+            !next ||
+            entry.dueAt < next.dueAt ||
+            (entry.dueAt === next.dueAt && entry.order < next.order)
+          ) {
+            next = entry;
+          }
+        }
+        if (!next) {
+          nowMs = target;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return;
+        }
+        nowMs = next.dueAt;
+        next.fire();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    },
+  };
+}
+
 function toolNames(request: {
   readonly body: { readonly tools?: readonly { function: { name: string } }[] };
 }): string[] {
@@ -983,12 +1059,16 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
 
   async function openLive(
     dirs: Dirs,
-    observeChannel?: (channel: Duplex) => void
+    observeChannel?: (channel: Duplex) => void,
+    clock?: WorkerClock
   ): Promise<PiResidentBinding> {
-    const adapter = createPiResidentAdapter({
+    const adapterOptions = {
       hostCommand: [process.execPath, '--eval', liveHost],
       ...(observeChannel ? { observeChannel } : {}),
-    });
+    };
+    const adapter = clock
+      ? createPiResidentAdapterWithClock(adapterOptions, clock)
+      : createPiResidentAdapter(adapterOptions);
     return adapter.openSession({
       agentSessionId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
@@ -1081,11 +1161,52 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
 
   it('bounds an unanswered live open before admitting a Turn', async () => {
     const dirs = await createDirs();
-    const session = await openLive(dirs);
+    const clock = createManualWorkerClock();
+    const openRequest = Promise.withResolvers<void>();
+    const session = await openLive(
+      dirs,
+      (channel) => {
+        const write = channel.write.bind(channel);
+        vi.spyOn(channel, 'write').mockImplementation(((bytes: unknown, ...rest: unknown[]) => {
+          const request = JSON.parse(String(bytes));
+          if (request.op === 'open') openRequest.resolve();
+          return (write as (...args: unknown[]) => boolean)(bytes, ...rest);
+        }) as typeof channel.write);
+      },
+      clock
+    );
     sessions.push(session);
-    await expect(session.startTurn(turnInput(dirs))).rejects.toThrow();
+    const child = latestChild();
+    const kill = vi.spyOn(child, 'kill');
+    const exitObserved =
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    let outcomeSettled = false;
+    const outcomePromise = session.startTurn(turnInput(dirs)).then(
+      () => {
+        outcomeSettled = true;
+        return 'resolved' as const;
+      },
+      (error: unknown) => {
+        outcomeSettled = true;
+        return error;
+      }
+    );
+    await openRequest.promise;
+    await clock.advance(10_000, () => kill.mock.calls.length > 0 || outcomeSettled);
+    if (kill.mock.calls.length > 0) {
+      await exitObserved;
+    }
+    const outcome = await Promise.race([
+      outcomePromise,
+      new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+    ]);
+    expect(outcome instanceof Error ? outcome.message : outcome).toBe('Pi host request timed out.');
+    expect(outcome).toBeInstanceOf(Error);
+    expect(clock.pendingTimers()).toBe(0);
     expect(session.childState()).toBe('absent');
-  }, 15_000);
+  }, 5_000);
 
   it('reports a dead deferred-open host as unknown', async () => {
     const session = await openLive(await createDirs());
@@ -1121,10 +1242,13 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
 
 describe('Pi listener admission', () => {
   /** A fresh fd-3 listener whose loading delay is independent of the control request ceiling. */
-  async function openListener(delayMs: number | null) {
+  async function openListener(
+    delayMs: number | null,
+    options: { clock?: WorkerClock; observeChannel?: (channel: Duplex) => void } = {}
+  ) {
     const dirs = await createDirs();
     stops.push(() => rm(dirs.root, { force: true, recursive: true }));
-    const adapter = createPiResidentAdapter({
+    const adapterOptions = {
       hostCommand: [
         process.execPath,
         '--input-type=module',
@@ -1153,8 +1277,12 @@ ${
 }, ${delayMs});`
 }`,
       ],
-      requestTimeoutMs: 100,
-    });
+      ...(options.observeChannel ? { observeChannel: options.observeChannel } : {}),
+      ...(options.clock ? {} : { requestTimeoutMs: 100 }),
+    };
+    const adapter = options.clock
+      ? createPiResidentAdapterWithClock(adapterOptions, options.clock)
+      : createPiResidentAdapter(adapterOptions);
     return adapter.openSession({
       agentSessionId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
@@ -1189,37 +1317,76 @@ ${
     });
   });
 
-  it(
-    'rejects a never-responsive host within the open deadline after proving process absence',
-    async () => {
-      const started = performance.now();
-      await expect(openListener(null)).rejects.toThrow('Pi host request timed out.');
-      expect(performance.now() - started).toBeLessThan(LIFECYCLE_DEFAULTS.nativeOpenMs);
-      const child = spawnControl.children.at(-1);
-      if (!child || child.pid === undefined) throw new Error('No host process was spawned.');
-      expect(child.signalCode).toBe('SIGKILL');
-      expect(() => process.kill(child.pid as number, 0)).toThrow();
-    },
-    TIMEOUT
-  );
+  it('rejects a never-responsive host within the open deadline after proving process absence', async () => {
+    const clock = createManualWorkerClock();
+    const inspectRequest = Promise.withResolvers<void>();
+    const started = clock.now();
+    let outcomeSettled = false;
+    const outcomePromise = openListener(null, {
+      clock,
+      observeChannel: (channel) => {
+        const write = channel.write.bind(channel);
+        vi.spyOn(channel, 'write').mockImplementation(((bytes: unknown, ...rest: unknown[]) => {
+          const request = JSON.parse(String(bytes));
+          if (request.op === 'inspect') inspectRequest.resolve();
+          return (write as (...args: unknown[]) => boolean)(bytes, ...rest);
+        }) as typeof channel.write);
+      },
+    }).then(
+      () => {
+        outcomeSettled = true;
+        return 'resolved' as const;
+      },
+      (error: unknown) => {
+        outcomeSettled = true;
+        return error;
+      }
+    );
+    await inspectRequest.promise;
+    const child = spawnControl.children.at(-1);
+    if (!child || child.pid === undefined) throw new Error('No host process was spawned.');
+    const kill = vi.spyOn(child, 'kill');
+    const exitObserved =
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    await clock.advance(60_000, () => kill.mock.calls.length > 0 || outcomeSettled);
+    if (kill.mock.calls.length > 0) {
+      await exitObserved;
+    }
+    const outcome = await Promise.race([
+      outcomePromise,
+      new Promise<'pending'>((resolve) => setImmediate(() => resolve('pending'))),
+    ]);
+    expect(outcome instanceof Error ? outcome.message : outcome).toBe('Pi host request timed out.');
+    expect(outcome).toBeInstanceOf(Error);
+    expect(clock.now() - started).toBeLessThan(LIFECYCLE_DEFAULTS.nativeOpenMs);
+    expect(clock.pendingTimers()).toBe(0);
+    expect(child.signalCode).toBe('SIGKILL');
+    expect(() => process.kill(child.pid as number, 0)).toThrow();
+  }, 5_000);
 });
 
 describe('Pi controlled channel faults', () => {
   async function peer(
     mode: string,
     marker?: string,
-    options: import('./pi.js').PiResidentAdapterOptions = {}
+    options: import('./pi.js').PiResidentAdapterOptions = {},
+    clock?: WorkerClock
   ) {
     const dirs = await createDirs();
     let readiness: Promise<void> | undefined;
-    const adapter = createPiResidentAdapter({
+    const adapterOptions = {
       hostCommand: [process.execPath, PEER_BIN],
       ...options,
-      observeChannel: (channel) => {
+      observeChannel: (channel: Duplex) => {
         options.observeChannel?.(channel);
         readiness = waitForPiHostReadiness(channel);
       },
-    });
+    };
+    const adapter = clock
+      ? createPiResidentAdapterWithClock(adapterOptions, clock)
+      : createPiResidentAdapter(adapterOptions);
     const loopback = {
       capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
       capabilityCredential: credential(),
@@ -1562,13 +1729,13 @@ describe('Pi controlled channel faults', () => {
   });
 
   it('settles proved native work over a held capture sink and releases the next admission', async () => {
-    const { dirs, session } = await peer('ordinary');
+    const clock = createManualWorkerClock();
+    const { dirs, session } = await peer('ordinary', undefined, {}, clock);
     const input = turnInput(dirs);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const accepted: RuntimeObservation[] = [];
     let next: ReturnType<typeof session.startTurn> | undefined;
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const turn = await session.startTurn({
         ...input,
@@ -1592,7 +1759,7 @@ describe('Pi controlled channel faults', () => {
       await entered.promise;
       const before = accepted.slice();
       expect(result).toBeUndefined();
-      await vi.advanceTimersByTimeAsync(10_000);
+      await clock.advance(12_000, () => result !== undefined);
       expect(result).toMatchObject({
         assistantText: 'answer',
         status: 'completed',
@@ -1608,7 +1775,6 @@ describe('Pi controlled channel faults', () => {
       ]);
     } finally {
       release.resolve();
-      vi.useRealTimers();
       await next?.then((turn) => turn.settled).catch(() => undefined);
       await session.close();
     }
@@ -1955,9 +2121,32 @@ describe('Pi controlled channel faults', () => {
     const markerDirs = await createDirs();
     stops.push(() => rm(markerDirs.root, { force: true, recursive: true }));
     const marker = join(markerDirs.root, 'late');
-    const { dirs, session } = await peer(`race-${kind}`, marker);
+    const clock = stop === 'no-exit' ? createManualWorkerClock() : undefined;
+    const lateSettled = Promise.withResolvers<void>();
+    const { dirs, session } = await peer(
+      `race-${kind}`,
+      marker,
+      stop === 'no-exit'
+        ? {
+            observeChannel: (channel) => {
+              channel.on('data', (chunk: Buffer) => {
+                if (chunk.toString('utf8').includes('"event":"turn_settled"')) {
+                  lateSettled.resolve();
+                }
+              });
+            },
+          }
+        : {},
+      clock
+    );
     const child = spawnControl.children.at(-1)!;
-    if (stop !== 'confirmed') child.kill = () => stop === 'no-exit';
+    const killObserved = Promise.withResolvers<void>();
+    if (stop !== 'confirmed') {
+      child.kill = () => {
+        killObserved.resolve();
+        return stop === 'no-exit';
+      };
+    }
     const turn = await session.startTurn(turnInput(dirs));
     let published = false;
     const result = turn.settled.then(
@@ -1969,8 +2158,11 @@ describe('Pi controlled channel faults', () => {
     });
     const inspection = kind === 'inspect' ? session.nativeHandle() : undefined;
     if (stop === 'no-exit') {
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await Promise.all([killObserved.promise, lateSettled.promise]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(published).toBe(false);
+      await clock!.advance(5_000, () => published);
     }
     if (stop === 'confirmed') {
       expect(await result).toMatchObject({
@@ -1981,7 +2173,16 @@ describe('Pi controlled channel faults', () => {
       });
       expect(session.childState()).toBe('absent');
     } else {
-      expect(await result).toEqual({ error: 'Pi native stop was not proved.' });
+      const settledOutcome =
+        stop === 'no-exit'
+          ? await Promise.race([
+              result,
+              new Promise<{ error: string }>((resolve) =>
+                setImmediate(() => resolve({ error: 'pending' }))
+              ),
+            ])
+          : await result;
+      expect(settledOutcome).toEqual({ error: 'Pi native stop was not proved.' });
       expect(session.childState()).toBe('unknown');
       expect(child.exitCode).toBeNull();
     }
@@ -1994,11 +2195,7 @@ describe('Pi controlled channel faults', () => {
   for (const row of ['malformed', 'inspect'].flatMap((kind) =>
     ['refused', 'no-exit', 'confirmed'].map((stop) => ({ kind, stop }))
   )) {
-    it(
-      `R5 stop owner '${row.kind}' '${row.stop}'`,
-      stopOwnerCase.bind(undefined, row),
-      row.stop === 'no-exit' ? LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs + 3_000 : 5_000
-    );
+    it(`R5 stop owner '${row.kind}' '${row.stop}'`, stopOwnerCase.bind(undefined, row), 5_000);
   }
 
   it.each(

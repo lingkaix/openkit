@@ -18,7 +18,13 @@ import type {
   WorkerResidentTurn,
   WorkerResidentTurnInput,
 } from '../adapter-registry.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
+import {
+  createLifecycleDeadline,
+  LIFECYCLE_DEFAULTS,
+  type LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+  type WorkerClock,
+} from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import { nativeJsonMember } from '../runtime-capture.js';
@@ -287,6 +293,31 @@ export function createPiResidentAdapter(
   };
 }
 
+let injectedPiClock: WorkerClock | undefined;
+
+/** Package-internal factory that binds a resident Pi adapter to an explicit WorkerClock. */
+export function createPiResidentAdapterWithClock(
+  options: PiResidentAdapterOptions,
+  clock: WorkerClock
+): { openSession(input: WorkerResidentOpenInput): Promise<PiResidentBinding> } {
+  const hostCommand = options.hostCommand ?? [PI_RUNTIME_HOST_EXECUTABLE];
+  if (clock === SYSTEM_WORKER_CLOCK) {
+    return {
+      openSession: (input) => PiResidentBinding.open(input, hostCommand, options),
+    };
+  }
+  return {
+    openSession: (input) => {
+      injectedPiClock = clock;
+      try {
+        return PiResidentBinding.open(input, hostCommand, options);
+      } finally {
+        injectedPiClock = undefined;
+      }
+    },
+  };
+}
+
 /** Production Pi adapter. The image installs the host at {@link PI_RUNTIME_HOST_EXECUTABLE}. */
 export const piResidentAdapter: WorkerResidentAdapter = createPiResidentAdapter();
 
@@ -326,11 +357,12 @@ export class PiResidentBinding implements WorkerResidentSession {
   #pending = new Map<
     number,
     {
+      cancelTimer: () => void;
       fail: (error: Error) => void;
       reply: (response: PiHostResponse) => void;
-      timer: ReturnType<typeof setTimeout>;
     }
   >();
+  readonly #clock: WorkerClock;
   #requestTimeoutMs: number;
   #closeExitTimeoutMs: number;
   #lastTurnId: string | null = null;
@@ -373,10 +405,12 @@ export class PiResidentBinding implements WorkerResidentSession {
     input: WorkerResidentOpenInput,
     resume: ProvedResume | null,
     channel: Duplex,
-    options: PiResidentAdapterOptions
+    options: PiResidentAdapterOptions,
+    clock: WorkerClock = SYSTEM_WORKER_CLOCK
   ) {
     this.#child = child;
     this.#channel = channel;
+    this.#clock = clock;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs;
     this.#closeExitTimeoutMs = options.closeExitTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeStopMs;
     this.#agentDir = piAgentDirectory(input.stateRoot);
@@ -408,23 +442,28 @@ export class PiResidentBinding implements WorkerResidentSession {
     hostCommand: readonly string[],
     options: PiResidentAdapterOptions = {}
   ): Promise<PiResidentBinding> {
+    const clock = injectedPiClock ?? SYSTEM_WORKER_CLOCK;
+    injectedPiClock = undefined;
     return nativeStartupAdmission.run(async () => {
-      const deadline = new LifecycleDeadline(
+      const deadline = createLifecycleDeadline(
         LIFECYCLE_DEFAULTS.nativeOpenMs,
-        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+        clock
       );
       assertLoopback(input.loopback);
       const resume = input.resumeReference
         ? await piDeadline(
             proveResumeReference(input.resumeReference, input.stateRoot),
             deadline.workRemainingMs(),
-            'Pi resume proof timed out.'
+            'Pi resume proof timed out.',
+            clock
           )
         : null;
       await piDeadline(
         initializePiNativeHome(input.stateRoot),
         deadline.workRemainingMs(),
-        'Pi native home preparation timed out.'
+        'Pi native home preparation timed out.',
+        clock
       );
       if (hostCommand.length === 0 || !hostCommand[0]) {
         throw new PiAdapterError('Pi host command is missing.');
@@ -444,7 +483,8 @@ export class PiResidentBinding implements WorkerResidentSession {
         input,
         resume,
         connected ? (piped as Duplex) : new PassThrough(),
-        options
+        options,
+        clock
       );
       if (!connected) {
         await binding.#releaseOrSurface(
@@ -457,7 +497,8 @@ export class PiResidentBinding implements WorkerResidentSession {
         await piDeadline(
           binding.#waitUntilSpawned(),
           deadline.workRemainingMs(),
-          'Pi host spawn timed out.'
+          'Pi host spawn timed out.',
+          clock
         );
       } catch (error) {
         await binding.#releaseOrSurface(error, deadline);
@@ -631,9 +672,10 @@ export class PiResidentBinding implements WorkerResidentSession {
     this.#stdoutBytes = 0;
     this.#stderrChunks.length = 0;
     this.#stderrBytes = 0;
-    const deadline = new LifecycleDeadline(
+    const deadline = createLifecycleDeadline(
       LIFECYCLE_DEFAULTS.nativeOpenMs,
-      LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+      LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+      this.#clock
     );
     let capture: PiRuntimeCapture | undefined;
     try {
@@ -676,7 +718,8 @@ export class PiResidentBinding implements WorkerResidentSession {
       await piDeadline(
         capture.start(),
         deadline.workRemainingMs(),
-        'Pi structural capture preparation timed out.'
+        'Pi structural capture preparation timed out.',
+        this.#clock
       );
       input.signal?.throwIfAborted();
       const active = this.#beginTurn(
@@ -863,13 +906,14 @@ export class PiResidentBinding implements WorkerResidentSession {
    *
    * @returns True only when no host process remains.
    */
-  async #confirmStopped(deadline = stopDeadline()): Promise<boolean> {
+  async #confirmStopped(deadline = stopDeadline(this.#clock)): Promise<boolean> {
     if (this.#exitSeen) return true;
     if (this.#stopPromise) {
       return piDeadline(
         this.#stopPromise,
         deadline.remainingMs(),
-        'Pi joined native cleanup was not proved.'
+        'Pi joined native cleanup was not proved.',
+        this.#clock
       ).catch(() => false);
     }
     if (deadline.remainingMs() <= 0) {
@@ -900,7 +944,8 @@ export class PiResidentBinding implements WorkerResidentSession {
     await piDeadline(
       this.exited,
       deadline.remainingMs(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs),
-      'Pi native cleanup was not proved.'
+      'Pi native cleanup was not proved.',
+      this.#clock
     ).catch(() => undefined);
     return this.#exitSeen;
   }
@@ -1011,7 +1056,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   }
 
   /** Stop before publishing a failed Turn when its settlement evidence is lost. */
-  async #stopActive(reason: string, deadline = stopDeadline()): Promise<void> {
+  async #stopActive(reason: string, deadline = stopDeadline(this.#clock)): Promise<void> {
     if (this.#turn) this.#turn.violated = true;
     this.#fenced = true;
     this.#lost = true;
@@ -1023,7 +1068,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   async #finishClose(): Promise<void> {
     this.#closing = true;
     this.#persistencePreservingClose = false;
-    const deadline = stopDeadline();
+    const deadline = stopDeadline(this.#clock);
     try {
       if (this.#lost || this.#exitSeen) throw new PiAdapterError('Pi host close was not proved.');
       const response = await this.#request(
@@ -1037,13 +1082,15 @@ export class PiResidentBinding implements WorkerResidentSession {
       await piDeadline(
         this.exited,
         deadline.remainingMs(this.#closeExitTimeoutMs),
-        'Pi host close exit timed out.'
+        'Pi host close exit timed out.',
+        this.#clock
       );
       this.#pipesDrainEvaluated = true;
       await piDeadline(
         this.#drained,
         deadline.remainingMs(this.#closeExitTimeoutMs),
-        'Pi host close was not proved.'
+        'Pi host close was not proved.',
+        this.#clock
       );
       if (this.#exitCode !== 0 || this.#pipeFailure || this.#closeEvidenceLost)
         throw new PiAdapterError('Pi host close was not proved.');
@@ -1073,7 +1120,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   async #steer(
     active: ActiveTurn,
     instruction: WorkerResidentSteerInput,
-    deadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.nativeRequestMs)
+    deadline = createLifecycleDeadline(LIFECYCLE_DEFAULTS.nativeRequestMs, 0, this.#clock)
   ): Promise<WorkerResidentSteerResult> {
     if (
       this.#turn !== active ||
@@ -1131,12 +1178,13 @@ export class PiResidentBinding implements WorkerResidentSession {
     return { disposition: 'unknown', reasonCode: 'outcome_unknown' };
   }
 
-  #interrupt(active: ActiveTurn, deadline = stopDeadline()): Promise<void> {
+  #interrupt(active: ActiveTurn, deadline = stopDeadline(this.#clock)): Promise<void> {
     if (active.interruptPromise)
       return piDeadline(
         active.interruptPromise,
         deadline.remainingMs(),
-        'Pi joined native cleanup was not proved.'
+        'Pi joined native cleanup was not proved.',
+        this.#clock
       );
     const interrupt = this.#interruptOnce(active, deadline);
     active.interruptPromise = interrupt;
@@ -1179,7 +1227,8 @@ export class PiResidentBinding implements WorkerResidentSession {
       await piDeadline(
         active.settled,
         deadline.workRemainingMs(this.#requestTimeoutMs),
-        'Pi interrupt settlement timed out.'
+        'Pi interrupt settlement timed out.',
+        this.#clock
       );
     } catch (error) {
       if (
@@ -1193,7 +1242,8 @@ export class PiResidentBinding implements WorkerResidentSession {
         await piDeadline(
           active.settled,
           deadline.remainingMs(),
-          'Pi native cleanup was not proved.'
+          'Pi native cleanup was not proved.',
+          this.#clock
         );
         return;
       }
@@ -1321,7 +1371,7 @@ export class PiResidentBinding implements WorkerResidentSession {
       const pending = this.#pending.get(frame.response.id);
       if (!pending) return;
       this.#pending.delete(frame.response.id);
-      clearTimeout(pending.timer);
+      pending.cancelTimer();
       pending.reply(frame.response);
       return;
     }
@@ -1405,21 +1455,22 @@ export class PiResidentBinding implements WorkerResidentSession {
       }
       await active.capture.finalize(projected.status, originalAssistantText);
     };
-    const captureStarted = performance.now();
+    const captureStarted = this.#clock.now();
     await piDeadline(
       Promise.race([
         finishCapture().catch(() => this.#abandonCapture(active)),
         active.collectionCancelled,
       ]),
       CAPTURE_DRAIN_MS,
-      'Pi runtime capture drain timed out.'
+      'Pi runtime capture drain timed out.',
+      this.#clock
     ).catch(() => {
       active.capture.stopDelivery();
       this.#abandonCapture(active);
     });
     this.#recordLifecycleFact?.({
       label: 'capture_drain',
-      durationMs: performance.now() - captureStarted,
+      durationMs: this.#clock.now() - captureStarted,
       reason: active.collectionIncomplete ? 'unknown' : 'completed',
     });
     if (active.done || this.#turn !== active || active.violated) return;
@@ -1473,7 +1524,7 @@ export class PiResidentBinding implements WorkerResidentSession {
    *
    * @param error Failure observed while the process was being started.
    */
-  async #releaseOrSurface(error: unknown, deadline = stopDeadline()): Promise<void> {
+  async #releaseOrSurface(error: unknown, deadline = stopDeadline(this.#clock)): Promise<void> {
     if (await this.#confirmStopped(deadline)) throw error;
     this.#exitUnproved = true;
     this.#fenced = true;
@@ -1484,7 +1535,7 @@ export class PiResidentBinding implements WorkerResidentSession {
     const pending = [...this.#pending.values()];
     this.#pending.clear();
     for (const entry of pending) {
-      clearTimeout(entry.timer);
+      entry.cancelTimer();
       entry.fail(error);
     }
   }
@@ -1504,11 +1555,26 @@ export class PiResidentBinding implements WorkerResidentSession {
       return Promise.reject(new PiAdapterError('Pi host request exceeds its bound.'));
     }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(new PiAdapterError('Pi host request timed out.'));
-      }, timeoutMs);
+      let cancelTimer: () => void;
+      if (this.#clock === SYSTEM_WORKER_CLOCK) {
+        const timer = setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new PiAdapterError('Pi host request timed out.'));
+        }, timeoutMs);
+        cancelTimer = () => clearTimeout(timer);
+      } else {
+        const timerAbort = new AbortController();
+        cancelTimer = () => timerAbort.abort();
+        void this.#clock.sleep(timeoutMs, timerAbort.signal).then(
+          () => {
+            if (timerAbort.signal.aborted || !this.#pending.delete(id)) return;
+            reject(new PiAdapterError('Pi host request timed out.'));
+          },
+          () => undefined
+        );
+      }
       this.#pending.set(id, {
+        cancelTimer,
         fail: reject,
         reply: (response) => {
           // Mark the native acknowledgement while parsing, before another frame in this chunk.
@@ -1517,13 +1583,12 @@ export class PiResidentBinding implements WorkerResidentSession {
           this.#unansweredWrite = false;
           resolve(response);
         },
-        timer,
       });
       this.#unansweredWrite = true;
       this.#channel.write(line, (error) => {
         if (!error) return;
         const entry = this.#pending.get(id);
-        if (entry) clearTimeout(entry.timer);
+        if (entry) entry.cancelTimer();
         this.#pending.delete(id);
         this.#markLost();
         reject(new PiAdapterError('Pi host channel is lost.'));
@@ -1979,24 +2044,43 @@ function boundObservations(values: readonly string[], secrets: readonly string[]
 }
 
 /** Creates only a top-level default; nested callers propagate the deadline they already hold. */
-function stopDeadline(): LifecycleDeadline {
-  return new LifecycleDeadline(
+function stopDeadline(clock: WorkerClock = SYSTEM_WORKER_CLOCK): LifecycleDeadline {
+  return createLifecycleDeadline(
     LIFECYCLE_DEFAULTS.nativeStopMs,
-    LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+    LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+    clock
   );
 }
 
 /** Bounds an observation or exchange without canceling or claiming rollback of its in-flight effect. */
-function piDeadline<T>(work: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+function piDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  clock: WorkerClock = SYSTEM_WORKER_CLOCK
+): Promise<T> {
   if (timeoutMs <= 0) {
     void work.catch(() => undefined);
     return Promise.reject(new PiAdapterError(message));
   }
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    work,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new PiAdapterError(message)), timeoutMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
+  if (clock === SYSTEM_WORKER_CLOCK) {
+    let timer: ReturnType<typeof setTimeout>;
+    return Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new PiAdapterError(message)), timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+  const timerAbort = new AbortController();
+  const timeout = new Promise<never>((_, reject) => {
+    void clock.sleep(timeoutMs, timerAbort.signal).then(
+      () => {
+        if (!timerAbort.signal.aborted) reject(new PiAdapterError(message));
+      },
+      () => undefined
+    );
+  });
+  timeout.catch(() => undefined);
+  return Promise.race([work, timeout]).finally(() => timerAbort.abort());
 }
