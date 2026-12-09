@@ -1,33 +1,62 @@
 /** Isolated scripted-peer fault probe for the OpenCode resident adapter. */
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { removePrivateTree } from '@openkit/storage';
 import type { WorkerResidentSession, WorkerResidentTurnInput } from '../adapter-registry.js';
 import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID } from '../adapters/opencode.js';
 import { LifecycleDeadline } from '../lifecycle-deadline.js';
+import { cleanupOwnedDirectory, createOwnedDirectory } from '../process-supervisor.js';
 import { probeDeadline } from './fault-probe-runner.js';
 
 const scenario = process.argv[1] ?? '';
-const root = mkdtempSync(join(tmpdir(), 'opencode-fault-'));
+const unproved = scenario === 'unproved-stop' || scenario === 'unproved-stop-on-fault';
+const ownedRoot = await createOwnedDirectory({ prefix: 'opencode-fault-' });
+const root = ownedRoot.path;
 for (const name of ['state', 'control', 'work', 'home']) mkdirSync(join(root, name));
+const survivorFileName = 'setsid-survivor.json';
+const survivorFile = join(root, survivorFileName);
 
 const peerPath = join(root, 'peer.mjs');
 writeFileSync(
   peerPath,
   `
-import { mkdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const mode = process.env.OPENCODE_FAULT_SCENARIO ?? '';
 const dbPath = process.env.OPENCODE_DB ?? '';
+const survivorPath = process.env.OPENCODE_SURVIVOR_FILE ?? '';
 const sessionId = 'sess-1';
 let prompted = false;
 let selectedModel = 'probe-model';
 let faultFired = false;
+
+if (mode === 'unproved-stop' || mode === 'unproved-stop-on-fault') {
+  const holderScript = [
+    "const fs = require('node:fs');",
+    "const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');",
+    "const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\\\s+/);",
+    "fs.writeFileSync(" + JSON.stringify(survivorPath) + ", JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));",
+    "setInterval(() => {}, 1000);",
+  ].join(' ');
+  const intermediateScript = [
+    "const { spawn } = require('node:child_process');",
+    "const escapee = spawn(process.execPath, ['-e', " + JSON.stringify(holderScript) + "], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
+    "escapee.unref();",
+    "process.exit(0);",
+  ].join(' ');
+  // Double-fork + setsid() escapee reparents outside the session while keeping inherited stdout/stderr write FDs open.
+  const launcher = spawn(process.execPath, ['-e', intermediateScript], {
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  launcher.unref();
+}
 
 const server = createServer((req, res) => {
   const chunks = [];
@@ -139,11 +168,18 @@ const server = createServer((req, res) => {
   });
 });
 
-server.listen(0, '127.0.0.1', () => {
-  const address = server.address();
-  const port = typeof address === 'object' && address ? address.port : 0;
-  process.stdout.write(\`server listening on http://127.0.0.1:\${port}\\n\`);
-});
+const startListening = () => {
+  if ((mode === 'unproved-stop' || mode === 'unproved-stop-on-fault') && !existsSync(survivorPath)) {
+    setTimeout(startListening, 10);
+    return;
+  }
+  server.listen(0, '127.0.0.1', () => {
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    process.stdout.write(\`server listening on http://127.0.0.1:\${port}\\n\`);
+  });
+};
+startListening();
 
 process.stdin.resume();
 process.stdin.on('end', () => {
@@ -209,30 +245,67 @@ function createScriptedHttpClientModule() {
   >;
 }
 
+function killVerifiedSurvivor(filePath: string): Promise<boolean> {
+  if (!existsSync(filePath)) return Promise.resolve(true);
+  const { pid, startTimeTicks } = JSON.parse(readFileSync(filePath, 'utf8')) as {
+    pid: number;
+    startTimeTicks: string;
+  };
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 2)
+      .trim()
+      .split(/\s+/u);
+    if (fields[19] === startTimeTicks) {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code === 'ENOENT' ||
+      (error as NodeJS.ErrnoException).code === 'ESRCH'
+    ) {
+      return Promise.resolve(true);
+    }
+  }
+  return (async () => {
+    for (let i = 0; i < 80; i++) {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = stat
+          .slice(stat.lastIndexOf(')') + 2)
+          .trim()
+          .split(/\s+/u);
+        if (fields[19] !== startTimeTicks || fields[0] === 'Z') return true;
+      } catch {
+        return true;
+      }
+      await delay(25);
+    }
+    return false;
+  })();
+}
+
 let session: WorkerResidentSession | undefined;
-let child: ChildProcess | undefined;
-let realKill: ChildProcess['kill'] | undefined;
+let postCleanupPath = root;
+let probeCleanupDone = false;
 
 try {
-  const adapter = createOpenCodeAdapter({
+  const wrapperBinaryPath = join(root, 'fake-opencode-bin');
+  writeFileSync(
+    wrapperBinaryPath,
+    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(peerPath)}\n`,
+    { mode: 0o700 }
+  );
+  const activeAdapter = createOpenCodeAdapter({
     loadClient: async () => createScriptedHttpClientModule(),
-    resolveBinary: () => process.execPath,
+    resolveBinary: () => wrapperBinaryPath,
     stopTimeoutMs: 120,
     interruptTimeoutMs: 250,
     rpcTimeoutMs: 250,
-    spawnServer: (_binary, _args, options) => {
-      const spawned = spawn(process.execPath, [peerPath], {
-        cwd: options.cwd,
-        env: { ...options.env, OPENCODE_FAULT_SCENARIO: scenario },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      child = spawned;
-      realKill = spawned.kill.bind(spawned);
-      return spawned;
-    },
   });
 
-  session = await adapter.openSession({
+  session = await activeAdapter.openSession({
     agentSessionId: 'as_00000000-0000-7470-a067-62abbd7e1d59',
     controlRoot: join(root, 'control'),
     stateRoot: join(root, 'state'),
@@ -240,6 +313,8 @@ try {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: join(root, 'home'),
       TMPDIR: tmpdir(),
+      OPENCODE_FAULT_SCENARIO: scenario,
+      OPENCODE_SURVIVOR_FILE: survivorFile,
     },
     resumeReference: null,
     loopback: {
@@ -274,11 +349,8 @@ try {
     },
   };
 
-  assert.ok(child && realKill, 'scripted OpenCode peer must be spawned');
-  const unproved = scenario === 'unproved-stop' || scenario === 'unproved-stop-on-fault';
   if (unproved) {
-    child.kill = (() => true) as ChildProcess['kill'];
-    if (child.stdin) child.stdin.end = (() => child!.stdin!) as never;
+    assert.equal(existsSync(survivorFile), true, 'setsid pipe-holder survivor must be recorded');
   }
 
   const active = await session.startTurn(input);
@@ -315,9 +387,12 @@ try {
 
   if (unproved) {
     assert.equal(outcome, 'rejected', 'unproved stop must reject Turn settlement');
-    assert.notEqual(session.childState(), 'absent', 'unproved stop must not report absent');
+    assert.equal(session.childState(), 'unknown', 'unproved stop must report childState unknown');
     assert.equal((await session.nativeHandle()).state, 'unknown');
-    await assert.rejects(session.close(), 'close must reject while process exit is unproved');
+    await assert.rejects(
+      session.close(),
+      'close must reject while inherited pipes remain undrained after stop'
+    );
     const fencedStart = await session.startTurn(input).then(
       (turn) => ({ kind: 'turn' as const, turn }),
       () => ({ kind: 'rejected' as const })
@@ -325,6 +400,27 @@ try {
     if (fencedStart.kind === 'turn') {
       await assert.rejects(fencedStart.turn.settled, 'fenced Turn settlement must reject');
     }
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: false });
+    probeCleanupDone = true;
+    postCleanupPath = dirResult.path;
+    assert.equal(dirResult.cleaned, false, 'unproved stop must never delete owned directory');
+    assert.ok(
+      dirResult.status === 'quarantined' || dirResult.status === 'retained_unproved',
+      `expected quarantined or retained_unproved, got ${dirResult.status}`
+    );
+    if ((process.env.TMPDIR ?? '').includes('openkit-vitest-')) {
+      assert.equal(
+        dirResult.status,
+        'quarantined',
+        'unproved directory inside openkit-vitest-* must quarantine outside Vitest TMPDIR'
+      );
+      assert.equal(
+        dirResult.path.includes('openkit-vitest-'),
+        false,
+        'quarantined path must sit outside openkit-vitest-*'
+      );
+    }
+    assert.equal(existsSync(dirResult.path), true, 'unproved directory must survive on disk');
   } else {
     assert.equal(outcome, 'fulfilled', 'proved fault stop must settle failed result');
     assert.equal(typeof settled === 'object' && settled?.status, 'failed');
@@ -336,11 +432,16 @@ try {
 
   console.log('PROBE-PASS scripted-peer opencode', scenario);
 } finally {
-  if (child && realKill && child.exitCode === null && child.signalCode === null) {
-    const exited = new Promise<void>((resolve) => child?.once('exit', () => resolve()));
-    realKill('SIGKILL');
-    await probeDeadline(exited, 2_000, undefined);
-  }
   await session?.close().catch(() => undefined);
-  rmSync(root, { recursive: true, force: true });
+  const stopProved = !unproved && session?.childState() === 'absent';
+  if (!probeCleanupDone) {
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved });
+    postCleanupPath = dirResult.path;
+  }
+  if (unproved) {
+    const reaped = await killVerifiedSurvivor(join(postCleanupPath, survivorFileName));
+    if (reaped && existsSync(postCleanupPath)) {
+      await removePrivateTree(postCleanupPath);
+    }
+  }
 }

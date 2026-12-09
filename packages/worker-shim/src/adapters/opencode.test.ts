@@ -62,7 +62,6 @@ import {
   OPENCODE_PROVIDER_ID,
   opencodeAdapter,
   resolveOpenCodeBinary,
-  surfaceUnprovedOpenCodeTurn,
 } from './opencode.js';
 import { OPENCODE_PLUGIN_SOURCE } from './opencode-plugin.js';
 
@@ -2591,17 +2590,6 @@ describe('OpenCode resident adapter', () => {
     await expect(missingClient.openSession(input)).rejects.toThrow(
       /@opencode\/client@2\.3\.0[\s\S]*worker-runtimes/
     );
-  });
-
-  it('rejects an unproved stop within its bound so the Harness can fence it', async () => {
-    const surfaced = surfaceUnprovedOpenCodeTurn(new Error('still live'), async () => false);
-    await expect(surfaced.settled).rejects.toThrow('still live');
-    await expect(surfaced.interrupt()).rejects.toThrow(/stop was not proved/);
-  });
-
-  it('resolves interrupt after an unproved stop is confirmed', async () => {
-    const surfaced = surfaceUnprovedOpenCodeTurn(new Error('stopped later'), async () => true);
-    await expect(surfaced.interrupt()).resolves.toBeUndefined();
   });
 
   it('caps listen by a caller-held open deadline including earlier preparation', async () => {

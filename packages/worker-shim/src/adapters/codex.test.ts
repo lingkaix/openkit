@@ -47,14 +47,11 @@ import { runResidentTurn } from '../turn.js';
 import {
   CODEX_PRODUCTION_BINARY,
   CODEX_RESULT_MAX_BYTES,
-  type CodexStoppableChild,
   codexChildEnvironment,
   codexLaunchArguments,
-  confirmCodexChildStopped,
   createCodexResidentAdapter,
   normalizeCodexAssistant,
   openCodexResidentSession,
-  surfaceUnprovedCodexTurn,
 } from './codex.js';
 import { CodexAppServer, codexPermissionResponse, redactDiagnostic } from './codex-app-server.js';
 import { codexInferenceRuntimeHintMapping } from './codex-inference-runtime-hint.js';
@@ -3139,41 +3136,6 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     const result = await (await session.startTurn(turnInput(roots, []))).settled;
     expect(result).toMatchObject({ status: 'completed', assistantText: 'ok' });
     expect(session.childState()).toBe('running');
-  });
-
-  it('bounds an unproved interrupt while retaining rejected settlement', async () => {
-    const surfaced = surfaceUnprovedCodexTurn(new Error('still live'), async () => false);
-    await expect(surfaced.settled).rejects.toThrow('still live');
-    const winner = await Promise.race([
-      surfaced.interrupt().then(
-        () => 'resolved',
-        () => 'rejected'
-      ),
-      new Promise((resolve) => setTimeout(() => resolve('pending'), 30)),
-    ]);
-    expect(winner).toBe('rejected');
-  });
-
-  it('resolves interrupt after an unproved stop is confirmed', async () => {
-    const surfaced = surfaceUnprovedCodexTurn(new Error('stopped later'), async () => true);
-    await expect(surfaced.interrupt()).resolves.toBeUndefined();
-  });
-
-  it('confirms a stopped child and reports a child that never exits', async () => {
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-      stdio: 'ignore',
-    });
-    const pid = child.pid ?? 0;
-    expect(pid).toBeGreaterThan(0);
-    await expect(confirmCodexChildStopped(child)).resolves.toBe(true);
-    expect(processIsGone(pid)).toBe(true);
-    const silent = new EventEmitter() as CodexStoppableChild;
-    silent.exitCode = null;
-    silent.signalCode = null;
-    silent.kill = () => true;
-    // A peer that never emits exit must exhaust the unproved-stop window.
-    await expect(confirmCodexChildStopped(silent, 20)).resolves.toBe(false);
-    expect(silent.listenerCount('exit')).toBe(0);
   });
 
   it('returns an unknown session when a failed open cannot prove the process exited', async () => {

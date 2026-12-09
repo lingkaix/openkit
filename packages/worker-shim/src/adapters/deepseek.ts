@@ -1,4 +1,3 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
@@ -50,6 +49,11 @@ import type {
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
+import {
+  type SupervisedProcess,
+  startSupervisedProcess,
+  surfaceUnprovedTurn,
+} from '../process-supervisor.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import {
   NativeRuntimeCapture,
@@ -289,14 +293,13 @@ type DeepSeekCloseProof =
 class DeepSeekSession implements WorkerResidentSession {
   readonly exited: Promise<void>;
   private connection: ClientConnection | null = null;
-  private child: ChildProcessWithoutNullStreams | null = null;
+  private host: SupervisedProcess | null = null;
   private closing = false;
   private readonly startupAbort = new AbortController();
   /** Confirmed admission cleanup ends this binding; recovery belongs to a successor. */
   private ended = false;
   private generation = 0;
   private readonly input: WorkerResidentOpenInput;
-  private processExit: Promise<void> = Promise.resolve();
   private record: BindingRecord | null = null;
   private resolveExited: (() => void) | null = null;
   /** Last model proved by native configuration, used only to avoid a resetting reselect. */
@@ -305,7 +308,7 @@ class DeepSeekSession implements WorkerResidentSession {
   private stderr = Buffer.alloc(0);
   /** Fixed warning on the existing diagnostic envelope; authored profile content stays private. */
   private nativeConfigurationConflict = false;
-  private suppressExit = false;
+  private activeStops = 0;
   private turn: ActiveTurn | null = null;
   /** Shared observer for native facts unavailable to the Harness. */
   private recordLifecycleFact: WorkerResidentTurnInput['recordLifecycleFact'];
@@ -338,7 +341,6 @@ class DeepSeekSession implements WorkerResidentSession {
   private stdoutDecoder = new StringDecoder('utf8');
   /** True once this binding's MCP set has been mounted. Later sets are refused. */
   private supplyMounted = false;
-  private stopPromise: Promise<boolean> | null = null;
   /** One preparation allowance, cleared before resident idle. */
   private preparationDeadline: LifecycleDeadline | null = null;
   private terminalEvidence: boolean | undefined;
@@ -361,11 +363,14 @@ class DeepSeekSession implements WorkerResidentSession {
 
   /** Liveness of the dedicated `dsh` process. */
   childState(): 'absent' | 'running' | 'stopping' | 'unknown' {
-    const child = this.child;
-    if (this.closing) return child && child.exitCode === null ? 'stopping' : 'absent';
-    if (!child) return 'absent';
-    if (child.exitCode !== null || child.signalCode !== null) return 'absent';
-    return typeof child.pid === 'number' ? 'running' : 'unknown';
+    const host = this.host;
+    if (this.closing) {
+      if (!host || host.state() === 'absent') return 'absent';
+      return host.state() === 'unknown' ? 'unknown' : 'stopping';
+    }
+    if (!host || host.state() === 'absent') return 'absent';
+    if (this.processExited !== true && host.pid > 0) return 'running';
+    return 'unknown';
   }
 
   /** Reports only independently observed or attempted native proofs. */
@@ -430,7 +435,7 @@ class DeepSeekSession implements WorkerResidentSession {
     await new Promise<void>((resolve) => setImmediate(resolve));
     this.drainBoundary = true;
     const active = this.turn;
-    const stopped = this.generation === 0 ? true : await this.stopProcess(deadline);
+    const stopped = this.generation === 0 ? true : await this.haltHost(deadline);
     // An unproved writer stop already defeats close; do not delay its fence on pipe EOF.
     if (this.generation > 0 && stopped) {
       await withTimeout(
@@ -465,16 +470,18 @@ class DeepSeekSession implements WorkerResidentSession {
 
   /** Requires one positive native cleanup proof; absence of a published id is not no launch. */
   private async drainSession(deadline: LifecycleDeadline): Promise<void> {
+    const hostRunning = () =>
+      Boolean(this.host && this.processExited !== true && this.host.state() !== 'absent');
     if (this.closeProof?.kind === 'never-launched' && this.generation === 0) return;
     if (this.unknownIdentity) throw new Error('DeepSeek close did not drain.');
     if (
       (this.closeProof?.kind === 'native-drained' ||
         this.closeProof?.kind === 'native-resume-refused') &&
       this.closeProof.generation === this.generation &&
-      !this.processIsLive()
+      !hostRunning()
     )
       return;
-    if (!this.sessionId || !this.connection || !this.processIsLive()) {
+    if (!this.sessionId || !this.connection || !hostRunning()) {
       throw new Error('DeepSeek close did not drain.');
     }
     if (this.turn) {
@@ -486,11 +493,11 @@ class DeepSeekSession implements WorkerResidentSession {
         this.closeProof?.kind === 'native-drained' &&
         this.closeProof.generation === this.generation &&
         !this.unknownIdentity &&
-        !this.processIsLive()
+        !hostRunning()
       )
         return;
     }
-    if (this.unknownIdentity || !this.processIsLive()) {
+    if (this.unknownIdentity || !hostRunning()) {
       throw new Error('DeepSeek close did not drain.');
     }
     await this.rpc(() => this.closeNativeSession(this.sessionId!), deadline);
@@ -503,7 +510,9 @@ class DeepSeekSession implements WorkerResidentSession {
   async nativeHandle(): Promise<WorkerNativeHandle> {
     if (this.unknownIdentity) return { state: 'unknown' };
     if (!this.ready || !this.record) return { state: 'pending' };
-    if (!this.processIsLive()) return { state: 'unknown' };
+    if (!this.host || this.processExited === true || this.host.state() !== 'running') {
+      return { state: 'unknown' };
+    }
     return { state: 'ready', reference: new TextEncoder().encode(this.record.sessionId) };
   }
 
@@ -538,7 +547,7 @@ class DeepSeekSession implements WorkerResidentSession {
       this.unknownIdentity = true;
       this.sessionId = null;
       this.ready = false;
-      const stopped = await this.stopProcess(deadline);
+      const stopped = await this.haltHost(deadline);
       if (!stopped) this.exitUnproved = true;
     } finally {
       this.preparationDeadline = null;
@@ -570,7 +579,9 @@ class DeepSeekSession implements WorkerResidentSession {
         );
       // A running resume proof host needs a slot only when its static supply requires replacement.
       const cold =
-        !this.processIsLive() ||
+        !this.host ||
+        this.processExited === true ||
+        this.host.state() === 'absent' ||
         (!this.exitUnproved &&
           !this.unknownIdentity &&
           !this.supplyMounted &&
@@ -595,13 +606,21 @@ class DeepSeekSession implements WorkerResidentSession {
     deadline: LifecycleDeadline
   ): Promise<WorkerResidentTurn> {
     this.preparationDeadline = deadline;
-    if ((this.exitUnproved || this.unknownIdentity) && this.processIsLive()) {
-      return this.surfaceLiveProcess(
+    if (
+      (this.exitUnproved || this.unknownIdentity) &&
+      this.host &&
+      this.processExited !== true &&
+      this.host.state() !== 'absent'
+    ) {
+      this.exitUnproved = true;
+      return surfaceUnprovedTurn(
         new Error(
           this.unknownIdentity
             ? 'DeepSeek resume did not prove the native session.'
             : 'DeepSeek runtime is unavailable.'
-        )
+        ),
+        (laterDeadline) => this.haltHost(laterDeadline),
+        'DeepSeek native stop remains unproved.'
       );
     }
     if (this.exitUnproved || this.unknownIdentity)
@@ -744,7 +763,7 @@ class DeepSeekSession implements WorkerResidentSession {
   ): Promise<WorkerResidentTurn> {
     const active = this.turn;
     active?.abandonCapture();
-    const stopped = await this.stopProcess(deadline);
+    const stopped = await this.haltHost(deadline);
     if (active) {
       if (stopped) active.fail('missing_terminal_outcome');
       else active.failUnproved(error);
@@ -753,20 +772,12 @@ class DeepSeekSession implements WorkerResidentSession {
       this.ended = true;
       throw error;
     }
-    return this.surfaceLiveProcess(error);
-  }
-
-  /** Returns the unproved-stop Turn and remembers that `close` must not report success. */
-  private surfaceLiveProcess(error: unknown): WorkerResidentTurn {
     this.exitUnproved = true;
-    return surfaceUnprovedDeepSeekTurn(error, (deadline) => this.stopProcess(deadline));
-  }
-
-  /** Whether the dedicated process has not exited. */
-  private processIsLive(): boolean {
-    const child = this.child;
-    if (!child) return false;
-    return child.exitCode === null && child.signalCode === null;
+    return surfaceUnprovedTurn(
+      error,
+      (laterDeadline) => this.haltHost(laterDeadline),
+      'DeepSeek native stop remains unproved.'
+    );
   }
 
   /** Creates the native conversation and publishes ready only after the sidecar is durable. */
@@ -831,7 +842,7 @@ class DeepSeekSession implements WorkerResidentSession {
     const record = this.record;
     if (!record || !this.sessionId || this.supplyMounted)
       throw new Error('DeepSeek binding is unavailable.');
-    if (!(await this.stopProcess())) throw new Error('DeepSeek runtime is unavailable.');
+    if (!(await this.haltHost())) throw new Error('DeepSeek runtime is unavailable.');
     const next = {
       ...record,
       model: patch.model,
@@ -914,7 +925,7 @@ class DeepSeekSession implements WorkerResidentSession {
     }
     const nativeDrained = this.closeProof?.kind === 'native-drained' && !this.unknownIdentity;
     if (!nativeDrained) this.unknownIdentity = true;
-    const stopped = await this.stopProcess(deadline);
+    const stopped = await this.haltHost(deadline);
     const drained = nativeDrained && !this.unknownIdentity && this.updatesAfterClose === 0;
     if (!drained) this.unknownIdentity = true;
     if (turn.promptFailed)
@@ -1213,7 +1224,7 @@ class DeepSeekSession implements WorkerResidentSession {
         'DeepSeek prompt did not settle.'
       );
     } catch {
-      if (!(await this.stopProcess(deadline))) {
+      if (!(await this.haltHost(deadline))) {
         this.exitUnproved = true;
         turn.failUnproved(new Error('DeepSeek interruption cleanup unproved.'));
         throw new Error('DeepSeek interruption cleanup unproved.');
@@ -1347,7 +1358,7 @@ class DeepSeekSession implements WorkerResidentSession {
   /** Spawns `dsh` from the pinned package and completes ACP initialize. */
   private async spawnHost(record: BindingRecord): Promise<void> {
     if (this.closing) throw new Error('DeepSeek binding is closing.');
-    if (this.child && this.child.exitCode === null) return;
+    if (this.host && this.processExited !== true && this.host.state() !== 'absent') return;
     this.selectedNativeModel = null;
     const patch = join(this.input.controlRoot, PATCH_NAME);
     await mkdir(this.input.controlRoot, { mode: 0o700, recursive: true });
@@ -1375,34 +1386,57 @@ class DeepSeekSession implements WorkerResidentSession {
     this.pipesDrainEvaluated = false;
     this.closeEvidence = undefined;
     const generation = ++this.generation;
-    const child = spawn(process.execPath, deepseekLaunchArgs(executable, patch), {
+    let hostRef: SupervisedProcess | null = null;
+    const host = await startSupervisedProcess({
+      command: process.execPath,
+      args: deepseekLaunchArgs(executable, patch),
       cwd: record.cwd || this.input.controlRoot,
       env: deepseekHostEnvironment(this.input),
-      stdio: ['pipe', 'pipe', 'pipe'],
+      onExit: ({ code, signal }) => {
+        if (generation === this.generation) {
+          this.processExited = true;
+          this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+        }
+        if (this.host && this.host === hostRef && this.host.state() === 'absent') {
+          this.host = null;
+        }
+        if (generation === this.generation && this.activeStops === 0) {
+          const active = this.turn;
+          if (active) {
+            active.hostEnded = true;
+            active.fail('host_ended');
+          }
+          this.resolveExited?.();
+          this.resolveExited = null;
+        }
+      },
     });
-    this.child = child;
+    hostRef = host;
+    this.host = host;
+    const stdin = host.stdin!;
     this.pipesEnd = Promise.all(
-      [child.stdout, child.stderr].map(
+      [host.stdout, host.stderr].map(
         (stream) => new Promise<void>((resolve) => stream.once('end', resolve))
       )
     ).then(() => undefined);
-    child.stderr.on('end', () => {
+    host.stderr.on('end', () => {
       if (generation === this.generation) {
         this.turn?.native?.end(`${this.turn.sourceRef}:stderr`);
         this.stderrEnded = true;
       }
     });
-    for (const stream of [child.stdout, child.stderr])
+    for (const stream of [host.stdout, host.stderr])
       stream.on('error', () => {
         if (generation === this.generation) this.pipeFailure = true;
       });
     this.stderr = Buffer.alloc(0);
-    if (typeof child.pid === 'number') {
+    const child = host;
+    if (child.pid > 0) {
       writeFileSync(join(this.input.controlRoot, 'deepseek-host.pid'), `${child.pid}\n`, {
         mode: 0o600,
       });
     }
-    child.stderr.on('data', (chunk: Buffer) => {
+    host.stderr.on('data', (chunk: Buffer) => {
       if (generation !== this.generation) return;
       const turn = this.turn;
       if (turn?.native)
@@ -1416,36 +1450,6 @@ class DeepSeekSession implements WorkerResidentSession {
           .catch(() => undefined);
       if (this.stderr.length >= STDERR_CAPTURE_BYTES) return;
       this.stderr = Buffer.concat([this.stderr, chunk]).subarray(0, STDERR_CAPTURE_BYTES);
-    });
-    this.processExit = new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (this.child === child) this.child = null;
-        if (generation === this.generation && !this.suppressExit) {
-          const active = this.turn;
-          if (active) {
-            active.hostEnded = true;
-            active.fail('host_ended');
-          }
-          this.resolveExited?.();
-          this.resolveExited = null;
-        }
-        resolve();
-      };
-      // `exit` is the only proof the process is gone. `error` with a pid can be a failed
-      // signal or a broken pipe while the process is still running.
-      child.once('exit', (code, signal) => {
-        if (generation === this.generation) {
-          this.processExited = true;
-          this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
-        }
-        finish();
-      });
-      child.once('error', () => {
-        if (typeof child.pid !== 'number') finish();
-      });
     });
     const outbound = new PassThrough();
     this.outbound = outbound;
@@ -1461,42 +1465,37 @@ class DeepSeekSession implements WorkerResidentSession {
     const retire = () => {
       if (retired) return;
       retired = true;
-      requests.unpipe(child.stdin);
+      requests.unpipe(stdin);
       requests.destroy();
       outbound.end();
     };
     this.retireTransport = retire;
     // Real pipes and the SDK's intermediate streams share this host's failure boundary.
-    // Intentional stop/replacement retires transport with suppressExit already armed.
+    // Intentional stop/replacement retires transport with activeStops > 0 already armed.
     const lostChannel = () => {
-      if (
-        generation !== this.generation ||
-        this.suppressExit ||
-        child.exitCode !== null ||
-        child.signalCode !== null
-      ) {
+      if (generation !== this.generation || this.activeStops > 0 || this.processExited === true) {
         retire();
         return;
       }
       this.poisonNativeEvidence(this.turn);
       retire();
     };
-    for (const stream of [child.stdin, child.stdout, requests, outbound]) {
+    for (const stream of [stdin, host.stdout, requests, outbound]) {
       stream.on('error', lostChannel);
       stream.on('close', () => {
         if (!retired) lostChannel();
       });
     }
-    requests.pipe(child.stdin);
+    requests.pipe(stdin);
     this.stdoutBuffer = '';
     this.stdoutDecoder = new StringDecoder('utf8');
     // Shared framing, correlation, and diagnostics belong only to this host generation.
     // Current-host output still reaches admission while intentional close drains it.
-    child.stdout.on('data', (chunk: Buffer) => {
+    host.stdout.on('data', (chunk: Buffer) => {
       if (generation !== this.generation) return;
       this.consumeStdout(chunk);
     });
-    child.stdout.on('end', () => {
+    host.stdout.on('end', () => {
       if (generation !== this.generation) return;
       this.stdoutEnded = true;
       this.stdoutBuffer += this.stdoutDecoder.end();
@@ -1514,7 +1513,7 @@ class DeepSeekSession implements WorkerResidentSession {
       .onNotification(methods.client.session.update, ({ params }) => this.onUpdate(params))
       .connect(ndJsonStream(Writable.toWeb(requests), Readable.toWeb(outbound)));
     if (this.closing) {
-      await this.stopProcess();
+      await this.haltHost();
       throw new Error('DeepSeek binding is closing.');
     }
     const initialized = await this.rpc(() =>
@@ -1527,82 +1526,50 @@ class DeepSeekSession implements WorkerResidentSession {
       initialized.agentInfo?.name !== 'deepseek-harness-acp' ||
       initialized.protocolVersion !== PROTOCOL_VERSION
     ) {
-      await this.stopProcess();
+      await this.haltHost();
       throw new Error('DeepSeek runtime is unavailable.');
     }
     const resume = initialized.agentCapabilities?.sessionCapabilities?.resume;
     if (record.sessionId && resume === undefined) {
-      await this.stopProcess();
+      await this.haltHost();
       throw new Error('DeepSeek resume did not prove the native session.');
     }
   }
 
   /**
-   * Ends the process without treating the exit as a host failure.
-   * Concurrent callers share one attempt.
-   *
-   * @returns True only when no process remains. A failed signal or a missed exit is false.
+   * Ends the supervised host session via `process-supervisor` without treating the exit as a
+   * host failure. Concurrent callers share one attempt.
    */
-  private stopProcess(
+  private async haltHost(
     deadline = this.preparationDeadline ??
       new LifecycleDeadline(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs)
   ): Promise<boolean> {
-    let pending: Promise<boolean>;
-    if (this.stopPromise) {
-      pending = withTimeout(
-        this.stopPromise,
-        deadline.remainingMs(),
-        'DeepSeek joined stop unproved.'
-      ).catch(() => false);
-    } else {
-      const owner = this.stopProcessOnce(deadline);
-      this.stopPromise = owner;
-      void owner.finally(() => {
-        if (this.stopPromise === owner) this.stopPromise = null;
-      });
-      pending = owner;
+    const host = this.host;
+    if (!host || host.state() === 'absent') {
+      this.processExited ??= true;
+      return true;
     }
-    return pending.then((stopped) => {
-      // A timeout is an attempted proof, not an observation of an exit.
+    if (deadline.remainingMs() <= 0) {
       this.processExited ??= false;
-      return stopped;
-    });
-  }
-
-  /** Escalates once within the caller's remaining cleanup time; never starts another budget. */
-  private async stopProcessOnce(deadline: LifecycleDeadline): Promise<boolean> {
-    const child = this.child;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return true;
-    if (deadline.remainingMs() <= 0) return false;
-    this.suppressExit = true;
+      return false;
+    }
+    this.activeStops += 1;
     this.retireTransport?.();
     try {
-      const termWindow = deadline.remainingMs(
-        Math.min(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2, deadline.remainingMs() / 2)
+      const bounded = new LifecycleDeadline(
+        deadline.remainingMs(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs)
       );
-      try {
-        child.kill('SIGTERM');
-      } catch (error) {
-        if (!isProcessGone(error)) return false;
+      const result = await host.stop({
+        deadline: bounded,
+        termGraceMs: LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2,
+      });
+      if (result.stopProved && this.host === host) {
+        this.host = null;
       }
-      await withTimeout(this.processExit, termWindow, 'DeepSeek process exit unproved.').catch(
-        () => undefined
-      );
-      if (child.exitCode !== null || child.signalCode !== null) return true;
-      if (deadline.remainingMs() <= 0) return false;
-      try {
-        child.kill('SIGKILL');
-      } catch (error) {
-        if (!isProcessGone(error)) return false;
-      }
-      await withTimeout(
-        this.processExit,
-        deadline.remainingMs(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2),
-        'DeepSeek process exit unproved.'
-      ).catch(() => undefined);
-      return child.exitCode !== null || child.signalCode !== null;
+      this.processExited ??= false;
+      return result.stopProved;
     } finally {
-      this.suppressExit = false;
+      this.activeStops -= 1;
     }
   }
 
@@ -1689,7 +1656,7 @@ class DeepSeekSession implements WorkerResidentSession {
       void this.proveStopAfterPromptLoss(turn);
       return;
     }
-    void this.stopProcess().then((stopped) => {
+    void this.haltHost().then((stopped) => {
       if (!stopped) this.exitUnproved = true;
     });
   }
@@ -2364,52 +2331,6 @@ async function nativeProtectedBindings(
 /** Private home so the process does not read the operator's `~/.dsh`. */
 function privateHome(stateRoot: string): string {
   return join(stateRoot, 'private-home');
-}
-
-/**
- * Turn surfaced when a rejected open or Turn cannot prove that the native process exited.
- * `settled` rejects with the original failure. `interrupt` resolves only after a later stop is
- * confirmed, and otherwise stays pending so the Harness fences the unproved stop.
- *
- * @param error Failure that must not be reported as a clean refusal while the process may be live.
- * @param confirmStopped Later stop attempt used by the Harness interrupt.
- * @returns A resident Turn the Harness treats as accepted only so it can fence the stop.
- */
-export function surfaceUnprovedDeepSeekTurn(
-  error: unknown,
-  confirmStopped: (deadline?: LifecycleDeadline) => Promise<boolean>
-): WorkerResidentTurn {
-  const settled = Promise.reject(error);
-  settled.catch(() => undefined);
-  return {
-    interrupt: async (
-      deadline = new LifecycleDeadline(
-        LIFECYCLE_DEFAULTS.nativeStopMs,
-        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
-      )
-    ) => {
-      if (
-        await withTimeout(
-          confirmStopped(deadline),
-          deadline.remainingMs(),
-          'DeepSeek native stop remains unproved.'
-        )
-      )
-        return;
-      throw new Error('DeepSeek native stop remains unproved.');
-    },
-    settled,
-  };
-}
-
-/** Whether `child.kill` failed because the process had already exited. */
-function isProcessGone(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === 'ESRCH'
-  );
 }
 
 /**

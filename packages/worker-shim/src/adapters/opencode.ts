@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { access, cp, lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -30,6 +30,12 @@ import { WorkerControlError } from '../control-client.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
+import {
+  type ProcessStopResult,
+  type SupervisedProcess,
+  startSupervisedProcess,
+  surfaceUnprovedTurn,
+} from '../process-supervisor.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import {
   NativeRuntimeCapture,
@@ -131,7 +137,6 @@ export function createOpenCodeAdapter(
 ): WorkerResidentAdapter {
   const loadClient = dependencies.loadClient ?? loadOpenCodeClient;
   const resolveBinary = dependencies.resolveBinary ?? resolveOpenCodeBinary;
-  const spawnServer = dependencies.spawnServer ?? defaultSpawnServer;
   const stopTimeoutMs =
     dependencies.stopTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2;
   const rpcTimeoutMs = dependencies.rpcTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs;
@@ -172,7 +177,7 @@ export function createOpenCodeAdapter(
           input,
           binary,
           clientModule,
-          spawnServer,
+          dependencies.spawnServer,
           stopTimeoutMs,
           rpcTimeoutMs,
           dependencies.interruptTimeoutMs ?? Number.POSITIVE_INFINITY,
@@ -223,7 +228,7 @@ async function supervise(
   input: WorkerResidentOpenInput,
   binary: string,
   clientModule: OpenCodeClientModule,
-  spawnServer: NonNullable<OpenCodeAdapterDependencies['spawnServer']>,
+  spawnServer: OpenCodeAdapterDependencies['spawnServer'],
   stopTimeoutMs: number,
   rpcTimeoutMs: number,
   interruptTimeoutMs: number,
@@ -275,8 +280,6 @@ async function supervise(
   const stdoutDecoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
   let spawnError: Error | null = null;
-  let childState: 'absent' | 'running' | 'stopping' | 'unknown' = 'absent';
-  let closeObserved = false;
   let stdoutEnded = false;
   let stderrEnded = false;
   let nativeTerminal: boolean | undefined;
@@ -294,38 +297,71 @@ async function supervise(
   let forcedStop = false;
   let stopRequested = false;
   let gracefulRequested = false;
-  let resolveClosed!: () => void;
-  const closed = new Promise<void>((resolve) => {
-    resolveClosed = resolve;
-  });
   let closing = false;
   let turnState: 'idle' | 'queued' | 'active' = 'idle';
   // Only the shared callback is retained; no adapter timeline or labels are owned here.
   let recordLifecycleFact: WorkerResidentTurnInput['recordLifecycleFact'];
-  let exitObserved = false;
+  let hostExited = false;
+  let hostExitRecorded = false;
+  let closeObserved = !spawnServer;
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
   // RPCs detach from this notification when they finish; Promise reactions cannot be removed.
   const nativeExit = new AbortController();
-  let resolveExited!: () => void;
-  const exited = new Promise<void>((resolve) => {
-    resolveExited = resolve;
-  });
   // Stop and close join every exit; the Harness receives only an unrequested host loss.
   let resolveUnexpectedExit!: () => void;
   const unexpectedExit = new Promise<void>((resolve) => {
     resolveUnexpectedExit = resolve;
   });
-  const child = spawnServer(
-    binary,
-    ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
-    {
+  const noteHostExited = (code: number | null, signal: NodeJS.Signals | null) => {
+    hostExited = true;
+    processExited = true;
+    if (!hostExitRecorded) {
+      hostExitRecorded = true;
+      recordLifecycleFact?.({ label: 'host_exit', code, signal });
+    }
+    nativeExit.abort();
+  };
+  let proc: SupervisedProcess;
+  try {
+    proc = await startSupervisedProcess({
+      command: binary,
+      args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
       cwd: directories.workDir,
       env: environment,
-    }
-  );
-  child.stdin?.on('error', (error) => {
+      onExit: ({ code, signal }) => {
+        noteHostExited(code, signal);
+        if (!closing) resolveUnexpectedExit();
+      },
+      ...(spawnServer
+        ? {
+            spawnOverride: (command, args, options) => {
+              const spawned = spawnServer(command, args, {
+                cwd: options.cwd ?? directories.workDir,
+                env: options.env,
+              });
+              spawned.once('close', () => {
+                drainAttempted = true;
+                closeObserved = true;
+                resolveClosed();
+              });
+              spawned.on('error', (error) => {
+                spawnError = error;
+              });
+              return spawned;
+            },
+          }
+        : {}),
+    });
+  } catch (error) {
+    throw new Error(boundOpenCodeDiagnostic(errorText(error), secretValues));
+  }
+  proc.stdin?.on('error', (error) => {
     spawnError = error;
   });
-  child.stdout?.on('data', (chunk: Buffer) => {
+  proc.stdout.on('data', (chunk: Buffer) => {
     void activeNative
       ?.write(`${nativeSource}:stdout`, chunk, {
         harness: 'opencode',
@@ -336,7 +372,7 @@ async function supervise(
       .catch(() => undefined);
     stdout = appendBounded(stdout, stdoutDecoder.write(chunk));
   });
-  child.stderr?.on('data', (chunk: Buffer) => {
+  proc.stderr.on('data', (chunk: Buffer) => {
     void activeNative
       ?.write(`${nativeSource}:stderr`, chunk, {
         harness: 'opencode',
@@ -347,96 +383,66 @@ async function supervise(
       .catch(() => undefined);
     stderr = appendBounded(stderr, stderrDecoder.write(chunk));
   });
-  child.stdout?.once('end', () => {
+  proc.stdout.once('end', () => {
     activeNative?.end(`${nativeSource}:stdout`);
     drainAttempted = true;
     stdoutEnded = true;
     stdout = appendBounded(stdout, stdoutDecoder.end());
   });
-  child.stderr?.once('end', () => {
+  proc.stderr.once('end', () => {
     activeNative?.end(`${nativeSource}:stderr`);
     drainAttempted = true;
     stderrEnded = true;
     stderr = appendBounded(stderr, stderrDecoder.end());
   });
   // Stream errors lose evidence but must never escape as an unhandled EventEmitter error.
-  child.stdout?.on('error', (error) => {
+  proc.stdout.on('error', (error) => {
     drainAttempted = true;
     streamFailed = true;
     spawnError = error;
   });
-  child.stderr?.on('error', (error) => {
+  proc.stderr.on('error', (error) => {
     drainAttempted = true;
     streamFailed = true;
     spawnError = error;
   });
-  const markExited = () => {
-    if (exitObserved) return;
-    exitObserved = true;
-    childState = 'absent';
-    resolveExited();
+  void proc.unexpectedExit.then(({ code, signal }) => {
+    noteHostExited(code, signal);
     if (!closing) resolveUnexpectedExit();
-    nativeExit.abort();
-  };
-  // A spawn `error` is not process exit. Resolving `exited` there let a live server look dead.
-  child.on('error', (error) => {
-    spawnError = error;
-    if (child.pid === undefined) {
-      markExited();
-      return;
-    }
-    if (!exitObserved) childState = 'unknown';
   });
-  child.on('close', () => {
-    drainAttempted = true;
-    closeObserved = true;
-    resolveClosed();
-  });
-  child.on('exit', (code, signal) => {
-    processExited = true;
-    recordLifecycleFact?.({ label: 'host_exit', code, signal });
-    gracefulExit =
-      gracefulRequested && !stopRequested && !forcedStop && code === 0 && signal === null;
-    markExited();
-  });
-  if (!exitObserved) childState = child.pid === undefined ? 'unknown' : 'running';
 
-  let stopPromise: Promise<boolean> | null = null;
   let closePromise: Promise<void> | null = null;
   const startupAbort = new AbortController();
-  const confirmStopped = (
+  const applyStopResult = (result: ProcessStopResult): boolean => {
+    if (result.forcedKill) {
+      stopRequested = true;
+      forcedStop = true;
+    }
+    if (result.gracefulExit) {
+      gracefulExit = true;
+    } else if (gracefulRequested && !hostExited) {
+      stopRequested = true;
+    }
+    if (result.stopProved || result.exitCode !== null || result.exitSignal !== null) {
+      noteHostExited(result.exitCode, result.exitSignal);
+    } else {
+      processExited ??= false;
+    }
+    return result.stopProved;
+  };
+  const stopHost = async (
     deadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.nativeStopMs)
   ): Promise<boolean> => {
     closing = true;
-    if (exitObserved) return Promise.resolve(true);
+    if (proc.state() === 'absent') return true;
     processExited ??= false;
-    if (stopPromise)
-      return nativeDeadline('joined native stop', stopPromise, deadline.remainingMs()).catch(
-        () => false
-      );
-    const pending = stopChild(
-      child,
-      () => {
-        if (!exitObserved) childState = 'stopping';
-      },
-      exited,
-      () => exitObserved,
-      markExited,
-      stopTimeoutMs,
-      deadline,
-      (signal) => {
-        stopRequested = true;
-        if (signal === 'SIGKILL') forcedStop = true;
-      }
-    );
-    stopPromise = pending;
-    void pending.then((stopped) => {
-      if (!stopped && !exitObserved) childState = 'unknown';
+    stopRequested = true;
+    const bounded = new LifecycleDeadline(deadline.remainingMs(stopTimeoutMs * 2));
+    const result = await proc.stop({
+      deadline: bounded,
+      termGraceMs: stopTimeoutMs,
     });
-    void pending.finally(() => {
-      if (stopPromise === pending) stopPromise = null;
-    });
-    return pending;
+    return applyStopResult(result);
   };
   const closeHost = (
     deadline = new LifecycleDeadline(
@@ -452,27 +458,42 @@ async function supervise(
       closePromise = (async () => {
         // On 2.2.5 --stdio EOF returns normally from serve and runs scoped finalizers,
         // including SQLite.close. Signals interrupt that scope and do not prove this path.
-        if (!activeAtClose && !exitObserved && child.stdin) {
+        const wasRunningBeforeClose = !hostExited && proc.state() === 'running';
+        let stopped: boolean;
+        if (!activeAtClose && wasRunningBeforeClose && proc.stdin) {
           gracefulRequested = true;
-          child.stdin.end();
           // An exhausted preparation still needs native finalizers; leave half its cleanup for signals.
           const workMs = deadline.workRemainingMs();
           const gracefulMs =
             workMs > 0
               ? workMs
               : deadline.remainingMs(Math.min(stopTimeoutMs, deadline.remainingMs() / 2));
-          await nativeDeadline('graceful EOF drain', exited, gracefulMs).catch(() => undefined);
+          const tailMs = Math.min(
+            stopTimeoutMs * 2,
+            Math.max(0, deadline.remainingMs() - gracefulMs)
+          );
+          const closeStopDeadline = new LifecycleDeadline(gracefulMs + tailMs, tailMs);
+          const result = await proc.stop({
+            deadline: closeStopDeadline,
+            termGraceMs: stopTimeoutMs,
+            graceful: () => {
+              proc.stdin?.end();
+            },
+          });
+          if (!result.gracefulExit) stopRequested = true;
+          stopped = applyStopResult(result);
+        } else {
+          stopped = proc.state() === 'absent' ? true : await stopHost(deadline);
         }
-        const stopped = await confirmStopped(deadline);
-        if (stopped || exitObserved) {
-          childState = 'absent';
+        if (stopped) {
           drainAttempted = true;
-          if (!closeObserved)
+          if (!closeObserved) {
             await nativeDeadline(
               'post-close stream drain',
               closed,
               deadline.remainingMs(stopTimeoutMs)
             );
+          }
           if (activeAtClose || !gracefulExit || !stdoutEnded || !stderrEnded || streamFailed) {
             // Keep each failed proof visible without native output or binding secrets (#246).
             throw new Error(
@@ -485,7 +506,6 @@ async function supervise(
           persistencePreservingClose = true;
           return;
         }
-        childState = 'unknown';
         throw new Error('OpenCode server exit was not confirmed.');
       })();
     }
@@ -494,10 +514,9 @@ async function supervise(
 
   try {
     const baseUrl = await waitForListening(
-      child,
       () => stdout,
       () => spawnError,
-      () => exitObserved,
+      () => hostExited || proc.state() !== 'running',
       openDeadline
     );
     const client = clientModule.OpenCode.make({
@@ -511,15 +530,8 @@ async function supervise(
   } catch (error) {
     // A thrown open is a clean refusal. The Harness does not close or fence it, so the process
     // must already be gone. An exit that cannot be proved stays on the returned binding.
-    const stopped = await confirmStopped(openDeadline);
-    if (stopped || exitObserved) {
-      childState = 'absent';
-      if (!closeObserved)
-        await nativeDeadline(
-          'open failure stream drain',
-          closed,
-          openDeadline.remainingMs(stopTimeoutMs)
-        ).catch(() => undefined);
+    const stopped = await stopHost(openDeadline);
+    if (stopped) {
       throw new Error(
         boundOpenCodeDiagnostic(`${errorText(error)}\n${stderr}\n${stdout}`, secretValues)
       );
@@ -527,24 +539,22 @@ async function supervise(
     const failure = new Error(
       boundOpenCodeDiagnostic(`${errorText(error)}\n${stderr}\n${stdout}`, secretValues)
     );
-    childState = 'unknown';
     return refusedSession(failure);
   }
 
   function refusedSession(failure: Error): WorkerResidentSession {
     return {
       exited: unexpectedExit,
-      childState: () => childState,
+      childState: () => proc.state(),
       nativeEvidence,
       close: closeHost,
       async nativeHandle(): Promise<WorkerNativeHandle> {
         return { state: 'unknown' };
       },
       async startTurn() {
-        const stopped = await confirmStopped();
-        if (stopped || exitObserved) throw failure;
-        childState = 'unknown';
-        return surfaceUnprovedOpenCodeTurn(failure, confirmAgain);
+        const stopped = await stopHost();
+        if (stopped) throw failure;
+        return surfaceUnprovedTurn(failure, stopHost, 'OpenCode native stop was not proved.');
       },
     };
   }
@@ -562,16 +572,14 @@ async function supervise(
 
     const session: WorkerResidentSession = {
       exited: unexpectedExit,
-      childState: () => childState,
+      childState: () => proc.state(),
       nativeEvidence,
       close: closeHost,
       async nativeHandle(): Promise<WorkerNativeHandle> {
         if (
           closing ||
-          childState !== 'running' ||
-          exitObserved ||
-          child.exitCode !== null ||
-          child.signalCode !== null ||
+          hostExited ||
+          proc.state() !== 'running' ||
           !proved.reference ||
           !sessionId
         ) {
@@ -586,13 +594,7 @@ async function supervise(
           return { state: 'unknown' };
         }
         // The process may exit or enter closing/unproved stop while the bounded inspection request is in flight.
-        if (
-          closing ||
-          childState !== 'running' ||
-          exitObserved ||
-          child.exitCode !== null ||
-          child.signalCode !== null
-        ) {
+        if (closing || hostExited || proc.state() !== 'running') {
           return { state: 'unknown' };
         }
         return { state: 'ready', reference: proved.reference };
@@ -602,16 +604,16 @@ async function supervise(
         const effort = validateTurnReasoningEffort(turn);
         const reasoning = turn.llmRoute.reasoningEffortLevels !== undefined;
         let reasoningEffortDiagnostic = 'unknown';
-        if (exitObserved || child.exitCode !== null || child.signalCode !== null) {
+        if (hostExited || proc.state() === 'absent') {
           throw new Error('OpenCode binding is not running.');
         }
-        if (closing) {
-          const stopped = await confirmStopped();
-          if (stopped || exitObserved) throw new Error('OpenCode binding is not running.');
-          childState = 'unknown';
-          return surfaceUnprovedOpenCodeTurn(
+        if (closing || proc.state() !== 'running') {
+          const stopped = await stopHost();
+          if (stopped) throw new Error('OpenCode binding is not running.');
+          return surfaceUnprovedTurn(
             new Error('OpenCode binding is not running.'),
-            confirmAgain
+            stopHost,
+            'OpenCode native stop was not proved.'
           );
         }
         if (!proved.reference || !sessionId) {
@@ -955,21 +957,22 @@ async function supervise(
               try {
                 await closeHost(setupDeadline);
               } catch (cleanupError) {
-                return surfaceUnprovedOpenCodeTurn(
+                return surfaceUnprovedTurn(
                   new Error(
                     boundOpenCodeDiagnostic(
                       `${failure.message}; ${errorText(cleanupError)}`,
                       secretValues
                     )
                   ),
-                  confirmAgain
+                  stopHost,
+                  'OpenCode native stop was not proved.'
                 );
               }
               throw failure;
             }
             // A submitted prompt may already be accepted. Confirmed stop can normalize its
             // failed settlement, but cannot erase that attempt through a clean refusal.
-            const stopped = await confirmStopped(setupDeadline);
+            const stopped = await stopHost(setupDeadline);
             try {
               await capture.emit(sourceRef, {
                 kind: 'origin',
@@ -990,9 +993,13 @@ async function supervise(
                 coverage: 'ended',
               });
             } catch (captureError) {
-              return surfaceUnprovedOpenCodeTurn(captureError, confirmAgain);
+              return surfaceUnprovedTurn(
+                captureError,
+                stopHost,
+                'OpenCode native stop was not proved.'
+              );
             }
-            if (stopped || exitObserved) {
+            if (stopped) {
               return {
                 settled: Promise.resolve({
                   ...failedResult(failure.message, secretValues),
@@ -1001,8 +1008,7 @@ async function supervise(
                 interrupt: async () => undefined,
               };
             }
-            childState = 'unknown';
-            return surfaceUnprovedOpenCodeTurn(failure, confirmAgain);
+            return surfaceUnprovedTurn(failure, stopHost, 'OpenCode native stop was not proved.');
           }
           return undefined;
         };
@@ -1075,14 +1081,14 @@ async function supervise(
         });
         const collection = settleTurn({
           promptId,
-          child,
+          hasExited: () => hostExited || proc.state() === 'absent',
           client,
           logPath: join(directories.xdgDir, 'opencode', 'log', 'opencode.log'),
           output: () => ({ stderr, stdout }),
           secrets: secretValues,
           sessionId,
           startedAt: promptStartedAt,
-          stop: () => confirmStopped(interruptDeadline),
+          stop: () => stopHost(interruptDeadline),
           interruptRequested: () => interruptDeadline !== undefined,
           rpc: (name, work) => {
             let onExit!: () => void;
@@ -1243,7 +1249,7 @@ async function supervise(
               deadline.workRemainingMs(interruptTimeoutMs)
             ).catch(async (error) => {
               interruptFailure = new Error(boundOpenCodeDiagnostic(errorText(error), secretValues));
-              if (!(await confirmStopped(deadline))) {
+              if (!(await stopHost(deadline))) {
                 captureAbandoned = true;
                 rejectUnprovedStop(interruptFailure);
                 throw interruptFailure;
@@ -1273,12 +1279,6 @@ async function supervise(
       },
     };
     return session;
-  }
-
-  async function confirmAgain(deadline?: LifecycleDeadline): Promise<boolean> {
-    const stopped = await confirmStopped(deadline);
-    if (!stopped && !exitObserved) childState = 'unknown';
-    return stopped || exitObserved;
   }
 }
 
@@ -1552,7 +1552,6 @@ function serverConfig(
 }
 
 async function waitForListening(
-  child: ChildProcess,
   stdout: () => string,
   spawnFailure: () => Error | null,
   hasExited: () => boolean,
@@ -1564,7 +1563,7 @@ async function waitForListening(
     if (match) return match[0];
     const failure = spawnFailure();
     if (failure) throw failure;
-    if (hasExited() || child.exitCode !== null || child.signalCode !== null) {
+    if (hasExited()) {
       throw new Error('OpenCode server exited before it listened.');
     }
     await delay(deadline.workRemainingMs(20));
@@ -2155,7 +2154,7 @@ async function settleTurn(options: {
   nativeObserved?: (row: unknown) => Promise<void>;
   childrenObserved?: (rpc: NativeRpc) => Promise<void>;
   promptId: string;
-  child: ChildProcess;
+  hasExited: () => boolean;
   client: OpenCodeClient;
   logPath: string;
   output: () => { stderr: string; stdout: string };
@@ -2181,8 +2180,8 @@ async function settleTurn(options: {
     const logAtStart = fileSize(options.logPath);
     let outcome: string | undefined;
     for (;;) {
-      if (options.child.exitCode !== null || options.child.signalCode !== null) {
-        return finish(failedResult('OpenCode server exited during the Turn.', options.secrets));
+      if (options.hasExited()) {
+        return lostEvidence('OpenCode server exited during the Turn.');
       }
       const drained = `${options.output().stderr.slice(stderrAtStart)}\n${readSince(
         options.logPath,
@@ -2682,111 +2681,6 @@ function failedResult(detail: string, secrets: readonly string[]): WorkerAdapter
     status: 'failed',
     stopReason: 'error',
   };
-}
-
-function defaultSpawnServer(
-  binary: string,
-  args: readonly string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv }
-): ChildProcess {
-  return spawn(binary, args, {
-    cwd: options.cwd,
-    env: options.env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-}
-
-/**
- * Turn returned when a rejected open or Turn cannot prove that the native process exited.
- * `settled` rejects with the original failure. `interrupt` resolves only after a later stop is
- * confirmed, and otherwise rejects so the Harness fences the unproved stop.
- *
- * @param error Failure that must not be reported as a clean refusal while the process may be live.
- * @param confirmStopped Later stop attempt used by the Harness interrupt.
- * @returns A resident Turn the Harness accepts only so it can fence the stop.
- */
-export function surfaceUnprovedOpenCodeTurn(
-  error: unknown,
-  confirmStopped: (deadline?: LifecycleDeadline) => Promise<boolean>
-): WorkerResidentTurn {
-  const settled = Promise.reject(error);
-  settled.catch(() => undefined);
-  return {
-    async interrupt(deadline) {
-      if (await confirmStopped(deadline)) return;
-      throw new Error('OpenCode native stop was not proved.');
-    },
-    settled,
-  };
-}
-
-/**
- * Stops one child and reports whether its exit was observed. A signal that cannot be delivered,
- * or an exit event that does not arrive, is not treated as a dead process.
- *
- * @returns True only when no process remains.
- */
-async function stopChild(
-  child: ChildProcess,
-  markStopping: () => void,
-  exited: Promise<void>,
-  hasExited: () => boolean,
-  markExited: () => void,
-  timeoutMs: number,
-  deadline: LifecycleDeadline,
-  requested: (signal: NodeJS.Signals) => void
-): Promise<boolean> {
-  if (hasExited()) return true;
-  if (child.pid === undefined) {
-    await nativeDeadline('process exit', exited, deadline.remainingMs(timeoutMs)).catch(
-      () => undefined
-    );
-    if (!hasExited()) markExited();
-    return true;
-  }
-  markStopping();
-  const termWindowMs = deadline.remainingMs(Math.min(timeoutMs, deadline.remainingMs() / 2));
-  requested('SIGTERM');
-  deliverSignal(child, 'SIGTERM', hasExited, markExited);
-  if (hasExited()) return true;
-  await nativeDeadline('process exit', exited, termWindowMs).catch(() => undefined);
-  if (hasExited()) return true;
-  requested('SIGKILL');
-  const killed = deliverSignal(child, 'SIGKILL', hasExited, markExited);
-  if (hasExited()) return true;
-  if (!killed) return false;
-  await nativeDeadline('process exit', exited, deadline.remainingMs(timeoutMs)).catch(
-    () => undefined
-  );
-  return hasExited();
-}
-
-/** Sends one signal. An `ESRCH` failure means the process is already gone. */
-function deliverSignal(
-  child: ChildProcess,
-  signal: NodeJS.Signals,
-  hasExited: () => boolean,
-  markExited: () => void
-): boolean {
-  try {
-    return child.kill(signal) !== false || hasExited();
-  } catch (error) {
-    if (hasExited() || isProcessGone(error)) {
-      markExited();
-      return true;
-    }
-    return false;
-  }
-}
-
-/** Whether `child.kill` failed because the process had already exited. */
-function isProcessGone(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === 'ESRCH'
-  );
 }
 
 function appendBounded(current: string, chunk: string): string {

@@ -201,6 +201,126 @@ describe('worker-shim isolated local test profile (#139)', () => {
     expect(processIsGone(leakedPid)).toBe(true);
   });
 
+  it('W1 detects and reaps reparented setpgid grandchildren in the test session', async () => {
+    const profile = await import('./test-support/local-test-profile.mjs');
+    const ambient = createPoisonedAmbientHome();
+    const survivorFile = join(ambient.root, 'reparented-setpgid.json');
+    const grandchildScript = [
+      `const fs = require('node:fs');`,
+      `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+      `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+      `fs.writeFileSync(${JSON.stringify(survivorFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+    const bashCmd = `set -m; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(grandchildScript)} >/dev/null 2>&1 </dev/null &`;
+    const leakyVitest = join(ambient.root, 'reparented-leaky-vitest.mjs');
+    writeFileSync(
+      leakyVitest,
+      [
+        `import { spawn } from 'node:child_process';`,
+        `import { existsSync } from 'node:fs';`,
+        `import { setTimeout as delay } from 'node:timers/promises';`,
+        `spawn('bash', ['-c', ${JSON.stringify(bashCmd)}], { stdio: 'ignore' });`,
+        `for (let i = 0; i < 60 && !existsSync(${JSON.stringify(survivorFile)}); i++) await delay(25);`,
+        `process.exit(0);`,
+      ].join('\n')
+    );
+
+    let recorded: { pid: number; startTimeTicks: string } | null = null;
+    try {
+      const result = await profile.runLocalTestProfile({
+        args: [],
+        baseEnv: ambient.env,
+        cwd: PACKAGE_ROOT,
+        leakGraceMs: 400,
+        leakSettleMs: 100,
+        vitestCliPath: leakyVitest,
+      });
+      recorded = JSON.parse(readFileSync(survivorFile, 'utf8')) as {
+        pid: number;
+        startTimeTicks: string;
+      };
+      expect(recorded.pid).toBeGreaterThan(0);
+      expect(result.exitCode).toBe(1);
+      expect(result.classification).toBe('setup_or_resource');
+      expect(result.reason).toBe('leaked_child_processes');
+      expect(result.leakedProcesses.length).toBeGreaterThan(0);
+      expect(processIsGone(recorded.pid)).toBe(true);
+    } finally {
+      if (recorded && !processIsGone(recorded.pid)) {
+        try {
+          const stat = readFileSync(`/proc/${recorded.pid}/stat`, 'utf8');
+          const fields = stat
+            .slice(stat.lastIndexOf(')') + 2)
+            .trim()
+            .split(/\s+/u);
+          if (fields[19] === recorded.startTimeTicks) {
+            process.kill(recorded.pid, 'SIGKILL');
+          }
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  });
+
+  it('W8 escapes a Git-worktree TMPDIR and sets GIT_CEILING_DIRECTORIES so native Git discovery sees no checkout', async () => {
+    const profile = await import('./test-support/local-test-profile.mjs');
+    const ambient = createPoisonedAmbientHome();
+    const fakeCheckout = join(ambient.root, 'fake-checkout');
+    mkdirSync(join(fakeCheckout, '.git', 'objects'), { recursive: true });
+    mkdirSync(join(fakeCheckout, '.git', 'refs'), { recursive: true });
+    writeFileSync(join(fakeCheckout, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const nestedTmp = join(fakeCheckout, 'tmp');
+    mkdirSync(nestedTmp, { recursive: true });
+
+    const observedPath = join(ambient.root, 'git-discovery.json');
+    const probeVitest = join(ambient.root, 'git-probe-vitest.mjs');
+    writeFileSync(
+      probeVitest,
+      [
+        `import { spawnSync } from 'node:child_process';`,
+        `import { writeFileSync } from 'node:fs';`,
+        `const probe = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {`,
+        `  cwd: process.env.HOME,`,
+        `  encoding: 'utf8',`,
+        `  env: process.env,`,
+        `});`,
+        `writeFileSync(${JSON.stringify(observedPath)}, JSON.stringify({`,
+        `  home: process.env.HOME ?? null,`,
+        `  ceiling: process.env.GIT_CEILING_DIRECTORIES ?? null,`,
+        `  gitStatus: probe.status,`,
+        `  gitStdout: (probe.stdout ?? '').trim(),`,
+        `}));`,
+      ].join('\n')
+    );
+
+    const result = await profile.runLocalTestProfile({
+      args: [],
+      baseEnv: {
+        ...ambient.env,
+        TMPDIR: nestedTmp,
+        TMP: nestedTmp,
+        TEMP: nestedTmp,
+      },
+      cwd: PACKAGE_ROOT,
+      vitestCliPath: probeVitest,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const observed = JSON.parse(readFileSync(observedPath, 'utf8')) as {
+      home: string | null;
+      ceiling: string | null;
+      gitStatus: number | null;
+      gitStdout: string;
+    };
+    expect(observed.home).toBeTruthy();
+    expect(observed.home!.startsWith(`${fakeCheckout}/`)).toBe(false);
+    expect(observed.ceiling).toBeTruthy();
+    expect(observed.gitStatus).not.toBe(0);
+    expect(observed.gitStdout).not.toBe('true');
+  });
+
   it('distinguishes timeout/resource failures from protocol assertion failures', async () => {
     const profile = await import('./test-support/local-test-profile.mjs');
     expect(
