@@ -775,7 +775,7 @@ export type RawWorkspaceCapture = z.infer<typeof RawWorkspaceCaptureV1Schema> & 
 /** Resolves only a caller-derived exact original collection key. */
 function captureSourceRoot(dataRoot: string, identity: WorkspaceCollectionIdentity): string {
   WorkspaceCollectionIdentitySchema.parse(identity);
-  if (!/^(turn-end|release|successor)-[0-9a-f]{64}$/.test(identity.collectionId))
+  if (!/^(turn-end|release|successor|launch)-[0-9a-f]{64}$/.test(identity.collectionId))
     throw new Error('Workspace capture requires an exact code-owned boundary key.');
   return join(
     dataRoot,

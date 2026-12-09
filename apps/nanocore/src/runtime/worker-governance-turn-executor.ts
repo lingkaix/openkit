@@ -5562,7 +5562,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const currentTurn = store.getTurnById(environmentPackage.scope.turnId);
       if (
         (currentTurn.status === 'running' || isSealedTurnTerminal(currentTurn.status)) &&
-        hasAbandonedWorkspaceCapture(workspaceDb, session)
+        hasAbandonedWorkspaceCapture(workspaceDb, session, 'turn-end')
       ) {
         // The backend revalidates the original abandon before cleanup. Preserve ended collection
         // evidence and let the original Worker final supply any still-unpublished terminal outcome.

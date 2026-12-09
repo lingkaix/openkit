@@ -98,14 +98,14 @@ export interface VerifiedWorkspaceCapture {
 export function verifyWorkspaceCaptureAtGateInDb(
   db: WorkspaceDb,
   anchor: WorkspaceCaptureGateAnchor,
-  requiredBoundary?: 'turn-end' | 'release' | 'successor',
+  requiredBoundary?: 'turn-end' | 'release' | 'successor' | 'launch',
   successorAttemptId?: string
 ): VerifiedWorkspaceCapture[] {
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
   const records = listWorkspaceReconciliationRecords(db, anchor.workspaceId);
   const verified: VerifiedWorkspaceCapture[] = [];
   let satisfied = requiredBoundary === undefined;
-  for (const boundary of ['turn-end', 'release', 'successor'] as const) {
+  for (const boundary of ['turn-end', 'release', 'successor', 'launch'] as const) {
     const collectionId = `${boundary}-${hash}`;
     const prior = records.find((row) => row.id === `wrr_capture_${collectionId}`);
     const rows = db.sqlite

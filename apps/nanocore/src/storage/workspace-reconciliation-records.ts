@@ -151,7 +151,7 @@ export function recordWorkspaceCaptureRecovery(
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
     identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
     identity.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ||
-    !['turn-end', 'release', 'successor'].some(
+    !['turn-end', 'release', 'successor', 'launch'].some(
       (boundary) => identity.collectionId === `${boundary}-${hash}`
     ) ||
     (source &&

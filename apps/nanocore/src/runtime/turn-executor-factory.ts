@@ -1089,7 +1089,7 @@ function createNanoHostWorkerLifecycleRuntime(
               'Original Workspace capture requires durable recovery disposition.'
             );
           }
-          captureDisposed = hasAbandonedWorkspaceCapture(db, session);
+          captureDisposed = hasAbandonedWorkspaceCapture(db, session, 'turn-end');
           collected = await hasCompletedWorkerTurnCollection(db, session);
         } finally {
           db.sqlite.close();
@@ -4389,7 +4389,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         durableSandbox?.sandboxBindingRef ??
         durableBackend?.sandboxBindingRef ??
         null,
-      recovery?.carriage.captureReadOnly ? 'require-source-absent' : 'settle'
+      recovery?.carriage.captureReadOnly ? 'require-source-absent' : 'settle',
+      // A restart resume disposes the Worker's turn capture; a live release owns its release capture.
+      options?.resumeAbandonedCapture ? 'turn-end' : 'release'
     );
     const abandonedCapture = disposedCaptures.has(attemptId);
     if (
@@ -4742,7 +4744,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Checks exact durable backend keys, never a filesystem inventory or a replacement attachment. */
   private async assertWorkspaceCaptureSettled(
     sandboxBindingRef: string | null,
-    mode: 'settle' | 'verify-receipt' | 'require-source-absent' = 'settle'
+    mode: 'settle' | 'verify-receipt' | 'require-source-absent' = 'settle',
+    boundary?: 'turn-end' | 'release' | 'successor' | 'launch'
   ): Promise<Set<string>> {
     const disposed = new Set<string>();
     if (!sandboxBindingRef) return disposed;
@@ -4778,7 +4781,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           throw new WorkspaceCaptureRecoveryRequired(
             'Original Workspace capture requires durable recovery disposition.'
           );
-        if (hasAbandonedWorkspaceCapture(db, anchor)) disposed.add(anchor.attemptId);
+        if (boundary && hasAbandonedWorkspaceCapture(db, anchor, boundary))
+          disposed.add(anchor.attemptId);
       } catch (error) {
         throw new WorkspaceCaptureRecoveryRequired(
           'Original Workspace capture proof is unavailable; recovery is required.',
@@ -10343,7 +10347,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     try {
       if (readWorkspaceSnapshotCursor(db, identity)) {
         // Only this actual fresh session.open may check its private values before receipt settlement.
-        if (opensNewBinding) await this.collectWorkspaceSnapshot(session, 'successor');
+        if (opensNewBinding) await this.collectWorkspaceSnapshot(session, 'launch');
         else {
           // Collection history is chronological only inside the exact bound member.
           const sandbox = session.sharedHarness.sandbox;
@@ -10461,12 +10465,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Captures once per lifecycle boundary; committed receipts replay without another native scan. */
   private async collectWorkspaceSnapshot(
     session: NanoHostBackendTurnSession,
-    boundary: 'turn-end' | 'release' | 'successor',
+    boundary: 'turn-end' | 'release' | 'successor' | 'launch',
     idleCloseDrain?: IdleSandboxCloseDrain,
     handoff?: { readonly memberHandoff: true; readonly successorAttemptId?: string }
   ): Promise<WorkerGovernanceWorkspaceChangeRecord[]> {
     const disposedCaptures = await this.assertWorkspaceCaptureSettled(
-      session.sharedHarness.sandbox.sandboxBindingRef
+      session.sharedHarness.sandbox.sandboxBindingRef,
+      'settle',
+      boundary
     );
     const identity = this.workspaceCollectionIdentity(
       session,
