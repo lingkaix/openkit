@@ -658,6 +658,24 @@ function createManualWorkerClock(initialEpochMs = 1_700_000_000_000): ManualWork
   };
 }
 
+/** Observes complete newline-delimited outbound request frames without single-write assumptions. */
+function observeOutboundRequest(channel: Duplex, op: string, onObserved: () => void): void {
+  const write = channel.write.bind(channel);
+  const readOutbound = createPiLineReader(
+    (line) => {
+      const request = JSON.parse(line) as { op?: unknown };
+      if (request.op === op) onObserved();
+    },
+    () => {
+      throw new Error('Outbound Pi channel frame must remain valid.');
+    }
+  );
+  vi.spyOn(channel, 'write').mockImplementation(((bytes: unknown, ...rest: unknown[]) => {
+    readOutbound(Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes)));
+    return (write as (...args: unknown[]) => boolean)(bytes, ...rest);
+  }) as typeof channel.write);
+}
+
 function toolNames(request: {
   readonly body: { readonly tools?: readonly { function: { name: string } }[] };
 }): string[] {
@@ -1165,14 +1183,7 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
     const openRequest = Promise.withResolvers<void>();
     const session = await openLive(
       dirs,
-      (channel) => {
-        const write = channel.write.bind(channel);
-        vi.spyOn(channel, 'write').mockImplementation(((bytes: unknown, ...rest: unknown[]) => {
-          const request = JSON.parse(String(bytes));
-          if (request.op === 'open') openRequest.resolve();
-          return (write as (...args: unknown[]) => boolean)(bytes, ...rest);
-        }) as typeof channel.write);
-      },
+      (channel) => observeOutboundRequest(channel, 'open', () => openRequest.resolve()),
       clock
     );
     sessions.push(session);
@@ -1324,14 +1335,8 @@ ${
     let outcomeSettled = false;
     const outcomePromise = openListener(null, {
       clock,
-      observeChannel: (channel) => {
-        const write = channel.write.bind(channel);
-        vi.spyOn(channel, 'write').mockImplementation(((bytes: unknown, ...rest: unknown[]) => {
-          const request = JSON.parse(String(bytes));
-          if (request.op === 'inspect') inspectRequest.resolve();
-          return (write as (...args: unknown[]) => boolean)(bytes, ...rest);
-        }) as typeof channel.write);
-      },
+      observeChannel: (channel) =>
+        observeOutboundRequest(channel, 'inspect', () => inspectRequest.resolve()),
     }).then(
       () => {
         outcomeSettled = true;
@@ -2129,10 +2134,16 @@ describe('Pi controlled channel faults', () => {
       stop === 'no-exit'
         ? {
             observeChannel: (channel) => {
-              channel.on('data', (chunk: Buffer) => {
-                if (chunk.toString('utf8').includes('"event":"turn_settled"')) {
-                  lateSettled.resolve();
-                }
+              const readInbound = createPiLineReader(
+                (line) => {
+                  if (parsePiHostFrame(line).kind === 'settled') {
+                    lateSettled.resolve();
+                  }
+                },
+                () => undefined
+              );
+              channel.on('data', (chunk: Buffer | string) => {
+                readInbound(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
               });
             },
           }
