@@ -576,7 +576,7 @@ test('P6FIX F2 Work is identifier-safe and every offered history disclosure is m
         .toBe(true);
     }
     // A view may simply omit the control. No existence/count assertion forces one implementation.
-    if (lens === 'Work') {
+    if (lens === 'Summary') {
       const product = await renderedCopy(page.getByRole('main'));
       const raw =
         product.text.match(
