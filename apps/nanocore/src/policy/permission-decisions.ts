@@ -756,35 +756,86 @@ export function listExportableWorkspacePermissionDecisions(
   ).map(mapPermissionDecisionRow);
 }
 
+const SERVER_PERMISSION_DECISION_COLUMNS = `
+  decision_id,
+  schema_version,
+  owner_scope,
+  workspace_id,
+  policy_engine_version,
+  policy_snapshot_id,
+  subject_summary_json,
+  action,
+  resource_summary_json,
+  context_summary_json,
+  result,
+  reason_code,
+  enforcement_point,
+  mediation_json,
+  required_approval_kind,
+  approval_id,
+  audit_event_id,
+  created_at
+`;
+
 /**
- * Lists server-scoped permission decisions.
+ * Lists server-scoped permission decisions, optionally narrowed by an indexed admission predicate.
  *
  * @param coreDb Open server-scope database handle.
- * @returns Server permission decisions in oldest-first order.
+ * @param filter Optional exact admission predicate for policy-write or containment lookup.
+ * @returns Matching validated server permission decisions in oldest-first order.
  */
-export function listServerPermissionDecisions(coreDb: CoreDb): ServerPermissionDecisionRecord[] {
+export function listServerPermissionDecisions(
+  coreDb: CoreDb,
+  filter?:
+    | { readonly kind: 'policy-write'; readonly policyRevision?: string }
+    | { readonly kind: 'containment'; readonly decisionId: string }
+): ServerPermissionDecisionRecord[] {
+  if (filter?.kind === 'containment') {
+    const row = coreDb.sqlite
+      .prepare(
+        `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
+         FROM permission_decisions
+         WHERE decision_id = ?
+           AND owner_scope = 'server'
+           AND action = 'security.containment'
+           AND result = 'allow'`
+      )
+      .get(filter.decisionId) as PermissionDecisionRow | undefined;
+    return row ? [mapServerPermissionDecisionRow(row)] : [];
+  }
+  if (filter?.kind === 'policy-write') {
+    const rows = (
+      filter.policyRevision === undefined
+        ? coreDb.sqlite
+            .prepare(
+              `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
+               FROM permission_decisions
+               WHERE owner_scope = 'server'
+                 AND action = 'workspace.configure'
+                 AND result = 'allow'
+                 AND json_extract(context_summary_json, '$.operation') = 'policy.write'
+               ORDER BY created_at ASC, decision_id ASC`
+            )
+            .all()
+        : coreDb.sqlite
+            .prepare(
+              `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
+               FROM permission_decisions
+               WHERE owner_scope = 'server'
+                 AND action = 'workspace.configure'
+                 AND result = 'allow'
+                 AND json_extract(context_summary_json, '$.operation') = 'policy.write'
+                 AND json_extract(resource_summary_json, '$.policyRevision') = ?
+               ORDER BY created_at ASC, decision_id ASC`
+            )
+            .all(filter.policyRevision)
+    ) as PermissionDecisionRow[];
+    return rows.map(mapServerPermissionDecisionRow);
+  }
   return (
     coreDb.sqlite
       .prepare(
-        `SELECT
-          decision_id,
-          schema_version,
-          owner_scope,
-          workspace_id,
-          policy_engine_version,
-          policy_snapshot_id,
-          subject_summary_json,
-          action,
-          resource_summary_json,
-          context_summary_json,
-          result,
-          reason_code,
-          enforcement_point,
-          mediation_json,
-          required_approval_kind,
-          approval_id,
-          audit_event_id,
-          created_at
+        `SELECT ${SERVER_PERMISSION_DECISION_COLUMNS}
         FROM permission_decisions
         WHERE owner_scope = 'server'
         ORDER BY created_at ASC, decision_id ASC`

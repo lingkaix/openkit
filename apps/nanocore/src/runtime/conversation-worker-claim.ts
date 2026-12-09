@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Turn } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
-import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
+import { listSchedulerAdmissionEntriesForTurn } from '../scheduler-records.js';
 import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import type { CoreDb } from '../storage/db.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempts.js';
@@ -66,10 +66,11 @@ export async function reconcileInterruptedConversationWorkerClaim(
     turn.agentSessionId
   )
     return;
-  const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+  const entries = listSchedulerAdmissionEntriesForTurn(coreDb, {
     workspaceId: turn.owner.workspaceId,
-    statuses: ['queued', 'denied', 'admitted', 'cancelled', 'expired'],
-  }).filter((entry) => entry.turnId === turn.id && entry.threadId === turn.threadId);
+    threadId: turn.threadId,
+    turnId: turn.id,
+  });
   for (const entry of entries) {
     if (
       entry.requestId !== requestId ||

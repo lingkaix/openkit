@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { GoalTaskLinkSchema } from '@openkit/app-api-schemas';
 import {
+  compareCodeUnits,
   deriveEntityId,
   isSealedTurnTerminal,
   type PolicyResourceV1Schema,
@@ -13,7 +14,7 @@ import type { z } from 'zod';
 import {
   deriveArtifactReviewFollowUpTurnId,
   deriveArtifactReviewWorkerRequestId,
-  listExportableArtifactReviews,
+  listExportableArtifactReviewsForFollowUpTurn,
 } from '../artifact-reviews.js';
 import {
   StructuredWorkerDelegationRequestSchema,
@@ -22,8 +23,9 @@ import {
 import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
+  type CoreSchedulerQueueEntry,
+  findAdmittedSchedulerEntryForTurn,
   findSchedulerAdmissionForWorkerLineage,
-  listSchedulerAdmissionEntriesForWorkspace,
   type SchedulerExecutionLineage,
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
@@ -45,7 +47,10 @@ import {
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import { readExternalTriggerPollSource } from './external-trigger-source.js';
 import { goalPlanDigest, readNativeGoalView } from './goal-owner.js';
-import { listThreadPendingRequests, pendingRequestSystemActor } from './pending-requests.js';
+import {
+  listWorkerOutcomePendingRequestsForTurn,
+  pendingRequestSystemActor,
+} from './pending-requests.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 
@@ -93,6 +98,38 @@ function readTaskLink(db: WorkspaceDb, threadId: string) {
   return link;
 }
 
+/** Resolves admitted scheduler entries on one exact Thread through its indexed Turn set, never a Workspace scan. */
+function listAdmittedSchedulerEntriesForThread(
+  coreDb: CoreDb,
+  db: WorkspaceDb,
+  lineage: Pick<SchedulerExecutionLineage, 'workspaceId' | 'threadId' | 'turnId'>
+): CoreSchedulerQueueEntry[] {
+  const rows = db.sqlite
+    .prepare('SELECT id FROM control_turns WHERE thread_id = ? ORDER BY admission_order ASC')
+    .all(lineage.threadId) as Array<{ id: string }>;
+  const seenTurns = new Set<string>();
+  const entries: CoreSchedulerQueueEntry[] = [];
+  for (const { id } of rows) {
+    seenTurns.add(id);
+    const entry = findAdmittedSchedulerEntryForTurn(coreDb, {
+      workspaceId: lineage.workspaceId,
+      threadId: lineage.threadId,
+      turnId: id,
+    });
+    if (entry) entries.push(entry);
+  }
+  if (!seenTurns.has(lineage.turnId)) {
+    const current = findAdmittedSchedulerEntryForTurn(coreDb, lineage);
+    if (current) entries.push(current);
+  }
+  entries.sort(
+    (left, right) =>
+      compareCodeUnits(left.enqueuedAt, right.enqueuedAt) ||
+      compareCodeUnits(left.queueEntryId, right.queueEntryId)
+  );
+  return entries;
+}
+
 /** Selects only the Task owner's original admission; preparation and current reads share this selector. */
 export function requiredTaskTurn(input: {
   readonly coreDb: CoreDb;
@@ -105,10 +142,7 @@ export function requiredTaskTurn(input: {
   if (db.workspaceId !== lineage.workspaceId) throw unavailable();
   const link = readTaskLink(db, lineage.threadId);
   if (!link) {
-    const entries = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-      workspaceId: lineage.workspaceId,
-      statuses: ['admitted'],
-    }).filter((entry) => entry.threadId === lineage.threadId);
+    const entries = listAdmittedSchedulerEntriesForThread(coreDb, db, lineage);
     const current = entries.find((entry) => entry.turnId === lineage.turnId);
     if (!current || schedulerAdmissionInputHash(current) !== current.inputHash) throw unavailable();
     // Native Turn metadata and the owning admission are durable even after command pruning.
@@ -188,20 +222,18 @@ export function requiredTaskTurn(input: {
     const exact = originals.find((entry) => entry.turnId === lineage.turnId);
     if (exact) return exact;
     // Pending owns outcome ancestry; its retained delivery cannot be replaced by a new input.
-    const pending = listThreadPendingRequests(db.sqlite, lineage.workspaceId, lineage.threadId);
-    const reviews = listExportableArtifactReviews(db);
     let sourceTurnId = lineage.turnId;
     const visited = new Set<string>();
     while (true) {
       if (visited.has(sourceTurnId)) throw unavailable();
       visited.add(sourceTurnId);
-      const causes = pending.filter(
-        (record) =>
-          record.deliveryTurnId === sourceTurnId &&
-          record.deliveryCause === 'outcome' &&
-          record.requesterKind === 'worker'
+      const causes = listWorkerOutcomePendingRequestsForTurn(
+        db.sqlite,
+        lineage.workspaceId,
+        lineage.threadId,
+        sourceTurnId
       );
-      const reviewCauses = reviews.filter((review) => review.followUpTurnId === sourceTurnId);
+      const reviewCauses = listExportableArtifactReviewsForFollowUpTurn(db, sourceTurnId);
       if (causes.length && reviewCauses.length) throw unavailable();
       const receiving = entries.find((entry) => entry.turnId === sourceTurnId);
       if (!receiving) throw unavailable();
@@ -294,10 +326,7 @@ export function requiredTaskTurn(input: {
   const goal = readNativeGoalView(db, link.goalId).goal;
   if (!goal || goal.workspaceId !== lineage.workspaceId) throw unavailable();
   const responsibleUserId = goal.responsibleUserId;
-  const originals = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-    workspaceId: lineage.workspaceId,
-    statuses: ['admitted'],
-  }).filter(
+  const originals = listAdmittedSchedulerEntriesForThread(coreDb, db, lineage).filter(
     (entry) =>
       entry.threadId === lineage.threadId &&
       entry.requestId &&
@@ -419,7 +448,6 @@ export function readGoalTaskPolicyContext(input: {
   // Card edits do not steer a running Task. Cancellation and active Plan replacement do end use.
   // Later Turns have their own Worker/package and can have a different human trigger.
   // Native Pending cause identifies system-authored frozen input; it supplies no Task scope.
-  const pending = listThreadPendingRequests(db.sqlite, lineage.workspaceId, lineage.threadId);
   const readWorkerSource = (scope: SchedulerExecutionLineage, turn: Omit<Turn, 'items'>) => {
     const admission = findSchedulerAdmissionForWorkerLineage(coreDb, scope);
     if (
@@ -443,13 +471,12 @@ export function readGoalTaskPolicyContext(input: {
     );
     const attempt = attempts[0];
     const checkpoint = getWorkerCheckpoint(db, scope.workspaceId, scope.threadId, scope.turnId);
-    const outcomeInitiated = pending.some(
-      (record) =>
-        record.deliveryTurnId === turn.id &&
-        record.deliveryCause === 'outcome' &&
-        record.requesterKind === 'worker' &&
-        record.agentId === admission.requestedAgentId
-    );
+    const outcomeInitiated = listWorkerOutcomePendingRequestsForTurn(
+      db.sqlite,
+      scope.workspaceId,
+      scope.threadId,
+      turn.id
+    ).some((record) => record.agentId === admission.requestedAgentId);
     // Direct Task checkpoints hash the original entry request before its structured expansion.
     // Exact structured bytes and their canonical context digest are checked below.
     const initiatingItemId = deriveEntityId('it', ['task-user', turn.id]);

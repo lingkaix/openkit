@@ -844,6 +844,35 @@ export function findNextDispatchableSchedulerAdmissionEntry(
   );
 }
 
+/** Resolves the unique admitted scheduler entry for one exact Turn using the partial Turn index. */
+export function findAdmittedSchedulerEntryForTurn(
+  coreDb: CoreDb,
+  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+): CoreSchedulerQueueEntry | null {
+  const row = coreDb.sqlite
+    .prepare(
+      `${schedulerAdmissionSelectSql()} WHERE turn_id = ? AND workspace_id = ? AND thread_id = ? AND status = 'admitted'`
+    )
+    .get(lineage.turnId, lineage.workspaceId, lineage.threadId) as
+    | SchedulerAdmissionEntryRow
+    | undefined;
+  return row ? mapSchedulerAdmissionEntryRow(row) : null;
+}
+
+/** Lists scheduler admission entries across all statuses for one exact Turn without scanning the Workspace. */
+export function listSchedulerAdmissionEntriesForTurn(
+  coreDb: CoreDb,
+  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+): CoreSchedulerQueueEntry[] {
+  return (
+    coreDb.sqlite
+      .prepare(
+        `${schedulerAdmissionSelectSql()} WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? ORDER BY enqueued_at ASC, queue_entry_id ASC`
+      )
+      .all(lineage.workspaceId, lineage.threadId, lineage.turnId) as SchedulerAdmissionEntryRow[]
+  ).map(mapSchedulerAdmissionEntryRow);
+}
+
 /** Resolves exactly one accepted product request for current authority checks. */
 export function findSchedulerAdmissionForTurn(
   coreDb: CoreDb,

@@ -126,12 +126,7 @@ export function preparePolicyConfiguration(input: {
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
   // A working default is reviewed in the first human's exact candidate, never written at boot.
   // A prior native human policy-write admission also prevents backfill after explicit removal.
-  const reviewed = listServerPermissionDecisions(input.coreDb).some(
-    (decision) =>
-      decision.action === 'workspace.configure' &&
-      decision.result === 'allow' &&
-      (decision.contextSummary as { operation?: unknown } | null)?.operation === 'policy.write'
-  );
+  const reviewed = listServerPermissionDecisions(input.coreDb, { kind: 'policy-write' }).length > 0;
   if (
     !reviewed &&
     !proposed.statements.some(
@@ -512,22 +507,15 @@ export function preparePolicyConfiguration(input: {
 export function readAdmittedPolicyDocument(coreDb: CoreDb, input: unknown): PolicyDocumentV1 {
   const document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
   if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
-  const decisions = listServerPermissionDecisions(coreDb);
   let current = document;
   for (let depth = 0; depth <= SECURITY_CONTAINMENT_LIMITS.currentServer; depth++) {
     if (!current.statements.some((statement) => statement.state !== 'inactive')) return document;
     const revision = policyDigest(current);
-    const admitted = decisions.some((decision) => {
-      const context = decision.contextSummary as { operation?: unknown } | null;
-      const resource = decision.resourceSummary as { policyRevision?: unknown } | null;
-      return (
-        decision.action === 'workspace.configure' &&
-        context?.operation === 'policy.write' &&
-        decision.result === 'allow' &&
-        resource?.policyRevision === revision
-      );
-    });
-    if (admitted) return document;
+    if (
+      listServerPermissionDecisions(coreDb, { kind: 'policy-write', policyRevision: revision })
+        .length > 0
+    )
+      return document;
     // Peel only a native-verified exact single restriction, never an unproved changed grant.
     const quarantines = current.statements.filter(
       (statement) =>
@@ -561,12 +549,11 @@ export function readAdmittedPolicyDocument(coreDb: CoreDb, input: unknown): Poli
         !original.control.outputRefs.includes(`policy:${revision}`) ||
         !original.control.outputRefs.includes(`quarantine:${quarantine.id}`) ||
         !original.control.authorityRefs.includes(policyDigest(before)) ||
-        !decisions.some(
-          (decision) =>
-            decision.decisionId === original.control.permittingDecisionRef &&
-            decision.action === 'security.containment' &&
-            decision.result === 'allow'
-        )
+        !original.control.permittingDecisionRef ||
+        listServerPermissionDecisions(coreDb, {
+          kind: 'containment',
+          decisionId: original.control.permittingDecisionRef,
+        }).length === 0
       )
         continue;
       previous = before;

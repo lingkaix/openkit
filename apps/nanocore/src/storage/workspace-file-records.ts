@@ -175,6 +175,7 @@ import {
   type ControlStoreProductReadHandle,
   type ControlThreadTurnSnapshot,
   getWorkspaceProductReadHandle,
+  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
   readItemLineage,
   readThreadAdmissionHead,
@@ -861,11 +862,6 @@ export function nativeProductScope(
   };
 }
 
-const rawProductStatements = new WeakMap<
-  Database.Database,
-  Map<ControlProductKind, Database.Statement>
->();
-
 /** Materializes validated metadata in the borrowed connection or an owned short read snapshot. */
 export function readNativeProduct(
   scope: Pick<NativeProductScope, 'path' | 'owner' | 'sqlite'>,
@@ -873,48 +869,38 @@ export function readNativeProduct(
   id: string,
   existingReader?: ControlStoreProductReadHandle
 ): ControlProductSnapshot | undefined {
+  const borrowedShared =
+    !existingReader &&
+    !scope.sqlite &&
+    scope.owner.kind === 'workspace' &&
+    hasActiveWorkspaceMainReadHandle(scope.path);
   const reader =
-    existingReader ?? openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
+    existingReader ??
+    (borrowedShared
+      ? getWorkspaceProductReadHandle(scope.path, scope.owner)
+      : openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite));
   const sqlite = reader.sqlite;
   try {
-    return sqlite.transaction(() => {
-      const known = reader.get(kind, id);
-      if (!known) return undefined;
-      const table = {
-        workspace: 'control_workspaces',
-        thread: 'control_threads',
-        turn: 'control_turns',
-        'agent-session': 'control_agent_sessions',
-      }[kind];
-      let prepared = rawProductStatements.get(sqlite);
-      if (!prepared) {
-        prepared = new Map();
-        rawProductStatements.set(sqlite, prepared);
-      }
-      let statement = prepared.get(kind);
-      if (!statement) {
-        statement = sqlite.prepare(`SELECT record_json FROM ${table} WHERE id=?`);
-        prepared.set(kind, statement);
-      }
-      const raw = statement.get(id) as {
-        record_json: string;
-      };
-      const rawRecord = JSON.parse(raw.record_json) as Record<string, unknown>;
+    const execute = () => {
+      const decoded = reader.getWithRawRecord(kind, id);
+      if (!decoded) return undefined;
+      const rawRecord = decoded.rawRecord;
       if (kind === 'turn') {
         // Collection state belongs only to the native observation owner.
         delete rawRecord.observationCounter;
         delete rawRecord.observationCutoff;
       }
       return {
-        revision: known.revision,
-        record: preserveDescriptiveRecord(rawRecord, known.record, known.record) as Record<
+        revision: decoded.revision,
+        record: preserveDescriptiveRecord(rawRecord, decoded.record, decoded.record) as Record<
           string,
           unknown
         >,
       };
-    })();
+    };
+    return kind === 'turn' && !sqlite.inTransaction ? sqlite.transaction(execute)() : execute();
   } finally {
-    if (!existingReader) reader.close();
+    if (!existingReader && !borrowedShared) reader.close();
   }
 }
 

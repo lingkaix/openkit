@@ -139,7 +139,7 @@ import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import { pendingToolResult, raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import {
   executionCallIdForRequest,
-  listThreadPendingRequests,
+  listOpenThreadPendingRequests,
   type PendingRequestRecord,
   type RaisePendingRequestInput,
 } from './runtime/pending-requests.js';
@@ -799,13 +799,6 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                   })
                 )
                   throw mcpDeniedError();
-                const toolConditions = currentWorkerMcpPermissions(
-                  input,
-                  environmentPackage,
-                  serverId,
-                  request.params.name,
-                  activeWorkspaceDb!
-                );
                 const authority = currentMcpPolicyAuthority({
                   input,
                   environmentPackage,
@@ -816,7 +809,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                 // Exact Tool conditions are additional constraints, never the global process gate.
                 if (
                   authority.kernel.effect !== 'allow' ||
-                  toolConditions.some((rule) => rule.effect === 'require_approval')
+                  authority.toolConditions.some((rule) => rule.effect === 'require_approval')
                 )
                   throw mcpDeniedError();
               };
@@ -1761,34 +1754,32 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         input.workspaceDb.dataRoot,
         input.workspaceDb.workspaceId
       );
-      const replay = reader.sqlite.transaction(() => {
-        return reader.sqlite
-          .prepare(
-            `SELECT
+      const replay = reader.sqlite
+        .prepare(
+          `SELECT
            schema_version, workspace_id, thread_id, turn_id, item_id, agent_id, agent_session_id,
            package_snapshot_id, capability_id, family, operation, provider_ref, service_ref, status
          FROM capability_calls
          WHERE call_id = ?`
-          )
-          .get(requestCallId) as
-          | {
-              schema_version: number;
-              agent_id: string;
-              agent_session_id: string;
-              capability_id: string;
-              family: string;
-              item_id: string | null;
-              operation: string;
-              package_snapshot_id: string;
-              provider_ref: string | null;
-              service_ref: string | null;
-              status: string;
-              thread_id: string | null;
-              turn_id: string | null;
-              workspace_id: string;
-            }
-          | undefined;
-      })();
+        )
+        .get(requestCallId) as
+        | {
+            schema_version: number;
+            agent_id: string;
+            agent_session_id: string;
+            capability_id: string;
+            family: string;
+            item_id: string | null;
+            operation: string;
+            package_snapshot_id: string;
+            provider_ref: string | null;
+            service_ref: string | null;
+            status: string;
+            thread_id: string | null;
+            turn_id: string | null;
+            workspace_id: string;
+          }
+        | undefined;
       if (replay) {
         readRetainedV1({ schemaVersion: replay.schema_version }, () => undefined);
         if (
@@ -2043,7 +2034,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
           duplicate ??
           (await raiseRecordedPendingRequest(input.input.store, input.workspaceDb.sqlite, capture));
         assertReviewCurrent();
-        if (!input.input.store.listAllItems().some((item) => item.id === raised.requestItemId))
+        if (!storedWorkspaceItem(input.input.store, raised.workspaceId, raised.requestItemId))
           await input.input.store.createItem({
             id: raised.requestItemId,
             owner: { kind: 'workspace', workspaceId: raised.workspaceId },
@@ -2744,16 +2735,13 @@ function currentWorkerMcpPermissions(
   const db =
     workspaceDb ??
     borrowWorkspaceReadDb(input.coreDb!.dataRoot, environmentPackage.scope.workspaceId);
-  return db.sqlite.transaction(() => {
-    const authority = currentMcpPolicyAuthority({
-      input,
-      environmentPackage,
-      serverId,
-      toolName,
-      workspaceDb: db,
-    });
-    return authority.toolConditions;
-  })();
+  return currentMcpPolicyAuthority({
+    input,
+    environmentPackage,
+    serverId,
+    toolName,
+    workspaceDb: db,
+  }).toolConditions;
 }
 
 /** Captures current Kernel facts, preserving strict dependency errors and typing only uncaptured authority refusal. */
@@ -2937,6 +2925,7 @@ function currentMcpPolicyAuthority(
       toolName: input.toolName,
     },
     humanKernel: kernel,
+    context,
   };
   let task: ReturnType<GoalTaskPolicyService['readTaskDecision']> = null;
   let authorizationUses: InterceptionInput['authorizationUses'] = [];
@@ -3578,7 +3567,7 @@ async function ensureMcpDefinitionReview(
     schemaDigest: admission.contentDigest,
   };
   if (
-    listThreadPendingRequests(input.workspaceDb.sqlite, scope.workspaceId, scope.threadId).some(
+    listOpenThreadPendingRequests(input.workspaceDb.sqlite, scope.workspaceId, scope.threadId).some(
       (record) =>
         record.kind === 'approval' &&
         record.serverId === null &&

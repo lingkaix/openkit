@@ -265,6 +265,7 @@ import {
   closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
   getWorkspaceProductReadHandle,
+  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
 } from '../storage/control-store-product-records.js';
 import {
@@ -5767,7 +5768,13 @@ export class FsStore {
       return current;
     const scope = this.dataRoot ? this.nativeScope({ kind: 'workspace', workspaceId }) : undefined;
     if (!scope) return current;
-    const reader = openControlStoreProductReadHandle(scope.path, scope.owner);
+    const borrowedShared =
+      !scope.sqlite &&
+      scope.owner.kind === 'workspace' &&
+      hasActiveWorkspaceMainReadHandle(scope.path);
+    const reader = borrowedShared
+      ? getWorkspaceProductReadHandle(scope.path, scope.owner)
+      : openControlStoreProductReadHandle(scope.path, scope.owner, scope.sqlite);
     let exceeded: boolean;
     let binding: { revision: number; record: Record<string, unknown> } | undefined;
     try {
@@ -5780,14 +5787,14 @@ export class FsStore {
       )
         return current;
       if (!current.segmentation) {
-        const previous = readNativeProduct(scope, 'thread', current.id)!;
+        const previous = readNativeProduct(scope, 'thread', current.id, reader)!;
         binding = { revision: previous.revision, record: previous.record };
       }
       const cap = current.segmentation ?? DEFAULT_THREAD_SEGMENTATION;
       const usage = threadSegmentUsage(reader.sqlite, current.id);
       exceeded = usage.lines > cap.maxObservationLines || usage.bytes > cap.maxBytes;
     } finally {
-      reader.close();
+      if (!borrowedShared) reader.close();
     }
     if (binding) {
       // This is a new operational declaration at an admitted boundary; old events and Turn bindings stay unchanged.

@@ -7,7 +7,7 @@ import type {
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { allocateEntityId } from '@openkit/protocol';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
-import type { CoreDb } from './storage/db.js';
+import { type CoreDb, invalidateWorkspaceLifecycleProjection } from './storage/db.js';
 
 const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -763,6 +763,7 @@ export function retireQuarantinedWorkspaceRegistry(input: {
     )
     .run(new Date().toISOString(), input.workspaceId, input.expectedRegistryRevision);
   if (changed.changes !== 1) throw new Error('Workspace retirement registry transition changed.');
+  invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -798,6 +799,7 @@ export function beginWorkspaceDeletion(
   if (changed.changes !== 1) {
     throw new Error('Workspace deletion registry transition was contradicted.');
   }
+  invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -842,6 +844,7 @@ export function completeWorkspaceDeletion(
   if (changed.changes !== 1) {
     throw new Error('Workspace deletion terminal registry transition was contradicted.');
   }
+  invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -866,6 +869,7 @@ export function recoverDeletedWorkspaceRegistry(input: {
       input.expectedRegistryRevision
     );
   if (changed.changes !== 1) throw new Error('Deleted Workspace recovery registry changed.');
+  invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -894,6 +898,7 @@ export function insertInitialWorkspaceRegistry(
     )
     .run(workspaceId, ownerUserId);
   if (published.changes !== 1) throw new Error('Fresh Workspace publication was contradicted.');
+  invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
 }
 
 /** Seeds initial membership on the original Core transaction without reviving an existing row. */

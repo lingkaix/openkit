@@ -8,6 +8,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { readNativeGoalView } from '../runtime/goal-owner.js';
 import {
+  type GoalTaskPolicyContext,
   type GoalTaskPolicyReadPort,
   readGoalTaskPolicyContext,
 } from '../runtime/goal-task-policy-context.js';
@@ -25,6 +26,8 @@ export interface GoalTaskEvaluationInput {
   readonly operation: string;
   readonly resource: z.infer<typeof PolicyResourceV1Schema>;
   readonly humanKernel: PolicyDecision;
+  /** Optional already-sampled current Task context from the enclosing synchronous policy check. */
+  readonly context?: GoalTaskPolicyContext | null;
 }
 
 /** Joins the canonical Task reader and current Policy owner without retaining another envelope. */
@@ -34,12 +37,15 @@ export function createGoalTaskPolicyService(deps: {
   readonly domains?: Pick<GoalDomainPolicyService, 'read' | 'readForDecision' | 'readPermissions'>;
 }) {
   function evaluate(input: GoalTaskEvaluationInput, decision?: PolicyUseDecision) {
-    const context = readGoalTaskPolicyContext({
-      coreDb: deps.coreDb,
-      store: deps.store,
-      db: input.workspaceDb,
-      lineage: input.lineage,
-    });
+    const context =
+      input.context !== undefined
+        ? input.context
+        : readGoalTaskPolicyContext({
+            coreDb: deps.coreDb,
+            store: deps.store,
+            db: input.workspaceDb,
+            lineage: input.lineage,
+          });
     if (!context) return null;
     if (
       input.subject.principal.kind !== 'agent' ||
