@@ -43,20 +43,26 @@ describe('provider config schema', () => {
     );
   });
 
-  it('derives server provider fields from the canonical profile schema', () => {
-    const sharedFields = [
-      'baseUrl',
-      'defaultModel',
-      'displayName',
-      'extensions',
-      'id',
-      'kind',
-      'models',
-      'secretRef',
-    ] as const;
+  it('keeps server provider validation aligned with the canonical profile fields', () => {
+    const sharedProvider = {
+      baseUrl: 'https://api.example.com',
+      defaultModel: 'gpt-5',
+      displayName: 'OpenAI',
+      extensions: { vendorNamespace: { future: true } },
+      id: 'openai',
+      kind: 'direct' as const,
+      models: ['gpt-5'],
+      secretRef: 'secret://openai',
+      vendor: 'openai',
+    };
 
-    for (const field of sharedFields) {
-      expect(OpenKitProviderInstanceSchema.shape[field]).toBe(ProviderProfileSchema.shape[field]);
+    const credentialBaseUrl = 'https://FAKE_user:FAKE_secret@api.example.com';
+    for (const schema of [ProviderProfileSchema, OpenKitProviderInstanceSchema]) {
+      expect(schema.parse(sharedProvider)).toEqual(sharedProvider);
+      expect(schema.safeParse({ ...sharedProvider, baseUrl: credentialBaseUrl }).success).toBe(
+        false
+      );
+      expect(schema.safeParse({ ...sharedProvider, models: [] }).success).toBe(false);
     }
 
     const provider = {

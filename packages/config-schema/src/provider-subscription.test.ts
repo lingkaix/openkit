@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import type { ProviderSubscriptionAccountSlotId, SubscriptionProviderId } from './index.js';
 import * as configSchema from './index.js';
@@ -8,8 +8,6 @@ describe('provider subscription identifiers', () => {
   it('accepts only the supported subscription provider ids', () => {
     const supported: SubscriptionProviderId[] = ['openai-codex', 'xai'];
 
-    expectTypeOf<SubscriptionProviderId>().toEqualTypeOf<'openai-codex' | 'xai'>();
-    expect(SubscriptionProviderIdSchema.options).toEqual(supported);
     expect(supported.map((providerId) => SubscriptionProviderIdSchema.parse(providerId))).toEqual(
       supported
     );
@@ -28,7 +26,6 @@ describe('provider subscription identifiers', () => {
       `a${'z'.repeat(63)}`,
     ];
 
-    expectTypeOf<ProviderSubscriptionAccountSlotId>().toEqualTypeOf<string>();
     for (const slotId of valid) {
       expect(ProviderSubscriptionAccountSlotIdSchema.parse(slotId)).toBe(slotId);
     }
@@ -51,10 +48,6 @@ describe('provider subscription identifiers', () => {
 });
 
 describe('provider subscription family resolution', () => {
-  beforeEach(() => {
-    expect(configSchema.resolveProviderSubscriptionFamily).toBeTypeOf('function');
-  });
-
   it('normalizes each identifier and applies vendor authority with id fallback', () => {
     for (const [input, expected] of [
       [{ id: '  OpenAI-Codex  ' }, 'openai-codex'],

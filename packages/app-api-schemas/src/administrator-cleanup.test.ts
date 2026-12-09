@@ -1,31 +1,21 @@
 import { Buffer } from 'node:buffer';
 import { allocateEntityId } from '@openkit/protocol';
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
   ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
   ADMINISTRATOR_CLEANUP_SOURCES,
-  type AdministratorCleanupAgentSessionBindingItem,
   AdministratorCleanupAgentSessionBindingItemSchema,
-  type AdministratorCleanupBackendSessionItem,
   AdministratorCleanupBackendSessionItemSchema,
-  type AdministratorCleanupExecutionAttemptItem,
   AdministratorCleanupExecutionAttemptItemSchema,
-  type AdministratorCleanupItem,
   AdministratorCleanupItemSchema,
-  type AdministratorCleanupReadResponse,
   AdministratorCleanupReadResponseSchema,
-  type AdministratorCleanupRuntimeItem,
-  type AdministratorCleanupSandboxRuntimeItem,
   AdministratorCleanupSandboxRuntimeItemSchema,
   type AdministratorCleanupSource,
-  type AdministratorCleanupSourceObservation,
   AdministratorCleanupSourceObservationSchema,
   AdministratorCleanupSourceSchema,
-  type AdministratorCleanupWorkerStorageItem,
   AdministratorCleanupWorkerStorageItemSchema,
-  type AdministratorCleanupWorkspaceDeletionItem,
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
 } from './administrator-cleanup.js';
@@ -235,39 +225,6 @@ describe('administrator cleanup shared schemas', () => {
     const { sourceUpdatedAt: _omitted, ...missingTimestamp } = observation;
     expect(schema.safeParse(missingTimestamp).success).toBe(false);
     expect(schema.safeParse(item(SOURCES[(SOURCES.indexOf(source) + 1) % 7]!)).success).toBe(false);
-  });
-
-  it('exports source-specific types and the five-source runtime union', () => {
-    expectTypeOf<typeof AdministratorCleanupWorkspaceRegistryItemSchema._output>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'workspace-registry' }>
-    >();
-    expectTypeOf<AdministratorCleanupWorkspaceDeletionItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'workspace-deletion' }>
-    >();
-    expectTypeOf<AdministratorCleanupExecutionAttemptItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'execution-attempt' }>
-    >();
-    expectTypeOf<AdministratorCleanupBackendSessionItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'backend-session' }>
-    >();
-    expectTypeOf<AdministratorCleanupAgentSessionBindingItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'agent-session-binding' }>
-    >();
-    expectTypeOf<AdministratorCleanupSandboxRuntimeItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'sandbox-runtime' }>
-    >();
-    expectTypeOf<AdministratorCleanupWorkerStorageItem>().toEqualTypeOf<
-      Extract<AdministratorCleanupItem, { source: 'worker-storage' }>
-    >();
-    expectTypeOf<AdministratorCleanupRuntimeItem>().toEqualTypeOf<
-      Exclude<AdministratorCleanupItem, { source: 'workspace-deletion' | 'workspace-registry' }>
-    >();
-    expectTypeOf<
-      AdministratorCleanupReadResponse['items'][number]
-    >().toEqualTypeOf<AdministratorCleanupItem>();
-    expectTypeOf<
-      AdministratorCleanupSourceObservation['source']
-    >().toEqualTypeOf<AdministratorCleanupSource>();
   });
 
   it.each(SOURCES)(

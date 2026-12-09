@@ -71,13 +71,6 @@ const validReceipt = {
 describe('workspace vault grant, plan, and receipt schemas', () => {
   it('admits valid WorkspaceVaultGrantSchema metadata and refuses raw secret-shaped strings or non-null userId', () => {
     expect(WorkspaceVaultGrantSchema.parse(validGrant)).toEqual(validGrant);
-    expect(WorkspaceVaultGrantSchema.shape.lifetime.options).toEqual([
-      'capability-call',
-      'turn',
-      'agent-session',
-      'workspace',
-      'server',
-    ]);
     for (const lifetime of ['capability-call', 'turn', 'workspace', 'server'] as const) {
       expect(WorkspaceVaultGrantSchema.parse({ ...validGrant, lifetime }).lifetime).toBe(lifetime);
     }

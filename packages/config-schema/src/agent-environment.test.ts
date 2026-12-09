@@ -488,14 +488,13 @@ describe('agent environment package schema', () => {
   it('accepts only embedded AEP schemaVersion 1', () => {
     const current = openshellPackageFixture() as Record<string, unknown>;
 
-    expect(AgentEnvironmentPackageSchema.shape.schemaVersion.safeParse(1).success).toBe(true);
-    expect(AgentEnvironmentPackageSchema.shape.schemaVersion.safeParse(4).success).toBe(false);
-    expect(AgentEnvironmentPackageSchema.shape.schemaVersion.safeParse(3).success).toBe(false);
-    expect(AgentEnvironmentPackageSchema.shape.schemaVersion.safeParse(2).success).toBe(false);
     expect(AgentEnvironmentPackageSchema.parse(current).schemaVersion).toBe(1);
-    expect(AgentEnvironmentPackageSchema.safeParse({ ...current, schemaVersion: 4 }).success).toBe(
-      false
-    );
+    for (const schemaVersion of [undefined, 2, 3, 4]) {
+      const candidate = { ...current };
+      if (schemaVersion === undefined) delete candidate.schemaVersion;
+      else candidate.schemaVersion = schemaVersion;
+      expect(AgentEnvironmentPackageSchema.safeParse(candidate).success).toBe(false);
+    }
   });
 
   it('accepts exactly one reference or immutable bounded build image projection', () => {
