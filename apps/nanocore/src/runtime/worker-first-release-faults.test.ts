@@ -3402,9 +3402,9 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
     });
     release.resolve();
     expect(await poll).toEqual({ status: 204, body: '' });
-    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.custodyReleasedAt).toBe(released);
-    expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.custodyReleasedAt).toBeNull();
-    expect(getVaultInjectionReceipt(f.coreDb, 'legacy')?.custodyReleasedAt).toBeNull();
+    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.exposureEndedAt).toBe(released);
+    expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.exposureEndedAt).toBeNull();
+    expect(getVaultInjectionReceipt(f.coreDb, 'legacy')?.exposureEndedAt).toBeNull();
   } finally {
     release.resolve();
     await poll?.catch(() => undefined);

@@ -2434,17 +2434,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const installedEnvironment = listVaultInjectionReceipts(this.coreDb).filter(
         (receipt) =>
           receipt.agentSessionId === departure.agentSessionId &&
-          receipt.custodyReleasedAt === null &&
+          receipt.exposureEndedAt === null &&
           receipt.exposureClass === 'guest-direct-bytes' &&
           getVaultInjectionPlan(this.coreDb, receipt.planId)?.injectionVisibility === 'runtime-env'
       );
       for (const receipt of installedEnvironment) {
         if (!departure.completedAt)
           throw new Error('Warm environment cleanup has no original close clock.');
-        await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-custody-release', {
+        await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-exposure-end', {
           receiptId: receipt.receiptId,
           agentSessionId: departure.agentSessionId,
-          releasedAt: departure.completedAt,
+          proof: {
+            kind: 'warm-env-close',
+            harnessInstanceId: result.harnessInstanceId,
+            operationId: result.operationId,
+            sequence: result.sequence,
+            completedAt: departure.completedAt,
+          },
         });
       }
     }
@@ -2604,7 +2610,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         receipt.agentSessionId === agentSessionId &&
         receipt.attemptId !== null &&
         receipt.exposureClass === 'guest-direct-bytes' &&
-        receipt.custodyReleasedAt === null &&
+        receipt.exposureEndedAt === null &&
         receipt.revocationStatus === 'active' &&
         getVaultGrant(this.coreDb, receipt.grantId)?.vaultReferenceId === referenceId &&
         getVaultInjectionPlan(this.coreDb, receipt.planId)?.backendCapabilityRequirement ===
@@ -2744,11 +2750,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (warmReceipt) {
           await getControlStoreWorkerClient().vault(
             this.coreDb,
-            'receipt-custody-release',
+            'receipt-exposure-end',
             {
               receiptId: warmReceipt.receiptId,
               agentSessionId: departure.agentSessionId,
-              releasedAt: completedAt,
+              proof: {
+                kind: 'warm-env-close',
+                harnessInstanceId: result.harnessInstanceId,
+                operationId: result.operationId,
+                sequence: result.sequence,
+                completedAt,
+              },
             },
             current
           );
@@ -8342,22 +8354,29 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const slot = 'runtime-credential-replace';
         // The carrier requires a non-empty source. The byte removes old material and is not a credential.
         const body = Buffer.from([0]);
+        const withdrawInput = {
+          incarnationId: resident.sandboxRuntimeId,
+          attachmentGeneration: sandbox.workerStorageBinding.attachmentGeneration,
+          entryKind: 'file',
+          relativePath,
+          sandboxId: resident.sandboxId,
+          slot,
+          body,
+          byteLength: body.byteLength,
+          executable: false,
+          sha256: `sha256:${sha256Hex(body)}`,
+        };
+        const withdrawRequestId = createNanoHostEffectRequest(
+          identity,
+          creator.attemptId,
+          'reference.import',
+          withdrawInput
+        ).requestId!;
         const imported = await this.effect(
           identity,
           creator.attemptId,
           'reference.import',
-          {
-            incarnationId: resident.sandboxRuntimeId,
-            attachmentGeneration: sandbox.workerStorageBinding.attachmentGeneration,
-            entryKind: 'file',
-            relativePath,
-            sandboxId: resident.sandboxId,
-            slot,
-            body,
-            byteLength: body.byteLength,
-            executable: false,
-            sha256: `sha256:${sha256Hex(body)}`,
-          },
+          withdrawInput,
           undefined,
           undefined,
           undefined,
@@ -8377,10 +8396,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (
           getVaultInjectionReceipt(this.coreDb, receiptId)?.exposureClass === 'guest-direct-bytes'
         )
-          await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-custody-release', {
+          await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-exposure-end', {
             receiptId,
             agentSessionId: predecessorId,
-            releasedAt: new Date().toISOString(),
+            proof: {
+              kind: 'warm-mount-withdraw',
+              creatorAttemptId: creator.attemptId,
+              requestId: withdrawRequestId,
+              mountAddress: mount.address,
+              priorHash: predecessor,
+              attachmentGeneration: sandbox.workerStorageBinding.attachmentGeneration,
+            },
           });
         mount.currentReceiptHash = cleared;
         mount.holder = null;

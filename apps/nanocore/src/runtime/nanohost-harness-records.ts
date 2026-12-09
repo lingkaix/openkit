@@ -8,6 +8,7 @@ import {
   isEntityId,
   readRetainedV1,
   responsibleUserIdForActor,
+  SandboxPhysicalStopResultSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
@@ -39,7 +40,10 @@ import {
   AgentSessionRecordSchema,
   AgentSessionRetainedStorageSchema,
 } from '../storage/workspace-file-records.js';
-import { findNamedAgentEnvironmentPackageSnapshotAtDataRoot } from './aep-snapshot-ledger.js';
+import {
+  findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
+  requireAgentEnvironmentPackageSnapshot,
+} from './aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
   isSandboxReleaseRefusalFenced,
@@ -52,6 +56,7 @@ import {
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempt-records.js';
 import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   readExecutionJournalEndedStep,
   readExecutionJournalInvocation,
@@ -72,6 +77,7 @@ import {
   nanoHostSandboxCompatibilityKey,
 } from './nanohost-compatibility.js';
 import {
+  createNanoHostEffectRequest,
   nanoHostBackendSessionId,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
@@ -82,6 +88,7 @@ import {
 } from './nanohost-runtime-target-records.js';
 import {
   getWorkerBackendSession,
+  readNanoHostCreatorForSession,
   readNanoHostOriginalPlacementForSandbox,
   readNanoHostWorkerLease,
 } from './worker-backend-session-records.js';
@@ -4404,6 +4411,551 @@ export function claimIdleCaptureDrainRecord(
 }
 
 export { getWorkerBackendSession, getWorkerStorageBindingForSandbox };
+
+type ExposureReceipt = {
+  readonly receiptId: string;
+  readonly planId: string;
+  readonly grantId: string;
+  readonly agentSessionId: string | null;
+  readonly attemptId: string | null;
+  readonly exposureClass: string | null;
+  readonly injectedAt: string;
+};
+type ExposurePlan = {
+  readonly planId: string;
+  readonly grantId: string;
+  readonly packageSnapshotId: string | null;
+  readonly injectionVisibility: string;
+  readonly targetPath: string | null;
+  readonly backendCapabilityRequirement: string;
+};
+type ExposureRetirementRef = {
+  readonly execution: {
+    readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+    readonly executionId: string;
+  };
+  readonly stepId: string;
+};
+export type VaultReceiptExposureEndProof =
+  | {
+      readonly kind: 'warm-env-close';
+      readonly harnessInstanceId: string;
+      readonly operationId: string;
+      readonly sequence: number;
+      readonly completedAt: string;
+    }
+  | {
+      readonly kind: 'warm-mount-overwrite';
+      readonly workspaceId: string;
+      readonly successorReceiptId: string;
+      readonly successorAttemptId: string;
+      readonly mountAddress: string;
+      readonly priorHash: string;
+      readonly attachmentGeneration: number;
+    }
+  | {
+      readonly kind: 'warm-mount-withdraw';
+      readonly creatorAttemptId: string;
+      readonly requestId: string;
+      readonly mountAddress: string;
+      readonly priorHash: string;
+      readonly attachmentGeneration: number;
+    }
+  | {
+      readonly kind: 'cold-member-retirement';
+      readonly workspaceId: string;
+      readonly retirementRef: ExposureRetirementRef;
+    }
+  | {
+      readonly kind: 'prelaunch-import-retirement';
+      readonly workspaceId: string;
+      readonly retirementRef: ExposureRetirementRef;
+      readonly mountAddress: string;
+      readonly priorHash: string | null;
+    };
+
+function failExposureEnd(message: string): never {
+  throw new Error(message);
+}
+
+function isoFromUnixNano(ns: bigint | null): string {
+  if (ns === null) failExposureEnd('Exposure end step has no completion timestamp.');
+  return new Date(Number(ns / 1_000_000n)).toISOString();
+}
+
+function readCommittedRetirementCover(
+  native: Database.Database,
+  retirementRef: ExposureRetirementRef
+) {
+  const rows = native
+    .prepare(`SELECT member_key AS memberKey, physical_key AS physicalKey,
+      record_json AS recordJson, schema_version AS schemaVersion
+      FROM worker_retirement_coverage WHERE retirement_ref=? ORDER BY member_key`)
+    .all(canonicalJson(retirementRef)) as {
+    memberKey: string;
+    physicalKey: string;
+    recordJson: string;
+    schemaVersion: number;
+  }[];
+  if (rows.length < 2 || rows[0]?.memberKey !== 'original')
+    failExposureEnd('Retirement release record is absent.');
+  const [originalRow, ...memberRows] = rows;
+  const stored = readRetainedV1(originalRow!, () => JSON.parse(originalRow!.recordJson)) as {
+    retirementRef: ExposureRetirementRef;
+    proof: {
+      claim?: { participantId?: string; sandboxIncarnation?: string };
+      membership?: { membershipRevision?: number; originalMemberSet?: string[] };
+      stop?: unknown;
+      observer?: { targetId?: string };
+    };
+    expectedRevision: number;
+    disposition: string;
+    releaseRevision: number;
+    memberDigest?: string;
+    memberDigests?: Readonly<Record<string, string>>;
+  };
+  const stop = SandboxPhysicalStopResultSchema.parse(stored.proof?.stop);
+  const claim = stored.proof?.claim;
+  const observerTargetId = stored.proof?.observer?.targetId;
+  const membership = stored.proof?.membership;
+  if (
+    stop.state !== 'deleted' ||
+    (stop.proofKind === 'exact'
+      ? stop.originPhysicalEpoch !== stop.observingPhysicalEpoch
+      : stop.originPhysicalEpoch === stop.observingPhysicalEpoch) ||
+    !isDeepStrictEqual(stored.retirementRef, retirementRef) ||
+    !['idle', 'detached-unknown'].includes(stored.disposition) ||
+    stored.releaseRevision !== stored.expectedRevision + 1 ||
+    stop.writerObservation?.state !== 'detached' ||
+    stop.sandboxId !== nanoHostSandboxId(stop.incarnationId) ||
+    claim?.sandboxIncarnation !== stop.incarnationId ||
+    typeof claim?.participantId !== 'string' ||
+    typeof observerTargetId !== 'string' ||
+    observerTargetId.length === 0
+  )
+    failExposureEnd('Retirement release record proof is invalid.');
+  const writer = stop.writerObservation;
+  const physicalKey = commandInputHash({
+    workspaceId: retirementRef.execution.owner.workspaceId,
+    incarnationId: stop.incarnationId,
+    epoch: stop.originPhysicalEpoch,
+    target: observerTargetId,
+    storageRef: writer.storageRef,
+    generation: writer.attachmentGeneration,
+  });
+  const memberIds = membership?.originalMemberSet ?? [claim.participantId];
+  if (
+    rows.some((row) => row.physicalKey !== physicalKey) ||
+    memberRows.length !== memberIds.length ||
+    (membership
+      ? stored.memberDigest !== undefined ||
+        !stored.memberDigests ||
+        !isDeepStrictEqual(Object.keys(stored.memberDigests).sort(), memberIds)
+      : stored.memberDigests !== undefined)
+  )
+    failExposureEnd('Retirement release record member set conflicts.');
+  const members = memberRows.map((memberRow, index) => {
+    const id = memberIds[index]!;
+    const p = readRetainedV1(memberRow, () => JSON.parse(memberRow.recordJson)) as {
+      participant_id: string;
+      attempt_id?: string;
+      thread_id?: string;
+      turn_id?: string;
+      agent_session_id?: string;
+      work_slot_ref: string;
+      disposition?: string;
+    };
+    const expectedDigest = membership ? stored.memberDigests?.[id] : stored.memberDigest;
+    if (
+      memberRow.memberKey !== `participant:${id}` ||
+      p.participant_id !== id ||
+      typeof p.work_slot_ref !== 'string' ||
+      commandInputHash(p) !== expectedDigest ||
+      (membership && p.disposition !== 'disposed')
+    )
+      failExposureEnd('Retirement release record participant conflicts.');
+    return p;
+  });
+  return { proof: { stop }, writer, members };
+}
+
+function readCommittedStopTimestamp(
+  coreDb: CoreDb,
+  workspace: WorkspaceDb,
+  retirementRef: ExposureRetirementRef,
+  stopRequestId: string
+): string {
+  const stopRef = {
+    execution: retirementRef.execution,
+    stepId: `s5-stop:${commandInputHash(retirementRef).slice(7)}`,
+  };
+  if (
+    workspace.sqlite
+      .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id=? AND step_id=?')
+      .get(stopRef.execution.executionId, stopRef.stepId)
+  ) {
+    const ended = readExecutionJournalEndedStep(workspace, stopRef);
+    if (ended.state === 'completed') return isoFromUnixNano(ended.span.endTimeUnixNano);
+  }
+  const idleRef = {
+    execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${stopRequestId}` },
+    stepId: `effect:${stopRequestId}`,
+  };
+  if (
+    coreDb.sqlite
+      .prepare('SELECT 1 FROM control_execution_steps WHERE execution_id=? AND step_id=?')
+      .get(idleRef.execution.executionId, idleRef.stepId)
+  ) {
+    const inv = readExecutionJournalInvocation(coreDb, idleRef);
+    const ended = readExecutionJournalEndedStep(coreDb, idleRef);
+    if (
+      inv.state === 'completed' &&
+      ended.state === 'completed' &&
+      inv.control.definitionVersion === CORE_IDLE_CLEANUP_EXECUTION_DEFINITION &&
+      inv.carriage.operation === 'sandbox.delete' &&
+      inv.carriage.requestId === stopRequestId
+    )
+      return isoFromUnixNano(ended.span.endTimeUnixNano);
+  }
+  failExposureEnd('Physical stop completion record is unavailable.');
+}
+
+function readCompletedWorkspaceImportTimestamp(
+  workspace: WorkspaceDb,
+  workspaceId: string,
+  attemptId: string,
+  requestId: string,
+  expectedTurnId?: string,
+  expectedBindingRef?: string
+): string {
+  const rows = workspace.sqlite
+    .prepare(`SELECT execution_id AS executionId, step_id AS stepId FROM control_execution_steps
+      WHERE json_extract(control_json, '$.definitionVersion')=?
+        AND json_extract(control_json, '$.attemptId')=?
+        AND json_extract(invocation_json, '$.carriage.operation')='reference.import'
+        AND json_extract(invocation_json, '$.carriage.requestId')=? LIMIT 2`)
+    .all(WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attemptId, requestId) as {
+    executionId: string;
+    stepId: string;
+  }[];
+  if (rows.length !== 1) failExposureEnd('Workspace mounted import receipt is unavailable.');
+  const ref = {
+    execution: {
+      owner: { kind: 'workspace' as const, workspaceId },
+      executionId: rows[0]!.executionId,
+    },
+    stepId: rows[0]!.stepId,
+  };
+  const inv = readExecutionJournalInvocation(workspace, ref);
+  const ended = readExecutionJournalEndedStep(workspace, ref);
+  if (
+    inv.state !== 'completed' ||
+    ended.state !== 'completed' ||
+    inv.control.attemptId !== attemptId ||
+    (expectedTurnId !== undefined && inv.control.workId !== expectedTurnId) ||
+    (expectedBindingRef !== undefined && inv.carriage.bindingRef !== expectedBindingRef)
+  )
+    failExposureEnd('Workspace mounted import receipt is incomplete.');
+  return isoFromUnixNano(ended.span.endTimeUnixNano);
+}
+
+/**
+ * Verifies the stored sink proof for one direct credential exposure class before Vault marks
+ * exposure ended. Returns the authoritative stored completion timestamp; never trusts caller clocks.
+ */
+export function verifyVaultReceiptExposureEndProof(input: {
+  readonly coreDb: CoreDb;
+  readonly native: Database.Database | undefined;
+  readonly receipt: ExposureReceipt;
+  readonly plan: ExposurePlan | null;
+  readonly proof: VaultReceiptExposureEndProof;
+  readonly now: string;
+  readonly getReceipt: (receiptId: string) => ExposureReceipt | null;
+  readonly getPlan: (planId: string) => ExposurePlan | null;
+  readonly readWorkspace: <T>(workspaceId: string, read: (workspace: WorkspaceDb) => T) => T;
+}): string {
+  const { coreDb, native, receipt, plan, proof, now, getReceipt, getPlan, readWorkspace } = input;
+  if (
+    !native ||
+    receipt.exposureClass !== 'guest-direct-bytes' ||
+    !receipt.attemptId ||
+    !receipt.agentSessionId ||
+    !plan ||
+    plan.grantId !== receipt.grantId
+  )
+    failExposureEnd('Credential exposure end requires a direct exposure receipt and held peer.');
+
+  const isLoginPlan =
+    plan.injectionVisibility === 'runtime-token' &&
+    plan.backendCapabilityRequirement === 'runtime-token:codex-login';
+  let endedAt: string;
+
+  if (proof.kind === 'warm-env-close') {
+    if (plan.injectionVisibility !== 'runtime-env' && !isLoginPlan)
+      failExposureEnd('Warm environment close cannot end a mounted-file exposure.');
+    const harness = requireHarness({ sqlite: native }, proof.harnessInstanceId);
+    const retained = readRetainedHarnessResult(harness);
+    if (
+      !retained ||
+      harness.operation !== 'session.close' ||
+      harness.operation_state !== 'settled' ||
+      harness.operation_id !== proof.operationId ||
+      harness.operation_sequence !== proof.sequence ||
+      retained.result.operationId !== proof.operationId ||
+      retained.result.sequence !== proof.sequence ||
+      harness.updated_at !== proof.completedAt ||
+      !harness.command_body_json ||
+      sha256Hex(harness.command_body_json) !== harness.command_fingerprint
+    )
+      failExposureEnd('Warm member close receipt is unavailable.');
+    const result = requireHarnessResult('session.close', retained.result, harness.max_active_turns);
+    const command = readJsonObject(harness.command_body_json);
+    requireDurableHarnessBody('session.close', command);
+    if (
+      result.disposition !== 'succeeded' ||
+      result.body.state !== 'closed' ||
+      result.body.privateState !== 'absent' ||
+      command.agentSessionId !== receipt.agentSessionId
+    )
+      failExposureEnd('Warm member close did not prove child stop and absent private state.');
+    requireConsumedHarnessResult(coreDb, harness, proof.completedAt);
+    const anchor = getWorkerBackendSession({ sqlite: native }, receipt.attemptId);
+    if (
+      !anchor ||
+      anchor.agentSessionId !== receipt.agentSessionId ||
+      nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !==
+        harness.sandbox_runtime_id
+    )
+      failExposureEnd('Warm member close incarnation conflicts with receipt attempt.');
+    endedAt = proof.completedAt;
+  } else if (proof.kind === 'warm-mount-overwrite') {
+    if (
+      plan.injectionVisibility !== 'runtime-file' ||
+      !plan.targetPath ||
+      proof.successorReceiptId === receipt.receiptId ||
+      proof.successorAttemptId === receipt.attemptId ||
+      proof.priorHash !== sha256Hex(receipt.receiptId)
+    )
+      failExposureEnd('Warm mount overwrite requires a distinct successor runtime-file receipt.');
+    const successor = getReceipt(proof.successorReceiptId);
+    const successorPlan = successor && getPlan(successor.planId);
+    const predecessorAnchor = getWorkerBackendSession({ sqlite: native }, receipt.attemptId);
+    const successorAnchor = getWorkerBackendSession({ sqlite: native }, proof.successorAttemptId);
+    if (
+      !successor ||
+      !successorPlan ||
+      successor.exposureClass !== 'guest-direct-bytes' ||
+      successor.attemptId !== proof.successorAttemptId ||
+      successorPlan.grantId !== successor.grantId ||
+      successorPlan.injectionVisibility !== 'runtime-file' ||
+      successorPlan.targetPath !== plan.targetPath ||
+      !predecessorAnchor ||
+      !successorAnchor ||
+      predecessorAnchor.agentSessionId !== receipt.agentSessionId ||
+      successorAnchor.agentSessionId !== successor.agentSessionId ||
+      successorAnchor.workspaceId !== proof.workspaceId ||
+      predecessorAnchor.sandboxBindingRef !== successorAnchor.sandboxBindingRef ||
+      predecessorAnchor.originPhysicalEpoch !== successorAnchor.originPhysicalEpoch
+    )
+      failExposureEnd('Warm mount overwrite lineage conflicts.');
+    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
+      predecessorAnchor.backendSessionId
+    );
+    if (
+      incarnationId !== nanoHostIncarnationIdFromBackendSessionId(successorAnchor.backendSessionId)
+    )
+      failExposureEnd('Warm mount overwrite incarnation differs.');
+    const expectedRequestId = createNanoHostEffectRequest(
+      successorAnchor,
+      proof.successorAttemptId,
+      'reference.import',
+      {
+        incarnationId,
+        attachmentGeneration: proof.attachmentGeneration,
+        entryKind: 'file',
+        relativePath: `${proof.mountAddress}/${proof.priorHash}/${sha256Hex(proof.successorReceiptId)}`,
+        sandboxId: nanoHostSandboxId(incarnationId),
+        slot: 'runtime-credential-replace',
+        executable: false,
+      }
+    ).requestId!;
+    endedAt = readWorkspace(proof.workspaceId, (workspace) =>
+      readCompletedWorkspaceImportTimestamp(
+        workspace,
+        proof.workspaceId,
+        proof.successorAttemptId,
+        expectedRequestId,
+        undefined,
+        successorAnchor.sandboxBindingRef
+      )
+    );
+  } else if (proof.kind === 'warm-mount-withdraw') {
+    if (plan.injectionVisibility !== 'runtime-file' || !plan.targetPath)
+      failExposureEnd('Warm mount withdrawal applies only to runtime-file exposure.');
+    const anchor = getWorkerBackendSession({ sqlite: native }, receipt.attemptId);
+    const creator = anchor && readNanoHostCreatorForSession({ sqlite: native }, anchor);
+    if (
+      !anchor ||
+      !creator ||
+      anchor.agentSessionId !== receipt.agentSessionId ||
+      creator.attemptId !== proof.creatorAttemptId
+    )
+      failExposureEnd('Warm mount withdrawal creator lineage conflicts.');
+    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId);
+    const body = Buffer.from([0]);
+    const withdrawInput = {
+      incarnationId,
+      attachmentGeneration: proof.attachmentGeneration,
+      entryKind: 'file',
+      relativePath: `${proof.mountAddress}/${proof.priorHash}/${sha256Hex(`${receipt.receiptId}:${proof.mountAddress}:withdraw`)}`,
+      sandboxId: nanoHostSandboxId(incarnationId),
+      slot: 'runtime-credential-replace',
+      body,
+      byteLength: 1,
+      executable: false,
+      sha256: `sha256:${sha256Hex(body)}`,
+    };
+    const expectedReq = createNanoHostEffectRequest(
+      creator,
+      creator.attemptId,
+      'reference.import',
+      withdrawInput
+    ).requestId!;
+    const ref = {
+      execution: {
+        owner: { kind: 'server' as const },
+        executionId: `idle-cleanup:${proof.requestId}`,
+      },
+      stepId: `effect:${proof.requestId}`,
+    };
+    const inv = readExecutionJournalInvocation(coreDb, ref);
+    const ended = readExecutionJournalEndedStep(coreDb, ref);
+    if (
+      expectedReq !== proof.requestId ||
+      inv.state !== 'completed' ||
+      ended.state !== 'completed' ||
+      inv.control.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
+      inv.control.attemptId !== creator.attemptId ||
+      inv.carriage.operation !== 'reference.import' ||
+      inv.carriage.requestId !== proof.requestId ||
+      inv.carriage.bindingRef !== creator.sandboxBindingRef ||
+      inv.control.inputRefs[4] !== creator.originPhysicalEpoch ||
+      inv.control.inputRefs[5] !== commandInputHash(withdrawInput)
+    )
+      failExposureEnd('Warm mount withdrawal receipt is unavailable.');
+    endedAt = isoFromUnixNano(ended.span.endTimeUnixNano);
+  } else {
+    const prelaunch = proof.kind === 'prelaunch-import-retirement';
+    if (
+      !plan.packageSnapshotId ||
+      (prelaunch
+        ? plan.injectionVisibility !== 'runtime-file' || !plan.targetPath
+        : plan.injectionVisibility !== 'runtime-env' &&
+          plan.injectionVisibility !== 'runtime-file' &&
+          !isLoginPlan)
+    )
+      failExposureEnd('Retirement exposure end requires a matching direct exposure plan.');
+    const attempt = requireSchedulerExecutionAttempt(coreDb, receipt.attemptId);
+    if (
+      attempt.workspaceId !== proof.workspaceId ||
+      attempt.agentSessionId !== receipt.agentSessionId ||
+      attempt.inputRef !== plan.packageSnapshotId ||
+      proof.retirementRef.execution.owner.workspaceId !== proof.workspaceId
+    )
+      failExposureEnd('Retirement exposure end attempt lineage conflicts.');
+    const cover = readCommittedRetirementCover(native, proof.retirementRef);
+    const incarnationId = cover.proof.stop.incarnationId;
+    if (!prelaunch) {
+      const anchor = getWorkerBackendSession({ sqlite: native }, receipt.attemptId);
+      if (
+        anchor &&
+        (nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !== incarnationId ||
+          anchor.originPhysicalEpoch !== cover.proof.stop.originPhysicalEpoch)
+      )
+        failExposureEnd('Cold member retirement incarnation conflicts.');
+    }
+    endedAt = readWorkspace(proof.workspaceId, (workspace) => {
+      const aep = requireAgentEnvironmentPackageSnapshot(
+        workspace,
+        proof.workspaceId,
+        plan.packageSnapshotId!
+      ).snapshot;
+      const workSlotRef = (
+        aep.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
+      )?.workerStorage?.workSlotRef;
+      if (
+        !workSlotRef ||
+        aep.scope.agentSessionId !== receipt.agentSessionId ||
+        aep.scope.turnId !== attempt.turnId ||
+        aep.scope.threadId !== attempt.threadId
+      )
+        failExposureEnd('Retirement exposure end package lineage conflicts.');
+      if (!prelaunch) {
+        const matching = cover.members.filter(
+          (m) =>
+            m.agent_session_id === receipt.agentSessionId &&
+            m.attempt_id === receipt.attemptId &&
+            m.turn_id === attempt.turnId &&
+            m.thread_id === attempt.threadId &&
+            m.work_slot_ref === workSlotRef
+        );
+        if (matching.length !== 1)
+          failExposureEnd('Cold member retirement release record has no matching member.');
+      } else {
+        const declaration = aep.credentials.declarations.find(
+          (item) =>
+            item.visibility === 'runtime-file' &&
+            item.vaultGrantId === receipt.grantId &&
+            item.targetPath === plan.targetPath
+        );
+        if (
+          !declaration ||
+          (proof.priorHash === null &&
+            proof.mountAddress !==
+              sha256Hex(JSON.stringify([declaration.id, plan.planId, receipt.receiptId])))
+        )
+          failExposureEnd('Pre-launch import declaration or mount address conflicts.');
+        const expectedReq = createNanoHostEffectRequest(
+          {
+            backendSessionId: nanoHostBackendSessionId(incarnationId, plan.packageSnapshotId!),
+            packageSnapshotId: plan.packageSnapshotId!,
+          },
+          receipt.attemptId!,
+          'reference.import',
+          {
+            incarnationId,
+            attachmentGeneration: cover.writer.attachmentGeneration,
+            entryKind: 'file',
+            relativePath:
+              proof.priorHash === null
+                ? proof.mountAddress
+                : `${proof.mountAddress}/${proof.priorHash}/${sha256Hex(receipt.receiptId)}`,
+            sandboxId: cover.proof.stop.sandboxId,
+            slot: proof.priorHash === null ? 'runtime-credential' : 'runtime-credential-replace',
+            executable: false,
+          }
+        ).requestId!;
+        readCompletedWorkspaceImportTimestamp(
+          workspace,
+          proof.workspaceId,
+          receipt.attemptId!,
+          expectedReq,
+          attempt.turnId
+        );
+      }
+      return readCommittedStopTimestamp(
+        coreDb,
+        workspace,
+        proof.retirementRef,
+        cover.proof.stop.requestId
+      );
+    });
+  }
+
+  if (endedAt < receipt.injectedAt || endedAt > now)
+    failExposureEnd('Credential exposure end timestamp is outside receipt bounds.');
+  return endedAt;
+}
 
 /** Advances only the selected Session binding's exact retained environment-check lineage. */
 export function writeHarnessEnvCheckVersions(

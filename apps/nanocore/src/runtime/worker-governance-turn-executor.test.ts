@@ -24899,7 +24899,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
           attemptId: fixture.attemptId,
           agentSessionId: fixture.agentSessionId,
           exposureClass: 'guest-direct-bytes',
-          custodyReleasedAt: null,
+          exposureEndedAt: null,
         })
       );
       const added = listVaultUseRecords(workspaceDb).filter((use) => !before.has(use.useId));

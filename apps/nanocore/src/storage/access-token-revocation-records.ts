@@ -2,7 +2,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import type { CoreDb } from './db.js';
 import { vaultInjectionReceipts } from './schema/index.js';
 
-/** Fences the exact run's tokens and mediated custody in the Core attempt transaction. */
+/** Fences the exact run's tokens and mediated exposure in the Core attempt transaction. */
 export function revokeRunBoundAccessTokensInDb(
   db: CoreDb,
   attemptId: string,
@@ -17,13 +17,13 @@ export function revokeRunBoundAccessTokensInDb(
   // A run fence ends local access to a mediated handle. It does not recall guest bytes or revoke the grant.
   db.db
     .update(vaultInjectionReceipts)
-    .set({ custodyReleasedAt: now })
+    .set({ exposureEndedAt: now })
     .where(
       and(
         eq(vaultInjectionReceipts.agentSessionId, agentSessionId),
         eq(vaultInjectionReceipts.attemptId, attemptId),
         eq(vaultInjectionReceipts.exposureClass, 'mediated-handle'),
-        isNull(vaultInjectionReceipts.custodyReleasedAt)
+        isNull(vaultInjectionReceipts.exposureEndedAt)
       )
     )
     .run();

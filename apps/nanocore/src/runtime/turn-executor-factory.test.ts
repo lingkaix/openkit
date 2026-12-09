@@ -31789,7 +31789,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(departed.referenceId).toBeNull();
               expect(departed.lastLeftAt[login.referenceId]).toEqual(expect.any(String));
               if (warmReplacement)
-                expect(originalReceipt?.custodyReleasedAt).toBe(departed.lastLeftAt[login.referenceId]);
+                expect(originalReceipt?.exposureEndedAt).toBe(departed.lastLeftAt[login.referenceId]);
               if (routineCloseSpy) expect(routineCloseSpy).toHaveBeenCalled();
               return { departed, predecessorHistory };
             };
@@ -32496,7 +32496,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               expect(typeof incarnation).toBe('string');
               expect(readSandboxRuntimeDrainState(coreDb, String(incarnation))).toBe('draining');
               // The dispatched start has no outcome. Do not publish routine release or issue an unowned Delete.
-              expect(retained[0]?.custodyReleasedAt).toBeNull();
+              expect(retained[0]?.exposureEndedAt).toBeNull();
               expect(native.effects.filter((effect) => effect.kind === 'sandbox.delete')).toEqual([]);
             } else {
               expect(!startupSettled && native.runtime.isTurnExecutionActive(turn.id)).toBe(true);
@@ -34430,7 +34430,7 @@ it('fences same-account Login replacement until the actual shared survivor settl
       receipts: predecessorHistory.receipts.map((receipt) =>
         receipt.agentSessionId === survivor.pkg.scope.agentSessionId &&
         receipt.revocationStatus === 'active'
-          ? { ...receipt, custodyReleasedAt: expect.any(String) }
+          ? { ...receipt, exposureEndedAt: expect.any(String) }
           : receipt
       ),
     });

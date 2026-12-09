@@ -29805,7 +29805,7 @@
                   }
                 ]
               },
-              "custodyReleasedAt": {
+              "exposureEndedAt": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -30044,7 +30044,7 @@
                   }
                 ]
               },
-              "custodyReleasedAt": {
+              "exposureEndedAt": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -30388,7 +30388,7 @@
                     }
                   ]
                 },
-                "custodyReleasedAt": {
+                "exposureEndedAt": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -33484,7 +33484,7 @@
                     }
                   ]
                 },
-                "custodyReleasedAt": {
+                "exposureEndedAt": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -184746,5 +184746,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:db17b4bc48e5f73f562929d25e023936470407ada4984e680ff0f4a04a8a6f9d"
+  "x-openkit-source-digest": "sha256:046357152441e3c56b2aef0579a8e788190a433927638796053c91944176cb3c"
 }

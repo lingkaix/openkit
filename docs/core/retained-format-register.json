@@ -167,7 +167,7 @@
       "versionMarkerOrIdentity": "J(scope) for scalar rows; grant/material content versions and injection identities are separate",
       "readerBoundary": "C/storage/vault-native-codecs.ts validates closed reference, issuance, visibility, revocation and outcome fields; C/storage/schema/vault-*.ts defines native columns",
       "fixtureSources": "C/vault/{vault-grants,vault-use-records}.test.ts",
-      "gapOrLimit": "No independent row-major selector on these scalar families. Injection receipts can retain the original attempt ID, exposure class and custody release time; absent fields do not prove custody or its release. Login JSON and marked grants have separate rows below."
+      "gapOrLimit": "No independent row-major selector on these scalar families. Injection receipts can retain the original attempt ID, exposure class and exposure end time; absent fields do not prove credential exposure or its end. Login JSON and marked grants have separate rows below."
     },
     {
       "family": "Vault grants",

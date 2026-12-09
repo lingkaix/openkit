@@ -41,8 +41,8 @@ export const vaultInjectionReceipts = sqliteTable(
     attemptId: text('attempt_id'),
     /** Authority that the delivery exposes to its recipient. */
     exposureClass: text('exposure_class').$type<VaultCredentialExposureClass>(),
-    /** Time custody ended, distinct from the material expiry. */
-    custodyReleasedAt: text('custody_released_at'),
+    /** Time credential exposure ended locally, distinct from material expiry. */
+    exposureEndedAt: text('exposure_ended_at'),
   },
   (table) => [
     check(

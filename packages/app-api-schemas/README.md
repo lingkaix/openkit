@@ -351,7 +351,7 @@ Workspace credential grant inputs admit the explicit high-risk `runtime-file` in
 
 `TaskModeEvidenceSchema` preserves the complete Item, Artifact and Review reference collections emitted by the retained Task owners. A response-only count limit must not invalidate original command replay or prevent terminal checkpoint cleanup; reference identity validation remains unchanged.
 
-`WorkspaceVaultInjectionReceiptSchema` reports the original attempt, exposure class and actual custody release when known. The material expiry remains separate. Missing custody facts do not imply release.
+`WorkspaceVaultInjectionReceiptSchema` reports the original attempt, exposure class, and `exposureEndedAt` when stored sink proof ends local credential exposure. Material expiry remains separate. Missing credential-exposure facts do not imply exposure end.
 
 `WorkspaceVaultGrantSchema.lifetime` projects the retained grant lifetime set: `capability-call`, `turn`, `agent-session`, `workspace` and `server`. It does not admit `session` or `until-revoked`. Server MCP grant responses still require the literal lifetime `server`. Stored grant rows keep their original lifetime values.
 

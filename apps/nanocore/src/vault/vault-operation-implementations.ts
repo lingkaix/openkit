@@ -184,7 +184,7 @@ export async function closeRevokedCredentialBindings(
       if (
         released &&
         released.exposureClass === 'guest-direct-bytes' &&
-        released.custodyReleasedAt !== null &&
+        released.exposureEndedAt !== null &&
         released.planId === evidence.planId &&
         released.grantId === evidence.grantId &&
         released.agentSessionId === evidence.agentSessionId

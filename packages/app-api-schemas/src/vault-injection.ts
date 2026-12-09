@@ -92,7 +92,7 @@ export const WorkspaceVaultInjectionReceiptSchema = z
     expiresAt: z.string().datetime().nullable(),
     attemptId: ExecutionAttemptIdSchema.nullish(),
     exposureClass: VaultCredentialExposureClassSchema.nullish(),
-    custodyReleasedAt: z.string().datetime().nullish(),
+    exposureEndedAt: z.string().datetime().nullish(),
     revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
     auditEventId: AuditEventIdSchema.nullable(),
   })

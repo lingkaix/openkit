@@ -1901,6 +1901,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                         departure: { ...departure, agentSessionId },
                       },
                     };
+                    preparedForRetirement = preparation;
                   },
                 } satisfies NonNullable<
                   WorkerGovernanceAgentSessionContinuityInput['loginDeparture']
@@ -3635,8 +3636,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           };
           for (const evidence of [...retained, ...uses]) {
             if (
-              'custodyReleasedAt' in evidence &&
-              (evidence.custodyReleasedAt !== null ||
+              'exposureEndedAt' in evidence &&
+              (evidence.exposureEndedAt !== null ||
                 evidence.revocationStatus === 'revoked' ||
                 evidence.exposureClass === 'mediated-handle')
             )
@@ -3791,7 +3792,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !selectedSessions.has(receipt.agentSessionId) ||
         (grantIds && !grantIds.has(receipt.grantId)) ||
         receipt.revocationStatus === 'revoked' ||
-        receipt.custodyReleasedAt !== null
+        receipt.exposureEndedAt !== null
       )
         continue;
       const plan = getVaultInjectionPlan(coreDb, receipt.planId);

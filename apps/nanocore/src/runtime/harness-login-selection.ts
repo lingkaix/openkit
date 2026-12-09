@@ -819,8 +819,8 @@ export function assertPreparedHarnessLoginReplacement(
     (warm &&
       (receipt.attemptId !== prepared.predecessor.attemptId ||
         receipt.exposureClass !== 'guest-direct-bytes' ||
-        !receipt.custodyReleasedAt ||
-        receipt.custodyReleasedAt !==
+        !receipt.exposureEndedAt ||
+        receipt.exposureEndedAt !==
           replacement.clearedLogin.lastLeftAt[prepared.predecessor.referenceId])) ||
     grant.vaultReferenceId !== prepared.predecessor.referenceId ||
     (successorReceipt

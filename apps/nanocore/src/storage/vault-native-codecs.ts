@@ -1313,8 +1313,8 @@ export interface VaultInjectionReceiptRecord {
   readonly attemptId: string | null;
   /** Authority transferred by the delivery, if classified at delivery. */
   readonly exposureClass: VaultCredentialExposureClass | null;
-  /** Actual local release time, not the issuer's expiry time. */
-  readonly custodyReleasedAt: string | null;
+  /** Actual local exposure end time, not the issuer's expiry time. */
+  readonly exposureEndedAt: string | null;
   /** Revocation status projection. */
   readonly revocationStatus: VaultInjectionReceiptRevocationStatus;
   /** Linked audit event id when available. */
@@ -1333,7 +1333,7 @@ export interface VaultInjectionReceiptRow {
   readonly expires_at: string | null;
   readonly attempt_id: string | null;
   readonly exposure_class: VaultCredentialExposureClass | null;
-  readonly custody_released_at: string | null;
+  readonly exposure_ended_at: string | null;
   readonly revocation_status: VaultInjectionReceiptRevocationStatus;
   readonly audit_event_id: string | null;
 }
@@ -1490,7 +1490,7 @@ export function vaultInjectionReceiptSelectSql(): string {
     expires_at,
     attempt_id,
     exposure_class,
-    custody_released_at,
+    exposure_ended_at,
     revocation_status,
     audit_event_id
     FROM vault_injection_receipts`;
@@ -1513,7 +1513,7 @@ export function mapVaultInjectionReceiptRow(
     expiresAt: row.expires_at,
     attemptId: row.attempt_id,
     exposureClass: VaultCredentialExposureClassSchema.nullable().parse(row.exposure_class),
-    custodyReleasedAt: row.custody_released_at,
+    exposureEndedAt: row.exposure_ended_at,
     grantId: row.grant_id,
     injectedAt: row.injected_at,
     planId: row.plan_id,
@@ -1528,6 +1528,13 @@ export type ReceiptRevocationTarget = { grantId: string } | { referenceId: strin
 import { z } from 'zod';
 
 export const nullableString = z.string().nullable();
+const retirementStepRef = z.strictObject({
+  execution: z.strictObject({
+    owner: z.strictObject({ kind: z.literal('workspace'), workspaceId: z.string().min(1) }),
+    executionId: z.string().min(1),
+  }),
+  stepId: z.string().min(1),
+});
 export const optionalString = nullableString.optional();
 export const clock = z.string().optional();
 export const ownerScope = z.enum(['server', 'workspace', 'user']);
@@ -1802,7 +1809,7 @@ export const VaultInjectionReceiptRecordSchema = z.object({
   expiresAt: nullableString,
   attemptId: ExecutionAttemptIdSchema.nullable(),
   exposureClass: VaultCredentialExposureClassSchema.nullable(),
-  custodyReleasedAt: z.string().datetime().nullable(),
+  exposureEndedAt: z.string().datetime().nullable(),
   auditEventId: nullableString,
 }) satisfies z.ZodType<VaultInjectionReceiptRecord>;
 
@@ -2390,11 +2397,51 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z.object({ kind: z.literal('use-create'), record: z.object(useFields).strict() }).strict(),
   z.strictObject({
-    kind: z.literal('receipt-custody-release'),
+    kind: z.literal('receipt-exposure-end'),
     record: z.strictObject({
       receiptId: z.string().min(1),
       agentSessionId: z.string().min(1),
-      releasedAt: z.string().datetime(),
+      proof: z.discriminatedUnion('kind', [
+        z.strictObject({
+          kind: z.literal('warm-env-close'),
+          harnessInstanceId: z.string().min(1),
+          operationId: z.string().min(1),
+          sequence: z.number().int().positive().safe(),
+          completedAt: canonicalLoginTime,
+        }),
+        z.strictObject({
+          kind: z.literal('warm-mount-overwrite'),
+          workspaceId: z.string().min(1),
+          successorReceiptId: z.string().min(1),
+          successorAttemptId: z.string().min(1),
+          mountAddress: z.string().min(1),
+          priorHash: z.string().regex(/^[0-9a-f]{64}$/),
+          attachmentGeneration: z.number().int().positive().safe(),
+        }),
+        z.strictObject({
+          kind: z.literal('warm-mount-withdraw'),
+          creatorAttemptId: z.string().min(1),
+          requestId: z.string().regex(/^[0-9a-f]{64}$/),
+          mountAddress: z.string().min(1),
+          priorHash: z.string().regex(/^[0-9a-f]{64}$/),
+          attachmentGeneration: z.number().int().positive().safe(),
+        }),
+        z.strictObject({
+          kind: z.literal('cold-member-retirement'),
+          workspaceId: z.string().min(1),
+          retirementRef: retirementStepRef,
+        }),
+        z.strictObject({
+          kind: z.literal('prelaunch-import-retirement'),
+          workspaceId: z.string().min(1),
+          retirementRef: retirementStepRef,
+          mountAddress: z.string().min(1),
+          priorHash: z
+            .string()
+            .regex(/^[0-9a-f]{64}$/)
+            .nullable(),
+        }),
+      ]),
     }),
   }),
   z
@@ -2443,6 +2490,7 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
   if (input.kind === 'thread-login-activate' || input.kind === 'thread-login-remove')
     return 'workspace';
   if (
+    input.kind === 'receipt-exposure-end' ||
     input.kind === 'reference-login-observe' ||
     (input.kind === 'reference-writer' &&
       input.record.action === 'delegate' &&
@@ -2459,7 +2507,7 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
 
 /** Full original rows only after the covering native FULL acknowledgement. */
 export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('receipt-custody-release'), value: z.null() }).strict(),
+  z.object({ kind: z.literal('receipt-exposure-end'), value: z.null() }).strict(),
   z.object({ kind: z.literal('thread-login-remove'), value: z.null() }).strict(),
   z
     .object({ kind: z.literal('reference-login-observe'), value: VaultReferenceRecordSchema })
@@ -2525,7 +2573,7 @@ export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
 export type ControlVaultResult = z.infer<typeof ControlVaultResultSchema>;
 /** The original result selected by each closed stage. */
 export interface ControlVaultResultMap {
-  'receipt-custody-release': null;
+  'receipt-exposure-end': null;
   'thread-login-remove': null;
   'reference-login-observe': VaultReferenceRecord;
   'thread-login-activate': null;
@@ -2561,10 +2609,7 @@ type MainVaultClock<Record> = Record extends unknown
 
 /** Existing Main call inputs; their optional clock callbacks are evaluated before private-wire admission. */
 export interface ControlVaultMainInputMap {
-  'receipt-custody-release': Extract<
-    ControlVaultInput,
-    { kind: 'receipt-custody-release' }
-  >['record'];
+  'receipt-exposure-end': Extract<ControlVaultInput, { kind: 'receipt-exposure-end' }>['record'];
   'thread-login-remove': Extract<ControlVaultInput, { kind: 'thread-login-remove' }>['record'];
   'reference-login-observe': Omit<
     Extract<ControlVaultInput, { kind: 'reference-login-observe' }>['record'],

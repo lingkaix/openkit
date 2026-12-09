@@ -23,7 +23,10 @@ import { OperationError } from '../operation-error.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
-import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
+import {
+  requireNanoHostLoginRemoval,
+  verifyVaultReceiptExposureEndProof,
+} from '../runtime/nanohost-harness-records.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
@@ -761,7 +764,7 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
     .prepare(
       `UPDATE vault_injection_receipts
        SET revocation_status = CASE WHEN
-         (exposure_class='guest-direct-bytes' AND custody_released_at IS NOT NULL) OR EXISTS (
+         (exposure_class='guest-direct-bytes' AND exposure_ended_at IS NOT NULL) OR EXISTS (
          SELECT 1 FROM vault_injection_plans AS plan
          WHERE plan.plan_id = vault_injection_receipts.plan_id
            AND plan.grant_id = vault_injection_receipts.grant_id
@@ -769,8 +772,8 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
              (plan.backend_capability_requirement = 'worker-control' AND
               plan.injection_visibility IN ('external-handle','runtime-token')))
        ) THEN 'revoked' ELSE 'stale-session' END,
-       custody_released_at = CASE WHEN exposure_class='mediated-handle'
-         THEN COALESCE(custody_released_at, ?) ELSE custody_released_at END
+       exposure_ended_at = CASE WHEN exposure_class='mediated-handle'
+         THEN COALESCE(exposure_ended_at, ?) ELSE exposure_ended_at END
        WHERE revocation_status = 'active' AND ${predicate}`
     )
     .run(new Date().toISOString(), byGrant ? target.grantId : target.referenceId);
@@ -1466,28 +1469,45 @@ export function applyControlVault(
           value: createVaultInjectionPlan(db, withClock(request.record)),
         };
         break;
-      case 'receipt-custody-release': {
-        // The internal placement owner posts only after its original wipe or close acknowledgement.
-        const { receiptId, agentSessionId, releasedAt } = request.record;
+      case 'receipt-exposure-end': {
+        const { receiptId, agentSessionId, proof } = request.record;
         const receipt = getVaultInjectionReceipt(db, receiptId);
-        if (
-          !receipt ||
-          receipt.agentSessionId !== agentSessionId ||
-          receipt.exposureClass !== 'guest-direct-bytes' ||
-          !receipt.attemptId ||
-          releasedAt < receipt.injectedAt ||
-          releasedAt > new Date().toISOString() ||
-          (receipt.custodyReleasedAt !== null && receipt.custodyReleasedAt !== releasedAt)
-        )
+        if (!receipt || receipt.agentSessionId !== agentSessionId)
           throw new ControlProductPreconditionError();
-        if (receipt.custodyReleasedAt === null)
+        let endedAt: string;
+        try {
+          endedAt = verifyVaultReceiptExposureEndProof({
+            coreDb: db,
+            native: nativeRead?.nanoHost?.native,
+            receipt,
+            plan: getVaultInjectionPlan(db, receipt.planId),
+            proof,
+            now: new Date().toISOString(),
+            getReceipt: (id) => getVaultInjectionReceipt(db, id),
+            getPlan: (id) => getVaultInjectionPlan(db, id),
+            readWorkspace: (workspaceId, read) => {
+              const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId });
+              const reader = openControlStoreProductReadHandle(scope.path, scope.owner);
+              try {
+                return read(bindWorkspaceSqlite(reader.sqlite, db.dataRoot, workspaceId));
+              } finally {
+                reader.close();
+              }
+            },
+          });
+        } catch {
+          throw new ControlProductPreconditionError();
+        }
+        if (receipt.exposureEndedAt !== null && receipt.exposureEndedAt !== endedAt)
+          throw new ControlProductPreconditionError();
+        if (receipt.exposureEndedAt === null)
           db.db
             .update(vaultInjectionReceipts)
-            .set({ custodyReleasedAt: releasedAt })
+            .set({ exposureEndedAt: endedAt })
             .where(
               and(
                 eq(vaultInjectionReceipts.receiptId, receiptId),
-                isNull(vaultInjectionReceipts.custodyReleasedAt)
+                isNull(vaultInjectionReceipts.exposureEndedAt)
               )
             )
             .run();
