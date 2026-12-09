@@ -6846,11 +6846,26 @@ describe('scheduler restart recovery', () => {
               originalFencePlacement,
               null
             );
+            // S5-M4-FENCE and S5-EPOCH-G1: fence references use one sha256:-tagged canonical digest.
             expect(historical).toMatchObject({
               coveredGeneration: 2,
               fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
-              receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+              receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
             });
+            expect(
+              readAppliedNanoHostPhysicalEpochFence(
+                recoveredDb,
+                originalFencePlacement,
+                historical!.receipt.receiptDigest
+              )
+            ).toEqual(historical);
+            expect(
+              readAppliedNanoHostPhysicalEpochFence(
+                recoveredDb,
+                originalFencePlacement,
+                historical!.receipt.receiptDigest.slice('sha256:'.length)
+              )
+            ).toBeNull();
             expect(
               readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, 'foreign')
             ).toBeNull();
@@ -7167,13 +7182,31 @@ describe('scheduler restart recovery', () => {
           await maintenance();
         }
         if (crossEpoch && !secondSuccessor) {
-          expect(
-            readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, null)
-          ).toMatchObject({
+          const historical = readAppliedNanoHostPhysicalEpochFence(
+            recoveredDb,
+            originalFencePlacement,
+            null
+          );
+          // S5-M4-FENCE and S5-EPOCH-G1: fence references use one sha256:-tagged canonical digest.
+          expect(historical).toMatchObject({
             coveredGeneration: 2,
             fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
-            receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+            receipt: { receiptDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) },
           });
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(
+              recoveredDb,
+              originalFencePlacement,
+              historical!.receipt.receiptDigest
+            )
+          ).toEqual(historical);
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(
+              recoveredDb,
+              originalFencePlacement,
+              historical!.receipt.receiptDigest.slice('sha256:'.length)
+            )
+          ).toBeNull();
           expect(
             readAppliedNanoHostPhysicalEpochFence(
               recoveredDb,
