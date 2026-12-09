@@ -1545,7 +1545,7 @@ it('reads the selected retained Artifact version after the current metadata head
 
 it('rejects a regenerated PDF representation when the captured recipe differs', async () => {
   const f = await sourceToolFixture(createPdfFixture(['exact needle']), 'application/pdf');
-  f.source.projection.pdfTextLayer!.processor.pdfjsVersion = 'changed-captured-recipe';
+  f.source.projection.pdfTextLayer!.processor.weavonVersion = 'changed-captured-recipe';
   for (const tool of ['work_source_read', 'work_source_search']) {
     const result = await dispatchOpenkitWorkTool(f.input, tool, {
       path: f.packagePath,

@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,39 +10,48 @@ import {
   type PdfTextLayerSource,
   processPdfTextLayer,
 } from './pdf-text-layer.js';
+import { WEAVON_DOCUMENT_TEXT_LIMITS, WEAVON_PINNED_RELEASE } from './weavon-document-text.js';
 
-// Observe production launches while retaining the real Node child and PDF.js parser.
+// Observe production launches while retaining the real Node splitter child and sandboxed Weavon binary.
 const observations = vi.hoisted(() => ({
   launches: [] as {
+    command: string;
     args: string[];
     pid?: number;
     signal?: string | null;
     code?: number | null;
     env?: NodeJS.ProcessEnv;
+    cwd?: string | URL;
   }[],
   withoutChild: false,
-  onParser: undefined as ((pid: number | undefined) => void) | undefined,
+  onSplitter: undefined as ((pid: number | undefined) => void) | undefined,
 }));
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
   return {
     ...actual,
     spawn: (...args: Parameters<typeof actual.spawn>) => {
-      const child = observations.withoutChild
-        ? actual.spawn('/fixture-missing-node', args[1] as string[], args[2])
-        : actual.spawn(...args);
+      const command = String(args[0]);
+      const argv = (args[1] as string[] | undefined) ?? [];
+      const isSplitter = argv.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg));
+      const child =
+        observations.withoutChild && isSplitter
+          ? actual.spawn('/fixture-missing-node', argv, args[2])
+          : actual.spawn(...args);
       const entry = {
-        args: args[1] as string[],
+        command,
+        args: [...argv],
         pid: child.pid,
         signal: null as string | null,
         env: args[2]?.env,
+        cwd: args[2]?.cwd,
       };
       observations.launches.push(entry);
       child.on('close', (code, signal) => {
         entry.signal = signal;
         Object.assign(entry, { code });
       });
-      observations.onParser?.(child.pid);
+      if (isSplitter) observations.onSplitter?.(child.pid);
       return child;
     },
   };
@@ -50,13 +60,42 @@ vi.mock('node:child_process', async (original) => {
 const roots: string[] = [];
 afterEach(async () => {
   observations.launches.length = 0;
-  observations.onParser = undefined;
+  observations.onSplitter = undefined;
   observations.withoutChild = false;
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 function sha(bytes: Uint8Array | string): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+/** Assembles a valid PDF 1.4 with exact xref offsets from object dictionary buffers. */
+function assemblePdf(objects: readonly Buffer[], infoObjectNumber?: number): Buffer {
+  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+  const offsets = [0];
+  let length = parts[0]!.length;
+  for (const [i, object] of objects.entries()) {
+    offsets.push(length);
+    const body = Buffer.concat([
+      Buffer.from(`${i + 1} 0 obj\n`),
+      object,
+      Buffer.from('\nendobj\n'),
+    ]);
+    parts.push(body);
+    length += body.length;
+  }
+  parts.push(
+    Buffer.from(
+      `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets
+        .slice(1)
+        .map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`)
+        .join(
+          ''
+        )}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${infoObjectNumber === undefined ? '' : ` /Info ${infoObjectNumber} 0 R`} >>\nstartxref\n${length}\n%%EOF\n`
+    )
+  );
+  return Buffer.concat(parts);
 }
 
 /** Produces exact xref offsets so parser recovery is not the fixture oracle. */
@@ -92,30 +131,111 @@ function pdf(pages: readonly string[], metadataTitle?: string): Buffer {
     );
   }
   if (metadataTitle !== undefined) objects.push(Buffer.from(`<< /Title (${metadataTitle}) >>`));
-  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
-  const offsets = [0];
-  let length = parts[0]!.length;
-  for (const [i, object] of objects.entries()) {
-    offsets.push(length);
-    const body = Buffer.concat([
-      Buffer.from(`${i + 1} 0 obj\n`),
-      object,
-      Buffer.from('\nendobj\n'),
-    ]);
-    parts.push(body);
-    length += body.length;
-  }
-  parts.push(
-    Buffer.from(
-      `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets
-        .slice(1)
-        .map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`)
-        .join(
-          ''
-        )}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R${metadataTitle === undefined ? '' : ` /Info ${objects.length} 0 R`} >>\nstartxref\n${length}\n%%EOF\n`
-    )
+  return assemblePdf(objects, metadataTitle === undefined ? undefined : objects.length);
+}
+
+/** Two-column page whose content stream draws the right column before the left column. */
+function columnsPdf(): Buffer {
+  const stream = Buffer.from(
+    'BT /F1 12 Tf 320 720 Td (RIGHTCOLUMN) Tj ET\nBT /F1 12 Tf 72 720 Td (LEFTCOLUMN) Tj ET\n'
   );
-  return Buffer.concat(parts);
+  return assemblePdf([
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Count 1 /Kids [4 0 R] >>'),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.from(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'
+    ),
+    Buffer.concat([
+      Buffer.from(`<< /Length ${stream.length} >>\nstream\n`),
+      stream,
+      Buffer.from('\nendstream'),
+    ]),
+  ]);
+}
+
+/** Self-contained PDF with a /ToUnicode CMap mapping 86 Hiragana codepoints U+3041..U+3096. */
+function hiraganaPdf(count = 86): Buffer {
+  const cmapEntries: string[] = [];
+  const hexCodes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const code = (i + 1).toString(16).padStart(2, '0');
+    const unicode = (0x3041 + i).toString(16).padStart(4, '0');
+    cmapEntries.push(`<${code}> <${unicode}>`);
+    hexCodes.push(code);
+  }
+  const cmap = Buffer.from(
+    `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<01> <ff>
+endcodespacerange
+${cmapEntries.length} beginbfchar
+${cmapEntries.join('\n')}
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end\n`
+  );
+  const stream = Buffer.from(`BT /F1 12 Tf 72 720 Td <${hexCodes.join('')}> Tj ET\n`);
+  return assemblePdf([
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Count 1 /Kids [5 0 R] >>'),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 4 0 R >>'),
+    Buffer.concat([
+      Buffer.from(`<< /Length ${cmap.length} >>\nstream\n`),
+      cmap,
+      Buffer.from('\nendstream'),
+    ]),
+    Buffer.from(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R >>'
+    ),
+    Buffer.concat([
+      Buffer.from(`<< /Length ${stream.length} >>\nstream\n`),
+      stream,
+      Buffer.from('\nendstream'),
+    ]),
+  ]);
+}
+
+/** PDF containing an external file-specification include reference and a loopback URI image link. */
+function sandboxProbePdf(canaryPath: string, loopbackUrl: string): Buffer {
+  const escapedCanary = canaryPath
+    .replaceAll('\\', '\\\\')
+    .replaceAll('(', '\\(')
+    .replaceAll(')', '\\)');
+  const escapedUrl = loopbackUrl
+    .replaceAll('\\', '\\\\')
+    .replaceAll('(', '\\(')
+    .replaceAll(')', '\\)');
+  const stream = Buffer.from('BT /F1 12 Tf 72 720 Td (Sandbox benign body) Tj ET\n');
+  return assemblePdf([
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Count 1 /Kids [4 0 R] >>'),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.from(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 6 0 R /Inc1 7 0 R >> >> /Annots [8 0 R] /Contents 5 0 R >>'
+    ),
+    Buffer.concat([
+      Buffer.from(`<< /Length ${stream.length} >>\nstream\n`),
+      stream,
+      Buffer.from('\nendstream'),
+    ]),
+    Buffer.from(
+      `<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /F << /FS /URL /F (${escapedUrl}) >> /Length 0 >>\nstream\n\nendstream`
+    ),
+    Buffer.from(
+      `<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /F << /Type /Filespec /F (${escapedCanary}) >> /Length 0 >>\nstream\n\nendstream`
+    ),
+    Buffer.from(
+      `<< /Type /Annot /Subtype /Link /Rect [72 700 200 720] /A << /S /URI /URI (${escapedUrl}) >> >>`
+    ),
+  ]);
 }
 
 async function fixture(bytes: Buffer, chunkBytes = 17) {
@@ -177,15 +297,21 @@ describe('isolated PDF text-layer representation', () => {
     const d = result.derivative;
     expect(d.source.originalDigest).toBe(sha(bytes));
     expect(d.processor).toMatchObject({
-      id: 'pdfjs-pdf-text-layer-v1',
+      id: 'weavon-pdf-text-layer-v1',
+      weavonVersion: WEAVON_PINNED_RELEASE.version,
       configuration: {
         encoding: 'UTF-8',
-        textLayout: 'pdfjs-items-v1',
+        textLayout: 'weavon-plain-per-page-v1',
+        outputFormat: 'plain',
+        sandbox: true,
+        noConfig: true,
         eol: 'unix',
-        options: { isEvalSupported: false },
+        heapScope: 'v8-old-generation',
+        memoryBytes: WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes,
+        memoryScope: 'address-space',
       },
     });
-    expect(d.processor.pdfjsVersion).toMatch(/^\d+\.\d+/);
+    expect(d.processor.splitterVersion).toMatch(/^\d+\.\d+/);
     expect(d.processor.nodeVersion).toBe(process.versions.node);
     expect(d.text).toBe('# Page 1\n\nAlpha exact one\n\n# Page 2\n\nBeta exact two\n\n');
     expect(d.representationDigest).toBe(sha(d.text));
@@ -209,32 +335,82 @@ describe('isolated PDF text-layer representation', () => {
     expect(await readFile(canonical)).toEqual(bytes);
     await rm(canonical);
     await expectClean(f);
-    expect(observations.launches).toHaveLength(1);
-    const launch = observations.launches[0]!;
-    expect(d.processor.resourceProfileDigest).toBe(
-      sha(
-        JSON.stringify({
-          pdfjsVersion: d.processor.pdfjsVersion,
-          nodeVersion: d.processor.nodeVersion,
-          configuration: d.processor.configuration,
-          invocation: {
-            command: process.execPath,
-            arguments: launch.args.map((arg) =>
-              arg.endsWith('/input.pdf') ? '/private-source' : arg
-            ),
-            environment: launch.env,
-          },
-        })
-      )
+
+    const splitterLaunches = observations.launches.filter((launch) =>
+      launch.args.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg))
     );
-    expect(launch.env).toEqual({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' });
-    expect(launch.args).toEqual([
+    const weavonConvertLaunches = observations.launches.filter(
+      (launch) => launch.command.endsWith('/prlimit') && launch.args.includes('-f')
+    );
+    expect(splitterLaunches).toHaveLength(1);
+    expect(weavonConvertLaunches).toHaveLength(2);
+    const splitter = splitterLaunches[0]!;
+    expect(splitter.env).toEqual({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' });
+    expect(splitter.cwd).toBe('/');
+    expect(splitter.args).toEqual([
       '--max-old-space-size=512',
       '--disallow-code-generation-from-strings',
       expect.stringMatching(/pdf-text-layer-child\.(ts|js)$/),
       expect.stringMatching(/input\.pdf$/),
       JSON.stringify(PDF_TEXT_LAYER_LIMITS),
     ]);
+    for (const launch of weavonConvertLaunches) {
+      expect(launch.env).toEqual({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' });
+      expect(launch.cwd).toBe('/');
+      expect(launch.args).toEqual([
+        `--as=${WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes}`,
+        expect.stringMatching(/^--fsize=\d+$/),
+        '--',
+        expect.stringMatching(/weavon$/),
+        '--sandbox',
+        '--no-config',
+        '--diagnostics=json',
+        '-f',
+        'pdf',
+        '-t',
+        'plain',
+        '-o',
+        expect.stringMatching(/page\.txt$/),
+        expect.stringMatching(/page\.pdf$/),
+      ]);
+      expect(launch.args).not.toContain('--include-before-body');
+    }
+    expect(d.processor.resourceProfileDigest).toBe(
+      sha(
+        JSON.stringify({
+          weavonVersion: d.processor.weavonVersion,
+          splitterVersion: d.processor.splitterVersion,
+          nodeVersion: d.processor.nodeVersion,
+          configuration: d.processor.configuration,
+          splitterInvocation: {
+            command: process.execPath,
+            arguments: splitter.args.map((arg) =>
+              arg.endsWith('/input.pdf') ? '/private-source' : arg
+            ),
+            environment: splitter.env,
+          },
+          weavonInvocation: {
+            command: 'prlimit',
+            arguments: [
+              `--as=${WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes}`,
+              '--',
+              'weavon',
+              '--sandbox',
+              '--no-config',
+              '--diagnostics=json',
+              '-f',
+              'pdf',
+              '-t',
+              'plain',
+              '-o',
+              '/private-output',
+              '/private-page',
+            ],
+            environment: { LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
+          },
+        })
+      )
+    );
   });
 
   it('reuses deterministic identity only for the same original and output-changing processor configuration', async () => {
@@ -349,7 +525,7 @@ describe('isolated PDF text-layer representation', () => {
     expect(result.status).toBe('unavailable');
     if (result.status !== 'unavailable') throw new Error('expected bound');
     expect(result.reason).toBe('resource-limited');
-    expect(observations.launches).toHaveLength(1);
+    expect(observations.launches.length).toBeGreaterThanOrEqual(2);
     await expectClean(f);
   });
 
@@ -357,7 +533,7 @@ describe('isolated PDF text-layer representation', () => {
     const f = await fixture(pdf(['Text']));
     const controller = new AbortController();
     let childPid: number | undefined;
-    observations.onParser = (pid) => {
+    observations.onSplitter = (pid) => {
       childPid = pid;
       controller.abort();
     };
@@ -372,18 +548,21 @@ describe('isolated PDF text-layer representation', () => {
 
   it('kills a stopped real child at the parent wall deadline', async () => {
     const f = await fixture(pdf(['Text']));
-    observations.onParser = (pid) => {
+    observations.onSplitter = (pid) => {
       process.kill(pid!, 'SIGSTOP');
     };
     const started = Date.now();
-    expect(await processPdfTextLayer({ ...f.input, limits: { wallTimeMs: 200 } })).toEqual({
+    expect(await processPdfTextLayer({ ...f.input, limits: { wallTimeMs: 400 } })).toEqual({
       status: 'unavailable',
       reason: 'resource-limited',
       complete: false,
       provesCompleteBodyAbsence: false,
     });
-    expect(observations.launches).toHaveLength(1);
-    expect(observations.launches[0]!.signal).toBe('SIGKILL');
+    const splitterLaunch = observations.launches.find((launch) =>
+      launch.args.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg))
+    );
+    expect(splitterLaunch).toBeDefined();
+    expect(splitterLaunch!.signal).toBe('SIGKILL');
     expect(Date.now() - started).toBeLessThan(2000);
     await expectClean(f);
   });
@@ -400,7 +579,7 @@ describe('isolated PDF text-layer representation', () => {
           yield Buffer.alloc(0);
         },
       },
-      limits: { wallTimeMs: 100 },
+      limits: { wallTimeMs: 250 },
     });
     expect(result.status).toBe('unavailable');
     if (result.status !== 'unavailable') throw new Error('expected wall limit');
@@ -441,7 +620,7 @@ describe('isolated PDF text-layer representation', () => {
     await expectClean(f);
   });
 
-  it('fails closed without a representation when the Node child cannot run', async () => {
+  it('fails closed without a representation when the Node child or Weavon binary cannot run', async () => {
     const f = await fixture(pdf(['Text']));
     observations.withoutChild = true;
     const result = await processPdfTextLayer(f.input);
@@ -452,6 +631,118 @@ describe('isolated PDF text-layer representation', () => {
       provesCompleteBodyAbsence: false,
     });
     await expectClean(f);
+
+    observations.withoutChild = false;
+    const missingWeavon = await fixture(pdf(['Text']));
+    expect(
+      await processPdfTextLayer({
+        ...missingWeavon.input,
+        executable: '/fixture-missing-weavon',
+      })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(missingWeavon.opened()).toBe(0);
+    await expectClean(missingWeavon);
+  });
+
+  it('extracts two-column pages in visual reading order rather than raw stream order', async () => {
+    const f = await fixture(columnsPdf());
+    const result = await processPdfTextLayer(f.input);
+    expect(result.status).toBe('available');
+    if (result.status === 'unavailable') throw new Error(result.reason);
+    const rep = Buffer.from(result.derivative.text);
+    const page1 = result.derivative.pages[0]!;
+    expect(rep.subarray(page1.startByte, page1.endByte).toString('utf8')).toBe(
+      'LEFTCOLUMN RIGHTCOLUMN\n'
+    );
+    await expectClean(f);
+  });
+
+  it('preserves exact Hiragana character counts and multi-byte UTF-8 page locators', async () => {
+    const f = await fixture(hiraganaPdf(86));
+    const result = await processPdfTextLayer(f.input);
+    expect(result.status).toBe('available');
+    if (result.status === 'unavailable') throw new Error(result.reason);
+    const rep = Buffer.from(result.derivative.text);
+    const page1 = result.derivative.pages[0]!;
+    const slice = rep.subarray(page1.startByte, page1.endByte).toString('utf8');
+    const hiragana = slice.match(/[\u3040-\u309f]/gu) ?? [];
+    expect(hiragana).toHaveLength(86);
+    expect(page1.endByte - page1.startByte).toBe(Buffer.byteLength(slice, 'utf8'));
+    expect(page1.endByte - page1.startByte).toBeGreaterThan(86);
+    await expectClean(f);
+  });
+
+  it('enforces the 64-page default ceiling while preserving exact totalPages', async () => {
+    const f = await fixture(pdf(Array.from({ length: 70 }, (_, i) => `Page marker ${i + 1}`)));
+    const result = await processPdfTextLayer(f.input);
+    expect(result.status).toBe('incomplete');
+    if (result.status === 'unavailable') throw new Error(result.reason);
+    expect(result.derivative.coverage).toEqual({
+      kind: 'pdf-text-layer',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+      totalPages: 70,
+      processedPages: 64,
+      pagesWithoutText: [],
+      reason: 'page-limit',
+    });
+    expect(result.derivative.pages).toHaveLength(64);
+    const rep = Buffer.from(result.derivative.text);
+    expect(
+      rep
+        .subarray(result.derivative.pages[0]!.startByte, result.derivative.pages[0]!.endByte)
+        .toString()
+    ).toBe('Page marker 1\n');
+    expect(
+      rep
+        .subarray(result.derivative.pages[63]!.startByte, result.derivative.pages[63]!.endByte)
+        .toString()
+    ).toBe('Page marker 64\n');
+    expect(result.derivative.text).not.toContain('Page marker 65');
+    await expectClean(f);
+  });
+
+  it('blocks external file includes and loopback image fetches under --sandbox', async () => {
+    const sandboxDir = await mkdtemp(join(tmpdir(), 'pdf-sandbox-probe-'));
+    roots.push(sandboxDir);
+    const canaryPath = join(sandboxDir, 'canary.txt');
+    await writeFile(canaryPath, 'PRIVATE_INCLUDE_CANARY', 'utf8');
+
+    let requests = 0;
+    const server = createServer((_req, res) => {
+      requests++;
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end('canary-image');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP port.');
+    const loopbackUrl = `http://127.0.0.1:${address.port}/leak.png`;
+
+    try {
+      const f = await fixture(sandboxProbePdf(canaryPath, loopbackUrl));
+      const result = await processPdfTextLayer(f.input);
+      expect(result.status).toBe('available');
+      if (result.status === 'unavailable') throw new Error(result.reason);
+      expect(result.derivative.text).toContain('Sandbox benign body');
+      expect(result.derivative.text).not.toContain('PRIVATE_INCLUDE_CANARY');
+      expect(requests).toBe(0);
+      const convertLaunches = observations.launches.filter(
+        (launch) => launch.command.endsWith('/prlimit') && launch.args.includes('-f')
+      );
+      expect(convertLaunches).toHaveLength(1);
+      expect(convertLaunches[0]!.args).toContain('--sandbox');
+      expect(convertLaunches[0]!.args).toContain('--no-config');
+      expect(convertLaunches[0]!.args).not.toContain('--include-before-body');
+      await expectClean(f);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('has fixed finite defaults independent of model and upload limits', () => {

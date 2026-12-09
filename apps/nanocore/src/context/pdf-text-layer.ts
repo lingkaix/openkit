@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
@@ -11,7 +12,17 @@ import {
   type MediaStageReservation,
   validMediaSource as validSource,
 } from './media-process.js';
-import { PDF_TEXT_LAYER_OPTIONS } from './pdf-text-layer-child.js';
+import {
+  buildWeavonPdfPageArguments,
+  buildWeavonPrlimitArguments,
+  probeWeavonVersion,
+  resolveSystemPrlimitExecutable,
+  resolveVerifiedWeavonBinary,
+  runWeavonPdfPageToFile,
+  type VerifiedWeavonBinary,
+  WEAVON_CHILD_ENV,
+  WEAVON_DOCUMENT_TEXT_LIMITS,
+} from './weavon-document-text.js';
 
 /** An authorized immutable source. Emit at most 64KiB per chunk, honor cancellation and recheck access. */
 export type PdfTextLayerSource = MediaByteSource;
@@ -21,12 +32,12 @@ export interface PdfTextLayerLimits {
   maxInputBytes: number;
   maxOutputBytes: number;
   maxPages: number;
-  /** V8 old-generation heap ceiling in the short-lived Node child, not total process memory. */
+  /** V8 old-generation heap ceiling in the short-lived PDF page-splitter Node child. */
   heapBytes: number;
   wallTimeMs: number;
 }
 
-/** Named defaults for the same packaged Node/PDF.js path on the host and in a container. */
+/** Named defaults for the isolated PDF page-splitter and Weavon text-layer path. */
 export const PDF_TEXT_LAYER_LIMITS: Readonly<PdfTextLayerLimits> = Object.freeze({
   maxInputBytes: 67_108_864,
   maxOutputBytes: 2_097_152,
@@ -37,15 +48,20 @@ export const PDF_TEXT_LAYER_LIMITS: Readonly<PdfTextLayerLimits> = Object.freeze
 
 /** Output identity includes every setting that can change the representation or its coverage. */
 export interface PdfTextLayerProcessor extends MediaResourceProfile {
-  id: 'pdfjs-pdf-text-layer-v1';
-  pdfjsVersion: string;
+  id: 'weavon-pdf-text-layer-v1';
+  weavonVersion: string;
+  splitterVersion: string;
   nodeVersion: string;
   configuration: PdfTextLayerLimits & {
     encoding: 'UTF-8';
-    textLayout: 'pdfjs-items-v1';
-    options: typeof PDF_TEXT_LAYER_OPTIONS;
+    textLayout: 'weavon-plain-per-page-v1';
+    outputFormat: 'plain';
+    sandbox: true;
+    noConfig: true;
     eol: 'unix';
     heapScope: 'v8-old-generation';
+    memoryBytes: number;
+    memoryScope: 'address-space';
   };
 }
 
@@ -83,9 +99,10 @@ export interface PdfTextLayerDerivative {
 /** Retained processor, page locators and text-layer coverage within the existing package projection. */
 export const PdfTextLayerEvidenceSchema = z.object({
   processor: z.object({
-    id: z.literal('pdfjs-pdf-text-layer-v1'),
+    id: z.literal('weavon-pdf-text-layer-v1'),
     resourceProfileDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    pdfjsVersion: z.string().min(1).max(128),
+    weavonVersion: z.string().min(1).max(128),
+    splitterVersion: z.string().min(1).max(128),
     nodeVersion: z.string().min(1).max(128),
     configuration: z.object({
       maxInputBytes: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.maxInputBytes),
@@ -94,18 +111,14 @@ export const PdfTextLayerEvidenceSchema = z.object({
       heapBytes: z.number().int().min(1_048_576).max(PDF_TEXT_LAYER_LIMITS.heapBytes),
       wallTimeMs: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.wallTimeMs),
       encoding: z.literal('UTF-8'),
-      textLayout: z.literal('pdfjs-items-v1'),
-      options: z.object({
-        isEvalSupported: z.literal(false),
-        disableFontFace: z.literal(true),
-        useSystemFonts: z.literal(false),
-        useWorkerFetch: z.literal(false),
-        useWasm: z.literal(false),
-        enableXfa: z.literal(false),
-        stopAtErrors: z.literal(true),
-      }),
+      textLayout: z.literal('weavon-plain-per-page-v1'),
+      outputFormat: z.literal('plain'),
+      sandbox: z.literal(true),
+      noConfig: z.literal(true),
       eol: z.literal('unix'),
       heapScope: z.literal('v8-old-generation'),
+      memoryBytes: z.number().int().min(1_048_576).max(WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes),
+      memoryScope: z.literal('address-space'),
     }),
   }),
   pages: z
@@ -164,11 +177,25 @@ export interface ProcessPdfTextLayerInput {
   temporaryRoot: string;
   signal?: AbortSignal;
   limits?: Partial<PdfTextLayerLimits>;
+  /** Explicit absolute Weavon path for tests; still subject to pinned SHA-256 and path-trust verification. */
+  executable?: string;
+  /** @internal Test-only candidate list for system prlimit resolution; production uses fixed system paths only. */
+  systemPrlimitPaths?: readonly string[];
   /** Reserve this exact staging forecast through the existing shared disk-admission owner. */
   reserveTemporaryBytes(bytes: number): MediaStageReservation;
 }
 
 const INFO_BYTES = 16_384;
+
+const SplitterHeaderSchema = z.object({
+  totalPages: z.number().int().positive(),
+  splitPages: z.number().int().positive(),
+});
+
+const SplitterPageSchema = z.object({
+  page: z.number().int().positive(),
+  ok: z.literal(true),
+});
 
 /** Processes only verified private bytes; no PDF parser runs in NanoCore or the Retrieval Kernel. */
 export async function processPdfTextLayer(
@@ -191,14 +218,26 @@ export async function processPdfTextLayer(
   ]);
   try {
     checkSignal(signal, input.signal);
-    let pdfjsVersion: string;
+    let splitterVersion: string;
     try {
-      pdfjsVersion = createRequire(import.meta.url)('pdfjs-dist/package.json').version;
-      if (typeof pdfjsVersion !== 'string' || pdfjsVersion.length > 128)
-        throw new Error('Invalid processor version.');
+      splitterVersion = createRequire(import.meta.url)('pdf-lib/package.json').version;
+      if (typeof splitterVersion !== 'string' || splitterVersion.length > 128)
+        throw new Error('Invalid splitter version.');
     } catch {
       throw new ProcessorFailure('dependency-unavailable');
     }
+    const verified = await resolveVerifiedWeavonBinary(input.executable);
+    if (!verified) throw new ProcessorFailure('dependency-unavailable');
+    const prlimit = await resolveSystemPrlimitExecutable(input.systemPrlimitPaths);
+    if (!prlimit) throw new ProcessorFailure('dependency-unavailable');
+    const memoryBytes = WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes;
+    let weavonVersion: string;
+    try {
+      weavonVersion = await probeWeavonVersion(prlimit, verified, { memoryBytes }, signal);
+    } catch (error) {
+      throw mapWeavonProbeError(error);
+    }
+    checkSignal(signal, input.signal);
     return await withStagedMediaSource(
       original,
       input.temporaryRoot,
@@ -209,27 +248,50 @@ export async function processPdfTextLayer(
         const configuration: PdfTextLayerProcessor['configuration'] = {
           ...limits,
           encoding: 'UTF-8',
-          textLayout: 'pdfjs-items-v1',
-          options: PDF_TEXT_LAYER_OPTIONS,
+          textLayout: 'weavon-plain-per-page-v1',
+          outputFormat: 'plain',
+          sandbox: true,
+          noConfig: true,
           eol: 'unix',
           heapScope: 'v8-old-generation',
+          memoryBytes,
+          memoryScope: 'address-space',
         };
         const nodeVersion = process.versions.node;
         const processor: PdfTextLayerProcessor = {
-          id: 'pdfjs-pdf-text-layer-v1',
+          id: 'weavon-pdf-text-layer-v1',
           resourceProfileDigest: digest(
             JSON.stringify({
-              pdfjsVersion,
+              weavonVersion,
+              splitterVersion,
               nodeVersion,
               configuration,
-              invocation: childInvocation(limits, '/private-source'),
+              splitterInvocation: splitterInvocation(limits, '/private-source'),
+              weavonInvocation: {
+                command: 'prlimit',
+                arguments: buildWeavonPrlimitArguments(
+                  memoryBytes,
+                  'weavon',
+                  buildWeavonPdfPageArguments('/private-output', '/private-page')
+                ),
+                environment: WEAVON_CHILD_ENV,
+              },
             })
           ),
-          pdfjsVersion,
+          weavonVersion,
+          splitterVersion,
           nodeVersion,
           configuration,
         };
-        const { text, pages, totalPages } = await runChild(sourcePath, limits, signal);
+        const { text, pages, totalPages } = await extractPagesWithWeavon({
+          sourcePath,
+          limits,
+          prlimit,
+          verified,
+          memoryBytes,
+          signal,
+          callerSignal: input.signal,
+        });
         const pagesWithoutText = pages.filter((page) => !page.hasText).map((page) => page.page);
         const complete = pages.length === totalPages && pagesWithoutText.length === 0;
         const source = {
@@ -284,8 +346,8 @@ export async function processPdfTextLayer(
   }
 }
 
-/** Uses the same fixed child launch for execution and measured resource-profile identity. */
-function childInvocation(limits: PdfTextLayerLimits, sourcePath: string) {
+/** Uses the same fixed splitter child launch for execution and measured resource-profile identity. */
+function splitterInvocation(limits: PdfTextLayerLimits, sourcePath: string) {
   const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
   return {
     command: process.execPath,
@@ -296,80 +358,229 @@ function childInvocation(limits: PdfTextLayerLimits, sourcePath: string) {
       sourcePath,
       JSON.stringify(limits),
     ],
-    environment: { LC_ALL: 'C', LANG: 'C', TZ: 'UTC' },
+    environment: WEAVON_CHILD_ENV,
   };
 }
 
-/** Bounds the private result envelope, kills on cancellation, and waits for the parser to exit before cleanup. */
-function runChild(sourcePath: string, limits: PdfTextLayerLimits, signal: AbortSignal) {
-  return new Promise<{ text: string; pages: PdfPageLocator[]; totalPages: number }>(
-    (resolve, reject) => {
-      if (signal.aborted) {
-        reject(new ProcessorFailure('resource-limited'));
-        return;
-      }
-      const invocation = childInvocation(limits, sourcePath);
-      const child = spawn(invocation.command, invocation.arguments, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: invocation.environment,
-        cwd: '/',
-      });
-      const output: Buffer[] = [];
-      let outputBytes = 0;
-      let errorBytes = 0;
-      let failure: ProcessorFailure | undefined;
-      const stop = () => {
-        failure ??= new ProcessorFailure('resource-limited');
-        child.kill('SIGKILL');
-      };
-      signal.addEventListener('abort', stop, { once: true });
-      child.stdout.on('data', (chunk: Buffer) => {
-        outputBytes += chunk.byteLength;
-        // JSON can expand each text byte to six bytes. Page metadata has a separate fixed allowance.
-        if (outputBytes > limits.maxOutputBytes * 6 + 32_768) stop();
-        else output.push(chunk);
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        errorBytes += chunk.byteLength;
-        if (errorBytes > INFO_BYTES) stop();
-      });
-      child.on('error', () => {
-        failure ??= new ProcessorFailure('dependency-unavailable');
-      });
-      child.on('close', (code, terminationSignal) => {
-        signal.removeEventListener('abort', stop);
-        if (failure) return reject(failure);
-        if (terminationSignal || code === 4)
-          return reject(new ProcessorFailure('resource-limited'));
-        if (code !== 0)
-          return reject(
-            new ProcessorFailure(
-              code === 3 ? 'encrypted' : code === 2 ? 'invalid-pdf' : 'dependency-unavailable'
-            )
-          );
-        try {
-          const result = z
-            .object({
-              text: z.string(),
-              pages: PdfTextLayerEvidenceSchema.shape.pages,
-              totalPages: z.number().int().positive(),
-            })
-            .parse(
-              JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(output)))
-            );
-          if (
-            Buffer.byteLength(result.text) > limits.maxOutputBytes ||
-            result.pages.length !== Math.min(result.totalPages, limits.maxPages)
-          )
-            throw new ProcessorFailure('resource-limited');
-          resolve(result);
-        } catch (error) {
-          reject(error instanceof ProcessorFailure ? error : new ProcessorFailure('invalid-pdf'));
-        }
-      });
-      if (signal.aborted) stop();
+/** Splits pages one at a time in the constrained child, runs Weavon per page, and frames UTF-8 byte locators. */
+async function extractPagesWithWeavon(input: {
+  sourcePath: string;
+  limits: PdfTextLayerLimits;
+  prlimit: string;
+  verified: VerifiedWeavonBinary;
+  memoryBytes: number;
+  signal: AbortSignal;
+  callerSignal?: AbortSignal | undefined;
+}): Promise<{ text: string; pages: PdfPageLocator[]; totalPages: number }> {
+  checkSignal(input.signal, input.callerSignal);
+  const invocation = splitterInvocation(input.limits, input.sourcePath);
+  const child = spawn(invocation.command, invocation.arguments, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: invocation.environment,
+    cwd: '/',
+  });
+  child.stdin.on('error', () => {});
+
+  const lines: string[] = [];
+  let lineBuffer = '';
+  let stdoutBytes = 0;
+  let errorBytes = 0;
+  let failure: ProcessorFailure | undefined;
+  let closed = false;
+  let pending:
+    | { resolve: (line: string) => void; reject: (error: ProcessorFailure) => void }
+    | undefined;
+
+  const failPending = (error: ProcessorFailure) => {
+    const waiter = pending;
+    pending = undefined;
+    waiter?.reject(error);
+  };
+
+  const stopChild = () => {
+    failure ??= new ProcessorFailure('resource-limited');
+    if (!closed) child.kill('SIGKILL');
+    failPending(failure);
+  };
+
+  input.signal.addEventListener('abort', stopChild, { once: true });
+
+  const closePromise = new Promise<{
+    code: number | null;
+    terminationSignal: NodeJS.Signals | null;
+  }>((resolve) => {
+    const settle = (code: number | null, terminationSignal: NodeJS.Signals | null) => {
+      if (closed) return;
+      closed = true;
+      input.signal.removeEventListener('abort', stopChild);
+      resolve({ code, terminationSignal });
+    };
+    child.on('error', () => {
+      failure ??= new ProcessorFailure('dependency-unavailable');
+      failPending(failure);
+      settle(null, null);
+    });
+    child.on('close', (code, terminationSignal) => {
+      const exitError =
+        failure ??
+        (terminationSignal || code === 4
+          ? new ProcessorFailure('resource-limited')
+          : code === 3
+            ? new ProcessorFailure('encrypted')
+            : code === 2
+              ? new ProcessorFailure('invalid-pdf')
+              : code === 0
+                ? undefined
+                : new ProcessorFailure('dependency-unavailable'));
+      if (exitError) failure = exitError;
+      failPending(exitError ?? new ProcessorFailure('invalid-pdf'));
+      settle(code, terminationSignal);
+    });
+  });
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    stdoutBytes += chunk.byteLength;
+    if (stdoutBytes > INFO_BYTES) {
+      stopChild();
+      return;
     }
-  );
+    lineBuffer += chunk.toString('utf8');
+    while (true) {
+      const newline = lineBuffer.indexOf('\n');
+      if (newline === -1) break;
+      const line = lineBuffer.slice(0, newline);
+      lineBuffer = lineBuffer.slice(newline + 1);
+      if (pending) {
+        const waiter = pending;
+        pending = undefined;
+        waiter.resolve(line);
+      } else {
+        lines.push(line);
+      }
+    }
+  });
+
+  child.stderr.on('data', (chunk: Buffer) => {
+    errorBytes += chunk.byteLength;
+    if (errorBytes > INFO_BYTES) stopChild();
+  });
+
+  if (input.signal.aborted) stopChild();
+
+  const nextLine = (): Promise<string> => {
+    if (lines.length > 0) return Promise.resolve(lines.shift()!);
+    if (failure) return Promise.reject(failure);
+    if (closed) return Promise.reject(new ProcessorFailure('invalid-pdf'));
+    return new Promise<string>((resolve, reject) => {
+      pending = { resolve, reject };
+    });
+  };
+
+  try {
+    const header = parseJsonLine(await nextLine(), SplitterHeaderSchema);
+    if (header.splitPages !== Math.min(header.totalPages, input.limits.maxPages)) {
+      throw new ProcessorFailure('resource-limited');
+    }
+
+    const stagingDirectory = dirname(input.sourcePath);
+    const pagePath = join(stagingDirectory, 'page.pdf');
+    const outputPath = join(stagingDirectory, 'page.txt');
+    let text = '';
+    let byteLength = 0;
+    const pages: PdfPageLocator[] = [];
+    const append = (value: string) => {
+      const size = Buffer.byteLength(value);
+      if (size > input.limits.maxOutputBytes - byteLength) {
+        throw new ProcessorFailure('resource-limited');
+      }
+      text += value;
+      byteLength += size;
+    };
+
+    for (let page = 1; page <= header.splitPages; page++) {
+      checkSignal(input.signal, input.callerSignal);
+      child.stdin.write(`${page}\n`);
+      const splitAck = parseJsonLine(await nextLine(), SplitterPageSchema);
+      if (splitAck.page !== page) throw new ProcessorFailure('invalid-pdf');
+
+      append(`# Page ${page}\n\n`);
+      const startByte = byteLength;
+      const remainingForBody = input.limits.maxOutputBytes - byteLength - 1;
+      if (remainingForBody < 0) throw new ProcessorFailure('resource-limited');
+
+      const converted = await runWeavonPdfPageToFile({
+        prlimit: input.prlimit,
+        verified: input.verified,
+        sourcePath: pagePath,
+        outputPath,
+        memoryBytes: input.memoryBytes,
+        maxOutputFileBytes: Math.max(1, remainingForBody + 1),
+        signal: input.signal,
+      });
+      if (converted.status === 'error') throw new ProcessorFailure(converted.reason);
+
+      const normalized = converted.text.replace(/\r\n?/gu, '\n');
+      const hasText = normalized.trim().length > 0;
+      if (hasText) {
+        append(normalized.endsWith('\n') ? normalized : `${normalized}\n`);
+      }
+      pages.push({
+        page,
+        coordinateSpace: 'representation-utf8',
+        startByte,
+        endByte: byteLength,
+        hasText,
+      });
+      append('\n');
+    }
+
+    child.stdin.end('done\n');
+    const exit = await closePromise;
+    if (failure) throw failure;
+    if (exit.terminationSignal || exit.code === 4) throw new ProcessorFailure('resource-limited');
+    if (exit.code !== 0) {
+      throw new ProcessorFailure(
+        exit.code === 3 ? 'encrypted' : exit.code === 2 ? 'invalid-pdf' : 'dependency-unavailable'
+      );
+    }
+    if (
+      Buffer.byteLength(text) > input.limits.maxOutputBytes ||
+      pages.length !== Math.min(header.totalPages, input.limits.maxPages)
+    ) {
+      throw new ProcessorFailure('resource-limited');
+    }
+    return { text, pages, totalPages: header.totalPages };
+  } finally {
+    if (!closed) {
+      child.stdin.destroy();
+      child.kill('SIGKILL');
+    }
+    await closePromise;
+  }
+}
+
+/** Parses one bounded protocol line from the splitter child. */
+function parseJsonLine<T>(line: string, schema: z.ZodType<T>): T {
+  try {
+    return schema.parse(JSON.parse(line));
+  } catch {
+    throw new ProcessorFailure('invalid-pdf');
+  }
+}
+
+/** Maps shared Weavon version-probe failures into PdfTextLayerResult reasons. */
+function mapWeavonProbeError(error: unknown): ProcessorFailure {
+  if (error instanceof Error && 'reason' in error) {
+    const reason = (error as { reason: unknown }).reason;
+    if (
+      reason === 'resource-limited' ||
+      reason === 'cancelled' ||
+      reason === 'dependency-unavailable'
+    ) {
+      return new ProcessorFailure(reason);
+    }
+  }
+  return new ProcessorFailure('dependency-unavailable');
 }
 
 /** Preserves cancellation separately from the total processing deadline. */

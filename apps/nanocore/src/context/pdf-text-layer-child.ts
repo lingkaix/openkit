@@ -1,106 +1,109 @@
 import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import type { PdfPageLocator, PdfTextLayerLimits } from './pdf-text-layer.js';
+import { removePrivateTree, writePrivateTreeMetadata } from '@openkit/storage';
+import type { PdfTextLayerLimits } from './pdf-text-layer.js';
 
-/** Fixed text-only options; current PDF.js also removes eval, and Node forbids string code generation. */
-export const PDF_TEXT_LAYER_OPTIONS = Object.freeze({
-  isEvalSupported: false,
-  disableFontFace: true,
-  useSystemFonts: false,
-  useWorkerFetch: false,
-  useWasm: false,
-  enableXfa: false,
-  stopAtErrors: true,
-} as const);
+const PDF_HEADER = Buffer.from('%PDF-');
+const PDF_EOF = Buffer.from('%%EOF');
 
-/** Parses only the privately staged file in this short-lived child; no parser is imported by the parent. */
-async function extract(): Promise<void> {
+/** True when a PDF header appears within the standard leading 1024-byte window. */
+function hasPdfHeader(bytes: Buffer): boolean {
+  return bytes.subarray(0, 1024).includes(PDF_HEADER);
+}
+
+/** True when the input contains a PDF %%EOF marker rather than being truncated mid-stream. */
+function hasPdfEofMarker(bytes: Buffer): boolean {
+  return bytes.includes(PDF_EOF);
+}
+
+/** True when pdf-lib refused an encrypted document (including passwordless encryption). */
+function isEncryptedError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === 'EncryptedPDFError' || /\bencrypted\b/iu.test(error.message))
+  );
+}
+
+/** Splits only the privately staged PDF one page at a time inside this short-lived Node child. */
+async function splitPages(): Promise<void> {
   const sourcePath = process.argv[2]!;
   const limits = JSON.parse(process.argv[3]!) as PdfTextLayerLimits;
-  let pdfjs: typeof import('pdfjs-dist/legacy/build/pdf.mjs');
+  let pdfLib: typeof import('pdf-lib');
   try {
-    pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    pdfLib = await import('pdf-lib');
   } catch {
     process.exitCode = 5;
     return;
   }
-  const packageRoot = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'));
   const bytes = await readFile(sourcePath);
   if (bytes.byteLength > limits.maxInputBytes) {
     process.exitCode = 4;
     return;
   }
-  const loading = pdfjs.getDocument({
-    data: new Uint8Array(bytes),
-    ...PDF_TEXT_LAYER_OPTIONS,
-    verbosity: 0,
-    cMapUrl: join(packageRoot, 'cmaps') + sep,
-    standardFontDataUrl: join(packageRoot, 'standard_fonts') + sep,
-  });
+  if (!hasPdfHeader(bytes)) {
+    process.exitCode = 2;
+    return;
+  }
+  // Silence third-party parser warnings so malformed PDFs never overflow stderr or pollute stdio JSON.
+  console.log = () => {};
+  console.warn = () => {};
+  console.error = () => {};
+  let document: Awaited<ReturnType<typeof pdfLib.PDFDocument.load>>;
   try {
-    const document = await loading.promise;
-    const { info } = await document.getMetadata();
-    if ((info as { EncryptFilterName?: string | null }).EncryptFilterName != null) {
-      process.exitCode = 3;
-      return;
-    }
-    let text = '';
-    let byteLength = 0;
-    const pages: PdfPageLocator[] = [];
-    const append = (value: string) => {
-      const size = Buffer.byteLength(value);
-      if (size > limits.maxOutputBytes - byteLength) throw new RangeError('Text ceiling.');
-      text += value;
-      byteLength += size;
-    };
-    for (let number = 1; number <= Math.min(document.numPages, limits.maxPages); number++) {
-      append(`# Page ${number}\n\n`);
-      const startByte = byteLength;
-      const page = await document.getPage(number);
-      const reader = page.streamTextContent().getReader();
-      let hasText = false;
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          for (const item of value.items) {
-            if (!('str' in item)) continue;
-            hasText ||= item.str.trim().length > 0;
-            append(item.str);
-            if (item.hasEOL) append('\n');
-          }
-        }
-      } finally {
-        reader.releaseLock();
-        page.cleanup();
-      }
-      if (byteLength > startByte && !text.endsWith('\n')) append('\n');
-      pages.push({
-        page: number,
-        coordinateSpace: 'representation-utf8',
-        startByte,
-        endByte: byteLength,
-        hasText,
-      });
-      append('\n');
-    }
-    process.stdout.write(JSON.stringify({ text, pages, totalPages: document.numPages }));
+    document = await pdfLib.PDFDocument.load(bytes);
   } catch (error) {
-    process.exitCode =
-      error instanceof RangeError
-        ? 4
-        : error instanceof Error && error.name === 'PasswordException'
-          ? 3
-          : 2;
+    process.exitCode = error instanceof RangeError ? 4 : isEncryptedError(error) ? 3 : 2;
+    return;
+  }
+  if (!hasPdfEofMarker(bytes)) {
+    process.exitCode = 2;
+    return;
+  }
+  const totalPages = document.getPageCount();
+  if (!Number.isSafeInteger(totalPages) || totalPages < 1) {
+    process.exitCode = 2;
+    return;
+  }
+  const splitCount = Math.min(totalPages, limits.maxPages);
+  process.stdout.write(`${JSON.stringify({ totalPages, splitPages: splitCount })}\n`);
+  const pagePath = join(dirname(sourcePath), 'page.pdf');
+  try {
+    for await (const rawLine of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line === 'done') break;
+      const page = Number(line);
+      if (!Number.isSafeInteger(page) || page < 1 || page > splitCount) {
+        process.exitCode = 2;
+        return;
+      }
+      const single = await pdfLib.PDFDocument.create();
+      const [copied] = await single.copyPages(document, [page - 1]);
+      if (!copied) {
+        process.exitCode = 2;
+        return;
+      }
+      single.addPage(copied);
+      const pageBytes = await single.save();
+      if (pageBytes.byteLength > limits.maxInputBytes) {
+        process.exitCode = 4;
+        return;
+      }
+      await removePrivateTree(pagePath).catch(() => {});
+      await writePrivateTreeMetadata(pagePath, pageBytes, () => {});
+      process.stdout.write(`${JSON.stringify({ page, ok: true })}\n`);
+    }
+  } catch (error) {
+    process.exitCode = error instanceof RangeError ? 4 : isEncryptedError(error) ? 3 : 2;
   } finally {
-    await loading.destroy();
+    await removePrivateTree(pagePath).catch(() => {});
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  void extract().catch(() => {
+  void splitPages().catch(() => {
     process.exitCode = 2;
   });
 }

@@ -12,6 +12,7 @@ import {
   searchPdfSourceSnapshot,
 } from './pdf-source-representation.js';
 import { PDF_TEXT_LAYER_LIMITS } from './pdf-text-layer.js';
+import { WEAVON_DOCUMENT_TEXT_LIMITS } from './weavon-document-text.js';
 import type { WorkerContextPackageSourceFile } from './worker-context-package.js';
 
 const roots: string[] = [];
@@ -61,25 +62,22 @@ function fixture() {
       availability: 'incomplete',
       pdfTextLayer: {
         processor: {
-          id: 'pdfjs-pdf-text-layer-v1',
+          id: 'weavon-pdf-text-layer-v1',
           resourceProfileDigest: sha('synthetic transport fixture'),
-          pdfjsVersion: 'fixture',
+          weavonVersion: 'fixture',
+          splitterVersion: 'fixture',
           nodeVersion: 'fixture',
           configuration: {
             ...PDF_TEXT_LAYER_LIMITS,
             encoding: 'UTF-8',
-            textLayout: 'pdfjs-items-v1',
-            options: {
-              isEvalSupported: false,
-              disableFontFace: true,
-              useSystemFonts: false,
-              useWorkerFetch: false,
-              useWasm: false,
-              enableXfa: false,
-              stopAtErrors: true,
-            },
+            textLayout: 'weavon-plain-per-page-v1',
+            outputFormat: 'plain',
+            sandbox: true,
+            noConfig: true,
             eol: 'unix',
             heapScope: 'v8-old-generation',
+            memoryBytes: WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes,
+            memoryScope: 'address-space',
           },
         },
         pages: [

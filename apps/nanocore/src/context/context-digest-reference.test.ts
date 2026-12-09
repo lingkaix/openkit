@@ -462,7 +462,7 @@ it('retains PDF preview and complete derivative lineage without another original
     truncated: true,
     availability: 'incomplete',
     pdfTextLayer: {
-      processor: { id: 'pdfjs-pdf-text-layer-v1' },
+      processor: { id: 'weavon-pdf-text-layer-v1' },
       pages: [{ page: 1, startByte: 10, endByte: 2311, coordinateSpace: 'representation-utf8' }],
       coverage: { complete: true, totalPages: 1, processedPages: 1 },
     },

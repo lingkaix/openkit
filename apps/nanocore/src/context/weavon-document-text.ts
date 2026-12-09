@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { type BigIntStats, constants } from 'node:fs';
-import { access, lstat, open, realpath, stat } from 'node:fs/promises';
+import { access, lstat, open, readFile, realpath, stat } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { withStagedMediaSource } from '@openkit/storage';
+import { removePrivateTree, withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
 import {
   type MediaByteSource,
@@ -41,7 +41,8 @@ export const WEAVON_PINNED_RELEASE = Object.freeze({
 
 const WEAVON_FORMATS = new Set<string>(Object.values(WEAVON_DOCUMENT_MEDIA_TYPES));
 const WEAVON_REPRESENTATION_ID_PATTERN = /^weavon-plain-v1:sha256:[a-f0-9]{64}$/;
-const CHILD_ENV = Object.freeze({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' } as const);
+/** Minimal sterile environment shared across all Weavon child invocations. */
+export const WEAVON_CHILD_ENV = Object.freeze({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' } as const);
 const MAX_DIAGNOSTICS_BYTES = 65_536;
 const MAX_VERSION_BYTES = 4_096;
 const HASH_CHUNK_BYTES = 65_536;
@@ -56,7 +57,7 @@ interface VerifiedBinaryIdentity {
   readonly ctimeNs: bigint;
 }
 
-interface VerifiedBinary {
+export interface VerifiedWeavonBinary {
   readonly path: string;
   readonly identity: VerifiedBinaryIdentity;
 }
@@ -192,7 +193,7 @@ export async function resolveWeavonExecutable(explicit?: string): Promise<string
 }
 
 /** Resolves only the trusted system prlimit executable; no PATH or env override is consulted in production. */
-async function resolvePrlimitExecutable(
+export async function resolveSystemPrlimitExecutable(
   candidates: readonly string[] = SYSTEM_PRLIMIT_PATHS
 ): Promise<string | undefined> {
   for (const fixed of candidates) {
@@ -201,8 +202,10 @@ async function resolvePrlimitExecutable(
   return undefined;
 }
 
-/** Finds the candidate Weavon executable path, then verifies its real-path SHA-256 against the platform pin. */
-async function resolveVerifiedWeavonBinary(explicit?: string): Promise<VerifiedBinary | undefined> {
+/** Finds the candidate Weavon executable path, then verifies its real-path SHA-256 and ancestor trust against the platform pin. */
+export async function resolveVerifiedWeavonBinary(
+  explicit?: string
+): Promise<VerifiedWeavonBinary | undefined> {
   const expectedSha256 = expectedBinarySha256();
   if (!expectedSha256) return undefined;
   let candidate: string | undefined;
@@ -255,7 +258,7 @@ export async function processWeavonDocumentText(
     checkSignal(signal, input.signal);
     const verified = await resolveVerifiedWeavonBinary(input.executable);
     if (!verified) throw new ProcessorFailure('dependency-unavailable');
-    const prlimit = await resolvePrlimitExecutable(input.systemPrlimitPaths);
+    const prlimit = await resolveSystemPrlimitExecutable(input.systemPrlimitPaths);
     if (!prlimit) throw new ProcessorFailure('dependency-unavailable');
     const weavonVersion = await probeWeavonVersion(prlimit, verified, limits, signal);
     checkSignal(signal, input.signal);
@@ -282,12 +285,12 @@ export async function processWeavonDocumentText(
             configuration,
             invocation: {
               command: 'prlimit',
-              arguments: prlimitArguments(
-                limits,
+              arguments: buildWeavonPrlimitArguments(
+                limits.memoryBytes,
                 'weavon',
                 childArguments(input.format, '/private-source')
               ),
-              environment: CHILD_ENV,
+              environment: WEAVON_CHILD_ENV,
             },
           })}`,
           weavonVersion,
@@ -357,13 +360,36 @@ function childArguments(format: WeavonDocumentFormat, sourcePath: string): strin
   ];
 }
 
-/** Fixed prlimit wrapper arguments applying the hard virtual address-space ceiling with no shell. */
-function prlimitArguments(
-  limits: WeavonDocumentTextLimits,
+/** Fixed sandboxed PDF per-page CLI arguments; no include or resource-path flags are ever passed. */
+export function buildWeavonPdfPageArguments(outputPath: string, sourcePath: string): string[] {
+  return [
+    '--sandbox',
+    '--no-config',
+    '--diagnostics=json',
+    '-f',
+    'pdf',
+    '-t',
+    'plain',
+    '-o',
+    outputPath,
+    sourcePath,
+  ];
+}
+
+/** Fixed prlimit wrapper arguments applying hard address-space (and optional output file-size) ceilings with no shell. */
+export function buildWeavonPrlimitArguments(
+  memoryBytes: number,
   executable: string,
-  args: readonly string[]
+  args: readonly string[],
+  maxOutputFileBytes?: number
 ): string[] {
-  return [`--as=${limits.memoryBytes}`, '--', executable, ...args];
+  return [
+    `--as=${memoryBytes}`,
+    ...(maxOutputFileBytes !== undefined ? [`--fsize=${maxOutputFileBytes}`] : []),
+    '--',
+    executable,
+    ...args,
+  ];
 }
 
 /** Checks that a candidate executable is an existing regular file with execute permission. */
@@ -440,7 +466,7 @@ async function hasTrustedBinaryAncestors(realPath: string): Promise<boolean> {
 async function verifyWeavonBinary(
   candidate: string,
   expectedSha256: string
-): Promise<VerifiedBinary | undefined> {
+): Promise<VerifiedWeavonBinary | undefined> {
   if (!isAbsolute(candidate)) return undefined;
   let realPath: string;
   let before: BigIntStats;
@@ -500,7 +526,7 @@ async function verifyWeavonBinary(
 }
 
 /** Refuses execution if the verified binary or any ancestor directory was replaced, re-chowned, or made writable. */
-async function assertVerifiedBinaryUnchanged(verified: VerifiedBinary): Promise<void> {
+async function assertVerifiedBinaryUnchanged(verified: VerifiedWeavonBinary): Promise<void> {
   try {
     const current = await lstat(verified.path, { bigint: true });
     if (
@@ -517,10 +543,10 @@ async function assertVerifiedBinaryUnchanged(verified: VerifiedBinary): Promise<
 }
 
 /** Verifies the installed Weavon version under the pinned release and memory ceiling before staging. */
-async function probeWeavonVersion(
+export async function probeWeavonVersion(
   prlimit: string,
-  verified: VerifiedBinary,
-  limits: WeavonDocumentTextLimits,
+  verified: VerifiedWeavonBinary,
+  limits: Pick<WeavonDocumentTextLimits, 'memoryBytes'>,
   signal: AbortSignal
 ): Promise<string> {
   await assertVerifiedBinaryUnchanged(verified);
@@ -529,11 +555,15 @@ async function probeWeavonVersion(
       reject(new ProcessorFailure('resource-limited'));
       return;
     }
-    const child = spawn(prlimit, prlimitArguments(limits, verified.path, ['--version']), {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: CHILD_ENV,
-      cwd: '/',
-    });
+    const child = spawn(
+      prlimit,
+      buildWeavonPrlimitArguments(limits.memoryBytes, verified.path, ['--version']),
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: WEAVON_CHILD_ENV,
+        cwd: '/',
+      }
+    );
     const output: Buffer[] = [];
     let outputBytes = 0;
     let errorBytes = 0;
@@ -589,7 +619,7 @@ async function probeWeavonVersion(
 /** Runs one short-lived sandboxed Weavon child under prlimit, enforcing memory, output, stderr and wall ceilings. */
 async function runWeavonChild(
   prlimit: string,
-  verified: VerifiedBinary,
+  verified: VerifiedWeavonBinary,
   format: WeavonDocumentFormat,
   sourcePath: string,
   limits: WeavonDocumentTextLimits,
@@ -603,10 +633,14 @@ async function runWeavonChild(
     }
     const child = spawn(
       prlimit,
-      prlimitArguments(limits, verified.path, childArguments(format, sourcePath)),
+      buildWeavonPrlimitArguments(
+        limits.memoryBytes,
+        verified.path,
+        childArguments(format, sourcePath)
+      ),
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: CHILD_ENV,
+        env: WEAVON_CHILD_ENV,
         cwd: '/',
       }
     );
@@ -672,6 +706,118 @@ async function runWeavonChild(
     });
     if (signal.aborted) stop();
   });
+}
+
+export type WeavonPdfPageResult =
+  | { status: 'ok'; text: string }
+  | {
+      status: 'error';
+      reason: 'encrypted' | 'invalid-pdf' | 'resource-limited' | 'dependency-unavailable';
+    };
+
+/** Runs one sandboxed Weavon PDF page conversion to outputPath under the shared prlimit and path-trust envelope. */
+export async function runWeavonPdfPageToFile(input: {
+  prlimit: string;
+  verified: VerifiedWeavonBinary;
+  sourcePath: string;
+  outputPath: string;
+  memoryBytes: number;
+  maxOutputFileBytes: number;
+  signal: AbortSignal;
+}): Promise<WeavonPdfPageResult> {
+  try {
+    await assertVerifiedBinaryUnchanged(input.verified);
+  } catch {
+    return { status: 'error', reason: 'dependency-unavailable' };
+  }
+  const outcome = await new Promise<WeavonPdfPageResult>((resolve) => {
+    if (input.signal.aborted) {
+      resolve({ status: 'error', reason: 'resource-limited' });
+      return;
+    }
+    const child = spawn(
+      input.prlimit,
+      buildWeavonPrlimitArguments(
+        input.memoryBytes,
+        input.verified.path,
+        buildWeavonPdfPageArguments(input.outputPath, input.sourcePath),
+        input.maxOutputFileBytes
+      ),
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: WEAVON_CHILD_ENV,
+        cwd: '/',
+      }
+    );
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let errorBytes = 0;
+    let failure: Extract<WeavonPdfPageResult, { status: 'error' }>['reason'] | undefined;
+    let settled = false;
+    const finish = (result: WeavonPdfPageResult) => {
+      if (settled) return;
+      settled = true;
+      input.signal.removeEventListener('abort', stop);
+      resolve(result);
+    };
+    const stop = () => {
+      failure ??= 'resource-limited';
+      child.kill('SIGKILL');
+    };
+    input.signal.addEventListener('abort', stop, { once: true });
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > MAX_DIAGNOSTICS_BYTES) stop();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      errorBytes += chunk.byteLength;
+      if (errorBytes > MAX_DIAGNOSTICS_BYTES) stop();
+      else stderrChunks.push(chunk);
+    });
+    child.on('error', () => {
+      failure ??= 'dependency-unavailable';
+      finish({ status: 'error', reason: failure });
+    });
+    child.on('close', (code, terminationSignal) => {
+      if (failure) return finish({ status: 'error', reason: failure });
+      if (terminationSignal || code === 62) {
+        return finish({ status: 'error', reason: 'resource-limited' });
+      }
+      if (code !== 0) {
+        const stderrBuffer = Buffer.concat(stderrChunks);
+        const mapped = classifyFailure(code, parseDiagnostics(stderrBuffer), stderrBuffer);
+        return finish({
+          status: 'error',
+          reason: mapped === 'invalid-document' ? 'invalid-pdf' : mapped,
+        });
+      }
+      finish({ status: 'ok', text: '' });
+    });
+    if (input.signal.aborted) stop();
+  });
+  if (outcome.status === 'error') {
+    await removePrivateTree(input.outputPath).catch(() => {});
+    return outcome;
+  }
+  try {
+    const info = await lstat(input.outputPath);
+    if (!info.isFile() || info.size > input.maxOutputFileBytes) {
+      return { status: 'error', reason: 'resource-limited' };
+    }
+    const raw = await readFile(input.outputPath);
+    if (raw.byteLength > input.maxOutputFileBytes) {
+      return { status: 'error', reason: 'resource-limited' };
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    return { status: 'ok', text };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { status: 'ok', text: '' };
+    }
+    return { status: 'error', reason: 'invalid-pdf' };
+  } finally {
+    await removePrivateTree(input.outputPath).catch(() => {});
+  }
 }
 
 /** Parses bounded JSON diagnostics without ever surfacing raw stderr text in failures. */

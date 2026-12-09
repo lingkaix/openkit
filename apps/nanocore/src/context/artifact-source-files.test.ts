@@ -544,7 +544,7 @@ it('verifies a selected PDF and its isolated representation while retaining only
   const expected = [1, 2]
     .map(
       (page) =>
-        `# Page ${page}\n\n${Array.from({ length: 40 }, (_, line) => `${page}:${line} PDF retained text layer marker\n`).join('')}\n`
+        `# Page ${page}\n\n${Array.from({ length: 20 }, (_, pair) => `${page}:${pair * 2} PDF retained text layer marker ${page}:${pair * 2 + 1} PDF retained text layer marker\n`).join('')}\n`
     )
     .join('');
   expect(complete.toString('utf8')).toBe(expected);
@@ -569,7 +569,7 @@ it('verifies a selected PDF and its isolated representation while retaining only
       { page: 1, coordinateSpace: 'representation-utf8' },
       { page: 2, coordinateSpace: 'representation-utf8' },
     ],
-    processor: { id: 'pdfjs-pdf-text-layer-v1' },
+    processor: { id: 'weavon-pdf-text-layer-v1' },
   });
   expect(readFileSync(join(root, 'instructions.md'), 'utf8')).toBe('Inspect selected originals');
   expect(files.fileInventory.some((file) => file.path.startsWith('representations/'))).toBe(false);
