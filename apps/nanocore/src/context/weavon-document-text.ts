@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type BigIntStats, constants } from 'node:fs';
+import { type BigIntStats, constants, type Stats } from 'node:fs';
 import { access, lstat, open, readFile, realpath, stat } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
@@ -802,50 +802,51 @@ export async function runWeavonPdfPageToFile(input: {
     if (input.signal.aborted) stop();
   });
 
-  const measureWrittenBytes = async (): Promise<number> => {
-    try {
-      const info = await lstat(input.outputPath);
-      return info.isFile() ? Math.min(info.size, input.maxOutputFileBytes) : 0;
-    } catch {
-      return 0;
+  // Measure and record output bytes exactly once, independent of read/decode, and always run cleanup.
+  let outputInfo: Stats | undefined;
+  let outputMissing = false;
+  try {
+    outputInfo = await lstat(input.outputPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      outputMissing = true;
     }
-  };
+  }
+  const writtenBytes =
+    outputInfo && outputInfo.isFile() ? Math.min(outputInfo.size, input.maxOutputFileBytes) : 0;
 
-  if (outcome.status === 'error') {
-    input.onOutputWritten?.(await measureWrittenBytes());
-    try {
-      await removePrivateTree(input.outputPath);
-    } catch {
-      return { status: 'error', reason: 'cleanup-unavailable' };
-    }
-    return outcome;
+  let accountingFailed = false;
+  try {
+    input.onOutputWritten?.(writtenBytes);
+  } catch {
+    accountingFailed = true;
   }
 
   let result: WeavonPdfPageResult;
-  try {
-    const info = await lstat(input.outputPath);
-    if (!info.isFile() || info.size > input.maxOutputFileBytes) {
-      input.onOutputWritten?.(info.isFile() ? Math.min(info.size, input.maxOutputFileBytes) : 0);
-      result = { status: 'error', reason: 'resource-limited' };
-    } else {
+  if (accountingFailed) {
+    result = { status: 'error', reason: 'resource-limited' };
+  } else if (outcome.status === 'error') {
+    result = outcome;
+  } else if (outputMissing) {
+    result = { status: 'ok', text: '' };
+  } else if (!outputInfo) {
+    result = { status: 'error', reason: 'invalid-pdf' };
+  } else if (!outputInfo.isFile() || outputInfo.size > input.maxOutputFileBytes) {
+    result = { status: 'error', reason: 'resource-limited' };
+  } else {
+    try {
       const raw = await readFile(input.outputPath);
-      input.onOutputWritten?.(Math.min(raw.byteLength, input.maxOutputFileBytes));
       if (raw.byteLength > input.maxOutputFileBytes) {
         result = { status: 'error', reason: 'resource-limited' };
       } else {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
         result = { status: 'ok', text };
       }
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      input.onOutputWritten?.(0);
-      result = { status: 'ok', text: '' };
-    } else {
-      input.onOutputWritten?.(await measureWrittenBytes());
+    } catch {
       result = { status: 'error', reason: 'invalid-pdf' };
     }
   }
+
   try {
     await removePrivateTree(input.outputPath);
   } catch {

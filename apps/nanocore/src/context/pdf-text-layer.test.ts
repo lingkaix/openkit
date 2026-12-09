@@ -28,7 +28,31 @@ const observations = vi.hoisted(() => ({
   withoutChild: false,
   onSplitter: undefined as ((pid: number | undefined) => void) | undefined,
   onConvert: undefined as (() => void) | undefined,
+  failNextPageTxtRemove: false,
+  corruptNextPageTxtRead: false,
 }));
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    async rm(...args: Parameters<typeof actual.rm>) {
+      if (observations.failNextPageTxtRemove && String(args[0]).endsWith('/page.txt')) {
+        observations.failNextPageTxtRemove = false;
+        throw Object.assign(new Error('Injected one-shot EIO on page.txt unlink.'), {
+          code: 'EIO',
+        });
+      }
+      return actual.rm(...args);
+    },
+    async readFile(...args: Parameters<typeof actual.readFile>) {
+      if (observations.corruptNextPageTxtRead && String(args[0]).endsWith('/page.txt')) {
+        observations.corruptNextPageTxtRead = false;
+        return Buffer.from([0xff, 0xfe, 0xfd]) as Awaited<ReturnType<typeof actual.readFile>>;
+      }
+      return actual.readFile(...args);
+    },
+  };
+});
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
   return {
@@ -68,6 +92,8 @@ afterEach(async () => {
   observations.onSplitter = undefined;
   observations.onConvert = undefined;
   observations.withoutChild = false;
+  observations.failNextPageTxtRemove = false;
+  observations.corruptNextPageTxtRead = false;
   vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -726,6 +752,100 @@ describe('isolated PDF text-layer representation', () => {
       )
     ).toHaveLength(0);
     expect(await readdir(tight.root)).toEqual([]);
+  });
+
+  it('releases deferred output reservations when enclosing staging cleanup recovers from a one-shot EIO on page.txt', async () => {
+    const f = await fixture(pdf(['Alpha cleanup']));
+    observations.failNextPageTxtRemove = true;
+    const result = await processPdfTextLayer(f.input);
+    expect(result).toEqual({
+      status: 'unavailable',
+      reason: 'cleanup-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(observations.failNextPageTxtRemove).toBe(false);
+    expect(f.reserved()).toBe(0);
+    expect(await readdir(f.root)).toEqual([]);
+  });
+
+  it('records native output bytes exactly once on a read/decode fault and cleans up when accounting throws', async () => {
+    const f = await fixture(pdf(['Alpha decode']));
+    const outputRecordCalls: number[] = [];
+    let reservationIndex = 0;
+    let activeReserved = 0;
+    observations.corruptNextPageTxtRead = true;
+    const decodeFault = await processPdfTextLayer({
+      ...f.input,
+      reserveTemporaryBytes(size: number) {
+        const index = reservationIndex++;
+        activeReserved += size;
+        let remaining = size;
+        let held = true;
+        return {
+          recordWritten(count: bigint) {
+            const n = Number(count);
+            if (index === 2) outputRecordCalls.push(n);
+            expect(n).toBeLessThanOrEqual(remaining);
+            remaining -= n;
+            activeReserved -= n;
+          },
+          release() {
+            expect(held).toBe(true);
+            held = false;
+            activeReserved -= remaining;
+            remaining = 0;
+          },
+        };
+      },
+    });
+    expect(decodeFault).toEqual({
+      status: 'unavailable',
+      reason: 'invalid-pdf',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(observations.corruptNextPageTxtRead).toBe(false);
+    expect(outputRecordCalls).toEqual([Buffer.byteLength('Alpha decode\n')]);
+    expect(activeReserved).toBe(0);
+    expect(await readdir(f.root)).toEqual([]);
+
+    // Accounting failure on native output must still remove page.txt and release reservations cleanly.
+    const f2 = await fixture(pdf(['Alpha accounting fault']));
+    let reservationIndex2 = 0;
+    let activeReserved2 = 0;
+    const accountingFault = await processPdfTextLayer({
+      ...f2.input,
+      reserveTemporaryBytes(size: number) {
+        const index = reservationIndex2++;
+        activeReserved2 += size;
+        let remaining = size;
+        let held = true;
+        return {
+          recordWritten(count: bigint) {
+            if (index === 2) throw new Error('Injected accounting failure.');
+            const n = Number(count);
+            expect(n).toBeLessThanOrEqual(remaining);
+            remaining -= n;
+            activeReserved2 -= n;
+          },
+          release() {
+            expect(held).toBe(true);
+            held = false;
+            activeReserved2 -= remaining;
+            remaining = 0;
+          },
+        };
+      },
+    });
+    expect(accountingFault).toEqual({
+      status: 'unavailable',
+      reason: 'resource-limited',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(activeReserved2).toBe(0);
+    expect(await readdir(f2.root)).toEqual([]);
   });
 
   it('cancels a real Node child and waits for exit before releasing staging', async () => {

@@ -244,10 +244,25 @@ export async function processPdfTextLayer(
       throw mapWeavonProbeError(error);
     }
     checkSignal(signal, input.signal);
+    const deferredCleanupReservations: MediaStageReservation[] = [];
+    const reserveEnclosingStaging = (bytes: number): MediaStageReservation => {
+      const enclosing = input.reserveTemporaryBytes(bytes);
+      return {
+        recordWritten(count: bigint) {
+          enclosing.recordWritten(count);
+        },
+        release() {
+          enclosing.release();
+          for (const pending of deferredCleanupReservations.splice(0)) {
+            pending.release();
+          }
+        },
+      };
+    };
     return await withStagedMediaSource(
       original,
       input.temporaryRoot,
-      input.reserveTemporaryBytes,
+      reserveEnclosingStaging,
       signal,
       'pdf-text-layer-',
       async (sourcePath) => {
@@ -298,6 +313,9 @@ export async function processPdfTextLayer(
           signal,
           callerSignal: input.signal,
           reserveTemporaryBytes: input.reserveTemporaryBytes,
+          deferReleaseUntilEnclosingCleanup(reservation) {
+            deferredCleanupReservations.push(reservation);
+          },
         });
         const pagesWithoutText = pages.filter((page) => !page.hasText).map((page) => page.page);
         const complete = pages.length === totalPages && pagesWithoutText.length === 0;
@@ -379,6 +397,7 @@ async function extractPagesWithWeavon(input: {
   signal: AbortSignal;
   callerSignal?: AbortSignal | undefined;
   reserveTemporaryBytes(bytes: number): MediaStageReservation;
+  deferReleaseUntilEnclosingCleanup(reservation: MediaStageReservation): void;
 }): Promise<{ text: string; pages: PdfPageLocator[]; totalPages: number }> {
   checkSignal(input.signal, input.callerSignal);
   const invocation = splitterInvocation(input.limits, input.sourcePath);
@@ -552,6 +571,7 @@ async function extractPagesWithWeavon(input: {
           },
         });
         if (converted.status === 'error' && converted.reason === 'cleanup-unavailable') {
+          input.deferReleaseUntilEnclosingCleanup(outputReservation);
           outputReservation = undefined;
         }
       } finally {
@@ -562,6 +582,7 @@ async function extractPagesWithWeavon(input: {
       try {
         await removePrivateTree(pagePath);
       } catch {
+        input.deferReleaseUntilEnclosingCleanup(activePageReservation);
         activePageReservation = undefined;
         throw new ProcessorFailure('cleanup-unavailable');
       }
@@ -611,7 +632,8 @@ async function extractPagesWithWeavon(input: {
         await removePrivateTree(pagePath);
         cleaned = true;
       } catch {
-        // Retain the reservation when split-page cleanup is unproved.
+        // Retain the reservation until the enclosing staging owner proves directory cleanup.
+        input.deferReleaseUntilEnclosingCleanup(activePageReservation);
       }
       if (cleaned) activePageReservation.release();
     }
