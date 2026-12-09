@@ -334,7 +334,7 @@ class RetentionTests(unittest.TestCase):
                 self.assertFalse(any(self.root.rglob(".openkit-nanohost-replacement-*")))
 
     def test_occupied_recovery_directory_refuses_without_resume(self):
-        """An exact previous copy is still occupied recovery staging directory, never permission to resume."""
+        """An exact previous copy is still an occupied recovery staging directory, never permission to resume."""
         recovered = self.recovery("unit")
         recovered.parent.mkdir(mode=0o700)
         recovered.write_bytes(OLD_BYTES["unit"])

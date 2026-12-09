@@ -1,6 +1,6 @@
 """Bounded external operator maintenance for the fixed installed NanoHost service.
 
-The caller owns the exclusive maintenance window, verified release inputs and retained-input admission. This module neither installs payloads nor judges Core readiness. Its injected root and command transport exist for contained tests; the privileged operator entry must use the fixed real root. Command uncertainty retains the recovery staging directory for inspection and never authorizes replay or automatic repair.
+The caller owns the exclusive maintenance window, verified release inputs and retained-input admission. This module neither installs payloads nor judges Core readiness. Its injected root and command transport exist for contained tests; the privileged operator entry must use the fixed real root. Command uncertainty retains the current maintenance evidence for inspection and never authorizes replay or automatic repair.
 """
 
 import importlib.util
@@ -63,11 +63,11 @@ def _identity(info):
 class Maintenance(_systemd.SystemdMaintenance):
     """Establish inhibition, attempt one controlled start, and restore supervision.
 
-    The public fence predicate remains the rollback-copy module's observer. Guard and attempt files are interruption evidence, never resume authority. A fresh instance can finalize only from current measured facts and the exact supplied incarnation. It cannot repeat begin or start from the existing recovery staging directory.
+    The public fence predicate remains the rollback-copy module's observer. Guard and attempt files are interruption evidence, never resume authority. A fresh instance can finalize only from current measured facts and the exact supplied incarnation. It cannot repeat begin or start from the existing guard or attempt files.
     """
 
     def _selectors(self):
-        """Extend the existing supervisor selectors with persistent attempt recovery staging."""
+        """Extend the existing supervisor selectors with persistent attempted-start marker."""
         super()._selectors()
         self.attempt = _FRAGMENT + ".d/.openkit-replacement-" + self.identifier + ".attempted"
 
@@ -190,7 +190,7 @@ class Maintenance(_systemd.SystemdMaintenance):
             return _identity(info)
 
     def _attempt_bytes(self):
-        """Keep attempted-start rollback copy exact and independent of a later caller assertion."""
+        """Keep the attempted-start marker exact and independent of a later caller assertion."""
         return ("openkit-nanohost-start-attempt " + self.identifier + "\n").encode()
 
     def _create(self, parent, name, data, mode, *, durable):
@@ -312,7 +312,7 @@ class Maintenance(_systemd.SystemdMaintenance):
                 _refuse()
             with self._directory(_FRAGMENT + ".d", config=True) as parent:
                 self._create(parent, Path(self.attempt).name, self._attempt_bytes(), 0o644, durable=True)
-            # The attempt rollback copy survives interruption before this volatile permit.
+            # The attempted-start marker survives interruption before this volatile permit.
             # There is no promise that the permit survives a host restart.
             self.assert_fenced_and_inhibited()
             if original != self._payloads(target_payload_hashes):

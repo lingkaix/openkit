@@ -228,7 +228,7 @@ export async function readOperatorJson(filename) {
   }
 }
 
-/** Fixed SSH options preserve the user's existing operator identity and host-key recovery staging directory. */
+/** Fixed SSH options preserve the user's existing operator identity and host-key verification. */
 function sshArguments(command) {
   return [
     '-T',

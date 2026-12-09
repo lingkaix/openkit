@@ -14,7 +14,7 @@ let retainedCheckout;
 let createOperatorLive;
 let readOperatorJson;
 
-// CI checkout ancestors are not an operator recovery staging directory. Retain unchanged runtime sources once under protected fixture ownership, with the same relative imports and only dependencies linked outside that recovery staging directory.
+// CI checkout ancestors are not an operator-owned source tree. Retain unchanged runtime sources once under protected fixture ownership, with the same relative imports and only dependencies linked outside that owned tree.
 before(async () => {
   const parent = path.join(homedir(), '.cache', 'openkit-tmp');
   await fs.mkdir(parent, { recursive: true, mode: 0o700 });
