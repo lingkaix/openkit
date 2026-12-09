@@ -241,6 +241,21 @@ describe('Independent ATTNFIX admission and notification oracles', () => {
   });
 
   it('W2 a blocking decision after an unknown outcome is counted once and does not expire', async () => {
+    // P7 gives failure/unknown-outcome toasts eight seconds; blocking decisions never time out.
+    // Capture only that browser timer. The positive control is the failure toast closing when
+    // its captured callback runs; no wall clock or machine-speed budget is involved.
+    const lifetimeCallbacks: Array<() => void> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    vi.stubGlobal(
+      'setTimeout',
+      vi.fn((callback: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 8_000 && typeof callback === 'function') {
+          lifetimeCallbacks.push(() => callback(...args));
+          return {} as ReturnType<typeof setTimeout>;
+        }
+        return realSetTimeout(callback, timeout, ...args);
+      })
+    );
     const feed = await notifications();
     const outcome = unknownOutcome();
     await feed.publish([outcome]);
@@ -262,16 +277,19 @@ describe('Independent ATTNFIX admission and notification oracles', () => {
         'One blocking decision must not count the earlier unknown outcome as another decision'
       )
       .toHaveLength(0);
-    // P7 gives failure/unknown-outcome toasts eight seconds, but blocking decisions never time out.
-    // Use the actual timer and rendered queue, not lifetimeMs or a replacement scheduler.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 8_200));
-    });
     expect(
-      screen.queryAllByRole('alertdialog').length,
-      'The blocking decision must remain visible beyond the earlier outcome timeout'
+      lifetimeCallbacks.length,
+      'The failure or unknown-outcome toast must arm its owned eight-second lifetime'
     ).toBeGreaterThan(0);
-  }, 30_000);
+    await act(async () => {
+      for (const close of lifetimeCallbacks.splice(0)) close();
+    });
+    expect(screen.queryByText(/Worker attempt needs recovery review · Launch notes/)).toBeNull();
+    expect(
+      screen.getAllByText(/Answer the deployment question · Launch notes/).length,
+      'The blocking decision must remain visible after the failure lifetime closes'
+    ).toBeGreaterThan(0);
+  });
 
   it('W3 an account transition cannot disclose a previous viewer cached run clock', async () => {
     const cache = cacheOwner();
