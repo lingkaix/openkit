@@ -9,8 +9,6 @@ export interface TimelineHistoryState {
   expandedRunIds: string[];
 }
 
-const ANCHOR_KEYS = ['turn', 'turnId', 'item', 'row', 'attention', 'catchUp'] as const;
-
 /** Dashboard content may show only after a read that started on this mount succeeds. */
 export function contentAdmitted(input: {
   succeeded: boolean;
@@ -51,13 +49,6 @@ export function turnIdFromSearch(params: URLSearchParams): string | null {
 /** Spec row anchor, with the shipped attention name. */
 export function rowIdFromSearch(params: URLSearchParams): string | null {
   return params.get('row') || params.get('attention');
-}
-
-/** Drops timeline anchors. Scrolling itself never calls this. */
-export function replaceAnchorSearch(current: string): string {
-  const next = new URLSearchParams(current);
-  for (const key of ANCHOR_KEYS) next.delete(key);
-  return next.toString();
 }
 
 function usrOf(state: unknown): Record<string, unknown> | null {
