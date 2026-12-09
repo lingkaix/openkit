@@ -567,6 +567,8 @@ async function supervise(
       close: closeHost,
       async nativeHandle(): Promise<WorkerNativeHandle> {
         if (
+          closing ||
+          childState !== 'running' ||
           exitObserved ||
           child.exitCode !== null ||
           child.signalCode !== null ||
@@ -583,8 +585,14 @@ async function supervise(
         } catch {
           return { state: 'unknown' };
         }
-        // The process may exit while the bounded inspection request is in flight.
-        if (exitObserved || child.exitCode !== null || child.signalCode !== null) {
+        // The process may exit or enter closing/unproved stop while the bounded inspection request is in flight.
+        if (
+          closing ||
+          childState !== 'running' ||
+          exitObserved ||
+          child.exitCode !== null ||
+          child.signalCode !== null
+        ) {
           return { state: 'unknown' };
         }
         return { state: 'ready', reference: proved.reference };
