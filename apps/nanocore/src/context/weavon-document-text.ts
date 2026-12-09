@@ -400,16 +400,40 @@ function sameBinaryIdentity(left: VerifiedBinaryIdentity, right: BigIntStats): b
   );
 }
 
-/** True when both executable and parent directory are non-group/other-writable and owned by root or current user. */
-function isTrustedBinaryOwnershipAndMode(file: BigIntStats, parent: BigIntStats): boolean {
-  if (!file.isFile() || !parent.isDirectory()) return false;
-  if ((Number(file.mode) & 0o022) !== 0 || (Number(parent.mode) & 0o022) !== 0) return false;
-  if (typeof process.getuid === 'function') {
-    const currentUid = BigInt(process.getuid());
-    const trustedOwner = (uid: bigint) => uid === 0n || uid === currentUid;
-    if (!trustedOwner(file.uid) || !trustedOwner(parent.uid)) return false;
+/** True when uid is root or the current process user. */
+function isTrustedOwner(uid: bigint): boolean {
+  if (typeof process.getuid !== 'function') return true;
+  return uid === 0n || uid === BigInt(process.getuid());
+}
+
+/** True when a regular executable is owned by root/current user and not group- or other-writable. */
+function isTrustedExecutableFile(file: BigIntStats): boolean {
+  return file.isFile() && (Number(file.mode) & 0o022) === 0 && isTrustedOwner(file.uid);
+}
+
+/** True when an ancestor directory is owned by root/current user and non-group/other-writable or root-owned sticky. */
+function isTrustedAncestorDirectory(directory: BigIntStats): boolean {
+  if (!directory.isDirectory() || !isTrustedOwner(directory.uid)) return false;
+  const mode = Number(directory.mode);
+  if ((mode & 0o022) === 0) return true;
+  return directory.uid === 0n && (mode & 0o1000) !== 0;
+}
+
+/** Walks every ancestor directory of canonical realPath up to / and verifies mode and ownership. */
+async function hasTrustedBinaryAncestors(realPath: string): Promise<boolean> {
+  let current = dirname(realPath);
+  while (true) {
+    let stats: BigIntStats;
+    try {
+      stats = await lstat(current, { bigint: true });
+    } catch {
+      return false;
+    }
+    if (!isTrustedAncestorDirectory(stats)) return false;
+    const parent = dirname(current);
+    if (parent === current) return true;
+    current = parent;
   }
-  return true;
 }
 
 /** Verifies the resolved executable file against the pinned SHA-256, caching once per path + file metadata. */
@@ -420,16 +444,16 @@ async function verifyWeavonBinary(
   if (!isAbsolute(candidate)) return undefined;
   let realPath: string;
   let before: BigIntStats;
-  let parentStat: BigIntStats;
   try {
     realPath = await realpath(candidate);
     await access(realPath, constants.X_OK);
     before = await lstat(realPath, { bigint: true });
-    parentStat = await lstat(dirname(realPath), { bigint: true });
   } catch {
     return undefined;
   }
-  if (!isTrustedBinaryOwnershipAndMode(before, parentStat)) return undefined;
+  if (!isTrustedExecutableFile(before) || !(await hasTrustedBinaryAncestors(realPath))) {
+    return undefined;
+  }
   const cached = verifiedBinaryCache.get(realPath);
   if (cached && sameBinaryIdentity(cached, before)) {
     return cached.sha256 === expectedSha256
@@ -454,11 +478,11 @@ async function verifyWeavonBinary(
       }
       const after = await handle.stat({ bigint: true });
       const afterNamed = await lstat(realPath, { bigint: true });
-      const afterParent = await lstat(dirname(realPath), { bigint: true });
       if (
         !sameBinaryIdentity(identity, after) ||
         !sameBinaryIdentity(identity, afterNamed) ||
-        !isTrustedBinaryOwnershipAndMode(afterNamed, afterParent)
+        !isTrustedExecutableFile(afterNamed) ||
+        !(await hasTrustedBinaryAncestors(realPath))
       ) {
         return undefined;
       }
@@ -475,14 +499,14 @@ async function verifyWeavonBinary(
   return { path: realPath, identity };
 }
 
-/** Refuses execution if the verified binary was replaced, re-chowned, or made writable before spawn. */
+/** Refuses execution if the verified binary or any ancestor directory was replaced, re-chowned, or made writable. */
 async function assertVerifiedBinaryUnchanged(verified: VerifiedBinary): Promise<void> {
   try {
     const current = await lstat(verified.path, { bigint: true });
-    const currentParent = await lstat(dirname(verified.path), { bigint: true });
     if (
       !sameBinaryIdentity(verified.identity, current) ||
-      !isTrustedBinaryOwnershipAndMode(current, currentParent)
+      !isTrustedExecutableFile(current) ||
+      !(await hasTrustedBinaryAncestors(verified.path))
     ) {
       throw new ProcessorFailure('dependency-unavailable');
     }

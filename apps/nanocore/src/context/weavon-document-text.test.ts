@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
-import { chmod, copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -897,13 +897,16 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     await expectClean(missingPrlimit);
   });
 
-  it('refuses a verified binary when the executable or its parent directory is group- or other-writable', async () => {
-    const binDir = await mkdtemp(join(tmpdir(), 'weavon-writable-path-'));
-    roots.push(binDir);
+  it('refuses a verified binary when the executable or any ancestor directory is group- or other-writable', async () => {
+    const ancestorDir = await mkdtemp(join(tmpdir(), 'weavon-writable-path-'));
+    roots.push(ancestorDir);
+    const binDir = join(ancestorDir, 'bin');
+    await mkdir(binDir, { mode: 0o755 });
     const copiedWeavon = join(binDir, 'weavon');
     await copyFile(weavonBinary, copiedWeavon);
 
-    // Group-writable binary in non-writable parent -> refused fail-closed (Artifact stays unsupported).
+    // Group-writable binary in non-writable ancestors -> refused fail-closed (Artifact stays unsupported).
+    await chmod(ancestorDir, 0o755);
     await chmod(binDir, 0o755);
     await chmod(copiedWeavon, 0o775);
     const writableFile = await processorFixture(makeHtml(['Writable binary']), 'html');
@@ -937,7 +940,7 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
       reason: 'unsupported',
     });
 
-    // Non-writable binary in group-writable parent -> refused fail-closed.
+    // Non-writable binary in group-writable immediate parent -> refused fail-closed.
     await chmod(copiedWeavon, 0o755);
     await chmod(binDir, 0o775);
     const writableParent = await processorFixture(makeHtml(['Writable parent']), 'html');
@@ -952,7 +955,7 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     expect(writableParent.opened()).toBe(0);
     await expectClean(writableParent);
 
-    // Safe 0755/0755 passes, then making parent world-writable invalidates cached trust immediately.
+    // Safe 0755/0755/0755 passes, then making parent world-writable invalidates cached trust immediately.
     await chmod(binDir, 0o755);
     const safeRun = await processorFixture(makeHtml(['Safe permissions']), 'html');
     expect(
@@ -971,6 +974,45 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
       provesCompleteBodyAbsence: false,
     });
     await expectClean(rechecked);
+
+    // Non-writable file and immediate parent under a group-writable higher ancestor -> refused fail-closed.
+    await chmod(binDir, 0o755);
+    await chmod(ancestorDir, 0o775);
+    const writableAncestor = await processorFixture(makeHtml(['Writable ancestor']), 'html');
+    expect(
+      await processWeavonDocumentText({ ...writableAncestor.input, executable: copiedWeavon })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(writableAncestor.opened()).toBe(0);
+    await expectClean(writableAncestor);
+
+    // Sticky bit on a non-root writable ancestor does not bypass the check; restoring 0755 succeeds.
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      await chmod(ancestorDir, 0o1775);
+      const nonRootSticky = await processorFixture(makeHtml(['Non-root sticky ancestor']), 'html');
+      expect(
+        await processWeavonDocumentText({ ...nonRootSticky.input, executable: copiedWeavon })
+      ).toEqual({
+        status: 'unavailable',
+        reason: 'dependency-unavailable',
+        complete: false,
+        provesCompleteBodyAbsence: false,
+      });
+      expect(nonRootSticky.opened()).toBe(0);
+      await expectClean(nonRootSticky);
+    }
+
+    await chmod(ancestorDir, 0o755);
+    const restoredAncestor = await processorFixture(makeHtml(['Restored ancestor']), 'html');
+    expect(
+      (await processWeavonDocumentText({ ...restoredAncestor.input, executable: copiedWeavon }))
+        .status
+    ).toBe('available');
+    await expectClean(restoredAncestor);
   });
 
   it('has fixed finite defaults matching the bounded processor budget', () => {
