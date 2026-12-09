@@ -6,6 +6,8 @@ The stock NanoHost Create peer carries revision 3 readiness, compact Create resu
 
 ## Boundaries
 
+- `b5-boot-recovery.ts` owns the shared attributed-Boot real-server fixture for the split B5 recovery tests. Each test file owns case selection and cleanup through `cleanupB5BootRecovery`; the fixture supplies no test expectation beyond the existing server lifecycle and evidence helpers.
+
 - `demo-store.ts` imports an empty Demo conversation. Tests that continue retained shared Assistant history call `retainSharedAssistantTurn` for that exact Thread, or explicitly call `retainDemoSharedConversation` when their legacy Demo history has an empty completed reply; unrelated inventory, ordering, revision and refusal fixtures remain empty. New Assistant requests use the canonical private Timeline.
 
 - `server-work-store.ts` joins test Stores to the admitted Server work journal, its query-only reader, and the existing Core decision path. Pass the active runtime configuration manager when a case exercises live Gateway settings. Use `shutdownTestStoreWorker` before fixture restart to release these readers before native drain. Reopen the Store against the new generation.

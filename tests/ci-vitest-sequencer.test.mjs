@@ -71,8 +71,8 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
   assert.equal(shards.flat().length, files.length, 'stale timing entries are not executed');
 });
 
-// Indivisible floor files stay alone; weighted partitions and the serial file preserve the union.
-test('floor files are isolated once while weighted partitions preserve the exact discovery union', async () => {
+// The indivisible floor file stays alone; weighted partitions and the serial file preserve the union.
+test('the floor file is isolated once while weighted partitions preserve the exact discovery union', async () => {
   const root = resolve('apps/nanocore');
   const solo = nanoCoreSoloFiles.map((file) => ({ moduleId: resolve(root, file) }));
   const serial = nanoCoreSerialFiles.map((file) => ({ moduleId: resolve(root, file) }));
@@ -81,7 +81,7 @@ test('floor files are isolated once while weighted partitions preserve the exact
     ...Array.from({ length: 23 }, (_, i) => `src/new-isolation-${i}.test.ts`),
     'src/other/thread-timeline-activity-budget.test.ts',
   ].map((file) => ({ moduleId: resolve(root, file) }));
-  const files = [ordinary[0], solo[0], serial[0], solo[1], ...ordinary.slice(1)];
+  const files = [ordinary[0], solo[0], serial[0], ...ordinary.slice(1)];
   const input = files.slice();
   const reference = new CiVitestSequencer({ config: { root } });
   const balancedCount = nanoCorePartitionCount - nanoCoreSoloFiles.length - 1;
@@ -97,8 +97,7 @@ test('floor files are isolated once while weighted partitions preserve the exact
     partitions.push(selected);
     assert.deepEqual(await sequencer.shard(files.slice().reverse()), selected);
   }
-  assert.deepEqual(partitions[0], [solo[0]], 'the first floor file is alone');
-  assert.deepEqual(partitions[1], [solo[1]], 'the second floor file is alone');
+  assert.deepEqual(partitions[0], [solo[0]], 'the floor file is alone');
   assert.deepEqual(partitions.at(-1), serial, 'the final partition is the serial file set');
   assert.deepEqual(
     partitions.slice(nanoCoreSoloFiles.length, -1),
@@ -124,7 +123,7 @@ test('fixed CI assignment refuses a missing or duplicate required file before se
   }));
   const ordinary = { moduleId: resolve(root, 'src/unrelated.test.ts') };
   for (const target of required) {
-    for (const index of [1, 2, nanoCorePartitionCount]) {
+    for (const index of [1, nanoCorePartitionCount]) {
       const sequencer = new CiVitestSequencer({
         config: { root, shard: { index, count: nanoCorePartitionCount } },
       });
@@ -159,7 +158,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
   assert.deepEqual(timings.sourceRuns, [48131592954, 48046078955, 48025354542]);
-  assert.equal(Object.keys(timings.files).length, 1013);
+  assert.equal(Object.keys(timings.files).length, 1020);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);

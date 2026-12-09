@@ -4,10 +4,7 @@ import { relative, sep } from 'node:path';
 
 const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', import.meta.url)));
 export const nanoCorePartitionCount = 12;
-export const nanoCoreSoloFiles = Object.freeze([
-  'src/boot/b5-attributed-boot-recovery.test.ts',
-  'src/runtime/turn-executor-factory.test.ts',
-]);
+export const nanoCoreSoloFiles = Object.freeze(['src/runtime/turn-executor-factory.test.ts']);
 export const nanoCoreSerialFiles = Object.freeze([
   'src/storage/thread-timeline-activity-budget.test.ts',
 ]);
@@ -43,7 +40,7 @@ function requiredFile(files, root, path) {
   return matches[0];
 }
 
-/** Keep indivisible floor files alone, then balance every other discovered file once. */
+/** Keep the indivisible floor file alone, then balance every other discovered file once. */
 function nanoCorePartitions(files, root, count, duration) {
   const solo = nanoCoreSoloFiles.map((path) => requiredFile(files, root, path));
   const serial = nanoCoreSerialFiles.map((path) => requiredFile(files, root, path));
