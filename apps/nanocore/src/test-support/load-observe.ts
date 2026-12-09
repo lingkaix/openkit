@@ -258,7 +258,7 @@ export async function observeNative(lower: number, upper: number) {
         channel?.postMessage({ kind: 'window', lower, upper });
     });
   refresh();
-  // Workspace hosts can start lazily after observation begins; their custody must stay explicit.
+  // Workspace hosts can start lazily after observation begins; their claim must stay explicit.
   const refreshTimer = setInterval(refresh, 100);
   refreshTimer.unref();
   for (let i = 0; channel && !expected.every((x) => ready.has(x)) && i < 500; i++) await sleep(10);

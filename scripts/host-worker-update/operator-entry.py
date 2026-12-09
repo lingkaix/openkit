@@ -2,7 +2,7 @@
 
 The internal frame is not a public command API. Only the current checkout adapter supplies code, and no parameter file can choose code, commands, services or host paths.
 
-Unknown completion retains all archive, source, maintenance and recovery custody for inspection.
+Unknown completion retains all archive, source, maintenance and recovery staging directories for inspection.
 """
 
 from contextlib import ExitStack
@@ -28,8 +28,8 @@ _ACTIONS = {"preflight", "begin", "vacate", "install", "start", "finalize"}
 _MAX_ARCHIVE = 536870912
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-_FAILURE = "Operator host input or observation unavailable; inspect custody before any new effect."
-_REASONS = {"request", "machine-binding", "runtime-directory", "verified-archive", "retained-inputs", "canonical-systemd-posture", "target-host-check", "maintenance-inhibition", "old-payload-custody", "target-installation", "controlled-start", "controlled-inspection", "supervision-restoration", "native-inspection"}
+_FAILURE = "Operator host input or observation unavailable; inspect the recovery staging directory before any new effect."
+_REASONS = {"request", "machine-binding", "runtime-directory", "verified-archive", "retained-inputs", "canonical-systemd-posture", "target-host-check", "maintenance-inhibition", "old-payload-retention", "target-installation", "controlled-start", "controlled-inspection", "supervision-restoration", "native-inspection"}
 
 _IDENTITY_REASONS = {"machine-binding", "app-helper-identity", "canonical-docker-posture", "app-web-attribution"}
 
@@ -83,7 +83,7 @@ def _attribution(value):
 
 
 def _header(value):
-    """Validate the two fixed internal calls before opening any host custody."""
+    """Validate the two fixed internal calls before opening any host recovery staging directory."""
     _need(type(value) is dict and value.get("kind") in ("identity", "nanohost-step", "controlled-observation"))
     binding = value.get("binding")
     _need(type(binding) is dict and set(binding) == {"origin", "container", "machineId", "machineIdentityDigest"})
@@ -201,8 +201,8 @@ def _eof(fd, deadline):
         _need(remaining > 0 and selector.select(remaining) and os.read(fd, 1) == b"")
 
 
-def _custody(header, archive_reader, *, parent=Path("/usr/lib/openkit"), owner=0):
-    """Create once or compare exact fixed custody; injected parents are for contained verification only."""
+def _recovery_staging(header, archive_reader, *, parent=Path("/usr/lib/openkit"), owner=0):
+    """Create once or compare the exact fixed recovery staging directory; injected parents are for contained verification only."""
     request = header["request"]
     name = ".openkit-operator-input-" + request["replacementId"]
     workspace = parent / name
@@ -405,7 +405,7 @@ def main():
             container = _docker(header["binding"]["container"])
             incarnation = _container_stamp(container, header["binding"]["container"])
             _need(container.get("Id") == header["containerId"] and container.get("Image") == header["imageConfigDigest"])
-            workspace = _custody(header, lambda size: _read(0, size, deadline))
+            workspace = _recovery_staging(header, lambda size: _read(0, size, deadline))
             _eof(0, deadline)
             spec = importlib.util.spec_from_file_location("openkit_operator_procedure", workspace / "host-procedure.py")
             module = importlib.util.module_from_spec(spec)

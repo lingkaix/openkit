@@ -1,8 +1,8 @@
 """Fixed host steps for the explicitly invoked external operator procedure.
 
-The transport supplies an exclusive private archive custody directory, verified
+The transport supplies an exclusive private archive recovery staging directory, verified
 source bytes and the retained machine binding. It does not install this program
-as a service. Any error retains custody and inhibition for explicit inspection.
+as a service. Any error retains the recovery staging directory and inhibition for explicit inspection.
 No request can select a command, service, filesystem root or live destination.
 """
 
@@ -30,7 +30,7 @@ _replacement = _load("nanohost-replacement")
 _systemd = _load("nanohost-systemd")
 _ACTIONS = {"preflight", "begin", "vacate", "install", "start", "finalize"}
 _REASONS = {"request", "machine-binding", "runtime-directory", "verified-archive", "retained-inputs",
-            "canonical-systemd-posture", "target-host-check", "maintenance-inhibition", "old-payload-custody",
+            "canonical-systemd-posture", "target-host-check", "maintenance-inhibition", "old-payload-retention",
             "target-installation", "controlled-start", "controlled-inspection", "supervision-restoration", "native-inspection"}
 _PATH_KEYS = (
     "OPENKIT_NANOHOST_TOKEN_SLOT_A_SECRET_FILE", "OPENKIT_NANOHOST_TOKEN_SLOT_A_COMPANION_FILE",
@@ -45,7 +45,7 @@ class ProcedureRefusal(Exception):
     def __init__(self, reason="unavailable"):
         """Retain only a locally selected phase, never an exception-derived reason."""
         self.reason = reason if reason in _REASONS else "unavailable"
-        super().__init__("NanoHost operator step unavailable; inspect retained custody before any new effect.")
+        super().__init__("NanoHost operator step unavailable; inspect the retained rollback copy before any new effect.")
 
 
 def _need(condition):
@@ -84,7 +84,7 @@ def _request(value):
 
 
 def _payloads(attribution):
-    """Translate the existing archive projection to the custody owner's keys."""
+    """Translate the existing archive projection to the rollback-copy owner's keys."""
     raw = attribution["payloads"]
     return {"nanohost": raw["nanohostSha256"], "gateway": raw["gatewaySha256"], "unit": raw["unitFileSha256"]}
 
@@ -195,7 +195,7 @@ def _inspection(process, attribution, manager, *, guarded=False):
 def run_step(request, workspace, machine_identity_digest, *, controlled_process=None):
     """Run one fixed admitted step; callers must not replay an unknown result.
 
-    workspace is exclusively created archive custody selected by the fixed
+    workspace is exclusively created archive recovery staging directory selected by the fixed
     transport bootstrap, never an instruction field. Tests may replace only
     external observations; this entry always addresses the actual host root.
     """
@@ -246,10 +246,10 @@ def run_step(request, workspace, machine_identity_digest, *, controlled_process=
             manager.begin(old["payloads"]["unitFileSha256"])
             result.update(fenced=True, inhibited=True)
         elif action == "vacate":
-            phase = "old-payload-custody"
+            phase = "old-payload-retention"
             _replacement.vacate_verified_payloads({"replacementId": identifier, "old": _payloads(old),
                                                    "target": _payloads(target)}, manager)
-            result.update(custodyVerified=True, fenced=True, inhibited=True)
+            result.update(retentionVerified=True, fenced=True, inhibited=True)
         elif action == "install":
             phase = "target-installation"
             manager.assert_fenced_and_inhibited()

@@ -10,7 +10,7 @@ import { ServerVaultSecretsPanel } from './ServerVaultSecretsPanel';
 const REFERENCE_ID = allocateEntityId('vault');
 const GRANT_ID = allocateEntityId('grant');
 const CANARY = 'ghp_FAKE_f227';
-/** Observe secret input custody and the existing Server administration commands. */
+/** Observe credential exposure of secret input and the existing Server administration commands. */
 function setup() {
   const reference = {
     referenceId: REFERENCE_ID,

@@ -84,7 +84,7 @@ import { retrieveWorkspaceKnowledge } from './index-rebuild.js';
 import { retrievalTraceRelativePath } from './retrieval-traces.js';
 import { appendWorkObservation, readWorkObservations } from './work-observations.js';
 
-/** Test-only custody of genuine native frames; it stores no Actor, credential or command payload. */
+/** Test-only claim of genuine native frames; it stores no Actor, credential or command payload. */
 const schemaFreshness = vi.hoisted(() => ({
   database: undefined as string | undefined,
   historyRoot: undefined as string | undefined,

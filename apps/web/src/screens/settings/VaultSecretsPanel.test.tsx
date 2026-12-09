@@ -285,7 +285,7 @@ it.each([
     const { operations, cache } = setup();
     const transport = vi.fn(async () => new Response('{}', { status: 500 }));
     const realClient = createCoreClient({
-      baseUrl: 'https://vault-custody.invalid',
+      baseUrl: 'https://vault-exposure.invalid',
       fetch: transport,
     });
     operations['vault.grant-create'].mockImplementation(

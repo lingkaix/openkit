@@ -766,7 +766,7 @@ afterEach(async () => {
   new Int32Array(transport.physical).fill(0);
 });
 
-describe('Physical custody of the original pre-grant Core source', () => {
+describe('Physical owner of the original pre-grant Core source', () => {
   it('keeps Core RW retirement behind the exact live prepared Core RO before BorrowNeeded is delivered', async () => {
     const f = await fixture();
     const api = entry(f.client);

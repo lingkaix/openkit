@@ -272,7 +272,7 @@ async function fixture(t) {
         };
       if (action === 'begin' || action === 'vacate' || action === 'install')
         out = { ...out, fenced: true, inhibited: true };
-      if (action === 'vacate') out.custodyVerified = true;
+      if (action === 'vacate') out.retentionVerified = true;
       if (action === 'install' || action === 'finalize')
         out = { ...out, payloads: candidate.payloads, retainedInputsDigest: 'e'.repeat(64) };
       if (action === 'start') {

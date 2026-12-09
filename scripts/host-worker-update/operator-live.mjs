@@ -25,7 +25,7 @@ const reasons = new Set([
   'canonical-systemd-posture',
   'target-host-check',
   'maintenance-inhibition',
-  'old-payload-custody',
+  'old-payload-retention',
   'target-installation',
   'controlled-start',
   'controlled-inspection',
@@ -36,7 +36,9 @@ const reasons = new Set([
 /** Preserve only finite local prerequisite names from the actual fixed root procedure. */
 class OperatorStepUnavailable extends Error {
   constructor(reason) {
-    super(`Operator step unavailable: ${reason}; inspect retained custody before any new effect.`);
+    super(
+      `Operator step unavailable: ${reason}; inspect the retained rollback copy before any new effect.`
+    );
     this.code = 'operator-step-unavailable';
     this.operatorReason = reason;
   }
@@ -226,7 +228,7 @@ export async function readOperatorJson(filename) {
   }
 }
 
-/** Fixed SSH options preserve the user's existing operator identity and host-key custody. */
+/** Fixed SSH options preserve the user's existing operator identity and host-key recovery staging directory. */
 function sshArguments(command) {
   return [
     '-T',

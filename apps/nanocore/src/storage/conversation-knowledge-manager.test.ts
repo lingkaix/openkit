@@ -311,7 +311,7 @@ it.each(['receipt', 'parent', 'entryPath', 'audience', 'receiving-turn', 'handof
     expect(response.status).toBe(200);
     const result = SubmitConversationResponseSchema.parse(await response.json());
     expect(result.receivingThreadId).not.toBe(f.thread.id);
-    // Fault injection has exclusive custody of this stopped private native owner.
+    // Fault injection has exclusive claim of this stopped private native owner.
     await shutdownControlStoreWorkerClient();
     const scope = nativeProductScope(f.dataRoot, { kind: 'workspace', workspaceId: f.workspaceId });
     const db = new Database(scope.path, { fileMustExist: true });

@@ -420,7 +420,7 @@ class LifecycleTests(unittest.TestCase):
             self.assert_sentinels(host)
 
     def test_unsupported_begin_facts_and_occupied_names_refuse_before_effects(self):
-        """Admission cannot create its own prerequisite or resume previous custody."""
+        """Admission cannot create its own prerequisite or resume a previous rollback copy."""
         for kind in ("wrong-old-hash", "inactive", "pending-job", "trigger", "guard", "attempt", "permit", "pending-reload", "fragment", "loaded-dropin"):
             with self.subTest(kind=kind), Host() as host:
                 old_hash = sha(OLD_UNIT)
@@ -516,7 +516,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertNotIn(("start", UNIT), host.effects)
 
     def test_persistent_attempt_is_synced_before_volatile_permit_and_start(self):
-        """A private volatile permit follows durable attempt custody, not a reboot claim."""
+        """A private volatile permit follows durable attempt rollback copy, not a reboot claim."""
         with Host() as host:
             self.prepared(host)
             original_fsync = os.fsync

@@ -89,7 +89,7 @@ it('keeps original map results when sampling fails and reports the observation g
   expect(result.exactClientMutationBoundaryPeaks).toBe(false);
 });
 
-it('includes a lazily started native host in final custody', async () => {
+it('includes a lazily started native host in the final claim', async () => {
   const c = client();
   const observation = await observeNative(0, Infinity);
   c.hosts.push({ worker: { threadId: 2 } });

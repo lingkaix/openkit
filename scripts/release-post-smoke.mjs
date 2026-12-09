@@ -183,7 +183,7 @@ export function verifyLocalIdentity({ published, local, build, repository, tag, 
   };
 }
 
-/** Invoke only the checksum-verified published administrator CLI through its existing credential custody. */
+/** Invoke only the checksum-verified published administrator CLI through its existing credential handling. */
 function cliCall(cli, target, operation, input, run) {
   const env = { ...process.env, OPENKIT_NANOCORE_URL: target };
   const description = decode(

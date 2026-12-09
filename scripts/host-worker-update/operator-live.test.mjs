@@ -14,7 +14,7 @@ let retainedCheckout;
 let createOperatorLive;
 let readOperatorJson;
 
-// CI checkout ancestors are not operator custody. Retain unchanged runtime sources once under protected fixture ownership, with the same relative imports and only dependencies linked outside that custody.
+// CI checkout ancestors are not an operator recovery staging directory. Retain unchanged runtime sources once under protected fixture ownership, with the same relative imports and only dependencies linked outside that recovery staging directory.
 before(async () => {
   const parent = path.join(homedir(), '.cache', 'openkit-tmp');
   await fs.mkdir(parent, { recursive: true, mode: 0o700 });
@@ -500,7 +500,7 @@ for (const problem of ['machine', 'helper', 'tree', 'source', 'image', 'request'
   });
 }
 
-test('sources and archive are framed only for the fixed custody call and initial start runs once', async (t) => {
+test('sources and archive are framed only for the fixed recovery-staging call and initial start runs once', async (t) => {
   const f = await fixture(t);
   const io = await f.open();
   await f.appSucceeded(io);
@@ -691,7 +691,7 @@ for (const reason of [
   });
 }
 
-test('actual root custody refuses changed sources, wrong targets, occupied workspaces and incomplete framing', async (t) => {
+test('actual root recovery staging refuses changed sources, wrong targets, occupied workspaces and incomplete framing', async (t) => {
   const f = await fixture(t);
   const entry = fileURLToPath(new URL('operator-entry.py', import.meta.url));
   const program = `import builtins,copy,hashlib,importlib.util,io,json,os,pathlib,struct,sys,time
@@ -703,19 +703,19 @@ def refused(call):
  try: call()
  except Exception: return
  raise AssertionError('counterexample accepted')
-m._header(header);workspace=m._custody(header,io.BytesIO(data).read,parent=root,owner=os.geteuid())
-refused(lambda:m._custody(header,io.BytesIO(data).read,parent=root,owner=os.geteuid()))
-header['request']['action']='begin';m._custody(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid())
-source_file=workspace/'host-procedure.py';source_bytes=source_file.read_bytes();source_file.write_bytes(b'# changed');refused(lambda:m._custody(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));source_file.write_bytes(source_bytes)
-source_file.chmod(0o600);refused(lambda:m._custody(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));source_file.chmod(0o644)
-os.link(source_file,workspace/'foreign-link');refused(lambda:m._custody(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));(workspace/'foreign-link').unlink()
-changed=copy.deepcopy(header);changed['sources']['host-procedure.py']='# substituted source';refused(lambda:m._custody(changed,io.BytesIO(b'').read,parent=root,owner=os.geteuid()))
+m._header(header);workspace=m._recovery_staging(header,io.BytesIO(data).read,parent=root,owner=os.geteuid())
+refused(lambda:m._recovery_staging(header,io.BytesIO(data).read,parent=root,owner=os.geteuid()))
+header['request']['action']='begin';m._recovery_staging(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid())
+source_file=workspace/'host-procedure.py';source_bytes=source_file.read_bytes();source_file.write_bytes(b'# changed');refused(lambda:m._recovery_staging(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));source_file.write_bytes(source_bytes)
+source_file.chmod(0o600);refused(lambda:m._recovery_staging(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));source_file.chmod(0o644)
+os.link(source_file,workspace/'foreign-link');refused(lambda:m._recovery_staging(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()));(workspace/'foreign-link').unlink()
+changed=copy.deepcopy(header);changed['sources']['host-procedure.py']='# substituted source';refused(lambda:m._recovery_staging(changed,io.BytesIO(b'').read,parent=root,owner=os.geteuid()))
 changed=copy.deepcopy(header);changed['archive']['sha256']='0'*64;refused(lambda:m._header(changed))
 changed=copy.deepcopy(header);changed['sources']['../../escape']='x';refused(lambda:m._header(changed))
 changed=copy.deepcopy(header);changed['request']['command']='x';refused(lambda:m._header(changed))
 refused(lambda:m._json(b'{"kind":"identity","kind":"nanohost-step"}'))
 r,w=os.pipe();os.write(w,b'extra');os.close(w);refused(lambda:m._eof(r,time.monotonic()+1));os.close(r)
-raw=(workspace/header['archive']['name']);raw.write_bytes(b'changed');refused(lambda:m._custody(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()))
+raw=(workspace/header['archive']['name']);raw.write_bytes(b'changed');refused(lambda:m._recovery_staging(header,io.BytesIO(b'').read,parent=root,owner=os.geteuid()))
 machine=b'c'*32+b'\\n';saved_regular=m._regular;m._regular=lambda *_args,**_kwargs:machine
 physical=dict(header['binding']);physical['machineIdentityDigest']=hashlib.sha256(machine).hexdigest();assert m._physical(physical)=='c'*32
 physical['machineIdentityDigest']=hashlib.sha256(machine.strip()).hexdigest();refused(lambda:m._physical(physical));m._regular=saved_regular

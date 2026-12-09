@@ -279,7 +279,7 @@ async function fixture(t, platform = 'linux/amd64') {
           output = { ...output, fenced: true, inhibited: true };
           break;
         case 'vacate':
-          output = { ...output, custodyVerified: true, fenced: true, inhibited: true };
+          output = { ...output, retentionVerified: true, fenced: true, inhibited: true };
           break;
         case 'install':
           output = {
@@ -501,10 +501,10 @@ for (const [label, action, mutate] of [
     },
   ],
   [
-    'unproved custody',
+    'unproved rollback copy',
     'vacate',
     (out) => {
-      out.custodyVerified = false;
+      out.retentionVerified = false;
     },
   ],
   [

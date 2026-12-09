@@ -303,7 +303,7 @@ describe.skipIf(process.env.OPENKIT_E2E_REAL_CODEX !== '1')(
         'operation_storage_no_space',
         'invalid_request',
         'recovery_required',
-        // Exact 409 literals from Task/access admission; source custody lives with this oracle.
+        // Exact 409 literals from Task/access admission; source claim lives with this oracle.
         'workspace_frozen',
         'shared_thread_required',
         'task_mode_not_delegated',

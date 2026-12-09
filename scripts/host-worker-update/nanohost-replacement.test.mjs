@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 
 // NanoHost replacement admits Linux; descriptor-relative fault observation uses procfs.
 if (process.platform === 'linux') {
-  /** Run the real filesystem custody regression without a service manager or host effects. */
-  test('NanoHost replacement preserves verified custody before vacancy', () => {
-    const temporary = mkdtempSync(path.join(tmpdir(), 'openkit-payload-custody-'));
+  /** Run the real filesystem recovery-staging regression without a service manager or host effects. */
+  test('NanoHost replacement preserves the verified rollback copy before vacancy', () => {
+    const temporary = mkdtempSync(path.join(tmpdir(), 'openkit-payload-rollback-copy-'));
     try {
       const result = spawnSync(
         '/usr/bin/python3',

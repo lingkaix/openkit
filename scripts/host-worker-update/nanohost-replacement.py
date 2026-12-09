@@ -1,4 +1,4 @@
-"""Fixed-destination custody for the external NanoHost operator procedure.
+"""Fixed-destination recovery staging directory for the external NanoHost operator procedure.
 
 This module does not install, start, restore, resume or modify epoch data. The
 operator driver supplies fresh supervisor observations before every vacancy.
@@ -25,7 +25,7 @@ _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
 class ReplacementRefusal(Exception):
-    """A closed, non-secret refusal; callers must retain stopped custody."""
+    """A closed, non-secret refusal; callers must retain the stopped rollback copy."""
 
 
 def _refuse(reason):
@@ -34,12 +34,12 @@ def _refuse(reason):
 
 
 def _request(raw):
-    """Admit only fixed logical payload hashes and one canonical custody identifier."""
+    """Admit only fixed logical payload hashes and one canonical rollback-copy identifier."""
     if type(raw) is not dict or set(raw) != {"replacementId", "old", "target"}:
-        _refuse("invalid custody request")
+        _refuse("invalid rollback-copy request")
     identifier = raw["replacementId"]
     if type(identifier) is not str or str(uuid.UUID(identifier)) != identifier:
-        _refuse("invalid custody identifier")
+        _refuse("invalid rollback-copy identifier")
     for kind in ("old", "target"):
         values = raw[kind]
         if type(values) is not dict or set(values) != set(_PAYLOADS):
@@ -50,7 +50,7 @@ def _request(raw):
 
 
 def _identity(info):
-    """Select retained identity fields; custody links necessarily change ctime and link count."""
+    """Select retained identity fields; rollback-copy links necessarily change ctime and link count."""
     return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_size, info.st_mtime_ns)
 
 
@@ -146,14 +146,14 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
 
     The caller owns exclusive maintenance, complete predecessor fencing and
     persistent activation prevention. Every check is refreshed at each vacancy.
-    An occupied custody name is never resume authority. Any failure retains all
-    created custody and leaves recovery to explicit inspection, without rollback.
+    An occupied recovery staging directory name is never resume authority. Any failure retains all
+    created rollback copy and leaves recovery to explicit inspection, without rollback.
     """
     try:
         identifier = _request(request)
         recovery_name = ".openkit-nanohost-replacement-" + identifier
         changed = [key for key in _PAYLOADS if request["old"][key] != request["target"][key]]
-        with _root(root) as root_fd, ExitStack() as custody:
+        with _root(root) as root_fd, ExitStack() as staging:
             original = {}
             parents = {}
             for key, (relative, name, _, mode) in _PAYLOADS.items():
@@ -166,7 +166,7 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
                     except FileNotFoundError:
                         pass
                     else:
-                        _refuse("recovery custody already occupied")
+                        _refuse("recovery staging directory already occupied")
             _reserved(root_fd, request["target"])
             _prerequisite(manager)
             _remaining(root_fd, request, original, set())
@@ -174,12 +174,12 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
                 relative = _PAYLOADS[key][0]
                 if relative in parents:
                     continue
-                parent = custody.enter_context(_parent(root_fd, relative))
+                parent = staging.enter_context(_parent(root_fd, relative))
                 os.mkdir(recovery_name, 0o700, dir_fd=parent)
                 recovered = os.open(recovery_name, _DIRECTORY, dir_fd=parent)
-                custody.callback(os.close, recovered)
+                staging.callback(os.close, recovered)
                 if stat.S_IMODE(_owned_directory(recovered).st_mode) != 0o700:
-                    _refuse("recovery custody permissions conflict")
+                    _refuse("recovery staging directory permissions conflict")
                 os.fsync(parent)
                 parents[relative] = (parent, recovered, _identity(os.fstat(recovered))[:2])
             vacated = set()
@@ -191,7 +191,7 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
                 with _parent(root_fd, relative) as current_parent:
                     current = os.stat(recovery_name, dir_fd=current_parent, follow_symlinks=False)
                     if not stat.S_ISDIR(current.st_mode) or _identity(current)[:2] != recovered_identity:
-                        _refuse("recovery custody changed")
+                        _refuse("recovery staging directory changed")
                 # An exclusive hard link preserves bytes and metadata on this
                 # filesystem before live-name removal, even across interruption.
                 os.link(name, name, src_dir_fd=parent, dst_dir_fd=recovered, follow_symlinks=False)
@@ -206,7 +206,7 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
                 with _parent(root_fd, relative) as current_parent:
                     current = os.stat(recovery_name, dir_fd=current_parent, follow_symlinks=False)
                     if not stat.S_ISDIR(current.st_mode) or _identity(current)[:2] != recovered_identity:
-                        _refuse("recovery custody changed")
+                        _refuse("recovery staging directory changed")
                 with _payload(recovered, name, request["old"][key], mode) as (_, identity):
                     if identity != original[key]:
                         _refuse("retained payload changed")
@@ -218,4 +218,4 @@ def vacate_verified_payloads(request, manager, *, root=Path("/")):
     except ReplacementRefusal:
         raise
     except Exception:
-        _refuse("payload custody unavailable")
+        _refuse("rollback copy unavailable")

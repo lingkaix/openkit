@@ -167,7 +167,7 @@ export function codexChildEnvironment(
 }
 
 /**
- * Launch controls protect external routing and credential custody without limiting local tools.
+ * Launch controls protect external routing and credential exposure without limiting local tools.
  * The pin checks its process provider against the thread provider at turn/start. Declare the
  * same non-secret provider here; its endpoint and credential stay in thread-local memory.
  */

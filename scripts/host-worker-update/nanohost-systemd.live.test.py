@@ -248,7 +248,7 @@ def inside(phase, case):
             need(GUARD.read_bytes() == GUARD_BYTES and not PERMIT.exists(), "persistent_guard_missing")
             retained_before_vacancy = []
 
-            class CustodyFence(module.Maintenance):
+            class RetentionFence(module.Maintenance):
                 """Keep actual fencing while independently observing the first retained hard link."""
 
                 def assert_fenced_and_inhibited(self):
@@ -261,11 +261,11 @@ def inside(phase, case):
                         retained_before_vacancy.append((source.st_dev, source.st_ino) == (copy.st_dev, copy.st_ino))
 
             module._replacement.vacate_verified_payloads(
-                {"replacementId": IDENTIFIER, "old": plan["old"], "target": plan["target"]}, CustodyFence(IDENTIFIER))
+                {"replacementId": IDENTIFIER, "old": plan["old"], "target": plan["target"]}, RetentionFence(IDENTIFIER))
             need(retained_before_vacancy and all(retained_before_vacancy), "first_vacancy_without_retained_link")
             for key, path in DESTINATIONS.items():
                 retained = path.parent / (".openkit-nanohost-replacement-" + IDENTIFIER) / path.name
-                need(hashlib.sha256(retained.read_bytes()).hexdigest() == plan["old"][key], "old_custody_not_exact")
+                need(hashlib.sha256(retained.read_bytes()).hexdigest() == plan["old"][key], "old_rollback_copy_not_exact")
             publish(("nanohost", "unit"), plan)
             need(command(["/usr/bin/systemctl", "daemon-reload"]).returncode == 0, "partial_reload_failed")
             command(["/usr/bin/systemctl", "start", UNIT])
@@ -297,9 +297,9 @@ def inside(phase, case):
             manager.start_once(plan["target"])
         except module.MaintenanceRefusal:
             refused = True
-        need(refused and GUARD.is_file() and ATTEMPT.is_file() and not PERMIT.exists(), "failed_start_lost_custody")
+        need(refused and GUARD.is_file() and ATTEMPT.is_file() and not PERMIT.exists(), "failed_start_lost_rollback_copy")
         need(len(starts()) == 1, "failed_start_executed_program")
-        return {"knownFailedStartRetainedCustody": True, "runTmpfsVerified": True, "volatileMarkerCleared": True}
+        return {"knownFailedStartRetainedRollbackCopy": True, "runTmpfsVerified": True, "volatileMarkerCleared": True}
     stamp = manager.start_once(plan["target"])
     wait_for(lambda: len(starts()) == 2, "controlled_execution_not_observed")
     need(not PERMIT.exists() and GUARD.is_file() and ATTEMPT.is_file(), "controlled_start_did_not_consume_permit")
@@ -325,7 +325,7 @@ def inside(phase, case):
         return {"permitConsumed": True, "lostActualReloadReplyRefused": True, "runTmpfsVerified": True, "volatileMarkerCleared": True}
     manager.finalize(stamp, plan["target"])
     need(manager._incarnation(False) == stamp and state()["Restart"] == "always", "finalization_changed_process")
-    need(not GUARD.exists() and ATTEMPT.exists() and len(starts()) == 2, "finalization_restarted_or_lost_custody")
+    need(not GUARD.exists() and ATTEMPT.exists() and len(starts()) == 2, "finalization_restarted_or_lost_rollback_copy")
     return {"permitConsumed": True, "supervisionRestoredForSameProcess": True, "runTmpfsVerified": True, "volatileMarkerCleared": True}
 
 

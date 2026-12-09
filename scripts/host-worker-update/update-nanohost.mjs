@@ -20,7 +20,7 @@ const operatorReasons = new Set([
   'canonical-systemd-posture',
   'target-host-check',
   'maintenance-inhibition',
-  'old-payload-custody',
+  'old-payload-retention',
   'target-installation',
   'controlled-start',
   'controlled-inspection',
@@ -109,7 +109,7 @@ const stepSchemas = {
     ...stepBase,
     action: z.literal('vacate'),
     ...fenced,
-    custodyVerified: z.literal(true),
+    retentionVerified: z.literal(true),
   }),
   install: z.object({
     ...stepBase,
@@ -447,7 +447,7 @@ export async function updateNanoHost(target, params, evidenceDir, io) {
     );
     result.hostPreflight = preflight;
     result.maintenance = await step('begin');
-    result.custody = await step('vacate');
+    result.rollbackCopy = await step('vacate');
     result.installation = await step('install');
     requireFact(
       canonical(result.installation.payloads) === canonical(candidate.payloads) &&

@@ -57,7 +57,7 @@ class RequestTests(unittest.TestCase):
                     with self.assertRaises(MODULE.ProcedureRefusal) as caught:
                         MODULE.run_step(value, Path("/synthetic"), "a" * 64)
                     self.assertEqual(str(caught.exception),
-                        "NanoHost operator step unavailable; inspect retained custody before any new effect.")
+                        "NanoHost operator step unavailable; inspect the retained rollback copy before any new effect.")
 
 
 class CollectorTests(unittest.TestCase):
@@ -97,7 +97,7 @@ class InputTests(unittest.TestCase):
     """Retained input comparisons keep private values in memory."""
 
     def test_secret_change_affects_private_comparison_without_exposing_token_hash(self):
-        """Public custody digest uses metadata; install compares actual bytes privately."""
+        """Public rollback-copy digest uses metadata; install compares actual bytes privately."""
         env = ("OPENKIT_NANOHOST_IDENTITY_ID=synthetic\n"
                "OPENKIT_NANOHOST_DEPLOYMENT_ID=synthetic\n"
                "OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL=https://example.test/native\n")
@@ -188,8 +188,8 @@ class ProcedureTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(MODULE, "_volatile_run"))
         stack.enter_context(mock.patch.object(MODULE, "_run", side_effect=run))
         stack.enter_context(mock.patch.object(MODULE._maintenance, "Maintenance", Manager))
-        custody = stack.enter_context(mock.patch.object(MODULE._replacement, "vacate_verified_payloads"))
-        return value, digest, events, custody
+        rollback_copy = stack.enter_context(mock.patch.object(MODULE._replacement, "vacate_verified_payloads"))
+        return value, digest, events, rollback_copy
 
     def invoke(self, value, digest):
         """Use the production root selector while all actual host effects are doubled."""
@@ -199,7 +199,7 @@ class ProcedureTests(unittest.TestCase):
         """No step hides a service start, payload restoration or dependent action."""
         for action in ("preflight", "begin", "vacate", "install", "start", "finalize"):
             with self.subTest(action=action):
-                value, digest, events, custody = self.scenario(action)
+                value, digest, events, rollback_copy = self.scenario(action)
                 result = self.invoke(value, digest)
                 self.assertEqual((result["action"], result["outcome"]), (action, "passed"))
                 self.assertEqual(sum(event[0] == "start" for event in events), int(action == "start"))
@@ -213,10 +213,10 @@ class ProcedureTests(unittest.TestCase):
                     self.assertEqual(commands[0][-1], "--check")
                     self.assertEqual(commands[2][-1], "--check")
                 if action == "vacate":
-                    self.assertEqual(custody.call_args.args[0], {"replacementId": IDENTIFIER,
+                    self.assertEqual(rollback_copy.call_args.args[0], {"replacementId": IDENTIFIER,
                         "old": MODULE._payloads(value["old"]), "target": MODULE._payloads(value["target"])})
                 else:
-                    custody.assert_not_called()
+                    rollback_copy.assert_not_called()
 
     def test_changed_retained_inputs_refuse_after_install_without_restore_or_start(self):
         """A completed installer cannot turn a failed preservation check into success."""

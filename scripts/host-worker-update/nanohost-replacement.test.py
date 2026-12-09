@@ -1,4 +1,4 @@
-"""L2 custody tests use actual files; manager facts do not qualify real systemd inhibition."""
+"""L2 rollback-copy tests use actual files; manager facts do not qualify real systemd inhibition."""
 
 import copy
 import hashlib
@@ -52,12 +52,12 @@ class Manager:
             raise RuntimeError("fixture prerequisite unavailable")
 
 
-class CustodyTests(unittest.TestCase):
+class RetentionTests(unittest.TestCase):
     """Assert fixed-path retention and refusal from independently authored filesystem fixtures."""
 
     def setUp(self):
         """Create only disposable fixed-path lookalikes and retained-data sentinels."""
-        self.temporary = tempfile.TemporaryDirectory(prefix="custody-")
+        self.temporary = tempfile.TemporaryDirectory(prefix="rollback-copy-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.manager = Manager()
@@ -135,7 +135,7 @@ class CustodyTests(unittest.TestCase):
         self.assert_sentinels()
 
     def assert_retained(self, key):
-        """Check custody is private and preserves old payload bytes and required metadata."""
+        """Check the rollback copy is private and preserves old payload bytes and required metadata."""
         recovered = self.recovery(key)
         info = recovered.lstat()
         directory = recovered.parent.lstat()
@@ -162,8 +162,8 @@ class CustodyTests(unittest.TestCase):
         for count in range(4):
             for changed in itertools.combinations(LIVE, count):
                 with self.subTest(changed=changed):
-                    # Each subset needs new exclusive custody paths; use a fresh fixture instance.
-                    case = CustodyTests()
+                    # Each subset needs new exclusive rollback-copy paths; use a fresh fixture instance.
+                    case = RetentionTests()
                     case.setUp()
                     try:
                         for key in LIVE:
@@ -205,7 +205,7 @@ class CustodyTests(unittest.TestCase):
                 self.original[key] = self.identity(self.live(key))
 
     def test_wrong_owner_observation_refuses_without_vacancy(self):
-        """An injected caller identity makes real fixture ownership ineligible for custody."""
+        """An injected caller identity makes real fixture ownership ineligible for a rollback copy."""
         with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
             with self.assertRaises(Exception):
                 self.invoke()
@@ -270,7 +270,7 @@ class CustodyTests(unittest.TestCase):
         self.manager.on_check = appear
         with self.assertRaises(Exception):
             self.invoke()
-        self.assertTrue(appeared, "fault must occur at a recheck after actual custody")
+        self.assertTrue(appeared, "fault must occur at a recheck after the actual rollback copy")
         self.assertEqual(self.reserved("unit").read_bytes(), b"appearing reserved conflict")
         self.assert_live_preserved()
 
@@ -334,7 +334,7 @@ class CustodyTests(unittest.TestCase):
                 self.assertFalse(any(self.root.rglob(".openkit-nanohost-replacement-*")))
 
     def test_occupied_recovery_directory_refuses_without_resume(self):
-        """An exact previous copy is still occupied custody, never permission to resume."""
+        """An exact previous copy is still occupied recovery staging directory, never permission to resume."""
         recovered = self.recovery("unit")
         recovered.parent.mkdir(mode=0o700)
         recovered.write_bytes(OLD_BYTES["unit"])
@@ -350,7 +350,7 @@ class CustodyTests(unittest.TestCase):
         outside = self.root / "outside-recovery"
         outside.mkdir()
         sentinel = outside / "keep"
-        sentinel.write_bytes(b"unrelated custody")
+        sentinel.write_bytes(b"unrelated rollback copy")
         self.recovery("nanohost").parent.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(Exception):
             self.invoke()
@@ -375,7 +375,7 @@ class CustodyTests(unittest.TestCase):
         with mock.patch.object(os, "mkdir", side_effect=mkdir):
             with self.assertRaises(Exception):
                 self.invoke()
-        self.assertTrue(appeared, "fault must create a real conflicting custody file")
+        self.assertTrue(appeared, "fault must create a real conflicting rollback-copy file")
         for path in appeared:
             self.assertEqual(path.read_bytes(), b"unexpected appearing payload")
         self.assert_live_preserved()
@@ -405,13 +405,13 @@ class CustodyTests(unittest.TestCase):
         self.assert_live_preserved()
 
     def test_fsync_failure_cannot_vacate_a_source(self):
-        """A failed durability boundary cannot be reported as protected custody."""
+        """A failed durability boundary cannot be reported as protected rollback copy."""
         with mock.patch.object(os, "fsync", side_effect=OSError("private fixture path")):
             with self.assertRaises(Exception):
                 self.invoke()
         self.assert_live_preserved()
 
-    def test_first_actual_vacancy_has_durable_custody_and_failure_keeps_it(self):
+    def test_first_actual_vacancy_has_durable_rollback_copy_and_failure_keeps_it(self):
         """A post-unlink failure preserves old bytes and inhibition with no new install."""
         original_unlink = os.unlink
         original_fsync = os.fsync
@@ -490,7 +490,7 @@ class CustodyTests(unittest.TestCase):
             self.assertLessEqual(len(message), 256)
             messages.append(message)
             self.assert_live_preserved()
-            # Custody may have been created before the injected failure. A new invocation must
+            # A rollback copy may have been created before the injected failure. A new invocation must
             # not mistake that occupied path for the second, independently injected failure.
             for directory in self.root.rglob(".openkit-nanohost-replacement-*"):
                 for child in directory.iterdir():
