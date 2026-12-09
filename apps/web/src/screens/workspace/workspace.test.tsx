@@ -1,6 +1,10 @@
-import { KnowledgeDerivedIndexesResponseSchema, operationHttpPath } from '@openkit/app-api-schemas';
+import {
+  KnowledgeDerivedIndexesResponseSchema,
+  operationHttpPath,
+  ThreadDashboardResponseSchema,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, ProductTurnSchema, ThreadSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -1623,6 +1627,122 @@ describe('Needs you (board 07)', () => {
     expect(
       within(failedRow).getByText('Task · Failed · Tests failed in export_test')
     ).toBeInTheDocument();
+  });
+
+  it('shows ten running threads from dashboard reads without a full thread read', async () => {
+    const viewerId = allocateEntityId('usr');
+    const owner = { kind: 'workspace' as const, workspaceId: WORKSPACE_A.id };
+    const threads = Array.from({ length: 10 }, (_, index) => {
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const itemId = allocateEntityId('it');
+      const needsYou = index % 3;
+      const stepTitle = `Export step ${index + 1}`;
+      const dashboard = ThreadDashboardResponseSchema.parse({
+        viewerUserId: viewerId,
+        participants: [],
+        thread: ThreadSchema.parse({
+          id: threadId,
+          owner,
+          name: `Running ${index + 1}`,
+          preview: `Current step ${index + 1}`,
+          status: 'active',
+          entryPath: 'conversation',
+          visibility: 'workspace',
+          createdAt: TIMESTAMP_OLD,
+          updatedAt: TIMESTAMP_NEW,
+        }),
+        turns: [
+          ProductTurnSchema.parse({
+            id: turnId,
+            owner,
+            threadId,
+            triggerActor: { kind: 'user', id: viewerId },
+            items: [],
+            error: null,
+            configVersion: null,
+            startedAt: TIMESTAMP_OLD,
+            completedAt: null,
+            durationMs: null,
+            status: 'running',
+          }),
+        ],
+        now: {
+          turnId,
+          status: 'running',
+          step: {
+            itemId,
+            kind: 'command-execution',
+            title: stepTitle,
+            startedAt: TIMESTAMP_NEW,
+          },
+          lastEventAt: TIMESTAMP_NEW,
+          queuePosition: null,
+          stepsReportedLive: true,
+        },
+        artifacts: [],
+        workStatus: {
+          selectedAgentId: null,
+          activeTurnStatus: 'running',
+          pendingApprovalCount: needsYou,
+          pendingQuestionCount: 0,
+          latestArtifact: null,
+        },
+        composer: { disabled: false, defaultAgentId: null },
+        itemLog: { href: '/api/app/operations/thread.timeline' },
+        taskInputs: [],
+        pendingRequests: [],
+      });
+      return { threadId, stepTitle, needsYou, dashboard };
+    });
+    const items = threads.map((thread, index) =>
+      overviewConversation({
+        id: thread.threadId,
+        name: `Running ${index + 1}`,
+        preview: `Current step ${index + 1}`,
+        activity: 'task',
+        state: 'working',
+      })
+    );
+    const dashboard = vi.fn(async ({ threadId }: { threadId: string }) => {
+      const match = threads.find((thread) => thread.threadId === threadId);
+      if (!match) throw new Error(`Unexpected dashboard read for ${threadId}.`);
+      return match.dashboard;
+    });
+    const threadItems = vi.fn();
+    const threadRead = vi.fn();
+    const threadTimeline = vi.fn();
+    renderApp(
+      '/needs-you',
+      makeClient({
+        operations: {
+          'conversation.navigation': vi.fn().mockResolvedValue({ items }),
+          'thread.dashboard': dashboard,
+          'thread.items': threadItems,
+          'thread.read': threadRead,
+          'thread.timeline': threadTimeline,
+        },
+      })
+    );
+
+    for (const [index, thread] of threads.entries()) {
+      const countLabel = thread.needsYou === 1 ? '1 needs you' : `${thread.needsYou} need you`;
+      const row = (await screen.findByRole('heading', { name: `Running ${index + 1}` })).closest(
+        '[class*="border-b"]'
+      ) as HTMLElement;
+      expect(
+        within(row).getByText(`Task · Running · ${thread.stepTitle} · ${countLabel}`, {
+          exact: true,
+        })
+      ).toBeInTheDocument();
+    }
+
+    await waitFor(() => expect(dashboard).toHaveBeenCalledTimes(threads.length));
+    const dashboardThreadIds = dashboard.mock.calls.map((call) => call[0]?.threadId);
+    expect(new Set(dashboardThreadIds).size).toBe(threads.length);
+    expect(threadItems).not.toHaveBeenCalled();
+    expect(threadRead).not.toHaveBeenCalled();
+    expect(threadTimeline).not.toHaveBeenCalled();
   });
 
   it('keeps a completed idle task out of in progress and lists it as finished recently', async () => {
