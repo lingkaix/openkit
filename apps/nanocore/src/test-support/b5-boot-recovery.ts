@@ -45,6 +45,8 @@ import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 const appRoot = fileURLToPath(new URL('../..', import.meta.url));
 const faultPreload = fileURLToPath(new URL('../test-support/boot-walk-fault.cjs', import.meta.url));
 const BOOT_DEADLINE_MS = 150_000;
+/** Probe-then-bind can hand the same port to two parallel files. Retry only a taken listener. */
+const LISTENER_BIND_ATTEMPTS = 8;
 export const CASE_TIMEOUT_MS = 600_000;
 export const COMPLETED_AT = '2026-09-22T00:00:00.000Z';
 /** One Item body above the inline limit, so its retained bytes are a file-backed digest. */
@@ -135,8 +137,8 @@ interface SeededRoot {
   readonly workspaceIds: readonly string[];
   readonly ownerUserId: string;
   readonly actor: { readonly kind: 'user'; readonly id: string };
-  readonly appPort: number;
-  readonly nanoHostPort: number;
+  appPort: number;
+  nanoHostPort: number;
 }
 
 /** Creates Workspaces, returns them in Boot walk order and configures both listeners. */
@@ -155,35 +157,16 @@ export async function seedRoot(names: readonly string[]): Promise<SeededRoot> {
     }
     // Roles follow the sorted directory census, which is the Boot walk order.
     workspaceIds.sort();
-    const appPort = await findOpenPort();
-    let nanoHostPort = await findOpenPort();
-    while (nanoHostPort === appPort) nanoHostPort = await findOpenPort();
-    const deploymentId = readDataRootDeploymentId(dataRoot);
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        nanohost: {
-          bind: { host: '127.0.0.1', port: nanoHostPort },
-          credentialRef: 'nanohost-transport:b5_fixture_host',
-          credentialSlots: {
-            A: { companionPath: '/fixture/a-companion', secretPath: '/fixture/a-secret' },
-            B: { companionPath: '/fixture/b-companion', secretPath: '/fixture/b-secret' },
-          },
-          deploymentId,
-          identityId: 'b5_fixture_host',
-          rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
-        },
-      })
-    );
-    return {
+    const seeded: SeededRoot = {
       dataRoot,
       workspaceIds,
       ownerUserId,
       actor: { kind: 'user', id: ownerUserId },
-      appPort,
-      nanoHostPort,
+      appPort: 0,
+      nanoHostPort: 0,
     };
+    await assignListenerPorts(seeded);
+    return seeded;
   } finally {
     closeTestCoreDb(coreDb);
     await shutdownControlStoreWorkerClient();
@@ -801,21 +784,28 @@ interface RunningServer {
 
 /** Boots the real entry and returns its listener decision; the test asserts that decision. */
 export async function startServer(root: SeededRoot, fault?: BootWalkFault): Promise<RunningServer> {
-  const child = spawnServer(root, fault);
-  const output = capture(child);
-  const listening = await waitFor(child, output, /App server is running on http:\/\//)
-    .then(() => waitFor(child, output, /NanoHost server is running on http:\/\//))
-    .then(
-      () => true,
-      () => false
-    );
-  return {
-    child,
-    baseUrl: `http://127.0.0.1:${root.appPort}`,
-    nanoHostPort: root.nanoHostPort,
-    output,
-    listening,
-  };
+  for (let attempt = 1; attempt <= LISTENER_BIND_ATTEMPTS; attempt += 1) {
+    const child = spawnServer(root, fault);
+    const output = capture(child);
+    const listening = await waitFor(child, output, /App server is running on http:\/\//)
+      .then(() => waitFor(child, output, /NanoHost server is running on http:\/\//))
+      .then(
+        () => true,
+        () => false
+      );
+    if (listening || !(await takenListener(child, output)) || attempt === LISTENER_BIND_ATTEMPTS) {
+      return {
+        child,
+        baseUrl: `http://127.0.0.1:${root.appPort}`,
+        nanoHostPort: root.nanoHostPort,
+        output,
+        listening,
+      };
+    }
+    await releaseFailedListener(child);
+    await assignListenerPorts(root);
+  }
+  throw new Error('listener bind attempts exhausted');
 }
 
 /** Both configured listeners bound after Boot. */
@@ -832,16 +822,23 @@ export async function runUntilBootDecision(
   root: SeededRoot,
   fault?: BootWalkFault
 ): Promise<{ exitCode: number | null; output: string; running: boolean }> {
-  const child = spawnServer(root, fault);
-  const output = capture(child);
-  const running = waitFor(child, output, /App server is running on http:\/\//).then(
-    () => true,
-    () => false
-  );
-  const exited = waitForExit(child).then(() => false);
-  const decision = await Promise.race([running, exited]);
-  if (decision) await stopChild(child);
-  return { exitCode: child.exitCode, output: output(), running: decision };
+  for (let attempt = 1; attempt <= LISTENER_BIND_ATTEMPTS; attempt += 1) {
+    const child = spawnServer(root, fault);
+    const output = capture(child);
+    const running = waitFor(child, output, /App server is running on http:\/\//).then(
+      () => true,
+      () => false
+    );
+    const exited = waitForExit(child).then(() => false);
+    const decision = await Promise.race([running, exited]);
+    if (decision || !(await takenListener(child, output)) || attempt === LISTENER_BIND_ATTEMPTS) {
+      if (decision) await stopChild(child);
+      return { exitCode: child.exitCode, output: output(), running: decision };
+    }
+    await releaseFailedListener(child);
+    await assignListenerPorts(root);
+  }
+  throw new Error('listener bind attempts exhausted');
 }
 
 function spawnServer(root: SeededRoot, fault?: BootWalkFault): ChildProcess {
@@ -1051,6 +1048,73 @@ function waitForExit(child: ChildProcess): Promise<void> {
     deadline.addEventListener('abort', onAbort);
     child.once('exit', onExit);
   });
+}
+
+function listenerConfig(dataRoot: string, nanoHostPort: number): string {
+  const deploymentId = readDataRootDeploymentId(dataRoot);
+  return JSON.stringify({
+    schemaVersion: 1,
+    nanohost: {
+      bind: { host: '127.0.0.1', port: nanoHostPort },
+      credentialRef: 'nanohost-transport:b5_fixture_host',
+      credentialSlots: {
+        A: { companionPath: '/fixture/a-companion', secretPath: '/fixture/a-secret' },
+        B: { companionPath: '/fixture/b-companion', secretPath: '/fixture/b-secret' },
+      },
+      deploymentId,
+      identityId: 'b5_fixture_host',
+      rendezvousUrl: `http://127.0.0.1:${nanoHostPort}`,
+    },
+  });
+}
+
+/** Picks two free ports and rewrites the listener config. The child binds those ports, never 0. */
+async function assignListenerPorts(root: SeededRoot): Promise<void> {
+  const appPort = await findOpenPort();
+  let nanoHostPort = await findOpenPort();
+  while (nanoHostPort === appPort) nanoHostPort = await findOpenPort();
+  root.appPort = appPort;
+  root.nanoHostPort = nanoHostPort;
+  writeFileSync(
+    join(root.dataRoot, 'config', 'server.jsonc'),
+    listenerConfig(root.dataRoot, nanoHostPort)
+  );
+}
+
+function listenerBindConflict(output: string): boolean {
+  return output.includes('EADDRINUSE') || output.includes('address already in use');
+}
+
+/** Stderr can arrive after exit. Read it before deciding the bind was taken. */
+async function takenListener(child: ChildProcess, output: () => string): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        child.off('close', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 1_000);
+      child.on('close', done);
+      if (stdioEnded(child)) done();
+    });
+  }
+  return listenerBindConflict(output());
+}
+
+function stdioEnded(child: ChildProcess): boolean {
+  return (
+    (!child.stdout || child.stdout.readableEnded) && (!child.stderr || child.stderr.readableEnded)
+  );
+}
+
+async function releaseFailedListener(child: ChildProcess): Promise<void> {
+  await stopChild(child);
+  const index = children.indexOf(child);
+  if (index >= 0) children.splice(index, 1);
 }
 
 function findOpenPort(): Promise<number> {
