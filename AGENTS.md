@@ -2,7 +2,7 @@
 
 These are the rules for every agent that works in this repository. Read this file in full before task work.
 
-Each rule derives from the engineer's two handles: `docs/product-vision.md` (product intent) and `docs/engineering-doctrine.md` (engineering intent). Role details are in `docs/roles/`. Path-only rules are in the local `AGENTS.md` of that path.
+Each rule derives from the engineer's two intent documents: `docs/product-vision.md` (product intent) and `docs/engineering-doctrine.md` (engineering intent). Role details are in `docs/roles/`. Path-only rules are in the local `AGENTS.md` of that path.
 
 Rule row format: `ID | rule | enforced-by | traces to`.
 - enforced-by: `check:<name>` (the check exists), `to-build:<name>` (a check to build at landing), `judgment` (the prose stays; the ablation eval tests it).
@@ -13,7 +13,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 
 | Term | Meaning in this file |
 |---|---|
-| owner | The single home that decides a concern: a handle, this file, a role file, a Core anchor, or a structured contract. |
+| owner | The single home that decides a concern: an intent document, this file, a role file, a Core anchor, or a structured contract. |
 | accepted | Approved at the level that the change needs (P-5). |
 | Core anchor | A statement in `docs/core/` about a durable concept, boundary, or cross-module invariant that code cannot state. |
 | structured contract | A machine-readable home for exact truth: a schema, transition table, wire definition, boundary test, or CI ratchet. |
@@ -34,12 +34,12 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 | R-3 | Before you change a rule or a design, read the decision records whose `effects` name it (P-12). Also read the archived records (DM-8) whose Affected Owners section names it or the file that it moved from. Keep those records intact, and flag an ambiguous effect for review. | to-build:decision-link (effects query, including older Affected Owners) | D-P9 |
 | R-4 | Each important directory has a `README.md` that states purpose, boundaries, commands, and workflow, and points to owners and real consumers. A local `AGENTS.md` holds only rules that apply under its path, does not repeat root rules, and tells the reader to read the `README.md` first. | to-build:sweep (duplicates) | D-P8, D-P12 |
 
-## H. Handles and authority
+## H. Intent documents and authority
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| H-1 | Authority flows down: the two handles, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to a handle as P-25 defines. | to-build:rule-lint (trace) | FLOW, WCW |
-| H-2 | Do not modify `docs/product-vision.md` or `docs/engineering-doctrine.md` unless the engineer explicitly requests a change to that document. A general design, architecture, implementation, or alignment request does not authorize it. Agents only propose edits to the two handles. | judgment | WCW |
+| H-1 | Authority flows down: the two intent documents, then this file and `docs/roles/`, then Core anchors, then structured contracts and checks, then code. Until v0.2.0 final, an accepted clause archived under DM-8 binds its area at the structured-contract layer until its reviewed successor lands or the engineer retires it. A lower layer never overrides a higher one. Every rule in this file, the role files, and CI traces to an intent document as P-25 defines. | to-build:rule-lint (trace) | FLOW, WCW |
+| H-2 | Do not modify `docs/product-vision.md` or `docs/engineering-doctrine.md` unless the engineer explicitly requests a change to that document. A general design, architecture, implementation, or alignment request does not authorize it. Agents only propose edits to the two intent documents. | judgment | WCW |
 | H-5 | If two owners of the same concern conflict, or governing intent is ambiguous, do not choose a side. Stop the dependent work and ask the engineer. | judgment | WCW, RT-3 |
 | H-6 | Before you change architecture, design, feature behavior, a public contract, or a durable lifecycle, find its accepted owner (H-1). Implementing or restoring what an owner already decided needs no new decision. An engineer delegation of implementation choices authorizes work inside its stated boundary. A new governing decision needs an accepted owner before production code, test infrastructure, or a public contract changes; investigation and independent work continue meanwhile. | to-build:decision-link (partial) | WCW, D-P6 |
 | H-8 | Ask the engineer when P-5 or P-6 makes a question L2, for an important residual risk or an unresolved consequential disagreement, or when no credible route remains after a useful probe. State the choice and your recommendation. When local compliance no longer serves the goal, say so at once; do not wait for the primary to notice. Pause only the dependent work. Do not prolong empty work to avoid asking. A completion report never passes a gate that the engineer reserves. | judgment | WCW, RT-3, D-P16 |
@@ -118,7 +118,7 @@ These have no authority: decision records, evidence (runs, reviews, audit report
 
 | Family | Home | Writer |
 |---|---|---|
-| Intent | the two handles | Engineer |
+| Intent | the two intent documents | Engineer |
 | Rules | this file; `docs/roles/*.md`; local `AGENTS.md` files (path rules only) | Primary with an independent check; L2 by the engineer |
 | Core | `docs/core/*.md` | Primary; anchors L2 |
 | Contract | layer 3 above | Owner of the module; one owner per contract |
@@ -133,7 +133,7 @@ These have no authority: decision records, evidence (runs, reviews, audit report
 | DM-1 | Every fact has one home. A second copy is a defect: delete it or link to the home. A conflict between two homes is a defect that a decision record resolves. | to-build:truth-check (duplicate IDs, unresolved links) + judgment | D-P6 |
 | DM-2 | Every file under `docs/` belongs to one family above. Move or delete a file that fits no family. | check:scripts/validate-doc-model.mjs | D-P6, D-P12 |
 | DM-4 | Core holds no wire format, lifecycle table, mechanism design, implementation state, release label, or number that is not a contract. | to-build:core-content-lint + judgment | D-P6, D-P7 |
-| DM-7 | The two handles state goals, boundaries, and trade-offs in full. Derived rules, anchors, and decisions cite their handle; they never restate it. | to-build:truth-check (trace present) | D-P6, D-P9 |
+| DM-7 | The two intent documents state goals, boundaries, and trade-offs in full. Derived rules, anchors, and decisions cite their intent document; they never restate it. | to-build:truth-check (trace present) | D-P6, D-P9 |
 | DM-8 | The former `docs/specs/`, `docs/changes/`, and `docs/decisions/` (before the reset) live only in the legacy archive. A link to an archived file is a `legacy:<old path>` marker; each marker is a counted gap, and the count is zero at v0.2.0 final. Until then, the reviewer of a change (P-18) checks the archived clauses for the area that the change touches; an archived accepted clause binds that area until its reviewed successor lands or the engineer retires it (H-1). Add no specification or change record: a new contract goes to its structured home, a new proposal to a pending Story or an issue, and a new plan to an issue. | judgment (P-18 reviewer) | D-P6, NG, WCW |
 | DM-9 | Adding, removing, or redefining a family or a document type changes this section, `scripts/validate-doc-model.mjs`, `scripts/lib/doc-fields.mjs`, and `scripts/generate-doc-index.mjs` in one change. `scripts/lib/doc-fields.mjs` owns the metadata fields of each type. | check:tests/doc-model.test.mjs + check:tests/doc-fields.test.mjs | D-P6, D-P11 |
 
@@ -171,7 +171,7 @@ Role contracts are in `docs/roles/` (see `docs/roles/README.md`).
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-5 | Every change has a change level. **L0**: local and cheap to reverse; the executing agent decides. **L1**: cross-unit and reversible before release; the primary decides, an independent check follows. **change level L2**: irreversible or direction-changing (intent handles, Core anchors, persisted formats, final releases, external effects, strict exceptions, trade-offs between ranked goals); the engineer decides. | judgment | WCW, D-P4 |
+| P-5 | Every change has a change level. **L0**: local and cheap to reverse; the executing agent decides. **L1**: cross-unit and reversible before release; the primary decides, an independent check follows. **change level L2**: irreversible or direction-changing (intent documents, Core anchors, persisted formats, final releases, external effects, strict exceptions, trade-offs between ranked goals); the engineer decides. | judgment | WCW, D-P4 |
 | P-6 | If the change level is unclear between L0 and L1, take L1. If a change level L2 condition may apply (intent, a Core anchor, a persisted format, an irreversible or external effect, a trade-off between ranked goals), continue reversible investigation, hold the affected decision, and ask the engineer. Missing authorization for an effect stops that effect at once. | judgment | WCW, RT-1, RT-3, D-P15 |
 
 ### A3. Task types and input regimes
@@ -180,11 +180,11 @@ Output follows input. The primary chooses the task type first. The type sets wha
 
 | ID | Task type | Input regime (order matters) | Withheld until a named step |
 |---|---|---|---|
-| P-7a | **derive** (new design, redesign, model) | goal, user need, and the relevant Stories (a pending Story is a plan) -> anchors and premises -> failure facts -> constraints. The worker writes its design before it reads code. A design that anchors on current mechanisms is returned as `Reframe`. | code, current cards, prior designs (given at the compare step) |
+| P-7a | **derive** (new design, redesign, model) | goal, user need, and the relevant Stories (a pending Story is a plan) -> anchors and premises -> failure facts -> constraints. The worker writes its design before it reads code. A design that is biased toward current mechanisms is returned as `Reframe`. | code, current cards, prior designs (given at the compare step) |
 | P-7b | **compare-plan** (map a derived design onto the codebase) | the derived design -> code and current docs -> gap list -> cut plan with units | nothing |
 | P-7c | **build** | contract (anchors, structured truth, acceptance checks) -> paths in scope -> timebox and definition of done | unrelated history and discussion |
 | P-7d | **repair** (fix after a failed check or REJECT) | the complete failure list under P-10 (each failure's check or case, safe diagnostic, and authorized run reference) -> the contract -> the diff. Second failure on one premise: the next unit tests the premise, not the fix. | earlier fix narratives |
-| P-7e | **review** | intent and anchors -> acceptance checks -> the artifact. A finding is proven by a run or a cited line. Reject only for correctness, safety, data loss, a contract or Core anchor violation, an out-of-scope write, or a derive output anchored on current code. Speculative guards and style go to proposals. | the producer's reasoning and ledger (read after the verdict) |
+| P-7e | **review** | intent and anchors -> acceptance checks -> the artifact. A finding is proven by a run or a cited line. Reject only for correctness, safety, data loss, a contract or Core anchor violation, an out-of-scope write, or a derive output biased toward current code. Speculative guards and style go to proposals. | the producer's reasoning and ledger (read after the verdict) |
 | P-7f | **survey** (inventory, census, facts) | the question -> the sources -> the output schema. Facts only, no proposals unless asked. | design opinions |
 
 | ID | Rule | Enforced-by | Traces to |
@@ -205,7 +205,7 @@ Output follows input. The primary chooses the task type first. The type sets wha
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | P-12 | A change to a normative unit (doctrine, vision, AGENTS.md, role file, Core, structured contract, deciding CI check) lands with a decision record in the same change. The record's `effects` names the exact clauses or contract members that it changes. Active normative files carry no decision IDs. | to-build:decision-link (each normative unit changed in the diff appears in the `effects` of a decision in the same change) | D-P6, D-P9 |
-| P-13 | A decision record has no normative text of its own. Its fields: id, date, level, decider with the exact ruling reference, question, options with rejection reasons, criteria (handle IDs or sections), choice, premises (premise IDs), effects, supersedes, discussion link, short reasoning. A decision is superseded only when a later decision explicitly replaces it. A retracted premise flags every decision that cites it. | to-build:decision-link (fields, supersede, premise flags) | D-P9, D-P10 |
+| P-13 | A decision record has no normative text of its own. Its fields: id, date, level, decider with the exact ruling reference, question, options with rejection reasons, criteria (intent document IDs or sections), choice, premises (premise IDs), effects, supersedes, discussion link, short reasoning. A decision is superseded only when a later decision explicitly replaces it. A retracted premise flags every decision that cites it. | to-build:decision-link (fields, supersede, premise flags) | D-P9, D-P10 |
 
 ### A6. Outcomes and stalls
 
@@ -231,7 +231,7 @@ Line 2 sweeps (mechanical sweeps and finding rows, P-21..P-24) and Line 3 inquir
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-25 | Every rule in AGENTS.md and role files has an ID, an enforced-by value and a trace to a handle: a doctrine ID or section, or a product-vision section. rule-lint and the sweep use this definition. | to-build:rule-lint | D-P11, D-P12, D-P18 |
+| P-25 | Every rule in AGENTS.md and role files has an ID, an enforced-by value and a trace to an intent document: a doctrine ID or section, or a product-vision section. rule-lint and the sweep use this definition. | to-build:rule-lint | D-P11, D-P12, D-P18 |
 | P-26 | Send a rule that is violated twice to the P-30 manual reviewer, who decides whether an observable check exists; when one exists, build it under P-30. Prose that no check needs and ablation shows no effect is deleted. | to-build:sweep (violation count) + gov-docs-eval | D-P12, D-P18 |
 | P-30 | Use a mechanical check only for an observable fact, such as a missing ID, an invalid link, or a repeated recorded premise ID. A new check blocks only after it has failed on at least one real historical miss. Until then the old guard stays, and the reviewer of the change (P-18) or, for sweep classes, the coordinator checks the rule by hand. A safety guard stays until its replacement catches the protected failure. | judgment | D-P11, D-P13, D-P15 |
 

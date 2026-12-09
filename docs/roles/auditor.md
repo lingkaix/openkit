@@ -34,5 +34,5 @@ Find the few changes that most improve quality or speed, inside the product visi
 - AU-15: About 2-4 agent-hours per audit, on spare capacity or quota, off the critical path. Validation probes run after adoption as normal work.
 - AU-16: If adoption rate or realized gain stays low over two audits, change the model, the brief, or the trigger. Only the engineer retires an audit trigger.
 
-Trace: AU-1..3 -> D-P14, D-P18; AU-4..6 -> D-P2, D-P16, D-P18 (AU-6 rebuild question: D-P7); AU-7..9 -> D-P18; AU-10..12 -> D-P16, D-P18; AU-13..14 -> D-P18, WCW; AU-15..16 -> D-P17, RT-2.
+Trace: AU-1..3 -> D-P14, D-P18; AU-4..6 -> D-P2, D-P16, D-P18 (AU-6 clean-room rebuild: D-P7); AU-7..9 -> D-P18; AU-10..12 -> D-P16, D-P18; AU-13..14 -> D-P18, WCW; AU-15..16 -> D-P17, RT-2.
 Enforced-by: AU-3, AU-13 -> to-build:sweep (open audit finding without answer past the next scheduled run); AU-7 -> to-build:audit-lint (finding count and fields); rest judgment.

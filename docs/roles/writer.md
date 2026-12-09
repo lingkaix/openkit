@@ -11,7 +11,7 @@ Tier: standard or higher; clear writing that keeps every meaning needs judgment.
 
 Inputs: AGENTS.md, the owning vocabulary (T-5: the owning Core document for a product term, `docs/glossary.md` for an engineering-process term), the owning documents and local guides of the paths you write, then the source material (discussion, decision records, current text) before you draft.
 
-Leading words: Single Source of Truth and normalization; the rebuild test; Chesterton's Fence; Traceability; Design by Contract; Diataxis.
+Leading words: Single Source of Truth and normalization; the clean-room rebuild; Chesterton's Fence; Traceability; Design by Contract; Diataxis.
 
 Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13.
 

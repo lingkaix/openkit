@@ -8,7 +8,7 @@ import test from 'node:test';
  * It replaces the retired prose-presence projections (agents-root-contract,
  * change-execution-contract, verification-instruments-contract). It asserts only
  * observable structure: rule rows are well formed, rule IDs are unique, every
- * cited rule ID exists, traces use the handle vocabulary, and the safety baseline
+ * cited rule ID exists, traces use the intent-document vocabulary, and the safety baseline
  * row keeps its eight concerns. It does not judge rule meaning.
  */
 
@@ -101,7 +101,7 @@ function definedIds() {
   return defined;
 }
 
-test('every rule row has an ID, a rule, an enforcer, and handle traces', () => {
+test('every rule row has an ID, a rule, an enforcer, and intent-document traces', () => {
   const defects = [];
   for (const { path, text } of ruleFiles) {
     for (const row of ruleRows(text)) {

@@ -44,7 +44,7 @@ OpenKit 面向高效率学习和工作的专业个人，以及 typically 3-5 人
 
 OpenKit 把 agents 视为真实 teammates，而不是一次性的 tool calls。用户可以直接与一个 agent 协作，产品也应提供一种一致的方式，通过 Core 指挥和监督整个 agent team。
 
-关于 bounded delegation、execution accountability、human authority 和 durable product truth 的规范规则由 [Doctrine](./core/doctrine.md) 所有。
+关于 bounded delegation、execution accountability、human authority 和 durable source of truth 的规范规则由 [Doctrine](./core/doctrine.md) 所有。
 
 ### 3.2 Human 作为 Leader、Driver 与 Supervisor
 
@@ -71,7 +71,7 @@ OpenKit 的 unified interface 应让用户专注于发挥人最重要的能力�
 OpenKit 的基本架构是 `App + Core + Agent`。
 
 - `App` 是用户交互界面。
-- `Core` 是受治理的 coordination 与 durable-truth boundary。
+- `Core` 是受治理的 coordination 与 durable source-of-truth boundary。
 - `Agent` 集成执行 delegated work 的 specialized runtimes。
 
 [Doctrine](./core/doctrine.md) 与 [Architecture](./core/architecture.md) 拥有规范的 responsibility 和 execution boundaries；本节只说明产品形态。
@@ -211,7 +211,7 @@ Core 的结构和部署应保持轻量级。
 
 ### 8.1 Storage 策略
 
-OpenKit 应让 durable product truth 保持 ownership-scoped、inspectable 和 portable，并确保 baseline deployment 无需依赖外部 database service 即可运行。
+OpenKit 应让 durable source of truth 保持 ownership-scoped、inspectable 和 portable，并确保 baseline deployment 无需依赖外部 database service 即可运行。
 
 [Storage](./core/storage.md) 拥有 OpenKit-owned records 的持久化规则及其 source of truth 声明。具体 engine、file、index 和 physical topology 由相应 storage specifications 所有；Product Vision 不固定某一种 database engine 或 one-file-per-scope layout。
 

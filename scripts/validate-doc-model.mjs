@@ -9,7 +9,7 @@ import { parseFrontmatter, validateFields } from './lib/doc-fields.mjs';
 // `AGENTS.md` (section DM, Evidence family) and the role contracts. Rules live
 // outside `docs/`, so no documentation type classifies them.
 const AUDIT_OWNER_RULE_FILES = new Set(['AGENTS.md']);
-// The two intent handles are the engineer's documents.
+// The two intent documents are the engineer's documents.
 const INTENT_FILES = new Set(['docs/product-vision.md', 'docs/engineering-doctrine.md']);
 // Platform references remain a filename enumeration because their members have
 // not clustered into a directory yet, and root `AGENTS.md` section DM keeps

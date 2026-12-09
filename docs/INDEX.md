@@ -19,7 +19,7 @@ listed here.
 
 ## Intent
 
-- `docs/engineering-doctrine.md` — `docs/engineering-doctrine.md` is the engineer's engineering handle, paired with `docs/product-vision.md` for product intent.
+- `docs/engineering-doctrine.md` — `docs/engineering-doctrine.md` is the engineer's engineering intent document, paired with `docs/product-vision.md` for product intent.
 - `docs/product-vision.md` — > 文档说明： 本文使用中文书写，proper names、canonical terms、product names、technical identifiers 与其他专有 item 保留 English 原词；这项 document-local exception 仅适用于…
 
 ## Core Model
