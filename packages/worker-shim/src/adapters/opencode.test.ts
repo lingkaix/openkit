@@ -2643,12 +2643,17 @@ describe('OpenCode resident adapter', () => {
       child.emit('close', 0, null);
       return true;
     };
-    let timer: NodeJS.Timeout | undefined;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let spawned!: () => void;
+    const spawnEntered = new Promise<void>((resolve) => {
+      spawned = resolve;
+    });
     const adapter = createOpenCodeAdapter({
       loadClient: async () => failingModule('prompt'),
       resolveBinary: () => '/unused',
       spawnServer: () => {
-        timer = setTimeout(
+        spawned();
+        setTimeout(
           () => child.stdout?.emit('data', Buffer.from('server listening on http://127.0.0.1:9\n')),
           8_250
         );
@@ -2656,16 +2661,19 @@ describe('OpenCode resident adapter', () => {
       },
     });
     try {
-      const session = await adapter.openSession(
+      const opening = adapter.openSession(
         openInput(makeRoots(), loopback('slow-open', 'http://127.0.0.1:9'))
       );
+      await spawnEntered;
+      await vi.advanceTimersByTimeAsync(8_250);
+      const session = await opening;
       sessions.push(session);
       expect(session.childState()).toBe('running');
       expect(await session.nativeHandle()).toEqual({ state: 'pending' });
     } finally {
-      if (timer) clearTimeout(timer);
+      vi.useRealTimers();
     }
-  }, 15_000);
+  });
 
   it('keeps an idle binding usable after its completed open deadline expires', async () => {
     let now = 0;
