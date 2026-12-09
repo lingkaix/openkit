@@ -32,7 +32,7 @@ test.beforeAll(async () => {
 test.afterEach(async ({ page }) => {
   await page.unrouteAll({ behavior: 'wait' });
   await page.close();
-  expect(guards.flat(), 'All transport projections satisfy public schemas').toEqual([]);
+  expect(guards.flat(), 'All transport bindings satisfy public schemas').toEqual([]);
 });
 test.afterAll(async () => {
   await stack?.stop();

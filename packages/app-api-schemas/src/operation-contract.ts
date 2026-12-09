@@ -115,7 +115,7 @@ export type OperationMutationTarget = {
 };
 /** Closed response framing facts with current JSON and MCP consumers. */
 export interface OperationProjectionFacts {
-  /** Source-only resource availability; never a caller grant or transport projection. */
+  /** Source-only resource availability; never a caller grant or transport binding. */
   readonly exposure?:
     | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
     | { readonly kind: 'independent'; readonly owner: string };

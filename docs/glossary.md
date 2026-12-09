@@ -26,7 +26,7 @@ These terms keep their standard meaning. The source names where the meaning come
 | Additivity, data-directed design | SICP, section 2.4 | Adding a member by registering one entry instead of editing every operation. Consultant. |
 | Chesterton's Fence | G. K. Chesterton, The Thing | Learn why a rule exists before removing it; decision records hold the answer. Consultant, writer. |
 | Characterization test | Michael Feathers, Working Effectively with Legacy Code | A test that pins current behavior before a change to untested code. Test author. |
-| Closure property | SICP, section 2.2 | Combining things yields the same kind of thing, so a new concept can often be an instance of an existing kind. Consultant. Not the same as consumer closure below. |
+| Closure property | SICP, section 2.2 | Combining things yields the same kind of thing, so a new concept can often be an instance of an existing kind. Consultant. Not the same as all usages below. |
 | Code Smell | Martin Fowler, Refactoring | A diagnostic clue, not a defect by itself; name the concrete cost first. Root AGENTS.md, reviewer. |
 | Composition over inheritance | Gamma et al., Design Patterns | Reuse by composing functions and objects rather than extending classes. Builder. |
 | Conway's Law | Melvin Conway, 1968 | Structure follows the communication structure that produced it; here, code grows along the lines the primary dispatches work. Primary. |
@@ -60,20 +60,15 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 
 | Term | Definition | Scope | Owner |
 | --- | --- | --- | --- |
-| Intent Revision | One append-only entry in a change plan that records the requested outcome, non-negotiables, acceptance, and effect boundary with its source; a change of any of them appends a new revision. Change plans written before 2026-09-24 call it Intent Epoch. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
-| Checkpoint | The rewritable part of a change plan that holds current facts, method, and the next action. | Change plans | legacy:docs/changes/AGENTS.md (transitional) |
-| Material work | Work whose consequence, uncertainty, irreversibility, or coordination need makes it follow change execution governance. | All work | Root AGENTS.md |
-| Safety Kernel | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
-| Effect domain | A kind of external effect, such as Core storage or a container runtime, owned by one component. | Verification, architecture | Root AGENTS.md (Terms) |
-| Harness Admission | Admitting an executable test harness as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
-| Turn outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a material turn. | Process | docs/roles/consultant.md (CN-6) |
-| Capability tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
-| Bounded task contract | The dispatch a primary writes for a fast-tier delegate: inputs, writable paths, completion check, prohibitions, and return shape. | Agent coordination | Root AGENTS.md (P-9) |
-| Consumer closure | The complete set of places that consume a symbol, file, or record, found before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
+| Safety baseline | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
+| Validated test harness | An executable test harness used as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
+| Consultation outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a consultation. The consultant advises and the lead decides. | Process | docs/roles/consultant.md (CN-6) |
+| Model tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
+| All usages | The complete set of places that use a symbol, file, or record, found by impact analysis before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
 | Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | legacy:docs/specs/20260719-verification_calibration.md |
 | Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |
-| Specification kind | One of concept, boundary, mechanism, topology, or process. | Specifications | legacy:docs/specs/AGENTS.md (transitional) |
-| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | legacy:docs/specs/20260529-l6_story_acceptance.md |
+| Storage access lease | A Layer-2 access that ends at its required `expiresAt` or on revocation. The Host heartbeat `lease_ttl` is the same time-expiring sense. | Storage and Host liveness | docs/core/storage.md |
+| Perturbation | A story condition the stage manager applies. The user does not cause it. It is never an actor step. | L6 stories | tests/stories/README.md, docs/core/story-acceptance.json |
 
 ### Overloaded Words
 
@@ -85,11 +80,14 @@ Use the fixed phrase for the meaning you intend. A bare word is acceptable only 
 | owner | The single agent allowed to write a path at a time | path writer |
 | owner | The component that owns an external effect | effect owner |
 | owner | The existing code module responsible for a behavior | owning module |
+| owner | A child record's pointer to its parent | owner reference |
+| owner | The party that holds a claim | holder |
 | authority | A document's power to decide | governing authority |
 | authority | Permission to perform an effect | authorization |
+| authority-bearing | Effect- or permission-carrying, closed-core and fail-closed. Never a bearer credential. | authority-bearing |
 | projection | A derived, non-authoritative restatement of an owner | document projection |
 | projection | A product read model derived from durable records | read projection (product context) |
-| closure | Every consumer of a symbol or record | consumer closure |
+| closure | Every use of a symbol or record | all usages |
 | closure | Every record a portable export must carry | reference closure (product context) |
 | closure | Combination yielding the same kind of thing | closure property |
 | gate | A reserved engineer decision | engineer gate |
@@ -101,19 +99,47 @@ Use the fixed phrase for the meaning you intend. A bare word is acceptable only 
 
 | Word | Engineering context | Product context | Resolution |
 | --- | --- | --- | --- |
-| epoch | Former name of an Intent Revision | Runtime, physical, and execution epochs in NanoHost and storage | Renamed to Intent Revision in engineering text |
+| coordinator | The engineering role that runs project work state | The product Coordinator | Say "coordinator role" when the product Coordinator could be meant |
+| work state | The coordinator's tracked list of units and findings | Product work state in docs/core/doctrine.md and docs/core/work-model.md | The product term wins. Say "coordinator work state" for the engineering list |
 | Orchestrator | Not used | Not used here. The product role is the Coordinator in docs/core/core-concepts.md. | Do not say the product Orchestrator. Use Coordinator for that role. |
 | audit record | A dated observation record under docs/audits/ | A product audit record owned by docs/core/evidence.md | Say "repository audit record" when the product one could be meant |
 | projection | Document projection | Read projection | Use the fixed phrases above |
+
+### Retired Terms
+
+A retired term does not return (AGENTS.md T-5). `scripts/validate-agent-session-terminology.mjs` reads this table. A Match or Except cell is `/pattern/flags` (a bare pattern uses `iu`); write a pipe inside it as `\|`. An Except pattern that matches the path or the line skips that line. A `prose` row matches Markdown prose and source comments; a `raw` row matches every line. Only `block` rows fail the check. Decision records, release notes, external snapshots, and generated indexes are not scanned.
+
+| Retired term | Match | Scope | Use instead | Mode | Except |
+| --- | --- | --- | --- | --- | --- |
+| Safety Kernel | `/\bsafety kernel\b/iu` | prose | safety baseline | block | — |
+| Intent Epoch | `/\bintent epoch\b/iu` | prose | the decision record or issue | block | — |
+| copilot | `/\bcopilot\b/iu` | prose | delegate | block | — |
+| capability tier | `/\bcapability tiers?\b/iu` | prose | model tier | block | — |
+| consumer closure | `/\bconsumer closures?\b/iu` | prose | all usages | block | — |
+| Material work | `/\bmaterial work\b/iu` | prose | consequential work | block | — |
+| Harness Admission | `/\bHarness Admission\b/u` | prose | validated test harness | block | — |
+| lane-hours | `/\blane-hours?\b/iu` | prose | agent-hours | block | — |
+| done line | `/\bdone lines?\b/iu` | prose | definition of done | block | — |
+| Agent-Near Context | `/\bagent-near context\b/iu` | prose | Context Package | block | — |
+| transport projection | `/\btransport projections?\b/iu` | prose | transport binding | block | — |
+| terminal-affiliated | `/\bterminal-affiliated\b/iu` | prose | candidate completion event or matching terminal Turn event | block | — |
+| rebuild probe | `/\brebuild (?:probe\|question)\b/iu` | prose | clean-room rebuild | report | — |
+| two handles | `/\btwo handles\b/iu` | prose | intent documents | report | — |
+| intent handles | `/\bintent handles?\b/iu` | prose | intent documents | report | — |
+| product truth | `/\bproduct truth\b/iu` | prose | source of truth | report | — |
+| structured truth | `/\bstructured truth\b/iu` | prose | structured contract | report | — |
+| Danger Window | `/\bdanger window\b/iu` | prose | in-doubt window | report | — |
+| substrate | `/\bsubstrates?\b/iu` | prose | execution platform or communication layer | report | — |
+| custody | `custod` | raw | claim, finalizer, owner, handoff, credential exposure, exposure end, revoke, process reap, rollback copy | report | — |
+| turnover | `/(?<!board )turnover/iu` | raw | handoff | report | — |
+| lease (proof-released or attempt sense) | `/((?<![A-Za-z])[Ll]ease\|[a-z]Lease)/u` | raw | attempt, claim, grant, permit | report | `/^packages\/storage\/\|^apps\/nanocore\/src\/knowledge\/\|^docs\/core\/storage\.md$\|lease_ttl\|scheduler_session_leases\|storage-lease\|leases under Policy\|Policy access leases\|Storage access remains/u` |
 
 ### Avoid
 
 | Word | Reason | Use instead |
 | --- | --- | --- |
-| Intent Epoch in new text | Collides with product epochs | Intent Revision |
 | ledger | Discussion slang with no defined meaning here | round record, change record, or the specific file |
 | G1, G2, D1, D2, D3, O1 when the same document does not define them | Pilot or local codes with no definition in that document | the question itself, such as caller burden |
-| copilot | Names a position, not a function | delegate |
 | advisor | Not a role; folded into the Consultant | Consultant with a capability stance |
 | verifier as a role | Removed role | reviewer or auditor |
 

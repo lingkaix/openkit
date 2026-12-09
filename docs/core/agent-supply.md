@@ -267,7 +267,7 @@ A person with current `workspace.configure` can attach one public GitHub reposit
 
 For Worker admission, an explicit Agent input keeps its existing selection. When a generic Agent has no authored Workspace inputs, the attached entry is its default remote worktree. Admission pins the complete catalog-entry digest in the existing remote root identity. Dispatch must prove the same entry digest, commit, and current source Policy before starting the Worker. A pin advanced while a Turn waits cannot replace its original input. The existing Worker network Policy still controls clone and fetch. Repository supply gives no credential, network grant, or publication authority. If later Policy blocks the attachment, an operator can remove the marked entry in Settings → Configuration and reload configuration. The user can then start new work without the repository.
 
-This is ordinary Workspace configuration, with no Workspace state transition. Under the [lifecycle contract](lifecycle-contract.json), it uses PM1 and L0 for admission and W4–W8 for closure and generations. Any subsequent Worker start remains under T1 and P2.
+This is ordinary Workspace configuration, with no Workspace state transition. Under the [lifecycle contract](lifecycle-contract.json), admission uses premise PM1 (Core serializes current authority, admission, and revocation) and protocol L0 (local persistence, blob pinning, and cross-database ordering). Closure and generations use Workspace transitions W4 (Active to Archiving), W5 (Archiving to Archived), W6 (Archived to Active), W7 (Archived to Restoring), and W8 (Archived to Deleted). Any subsequent Worker start remains under Turn transition T1 (Queued to Running) and protocol P2 (Sandbox and Volume lifecycle).
 
 ## Extension Namespaces
 

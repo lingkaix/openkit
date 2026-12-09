@@ -1325,7 +1325,7 @@ test('publication proof covers every App producer, consumer and native fixture b
   }
 });
 
-// Harness admission only: stand-ins exercise driver outcomes, never container or product behavior.
+// Test-harness validation only: stand-ins exercise driver outcomes, never container or product behavior.
 test('native App driver admits success and refuses wrong host, false negatives, product failure and timeout', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-native-driver-'));
   try {

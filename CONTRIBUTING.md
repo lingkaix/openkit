@@ -177,7 +177,7 @@ Related to #456
 - [ ] Code follows style guidelines
 - [ ] Self-review completed
 - [ ] Documentation updated
-- [ ] Scope, entry predicates, exit predicates, and remaining findings have explicit dispositions for material work
+- [ ] Scope, entry predicates, exit predicates, and remaining findings have explicit dispositions for consequential work
 - [ ] Risk-appropriate independent verification and final review completed
 - [ ] No new warnings generated
 - [ ] All functions/types documented

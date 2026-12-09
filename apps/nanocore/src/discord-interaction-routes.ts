@@ -57,7 +57,7 @@ export function registerDiscordInteractionRoutes(input: {
             try {
               await input.services()?.recoverAttention();
             } catch {
-              /* A transport projection never decides a Core request. */
+              /* A transport binding never decides a Core request. */
             }
           });
           return reply;

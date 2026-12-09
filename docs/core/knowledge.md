@@ -52,8 +52,6 @@ Sources remain evidence, knowledge remains curated interpretation, and Context P
 
 `Notebook` is the user-facing product projection over knowledge pages, source references, proposals, and review history.
 
-`Agent-Near Context` is context preserved close enough to worker execution for Core to retrieve, filter, cite, and project it without requiring the worker to rediscover unrelated systems.
-
 `Context Package` is the task-time projection of selected knowledge and other authorized context sent to a worker agent.
 
 ## Boundaries And Non-Goals

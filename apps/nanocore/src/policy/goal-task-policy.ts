@@ -156,5 +156,5 @@ export function createGoalTaskPolicyService(deps: {
   };
 }
 
-/** Native Goal/Task consumers use the service without importing transport projections. */
+/** Native Goal/Task consumers use the service without importing transport bindings. */
 export type GoalTaskPolicyService = ReturnType<typeof createGoalTaskPolicyService>;

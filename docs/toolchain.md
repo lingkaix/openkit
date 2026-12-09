@@ -148,7 +148,7 @@ Each optional stack gets a local `README.md` and project commands for its build,
 
 ## Does Not Own
 
-This guide does not own tool-version values, the documentation type system, testing taxonomy, verification depth, oracle classification, harness admission, the real-use host manifest, engineering rationale, product behavior, architecture, or general agent execution rules. Root `AGENTS.md` section TC owns the binding toolchain rules, and this guide records their facts and procedures. Everything below is a non-authoritative link projection; where it disagrees with an owner or executable file, that source wins and this document is the defect.
+This guide does not own tool-version values, the documentation type system, testing taxonomy, verification depth, oracle classification, test-harness validation, the real-use host manifest, engineering rationale, product behavior, architecture, or general agent execution rules. Root `AGENTS.md` section TC owns the binding toolchain rules, and this guide records their facts and procedures. Everything below is a non-authoritative link projection; where it disagrees with an owner or executable file, that source wins and this document is the defect.
 
 ## Realization And Version Links
 
@@ -171,7 +171,7 @@ This guide does not own tool-version values, the documentation type system, test
 - Human contribution workflow: `CONTRIBUTING.md`
 - Documentation types and generated projections: root `AGENTS.md` section DM
 - Process and verification depth: root `AGENTS.md` sections P and V
-- Oracle classification and harness admission: `docs/roles/test-author.md`; the real-use host manifest: `tests/support/host/AGENTS.md`
+- Oracle classification and test-harness validation: `docs/roles/test-author.md`; the real-use host manifest: `tests/support/host/AGENTS.md`
 - Test taxonomy: `legacy:docs/specs/20260529-test_strategy.md`
 - Public worker base and external derivation contract: `legacy:docs/specs/20260721-worker_execution_environment_images.md`
 - Image catalog, release identity, and publishing policy: `legacy:docs/specs/20260708-container_image_packaging.md`

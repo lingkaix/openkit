@@ -7,7 +7,7 @@ This document defines OpenKit core communication semantics.
 
 This document owns how clients, channels, Core, agent adapters, agent runtimes, and capability services exchange commands, events, files, artifacts, and capability traffic.
 
-This document owns communication layers, transport projections, communication planes, mediation boundaries, deployment-specific communication mapping, and transport independence.
+This document owns communication layers, transport bindings, communication planes, mediation boundaries, deployment-specific communication mapping, and transport independence.
 
 This document does not own stable protocol records, event envelope shape, event families, the semantics of individual typed commands, lifecycle states, abstract stream replay or terminal-proof semantics, command idempotency semantics, error shape, complete HTTP endpoint lists, app read models, database tables, provider-native payloads, or agent runtime private schemas. It does own the interaction classification that distinguishes conversation, observation, and command before transport projects an owning operation, plus the concrete HTTP and SSE projection of replay semantics.
 
@@ -38,7 +38,7 @@ The transport must preserve stable command semantics, event ordering, IDs, lifec
 
 ## Principles
 
-- Within OpenKit, the term `plane` is reserved for logical communication concerns and does not name an OpenKit-owned product, service, host, deployment target, authority, or failure domain. Core's named OpenKit communication planes are Control, Workspace, Artifact, and Capability; qualified external terminology and generic logical data-plane or communication-plane descriptions remain permitted.
+- Within OpenKit, the term `plane` is reserved for logical communication concerns. The Decision Plane and the Observation Plane are the only non-communication planes. The term does not name an OpenKit-owned product, service, host, deployment target, authority, or failure domain. Core's named OpenKit communication planes are Control, Workspace, Artifact, and Capability; qualified external terminology and generic logical data-plane or communication-plane descriptions remain permitted.
 - Transport choices are projections of protocol semantics, not protocol semantics themselves.
 - Communication should preserve ordering, terminal proof, request correlation, idempotency, and redaction across transports.
 - Client/Core communication and Core/agent communication may use different transports, but they share the same core concepts.
@@ -184,9 +184,9 @@ The item lifecycle, item types, delta kinds, and validation rules are defined in
 
 Communication owns how item events are delivered over live streams and how stream clients reconcile live state with durable reads.
 
-Transport projections MUST preserve item event order within the relevant stream scope.
+Transport bindings MUST preserve item event order within the relevant stream scope.
 
-Transport projections SHOULD carry high-frequency item deltas without forcing large workspace files, media, or artifacts through the control stream.
+Transport bindings SHOULD carry high-frequency item deltas without forcing large workspace files, media, or artifacts through the control stream.
 
 Clients should reconcile optimistic streaming state with the authoritative completed item payload defined by the protocol.
 
@@ -194,7 +194,7 @@ Clients should reconcile optimistic streaming state with the authoritative compl
 
 All live events use the core event envelope defined in `docs/core/protocol.md`.
 
-The envelope is required across transport projections.
+The envelope is required across transport bindings.
 
 Raw heterogeneous streaming payloads are not part of the core communication model.
 
@@ -202,7 +202,7 @@ Strict protocol schemas remain the conformance source of truth. Browser and SDK 
 
 ## Command Reliability Projection
 
-Transport projections MUST preserve command idempotency semantics from `docs/core/protocol.md`.
+Transport bindings MUST preserve command idempotency semantics from `docs/core/protocol.md`.
 
 Communication owns retry placement and transport failure handling, not the idempotency ledger definition.
 
@@ -227,13 +227,13 @@ For a turn-scoped stream:
 - `sequence` is monotonic within the stream
 - events are emitted in causal order
 - duplicate or stale events can be ignored by sequence
-- only the canonical exact-owner terminal-affiliated envelope defined by Core Protocol Stream Cursor And Replay is terminal proof for that turn stream
+- only the matching terminal Turn event defined by Core Protocol Stream Cursor And Replay is terminal proof for that turn stream
 
-Clients should close a turn stream only after receiving that canonical exact-owner terminal-affiliated envelope or after a reconnect/replay path confirms the same terminal state.
+Clients should close a turn stream only after receiving that matching terminal Turn event or after a reconnect/replay path confirms the same terminal state.
 
-Status-aware HTTP replay MAY return `204 No Content` only when the reconnect cursor is already at or beyond a retained canonical exact-owner terminal-affiliated envelope. In the HTTP/SSE projection, that status is the only silent terminal replay signal. Opaque SSE close events, transport errors, or EventSource error callbacks are not terminal proof unless the client has already observed that canonical envelope.
+Status-aware HTTP replay MAY return `204 No Content` only when the reconnect cursor is already at or beyond a retained matching terminal Turn event. In the HTTP/SSE projection, that status is the only silent terminal replay signal. Opaque SSE close events, transport errors, or EventSource error callbacks are not terminal proof unless the client has already observed that canonical envelope.
 
-Clients that cannot observe HTTP status MUST rely on the canonical exact-owner terminal-affiliated envelope or a surfaced stream failure. A status-aware replay client may also rely on the explicit HTTP response above. A protocol-validation failure closes the active transport and makes that subscription hard-incompatible: it exposes no private recovery cursor, performs no automatic recovery, and adds no public recovery shape. Later subscriptions follow [Protocol](protocol.md#stream-cursor-and-replay); transport reconnection MUST NOT invent or advance the caller-owned `since` value.
+Clients that cannot observe HTTP status MUST rely on the matching terminal Turn event or a surfaced stream failure. A status-aware replay client may also rely on the explicit HTTP response above. A protocol-validation failure closes the active transport and makes that subscription hard-incompatible: it exposes no private recovery cursor, performs no automatic recovery, and adds no public recovery shape. Later subscriptions follow [Protocol](protocol.md#stream-cursor-and-replay); transport reconnection MUST NOT invent or advance the caller-owned `since` value.
 
 ## Stream Cursor Projection
 
@@ -248,9 +248,9 @@ Streams have separate cursor scopes by stream kind.
 
 Concrete live stream availability belongs in protocol and communication specs.
 
-The protocol owns sequence semantics, abstract replay semantics, cursor-expired errors, and terminal-proof rules. Communication owns only their transport projection, including the HTTP `204 No Content` confirmation and the rule that an opaque SSE close is not proof.
+The protocol owns sequence semantics, abstract replay semantics, cursor-expired errors, and terminal-proof rules. Communication owns only their transport binding, including the HTTP `204 No Content` confirmation and the rule that an opaque SSE close is not proof.
 
-Transport projections SHOULD expose replay as a `since` cursor or equivalent field when retained events are available.
+Transport bindings SHOULD expose replay as a `since` cursor or equivalent field when retained events are available.
 
 Compaction MUST NOT change the meaning of already emitted item IDs, turn IDs, or completed item payloads.
 
@@ -315,7 +315,7 @@ Capability - LLM, MCP, vault, knowledge base, external APIs, network proxy
 
 These planes have different owners, authorization scopes, payload bounds, ordering needs, retry rules, and failure semantics. They MUST remain logically distinct, but two or more planes MAY share one physical connection, process, or transport session when the projection preserves those differences and prevents traffic from being interpreted under another plane's authority.
 
-The adapter chooses a transport projection for each plane based on the owning `AgentManifest` defined by `docs/core/agent-supply.md`, deployment mode, runtime capability, and workspace policy. One projection MAY carry multiple planes, but shared carriage MUST NOT create a shared token, permission scope, payload limit, retry rule, failure meaning, or protocol owner.
+The adapter chooses a transport binding for each plane based on the owning `AgentManifest` defined by `docs/core/agent-supply.md`, deployment mode, runtime capability, and workspace policy. One projection MAY carry multiple planes, but shared carriage MUST NOT create a shared token, permission scope, payload limit, retry rule, failure meaning, or protocol owner.
 
 ## Agent Communication Directions
 
@@ -384,7 +384,7 @@ Detailed gateway semantics belong to `docs/core/mediation.md`.
 
 ## Capability Mediation Boundary
 
-[Mediation](mediation.md#capability-mediation-boundary) owns the Capability Mediation Boundary, its responsibilities, its non-responsibilities, and its shared-carriage authority boundary. Communication carries its transport projection.
+[Mediation](mediation.md#capability-mediation-boundary) owns the Capability Mediation Boundary, its responsibilities, its non-responsibilities, and its shared-carriage authority boundary. Communication carries its transport binding.
 
 ## Deployment Projections
 
@@ -454,7 +454,7 @@ Audit is a cross-cutting communication requirement, not a separate transport.
 - Workers MUST NOT communicate with each other directly; a control edge between workers exists only as a parent-child edge through Core.
 - A worker's upward access to Core operations and NanoCore-managed integrated external systems MUST use NanoCore-served MCP through the gateway, and its visible tool surface MUST change only at a Turn boundary. Inference and worker-control traffic keep their own interfaces and owners.
 - Workspace bytes and artifact bytes SHOULD NOT travel through the control stream except for intentionally small inline previews.
-- [Mediation](mediation.md#invariants) owns the capability mediation responsibility invariant; Communication carries its transport projection.
+- [Mediation](mediation.md#invariants) owns the capability mediation responsibility invariant; Communication carries its transport binding.
 - Transport and deployment-mode choices MUST preserve the deployment-semantic invariant owned by `docs/core/architecture.md`.
 - Control, workspace, artifact, and capability planes MUST remain distinct in every deployment shape, including shapes where they share physical network infrastructure.
 - Sharing one connection, process, or transport session MUST NOT merge plane tokens, permission scopes, payload limits, ordering, retry rules, failure semantics, or protocol ownership.

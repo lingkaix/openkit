@@ -8,7 +8,7 @@ import test from 'node:test';
  * It replaces the retired prose-presence projections (agents-root-contract,
  * change-execution-contract, verification-instruments-contract). It asserts only
  * observable structure: rule rows are well formed, rule IDs are unique, every
- * cited rule ID exists, traces use the handle vocabulary, and the Safety Kernel
+ * cited rule ID exists, traces use the handle vocabulary, and the safety baseline
  * row keeps its eight concerns. It does not judge rule meaning.
  */
 
@@ -18,7 +18,7 @@ const LIST_RULE = /^- ([A-Z]{2}-\d+):/u;
 const CITED_ID = /\b(?:R|H|S|DA|W|Q|V|T|DM|K|TC|P|CQ|BU|TA|WR|RV|CN|RS|RL|AU|CO)-\d+[a-f]?\b/gu;
 const TRACE_TOKEN = /^(?:D-P(?:1[0-8]|[1-9])|WCW|RT-[1-7]|PREM|NG|FLOW|PV:\S.*)$/u;
 const ENFORCER = /\b(?:judgment|check:|to-build:)/u;
-const SAFETY_KERNEL = [
+const SAFETY_BASELINE = [
   'authorization',
   'confidentiality',
   'credential handling',
@@ -136,12 +136,12 @@ test('every cited rule ID exists', () => {
   assert.deepEqual([...new Set(missing)], []);
 });
 
-test('the Safety Kernel row keeps its eight concerns', () => {
+test('the safety baseline row keeps its eight concerns', () => {
   const row = ruleRows(read('AGENTS.md')).find(([id]) => id === 'S-1');
   assert.ok(row, 'S-1 is missing');
   const rule = row[1].toLowerCase();
   assert.deepEqual(
-    SAFETY_KERNEL.filter((concern) => !rule.includes(concern)),
+    SAFETY_BASELINE.filter((concern) => !rule.includes(concern)),
     []
   );
 });

@@ -413,7 +413,7 @@ export const ControlMaterialWireInputSchema = z.discriminatedUnion('mode', [
     .strict(),
   ControlMaterialCommandInputSchema.options[8],
 ]);
-/** Transient transport projection, never a retained Material shape. */
+/** Transient transport binding, never a retained Material shape. */
 export type ControlMaterialWireInput = z.infer<typeof ControlMaterialWireInputSchema>;
 
 /** Lists the exact ordered fields in the one request-owned binary carrier. */

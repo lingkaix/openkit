@@ -330,7 +330,7 @@ const independentOperations = new Set([
   'policy.write',
 ]);
 
-/** The shared registry includes native dispatch without publishing a transport projection. */
+/** The shared registry includes native dispatch without publishing a transport binding. */
 export const OPERATION_REGISTRY = Object.fromEntries(
   Object.entries(
     composeOperationTables(API_OPERATION_DEFINITIONS, NATIVE_OPERATION_DEFINITIONS)
@@ -358,7 +358,7 @@ function sourceExposure(owner: string, group?: string) {
   };
 }
 
-/** Source-only non-API descriptors; metadata never adds an operation or transport projection. */
+/** Source-only non-API descriptors; metadata never adds an operation or transport binding. */
 export const NON_API_EXPOSURE_DEFINITIONS = {
   'GET /v1/models': {
     exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },

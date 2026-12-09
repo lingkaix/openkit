@@ -268,9 +268,9 @@ An interrupt request conflicts with an already terminal Turn and MUST NOT alter 
 
 ### Terminal Stream Failures
 
-Once a turn stream has started, the canonical exact-owner terminal-affiliated envelope defined by Stream Cursor And Replay MUST carry a `stopReason` in its `turn-completed` payload. `stopReason` is carried on that envelope, not as a field on the durable `Turn` record.
+Once a turn stream has started, the matching terminal Turn event defined by Stream Cursor And Replay MUST carry a `stopReason` in its `turn-completed` payload. `stopReason` is carried on that envelope, not as a field on the durable `Turn` record.
 
-Failures after stream start MUST be represented by that canonical exact-owner terminal-affiliated envelope or an equivalent terminal record with `stopReason: "error"` or `stopReason: "aborted"` as appropriate.
+Failures after stream start MUST be represented by that matching terminal Turn event or an equivalent terminal record with `stopReason: "error"` or `stopReason: "aborted"` as appropriate.
 
 Provider, parser, timeout, and adapter failures after stream start MUST NOT leave the caller with only a half-open stream, opaque transport close, or client-side stream error.
 
@@ -483,7 +483,7 @@ Minimum turn-stream guarantees:
 - every envelope has a monotonic `sequence` value for that stream
 - events are emitted in causal order
 - clients may ignore duplicate or stale events by sequence
-- only the canonical exact-owner terminal-affiliated envelope defined by Stream Cursor And Replay is terminal proof for the turn stream
+- only the matching terminal Turn event defined by Stream Cursor And Replay is terminal proof for the turn stream
 
 ## Stream Cursor And Replay
 
@@ -493,15 +493,15 @@ For a turn stream, a non-initial `since=N` cursor means the client has processed
 
 If the first retained sequence is `F`, a non-initial cursor expires when `N < F - 1`. Core MUST return `core.stream.cursor_expired` for that cursor. `since=F-1` remains valid; the initial `since=0` is exempt from this comparison.
 
-A turn-stream envelope is terminal-affiliated when either its event marker is `turn.completed` or its payload discriminator is `turn-completed`.
+A turn-stream envelope is a completion event when either its event marker is `turn.completed` or its payload discriminator is `turn-completed`.
 
-Terminal affiliation and its disposition MUST NOT create a protocol schema, protocol record, durable state, or independent creation, update, recovery, or termination lifecycle; the existing Turn lifecycle remains authoritative, and this rule classifies only validation, cursor, delivery, and stream-processing behavior.
+That classification and its disposition MUST NOT create a protocol schema, protocol record, durable state, or independent creation, update, recovery, or termination lifecycle; the existing Turn lifecycle remains authoritative, and this rule classifies only validation, cursor, delivery, and stream-processing behavior.
 
-A terminal-affiliated envelope is the canonical exact-owner terminal only when both markers are present, its embedded `Turn` passes the applicable protocol schema with status `completed`, `interrupted`, `cancelled`, or `failed`, and both the envelope and embedded `Turn` match the subscribed Workspace, Thread, and Turn exactly. A canonical exact-owner terminal is authoritative proof that the turn stream is complete.
+A completion event is the matching terminal Turn event only when both markers are present, its embedded `Turn` passes the applicable protocol schema with status `completed`, `interrupted`, `cancelled`, or `failed`, and both the envelope and embedded `Turn` match the subscribed Workspace, Thread, and Turn exactly. A matching terminal Turn event is authoritative proof that the turn stream is complete.
 
-A terminal-affiliated envelope is valid but semantically noncanonical when it passes the forward-compatible outer-envelope schema and every applicable embedded-record schema but does not satisfy every canonical exact-owner terminal condition. A client MUST validate the outer envelope and every applicable embedded record before advancing the cursor or deciding delivery.
+A completion event is a candidate completion event when it passes the forward-compatible outer-envelope schema and every applicable embedded-record schema but does not satisfy every condition of the matching terminal Turn event. A client MUST validate the outer envelope and every applicable embedded record before advancing the cursor or deciding delivery.
 
-After validation, the existing sequence rule remains unchanged: a client MAY ignore a stale or duplicate envelope whose sequence is at or below the current cursor. A valid semantically noncanonical terminal-affiliated envelope above the cursor MUST advance the cursor, MUST be withheld from consumer delivery, MUST NOT count as terminal proof, and MUST allow processing to continue or reconnect from the latest cursor so a later canonical exact-owner terminal can be delivered.
+After validation, the existing sequence rule remains unchanged: a client MAY ignore a stale or duplicate envelope whose sequence is at or below the current cursor. A valid candidate completion event above the cursor MUST advance the cursor, MUST be withheld from consumer delivery, MUST NOT count as terminal proof, and MUST allow processing to continue or reconnect from the latest cursor so a later matching terminal Turn event can be delivered.
 
 An invalid outer envelope or applicable embedded record MUST NOT advance the cursor, be delivered, or be treated as a semantically withheld event. The validation failure MUST terminate the current subscription's active stream attempt and all automatic reconnect or further transport processing for that subscription, and it MUST NOT terminalize the Turn.
 
@@ -510,7 +510,7 @@ After such a validation failure, the failed subscription exposes no private curs
 Observable conformance branches are:
 
 - A canonical exact-owner terminal above the cursor advances the cursor, is delivered once as terminal proof, and ends subscription processing.
-- A valid semantically noncanonical terminal-affiliated envelope above the cursor advances the cursor, produces no consumer event or terminal proof, and permits a later canonical exact-owner terminal through continued processing or replay from that advanced cursor.
+- A valid candidate completion event above the cursor advances the cursor, produces no consumer event or terminal proof, and permits a later matching terminal Turn event through continued processing or replay from that advanced cursor.
 - An invalid outer envelope or applicable embedded record leaves the cursor unchanged, produces a validation failure rather than a delivered or silently withheld event, stops automatic reconnect and further processing, and leaves Turn terminality to an authoritative record.
 - A validated stale or duplicate envelope remains ignorable under the existing sequence rule and does not alter terminal proof.
 
@@ -600,7 +600,7 @@ Capability metadata may include:
 - question or elicitation support
 - product-safe runtime availability support
 
-Capability discovery is a protocol concern; the exact endpoint is a transport projection.
+Capability discovery is a protocol concern; the exact endpoint is a transport binding.
 
 Capability flags SHOULD be stable strings grouped by namespace.
 

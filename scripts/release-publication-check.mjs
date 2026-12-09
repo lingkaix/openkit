@@ -369,7 +369,7 @@ export function publicationInputsAt(repoRoot, sourceCommit) {
     pending = new Set();
   const publicationJobIds = ['publish-container-images', 'github-release', 'verify-release'];
   // Historical baselines retain their own job set. Native App publications must
-  // include the complete producer/consumer closure; a partial split refuses proof.
+  // include the complete producer and consumer set; a partial split refuses proof.
   if (
     ['build-app-candidate', 'smoke-app-native', 'publish-app-image'].some((name) =>
       blocks.has(name)

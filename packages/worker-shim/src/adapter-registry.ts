@@ -181,7 +181,7 @@ export interface WorkerResidentOpenInput {
   readonly environment: Readonly<Record<string, string>>;
   /** Loopback endpoints and session credentials. */
   readonly loopback: WorkerResidentLoopback;
-  /** Private native consumer closure; only explicit harness/codex-login admission installs it. */
+  /** Private native callback; only explicit harness or codex-login admission installs it. */
   readonly hostManagedLogin?: WorkerHostManagedLogin;
   /**
    * Predecessor reference bytes whose SHA-256 the Harness already matched against the carried

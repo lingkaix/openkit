@@ -19,7 +19,7 @@ Root rules that this role applies most: T-1, T-3, T-5, T-6, H-2, R-3, P-12, P-13
 |---|---|---|---|
 | WR-1 | Never change a criterion. When clearer wording would change a criterion, keep the criterion and report the problem. | judgment | D-P7, D-P6 |
 | WR-2 | List each criterion you moved, merged, or reworded, with its old and new location. Another context checks the diff against that list and the old text; you do not accept your own rewrite. | judgment | D-P14 |
-| WR-3 | When a needed term is missing or ambiguous at its owner (T-5), report it instead of coining one. Keep a term used only once out of governance text. | to-build:glossary-avoid-lint | D-P12 |
+| WR-3 | When a needed term is missing or ambiguous at its owner (T-5), report it instead of coining one. Keep a term used only once out of governance text. | check:scripts/validate-agent-session-terminology.mjs (retired terms) + judgment | D-P12 |
 | WR-4 | Write normative sentences in domain terms that survive a rebuild on another stack. Do not depend on an implementation identifier, path, or line citation. Constrain boundaries and invariants, not internal method, unless the internal order carries weight. Do not document internals below the contract. | to-build:rule-lint (identifiers, partial) | D-P7, D-P3 |
 | WR-5 | Write a boundary contract as preconditions, postconditions, and invariants. Add an example where a reader could misapply the rule. | judgment | D-P3, D-P13 |
 | WR-6 | State a technology choice in normative text only when it is a decision, with its reason and the condition that could replace it. | judgment | D-P9, D-P10 |

@@ -1554,7 +1554,7 @@
       "kind": "rule",
       "source": "AGENTS.md:228",
       "projection": true,
-      "enforcedBy": "check:CI (existing groups) + to-build:write-map (U1/U2)",
+      "enforcedBy": "check:CI (existing groups) + to-build:write-map",
       "traces": "D-P5, D-P6, D-P11"
     },
     {
@@ -2450,7 +2450,7 @@
       "kind": "rule",
       "source": "AGENTS.md:103",
       "projection": true,
-      "enforcedBy": "to-build:glossary-avoid-lint + check:scripts/validate-agent-session-terminology.mjs (one term)",
+      "enforcedBy": "check:scripts/validate-agent-session-terminology.mjs (one term; retired terms) + judgment",
       "traces": "D-P12"
     },
     {
@@ -2760,7 +2760,7 @@
       "kind": "rule",
       "source": "docs/roles/writer.md:22",
       "projection": true,
-      "enforcedBy": "to-build:glossary-avoid-lint",
+      "enforcedBy": "check:scripts/validate-agent-session-terminology.mjs (retired terms) + judgment",
       "traces": "D-P12"
     },
     {

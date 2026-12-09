@@ -122,7 +122,7 @@ Mediation non-responsibilities:
 - owning credentials, metering, or usage attribution
 - implementing business logic
 
-A capability mediation responsibility is not a worker-control owner and not a worker agent. The same outer transport projection or process MAY also carry a separately authenticated worker-control plane, but the capability mediation responsibility MUST NOT inspect, authorize, synthesize, retry, or reinterpret worker-control messages. Co-location and shared carriage MUST NOT change which participant owns a decision. [Communication](communication.md#capability-mediation-boundary) owns the transport projection of this boundary.
+A capability mediation responsibility is not a worker-control owner and not a worker agent. The same outer transport binding or process MAY also carry a separately authenticated worker-control plane, but the capability mediation responsibility MUST NOT inspect, authorize, synthesize, retry, or reinterpret worker-control messages. Co-location and shared carriage MUST NOT change which participant owns a decision. [Communication](communication.md#capability-mediation-boundary) owns the transport binding of this boundary.
 
 ## Capability Call
 

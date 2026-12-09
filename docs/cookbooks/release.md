@@ -83,7 +83,7 @@ Record the golden path, affected stories and Worker results against the verified
 
 ### Direct Stable Timing
 
-Measure elapsed wall time from the recorded P cut to stable publication. Record candidate start on C, inventory completion, COORD approval, candidate completion, tag push, independent verification and host acceptance separately. For v0.1.1, P was cut at 13:04Z before its batch turned green at 13:44:40Z. Stable publication was at 17:16:45Z, approximately 4 h 13 min after the cut. Independent verification completed at 17:22:04Z. Historical active lane-hours are unmeasured. Record active lane-hours and elapsed wall time separately across the same P-cut-to-publication interval on the first direct stable release.
+Measure elapsed wall time from the recorded P cut to stable publication. Record candidate start on C, inventory completion, COORD approval, candidate completion, tag push, independent verification and host acceptance separately. For v0.1.1, P was cut at 13:04Z before its batch turned green at 13:44:40Z. Stable publication was at 17:16:45Z, approximately 4 h 13 min after the cut. Independent verification completed at 17:22:04Z. Historical active agent-hours are unmeasured. Record active agent-hours and elapsed wall time separately across the same P-cut-to-publication interval on the first direct stable release.
 
 ### Release Gate Ablation
 

@@ -27,12 +27,12 @@ Find the few changes that most improve quality or speed, inside the product visi
 - AU-12: Engineer request.
 
 ## Handling
-- AU-13: The coordinator answers every finding by its next wake in a separately attributed response that it appends to the audit report: adopt (links one issue, which carries owner, level, due, and the mutable work status), reject (closes in the response with a reason), or L2 (stays pending for the engineer). Silence is not an answer.
+- AU-13: The coordinator answers every finding by its next scheduled run in a separately attributed response that it appends to the audit report: adopt (links one issue, which carries owner, level, due, and the mutable work status), reject (closes in the response with a reason), or L2 (stays pending for the engineer). Silence is not an answer.
 - AU-14: The next audit checks the closure of the previous audit's adopted findings, measures realized gain, and reviews rejected findings against later defects. It records this as a new report.
 
 ## Budget
-- AU-15: About 2-4 lane-hours per audit, on spare or expiring pools, off the critical path. Validation probes run after adoption as normal work.
+- AU-15: About 2-4 agent-hours per audit, on spare capacity or quota, off the critical path. Validation probes run after adoption as normal work.
 - AU-16: If adoption rate or realized gain stays low over two audits, change the model, the brief, or the trigger. Only the engineer retires an audit trigger.
 
 Trace: AU-1..3 -> D-P14, D-P18; AU-4..6 -> D-P2, D-P16, D-P18 (AU-6 rebuild question: D-P7); AU-7..9 -> D-P18; AU-10..12 -> D-P16, D-P18; AU-13..14 -> D-P18, WCW; AU-15..16 -> D-P17, RT-2.
-Enforced-by: AU-3, AU-13 -> to-build:sweep (open audit finding without answer past next wake); AU-7 -> to-build:audit-lint (finding count and fields); rest judgment.
+Enforced-by: AU-3, AU-13 -> to-build:sweep (open audit finding without answer past the next scheduled run); AU-7 -> to-build:audit-lint (finding count and fields); rest judgment.

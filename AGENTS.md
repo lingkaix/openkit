@@ -21,7 +21,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 | effect domain | A system whose state one owner changes, for example Core storage, an external agent runtime, a remote service, or a real host. |
 | oracle | The source of the expected value that a check compares against. |
 | regression | A check that fails before a fix and passes after it. |
-| Safety Kernel | The eight strict concerns in S-1. |
+| safety baseline | The eight strict concerns in S-1. |
 | primary, level, brief | Defined in P-5 and P-9. |
 | work state | The coordinator's tracked list of units and findings, each with owner, level, and due date (`docs/roles/coordinator.md`). |
 
@@ -48,8 +48,8 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| S-1 | The Safety Kernel is: authorization, confidentiality, credential handling, data loss, destructive action, external effect and publication, sandbox containment, and concurrent write ownership. These stay strict in every task and at every level; proportionality never relaxes them. Deletion of temporary material is a data-loss decision: look at the target first. | judgment + check:scripts/check-security.mjs | D-P15, RT-1 |
-| S-2 | When a Safety Kernel concern is uncertain, fail closed: stop the effect, bound each wait, and report an unknown outcome as unknown. Ordinary local and reversible work continues after the smallest correction. | judgment | D-P15 |
+| S-1 | The safety baseline is: authorization, confidentiality, credential handling, data loss, destructive action, external effect and publication, sandbox containment, and concurrent write ownership. These stay strict in every task and at every level; proportionality never relaxes them. Deletion of temporary material is a data-loss decision: look at the target first. | judgment + check:scripts/check-security.mjs | D-P15, RT-1 |
+| S-2 | When a safety baseline concern is uncertain, fail closed: stop the effect, bound each wait, and report an unknown outcome as unknown. Ordinary local and reversible work continues after the smallest correction. | judgment | D-P15 |
 | S-3 | Never commit, print, or pass on a credential value or a private transcript. Before you commit harvested text or pass tool output to another agent, remove host details, credentials, private transcripts, and unverified inference. | check:scripts/check-secrets.mjs (commits only; pre-commit and CI) | D-P15 |
 | S-4 | Set tool and write restrictions through harness controls at launch. A restriction in a prompt is a request, not containment. A role is guidance, not authorization. | judgment | D-P15, D-P11 |
 | S-5 | Core storage and an external agent runtime are separate effect domains. Do not invent atomicity or automatic repair across them. Report an explicit unknown result, inspect, or retry with a new request. | judgment | D-P8, D-P15 |
@@ -100,7 +100,7 @@ Rule row format: `ID | rule | enforced-by | traces to`.
 |---|---|---|---|
 | T-1 | Write repository code, comments, and documentation in English. The only exceptions are the two Chinese meta-instructions in this file (DA-1, T-3), the Product Vision (engineer exception), and localized manuals, which follow the localized-manual rules of the document model. | check:scripts/validate-doc-model.mjs (manual language suffix, partial) | PREM, D-P2 |
 | T-3 | 在输出任何文本时，禁止在一个完整的语句或段落内插入换行符 | judgment (to-build:md-wrap-lint for repository Markdown) | D-P12 |
-| T-5 | Use the vocabulary of each term's owner, with one meaning per term and no synonyms for variety: the owning Core document for a product term, and `docs/glossary.md` for an engineering-process term. Do not coin a term; when no plain phrase fits, add the term to its owner in the same change. Explain each code, abbreviation, or label on first use. | to-build:glossary-avoid-lint + check:scripts/validate-agent-session-terminology.mjs (one term) | D-P12 |
+| T-5 | Name each concept with the term that the software and AI industry already uses for it; when none fits, use a plain descriptive phrase, never jargon. Use the vocabulary of each term's owner, with one meaning per term and no synonyms for variety: the owning Core document for a product term, and `docs/glossary.md` for an engineering-process term. Do not coin a term; when no industry term or plain phrase fits, add the term and its source to its owner in the same change. A term that `docs/glossary.md` retires does not return. Explain each code, abbreviation, or label on first use. | check:scripts/validate-agent-session-terminology.mjs (one term; retired terms) + judgment | D-P12 |
 | T-6 | Put a rule in its owner, its reason in a decision record, and its history in Git. Write current rules in the present tense; add no revision section. Keep at most one reason clause beside a rule. | to-build:decision-link | D-P9 |
 
 ## DM. Documents
@@ -171,8 +171,8 @@ Role contracts are in `docs/roles/` (see `docs/roles/README.md`).
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-5 | Every change has a level. **L0**: local and cheap to reverse; the executing agent decides. **L1**: cross-unit and reversible before release; the primary decides, an independent check follows. **L2**: irreversible or direction-changing (intent handles, Core anchors, persisted formats, final releases, external effects, strict exceptions, trade-offs between ranked goals); the engineer decides. | judgment | WCW, D-P4 |
-| P-6 | If the level is unclear between L0 and L1, take L1. If an L2 condition may apply (intent, a Core anchor, a persisted format, an irreversible or external effect, a trade-off between ranked goals), continue reversible investigation, hold the affected decision, and ask the engineer. Missing authorization for an effect stops that effect at once. | judgment | WCW, RT-1, RT-3, D-P15 |
+| P-5 | Every change has a change level. **L0**: local and cheap to reverse; the executing agent decides. **L1**: cross-unit and reversible before release; the primary decides, an independent check follows. **change level L2**: irreversible or direction-changing (intent handles, Core anchors, persisted formats, final releases, external effects, strict exceptions, trade-offs between ranked goals); the engineer decides. | judgment | WCW, D-P4 |
+| P-6 | If the change level is unclear between L0 and L1, take L1. If a change level L2 condition may apply (intent, a Core anchor, a persisted format, an irreversible or external effect, a trade-off between ranked goals), continue reversible investigation, hold the affected decision, and ask the engineer. Missing authorization for an effect stops that effect at once. | judgment | WCW, RT-1, RT-3, D-P15 |
 
 ### A3. Task types and input regimes
 
@@ -182,7 +182,7 @@ Output follows input. The primary chooses the task type first. The type sets wha
 |---|---|---|---|
 | P-7a | **derive** (new design, redesign, model) | goal, user need, and the relevant Stories (a pending Story is a plan) -> anchors and premises -> failure facts -> constraints. The worker writes its design before it reads code. A design that anchors on current mechanisms is returned as `Reframe`. | code, current cards, prior designs (given at the compare step) |
 | P-7b | **compare-plan** (map a derived design onto the codebase) | the derived design -> code and current docs -> gap list -> cut plan with units | nothing |
-| P-7c | **build** | contract (anchors, structured truth, acceptance checks) -> paths in scope -> box and done line | unrelated history and discussion |
+| P-7c | **build** | contract (anchors, structured truth, acceptance checks) -> paths in scope -> timebox and definition of done | unrelated history and discussion |
 | P-7d | **repair** (fix after a failed check or REJECT) | the complete failure list under P-10 (each failure's check or case, safe diagnostic, and authorized run reference) -> the contract -> the diff. Second failure on one premise: the next unit tests the premise, not the fix. | earlier fix narratives |
 | P-7e | **review** | intent and anchors -> acceptance checks -> the artifact. A finding is proven by a run or a cited line. Reject only for correctness, safety, data loss, a contract or Core anchor violation, an out-of-scope write, or a derive output anchored on current code. Speculative guards and style go to proposals. | the producer's reasoning and ledger (read after the verdict) |
 | P-7f | **survey** (inventory, census, facts) | the question -> the sources -> the output schema. Facts only, no proposals unless asked. | design opinions |
@@ -196,7 +196,7 @@ Output follows input. The primary chooses the task type first. The type sets wha
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-9 | Every delegated unit gets a structured brief. Required fields: `id`, `type`, `goal` (what is true at the end and why), `level`, `anchors` (IDs, not prose copies), `inputs` (paths and external references, ordered, current vs history marked; for `compare-plan` or `build`, include any known W-12 repository example or external reference; for `derive`, keep repository examples in `withheld`, P-7a), `withheld`, `paths` (writable), `out-of-scope`, `acceptance` (checks that decide done), `box` (lane-hours), `done` (return shape and signal). Steps inside the boundary are not prescribed. A later change to `goal`, `acceptance`, or authority records its source and reason. | to-build:brief-lint | D-P2, D-P3 |
+| P-9 | Every delegated unit gets a structured brief. Required fields: `id`, `type`, `goal` (what is true at the end and why), `level`, `anchors` (IDs, not prose copies), `inputs` (paths and external references, ordered, current vs history marked; for `compare-plan` or `build`, include any known W-12 repository example or external reference; for `derive`, keep repository examples in `withheld`, P-7a), `withheld`, `paths` (writable), `out-of-scope`, `acceptance` (checks that decide done), `timebox` (agent-hours), `done` (return shape and signal). Steps inside the boundary are not prescribed. A later change to `goal`, `acceptance`, or authority records its source and reason. | to-build:brief-lint | D-P2, D-P3 |
 | P-10 | A repair brief gives the complete failure list from the tool output: each failure with its check or case, a safe diagnostic, and a run reference. Redact protected content in place so that the count stays complete. A reader gets access only within its existing authorization. A summary of failures is not an input. | to-build:brief-lint (field `failures` required when `type=repair`) | D-P2, D-P11, D-P13, D-P15 |
 | P-11 | The brief schema lives in the repo as structured truth. Once the lint exists, it runs before dispatch, and a brief that fails it is not sent. Until the lint has failed on a real historical miss, the P-30 manual reviewer checks each brief against P-9. | to-build:brief-lint | D-P11 |
 
@@ -205,7 +205,7 @@ Output follows input. The primary chooses the task type first. The type sets wha
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
 | P-12 | A change to a normative unit (doctrine, vision, AGENTS.md, role file, Core, structured contract, deciding CI check) lands with a decision record in the same change. The record's `effects` names the exact clauses or contract members that it changes. Active normative files carry no decision IDs. | to-build:decision-link (each normative unit changed in the diff appears in the `effects` of a decision in the same change) | D-P6, D-P9 |
-| P-13 | A decision record has no normative text of its own. Its fields: id, date, level, decider with the exact ruling reference, question, options with rejection reasons, criteria (handle IDs or sections), choice, premises (register IDs), effects, supersedes, discussion link, short reasoning. A decision is superseded only when a later decision explicitly replaces it. A retracted premise flags every decision that cites it. | to-build:decision-link (fields, supersede, premise flags) | D-P9, D-P10 |
+| P-13 | A decision record has no normative text of its own. Its fields: id, date, level, decider with the exact ruling reference, question, options with rejection reasons, criteria (handle IDs or sections), choice, premises (premise IDs), effects, supersedes, discussion link, short reasoning. A decision is superseded only when a later decision explicitly replaces it. A retracted premise flags every decision that cites it. | to-build:decision-link (fields, supersede, premise flags) | D-P9, D-P10 |
 
 ### A6. Outcomes and stalls
 
@@ -221,11 +221,11 @@ Output follows input. The primary chooses the task type first. The type sets wha
 
 ### A8. Maintenance loop (three lines)
 
-Line 2 (mechanical sweeps and finding rows, P-21..P-24) and line 3 (independent audit) are coordinator and auditor duties: see `docs/roles/coordinator.md` and `docs/roles/auditor.md`.
+Line 2 sweeps (mechanical sweeps and finding rows, P-21..P-24) and Line 3 inquiry (independent audit) are coordinator and auditor duties: see `docs/roles/coordinator.md` and `docs/roles/auditor.md`.
 
 | ID | Rule | Enforced-by | Traces to |
 |---|---|---|---|
-| P-20 | Line 1: the producer owns the quality of its unit, including the same-change rule and its checks. When `docs/core/lifecycle-contract.json` lands (U1/U2), durable state writes follow it, and the write-map check enforces it. | check:CI (existing groups) + to-build:write-map (U1/U2) | D-P5, D-P6, D-P11 |
+| P-20 | Line 1: the producer owns the quality of its unit, including the same-change rule and its checks. Durable state writes follow `docs/core/lifecycle-contract.json`, and the write-map check enforces them. | check:CI (existing groups) + to-build:write-map | D-P5, D-P6, D-P11 |
 
 ### A9. Rules about rules
 

@@ -96,7 +96,7 @@ interface QueueState {
  *
  * @param envelope Validated forward-compatible stream envelope.
  * @param options Subscription owner identifiers.
- * @returns Whether to deliver an ordinary event, withhold a noncanonical terminal-affiliated envelope, or deliver the canonical terminal event and stop.
+ * @returns Whether to deliver an ordinary event, withhold a candidate completion event, or deliver the matching terminal Turn event and stop.
  */
 function classifyTurnEventDelivery(
   envelope: SseEventEnvelope,

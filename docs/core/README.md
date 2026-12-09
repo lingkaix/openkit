@@ -138,7 +138,7 @@ The current required core aspect set contains 21 documents. Future merge or reti
 ### Interfaces
 
 - `protocol.md` — core protocol semantics.
-- `communication.md` — commands, events, streaming, and transport projections.
+- `communication.md` — commands, events, streaming, and transport bindings.
 
 ## Canonical Term Index
 
@@ -152,7 +152,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 | Fault Source, Durable Execution, Acknowledgement Point, Collection Before Loss, Safe Point, Danger Window, End-To-End Owner, owning-scope failure and Workspace quarantine, correctness properties under failure, guarantee limits | `fault-tolerance.md` |
 | Stability classes, stabilization mechanisms, contract evolution, retained data continuity, closed core and open extension, operation semantic promise, strict parsing, conformance dimensions, fixture expectations | `contract-evolution.md` |
 | Product-facing task, chat mode, quick reply, task mode, goal mode projection, plan mode projection, Action Center projection, human attention projection, steering, review, redo, refinement, handoff projection, context compact projection, deliverable projection, Agent Workflow, Workflow Mechanism, Workflow Mode, Workflow Recipe, Default Workflow Setup, Goal Mode, Intent, Objective, Phase, Plan, Planning Phase, Plan Approval, Bounded Step, Workflow Loop, Gate, Human Attention Gate, Review Gate, Decision, Checkpoint, Context Compaction, Stop Condition, Workflow Evidence, Judgement Grounding, Judgement, Candidate Set, Improvement Input | `work-model.md` |
-| Personal Memory, Knowledge Store, Knowledge Page, Knowledge Source, Derived Representation, Knowledge Proposal, Knowledge Review, Knowledge Manager, Observation, Notebook, Agent-Near Context, Context Package | `knowledge.md` |
+| Personal Memory, Knowledge Store, Knowledge Page, Knowledge Source, Derived Representation, Knowledge Proposal, Knowledge Review, Knowledge Manager, Observation, Notebook, Context Package | `knowledge.md` |
 | Light App, Light App Catalog, Generative Kernel, Generative UI, agent-first data and presentation composition | `generative-apps.md` |
 | Agent, Runtime, turn assignment, execution-substrate lifecycle | `runtime-model.md` |
 | AgentSession, continuity, exact reconnect, interruption, fresh-session fallback | `agent-session.md` |
@@ -166,7 +166,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 | Storage, Layer 1 (System State And Work Data: scope-owned transactional control authority, immutable content, item log persistence, retention and deletion classes, format markers, Workspace portability), Layer 2 (User Data And The Storage Service: shared file storage, `contentRef`, Policy access leases, Knowledge package byte layout) | `storage.md` |
 | AuditEvent, audit projection, audit producer boundary, UsageRecord, capability-call usage units and attribution, System-wide measurement, Non-gateway measurement, Aggregation, Cost projection, Capture Coverage, Telemetry | `evidence.md` |
 | Protocol records, entity-identifier grammar, scope-qualified object references, pending request, commands, event envelope, item delta kinds, error shape, lifecycle enums | `protocol.md` |
-| Client/Core communication, Core/agent communication, transport projections, communication planes, Proven Non-Receipt | `communication.md` |
+| Client/Core communication, Core/agent communication, transport bindings, communication planes, Proven Non-Receipt | `communication.md` |
 
 ## Reading Order
 

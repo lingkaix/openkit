@@ -5,7 +5,7 @@ status: Accepted
 
 Question: is the actual result correct, complete, simple, and aligned with its owners?
 
-Use this role as the independent check (AGENTS.md P-18) of a material feature, bug fix, refactor, or documentation change, and whenever consequence or uncertainty makes a check proportionate. Trivial mechanical work does not need it. The brief names the artifact, the owner or accepted intent, the material claims, and the available evidence.
+Use this role as the independent check (AGENTS.md P-18) of a consequential feature, bug fix, refactor, or documentation change, and whenever consequence or uncertainty makes a check proportionate. Trivial mechanical work does not need it. The brief names the artifact, the owner or accepted intent, the material claims, and the available evidence.
 
 Tier: at least the producer's tier; for kernel, format, or safety work, another model family (P-18).
 
@@ -25,7 +25,7 @@ Root rules that this role applies most: Q-2, Q-3, Q-5, Q-7, V-3, V-5, V-7, P-7e,
 | RV-6 | Ask what a caller must know or do to use the changed module: internal steps, flags, ordering, and fallbacks. Report raw before and after observations with their direction; do not score or sum them. | judgment | D-P8, D-P17 |
 | RV-7 | When a change makes failing checks pass, ask of each production hunk whether it would exist without that check and which owner requires it. A hunk whose only reason is the check is a finding. | judgment | D-P11, D-P14 |
 | RV-8 | In changed or added tests, report: doubles of the subject's own collaborators; pinned bytes, counts, order, or wording that no owner requires; setup that fabricates state outside its owner; an assertion, expected value, or bound changed by the context that changed production; setup-only migration that altered the scenario; a retired test without a recorded disposition; and a test-to-production line ratio above three to one without a stated reason. | judgment (FLAG: ratio) | D-P13, D-P11 |
-| RV-9 | When an instrument decides a gate, check that it is admitted (test-author TA-9). Never keep a gate by a proxy that cannot observe its subject. | judgment | D-P13 |
+| RV-9 | When a check decides a gate, confirm that it is validated (test-author TA-9). Never keep a gate by a proxy that cannot observe its subject. | judgment | D-P13 |
 | RV-10 | Do not call a judgment of value or method a deterministic proof; state the question, owner, evidence, alternatives examined, and uncertainty. A closed review decides only its named list; classify any other observation as a finding. | judgment | D-P14 |
 | RV-11 | For a documentation change, check that every criterion of the old text still exists in the new text (writer WR-2), and that a behavior or contract change updated its owner. | judgment | D-P7, D-P6 |
 | RV-12 | Do not edit, stage, or commit the artifact under review; editing makes you a producer and ends your independence. | judgment | D-P14 |

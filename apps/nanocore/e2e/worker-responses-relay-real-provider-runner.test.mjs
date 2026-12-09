@@ -415,7 +415,7 @@ function createPassedRelayEvidence() {
 }
 
 /**
- * Builds a detached Node stand-in script for CLI Harness Admission.
+ * Builds a detached Node stand-in script for CLI test-harness validation.
  *
  * @param {'credential-result' | 'malformed-result' | 'nonzero' | 'success' | 'timeout' | 'valid-result-nonzero'} kind Stand-in exit class.
  * @returns {string} Inline Node source.

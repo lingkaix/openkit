@@ -175,9 +175,9 @@ Each step is owned by an existing aspect. This list only shows how they connect.
    - Trusted boundaries recognize inert deception assets and invoke bounded deterministic containment.
 4. **Notify.** Core turns findings into pending requests and attention for the responsible administrators. External channels carry no finding details.
 5. **Respond.**
-   - L0 and L1 are deterministic Core work.
-   - L2 runs an investigating agent under a read-and-propose grant, as existing governed agent work.
-   - L3 and L4 need separately bounded grants. Suspect-only recoverable containment may run deterministically; broader actions retain their human or approved-preset boundary.
+   - R0 and R1 are deterministic Core work.
+   - R2 runs an investigating agent under a read-and-propose grant, as existing governed agent work.
+   - R3 and R4 need separately bounded grants. Suspect-only recoverable containment may run deterministically; broader actions retain their human or approved-preset boundary.
 6. **Close and learn.**
    - A finding ends with a recorded disposition and its evidence.
    - The release gate refuses to ship open urgent findings that have no accepted disposition.
@@ -211,11 +211,11 @@ Acknowledgement is not a disposition. Each owner records findings in its existin
 
 | Level | Scope |
 | --- | --- |
-| `L0` | Record |
-| `L1` | Notify the responsible people |
-| `L2` | Investigate and propose; a person decides |
-| `L3` | Contain under a bounded grant |
-| `L4` | Repair under a bounded grant |
+| `R0` | Record |
+| `R1` | Notify the responsible people |
+| `R2` | Investigate and propose; a person decides |
+| `R3` | Contain under a bounded grant |
+| `R4` | Repair under a bounded grant |
 
 A level describes the scope of an action. It is never a permission. The acting principal still needs the grant.
 

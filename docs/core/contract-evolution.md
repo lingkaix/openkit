@@ -98,7 +98,7 @@ The [Control Kernel and Service Storage decision](legacy:docs/decisions/20261120
 
 The [v0.2.0 In-Place Breaking Changes decision](legacy:docs/decisions/20261129-v020_in_place_breaking_changes.md) authorizes v0.2.0 as an explicit reset for dev, a1 and a2 only. For those deployments, v0.2.0 MUST be installed fresh without retained 0.1 data. v0.2.0 MUST NOT include a reader for 0.1 retained data, a migration path from 0.1, or a general user reset procedure. The v0.2.0 in-place window ends at the v0.2.0 tag. Inside that window, a settled App API operation MAY change in place. The breaking list is the `### Breaking operation changes` section under `## Changes since the previous candidate` in `release-notes/v0.2.0.md`, not a separate file. Each such landing MUST replace the recorded digest and add one line for that change to the breaking list. The line MUST use the form ``- `operation id` `old digest` → `new digest` — non-empty reason``.
 
-If a release cannot read the previous release's retained data, its release record and operator procedure MUST state that limit. An explicit operator reset MUST preserve the protected deployment accounts under their deployment-operation owner. Startup MUST NOT reset data automatically. The reset permission does not waive authorization, effect-domain fencing, credential handling, or other Safety Kernel rules.
+If a release cannot read the previous release's retained data, its release record and operator procedure MUST state that limit. An explicit operator reset MUST preserve the protected deployment accounts under their deployment-operation owner. Startup MUST NOT reset data automatically. The reset permission does not waive authorization, effect-domain fencing, credential handling, or other safety baseline rules.
 
 From `v0.1.0`, retained canonical data and authored configuration are `Durable` representations. Their processing contract keeps them usable while features, implementation, and projections change. The owning implementation may remain `Private`. App API responses and execution contracts delivered to Workers remain `Release-coupled` unless separately promoted. Core semantics remain Durable; the pre-stable reset permission changes no semantic owner.
 
@@ -347,7 +347,7 @@ A reader of operator- or user-authored configuration ignores an unknown key as a
 
 `protocol.md` owns protocol records, commands, events, envelopes, lifecycle states, error shapes, item delta kinds, and protocol version semantics.
 
-`communication.md` owns command, event, streaming, and transport projections.
+`communication.md` owns command, event, streaming, and transport bindings.
 
 `storage.md`, `identity.md`, `vault.md`, `policy.md`, `sandbox.md`, `mediation.md`, and `evidence.md` own their aspect-specific semantics and invariants.
 
