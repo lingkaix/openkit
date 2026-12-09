@@ -108,6 +108,33 @@ export function createNanoHostEffectRequest(
   return { input: commandInput, kind: operation, requestId };
 }
 
+/**
+ * Derives one member's fixed-effect request; the incarnation's Delete is keyed by its original creator.
+ *
+ * @param identity Acting member's backend and package identity.
+ * @param attemptId Acting member's execution attempt.
+ * @param operation Fixed NanoHost effect.
+ * @param input Canonical operation input, before wire projection.
+ * @param readCreator Reads the acting member's original creator; called only for a Delete.
+ * @returns The request of `createNanoHostEffectRequest`; a Delete without a creator throws.
+ */
+export function createNanoHostMemberEffectRequest(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  operation: NanoHostEffectOperation,
+  input: Readonly<Record<string, unknown>>,
+  readCreator: () => NanoHostCreatorSession | null
+): NanoHostSessionEffectRequest {
+  if (operation !== 'sandbox.delete')
+    return createNanoHostEffectRequest(identity, attemptId, operation, input);
+  const creator = readCreator();
+  if (!creator) throw new Error('NanoHost Delete has no original Sandbox creator.');
+  return createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+    ...input,
+    attemptId: creator.attemptId,
+  });
+}
+
 /** Identifies the first image operation from the immutable Worker package and anchor. */
 export function createNanoHostInitialImageRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,

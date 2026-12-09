@@ -1297,6 +1297,18 @@ export function readNanoHostCreatorForSession(
   ) as NanoHostCreatorSession | null;
 }
 
+/** Resolves the original creator of the member that acts on one backend session. */
+export function readNanoHostCreatorForMember(
+  owner: WorkerBackendSessionDb,
+  backendSessionId: string,
+  attemptId: string
+): NanoHostCreatorSession | null {
+  const acting = getWorkerBackendSession(owner, attemptId);
+  return acting?.backendSessionId === backendSessionId
+    ? readNanoHostCreatorForSession(owner, acting)
+    : null;
+}
+
 /** Removes the input discriminator before persisting the exact lineage payload. */
 function normalizeBackendLineage(
   lineage: RecordWorkerBackendSessionMaterializingInput['backendLineage']

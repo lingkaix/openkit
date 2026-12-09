@@ -210,6 +210,7 @@ import {
 } from './nanohost-create-settlement.js';
 import {
   createNanoHostEffectRequest,
+  createNanoHostMemberEffectRequest,
   nanoHostBackendSessionId,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
@@ -291,6 +292,7 @@ import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
   matchesNanoHostSandboxBindingIncarnation,
+  readNanoHostCreatorForMember,
   readNanoHostCreatorForSession,
   readNanoHostOriginalPlacementForSandbox,
   type WorkerBackendSessionRecord,
@@ -3959,10 +3961,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new NanoHostCleanupFencePendingError();
       const attempt = requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId);
       if (attempt.phase !== 'closing') throw new NanoHostCleanupFencePendingError();
-      const requestId = this.nanoHostEffectRequest(anchor, anchor.attemptId, 'sandbox.delete', {
-        attemptId: anchor.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
-      }).requestId!;
+      const requestId = createNanoHostMemberEffectRequest(
+        anchor,
+        anchor.attemptId,
+        'sandbox.delete',
+        {
+          attemptId: anchor.attemptId,
+          sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+        },
+        () =>
+          this.readNanoHost((native) =>
+            readNanoHostCreatorForMember(native, anchor.backendSessionId, anchor.attemptId)
+          )
+      ).requestId!;
       const peers = () =>
         this.nonClosedSandboxAttempts(
           { scope: attempt, snapshotId: anchor.packageSnapshotId },
@@ -4203,10 +4214,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       original.deploymentId !== session.deploymentId
     )
       throw new NanoHostCleanupFencePendingError();
-    const request = this.nanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-      attemptId: session.attemptId,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-    });
+    const request = createNanoHostMemberEffectRequest(
+      session,
+      session.attemptId,
+      'sandbox.delete',
+      {
+        attemptId: session.attemptId,
+        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+      },
+      () =>
+        this.readNanoHost((native) =>
+          readNanoHostCreatorForMember(native, session.backendSessionId, session.attemptId)
+        )
+    );
     if (request.requestId !== original.deleteRequestId)
       throw new NanoHostCleanupFencePendingError();
     assertCurrent();
@@ -4844,7 +4864,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     cleanupCarriage = this.idleCleanupCarriage(identity, attemptId),
     incomingRetirementClaim?: IncomingRetirementClaim
   ): Promise<void> {
-    const request = this.nanoHostEffectRequest(identity, attemptId, operation, input);
+    const request = createNanoHostMemberEffectRequest(identity, attemptId, operation, input, () =>
+      this.readNanoHost((native) =>
+        readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
+      )
+    );
     const result = this.effect(
       identity,
       attemptId,
@@ -5208,11 +5232,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (cleanupCarriage && operation === 'sandbox.delete') {
         if (result.sandboxId !== cleanupInput.sandboxId || result.state !== 'deleted')
           throw new Error('NanoHost cleanup result contradicts its original delete command.');
-        const { requestId } = this.nanoHostEffectRequest(
+        const { requestId } = createNanoHostMemberEffectRequest(
           identity,
           cleanupInput.attemptId,
           operation,
-          cleanupInput
+          cleanupInput,
+          () =>
+            this.readNanoHost((native) =>
+              readNanoHostCreatorForMember(
+                native,
+                identity.backendSessionId,
+                cleanupInput.attemptId
+              )
+            )
         );
         proof = { kind: 'deleted', requestId: requestId! };
       }
@@ -5263,11 +5295,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.requireCurrentBackendPhysicalEpoch(identity, partial.originPhysicalEpoch);
     const input = { attemptId: partial.attemptId, sandboxId: partial.sandboxId };
     // This process created the partial Sandbox, so its Delete is keyed by the acting attempt.
-    const deleteRequest = this.nanoHostEffectRequest(
+    const deleteRequest = createNanoHostMemberEffectRequest(
       identity,
       partial.attemptId,
       'sandbox.delete',
-      input
+      input,
+      () =>
+        this.readNanoHost((native) =>
+          readNanoHostCreatorForMember(native, identity.backendSessionId, partial.attemptId)
+        )
     );
     if (deleteRequest.input.leaseId !== partial.attemptId)
       throw new Error('NanoHost live partial Sandbox has another original creator.');
@@ -10656,7 +10692,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !isDeepStrictEqual(environmentPackage.scope.triggerActor, admission.triggerActor)
     )
       throw new Error('Core idle cleanup immutable package actor or physical lineage conflicts.');
-    const request = this.nanoHostEffectRequest(identity, attemptId, operation, input);
+    const request = createNanoHostMemberEffectRequest(identity, attemptId, operation, input, () =>
+      this.readNanoHost((native) =>
+        readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
+      )
+    );
     const requestId = request.requestId!;
     const started = Date.now();
     if (
@@ -10821,28 +10861,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     this.idleCleanup.onCommit();
   }
 
-  /** Keys an incarnation's Delete by its original creator; the acting member keeps every other request. */
-  private nanoHostEffectRequest(
-    identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
-    attemptId: string,
-    operation: NanoHostEffectOperation,
-    input: Readonly<Record<string, unknown>>
-  ): NanoHostSessionEffectRequest {
-    if (operation !== 'sandbox.delete')
-      return createNanoHostEffectRequest(identity, attemptId, operation, input);
-    const creator = this.readNanoHost((native) => {
-      const acting = getWorkerBackendSession(native, attemptId);
-      return acting?.backendSessionId === identity.backendSessionId
-        ? readNanoHostCreatorForSession(native, acting)
-        : null;
-    });
-    if (!creator) throw new Error('NanoHost Delete has no original Sandbox creator.');
-    return createNanoHostEffectRequest(creator, creator.attemptId, operation, {
-      ...input,
-      attemptId: creator.attemptId,
-    });
-  }
-
   /** Dispatches one fixed effect with an identity derived from durable lineage. */
   private async effect(
     identity: WorkerGovernanceBackendSessionIdentity,
@@ -10887,7 +10905,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) {
       throw new Error('NanoHost retiring Sandbox physical Epoch is no longer current.');
     }
-    const request = this.nanoHostEffectRequest(identity, attemptId, operation, input);
+    const request = createNanoHostMemberEffectRequest(identity, attemptId, operation, input, () =>
+      this.readNanoHost((native) =>
+        readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
+      )
+    );
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     const tracksPreparation =
       attempt.phase === 'open' &&
@@ -11464,7 +11486,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed') return null;
     return this.sessionDispatch.expectResultOnly(
       (['bridge.close', 'sandbox.delete'] as const).map((operation) => {
-        const request = this.nanoHostEffectRequest(identity, attemptId, operation, cleanupInput);
+        const request = createNanoHostMemberEffectRequest(
+          identity,
+          attemptId,
+          operation,
+          cleanupInput,
+          () =>
+            this.readNanoHost((native) =>
+              readNanoHostCreatorForMember(native, identity.backendSessionId, attemptId)
+            )
+        );
         return { kind: operation, originPhysicalEpoch, requestId: request.requestId! };
       })
     );
