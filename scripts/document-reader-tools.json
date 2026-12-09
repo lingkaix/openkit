@@ -6,12 +6,14 @@
       "amd64": {
         "url": "https://github.com/weavon/weavon/releases/download/v0.3.0/weavon-v0.3.0-x86_64-unknown-linux-musl.tar.gz",
         "sha256": "495978d40d5ec2984097166bcd7d093db6d6c699a6715ae68b77d7c6318060ac",
-        "member": "weavon-v0.3.0-x86_64-unknown-linux-musl/weavon"
+        "member": "weavon-v0.3.0-x86_64-unknown-linux-musl/weavon",
+        "binarySha256": "777f5d3cc8f58614df42bc9ed81cb7940c7430478fefcaac673bd27024b680aa"
       },
       "arm64": {
         "url": "https://github.com/weavon/weavon/releases/download/v0.3.0/weavon-v0.3.0-aarch64-unknown-linux-musl.tar.gz",
         "sha256": "a20152e523f2c862490915e6736c4c2c610ada08b6a646aeb80090d8f9591111",
-        "member": "weavon-v0.3.0-aarch64-unknown-linux-musl/weavon"
+        "member": "weavon-v0.3.0-aarch64-unknown-linux-musl/weavon",
+        "binarySha256": "cd563ef2b11164009c198395adffa8e5f22a79a447344fb32c83cb69f46ce396"
       }
     }
   }

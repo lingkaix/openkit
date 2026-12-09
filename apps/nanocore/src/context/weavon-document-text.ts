@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { type BigIntStats, constants } from 'node:fs';
+import { access, lstat, open, realpath, stat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { withStagedMediaSource } from '@openkit/storage';
@@ -25,11 +26,41 @@ export const WEAVON_DOCUMENT_MEDIA_TYPES = Object.freeze({
 export type WeavonDocumentMediaType = keyof typeof WEAVON_DOCUMENT_MEDIA_TYPES;
 export type WeavonDocumentFormat = (typeof WEAVON_DOCUMENT_MEDIA_TYPES)[WeavonDocumentMediaType];
 
+/** Pinned Weavon release and extracted static binary SHA-256 digests; mirrored with scripts/document-reader-tools.json. */
+export const WEAVON_PINNED_RELEASE = Object.freeze({
+  version: '0.3.0',
+  platforms: Object.freeze({
+    amd64: Object.freeze({
+      binarySha256: '777f5d3cc8f58614df42bc9ed81cb7940c7430478fefcaac673bd27024b680aa',
+    }),
+    arm64: Object.freeze({
+      binarySha256: 'cd563ef2b11164009c198395adffa8e5f22a79a447344fb32c83cb69f46ce396',
+    }),
+  }),
+} as const);
+
 const WEAVON_FORMATS = new Set<string>(Object.values(WEAVON_DOCUMENT_MEDIA_TYPES));
 const WEAVON_REPRESENTATION_ID_PATTERN = /^weavon-plain-v1:sha256:[a-f0-9]{64}$/;
 const CHILD_ENV = Object.freeze({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' } as const);
 const MAX_DIAGNOSTICS_BYTES = 65_536;
 const MAX_VERSION_BYTES = 4_096;
+const HASH_CHUNK_BYTES = 65_536;
+const MIN_MEMORY_BYTES = 1_048_576;
+
+interface VerifiedBinaryIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+interface VerifiedBinary {
+  readonly path: string;
+  readonly identity: VerifiedBinaryIdentity;
+}
+
+const verifiedBinaryCache = new Map<string, VerifiedBinaryIdentity & { readonly sha256: string }>();
 
 /** Maps an Artifact media type to its Weavon input format, or undefined when unsupported. */
 export function weavonFormatForMediaType(mediaType: string): WeavonDocumentFormat | undefined {
@@ -45,10 +76,12 @@ export function isWeavonPlainRepresentationId(representationId: string): boolean
 /** An authorized immutable source. Emit at most 64 KiB per chunk, honor cancellation and recheck access. */
 export type WeavonDocumentTextSource = MediaByteSource;
 
-/** Hard parent-enforced ceilings, matching the PDF text-layer budget. */
+/** Hard parent-enforced ceilings, including native child address-space enforcement via prlimit. */
 export interface WeavonDocumentTextLimits {
   maxInputBytes: number;
   maxOutputBytes: number;
+  /** Hard virtual address-space ceiling (RLIMIT_AS) applied to the native Weavon child before launch. */
+  memoryBytes: number;
   wallTimeMs: number;
 }
 
@@ -56,6 +89,7 @@ export interface WeavonDocumentTextLimits {
 export const WEAVON_DOCUMENT_TEXT_LIMITS: Readonly<WeavonDocumentTextLimits> = Object.freeze({
   maxInputBytes: 67_108_864,
   maxOutputBytes: 2_097_152,
+  memoryBytes: 2_147_483_648,
   wallTimeMs: 20_000,
 });
 
@@ -69,6 +103,7 @@ export interface WeavonDocumentTextProcessor extends MediaResourceProfile {
     outputFormat: 'plain';
     sandbox: true;
     noConfig: true;
+    memoryScope: 'address-space';
   };
 }
 
@@ -126,8 +161,10 @@ export interface ProcessWeavonDocumentTextInput {
   temporaryRoot: string;
   signal?: AbortSignal;
   limits?: Partial<WeavonDocumentTextLimits>;
-  /** Explicit absolute executable path for tests; defaults to packaged or PATH resolution. */
+  /** Explicit absolute executable path for tests; still subject to pinned SHA-256 verification. */
   executable?: string;
+  /** Explicit absolute prlimit path for tests; defaults to system prlimit resolution. */
+  prlimitExecutable?: string;
   /** Reserve this exact staging forecast through the existing shared disk-admission owner. */
   reserveTemporaryBytes(bytes: number): MediaStageReservation;
 }
@@ -138,27 +175,73 @@ const DiagnosticSchema = z.object({
   message: z.string(),
 });
 
-/** Resolves the pinned Weavon executable to an absolute path before launching with an empty PATH. */
+/** Returns the pinned extracted binary SHA-256 for this host platform, or undefined on unsupported platforms. */
+function expectedBinarySha256(
+  platform: NodeJS.Platform = process.platform,
+  architecture: string = process.arch
+): string | undefined {
+  if (platform !== 'linux') return undefined;
+  const key = architecture === 'x64' ? 'amd64' : architecture === 'arm64' ? 'arm64' : undefined;
+  return key ? WEAVON_PINNED_RELEASE.platforms[key].binarySha256 : undefined;
+}
+
+/** Resolves and verifies the pinned Weavon executable to its real path before any spawn. */
 export async function resolveWeavonExecutable(explicit?: string): Promise<string | undefined> {
+  return (await resolveVerifiedWeavonBinary(explicit))?.path;
+}
+
+/** Resolves the system prlimit executable needed to enforce the native child address-space ceiling. */
+async function resolvePrlimitExecutable(explicit?: string): Promise<string | undefined> {
   if (explicit !== undefined) {
     return (await isExecutableFile(explicit)) ? explicit : undefined;
   }
-  if (process.env.OPENKIT_WEAVON_EXECUTABLE !== undefined) {
-    const configured = process.env.OPENKIT_WEAVON_EXECUTABLE.trim();
+  if (process.env.OPENKIT_PRLIMIT_EXECUTABLE !== undefined) {
+    const configured = process.env.OPENKIT_PRLIMIT_EXECUTABLE.trim();
     return configured && (await isExecutableFile(configured)) ? configured : undefined;
   }
-  const packaged = '/usr/local/bin/weavon';
-  if (await isExecutableFile(packaged)) return packaged;
+  for (const fixed of ['/usr/bin/prlimit', '/bin/prlimit']) {
+    if (await isExecutableFile(fixed)) return fixed;
+  }
   const searchPath = process.env.PATH ?? '';
   for (const directory of searchPath.split(delimiter)) {
     if (!directory || !isAbsolute(directory)) continue;
-    const candidate = join(directory, 'weavon');
+    const candidate = join(directory, 'prlimit');
     if (await isExecutableFile(candidate)) return candidate;
   }
   return undefined;
 }
 
-/** Processes only verified private bytes through a short-lived sandboxed Weavon child. */
+/** Finds the candidate Weavon executable path, then verifies its real-path SHA-256 against the platform pin. */
+async function resolveVerifiedWeavonBinary(explicit?: string): Promise<VerifiedBinary | undefined> {
+  const expectedSha256 = expectedBinarySha256();
+  if (!expectedSha256) return undefined;
+  let candidate: string | undefined;
+  if (explicit !== undefined) {
+    candidate = explicit;
+  } else if (process.env.OPENKIT_WEAVON_EXECUTABLE !== undefined) {
+    const configured = process.env.OPENKIT_WEAVON_EXECUTABLE.trim();
+    candidate = configured || undefined;
+  } else {
+    const packaged = '/usr/local/bin/weavon';
+    if (await isExecutableFile(packaged)) {
+      candidate = packaged;
+    } else {
+      const searchPath = process.env.PATH ?? '';
+      for (const directory of searchPath.split(delimiter)) {
+        if (!directory || !isAbsolute(directory)) continue;
+        const entry = join(directory, 'weavon');
+        if (await isExecutableFile(entry)) {
+          candidate = entry;
+          break;
+        }
+      }
+    }
+  }
+  if (!candidate) return undefined;
+  return verifyWeavonBinary(candidate, expectedSha256);
+}
+
+/** Processes only verified private bytes through a short-lived, memory-bounded sandboxed Weavon child. */
 export async function processWeavonDocumentText(
   input: ProcessWeavonDocumentTextInput
 ): Promise<WeavonDocumentTextResult> {
@@ -180,9 +263,11 @@ export async function processWeavonDocumentText(
   ]);
   try {
     checkSignal(signal, input.signal);
-    const executable = await resolveWeavonExecutable(input.executable);
-    if (!executable) throw new ProcessorFailure('dependency-unavailable');
-    const weavonVersion = await probeWeavonVersion(executable, signal);
+    const verified = await resolveVerifiedWeavonBinary(input.executable);
+    if (!verified) throw new ProcessorFailure('dependency-unavailable');
+    const prlimit = await resolvePrlimitExecutable(input.prlimitExecutable);
+    if (!prlimit) throw new ProcessorFailure('dependency-unavailable');
+    const weavonVersion = await probeWeavonVersion(prlimit, verified, limits, signal);
     checkSignal(signal, input.signal);
     return await withStagedMediaSource(
       original,
@@ -198,6 +283,7 @@ export async function processWeavonDocumentText(
           outputFormat: 'plain',
           sandbox: true,
           noConfig: true,
+          memoryScope: 'address-space',
         };
         const processor: WeavonDocumentTextProcessor = {
           id: 'weavon-plain-text-v1',
@@ -205,15 +291,26 @@ export async function processWeavonDocumentText(
             weavonVersion,
             configuration,
             invocation: {
-              command: 'weavon',
-              arguments: childArguments(input.format, '/private-source'),
+              command: 'prlimit',
+              arguments: prlimitArguments(
+                limits,
+                'weavon',
+                childArguments(input.format, '/private-source')
+              ),
               environment: CHILD_ENV,
             },
           })}`,
           weavonVersion,
           configuration,
         };
-        const text = await runWeavonChild(executable, input.format, sourcePath, limits, signal);
+        const text = await runWeavonChild(
+          prlimit,
+          verified,
+          input.format,
+          sourcePath,
+          limits,
+          signal
+        );
         const source = {
           sourceKey: original.sourceKey,
           revision: original.revision,
@@ -270,6 +367,15 @@ function childArguments(format: WeavonDocumentFormat, sourcePath: string): strin
   ];
 }
 
+/** Fixed prlimit wrapper arguments applying the hard virtual address-space ceiling with no shell. */
+function prlimitArguments(
+  limits: WeavonDocumentTextLimits,
+  executable: string,
+  args: readonly string[]
+): string[] {
+  return [`--as=${limits.memoryBytes}`, '--', executable, ...args];
+}
+
 /** Checks that a candidate executable is an existing regular file with execute permission. */
 async function isExecutableFile(candidate: string): Promise<boolean> {
   if (!isAbsolute(candidate)) return false;
@@ -281,14 +387,112 @@ async function isExecutableFile(candidate: string): Promise<boolean> {
   }
 }
 
-/** Reads the installed Weavon version under the same minimal child envelope before staging. */
-function probeWeavonVersion(executable: string, signal: AbortSignal): Promise<string> {
+/** Extracts inode, device, size and timestamp identity for replacement detection. */
+function binaryIdentity(info: BigIntStats): VerifiedBinaryIdentity {
+  return {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+  };
+}
+
+/** True when two stat observations identify the exact same unmodified regular file. */
+function sameBinaryIdentity(left: VerifiedBinaryIdentity, right: BigIntStats): boolean {
+  return (
+    right.isFile() &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+/** Verifies the resolved executable file against the pinned SHA-256, caching once per path + file metadata. */
+async function verifyWeavonBinary(
+  candidate: string,
+  expectedSha256: string
+): Promise<VerifiedBinary | undefined> {
+  if (!isAbsolute(candidate)) return undefined;
+  let realPath: string;
+  let before: BigIntStats;
+  try {
+    realPath = await realpath(candidate);
+    await access(realPath, constants.X_OK);
+    before = await lstat(realPath, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (!before.isFile()) return undefined;
+  const cached = verifiedBinaryCache.get(realPath);
+  if (cached && sameBinaryIdentity(cached, before)) {
+    return cached.sha256 === expectedSha256
+      ? { path: realPath, identity: binaryIdentity(before) }
+      : undefined;
+  }
+  const identity = binaryIdentity(before);
+  let actualSha256: string;
+  try {
+    const handle = await open(realPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!sameBinaryIdentity(identity, opened)) return undefined;
+      const hash = createHash('sha256');
+      const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+      let offset = 0;
+      while (true) {
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+        if (bytesRead === 0) break;
+        hash.update(chunk.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      const after = await handle.stat({ bigint: true });
+      const afterNamed = await lstat(realPath, { bigint: true });
+      if (!sameBinaryIdentity(identity, after) || !sameBinaryIdentity(identity, afterNamed)) {
+        return undefined;
+      }
+      actualSha256 = hash.digest('hex');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+  if (verifiedBinaryCache.size >= 64) verifiedBinaryCache.clear();
+  verifiedBinaryCache.set(realPath, { ...identity, sha256: actualSha256 });
+  if (actualSha256 !== expectedSha256) return undefined;
+  return { path: realPath, identity };
+}
+
+/** Refuses execution if the verified binary was replaced or modified before spawn. */
+async function assertVerifiedBinaryUnchanged(verified: VerifiedBinary): Promise<void> {
+  try {
+    const current = await lstat(verified.path, { bigint: true });
+    if (!sameBinaryIdentity(verified.identity, current)) {
+      throw new ProcessorFailure('dependency-unavailable');
+    }
+  } catch (error) {
+    if (error instanceof ProcessorFailure) throw error;
+    throw new ProcessorFailure('dependency-unavailable');
+  }
+}
+
+/** Verifies the installed Weavon version under the pinned release and memory ceiling before staging. */
+async function probeWeavonVersion(
+  prlimit: string,
+  verified: VerifiedBinary,
+  limits: WeavonDocumentTextLimits,
+  signal: AbortSignal
+): Promise<string> {
+  await assertVerifiedBinaryUnchanged(verified);
   return new Promise<string>((resolve, reject) => {
     if (signal.aborted) {
       reject(new ProcessorFailure('resource-limited'));
       return;
     }
-    const child = spawn(executable, ['--version'], {
+    const child = spawn(prlimit, prlimitArguments(limits, verified.path, ['--version']), {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: CHILD_ENV,
       cwd: '/',
@@ -325,7 +529,7 @@ function probeWeavonVersion(executable: string, signal: AbortSignal): Promise<st
     });
     child.on('close', (code, terminationSignal) => {
       if (failure) return finish(failure);
-      if (terminationSignal) return finish(new ProcessorFailure('resource-limited'));
+      if (terminationSignal || code === 62) return finish(new ProcessorFailure('resource-limited'));
       if (code !== 0) return finish(new ProcessorFailure('dependency-unavailable'));
       try {
         const line = new TextDecoder('utf-8', { fatal: true })
@@ -334,7 +538,7 @@ function probeWeavonVersion(executable: string, signal: AbortSignal): Promise<st
           ?.trim();
         const match = line?.match(/^weavon\s+([^\s(]+)/u);
         const version = match?.[1];
-        if (!version || version.length > 128)
+        if (version !== WEAVON_PINNED_RELEASE.version)
           return finish(new ProcessorFailure('dependency-unavailable'));
         finish(undefined, version);
       } catch {
@@ -345,24 +549,30 @@ function probeWeavonVersion(executable: string, signal: AbortSignal): Promise<st
   });
 }
 
-/** Runs one short-lived sandboxed Weavon child, enforcing output, stderr and wall-clock ceilings. */
-function runWeavonChild(
-  executable: string,
+/** Runs one short-lived sandboxed Weavon child under prlimit, enforcing memory, output, stderr and wall ceilings. */
+async function runWeavonChild(
+  prlimit: string,
+  verified: VerifiedBinary,
   format: WeavonDocumentFormat,
   sourcePath: string,
   limits: WeavonDocumentTextLimits,
   signal: AbortSignal
 ): Promise<string> {
+  await assertVerifiedBinaryUnchanged(verified);
   return new Promise<string>((resolve, reject) => {
     if (signal.aborted) {
       reject(new ProcessorFailure('resource-limited'));
       return;
     }
-    const child = spawn(executable, childArguments(format, sourcePath), {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: CHILD_ENV,
-      cwd: '/',
-    });
+    const child = spawn(
+      prlimit,
+      prlimitArguments(limits, verified.path, childArguments(format, sourcePath)),
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: CHILD_ENV,
+        cwd: '/',
+      }
+    );
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let outputBytes = 0;
@@ -397,10 +607,11 @@ function runWeavonChild(
     });
     child.on('close', (code, terminationSignal) => {
       if (failure) return finish(failure);
-      if (terminationSignal) return finish(new ProcessorFailure('resource-limited'));
-      const diagnostics = parseDiagnostics(Buffer.concat(stderrChunks));
+      if (terminationSignal || code === 62) return finish(new ProcessorFailure('resource-limited'));
+      const stderrBuffer = Buffer.concat(stderrChunks);
+      const diagnostics = parseDiagnostics(stderrBuffer);
       if (code !== 0) {
-        return finish(new ProcessorFailure(classifyFailure(code, diagnostics)));
+        return finish(new ProcessorFailure(classifyFailure(code, diagnostics, stderrBuffer)));
       }
       if (
         format === 'html' &&
@@ -441,8 +652,9 @@ function parseDiagnostics(bytes: Buffer): Array<z.infer<typeof DiagnosticSchema>
 /** Maps Weavon JSON diagnostics and exit status into closed, value-free failure classes. */
 function classifyFailure(
   code: number | null,
-  diagnostics: ReadonlyArray<z.infer<typeof DiagnosticSchema>>
-): 'encrypted' | 'invalid-document' | 'dependency-unavailable' {
+  diagnostics: ReadonlyArray<z.infer<typeof DiagnosticSchema>>,
+  stderrBuffer: Buffer
+): 'encrypted' | 'invalid-document' | 'resource-limited' | 'dependency-unavailable' {
   if (diagnostics.some((diagnostic) => /encrypt|password/iu.test(diagnostic.message))) {
     return 'encrypted';
   }
@@ -452,6 +664,10 @@ function classifyFailure(
     code === 64
   ) {
     return 'invalid-document';
+  }
+  const stderrText = new TextDecoder('utf-8', { fatal: false }).decode(stderrBuffer);
+  if (/memory allocation|out of memory|cannot allocate memory/iu.test(stderrText)) {
+    return 'resource-limited';
   }
   return 'dependency-unavailable';
 }
@@ -466,6 +682,11 @@ function checkSignal(signal: AbortSignal, caller?: AbortSignal): void {
 function validLimits(limits: WeavonDocumentTextLimits): boolean {
   return Object.entries(WEAVON_DOCUMENT_TEXT_LIMITS).every(([key, ceiling]) => {
     const value = limits[key as keyof WeavonDocumentTextLimits];
-    return Number.isSafeInteger(value) && value > 0 && value <= ceiling;
+    return (
+      Number.isSafeInteger(value) &&
+      value > 0 &&
+      value <= ceiling &&
+      (key !== 'memoryBytes' || value >= MIN_MEMORY_BYTES)
+    );
   });
 }

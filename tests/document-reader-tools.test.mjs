@@ -17,6 +17,7 @@ test('document reader manifest pins literal multi-arch Linux musl archives with 
     assert.equal(new URL(asset.url).protocol, 'https:');
     assert.doesNotMatch(asset.url, /(?:latest|nightly|canary|\{[^}]*\})/iu);
     assert.match(asset.sha256, /^[a-f0-9]{64}$/u);
+    assert.match(asset.binarySha256, /^[a-f0-9]{64}$/u);
     assert.match(asset.member, /^weavon-v\d+\.\d+\.\d+-[a-z0-9_-]+\/weavon$/u);
   }
 });

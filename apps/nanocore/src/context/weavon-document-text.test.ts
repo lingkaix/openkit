@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { rmSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { readFileSync, rmSync } from 'node:fs';
+import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +21,7 @@ import {
   resolveWeavonExecutable,
   WEAVON_DOCUMENT_MEDIA_TYPES,
   WEAVON_DOCUMENT_TEXT_LIMITS,
+  WEAVON_PINNED_RELEASE,
   type WeavonDocumentFormat,
   type WeavonDocumentMediaType,
   type WeavonDocumentTextSource,
@@ -431,6 +432,7 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
           outputFormat: 'plain',
           sandbox: true,
           noConfig: true,
+          memoryScope: 'address-space',
         },
       });
       expect(d.coverage).toEqual({
@@ -443,9 +445,13 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
         launch.args.includes('--sandbox')
       );
       expect(convertLaunch).toBeDefined();
+      expect(convertLaunch!.command).toMatch(/\/prlimit$/);
       expect(convertLaunch!.cwd).toBe('/');
       expect(convertLaunch!.env).toEqual({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' });
       expect(convertLaunch!.args).toEqual([
+        `--as=${WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes}`,
+        '--',
+        weavonBinary,
         '--sandbox',
         '--no-config',
         '--diagnostics=json',
@@ -782,10 +788,124 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     }
   });
 
-  it('has fixed finite defaults matching the PDF text-layer budget', () => {
+  it('refuses an executable whose runtime SHA-256 does not match the platform pin before spawning', async () => {
+    const manifest = JSON.parse(
+      readFileSync(
+        new URL('../../../../scripts/document-reader-tools.json', import.meta.url),
+        'utf8'
+      )
+    ) as {
+      weavon: {
+        version: string;
+        platforms: Record<'amd64' | 'arm64', { binarySha256: string }>;
+      };
+    };
+    expect(WEAVON_PINNED_RELEASE.version).toBe(manifest.weavon.version);
+    expect(WEAVON_PINNED_RELEASE.platforms.amd64.binarySha256).toBe(
+      manifest.weavon.platforms.amd64.binarySha256
+    );
+    expect(WEAVON_PINNED_RELEASE.platforms.arm64.binarySha256).toBe(
+      manifest.weavon.platforms.arm64.binarySha256
+    );
+
+    const fakeDir = await mkdtemp(join(tmpdir(), 'weavon-wrong-hash-'));
+    roots.push(fakeDir);
+    const fakeWeavon = join(fakeDir, 'weavon');
+    await writeFile(
+      fakeWeavon,
+      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "weavon 0.3.0 (compatible with Pandoc 3.14)"; exit 0; fi\necho "FAKE_UNVERIFIED_EXEC"\n',
+      'utf8'
+    );
+    await chmod(fakeWeavon, 0o755);
+
+    const pf = await processorFixture(makeHtml(['Body']), 'html');
+    const direct = await processWeavonDocumentText({ ...pf.input, executable: fakeWeavon });
+    expect(direct).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(pf.opened()).toBe(0);
+    expect(observations.launches).toHaveLength(0);
+    await expectClean(pf);
+
+    vi.stubEnv('OPENKIT_WEAVON_EXECUTABLE', fakeWeavon);
+    const af = await artifactFixture(makeHtml(['Body']), 'text/html');
+    const [source] = await prepareArtifactSourceInputs({
+      workspaceRoot: af.workspaceRoot,
+      artifacts: [af.artifact],
+      assertCurrent: af.assertCurrent,
+      admission: af.admission,
+    });
+    expect(source!.projection).toMatchObject({
+      kind: 'descriptor',
+      representationId: 'unavailable-weavon-plain-v1',
+      availability: 'unavailable',
+      ranges: [],
+      truncated: true,
+    });
+    expect(JSON.parse(Buffer.from(source!.deliveredBytes).toString('utf8'))).toEqual({
+      status: 'unavailable',
+      reason: 'unsupported',
+    });
+    expect(source!.openRepresentation).toBeUndefined();
+  });
+
+  it('enforces the prlimit address-space ceiling and fails closed when prlimit is missing', async () => {
+    const f = await processorFixture(makeHtml(['Memory ceiling body']), 'html');
+    const exceeded = await processWeavonDocumentText({
+      ...f.input,
+      limits: { memoryBytes: 512 * 1024 * 1024 },
+    });
+    expect(exceeded).toEqual({
+      status: 'unavailable',
+      reason: 'resource-limited',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    await expectClean(f);
+
+    const missingPrlimit = await processorFixture(makeHtml(['No prlimit']), 'html');
+    expect(
+      await processWeavonDocumentText({
+        ...missingPrlimit.input,
+        prlimitExecutable: '/fixture-missing-prlimit',
+      })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(missingPrlimit.opened()).toBe(0);
+    await expectClean(missingPrlimit);
+
+    vi.stubEnv('OPENKIT_WEAVON_EXECUTABLE', weavonBinary);
+    vi.stubEnv('OPENKIT_PRLIMIT_EXECUTABLE', '/fixture-missing-prlimit');
+    const af = await artifactFixture(makeHtml(['No prlimit artifact']), 'text/html');
+    const [source] = await prepareArtifactSourceInputs({
+      workspaceRoot: af.workspaceRoot,
+      artifacts: [af.artifact],
+      assertCurrent: af.assertCurrent,
+      admission: af.admission,
+    });
+    expect(source!.projection).toMatchObject({
+      kind: 'descriptor',
+      representationId: 'unavailable-weavon-plain-v1',
+      availability: 'unavailable',
+    });
+    expect(JSON.parse(Buffer.from(source!.deliveredBytes).toString('utf8'))).toEqual({
+      status: 'unavailable',
+      reason: 'unsupported',
+    });
+  });
+
+  it('has fixed finite defaults matching the bounded processor budget', () => {
     expect(WEAVON_DOCUMENT_TEXT_LIMITS).toEqual({
       maxInputBytes: 67_108_864,
       maxOutputBytes: 2_097_152,
+      memoryBytes: 2_147_483_648,
       wallTimeMs: 20_000,
     });
   });

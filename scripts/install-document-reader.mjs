@@ -52,6 +52,7 @@ export async function installDocumentReader({
       timeout: 60000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    verifyToolDownload(executable, asset.binarySha256);
     writeFileSync(binary, executable, { flag: 'wx', mode: 0o755 });
     const targetDirectory = resolve(directory);
     mkdirSync(targetDirectory, { recursive: true });
