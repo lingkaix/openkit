@@ -17,7 +17,12 @@ import {
 } from 'node:fs';
 import * as files from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createBridgeServer, type ServerHttp2Stream } from 'node:http2';
+import {
+  createServer as createBridgeServer,
+  constants as http2Constants,
+  type OutgoingHttpHeaders,
+  type ServerHttp2Stream,
+} from 'node:http2';
 import { type AddressInfo, connect, createServer as createListener } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,7 +70,7 @@ import {
   type CredentialHelperTurnBinding,
   SandboxIntegrationClient,
 } from './integration-client.js';
-import { LifecycleDeadline } from './lifecycle-deadline.js';
+import { LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
 import { NativeStartupAdmission } from './native-startup.js';
 import { NativeRuntimeCapture } from './runtime-capture.js';
 import { WorkerTranscriptWriter } from './transcript.js';
@@ -463,6 +468,7 @@ afterEach(() => {
 function harnessFixture(
   options: {
     adapter?: ReturnType<typeof fakeAdapter>;
+    clock?: WorkerClock;
     /** Declares generated outputs for the output materialization regression. */
     outputSlot?: boolean;
     adapterId?: string;
@@ -483,6 +489,7 @@ function harnessFixture(
   const integration = options.integration ?? fakeIntegration();
   const harnessOptions = {
     ...(options.registryAdapterId ? {} : { adapters: { [adapterId]: fake.adapter } }),
+    ...(options.clock ? { clock: options.clock } : {}),
     environment: options.environment ?? {},
     integration: integration.client,
     threadRootDirectory: nativeRoot,
@@ -4898,18 +4905,137 @@ describe('Worker Harness resident AgentSessions', () => {
       const lostAges: number[] = [];
       let launchAt = 0;
       let sweepLaunchSendAt: number | undefined;
-      const wall = [
-        'bounded-response',
-        'forwarding-restored',
-        'finite-bodies',
-        'late-refusal',
-      ].includes(fault);
-      const clock = wall ? null : controlSchedulingTime();
+      type TrackedExchange = {
+        clientAborted: boolean;
+        clientHeadersSettled: boolean;
+        clientBodySettled: boolean;
+        serverStreamSeen: boolean;
+        serverArrived: boolean;
+        serverSentHeaders: boolean;
+        serverSentEnd: boolean;
+        serverClosed: boolean;
+      };
+      const exchanges = new Map<string, TrackedExchange>();
+      let nextExchangeId = 1;
+      let activeTranscriptOps = 0;
+      const waiters = new Set<() => void>();
+      const notifyQuiescence = () => {
+        for (const wake of [...waiters]) wake();
+      };
+      const hasInFlightIo = () => {
+        if (activeTranscriptOps > 0) return true;
+        for (const ex of exchanges.values()) {
+          if (!ex.serverArrived && !ex.clientAborted) return true;
+          if (ex.serverSentHeaders && !ex.clientHeadersSettled && !ex.clientAborted) return true;
+          if (ex.serverSentEnd && !ex.clientBodySettled && !ex.clientAborted) return true;
+          if (ex.clientAborted && ex.serverStreamSeen && !ex.serverClosed) return true;
+        }
+        return false;
+      };
+      const waitIdleOnce = () =>
+        new Promise<void>((resolve) => {
+          if (!hasInFlightIo()) {
+            resolve();
+            return;
+          }
+          const check = () => {
+            if (!hasInFlightIo()) {
+              waiters.delete(check);
+              resolve();
+            }
+          };
+          waiters.add(check);
+        });
+      const quiesce = async () => {
+        for (;;) {
+          await waitIdleOnce();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (!hasInFlightIo()) return;
+        }
+      };
+      let nowMs = 0;
+      const epochBase = Date.UTC(2026, 11, 9, 0, 0, 0);
+      let nextTimerId = 1;
+      type TimerEntry = { id: number; dueAt: number; fire: () => void };
+      const timers = new Map<number, TimerEntry>();
+      const clock: WorkerClock & { advance(ms: number): Promise<void> } = {
+        now: () => nowMs,
+        epochMs: () => epochBase + nowMs,
+        sleep: (ms, signal) =>
+          new Promise<void>((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+              return;
+            }
+            const id = nextTimerId++;
+            const onAbort = () => {
+              timers.delete(id);
+              reject(
+                signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+              );
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            timers.set(id, {
+              id,
+              dueAt: nowMs + Math.max(0, ms),
+              fire: () => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+              },
+            });
+          }),
+        advance: async (ms: number) => {
+          const target = nowMs + ms;
+          for (;;) {
+            await quiesce();
+            let earliest: TimerEntry | undefined;
+            for (const entry of timers.values()) {
+              if (
+                entry.dueAt <= target &&
+                (!earliest ||
+                  entry.dueAt < earliest.dueAt ||
+                  (entry.dueAt === earliest.dueAt && entry.id < earliest.id))
+              ) {
+                earliest = entry;
+              }
+            }
+            if (!earliest) {
+              nowMs = target;
+              await quiesce();
+              return;
+            }
+            nowMs = earliest.dueAt;
+            if (timers.delete(earliest.id)) earliest.fire();
+          }
+        },
+      };
+      const wrapTranscriptOp = <
+        K extends 'writeAndAppendEvent' | 'writeTerminalOutcome' | 'writeAssistantMessage',
+      >(
+        method: K
+      ) => {
+        const original = WorkerTranscriptWriter.prototype[method];
+        return vi.spyOn(WorkerTranscriptWriter.prototype, method).mockImplementation(function (
+          this: WorkerTranscriptWriter,
+          ...args: never[]
+        ) {
+          activeTranscriptOps += 1;
+          return (original as (...a: never[]) => Promise<unknown>).apply(this, args).finally(() => {
+            activeTranscriptOps -= 1;
+            notifyQuiescence();
+          }) as never;
+        });
+      };
+      const transcriptSpies = [
+        wrapTranscriptOp('writeAndAppendEvent'),
+        wrapTranscriptOp('writeTerminalOutcome'),
+        wrapTranscriptOp('writeAssistantMessage'),
+      ];
       const listener = createListener();
       const wire = new SandboxIntegrationClient(listener, createHttpServer());
       const bridge = createBridgeServer();
       const integration = fakeIntegration();
-      const f = harnessFixture({ integration });
+      const f = harnessFixture({ clock, integration });
       const live = observation();
       const agentSessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
       const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
@@ -4929,39 +5055,77 @@ describe('Worker Harness resident AgentSessions', () => {
       let newest = -1;
       let adopted = false;
       const proofs: number[] = [];
-      const openedAt = performance.now();
+      const openedAt = clock.now();
       const held = new Map<ServerHttp2Stream, () => void>();
       const resetAges: number[] = [];
       let stopping = false;
       const reconnect = fault === 'exact-next-reconnect';
       const badAck = fault === 'negative-envelope' || fault === 'malformed-json';
+      const respondStream = (
+        stream: ServerHttp2Stream,
+        ex: TrackedExchange | undefined,
+        headers: OutgoingHttpHeaders
+      ) => {
+        if (ex) ex.serverSentHeaders = true;
+        stream.respond(headers);
+        notifyQuiescence();
+      };
+      const endStream = (
+        stream: ServerHttp2Stream,
+        ex: TrackedExchange | undefined,
+        body?: string
+      ) => {
+        if (ex) ex.serverSentEnd = true;
+        if (body === undefined) stream.end();
+        else stream.end(body);
+        notifyQuiescence();
+      };
       const finishAfter = (stream: ServerHttp2Stream, ms: number, finish: () => void) => {
-        const startedAt = performance.now();
+        const startedAt = clock.now();
         if (stopping || ms === 0) {
           if (!stream.closed && !stream.destroyed) finish();
           return;
         }
+        const cancelTimer = new AbortController();
         const deliver = () => {
           held.delete(stream);
-          clearTimeout(timer);
+          cancelTimer.abort();
           if (!stream.closed && !stream.destroyed) finish();
         };
-        const timer = setTimeout(deliver, ms);
+        void clock.sleep(ms, cancelTimer.signal).then(deliver, () => undefined);
         held.set(stream, deliver);
         stream.once('close', () => {
           if (!held.delete(stream)) return;
-          clearTimeout(timer);
-          resetAges.push(performance.now() - startedAt);
+          cancelTimer.abort();
+          resetAges.push(clock.now() - startedAt);
         });
       };
-      const send = (stream: ServerHttp2Stream, status: number, body: object) => {
-        stream.respond({ ':status': status });
-        stream.end(JSON.stringify(body));
+      const send = (
+        stream: ServerHttp2Stream,
+        ex: TrackedExchange | undefined,
+        status: number,
+        body: object
+      ) => {
+        respondStream(stream, ex, { ':status': status });
+        endStream(stream, ex, JSON.stringify(body));
       };
       let socket: ReturnType<typeof connect> | undefined;
 
       bridge.on('stream', (stream, headers) => {
         stream.on('error', () => undefined);
+        const exId =
+          typeof headers['x-test-exchange-id'] === 'string'
+            ? headers['x-test-exchange-id']
+            : undefined;
+        const ex = exId ? exchanges.get(exId) : undefined;
+        if (ex) {
+          ex.serverStreamSeen = true;
+          stream.once('close', () => {
+            ex.serverClosed = true;
+            ex.serverArrived = true;
+            notifyQuiescence();
+          });
+        }
         if (headers[':path'] === '/worker-control/heartbeat') {
           heartbeatStreams.add(stream);
           stream.once('close', () => heartbeatStreams.delete(stream));
@@ -4973,155 +5137,161 @@ describe('Worker Harness resident AgentSessions', () => {
         const chunks: Buffer[] = [];
         stream.on('data', (chunk: Buffer) => chunks.push(chunk));
         stream.once('end', () => {
-          if (headers[':path'] === '/inference/v1/responses') {
-            stream.respond({ ':status': 200, 'content-type': 'text/event-stream' });
-            stream.write('data: {"delta":"partial"}\n\n');
-            inferences.push(stream);
-            return;
-          }
-          if (headers[':path'] === '/capabilities/mcp/tool') {
-            tools.push(JSON.parse(Buffer.concat(chunks).toString()).step);
-          }
-          const ack = { accepted: true, diagnostics: [], schemaVersion: 2 };
-          if (headers[':path'] !== '/worker-control/heartbeat') {
-            stream.respond({ ':status': 200 });
-            stream.end(JSON.stringify(ack));
-            return;
-          }
-          const { sequence, reconnectKey } = WorkerControlHeartbeatRequestSchema.parse(
-            JSON.parse(Buffer.concat(chunks).toString())
-          );
-          const initialTwo = sequence === 2 && !incoming.includes(2);
-          incoming.push(sequence);
-          if (sweep && sequence > 1) {
-            const sentAt = performance.now();
-            const elapsed = sentAt - launchAt;
-            sweepSends.push(elapsed);
-            // Keep the reviewer’s lost requests open until their own I/O deadline.
-            if (elapsed < sweep.recovery) {
-              stream.once('close', () => lostAges.push(performance.now() - sentAt));
+          try {
+            if (headers[':path'] === '/inference/v1/responses') {
+              stream.respond({ ':status': 200, 'content-type': 'text/event-stream' });
+              stream.write('data: {"delta":"partial"}\n\n');
+              inferences.push(stream);
               return;
             }
-          }
-          if (reconnect && performance.now() >= 6_250 && !adopted) {
-            if (!reconnectKey) {
-              send(stream, 503, { code: 'worker_control_reconnect_required' });
+            if (headers[':path'] === '/capabilities/mcp/tool') {
+              tools.push(JSON.parse(Buffer.concat(chunks).toString()).step);
+            }
+            const ack = { accepted: true, diagnostics: [], schemaVersion: 2 };
+            if (headers[':path'] !== '/worker-control/heartbeat') {
+              respondStream(stream, ex, { ':status': 200 });
+              endStream(stream, ex, JSON.stringify(ack));
               return;
             }
-            proofs.push(sequence);
-            if (sequence !== newest + 1) {
-              send(stream, 409, { code: 'worker_control_sequence_stale' });
-              return;
-            }
-            adopted = true;
-          }
-          if (reconnect && sequence >= 3 && !adopted) {
-            finishAfter(stream, 2_100, () =>
-              send(stream, 503, { code: 'worker_control_unavailable' })
+            const { sequence, reconnectKey } = WorkerControlHeartbeatRequestSchema.parse(
+              JSON.parse(Buffer.concat(chunks).toString())
             );
-            return;
-          }
-          const refuse = () => send(stream, 403, { code: 'worker_control_lease_not_live' });
-          if (fault === 'late-refusal' && sequence >= 2) {
-            finishAfter(stream, 3_500, refuse);
-            return;
-          }
-          if (fault === 'reordered-ack' && sequence >= 3) {
-            refuse();
-            return;
-          }
-          if (badAck && sequence >= 3) {
-            stream.respond({ ':status': 403 });
-            finishAfter(stream, 900, () => stream.end('{"code":"worker_control_lease_not_live"}'));
-            return;
-          }
-          if (
-            fault === 'lost-next' &&
-            sequence === 2 &&
-            incoming.filter((value) => value === 2).length <= 2
-          )
-            return;
-
-          const decide = () => {
-            if (performance.now() >= deadline) {
-              expired.push(sequence);
-              refuse();
-              return;
+            const initialTwo = sequence === 2 && !incoming.includes(2);
+            incoming.push(sequence);
+            if (sweep && sequence > 1) {
+              const sentAt = clock.now();
+              const elapsed = sentAt - launchAt;
+              sweepSends.push(elapsed);
+              // Keep the reviewer’s lost requests open until their own I/O deadline.
+              if (elapsed < sweep.recovery) {
+                stream.once('close', () => lostAges.push(clock.now() - sentAt));
+                return;
+              }
             }
-            const replay = accepted.some((point) => point.sequence === sequence);
-            if (sequence < newest && !replay) {
-              send(stream, 409, { code: 'worker_control_sequence_stale' });
-              return;
+            if (reconnect && clock.now() >= 6_250 && !adopted) {
+              if (!reconnectKey) {
+                send(stream, ex, 503, { code: 'worker_control_reconnect_required' });
+                return;
+              }
+              proofs.push(sequence);
+              if (sequence !== newest + 1) {
+                send(stream, ex, 409, { code: 'worker_control_sequence_stale' });
+                return;
+              }
+              adopted = true;
             }
-            if (!replay) {
-              newest = sequence;
-              // The sweep models immediate launch acceptance at the shim send. The sampled
-              // clock can advance while the socket delivers that request to this listener.
-              const at =
-                sequence === 1 ? (sweepLaunchSendAt ?? performance.now()) : performance.now();
-              if (sequence === 1) launchAt = at;
-              deadline = at + 30_000;
-              accepted.push({ sequence, at });
-            }
-            const envelope = { ...ack, nextExpectedSequence: newest + 1 };
-            if (reconnect && sequence === 2) {
-              finishAfter(stream, 3_500, () => send(stream, 200, envelope));
-              return;
-            }
-            stream.respond({ ':status': 200 });
-            const body = JSON.stringify(envelope);
-            if (badAck && sequence === 2) {
-              finishAfter(stream, 1_300, () =>
-                stream.end(
-                  fault === 'malformed-json'
-                    ? '---'
-                    : JSON.stringify({
-                        ...envelope,
-                        accepted: false,
-                        nextExpectedSequence: sequence,
-                      })
-                )
+            if (reconnect && sequence >= 3 && !adopted) {
+              finishAfter(stream, 2_100, () =>
+                send(stream, ex, 503, { code: 'worker_control_unavailable' })
               );
               return;
             }
-            if (fault === 'finite-bodies' && sequence >= 2) {
-              finishAfter(stream, initialTwo ? 12_000 : 3_500, () => stream.end(body));
+            const refuse = () => send(stream, ex, 403, { code: 'worker_control_lease_not_live' });
+            if (fault === 'late-refusal' && sequence >= 2) {
+              finishAfter(stream, 3_500, refuse);
               return;
             }
-            if (sequence === 1) {
-              if (sweep) {
-                const remaining = Math.max(0, launchAt + sweep.ackDelay - performance.now());
-                finishAfter(stream, remaining, () => stream.end(body));
+            if (fault === 'reordered-ack' && sequence >= 3) {
+              refuse();
+              return;
+            }
+            if (badAck && sequence >= 3) {
+              respondStream(stream, ex, { ':status': 403 });
+              finishAfter(stream, 900, () =>
+                endStream(stream, ex, '{"code":"worker_control_lease_not_live"}')
+              );
+              return;
+            }
+            if (
+              fault === 'lost-next' &&
+              sequence === 2 &&
+              incoming.filter((value) => value === 2).length <= 2
+            )
+              return;
+
+            const decide = () => {
+              if (clock.now() >= deadline) {
+                expired.push(sequence);
+                refuse();
                 return;
               }
-              if (fault === 'bounded-response' || fault === 'reordered-ack') {
-                const after = fault === 'reordered-ack' ? 1_500 : replay ? 9_600 : 10_100;
-                finishAfter(stream, after, () => stream.end(body));
+              const replay = accepted.some((point) => point.sequence === sequence);
+              if (sequence < newest && !replay) {
+                send(stream, ex, 409, { code: 'worker_control_sequence_stale' });
                 return;
               }
-              if (fault === 'late-replay' || fault === 'lost-next') {
-                if (!replay) {
-                  stream.write(body.slice(0, 12));
+              if (!replay) {
+                newest = sequence;
+                const at = sequence === 1 ? (sweepLaunchSendAt ?? clock.now()) : clock.now();
+                if (sequence === 1) launchAt = at;
+                deadline = at + 30_000;
+                accepted.push({ sequence, at });
+              }
+              const envelope = { ...ack, nextExpectedSequence: newest + 1 };
+              if (reconnect && sequence === 2) {
+                finishAfter(stream, 3_500, () => send(stream, ex, 200, envelope));
+                return;
+              }
+              respondStream(stream, ex, { ':status': 200 });
+              const body = JSON.stringify(envelope);
+              if (badAck && sequence === 2) {
+                finishAfter(stream, 1_300, () =>
+                  endStream(
+                    stream,
+                    ex,
+                    fault === 'malformed-json'
+                      ? '---'
+                      : JSON.stringify({
+                          ...envelope,
+                          accepted: false,
+                          nextExpectedSequence: sequence,
+                        })
+                  )
+                );
+                return;
+              }
+              if (fault === 'finite-bodies' && sequence >= 2) {
+                finishAfter(stream, initialTwo ? 12_000 : 3_500, () => endStream(stream, ex, body));
+                return;
+              }
+              if (sequence === 1) {
+                if (sweep) {
+                  const remaining = Math.max(0, launchAt + sweep.ackDelay - clock.now());
+                  finishAfter(stream, remaining, () => endStream(stream, ex, body));
                   return;
                 }
-                // Every replay keeps the original lease deadline.
-                const after =
-                  fault === 'late-replay' ? Math.max(0, deadline - performance.now() - 500) : 4_000;
-                finishAfter(stream, after, () => stream.end(body));
-                return;
+                if (fault === 'bounded-response' || fault === 'reordered-ack') {
+                  const after = fault === 'reordered-ack' ? 1_500 : replay ? 9_600 : 10_100;
+                  finishAfter(stream, after, () => endStream(stream, ex, body));
+                  return;
+                }
+                if (fault === 'late-replay' || fault === 'lost-next') {
+                  if (!replay) {
+                    stream.write(body.slice(0, 12));
+                    return;
+                  }
+                  // Every replay keeps the original lease deadline.
+                  const after =
+                    fault === 'late-replay' ? Math.max(0, deadline - clock.now() - 500) : 4_000;
+                  finishAfter(stream, after, () => endStream(stream, ex, body));
+                  return;
+                }
               }
+              endStream(stream, ex, body);
+            };
+            const forwardDelay =
+              fault === 'forwarding-restored' && sequence >= 2 && clock.now() - openedAt < 35_000
+                ? initialTwo
+                  ? 12_000
+                  : 3_500
+                : 0;
+            finishAfter(stream, forwardDelay, decide);
+          } finally {
+            if (ex) {
+              ex.serverArrived = true;
+              notifyQuiescence();
             }
-            stream.end(body);
-          };
-          const forwardDelay =
-            fault === 'forwarding-restored' &&
-            sequence >= 2 &&
-            performance.now() - openedAt < 35_000
-              ? initialTwo
-                ? 12_000
-                : 3_500
-              : 0;
-          finishAfter(stream, forwardDelay, decide);
+          }
         });
       });
       listener.on('connection', (peer) => wire.accept(peer));
@@ -5132,17 +5302,59 @@ describe('Worker Harness resident AgentSessions', () => {
           path.endsWith('/heartbeat') &&
           JSON.parse(init.body).sequence === 1
         ) {
-          sweepLaunchSendAt = performance.now();
+          sweepLaunchSendAt = clock.now();
         }
-        const result = await wire.workerControlFetch(path, init);
+        const id = String(nextExchangeId++);
+        const ex: TrackedExchange = {
+          clientAborted: Boolean(init.signal?.aborted),
+          clientHeadersSettled: false,
+          clientBodySettled: false,
+          serverStreamSeen: false,
+          serverArrived: false,
+          serverSentHeaders: false,
+          serverSentEnd: false,
+          serverClosed: false,
+        };
+        exchanges.set(id, ex);
+        init.signal?.addEventListener(
+          'abort',
+          () => {
+            ex.clientAborted = true;
+            notifyQuiescence();
+          },
+          { once: true }
+        );
+        let result: Awaited<ReturnType<WorkerControlFetch>>;
+        try {
+          result = await wire.workerControlFetch(path, {
+            ...init,
+            headers: { ...init.headers, 'x-test-exchange-id': id },
+          });
+        } catch (error) {
+          ex.clientHeadersSettled = true;
+          ex.clientBodySettled = true;
+          notifyQuiescence();
+          throw error;
+        }
+        ex.clientHeadersSettled = true;
         if (path.endsWith('/events/append') && init.body.includes('turn.started')) live.resolve();
-        if (!path.endsWith('/heartbeat') || result.status !== 200) return result;
+        if (!path.endsWith('/heartbeat')) {
+          ex.clientBodySettled = true;
+          notifyQuiescence();
+          return result;
+        }
+        notifyQuiescence();
         return {
           ...result,
           text: async () => {
-            const body = await result.text();
-            readAcks.push(JSON.parse(init.body).sequence);
-            return body;
+            try {
+              const body = await result.text();
+              if (result.status === 200) readAcks.push(JSON.parse(init.body).sequence);
+              return body;
+            } finally {
+              ex.clientBodySettled = true;
+              notifyQuiescence();
+            }
           },
         };
       });
@@ -5167,8 +5379,7 @@ describe('Worker Harness resident AgentSessions', () => {
         })();
       };
       const advance = async (ms: number) => {
-        if (!clock) return delay(ms);
-        for (let elapsed = 0; elapsed < ms; elapsed += 50) await clock.advance(50);
+        await clock.advance(ms);
       };
       f.fake.script.push({ kind: 'hold' });
       try {
@@ -5238,7 +5449,6 @@ describe('Worker Harness resident AgentSessions', () => {
           expect(tools).toEqual([1, 2, 3]);
           expect(peakHeartbeatStreams).toBeLessThanOrEqual(2);
           expect(lostAges.length).toBeGreaterThan(0);
-          // Socket arrival may occur one 50 ms clock step after the shim starts its timer.
           expect(lostAges.every((age) => age >= 9_950)).toBe(true);
           expect(survived).toBe(true);
         } else if (terminalFailure) {
@@ -5263,7 +5473,7 @@ describe('Worker Harness resident AgentSessions', () => {
           if (fault === 'bounded-response')
             console.info(`Bounded response renewal gap: ${Math.round(gap)} ms`);
           if (fault === 'forwarding-restored' || fault === 'finite-bodies') {
-            expect(deadline).toBeGreaterThan(performance.now());
+            expect(deadline).toBeGreaterThan(clock.now());
             expect(readAcks.at(-1)).toBeGreaterThan(2);
             expect(resetAges).toHaveLength(1);
             expect(resetAges[0]).toBeGreaterThan(9_500);
@@ -5281,23 +5491,29 @@ describe('Worker Harness resident AgentSessions', () => {
         expect(tools).toEqual([1, 2, 3]);
         expect(peakHeartbeatStreams).toBeLessThanOrEqual(2);
       } finally {
-        // Settle the remaining fixture exchanges so the ordinary terminal join can finish.
         stopping = true;
         for (const release of [...held.values()]) release();
-        if (clock) await clock.advance(50);
-        clock?.restore();
+        for (const activeStream of [...heartbeatStreams]) {
+          if (!activeStream.closed && !activeStream.destroyed) {
+            activeStream.close(http2Constants.NGHTTP2_CANCEL);
+          }
+        }
+        for (const inferenceStream of inferences) {
+          if (!inferenceStream.closed && !inferenceStream.destroyed) inferenceStream.end();
+        }
         try {
           f.fake.residents[0]?.finish();
         } catch {
           /* The failed Turn may already have stopped. */
         }
         await f.settle(agentSessionId);
+        for (const spy of transcriptSpies) spy.mockRestore();
         await wire.close();
         socket?.destroy();
         bridge.close();
       }
     },
-    390_000
+    30_000
   );
 
   it('keeps lease heartbeats independent of an unanswered event through timeout and retry during quiet native work', async () => {

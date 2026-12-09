@@ -1,6 +1,41 @@
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 
+/** Monotonic and diagnostic clock surface for worker-control schedules and deadlines. */
+export interface WorkerClock {
+  /** Current monotonic time in milliseconds. */
+  now(): number;
+  /** Current Unix epoch time in milliseconds. */
+  epochMs(): number;
+  /** Waits for the requested duration unless cancelled by signal. */
+  sleep(ms: number, signal?: AbortSignal): Promise<void>;
+}
+
+/** Production clock backed by the process monotonic timer, epoch clock, and abortable timers. */
+export const SYSTEM_WORKER_CLOCK: WorkerClock = {
+  now: () => performance.now(),
+  epochMs: () => Date.now(),
+  sleep: (ms, signal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      const timer = setTimeout(
+        () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        Math.max(0, ms)
+      );
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }),
+};
+
 /** Shared lifecycle defaults; adapter-specific limits stay in their owners until adoption. */
 export const LIFECYCLE_DEFAULTS = {
   harnessPollMinimumMs: 250,
@@ -43,18 +78,24 @@ function nativeStartupConcurrency(): number {
 
 /** One local monotonic budget, independent of Core lease authority and native progress. */
 export class LifecycleDeadline {
+  private readonly clock: WorkerClock;
   private readonly endsAt: number;
   private readonly cleanupTailMs: number;
 
   /** Starts one operation budget, reserving its final portion for cleanup and escalation. */
-  public constructor(budgetMs: number, cleanupTailMs = 0) {
-    this.endsAt = performance.now() + budgetMs;
+  public constructor(
+    budgetMs: number,
+    cleanupTailMs = 0,
+    clock: WorkerClock = SYSTEM_WORKER_CLOCK
+  ) {
+    this.clock = clock;
+    this.endsAt = clock.now() + budgetMs;
     this.cleanupTailMs = Math.min(budgetMs, cleanupTailMs);
   }
 
   /** Remaining total time, optionally capped by a local exchange ceiling; never a new budget. */
   public remainingMs(maximumMs = Number.POSITIVE_INFINITY): number {
-    return Math.max(0, Math.min(maximumMs, this.endsAt - performance.now()));
+    return Math.max(0, Math.min(maximumMs, this.endsAt - this.clock.now()));
   }
 
   /** Remaining ordinary-work time; the reserved tail is available only through remainingMs. */

@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   type WorkerCanonicalEventRecord,
   WorkerCanonicalEventRecordEmissionSchema,
@@ -9,7 +8,12 @@ import {
   WorkerControlResponseEnvelopeReaderSchema,
   type WorkerLineage,
 } from '@openkit/worker-protocol';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './lifecycle-deadline.js';
+import {
+  LIFECYCLE_DEFAULTS,
+  LifecycleDeadline,
+  SYSTEM_WORKER_CLOCK,
+  type WorkerClock,
+} from './lifecycle-deadline.js';
 import { containTurnLifecycleRecorder, type TurnLifecycleRecorder } from './turn-timeline.js';
 
 const WORKER_CONTROL_OUTAGE_BUDGET_MS = 300_000;
@@ -70,6 +74,8 @@ export interface WorkerControlClientOptions {
   lineage: WorkerLineage;
   /** Optional fetch implementation for tests or alternate runtimes. */
   fetch?: WorkerControlFetch;
+  /** Optional clock for deterministic control-plane tests. */
+  clock?: WorkerClock | undefined;
 }
 
 /**
@@ -173,6 +179,7 @@ export class WorkerControlClient {
   private reconnecting: Promise<unknown> | null = null;
   private readonly token: string;
   private readonly baseUrl: string;
+  private readonly clock: WorkerClock;
   private readonly recordLifecycleFact: TurnLifecycleRecorder | undefined;
 
   /**
@@ -181,6 +188,7 @@ export class WorkerControlClient {
    * @param options Upstream URL, sandbox token, lineage, and optional fetch implementation.
    */
   public constructor(options: WorkerControlClientOptions) {
+    this.clock = options.clock ?? SYSTEM_WORKER_CLOCK;
     this.fetch = options.fetch ?? defaultFetch();
     this.recordLifecycleFact = containTurnLifecycleRecorder(options.recordLifecycleFact);
     this.lineage = options.lineage;
@@ -230,7 +238,7 @@ export class WorkerControlClient {
     if (this.nextHeartbeatSequence === 1 && attempts.size > 0) return false;
     if (
       attempts.size === 2 ||
-      this.shouldReserveHeartbeatSlot(this.heartbeatReserveAt - performance.now()) ||
+      this.shouldReserveHeartbeatSlot(this.heartbeatReserveAt - this.clock.now()) ||
       this.heartbeatSpacingDelay() > 0
     ) {
       this.waitingForHeartbeatSlot = true;
@@ -251,7 +259,7 @@ export class WorkerControlClient {
     const sequence = this.nextHeartbeatSequence;
     if (sequence >= 2) this.nextHeartbeatSequence += 1;
     const status: { code?: number } = {};
-    this.lastPeriodicHeartbeatAt = performance.now();
+    this.lastPeriodicHeartbeatAt = this.clock.now();
     onSend();
     const request = this.postHeartbeat(
       { ...PERIODIC_HEARTBEAT, sequence },
@@ -266,7 +274,7 @@ export class WorkerControlClient {
     attempts.set(sequence, {
       request,
       status,
-      deadlineAt: performance.now() + LIFECYCLE_DEFAULTS.workerControlRequestMs,
+      deadlineAt: this.clock.now() + LIFECYCLE_DEFAULTS.workerControlRequestMs,
     });
 
     try {
@@ -296,7 +304,7 @@ export class WorkerControlClient {
       1,
       Math.floor(remaining / (LIFECYCLE_DEFAULTS.workerControlRequestMs / 2))
     );
-    return this.lastPeriodicHeartbeatAt + remaining / sends - performance.now();
+    return this.lastPeriodicHeartbeatAt + remaining / sends - this.clock.now();
   }
 
   /** Protects the deadline send without pushing its ordinary cadence past the reserve. */
@@ -318,7 +326,7 @@ export class WorkerControlClient {
   ): Promise<boolean> {
     const attempts = this.heartbeatAttempts;
     while (!stopScheduling.aborted && !signal.aborted && !this.reconnecting) {
-      const untilReserve = this.heartbeatReserveAt - performance.now();
+      const untilReserve = this.heartbeatReserveAt - this.clock.now();
       const reserveSlot = this.shouldReserveHeartbeatSlot(untilReserve);
       const untilSpacing = this.heartbeatSpacingDelay();
       if (attempts.size < 2 && !reserveSlot && untilSpacing <= 0) return true;
@@ -336,9 +344,15 @@ export class WorkerControlClient {
 
       const wake = new AbortController();
       this.heartbeatReservationWake = wake;
-      const timer = delay(Math.ceil(reserveSlot ? untilReserve : untilSpacing), true, {
-        signal: AbortSignal.any([wake.signal, signal, stopScheduling]),
-      }).catch(() => true);
+      const timer = this.clock
+        .sleep(
+          Math.ceil(reserveSlot ? untilReserve : untilSpacing),
+          AbortSignal.any([wake.signal, signal, stopScheduling])
+        )
+        .then(
+          () => true,
+          () => true
+        );
       try {
         if (!(await Promise.race([timer, ...completions]))) return false;
       } finally {
@@ -452,7 +466,7 @@ export class WorkerControlClient {
     sequence = this.nextHeartbeatSequence
   ): Promise<unknown> {
     const heartbeat = Object.freeze({ ...input, sequence });
-    const firstSentAt = performance.now();
+    const firstSentAt = this.clock.now();
     let presentReconnectKey = reconnectFirst;
     let retrying = false;
 
@@ -521,12 +535,12 @@ export class WorkerControlClient {
     signal?.throwIfAborted();
     // Every reconnect proof starts here, after the wait that queued it. A stop during that wait sends nothing.
     if (reconnect && !this.postLaunchRecoveryEnabled) throw new RecoveryStoppedError();
-    const startedAt = performance.now();
+    const startedAt = this.clock.now();
     const { sequence } = heartbeat;
     if (sequence === 1) this.firstLaunchHeartbeatAt ??= startedAt;
     const anchor = (sequence === 1 ? this.firstLaunchHeartbeatAt : firstSentAt) ?? startedAt;
     const label = reconnect ? 'reconnect' : 'heartbeat';
-    this.lastHeartbeatSent = { sequence, at: Date.now() };
+    this.lastHeartbeatSent = { sequence, at: this.clock.epochMs() };
     this.recordLifecycleFact?.({ label, reason: 'attempt' });
     try {
       const result = await this.postJson(
@@ -556,7 +570,7 @@ export class WorkerControlClient {
               // Core's liveness window starts at acceptance, not at the first send. Headers
               // bound acceptance from above; the first send still bounds expiry from below.
               // If that interval is empty, retain the conservative send-based reserve.
-              const reserveAt = performance.now() + HEARTBEAT_RESERVE_MS;
+              const reserveAt = this.clock.now() + HEARTBEAT_RESERVE_MS;
               this.heartbeatReserveAt =
                 reserveAt < anchor + HEARTBEAT_DEADLINE_MS
                   ? reserveAt
@@ -570,19 +584,19 @@ export class WorkerControlClient {
       );
       requireAcceptedControlResponse(result);
       if (sequence >= (this.lastHeartbeatAck?.sequence ?? -1))
-        this.lastHeartbeatAck = { sequence, at: Date.now() };
+        this.lastHeartbeatAck = { sequence, at: this.clock.epochMs() };
       this.heartbeatOutage = false;
       this.recordLifecycleFact?.({
         label,
         reason: 'accepted',
-        durationMs: performance.now() - startedAt,
+        durationMs: this.clock.now() - startedAt,
       });
       return result;
     } catch (error) {
       this.recordLifecycleFact?.({
         label,
         reason: 'rejected',
-        durationMs: performance.now() - startedAt,
+        durationMs: this.clock.now() - startedAt,
       });
       throw error;
     }
@@ -670,7 +684,7 @@ export class WorkerControlClient {
     if (!this.postLaunchRecoveryEnabled || !isRetryableFailure(error)) {
       throw error;
     }
-    this.outageDeadline ??= new LifecycleDeadline(WORKER_CONTROL_OUTAGE_BUDGET_MS);
+    this.outageDeadline ??= new LifecycleDeadline(WORKER_CONTROL_OUTAGE_BUDGET_MS, 0, this.clock);
     if (this.outageDeadline.remainingMs() <= 0) {
       throw error;
     }
@@ -678,11 +692,10 @@ export class WorkerControlClient {
 
   /** Waits inside the original outage budget and rechecks whether recovery is still enabled. */
   private async waitForRetry(error: unknown, signal?: AbortSignal): Promise<void> {
-    await delay(
+    await this.clock.sleep(
       this.outageDeadline?.remainingMs(LIFECYCLE_DEFAULTS.workerControlRetryMs) ??
         LIFECYCLE_DEFAULTS.workerControlRetryMs,
-      undefined,
-      signal ? { signal } : undefined
+      signal
     );
     if (!this.postLaunchRecoveryEnabled) throw error;
     if (this.outageDeadline && this.outageDeadline.remainingMs() <= 0) {
@@ -732,20 +745,25 @@ export class WorkerControlClient {
       signal?.addEventListener('abort', abort, { once: true });
     });
     let finalStatus: number | undefined;
-    let timeout: ReturnType<typeof setTimeout> | null = null;
+    const timeoutAbort = new AbortController();
     const timeoutFailure = new Promise<never>((_resolve, reject) => {
-      timeout = setTimeout(() => {
-        const refused =
-          finalStatus !== undefined && finalStatus >= 400 && !isRetryableHttpStatus(finalStatus);
-        const error = new WorkerControlError(
-          refused ? `worker_control_http_${finalStatus}` : 'worker_control_request_timeout',
-          refused ? finalStatus! : 408,
-          'Worker control request timed out.'
-        );
-        requestController.abort(error);
-        reject(error);
-      }, remaining);
+      void this.clock.sleep(remaining, timeoutAbort.signal).then(
+        () => {
+          if (timeoutAbort.signal.aborted) return;
+          const refused =
+            finalStatus !== undefined && finalStatus >= 400 && !isRetryableHttpStatus(finalStatus);
+          const error = new WorkerControlError(
+            refused ? `worker_control_http_${finalStatus}` : 'worker_control_request_timeout',
+            refused ? finalStatus! : 408,
+            'Worker control request timed out.'
+          );
+          requestController.abort(error);
+          reject(error);
+        },
+        () => undefined
+      );
     });
+    timeoutFailure.catch(() => undefined);
 
     try {
       /** Performs the complete fetch and response-body read under one deadline. */
@@ -806,9 +824,7 @@ export class WorkerControlClient {
 
       return parsed as T;
     } finally {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
+      timeoutAbort.abort();
       if (abortParent) {
         signal?.removeEventListener('abort', abortParent);
       }

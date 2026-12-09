@@ -49,7 +49,7 @@ import {
   SANDBOX_NATIVE_INFERENCE_BASE_URL,
   type SandboxIntegrationClient,
 } from './integration-client.js';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './lifecycle-deadline.js';
+import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
 import { readWorkerReleaseIdentity, type WorkerBuildIdentity } from './release-identity.js';
 import {
   describeWorkerStartupFailure,
@@ -233,6 +233,8 @@ export interface WorkerHarnessOptions {
   readonly rootDirectory?: string | undefined;
   /** Sandbox root containing owner-materialized AEP and Context references. */
   readonly sandboxRoot?: string | undefined;
+  /** Optional control-plane clock for deterministic scheduling tests. */
+  readonly clock?: WorkerClock | undefined;
 }
 
 /** Owns the resident lifecycle and native effects for one adapter's bindings. */
@@ -251,11 +253,13 @@ class ResidentRuntime {
   private maxActiveTurns = HARNESS_DEFAULT_MAX_ACTIVE_TURNS;
   private readonly rootDirectory: string;
   private readonly sandboxRoot: string;
+  private readonly clock: WorkerClock | undefined;
   private readonly sessions = new Map<string, HarnessSession>();
 
   /** Starts with an empty AgentSession registry. */
   public constructor(options: WorkerHarnessOptions) {
     this.adapters = options.adapters ?? WORKER_ADAPTERS;
+    this.clock = options.clock;
     this.environment = options.environment ?? process.env;
     this.integration = options.integration;
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
@@ -620,6 +624,7 @@ class ResidentRuntime {
       }
       await mkdir(turnDirectory, { mode: 0o700, recursive: true });
       return runResidentTurn({
+        ...(this.clock ? { clock: this.clock } : {}),
         adapterId: this.adapterId as string,
         credentialValues: session.credentialValues,
         registerCredentialValues: (values) => {
