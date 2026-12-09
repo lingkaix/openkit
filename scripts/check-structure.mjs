@@ -2,8 +2,9 @@
 /**
  * Structural-fitness check (docs/toolchain.md "Structural fitness").
  *
- * Blocking (precise): D1 shared-decision sites outside their owner (canonical JSON, digest
- * framing, the Workspace access denial) and D2 value-import edges inside a value-import cycle.
+ * Blocking (precise): D1 shared-decision and multi-module sites outside their owner (canonical
+ * JSON, digest framing, the Workspace access denial, Sandbox delete effect, Sandbox closeout
+ * decider, and multi-module bridge units) and D2 value-import edges inside a value-import cycle.
  * New keys or grown values against scripts/structure-baseline.json fail; `--update` only drops
  * vanished keys and lowers values. Keys never contain line numbers.
  *
@@ -23,6 +24,8 @@ export const PRIMITIVE_OWNERS = {
   'canonical-json': ['packages/protocol/src/common/canonical-json.ts'],
   'digest-framing': ['packages/protocol/src/digest.ts'],
   'workspace-access-denial': ['apps/nanocore/src/operation-error.ts'],
+  'sandbox-delete-effect': ['apps/nanocore/src/runtime/nanohost-effect-identity.ts'],
+  'sandbox-closeout-decider': ['apps/nanocore/src/closeout/index.ts'],
 };
 
 export const BLOCKING = ['D1', 'D2'];
@@ -35,6 +38,13 @@ const CANONICAL_NAME =
   /^(?:canonical|stable)\w*(?:Json|Stringify|JsonText|JsonValue)$|^stableStringify$|^canonicalize\w*Json\w*$|^sort\w*Keys$/;
 /** The Workspace access denial code; its code, message and status live in WORKSPACE_ACCESS_DENIED. */
 const DENIAL_CODE = 'workspace_access_denied';
+const SANDBOX_DELETE_EFFECT = 'sandbox.delete';
+const CLOSEOUT_DECIDER_SCOPE = /^apps\/nanocore\/src\/(?:runtime|bootstrap|storage)\//;
+const CLOSEOUT_DECIDER_NAME =
+  /^(?:release|retire|close(?:out)?|cover|dispose|abandon)(?=[A-Z0-9_]|$)|(?:Release|Retire|Close|Cover|Dispose|Abandon)/;
+const MODULE_MAP_REL = 'docs/core/module-map.json';
+const MULTI_MODULE_HINT =
+  'do not add new units to a multi-module bridge file; extract to a single-owner module';
 const LIST_METHOD = /^list[A-Z]\w*$/;
 const ITERATORS = new Set(['find', 'some', 'filter', 'findIndex', 'every']);
 const SKIP_DIRS = new Set([
@@ -71,7 +81,8 @@ export function analyzeStructure(repoRoot, options = {}) {
   const owners = options.owners ?? PRIMITIVE_OWNERS;
   const files = collectFiles(repoRoot, scopeRoots);
   const findings = emptyFindings();
-  const ctx = { owners, findings, valueImports: [], parseErrors: [] };
+  const moduleMatchers = loadModuleMatchers(repoRoot);
+  const ctx = { owners, findings, valueImports: [], parseErrors: [], moduleMatchers };
 
   const parsed = [];
   for (const rel of files) {
@@ -226,6 +237,7 @@ function isProduction(name) {
 
 function inspectFile(source, rel, ctx) {
   const anons = new Map();
+  const isMultiModule = matchesMultipleModules(rel, ctx.moduleMatchers);
   const file = {
     canonicalNames: new Set(),
     hashFns: [],
@@ -233,37 +245,46 @@ function inspectFile(source, rel, ctx) {
     topLevel: [],
     classFrames: [],
   };
-  walk(source, '<module>');
+  walk(source, '<module>', 'module');
   for (const item of file.hashFns) applyDigest(item, file.canonicalNames, source, rel, ctx);
   if (file.topLevel.length >= 10) addModuleUnit(source, rel, file.topLevel, ctx);
   addModuleForwarders(source, rel, file, ctx);
+  addCloseoutDeciders(source, rel, ctx);
 
-  function walk(node, symbol) {
+  function walk(node, symbol, parentKind) {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
-      handleClass(node, symbol);
+      handleClass(node, symbol, parentKind);
       return;
     }
     if (isFn(node)) {
-      handleFunction(node, symbol);
+      handleFunction(node, symbol, parentKind);
       return;
     }
     recordLoose(node, symbol, source, rel, ctx);
-    ts.forEachChild(node, (child) => walk(child, symbol));
+    ts.forEachChild(node, (child) => walk(child, symbol, parentKind));
   }
 
-  function handleClass(node, symbol) {
+  function handleClass(node, symbol, parentKind) {
     const name = node.name
       ? joinSymbol(symbol, node.name.text)
       : joinSymbol(symbol, bindingName(node) ?? anon(symbol, anons));
+    if (isMultiModule && parentKind === 'module' && !hasDeclare(node)) {
+      bump(
+        ctx.findings.D1,
+        `${rel} :: ${name} :: multi-module-unit`,
+        site(rel, lineOf(source, node), 1, MULTI_MODULE_HINT)
+      );
+    }
     const frame = { name, node, methods: [] };
     file.classFrames.push(frame);
-    ts.forEachChild(node, (child) => walk(child, name));
+    const nextKind = parentKind === 'module' ? 'top-class' : 'nested';
+    ts.forEachChild(node, (child) => walk(child, name, nextKind));
     file.classFrames.pop();
     buildClassUnit(frame, rel, source, ctx);
     if (symbol === '<module>') file.topLevel.push({ node, symbol: name, kind: 'class' });
   }
 
-  function handleFunction(node, symbol) {
+  function handleFunction(node, symbol, parentKind) {
     if (!node.body) return;
     const name = fnSymbol(node, symbol, anons);
     const line = lineOf(source, node);
@@ -295,7 +316,27 @@ function inspectFile(source, rel, ctx) {
       frame.methods.push({ name: memberLabel(node), node, ...collectThis(node) });
     }
     if (symbol === '<module>') file.topLevel.push({ node, symbol: name, kind: 'function' });
-    ts.forEachChild(node, (child) => walk(child, name));
+    const topObjectSym = parentKind === 'module' ? topLevelObjectMemberSymbol(node) : null;
+    if (isMultiModule) {
+      if (parentKind === 'module') {
+        bump(
+          ctx.findings.D1,
+          `${rel} :: ${topObjectSym ?? name} :: multi-module-unit`,
+          site(rel, line, 1, MULTI_MODULE_HINT)
+        );
+      } else if (
+        parentKind === 'top-fn' ||
+        (parentKind === 'top-class' && (isClassMember(node) || isClassFunctionField(node)))
+      ) {
+        bump(
+          ctx.findings.D1,
+          `${rel} :: ${name} :: multi-module-unit`,
+          site(rel, line, 1, MULTI_MODULE_HINT)
+        );
+      }
+    }
+    const nextKind = parentKind === 'module' && !topObjectSym ? 'top-fn' : 'nested';
+    ts.forEachChild(node, (child) => walk(child, name, nextKind));
   }
 }
 
@@ -416,20 +457,451 @@ function isFnExported(fn) {
   return false;
 }
 
+function hasModifier(node, kind) {
+  return (node.modifiers ?? []).some((modifier) => modifier.kind === kind);
+}
+
 function hasExport(node) {
-  return (node.modifiers ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+  return hasModifier(node, ts.SyntaxKind.ExportKeyword);
+}
+
+function hasDeclare(node) {
+  return hasModifier(node, ts.SyntaxKind.DeclareKeyword);
 }
 
 function recordLoose(node, symbol, source, rel, ctx) {
   recordImport(node, source, rel, ctx);
-  if (owned(ctx.owners, 'workspace-access-denial', rel)) return;
-  if (literalText(node) === DENIAL_CODE && inThrowOrReturn(node) && !inEquality(node)) {
+  const text = literalText(node);
+  if (
+    text === DENIAL_CODE &&
+    !owned(ctx.owners, 'workspace-access-denial', rel) &&
+    inThrowOrReturn(node) &&
+    !inEquality(node)
+  ) {
     bump(
       ctx.findings.D1,
       `${rel} :: ${symbol} :: auth-code:${DENIAL_CODE}`,
       site(rel, lineOf(source, node), 1, hint('workspace-access-denial', ctx.owners))
     );
   }
+  if (
+    text === SANDBOX_DELETE_EFFECT &&
+    !owned(ctx.owners, 'sandbox-delete-effect', rel) &&
+    !isTypeOnlyPosition(node)
+  ) {
+    bump(
+      ctx.findings.D1,
+      `${rel} :: ${symbol} :: sandbox-delete-effect`,
+      site(rel, lineOf(source, node), 1, hint('sandbox-delete-effect', ctx.owners))
+    );
+  }
+}
+
+function isTypeOnlyPosition(node) {
+  for (let current = node.parent; current; current = current.parent) {
+    if (
+      ts.isTypeNode(current) ||
+      ts.isInterfaceDeclaration(current) ||
+      ts.isTypeAliasDeclaration(current) ||
+      ts.isTypeParameterDeclaration(current) ||
+      hasDeclare(current)
+    ) {
+      return true;
+    }
+    if (ts.isImportClause(current) && current.isTypeOnly) return true;
+    if (ts.isImportSpecifier(current) && current.isTypeOnly) return true;
+    if (ts.isImportDeclaration(current) && current.importClause?.isTypeOnly) return true;
+    if (ts.isExportDeclaration(current) && current.isTypeOnly) return true;
+    if (ts.isExportSpecifier(current) && current.isTypeOnly) return true;
+    if (isFn(current) && !current.body) return true;
+  }
+  return false;
+}
+
+function addCloseoutDeciders(source, rel, ctx) {
+  if (!CLOSEOUT_DECIDER_SCOPE.test(rel) || owned(ctx.owners, 'sandbox-closeout-decider', rel)) {
+    return;
+  }
+  const localDecls = collectLocalValueDecls(source);
+  const record = (sym, node) => {
+    setOnce(
+      ctx.findings.D1,
+      `${rel} :: ${sym} :: sandbox-closeout-decider`,
+      site(rel, lineOf(source, node), 1, hint('sandbox-closeout-decider', ctx.owners))
+    );
+  };
+  for (const stmt of source.statements) {
+    if (hasDeclare(stmt)) continue;
+    if (hasExport(stmt)) {
+      inspectExportedStatement(stmt, localDecls, record);
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && !stmt.moduleSpecifier) {
+      inspectLocalExportDeclaration(stmt, localDecls, record);
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      inspectExportAssignment(stmt, localDecls, record);
+    }
+  }
+}
+
+function collectLocalValueDecls(source) {
+  const localDecls = new Map();
+  for (const stmt of source.statements) {
+    if (hasDeclare(stmt)) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
+      localDecls.set(stmt.name.text, {
+        kind: 'function',
+        node: stmt,
+        name: stmt.name.text,
+        innerName: null,
+      });
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      localDecls.set(stmt.name.text, { kind: 'class', node: stmt, name: stmt.name.text });
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const name = decl.name.text;
+        const init = unwrap(decl.initializer);
+        const objInit = unwrapObjectLiteral(decl.initializer);
+        if (init && isPlainFn(init) && init.body) {
+          localDecls.set(name, {
+            kind: 'function',
+            node: init,
+            name,
+            innerName: init.name?.text ?? null,
+          });
+        } else if (init && ts.isClassExpression(init)) {
+          localDecls.set(name, { kind: 'class', node: init, name });
+        } else if (objInit) {
+          localDecls.set(name, { kind: 'object', node: objInit, name });
+        }
+      }
+    }
+  }
+  return localDecls;
+}
+
+function inspectExportedStatement(stmt, localDecls, record) {
+  if (ts.isFunctionDeclaration(stmt) && stmt.body) {
+    const fnName = stmt.name ? stmt.name.text : 'default';
+    if (CLOSEOUT_DECIDER_NAME.test(fnName)) record(fnName, stmt);
+    return;
+  }
+  if (ts.isClassDeclaration(stmt)) {
+    checkCloseoutClass(stmt, stmt.name ? stmt.name.text : 'default', record);
+    return;
+  }
+  if (!ts.isVariableStatement(stmt)) return;
+  for (const decl of stmt.declarationList.declarations) {
+    if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+    const varName = decl.name.text;
+    const init = unwrap(decl.initializer);
+    const objInit = unwrapObjectLiteral(decl.initializer);
+    if (init && isPlainFn(init) && init.body) {
+      if (
+        CLOSEOUT_DECIDER_NAME.test(varName) ||
+        (init.name && CLOSEOUT_DECIDER_NAME.test(init.name.text))
+      ) {
+        record(varName, decl);
+      }
+    } else if (init && ts.isClassExpression(init)) {
+      checkCloseoutClass(init, init.name?.text ?? varName, record);
+    } else if (objInit) {
+      checkCloseoutObject(objInit, varName, localDecls, record);
+    }
+  }
+}
+
+function inspectLocalExportDeclaration(stmt, localDecls, record) {
+  if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause)) return;
+  for (const el of stmt.exportClause.elements) {
+    if (el.isTypeOnly) continue;
+    const localName = el.propertyName ? el.propertyName.text : el.name.text;
+    const exportedName = el.name.text;
+    const local = localDecls.get(localName);
+    if (!local) continue;
+    if (local.kind === 'function') {
+      const sym = matchingCloseoutName([exportedName, localName, local.innerName]);
+      if (sym) record(sym, el);
+    } else if (local.kind === 'class') {
+      checkCloseoutClass(local.node, exportedName, record);
+    } else if (local.kind === 'object') {
+      checkCloseoutObject(local.node, exportedName, localDecls, record);
+    }
+  }
+}
+
+function inspectExportAssignment(stmt, localDecls, record) {
+  const expr = unwrap(stmt.expression);
+  const objExpr = unwrapObjectLiteral(stmt.expression);
+  if (expr && isPlainFn(expr) && expr.body) {
+    if (expr.name && CLOSEOUT_DECIDER_NAME.test(expr.name.text)) record(expr.name.text, stmt);
+  } else if (expr && ts.isClassExpression(expr)) {
+    checkCloseoutClass(expr, expr.name?.text ?? 'default', record);
+  } else if (objExpr) {
+    checkCloseoutObject(objExpr, 'default', localDecls, record);
+  } else if (expr && ts.isIdentifier(expr)) {
+    const local = localDecls.get(expr.text);
+    if (!local) return;
+    if (local.kind === 'function') {
+      const sym = matchingCloseoutName([local.name, local.innerName]);
+      if (sym) record(sym, stmt);
+    } else if (local.kind === 'class') {
+      checkCloseoutClass(local.node, local.name, record);
+    } else if (local.kind === 'object') {
+      checkCloseoutObject(local.node, local.name, localDecls, record);
+    }
+  }
+}
+
+function matchingCloseoutName(candidates) {
+  for (const candidate of candidates) {
+    if (candidate && CLOSEOUT_DECIDER_NAME.test(candidate)) return candidate;
+  }
+  return null;
+}
+
+function checkCloseoutClass(classNode, classSymbol, record) {
+  for (const member of classNode.members) {
+    if (member.name && ts.isPrivateIdentifier(member.name)) continue;
+    if (
+      hasModifier(member, ts.SyntaxKind.PrivateKeyword) ||
+      hasModifier(member, ts.SyntaxKind.ProtectedKeyword)
+    ) {
+      continue;
+    }
+    const isMethodLike =
+      (ts.isMethodDeclaration(member) || ts.isGetAccessor(member) || ts.isSetAccessor(member)) &&
+      Boolean(member.body);
+    const fnInit =
+      ts.isPropertyDeclaration(member) && member.initializer ? unwrap(member.initializer) : null;
+    const isFnProp = Boolean(fnInit && isPlainFn(fnInit) && fnInit.body);
+    if (!isMethodLike && !isFnProp) continue;
+    const mName = propText(member.name);
+    if (mName && CLOSEOUT_DECIDER_NAME.test(mName)) record(`${classSymbol}.${mName}`, member);
+  }
+}
+
+function checkCloseoutObject(objNode, objSymbol, localDecls, record) {
+  for (const prop of objNode.properties) {
+    if (
+      (ts.isMethodDeclaration(prop) || ts.isGetAccessor(prop) || ts.isSetAccessor(prop)) &&
+      prop.body
+    ) {
+      const pName = propText(prop.name);
+      if (pName && CLOSEOUT_DECIDER_NAME.test(pName)) record(`${objSymbol}.${pName}`, prop);
+    } else if (ts.isPropertyAssignment(prop)) {
+      const pName = propText(prop.name);
+      const init = unwrap(prop.initializer);
+      const nestedObj = unwrapObjectLiteral(prop.initializer);
+      if (init && isPlainFn(init) && init.body) {
+        if (pName && CLOSEOUT_DECIDER_NAME.test(pName)) record(`${objSymbol}.${pName}`, prop);
+      } else if (nestedObj && pName) {
+        checkCloseoutObject(nestedObj, `${objSymbol}.${pName}`, localDecls, record);
+      }
+    } else if (ts.isShorthandPropertyAssignment(prop)) {
+      const pName = prop.name.text;
+      const local = localDecls.get(pName);
+      if (local?.kind === 'function' && matchingCloseoutName([pName, local.innerName])) {
+        record(`${objSymbol}.${pName}`, prop);
+      }
+    }
+  }
+}
+
+function unwrapObjectLiteral(node) {
+  let cur = unwrap(node);
+  if (
+    cur &&
+    ts.isCallExpression(cur) &&
+    ts.isPropertyAccessExpression(cur.expression) &&
+    ts.isIdentifier(cur.expression.expression) &&
+    cur.expression.expression.text === 'Object' &&
+    cur.expression.name.text === 'freeze' &&
+    cur.arguments.length === 1
+  ) {
+    cur = unwrap(cur.arguments[0]);
+  }
+  return cur && ts.isObjectLiteralExpression(cur) ? cur : null;
+}
+
+function isClassFunctionField(node) {
+  let current = node;
+  while (
+    current.parent &&
+    (ts.isParenthesizedExpression(current.parent) ||
+      ts.isAsExpression(current.parent) ||
+      ts.isSatisfiesExpression(current.parent) ||
+      ts.isTypeAssertionExpression(current.parent) ||
+      ts.isNonNullExpression(current.parent))
+  ) {
+    current = current.parent;
+  }
+  const parent = current.parent;
+  return Boolean(parent && ts.isPropertyDeclaration(parent) && parent.initializer === current);
+}
+
+function topLevelObjectMemberSymbol(node) {
+  let obj = null;
+  let leaf = null;
+  if (
+    (ts.isMethodDeclaration(node) || ts.isGetAccessor(node) || ts.isSetAccessor(node)) &&
+    node.parent &&
+    ts.isObjectLiteralExpression(node.parent)
+  ) {
+    leaf = propText(node.name);
+    obj = node.parent;
+  } else if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+    const prop = enclosingPropertyAssignment(node);
+    if (prop && prop.parent && ts.isObjectLiteralExpression(prop.parent)) {
+      leaf = propText(prop.name);
+      obj = prop.parent;
+    }
+  }
+  if (!obj || !leaf) return null;
+  const segments = [leaf];
+  let currentObj = obj;
+  while (currentObj) {
+    const wrapped = unwrapUpwardsObject(currentObj);
+    const holder = wrapped.parent;
+    if (!holder) return null;
+    if (
+      ts.isPropertyAssignment(holder) &&
+      holder.initializer === wrapped &&
+      holder.parent &&
+      ts.isObjectLiteralExpression(holder.parent)
+    ) {
+      const seg = propText(holder.name);
+      if (!seg) return null;
+      segments.unshift(seg);
+      currentObj = holder.parent;
+      continue;
+    }
+    if (
+      ts.isVariableDeclaration(holder) &&
+      holder.initializer === wrapped &&
+      ts.isIdentifier(holder.name)
+    ) {
+      segments.unshift(holder.name.text);
+      return segments.join('.');
+    }
+    if (ts.isExportAssignment(holder) && !holder.isExportEquals) {
+      segments.unshift('default');
+      return segments.join('.');
+    }
+    return null;
+  }
+  return null;
+}
+
+function enclosingPropertyAssignment(node) {
+  let current = node;
+  while (
+    current.parent &&
+    (ts.isParenthesizedExpression(current.parent) ||
+      ts.isAsExpression(current.parent) ||
+      ts.isSatisfiesExpression(current.parent) ||
+      ts.isTypeAssertionExpression(current.parent) ||
+      ts.isNonNullExpression(current.parent))
+  ) {
+    current = current.parent;
+  }
+  return current.parent &&
+    ts.isPropertyAssignment(current.parent) &&
+    current.parent.initializer === current
+    ? current.parent
+    : null;
+}
+
+function unwrapUpwardsObject(objNode) {
+  let current = objNode;
+  while (current.parent) {
+    const p = current.parent;
+    if (
+      ts.isParenthesizedExpression(p) ||
+      ts.isAsExpression(p) ||
+      ts.isSatisfiesExpression(p) ||
+      ts.isTypeAssertionExpression(p) ||
+      ts.isNonNullExpression(p)
+    ) {
+      current = p;
+      continue;
+    }
+    if (
+      ts.isCallExpression(p) &&
+      p.arguments.length === 1 &&
+      p.arguments[0] === current &&
+      ts.isPropertyAccessExpression(p.expression) &&
+      ts.isIdentifier(p.expression.expression) &&
+      p.expression.expression.text === 'Object' &&
+      p.expression.name.text === 'freeze'
+    ) {
+      current = p;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function loadModuleMatchers(repoRoot) {
+  const mapPath = join(repoRoot, MODULE_MAP_REL);
+  if (!existsSync(mapPath)) return null;
+  const map = JSON.parse(readFileSync(mapPath, 'utf8'));
+  if (!Array.isArray(map?.modules)) return null;
+  const matchers = [];
+  for (const [index, mod] of map.modules.entries()) {
+    if (!Array.isArray(mod?.pathGlobs)) continue;
+    const id = typeof mod.id === 'string' && mod.id.length > 0 ? mod.id : String(index);
+    const globs = mod.pathGlobs
+      .filter((glob) => typeof glob === 'string')
+      .map((glob) => compileGlob(glob));
+    if (globs.length > 0) matchers.push({ id, globs });
+  }
+  return matchers;
+}
+
+function matchesMultipleModules(rel, matchers) {
+  if (!matchers) return false;
+  const matched = new Set();
+  for (const mod of matchers) {
+    if (mod.globs.some((matcher) => matcher.test(rel))) {
+      matched.add(mod.id);
+      if (matched.size >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function compileGlob(glob) {
+  let source = '';
+  let index = 0;
+  while (index < glob.length) {
+    const char = glob[index];
+    if (char === '*') {
+      if (glob[index + 1] === '*') {
+        index += 2;
+        if (glob[index] === '/') {
+          source += '(?:.*/)?';
+          index += 1;
+        } else {
+          source += '.*';
+        }
+      } else {
+        source += '[^/]*';
+        index += 1;
+      }
+    } else if (char === '?') {
+      source += '[^/]';
+      index += 1;
+    } else {
+      source += escapeRegExp(char);
+      index += 1;
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
 }
 
 function applyDigest(item, canonicalNames, source, rel, ctx) {

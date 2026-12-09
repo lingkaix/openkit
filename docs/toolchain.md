@@ -110,7 +110,7 @@ Release K/C clearance is an engineer-owned prerequisite: tag-only read-only jobs
 ### Structural Fitness Check
 
 `pnpm check:structure` runs `scripts/check-structure.mjs` over production TypeScript in `apps/*` and `packages/*`; tests, test support, fixtures, `e2e` and generated files are out of scope. `check:repo` includes it. Two precise detectors block:
-- D1, one implementation of a registered shared decision. A site outside the decision's owner fails.
+- D1, one implementation of a registered shared decision, plus single-module ownership for multi-module bridge files. A site outside the decision's owner fails.
 - D2, a value-import edge inside a value-import cycle. Type-only imports do not count.
 
 | Decision | Owner | Detector |
@@ -118,6 +118,9 @@ Release K/C clearance is an engineer-owned prerequisite: tag-only read-only jobs
 | Canonical JSON encoding | `packages/protocol/src/common/canonical-json.ts` | Canonicalizing serializers by name or sorted-key body |
 | Digest framing | `packages/protocol/src/digest.ts` | `createHash` fed JSON text; raw-byte hashing is not a finding |
 | Workspace access denial | `WORKSPACE_ACCESS_DENIED` in `apps/nanocore/src/operation-error.ts` | The `workspace_access_denied` literal thrown or returned |
+| Sandbox delete effect | `apps/nanocore/src/runtime/nanohost-effect-identity.ts` | `'sandbox.delete'` string literals in production TypeScript |
+| Sandbox closeout decider | `apps/nanocore/src/closeout/index.ts` | Exported closeout verb functions or methods (`Release`, `Retire`, `Close`, `Cover`, `Dispose`, `Abandon`) in `apps/nanocore/src/{runtime,bootstrap,storage}/` |
+| Multi-module bridge unit | Single-module files in `docs/core/module-map.json` | Top-level functions, classes, methods, or factory direct-inner functions in files mapped to two or more modules in `docs/core/module-map.json` |
 | Worker target codec | Review only | None |
 
 A decision enters this registry only when at least two owners need it, divergence between copies is a defect, and it can be written as a contract with test vectors. `scripts/structure-baseline.json` holds the existing blocking items, keyed by file, enclosing symbol and detail, never by line. A new key or a larger value fails. `node scripts/check-structure.mjs --update` only removes vanished keys and lowers values. Adding a registry entry or tightening a detector needs ordinary review. Growing the baseline, loosening a detector or removing an entry needs independent review; for canonical JSON, digest framing and the Workspace denial it needs the engineer. `node scripts/check-structure.mjs --report` prints the top D4 cognitive complexity, D5 LCOM4 cohesion, D6 list-then-search and D7 pass-through items. These Signals have no baseline and never gate. `tests/check-structure.test.mjs` owns detector and shrink-only behavior. The reasons and the dropped pilot detectors are in [a decision record](legacy:docs/decisions/20261115-structural_fitness_check.md).

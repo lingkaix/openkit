@@ -44,7 +44,7 @@ NanoCore's Vitest config selects `ci-vitest-sequencer.mjs` when the existing CI 
 
 ## Structural Fitness Check
 
-`node scripts/check-structure.mjs [--root PATH] [--baseline FILE] [--update | --init | --report]`, run by `check:repo`, blocks new shared-decision copies (D1) and new value-import edges inside a cycle (D2) against the shrink-only `structure-baseline.json`. [The toolchain guide](../docs/toolchain.md#structural-fitness-check) owns its registry and change rules.
+`node scripts/check-structure.mjs [--root PATH] [--baseline FILE] [--update | --init | --report]`, run by `check:repo`, blocks new shared-decision copies and multi-module bridge units (D1) and new value-import edges inside a cycle (D2) against the shrink-only `structure-baseline.json`. [The toolchain guide](../docs/toolchain.md#structural-fitness-check) owns its registry and change rules.
 
 ## Storage Access Ratchet
 

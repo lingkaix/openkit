@@ -272,3 +272,471 @@ test('--init writes a snapshot once and refuses an existing baseline', () => {
     assert.match(red.stdout, /new\.ts:1 D1 use the canonical-json owner/);
   });
 });
+
+test('D1 finds sandbox.delete effects outside their owner and ignores type-only or non-production sites', () => {
+  // Owner path and key format from docs/toolchain.md#structural-fitness-check.
+  assert.deepEqual(PRIMITIVE_OWNERS['sandbox-delete-effect'], [
+    'apps/nanocore/src/runtime/nanohost-effect-identity.ts',
+  ]);
+  const files = {
+    'apps/nanocore/src/runtime/nanohost-effect-identity.ts': [
+      "export const OWNED_DELETE_OP = 'sandbox.delete';",
+      "export function createNanoHostEffectRequest() { return { op: 'sandbox.delete' }; }",
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/runtime/bad-delete.ts': [
+      "export const TOP_LEVEL_DELETE = 'sandbox.delete';",
+      "export function issueDelete() { return 'sandbox.delete'; }",
+      'export function issueTwoDeletes() {',
+      "  const first = 'sandbox.delete';",
+      '  const second = `sandbox.delete`;',
+      '  return [first, second];',
+      '}',
+      'export class SandboxCleaner {',
+      "  execute() { return { op: 'sandbox.delete' }; }",
+      '}',
+      '',
+    ].join('\n'),
+    'packages/protocol/src/bad-delete.ts': "export const PROTOCOL_DELETE = 'sandbox.delete';\n",
+    'apps/nanocore/src/runtime/type-only-delete.ts': [
+      "export type Op = 'sandbox.delete';",
+      'export interface DeleteEnvelope {',
+      "  op: 'sandbox.delete';",
+      "  send(kind: 'sandbox.delete'): 'sandbox.delete';",
+      '}',
+      "export function typedParamAndReturn(op: 'sandbox.delete'): 'sandbox.delete' {",
+      '  return op;',
+      '}',
+      "export function typedGeneric<T extends 'sandbox.delete'>(op: T): T {",
+      '  return op;',
+      '}',
+      "declare const ambientDeleteOp: 'sandbox.delete';",
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/runtime/delete.test.ts': "export const t = 'sandbox.delete';\n",
+    'apps/nanocore/src/runtime/delete.spec.ts': "export const s = 'sandbox.delete';\n",
+    'apps/nanocore/src/runtime/delete.fixture.ts': "export const f = 'sandbox.delete';\n",
+    'apps/nanocore/src/runtime/delete-types.d.ts': "export declare const d = 'sandbox.delete';\n",
+    'apps/nanocore/src/test-support/delete-helper.ts': "export const h = 'sandbox.delete';\n",
+    'apps/nanocore/src/generated/delete-gen.ts': "export const g = 'sandbox.delete';\n",
+    'apps/nanocore/src/runtime/delete-gen-header.ts':
+      "/* @generated */\nexport const gh = 'sandbox.delete';\n",
+  };
+
+  withTree(files, (root) => {
+    const { findings } = analyzeStructure(root);
+    const topKey = 'apps/nanocore/src/runtime/bad-delete.ts :: <module> :: sandbox-delete-effect';
+    const fnKey = 'apps/nanocore/src/runtime/bad-delete.ts :: issueDelete :: sandbox-delete-effect';
+    const doubleKey =
+      'apps/nanocore/src/runtime/bad-delete.ts :: issueTwoDeletes :: sandbox-delete-effect';
+    const methodKey =
+      'apps/nanocore/src/runtime/bad-delete.ts :: SandboxCleaner.execute :: sandbox-delete-effect';
+    const pkgKey = 'packages/protocol/src/bad-delete.ts :: <module> :: sandbox-delete-effect';
+
+    assert.equal(findings.D1[topKey]?.value, 1);
+    assert.equal(findings.D1[fnKey]?.value, 1);
+    assert.equal(
+      findings.D1[fnKey]?.hint,
+      'use the sandbox-delete-effect owner apps/nanocore/src/runtime/nanohost-effect-identity.ts'
+    );
+    assert.equal(findings.D1[doubleKey]?.value, 2);
+    assert.equal(findings.D1[methodKey]?.value, 1);
+    assert.equal(findings.D1[pkgKey]?.value, 1);
+
+    assert.equal(
+      hasKey(findings, 'D1', /nanohost-effect-identity\.ts :: .* :: sandbox-delete-effect$/),
+      false
+    );
+    assert.equal(
+      hasKey(findings, 'D1', /type-only-delete\.ts :: .* :: sandbox-delete-effect$/),
+      false
+    );
+    assert.equal(
+      hasKey(
+        findings,
+        'D1',
+        /(?:delete\.(?:test|spec|fixture)|delete-types\.d\.ts|test-support|generated|delete-gen-header)/
+      ),
+      false
+    );
+
+    const singleSiteBase = snapshotBaseline(findings);
+    singleSiteBase.D1[doubleKey] = 1;
+    const growth = evaluateBaseline(findings, singleSiteBase);
+    assert.equal(growth.violations.length, 1);
+    assert.equal(growth.violations[0].key, doubleKey);
+    assert.equal(growth.violations[0].kind, 'grew');
+    assert.equal(growth.violations[0].baseline, 1);
+    assert.equal(growth.violations[0].value, 2);
+  });
+});
+
+test('D1 finds exported sandbox closeout deciders in runtime, bootstrap, and storage outside the closeout owner', () => {
+  // Owner path and scoped directories from docs/toolchain.md#structural-fitness-check.
+  assert.deepEqual(PRIMITIVE_OWNERS['sandbox-closeout-decider'], [
+    'apps/nanocore/src/closeout/index.ts',
+  ]);
+  const files = {
+    'apps/nanocore/src/closeout/index.ts': [
+      'export function retireOwnedSandbox() { return 1; }',
+      'export function releaseOwnedSandbox() { return 1; }',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/runtime/designated-owner.ts':
+      'export function retireCustomOwner() { return 1; }\n',
+    'apps/nanocore/src/runtime/closeout-verbs.ts': [
+      'export function retireFoo() { return 1; }',
+      'export function releaseBar() { return 1; }',
+      'export function closeBaz() { return 1; }',
+      'export function closeoutSession() { return 1; }',
+      'export function coverQux() { return 1; }',
+      'export function disposeWorker() { return 1; }',
+      'export function abandonTurn() { return 1; }',
+      'export function tryReleaseFoo() { return 1; }',
+      'export const disposeArrow = () => 1;',
+      'function retireLocal() { return 1; }',
+      'export { retireLocal };',
+      'function plainHelper() { return 1; }',
+      'export { plainHelper as abandonAliased };',
+      'export const closeoutOps = { disposeChannel() { return 1; } };',
+      'export function closeOverloaded(id: string): number;',
+      'export function closeOverloaded(id: unknown): number { return Number(Boolean(id)); }',
+      'export class RuntimeCloser {',
+      '  releaseSlot() { return 1; }',
+      '  private retirePrivate() { return 1; }',
+      '  protected closeProtected() { return 1; }',
+      '  #disposePrivateField() { return 1; }',
+      '}',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/bootstrap/boot-closeout.ts':
+      'export function abandonBootTarget() { return 1; }\n',
+    'apps/nanocore/src/storage/store-closeout.ts':
+      'export function coverDanglingRow() { return 1; }\n',
+    'apps/nanocore/src/runtime/closeout-exclusions.ts': [
+      'function retireInternalHelper() { return 1; }',
+      'const releaseLocalArrow = () => 1;',
+      'class UnexportedCloser { disposeLocal() { return retireInternalHelper() + releaseLocalArrow(); } }',
+      'export const keepAliveCount = new UnexportedCloser().disposeLocal();',
+      'export function recoverFoo() { return 1; }',
+      'export function discoverBar() { return 1; }',
+      'export function discloseBaz() { return 1; }',
+      'export function encloseQux() { return 1; }',
+      'export type ReleaseDecision = { settled: boolean };',
+      'export interface RetireHandler { retireNow(): void; }',
+      'export declare function releaseAmbientOnly(): void;',
+      'export abstract class AbstractCloser { abstract closeWithoutBody(): void; }',
+      'type DisposeCallback = () => void;',
+      'export type { DisposeCallback };',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/other.ts': 'export function retireOutsideScope() { return 1; }\n',
+    'packages/protocol/src/close.ts': 'export function closeProtocolChannel() { return 1; }\n',
+  };
+
+  withTree(files, (root) => {
+    const { findings } = analyzeStructure(root);
+    const expectedRuntimeSymbols = [
+      'retireFoo',
+      'releaseBar',
+      'closeBaz',
+      'closeoutSession',
+      'coverQux',
+      'disposeWorker',
+      'abandonTurn',
+      'tryReleaseFoo',
+      'disposeArrow',
+      'retireLocal',
+      'abandonAliased',
+      'closeoutOps.disposeChannel',
+      'closeOverloaded',
+      'RuntimeCloser.releaseSlot',
+    ];
+    for (const symbol of expectedRuntimeSymbols) {
+      const key = `apps/nanocore/src/runtime/closeout-verbs.ts :: ${symbol} :: sandbox-closeout-decider`;
+      assert.equal(findings.D1[key]?.value, 1, `expected D1 finding for ${key}`);
+      assert.equal(
+        findings.D1[key]?.hint,
+        'use the sandbox-closeout-decider owner apps/nanocore/src/closeout/index.ts'
+      );
+    }
+    assert.equal(
+      findings.D1[
+        'apps/nanocore/src/bootstrap/boot-closeout.ts :: abandonBootTarget :: sandbox-closeout-decider'
+      ]?.value,
+      1
+    );
+    assert.equal(
+      findings.D1[
+        'apps/nanocore/src/storage/store-closeout.ts :: coverDanglingRow :: sandbox-closeout-decider'
+      ]?.value,
+      1
+    );
+
+    assert.equal(
+      hasKey(
+        findings,
+        'D1',
+        /(?:retirePrivate|closeProtected|disposePrivateField) :: sandbox-closeout-decider$/
+      ),
+      false
+    );
+    assert.equal(
+      hasKey(findings, 'D1', /closeout-exclusions\.ts :: .* :: sandbox-closeout-decider$/),
+      false
+    );
+    assert.equal(
+      hasKey(findings, 'D1', /closeout\/index\.ts :: .* :: sandbox-closeout-decider$/),
+      false
+    );
+    assert.equal(hasKey(findings, 'D1', /other\.ts :: .* :: sandbox-closeout-decider$/), false);
+    assert.equal(
+      hasKey(
+        findings,
+        'D1',
+        /packages\/protocol\/src\/close\.ts :: .* :: sandbox-closeout-decider$/
+      ),
+      false
+    );
+
+    assert.equal(
+      findings.D1[
+        'apps/nanocore/src/runtime/designated-owner.ts :: retireCustomOwner :: sandbox-closeout-decider'
+      ]?.value,
+      1
+    );
+    const customOwned = analyzeStructure(root, {
+      owners: {
+        ...PRIMITIVE_OWNERS,
+        'sandbox-closeout-decider': ['apps/nanocore/src/runtime/designated-owner.ts'],
+      },
+    });
+    assert.equal(
+      hasKey(customOwned.findings, 'D1', /designated-owner\.ts :: .* :: sandbox-closeout-decider$/),
+      false
+    );
+  });
+});
+
+test('D1 records units in multi-module bridge files and skips single-module, unmapped, or map-free trees', () => {
+  const moduleMap = JSON.stringify(
+    {
+      version: 1,
+      sourceRoot: 'apps/nanocore/src',
+      modules: [
+        {
+          id: 'M1',
+          name: 'FirstOwner',
+          ownedObjects: [],
+          pathGlobs: ['apps/nanocore/src/runtime/bridge.ts', 'apps/nanocore/src/storage/*.ts'],
+          publicEntryPoints: [],
+        },
+        {
+          id: 'M2',
+          name: 'SecondOwner',
+          ownedObjects: [],
+          pathGlobs: [
+            'apps/nanocore/src/runtime/*.ts',
+            'apps/nanocore/src/runtime/single-owner.ts',
+          ],
+          publicEntryPoints: [],
+        },
+      ],
+    },
+    null,
+    2
+  );
+  const bridgeSource = [
+    'export interface BridgeConfig { id: string; }',
+    'export type BridgeMode = "fast" | "safe";',
+    'export function topBridgeFn() { return 1; }',
+    'export const topBridgeArrow = () => 2;',
+    'export const bridgeOps = { runOp() { return 6; } };',
+    'export class BridgeCoordinator {',
+    '  constructor() {}',
+    '  runStep() { return 3; }',
+    '}',
+    'export function createBridgeFactory(flag = true) {',
+    '  function innerStep() { return 4; }',
+    '  const innerArrow = () => 5;',
+    '  if (flag) {',
+    '    const dupInner = () => 7;',
+    '    dupInner();',
+    '  } else {',
+    '    const dupInner = () => 8;',
+    '    dupInner();',
+    '  }',
+    '  return { innerStep, innerArrow };',
+    '}',
+    '',
+  ].join('\n');
+  const singleUnitSource = [
+    'export function singleFn() { return 1; }',
+    'export class SingleOwnerClass { act() { return 2; } }',
+    'export function createSingleFactory() {',
+    '  function singleInner() { return 3; }',
+    '  return { singleInner };',
+    '}',
+    '',
+  ].join('\n');
+
+  withTree(
+    {
+      'docs/core/module-map.json': `${moduleMap}\n`,
+      'apps/nanocore/src/runtime/bridge.ts': bridgeSource,
+      'apps/nanocore/src/runtime/single-owner.ts': singleUnitSource,
+      'apps/nanocore/src/unmapped/zero-owner.ts': singleUnitSource,
+    },
+    (root) => {
+      const { findings } = analyzeStructure(root);
+      // Exact hint required by docs/toolchain.md#structural-fitness-check for multi-module-unit.
+      const expectedHint =
+        'do not add new units to a multi-module bridge file; extract to a single-owner module';
+      const expectedBridgeSymbols = [
+        'topBridgeFn',
+        'topBridgeArrow',
+        'bridgeOps.runOp',
+        'BridgeCoordinator',
+        'BridgeCoordinator.constructor',
+        'BridgeCoordinator.runStep',
+        'createBridgeFactory',
+        'createBridgeFactory.innerStep',
+        'createBridgeFactory.innerArrow',
+      ];
+      for (const symbol of expectedBridgeSymbols) {
+        const key = `apps/nanocore/src/runtime/bridge.ts :: ${symbol} :: multi-module-unit`;
+        assert.equal(findings.D1[key]?.value, 1, `expected multi-module-unit finding for ${key}`);
+        assert.equal(findings.D1[key]?.hint, expectedHint);
+      }
+      const dupInnerKey =
+        'apps/nanocore/src/runtime/bridge.ts :: createBridgeFactory.dupInner :: multi-module-unit';
+      assert.equal(findings.D1[dupInnerKey]?.value, 2);
+      assert.equal(findings.D1[dupInnerKey]?.hint, expectedHint);
+      assert.equal(
+        hasKey(findings, 'D1', /(?:BridgeConfig|BridgeMode) :: multi-module-unit$/),
+        false
+      );
+      assert.equal(hasKey(findings, 'D1', /single-owner\.ts :: .* :: multi-module-unit$/), false);
+      assert.equal(hasKey(findings, 'D1', /zero-owner\.ts :: .* :: multi-module-unit$/), false);
+    }
+  );
+
+  withTree({ 'apps/nanocore/src/runtime/bridge.ts': bridgeSource }, (root) => {
+    const { findings } = analyzeStructure(root);
+    assert.equal(hasKey(findings, 'D1', /:: multi-module-unit$/), false);
+  });
+});
+
+test('Shrink-only baseline evaluation and --update cover all three new D1 kinds without adding or raising keys', () => {
+  const moduleMap = JSON.stringify({
+    version: 1,
+    sourceRoot: 'apps/nanocore/src',
+    modules: [
+      { id: 'M1', name: 'A', ownedObjects: [], pathGlobs: ['apps/nanocore/src/bridge.ts'] },
+      { id: 'M2', name: 'B', ownedObjects: [], pathGlobs: ['apps/nanocore/src/bridge.ts'] },
+    ],
+  });
+  const files = {
+    'docs/core/module-map.json': `${moduleMap}\n`,
+    'apps/nanocore/src/del.ts': "export function sendDelete() { return 'sandbox.delete'; }\n",
+    'apps/nanocore/src/runtime/closer.ts': 'export function retireTarget() { return 1; }\n',
+    'apps/nanocore/src/bridge.ts': [
+      'export function createBridge() {',
+      '  function innerOne() { return 1; }',
+      '  return { innerOne };',
+      '}',
+      '',
+    ].join('\n'),
+  };
+
+  withTree(files, (root) => {
+    const delKey = 'apps/nanocore/src/del.ts :: sendDelete :: sandbox-delete-effect';
+    const closeKey =
+      'apps/nanocore/src/runtime/closer.ts :: retireTarget :: sandbox-closeout-decider';
+    const factoryKey = 'apps/nanocore/src/bridge.ts :: createBridge :: multi-module-unit';
+    const innerKey = 'apps/nanocore/src/bridge.ts :: createBridge.innerOne :: multi-module-unit';
+
+    const { findings } = analyzeStructure(root);
+    assert.equal(findings.D1[delKey]?.value, 1);
+    assert.equal(findings.D1[closeKey]?.value, 1);
+    assert.equal(findings.D1[factoryKey]?.value, 1);
+    assert.equal(findings.D1[innerKey]?.value, 1);
+
+    const fromEmpty = evaluateBaseline(findings, emptyBaseline());
+    assert.equal(fromEmpty.violations.length, 4);
+
+    const oversized = {
+      D1: {
+        [delKey]: 3,
+        [closeKey]: 2,
+        [factoryKey]: 1,
+        [innerKey]: 1,
+        'apps/nanocore/src/gone.ts :: old :: sandbox-delete-effect': 1,
+        'apps/nanocore/src/runtime/gone.ts :: releaseOld :: sandbox-closeout-decider': 1,
+        'apps/nanocore/src/bridge.ts :: createBridge.removedInner :: multi-module-unit': 1,
+      },
+      D2: {},
+    };
+    assert.deepEqual(evaluateBaseline(findings, oversized), {
+      violations: [],
+      shrinkable: 5,
+    });
+
+    const baselineFile = join(root, 'baseline.json');
+    writeFileSync(baselineFile, `${JSON.stringify(oversized, null, 2)}\n`);
+    const shrunkRun = spawnSync(
+      process.execPath,
+      [script, '--root', root, '--baseline', baselineFile, '--update'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(shrunkRun.status, 0, shrunkRun.stderr);
+    const exactBaseline = {
+      D1: {
+        [factoryKey]: 1,
+        [innerKey]: 1,
+        [delKey]: 1,
+        [closeKey]: 1,
+      },
+      D2: {},
+    };
+    assert.deepEqual(JSON.parse(readFileSync(baselineFile, 'utf8')), exactBaseline);
+
+    writeFileSync(
+      join(root, 'apps/nanocore/src/del.ts'),
+      "export function sendDelete() { return ['sandbox.delete', 'sandbox.delete']; }\n"
+    );
+    writeFileSync(
+      join(root, 'apps/nanocore/src/runtime/closer.ts'),
+      [
+        'export function retireTarget() { return 1; }',
+        'export function releaseAdded() { return 2; }',
+        '',
+      ].join('\n')
+    );
+    writeFileSync(
+      join(root, 'apps/nanocore/src/bridge.ts'),
+      [
+        'export function createBridge() {',
+        '  function innerOne() { return 1; }',
+        '  function innerTwo() { return 2; }',
+        '  return { innerOne, innerTwo };',
+        '}',
+        '',
+      ].join('\n')
+    );
+
+    const redUpdate = spawnSync(
+      process.execPath,
+      [script, '--root', root, '--baseline', baselineFile, '--update'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(redUpdate.status, 1);
+    assert.match(redUpdate.stdout, /del\.ts:1 D1 1 -> 2 use the sandbox-delete-effect owner/);
+    assert.match(redUpdate.stdout, /closer\.ts:2 D1 use the sandbox-closeout-decider owner/);
+    assert.match(
+      redUpdate.stdout,
+      /bridge\.ts:3 D1 do not add new units to a multi-module bridge file/
+    );
+    assert.deepEqual(JSON.parse(readFileSync(baselineFile, 'utf8')), exactBaseline);
+  });
+});
