@@ -5145,12 +5145,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             : null
         );
       } else {
+        // The idle Volume returns only through the M6 cover under the idle authority.
         if (storage)
           await this.harnessTurnLifecycle()?.disposeIdleMembers({
             attemptId,
             expectedRevision: storage.revision,
           });
-        await this.releaseWorkerStorageForSandbox(sandboxBindingRef, storage);
       }
       await removeNanoHostSandboxRuntimeByBinding(this.harnessWriter(), sandboxBindingRef);
       this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
@@ -9201,9 +9201,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           'proofKind' in physical.cleanup &&
           physical.cleanup.proofKind === 'worker-retirement-coverage'
         ) {
+          // A frozen Workspace scope is read through its pinned read-only handle.
           const coverage = readOriginalWorkerRetirementCoverOnRoot(
             owner,
-            this.coreDb.dataRoot,
+            (workspaceId) =>
+              isScopeAdmitted(this.coreDb.dataRoot, 'workspace', workspaceId)
+                ? openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, workspaceId)
+                : this.openRetiringWorkspaceDb(workspaceId),
             attempt
           );
           if (

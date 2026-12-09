@@ -91,7 +91,10 @@ import {
   writeExecutionJournalIntent,
   writeRetirementInspectionStep,
 } from '../runtime/execution-journal.js';
-import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
+import {
+  readConsumedIdleDelete,
+  readIdleDeleteAuthority,
+} from '../runtime/execution-reconciler.js';
 import type {
   EndedExecutionStep,
   ExecutionInvocationCarriage,
@@ -6248,10 +6251,17 @@ export function readOriginalExactStopPin(
 ) {
   const lease = readRetainedNanoHostSubmission(core, input.attemptId)?.lease;
   const writer = input.stop.writerObservation;
-  if (!lease || !writer || input.stop.proofKind !== 'exact' || lease.attempt.phase !== 'closing')
-    return null;
+  if (!lease || !writer || input.stop.proofKind !== 'exact') return null;
+  // A closed idle attempt's consumed idle Delete stands in for the claimed cleanup occurrence.
+  const idle =
+    lease.attempt.phase === 'closing'
+      ? null
+      : readIdleDeleteAuthority(core, native, input.attemptId);
+  if (lease.attempt.phase !== 'closing' && !idle) return null;
   const { session, proof } = readNanoHostRecoveryLease(native.sqlite, lease);
-  const occurrence = proof.cleanupOccurrence;
+  const occurrence = idle
+    ? { ...idle.observer, deleteRequestId: idle.requestId }
+    : proof.cleanupOccurrence;
   if (
     !occurrence ||
     commandInputHash(session) !== input.sessionDigest ||
@@ -6316,7 +6326,8 @@ export function retainOriginalNanoHostStopInWorkspace(
   const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
   const proof = NanoHostRetirementProofSchema.parse(JSON.parse(input.proofJson));
   if (
-    attempt.phase !== 'closing' ||
+    (attempt.phase !== 'closing' &&
+      !readIdleDeleteAuthority(core, { sqlite: native }, attempt.attemptId)) ||
     attempt.workspaceId !== workspace.workspaceId ||
     attempt.turnId !== input.turnId ||
     proof.attemptId !== attempt.attemptId
@@ -6562,13 +6573,23 @@ export function readWorkerRetirementCoverRequest(
   native?: NativeDb['sqlite']
 ) {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  if (attempt.phase === 'open' || !attempt.fenceRef) return null;
+  // The consumed idle Delete stands in for the fence of a closed idle attempt.
+  const idle =
+    !attempt.fenceRef && native
+      ? readIdleDeleteAuthority(coreDb, { sqlite: native }, attemptId)
+      : null;
+  if (attempt.phase === 'open' || (!attempt.fenceRef && !idle)) return null;
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
   try {
     return workspace.sqlite
       .transaction(() => {
         const original = readOriginalNanoHostRetirementProof(workspace, attempt);
-        if (original?.state !== 'completed' || original.proof.fenceRef !== attempt.fenceRef)
+        if (
+          original?.state !== 'completed' ||
+          (idle
+            ? original.proof.stop.requestId !== idle.requestId
+            : original.proof.fenceRef !== attempt.fenceRef)
+        )
           return null;
         const member = native && getWorkerBackendSession({ sqlite: native }, attempt.attemptId);
         const creator =
@@ -7111,10 +7132,13 @@ export function readOriginalWorkerRetirementCover(
   attempt: SchedulerExecutionAttemptRecord
 ) {
   const original = readOriginalNanoHostRetirementProof(workspace, attempt);
+  // A closed idle attempt has no fence; its retained Stop was admitted under the idle authority.
   if (
     attempt.phase === 'open' ||
     original?.state !== 'completed' ||
-    original.proof.fenceRef !== attempt.fenceRef
+    original.proof.fenceRef !==
+      (attempt.fenceRef ??
+        (attempt.phase === 'closed' ? commandInputHash(original.proof.stop) : null))
   )
     return null;
   const row = db.sqlite
@@ -7152,12 +7176,16 @@ export function readOriginalWorkerRetirementCover(
   };
 }
 
+/**
+ * Reads the original cover through a caller-supplied Workspace handle: the admitted database, or
+ * the pinned read-only handle when the Workspace scope is frozen for retirement.
+ */
 export function readOriginalWorkerRetirementCoverOnRoot(
   db: NativeDb,
-  dataRoot: string,
+  openWorkspace: (workspaceId: string) => WorkspaceDb,
   attempt: SchedulerExecutionAttemptRecord
 ) {
-  const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
+  const workspace = openWorkspace(attempt.workspaceId);
   try {
     return workspace.sqlite
       .transaction(() => readOriginalWorkerRetirementCover(db, workspace, attempt))
@@ -7175,7 +7203,8 @@ function applyWorkerRetirementCoverage(
   db: NativeDb,
   request: WorkerRetirementCoverRequest,
   authority: {
-    verifyRelease(kind: 'first' | 'replay'): void;
+    /** Returns the release arm on a first commit: a closing fence or the idle authority. */
+    verifyRelease(kind: 'first' | 'replay'): 'closing' | 'idle' | undefined;
     inspectDetachedBytes(
       storage: NonNullable<ReturnType<typeof getWorkerStorageBinding>>
     ): WorkerEnvironmentStorageInspection | undefined;
@@ -7186,7 +7215,7 @@ function applyWorkerRetirementCoverage(
   const { retirementKey, physicalKey, writer, workspaceId } = coordinate(request);
   return db.sqlite.transaction(() => {
     const previous = readWorkerRetirementCoverage(db, request);
-    authority.verifyRelease(previous ? 'replay' : 'first');
+    const arm = authority.verifyRelease(previous ? 'replay' : 'first');
     if (previous) return { kind: 'already-covered' as const, ...previous };
     const { proof } = request;
     const member = getWorkerBackendSession(db, proof.attemptId);
@@ -7221,7 +7250,8 @@ function applyWorkerRetirementCoverage(
       !isDeepStrictEqual(roster.claim, proof.claim) ||
       (proof.membership
         ? !isDeepStrictEqual(roster.membership, proof.membership)
-        : roster.rows.length !== 1 || roster.rows[0]?.state !== 'closing') ||
+        : roster.rows.length !== 1 ||
+          roster.rows[0]?.state !== (arm === 'idle' ? 'disposed' : 'closing')) ||
       roster.rows.some((member) => member.state === 'claimed') ||
       !roster.rows.some(
         (member) =>
@@ -7740,7 +7770,7 @@ export function applyOriginalNanoHostRetirement(
         {
           verifyRelease: (kind) => {
             if (!isDeepStrictEqual(read(), request)) throw new ControlProductPreconditionError();
-            if (kind === 'replay') return;
+            if (kind === 'replay') return undefined;
             if (
               request.proof.stop.proofKind === 'exact' &&
               !hasExactRetirementOccurrence(core, owner.sqlite, request.proof)
@@ -7748,8 +7778,12 @@ export function applyOriginalNanoHostRetirement(
               throw new ControlProductPreconditionError();
             const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
             const session = getWorkerBackendSession(owner, attempt.attemptId);
+            const idle =
+              attempt.phase === 'closing'
+                ? null
+                : readIdleDeleteAuthority(core, owner, attempt.attemptId);
             if (
-              attempt.phase !== 'closing' ||
+              (attempt.phase !== 'closing' && !idle) ||
               !attempt.backendId ||
               !session ||
               nonClosedSandboxAttempts(
@@ -7763,6 +7797,7 @@ export function applyOriginalNanoHostRetirement(
               ).some((peer) => peer.attemptId !== attempt.attemptId)
             )
               throw new ControlProductPreconditionError();
+            return idle ? 'idle' : 'closing';
           },
           inspectDetachedBytes: (storage) => {
             const requestId = workerEnvironmentEffectRequestId(

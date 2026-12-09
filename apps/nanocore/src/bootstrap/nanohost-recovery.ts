@@ -729,7 +729,11 @@ export function bindBootNanoHostAttemptRecovery(
         !proof.physicalCleanup
       ) {
         const covered = owner.readWorkerCompletion((sqlite) =>
-          readOriginalWorkerRetirementCoverOnRoot({ sqlite }, coreDb.dataRoot, lease.attempt)
+          readOriginalWorkerRetirementCoverOnRoot(
+            { sqlite },
+            (workspaceId) => openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId),
+            lease.attempt
+          )
         );
         if (covered.state !== 'ready') return hold;
         if (covered.value)
@@ -1187,7 +1191,7 @@ export function bindBootNanoHostAttemptRecovery(
         const completed = owner.readWorkerCompletion((sqlite) => ({
           cover: readOriginalWorkerRetirementCoverOnRoot(
             { sqlite },
-            coreDb.dataRoot,
+            (workspaceId) => openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId),
             lease.attempt
           ),
           target: getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
@@ -1363,7 +1367,11 @@ export function bindBootNanoHostAttemptRecovery(
         const fenced = readRetainedNanoHostSubmission(coreDb, session.attemptId)?.lease;
         if (!fenced) throw new ControlProductPreconditionError();
         const covered = owner.readWorkerCompletion((sqlite) =>
-          readOriginalWorkerRetirementCoverOnRoot({ sqlite }, coreDb.dataRoot, fenced.attempt)
+          readOriginalWorkerRetirementCoverOnRoot(
+            { sqlite },
+            (workspaceId) => openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId),
+            fenced.attempt
+          )
         );
         if (covered.state !== 'ready' || !covered.value)
           throw new ControlProductPreconditionError();

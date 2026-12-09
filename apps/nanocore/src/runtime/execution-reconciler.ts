@@ -28,7 +28,11 @@ import {
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
-import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+  type WorkerBackendSessionRecord,
+} from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
 
 /** Transient selected action; its physical owner rechecks the addressed revision and provenance. */
@@ -108,6 +112,29 @@ export function readConsumedIdleDelete(
     observer: receipt.observer,
     result: receipt.result,
   };
+}
+
+/**
+ * Reads the idle authority that stands in for a closing fence on the M6 retirement chain: the
+ * attempt is closed, its original idle journal consumed the creator-keyed Delete, and every member
+ * of the incarnation is disposed. No fence is committed and the attempt is never reopened.
+ */
+export function readIdleDeleteAuthority(
+  core: CoreDb,
+  native: Parameters<typeof getWorkerBackendSession>[0],
+  attemptId: string
+) {
+  const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+  const session = getWorkerBackendSession(native, attemptId);
+  const creator = session && readNanoHostCreatorForSession(native, session);
+  const consumed =
+    attempt.phase === 'closed' && creator && readConsumedIdleDelete(core, session, creator);
+  if (!consumed) return null;
+  const members = native.sqlite
+    .prepare('SELECT state FROM sandbox_participants WHERE sandbox_incarnation = ?')
+    .pluck()
+    .all(nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId));
+  return members.length > 0 && members.every((state) => state === 'disposed') ? consumed : null;
 }
 
 /** One ordinary next-step owner for the existing Core idle-cleanup definition. */
