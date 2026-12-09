@@ -1,8 +1,9 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render } from '@testing-library/react';
 import { memo } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ThreadItem } from '../data';
-import { useCoalescedItems } from './use-timeline-window';
+import { useCoalescedItems, useCoalescedQueryItems } from './use-timeline-window';
 
 const View = memo(function View({
   items,
@@ -18,6 +19,11 @@ const View = memo(function View({
 function Probe({ items, commits }: { items: readonly ThreadItem[]; commits: { current: number } }) {
   const shown = useCoalescedItems(items);
   return <View items={shown} commits={commits} />;
+}
+
+function QueryProbe({ commits }: { commits: { current: number } }) {
+  const shown = useCoalescedQueryItems<string>(['tq6-coalesce'], true);
+  return <View items={shown.map((id) => ({ id })) as ThreadItem[]} commits={commits} />;
 }
 
 describe('timeline text coalescing', () => {
@@ -47,5 +53,37 @@ describe('timeline text coalescing', () => {
     expect(view.getByText('8')).toBeTruthy();
     expect(commits.current).toBeLessThanOrEqual(3);
     vi.unstubAllGlobals();
+  });
+
+  it('paints at most ten query updates in one second on the fake clock', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      window.setTimeout(() => callback(performance.now()), 16)
+    );
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id));
+    const client = new QueryClient();
+    const commits = { current: 0 };
+    client.setQueryData(['tq6-coalesce'], ['initial']);
+    render(
+      <QueryClientProvider client={client}>
+        <QueryProbe commits={commits} />
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const initialCommits = commits.current;
+    for (let index = 0; index < 100; index += 1) {
+      client.setQueryData(['tq6-coalesce'], [`update-${index}`]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(commits.current - initialCommits).toBeLessThanOrEqual(10);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 });
