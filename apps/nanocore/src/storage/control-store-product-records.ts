@@ -303,6 +303,17 @@ export function readProduct(
   id: string,
   prepared?: ProductReadStatements
 ) {
+  const decoded = readProductWithRawRecord(sqlite, owner, kind, id, prepared);
+  return decoded === undefined ? undefined : { revision: decoded.revision, record: decoded.record };
+}
+
+function readProductWithRawRecord(
+  sqlite: Database.Database,
+  owner: ControlProductOwner,
+  kind: ControlProductKind,
+  id: string,
+  prepared?: ProductReadStatements
+) {
   let statement = prepared?.get(kind);
   if (!statement) {
     statement = sqlite.prepare(`SELECT * FROM ${tables[kind]} WHERE id=?`);
@@ -693,7 +704,8 @@ function decodeRow(
 ) {
   if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1)
     throw new ControlProductPreconditionError();
-  const record = decode(kind, JSON.parse(row.record_json), owner);
+  const rawRecord = JSON.parse(row.record_json) as Record<string, unknown>;
+  const record = decode(kind, rawRecord, owner);
   if (
     record.id !== row.id ||
     (kind !== 'workspace' && row.status !== record.status) ||
@@ -717,7 +729,7 @@ function decodeRow(
     if (!session || session.record.threadId !== record.threadId)
       throw new ControlProductPreconditionError();
   }
-  return { revision: row.revision, record };
+  return { revision: row.revision, record, rawRecord };
 }
 
 /** A known retained metadata view; the SQL revision remains separate from descriptive payload fields. */
@@ -738,6 +750,16 @@ export interface ControlProductEntryView {
 export interface ControlStoreProductReadHandle {
   readonly sqlite: Database.Database;
   get(kind: ControlProductKind, id: string): ControlProductSnapshot | undefined;
+  getWithRawRecord(
+    kind: ControlProductKind,
+    id: string
+  ):
+    | {
+        readonly revision: number;
+        readonly record: Record<string, unknown>;
+        readonly rawRecord: Record<string, unknown>;
+      }
+    | undefined;
   list(kind: ControlProductKind, afterId?: string, limit?: number): ControlProductSnapshot[];
   threadTurns(
     threadId: string,
@@ -876,9 +898,30 @@ export function getWorkspaceProductReadHandle(
   }
 }
 
+let productReaderResetHook: ((selected?: string) => void) | undefined;
+
+/** Binds the single lifecycle-projection reset hook to existing product-reader eviction boundaries. */
+export function bindWorkspaceProductReaderResetHook(hook: (selected?: string) => void): void {
+  if (productReaderResetHook && productReaderResetHook !== hook)
+    throw new Error('Control-store product reader reset hook already has an owner.');
+  productReaderResetHook = hook;
+}
+
+/** True when Main already holds a retained Workspace product reader or caller-owned scope reader on `path`. */
+export function hasActiveWorkspaceMainReadHandle(path: string): boolean {
+  if (!isMainThread) return false;
+  const resolved = resolve(path);
+  if (workspaceProductReaders.has(resolved)) return true;
+  for (const [sqlite, entry] of ownedMainReadHandles) {
+    if (sqlite.open && entry.path === resolved) return true;
+  }
+  return false;
+}
+
 /** Releases retained readers before their database or containing root is closed or replaced. */
 export function closeWorkspaceProductReadHandles(root?: string): void {
   const selected = root === undefined ? undefined : resolve(root);
+  productReaderResetHook?.(selected);
   for (const [path, { reader }] of workspaceProductReaders) {
     if (selected !== undefined && path !== selected && !path.startsWith(`${selected}${sep}`))
       continue;
@@ -991,6 +1034,12 @@ function bindProductReadHandle(
       assertReaderOpen();
       ControlProductKindSchema.parse(kind);
       return readProduct(sqlite, owner, kind, id, prepared);
+    },
+    /** Reads validated metadata together with its parsed raw row JSON from a single SELECT. */
+    getWithRawRecord(kind: ControlProductKind, id: string) {
+      assertReaderOpen();
+      ControlProductKindSchema.parse(kind);
+      return readProductWithRawRecord(sqlite, owner, kind, id, prepared);
     },
     /** Materializes at most one bounded page; no cursor or transaction escapes. */
     list(kind: ControlProductKind, afterId = '', limit = CONTROL_PRODUCT_LIMITS.pageRows) {

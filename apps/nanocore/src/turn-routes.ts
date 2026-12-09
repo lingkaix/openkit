@@ -101,9 +101,8 @@ export async function startTurn(
     input,
     responseKind: 'turn',
     execute: async (commandReceipt) => {
-      const threadBusy = store
-        .listThreadTurns(input.workspaceId, input.threadId)
-        .some((turn) => !isSealedTurnTerminal(turn.status));
+      const threadBusy =
+        store.readThreadNavigationFacts(input.workspaceId, input.threadId).activeTurn !== null;
       if (threadBusy) {
         throw new TurnStartValidationError(
           'thread_busy',

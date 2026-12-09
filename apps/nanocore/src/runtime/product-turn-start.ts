@@ -19,7 +19,7 @@ import type { Actor } from '../auth/identity.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { type RuntimeConfigSnapshot, resolveDefaultAgentId } from '../config/runtime-config.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
-import type { CommandRequestRecord, FsStore } from '../lib/store.js';
+import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
 import type { ProviderCredentialResolver } from '../providers/registry.js';
 import {
@@ -271,12 +271,22 @@ export async function startProductTurn(input: StartProductTurnInput) {
     ]);
   // Repeat the existing pending predicate after opening, immediately before FIFO submission.
   function requireAvailableThread(): void {
+    const activeTurn =
+      'readThreadNavigationFacts' in input.store
+        ? input.store.readThreadNavigationFacts(input.input.workspaceId, input.input.threadId)
+            .activeTurn
+        : undefined;
+    const hasOtherActiveTurn =
+      activeTurn !== undefined
+        ? activeTurn !== null && activeTurn.id !== turnId
+        : input.store
+            .listThreadTurns(input.input.workspaceId, input.input.threadId)
+            .some(
+              (turn) =>
+                turn.id !== turnId && (turn.status === 'pending' || turn.status === 'running')
+            );
     if (
-      input.store
-        .listThreadTurns(input.input.workspaceId, input.input.threadId)
-        .some(
-          (turn) => turn.id !== turnId && (turn.status === 'pending' || turn.status === 'running')
-        ) ||
+      hasOtherActiveTurn ||
       input
         .coreDb!.sqlite.prepare(
           "SELECT 1 FROM scheduler_admission_entries WHERE workspace_id = ? AND thread_id = ? AND turn_id <> ? AND status = 'queued' LIMIT 1"
@@ -450,9 +460,19 @@ export async function startProductTurn(input: StartProductTurnInput) {
       throw new TurnStartValidationError('scheduler_admission_denied', error.message, 409);
     throw error;
   }
-  const existing = input.store
-    .listThreadTurns(input.input.workspaceId, input.input.threadId)
-    .find((turn) => turn.id === turnId);
+  const existing = (() => {
+    if ('getTurn' in input.store && typeof input.store.getTurn === 'function') {
+      try {
+        return input.store.getTurn(input.input.workspaceId, input.input.threadId, turnId);
+      } catch (error) {
+        if (error instanceof StoreRecordNotFoundError) return undefined;
+        throw error;
+      }
+    }
+    return input.store
+      .listThreadTurns(input.input.workspaceId, input.input.threadId)
+      .find((turn) => turn.id === turnId);
+  })();
   // The initiating command owns this cause at publication; its later expiry cannot erase it.
   // Other producers must supply their own cause rather than inherit an ordinary default.
   const triggerSource =

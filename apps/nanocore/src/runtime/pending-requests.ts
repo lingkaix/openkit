@@ -626,6 +626,24 @@ export function listThreadPendingRequests(
     .deferred();
 }
 
+/** Selects only Worker outcome deliveries targeting one Turn through the Thread-scoped index. */
+export function listWorkerOutcomePendingRequestsForTurn(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  deliveryTurnId: string
+): PendingRequestRecord[] {
+  const rows = sqlite
+    .prepare(
+      `SELECT ${SELECT_COLUMNS} FROM pending_requests
+       WHERE workspace_id = ? AND thread_id = ? AND delivery_turn_id = ?
+         AND delivery_cause = 'outcome' AND requester_kind = 'worker'
+       ORDER BY created_at ASC, request_id ASC`
+    )
+    .all(workspaceId, threadId, deliveryTurnId) as PendingRequestRow[];
+  return rows.map(parsePendingRequestRow);
+}
+
 /** Selects current pending work through the active Thread index; unreadable identities can remain inspect-only. */
 export function listOpenThreadPendingRequests(
   sqlite: Database.Database,

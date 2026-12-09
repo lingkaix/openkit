@@ -447,7 +447,7 @@ export async function dispatchOpenkitWorkTool(
     }
     throw error;
   }
-  if (!input.store.listAllItems().some((item) => item.id === raised.requestItemId)) {
+  if (!input.store.getItemLineage(raised.workspaceId, raised.requestItemId)) {
     await input.store.createItem({
       id: raised.requestItemId,
       owner: { kind: 'workspace', workspaceId: raised.workspaceId },

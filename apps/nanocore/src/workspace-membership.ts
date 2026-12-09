@@ -1,7 +1,7 @@
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
-import type { CoreDb } from './storage/db.js';
+import { type CoreDb, enterWorkspaceLifecycleTransition } from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import type { RecordWorkspaceOwnerMembershipInput } from './storage/workspace-owner-records.js';
@@ -21,16 +21,24 @@ async function publishPrivateWorkspace(
   const scope = nativeProductScope(core.dataRoot, { kind: 'server' });
   const path = scope.path;
   const database = `core:${path}`;
-  await client.open({
-    database,
-    path,
-    dataRoot: core.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  return client.privateWorkspace(database, input);
+  const releaseProjection =
+    'workspaceId' in input && typeof input.workspaceId === 'string'
+      ? enterWorkspaceLifecycleTransition(core.dataRoot, input.workspaceId)
+      : undefined;
+  try {
+    await client.open({
+      database,
+      path,
+      dataRoot: core.dataRoot,
+      create: false,
+      initialize: 'core',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    return await client.privateWorkspace(database, input);
+  } finally {
+    releaseProjection?.();
+  }
 }
 
 /** Awaits ordinary registration through the same Core owner; the command's User receipt remains later. */

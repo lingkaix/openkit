@@ -54,6 +54,8 @@ import type { ControlProductOwner } from './control-store-product-records.js';
 import {
   assertControlProductWriter,
   ControlProductPreconditionError,
+  getWorkspaceProductReadHandle,
+  hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import type { ControlSqlStatement } from './control-store-worker-protocol.js';
@@ -764,6 +766,17 @@ export function getCommandRequestRecord(
   }
 
   if (owner.scope === 'workspace') assertScopeAdmitted(dataRoot, 'workspace', owner.workspaceId);
+  if (owner.scope === 'workspace' && hasActiveWorkspaceMainReadHandle(path)) {
+    const shared = getWorkspaceProductReadHandle(path, {
+      kind: 'workspace',
+      workspaceId: owner.workspaceId,
+    });
+    return getCommandRequestRecordFromDb(
+      bindWorkspaceSqlite(shared.sqlite, dataRoot, owner.workspaceId),
+      key,
+      referenceTime
+    );
+  }
   // Every Core/Workspace/User observation uses the existing read-only owner, never a Main migration or pruning writer.
   const reader =
     owner.scope === 'core' || owner.scope === 'workspace'
@@ -806,6 +819,14 @@ function workspaceRecordExists(dataRoot: string, workspaceId: string): boolean {
   }
   const path = workspaceDbPath(dataRoot, workspaceId);
   if (!existsSync(path)) return false;
+  if (hasActiveWorkspaceMainReadHandle(path)) {
+    return (
+      getWorkspaceProductReadHandle(path, { kind: 'workspace', workspaceId }).get(
+        'workspace',
+        workspaceId
+      ) !== undefined
+    );
+  }
   const reader = openControlStoreProductReadHandle(path, { kind: 'workspace', workspaceId });
   try {
     return reader.get('workspace', workspaceId) !== undefined;

@@ -84,6 +84,11 @@ export type GoalDomainPolicyDependencies = {
         getTurnById(
           turnId: string
         ): Pick<ReturnType<FsStore['getTurnById']>, 'owner' | 'threadId' | 'status'>;
+        getTurnMetadata?(
+          workspaceId: string,
+          threadId: string,
+          turnId: string
+        ): Pick<ReturnType<FsStore['getTurnMetadata']>, 'status'>;
       };
       readonly files: Pick<RuntimeConfigFileService, 'readFile'>;
     }
@@ -329,7 +334,12 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
         (anchor.kind === 'thread' && anchor.id === context.taskThreadId) ||
         (anchor.kind === 'turn' &&
           anchor.id === context.turnId &&
-          !isSealedTurnTerminal(deps.store.getTurnById(anchor.id).status)))
+          !isSealedTurnTerminal(
+            (deps.store.getTurnMetadata
+              ? deps.store.getTurnMetadata(context.workspaceId, context.taskThreadId, anchor.id)
+              : deps.store.getTurnById(anchor.id)
+            ).status
+          )))
     );
   }
 

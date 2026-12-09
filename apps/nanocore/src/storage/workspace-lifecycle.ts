@@ -38,6 +38,7 @@ import {
 } from './control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import {
+  enterWorkspaceLifecycleTransition,
   openWorkspaceReadDb,
   readWorkspaceLifecycle,
   tryOpenImmutableArchivedWorkspaceDb,
@@ -189,132 +190,137 @@ export async function commitWorkspaceLifecycle(
   } = {}
 ): Promise<Fact> {
   const { coreDb, workspaceId } = owner;
-  const client = getControlStoreWorkerClient();
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: coreDb.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  if (!client.ownsWorkspaceFreeze(coreDb.dataRoot, workspaceId, freeze))
-    throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
-  if (options.actor)
-    admitWorkspaceLifecycle(owner, options.actor, edgeId === 'W4' && options.deleteAfter);
-  if (edgeId === 'W8' && (!options.actor || !options.receipt))
-    throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
-  const { from, to } = edges[edgeId];
-  if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
-  if (
-    (edgeId === 'W2' && fact.generation === null) ||
-    (edgeId === 'W3' && fact.generation !== null)
-  )
-    throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
-  if (
-    edgeId === 'W1' &&
-    (!options.receipt || fact.generation === null || options.generation !== fact.generation + 1)
-  )
-    throw workspaceLifecycleConflict('Workspace restore generation changed.');
-  if (edgeId === 'W6' && fact.deleteAfter)
-    throw workspaceLifecycleConflict('Workspace has a pending archive and delete.');
-  const deleteAfter =
-    options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
-  const now = new Date().toISOString();
-  const workspaceRestore =
-    edgeId === 'W1' && options.receipt && fact.generation !== null
-      ? {
-          workspaceId,
-          requestId: options.receipt.requestId,
-          ownerId: fact.ownerId,
-          actorId: options.actor?.userId ?? null,
-          revision: fact.revision,
-          generation: fact.generation,
-        }
-      : undefined;
-  const posting = client.bindWorkspaceLifecycleWrite(
-    database,
-    workspaceId,
-    freeze,
-    () => {
-      options.currentAuthority?.();
-      if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
-    },
-    workspaceRestore
-  );
-  await client.write(
-    database,
-    [
-      ...(edgeId === 'W8'
-        ? [
-            {
-              mode: 'get' as const,
-              sql: `SELECT 1 FROM workspace_registry AS registry
+  const releaseProjection = enterWorkspaceLifecycleTransition(coreDb.dataRoot, workspaceId);
+  try {
+    const client = getControlStoreWorkerClient();
+    const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
+    const database = `core:${scope.path}`;
+    await client.open({
+      database,
+      path: scope.path,
+      dataRoot: coreDb.dataRoot,
+      create: false,
+      initialize: 'core',
+      productOwner: scope.owner,
+      contentMount: scope.contentMount,
+    });
+    if (!client.ownsWorkspaceFreeze(coreDb.dataRoot, workspaceId, freeze))
+      throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
+    if (options.actor)
+      admitWorkspaceLifecycle(owner, options.actor, edgeId === 'W4' && options.deleteAfter);
+    if (edgeId === 'W8' && (!options.actor || !options.receipt))
+      throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
+    const { from, to } = edges[edgeId];
+    if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
+    if (
+      (edgeId === 'W2' && fact.generation === null) ||
+      (edgeId === 'W3' && fact.generation !== null)
+    )
+      throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
+    if (
+      edgeId === 'W1' &&
+      (!options.receipt || fact.generation === null || options.generation !== fact.generation + 1)
+    )
+      throw workspaceLifecycleConflict('Workspace restore generation changed.');
+    if (edgeId === 'W6' && fact.deleteAfter)
+      throw workspaceLifecycleConflict('Workspace has a pending archive and delete.');
+    const deleteAfter =
+      options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
+    const now = new Date().toISOString();
+    const workspaceRestore =
+      edgeId === 'W1' && options.receipt && fact.generation !== null
+        ? {
+            workspaceId,
+            requestId: options.receipt.requestId,
+            ownerId: fact.ownerId,
+            actorId: options.actor?.userId ?? null,
+            revision: fact.revision,
+            generation: fact.generation,
+          }
+        : undefined;
+    const posting = client.bindWorkspaceLifecycleWrite(
+      database,
+      workspaceId,
+      freeze,
+      () => {
+        options.currentAuthority?.();
+        if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
+      },
+      workspaceRestore
+    );
+    await client.write(
+      database,
+      [
+        ...(edgeId === 'W8'
+          ? [
+              {
+                mode: 'get' as const,
+                sql: `SELECT 1 FROM workspace_registry AS registry
                     JOIN users AS owner ON owner.id = registry.owner_user_id
                     WHERE registry.workspace_id = ? AND owner.id = ? AND owner.status = 'active'`,
-              parameters: [workspaceId, fact.ownerId],
-              expectRow: 'present' as const,
-            },
-          ]
-        : []),
-      {
-        mode: 'run',
-        sql: `UPDATE workspace_registry
+                parameters: [workspaceId, fact.ownerId],
+                expectRow: 'present' as const,
+              },
+            ]
+          : []),
+        {
+          mode: 'run',
+          sql: `UPDATE workspace_registry
           SET lifecycle_state = ?, active_db_generation = ?, delete_after = ?, revision = revision + 1, updated_at = ?
           WHERE workspace_id = ? AND lifecycle_state = ? AND revision = ?
             AND active_db_generation IS ? AND status = 'active'`,
-        parameters: [
-          to,
-          options.generation ?? fact.generation,
-          deleteAfter,
-          now,
-          workspaceId,
-          from,
-          fact.revision,
-          fact.generation,
-        ],
-        expectChanges: 1,
-      },
-      ...(options.receipt
-        ? [
-            {
-              mode: 'run' as const,
-              sql: `INSERT INTO idempotency_requests
+          parameters: [
+            to,
+            options.generation ?? fact.generation,
+            deleteAfter,
+            now,
+            workspaceId,
+            from,
+            fact.revision,
+            fact.generation,
+          ],
+          expectChanges: 1,
+        },
+        ...(options.receipt
+          ? [
+              {
+                mode: 'run' as const,
+                sql: `INSERT INTO idempotency_requests
             (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
             VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, NULL)`,
-              parameters: [
-                JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
-                options.receipt.command,
-                options.receipt.requestId,
-                JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
-                options.receipt.inputHash,
+                parameters: [
+                  JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
+                  options.receipt.command,
+                  options.receipt.requestId,
+                  JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+                  options.receipt.inputHash,
+                  workspaceId,
+                  options.receipt.result,
+                  now,
+                ],
+                expectChanges: 1,
+              },
+            ]
+          : []),
+        ...(edgeId === 'W8' && options.actor && options.receipt
+          ? [
+              ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
+              prepareWorkspaceDeletionTerminalAudit({
+                coreDb,
                 workspaceId,
-                options.receipt.result,
-                now,
-              ],
-              expectChanges: 1,
-            },
-          ]
-        : []),
-      ...(edgeId === 'W8' && options.actor && options.receipt
-        ? [
-            ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
-            prepareWorkspaceDeletionTerminalAudit({
-              coreDb,
-              workspaceId,
-              requestId: options.receipt.requestId,
-              actorId: options.actor.userId,
-              revision: fact.revision + 1,
-            }),
-          ]
-        : []),
-    ],
-    posting
-  );
-  return current(owner);
+                requestId: options.receipt.requestId,
+                actorId: options.actor.userId,
+                revision: fact.revision + 1,
+              }),
+            ]
+          : []),
+      ],
+      posting
+    );
+    return current(owner);
+  } finally {
+    releaseProjection();
+  }
 }
 
 /** Verifies an existing generation through a read-only Workspace connection. */

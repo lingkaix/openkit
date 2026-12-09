@@ -3,6 +3,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isMainThread } from 'node:worker_threads';
 import { isEntityId } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
@@ -21,6 +22,7 @@ import { resolveDataRoot } from '../config/data-root.js';
 import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store.js';
 import {
+  bindWorkspaceProductReaderResetHook,
   openControlStoreProductReadHandle,
   ownMainScopeReadHandle,
 } from './control-store-product-records.js';
@@ -456,14 +458,103 @@ export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: s
     | undefined;
 }
 
-/** Selects the Workspace row through the same existing Core reader when present. */
+export type WorkspaceLifecycleRow = NonNullable<ReturnType<typeof readWorkspaceLifecycle>>;
+
+const workspaceLifecycleProjection = new Map<string, Map<string, WorkspaceLifecycleRow>>();
+const activeWorkspaceLifecycleTransitions = new Map<string, number>();
+
+function lifecycleTransitionKey(corePath: string, workspaceId: string): string {
+  return `${corePath}\0${workspaceId}`;
+}
+
+/** Evicts one Workspace or an entire Data Root from the Main-thread lifecycle projection. */
+export function invalidateWorkspaceLifecycleProjection(
+  dataRoot: string,
+  workspaceId?: string
+): void {
+  const corePath = resolve(coreDbPath(dataRoot));
+  if (workspaceId === undefined) {
+    workspaceLifecycleProjection.delete(corePath);
+    return;
+  }
+  workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
+}
+
+/** Holds one Workspace uncached in the Main projection across an M2 lifecycle or registration transition. */
+export function enterWorkspaceLifecycleTransition(
+  dataRoot: string,
+  workspaceId: string
+): () => void {
+  const corePath = resolve(coreDbPath(dataRoot));
+  const key = lifecycleTransitionKey(corePath, workspaceId);
+  workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
+  activeWorkspaceLifecycleTransitions.set(
+    key,
+    (activeWorkspaceLifecycleTransitions.get(key) ?? 0) + 1
+  );
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
+    const remaining = (activeWorkspaceLifecycleTransitions.get(key) ?? 1) - 1;
+    if (remaining <= 0) activeWorkspaceLifecycleTransitions.delete(key);
+    else activeWorkspaceLifecycleTransitions.set(key, remaining);
+  };
+}
+
+bindWorkspaceProductReaderResetHook((selected) => {
+  if (selected === undefined) {
+    workspaceLifecycleProjection.clear();
+    return;
+  }
+  for (const corePath of workspaceLifecycleProjection.keys()) {
+    if (
+      corePath === selected ||
+      corePath.startsWith(`${selected}${sep}`) ||
+      selected.startsWith(`${dirname(dirname(corePath))}${sep}`)
+    ) {
+      workspaceLifecycleProjection.delete(corePath);
+    }
+  }
+});
+
+/** Selects the Workspace row from M2's transition-maintained Main projection, hydrating once on cold miss. */
 export function readWorkspaceLifecycleAtRoot(dataRoot: string, workspaceId: string) {
   const path = coreDbPath(dataRoot);
-  if (!sqlitePathExists(path)) return undefined;
-  // Generation selection uses raw SQL. Workspace reader opens do not need a Core ORM view.
+  if (!sqlitePathExists(path)) {
+    if (isMainThread) workspaceLifecycleProjection.delete(resolve(path));
+    return undefined;
+  }
+  if (!isMainThread) {
+    const core = openControlStoreProductReadHandle(path, { kind: 'server' });
+    try {
+      return readWorkspaceLifecycle(core.sqlite, workspaceId);
+    } finally {
+      core.close();
+    }
+  }
+  const corePath = resolve(path);
+  const transitioning =
+    (activeWorkspaceLifecycleTransitions.get(lifecycleTransitionKey(corePath, workspaceId)) ?? 0) >
+    0;
+  if (!transitioning) {
+    const projected = workspaceLifecycleProjection.get(corePath)?.get(workspaceId);
+    if (projected !== undefined) return projected;
+  }
+  // Generation selection uses raw SQL on cold miss; steady-state reads hit the transition projection.
   const core = openControlStoreProductReadHandle(path, { kind: 'server' });
   try {
-    return readWorkspaceLifecycle(core.sqlite, workspaceId);
+    const row = readWorkspaceLifecycle(core.sqlite, workspaceId);
+    if (row !== undefined && !transitioning) {
+      let byWorkspace = workspaceLifecycleProjection.get(corePath);
+      if (!byWorkspace) {
+        byWorkspace = new Map();
+        workspaceLifecycleProjection.set(corePath, byWorkspace);
+      }
+      byWorkspace.set(workspaceId, row);
+    }
+    return row;
   } finally {
     core.close();
   }

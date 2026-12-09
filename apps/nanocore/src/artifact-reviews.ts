@@ -258,6 +258,31 @@ export function listOpenArtifactReviewsForThreads(
   });
 }
 
+/** Lists validated Review owners targeting one exact follow-up Turn without scanning sibling Reviews. */
+export function listExportableArtifactReviewsForFollowUpTurn(
+  workspaceDb: WorkspaceDb,
+  followUpTurnId: string
+): readonly ExportableArtifactReview[] {
+  const rows = workspaceDb.sqlite
+    .prepare(
+      `${REVIEW_SELECT} WHERE workspace_id = ? AND follow_up_turn_id = ? ORDER BY artifact_id, artifact_version`
+    )
+    .all(workspaceDb.workspaceId, followUpTurnId) as ArtifactReviewRow[];
+  rows.forEach((row) => {
+    assertStoredReview(workspaceDb, row);
+  });
+  return rows.map((row) => {
+    const stored = readStoredReviewV1(row);
+    const judgements = parseReviewJson(row.judgementsJson);
+    JudgementRecordReaderSchema.array().parse(judgements);
+    return {
+      ...stored,
+      judgements: judgements as ArtifactReviewView['judgements'],
+      decisionRequestId: row.decisionRequestId,
+    };
+  });
+}
+
 /** Lists raw portable Review owners in stable identity order. @param workspaceDb Workspace database. @returns Private export rows retaining decision request proof. */
 export function listExportableArtifactReviews(
   workspaceDb: WorkspaceDb

@@ -47,6 +47,7 @@ import {
 } from './data-root-backup.js';
 import {
   type CoreDb,
+  enterWorkspaceLifecycleTransition,
   openWorkspaceReadDb,
   readWorkspaceLifecycle,
   type WorkspaceDb,
@@ -266,19 +267,24 @@ async function finishTarget(
   assertTargetRecoveryOwner(owner, core.dataRoot, workspaceId);
   if (owner.native)
     refuseScope(core.dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
-  return withTargetCore(owner, workspaceId, async (client, database) => {
-    const report = await client.recoveryTargetRegistration(
-      database,
-      {
-        ...targetCoreAuthority(owner, owned.admission_id, workspaceId),
-        expectedRevision: owned.revision,
-        proofHash: commandInputHash(owned.proof),
-      },
-      owner.native?.freeze
-    );
-    deps.atBoundary?.('after-registration-commit');
-    return report;
-  });
+  const endTransition = enterWorkspaceLifecycleTransition(core.dataRoot, workspaceId);
+  try {
+    return await withTargetCore(owner, workspaceId, async (client, database) => {
+      const report = await client.recoveryTargetRegistration(
+        database,
+        {
+          ...targetCoreAuthority(owner, owned.admission_id, workspaceId),
+          expectedRevision: owned.revision,
+          proofHash: commandInputHash(owned.proof),
+        },
+        owner.native?.freeze
+      );
+      deps.atBoundary?.('after-registration-commit');
+      return report;
+    });
+  } finally {
+    endTransition();
+  }
 }
 
 /** A rejected placement retains its private proof for the existing abandon command. */
