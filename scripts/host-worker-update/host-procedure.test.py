@@ -97,7 +97,7 @@ class InputTests(unittest.TestCase):
     """Retained input comparisons keep private values in memory."""
 
     def test_secret_change_affects_private_comparison_without_exposing_token_hash(self):
-        """Public rollback-copy digest uses metadata; install compares actual bytes privately."""
+        """Public retained-input digest uses metadata; install compares actual bytes privately."""
         env = ("OPENKIT_NANOHOST_IDENTITY_ID=synthetic\n"
                "OPENKIT_NANOHOST_DEPLOYMENT_ID=synthetic\n"
                "OPENKIT_NANOHOST_NANOCORE_RENDEZVOUS_URL=https://example.test/native\n")
