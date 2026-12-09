@@ -62,7 +62,7 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 | --- | --- | --- | --- |
 | Safety baseline | The eight strict concerns listed in root AGENTS.md that stay strict for every task. | All work | Root AGENTS.md |
 | Validated test harness | An executable test harness used as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
-| Consultation outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a consultation. The consultant advises and the lead decides. | Process | docs/roles/consultant.md (CN-6) |
+| Consultation outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a consultation. The consultant advises and the primary decides. | Process | docs/roles/consultant.md (CN-6) |
 | Model tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
 | All usages | The complete set of places that use a symbol, file, or record, found by impact analysis before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
 | Rebuild test | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a rebuild probe samples it. | Documentation | legacy:docs/specs/20260719-verification_calibration.md |
@@ -122,7 +122,7 @@ A retired term does not return (AGENTS.md T-5). `scripts/validate-agent-session-
 | done line | `/\bdone lines?\b/iu` | prose | definition of done | block | — |
 | Agent-Near Context | `/\bagent-near context\b/iu` | prose | Context Package | block | — |
 | transport projection | `/\btransport projections?\b/iu` | prose | transport binding | block | — |
-| terminal-affiliated | `/\bterminal-affiliated\b/iu` | prose | candidate completion event or matching terminal Turn event | block | — |
+| terminal-affiliated | `/\b(?:terminal-affiliated\|canonical exact-owner terminal)\b/iu` | prose | candidate completion event or matching terminal Turn event | block | — |
 | rebuild probe | `/\brebuild (?:probe\|question)\b/iu` | prose | clean-room rebuild | report | — |
 | two handles | `/\btwo handles\b/iu` | prose | intent documents | report | — |
 | intent handles | `/\bintent handles?\b/iu` | prose | intent documents | report | — |

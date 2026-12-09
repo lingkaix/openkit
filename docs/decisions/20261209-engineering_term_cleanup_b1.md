@@ -40,6 +40,10 @@ B1 renames the approved non-S5, non-handle terms, deletes the dead glossary entr
 - `docs/glossary.md` Project-Specific Terms, Overloaded Words, Collisions, and Retired Terms.
 - The retired-term check in `scripts/validate-agent-session-terminology.mjs`.
 - The B1 wording in the role files, Core documents, cookbooks, and tests named by terms-audit r3 rows R1–R8, R10–R12b, R14–R16, and N1–N10, N12–N14. N11 is not applied.
+- F1: `docs/core/protocol.md` lines 512 and 517 say matching terminal Turn event, and the terminal-affiliated guard also blocks `canonical exact-owner terminal`. No other hits, including S5.
+- F2: consultant inputs say work state, CONTRIBUTING uses section-P terms, and the live-acceptance cookbook maps observations to issues.
+- F3: consultation outcomes say the primary decides.
+- Notes: the workflows README sentence starts with a capital, and the change-plan residue is closed with F2.
 
 ## Reasoning
 

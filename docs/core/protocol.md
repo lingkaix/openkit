@@ -509,12 +509,12 @@ After such a validation failure, the failed subscription exposes no private curs
 
 Observable conformance branches are:
 
-- A canonical exact-owner terminal above the cursor advances the cursor, is delivered once as terminal proof, and ends subscription processing.
+- A matching terminal Turn event above the cursor advances the cursor, is delivered once as terminal proof, and ends subscription processing.
 - A valid candidate completion event above the cursor advances the cursor, produces no consumer event or terminal proof, and permits a later matching terminal Turn event through continued processing or replay from that advanced cursor.
 - An invalid outer envelope or applicable embedded record leaves the cursor unchanged, produces a validation failure rather than a delivered or silently withheld event, stops automatic reconnect and further processing, and leaves Turn terminality to an authoritative record.
 - A validated stale or duplicate envelope remains ignorable under the existing sequence rule and does not alter terminal proof.
 
-When the client cursor is already at or beyond a retained canonical exact-owner terminal, a transport MAY project terminal replay without sending another event, but only as an explicit status-aware confirmation. An opaque connection close, transport error, or callback is never terminal proof by itself. Core Protocol owns the classification, cursor, delivery, termination, and recovery semantics above; `docs/core/communication.md` and client contracts own only their concrete projections and MUST preserve them.
+When the client cursor is already at or beyond a retained matching terminal Turn event, a transport MAY project terminal replay without sending another event, but only as an explicit status-aware confirmation. An opaque connection close, transport error, or callback is never terminal proof by itself. Core Protocol owns the classification, cursor, delivery, termination, and recovery semantics above; `docs/core/communication.md` and client contracts own only their concrete projections and MUST preserve them.
 
 ## Commands
 

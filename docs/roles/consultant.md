@@ -9,7 +9,7 @@ Use this role for the independent check of a proposal before substantial investm
 
 Tier: frontier.
 
-Inputs: source intent, decisions, the proposal or checkpoint, the actual artifact state, and named evidence first. Read local guides and code only to test the direction. The producer's narrative is withheld until you have your own view.
+Inputs: source intent, decisions, the proposal or work state, the actual artifact state, and named evidence first. Read local guides and code only to test the direction. The producer's narrative is withheld until you have your own view.
 
 Leading words: Essential versus Accidental Complexity; Closure property; Additivity and data-directed design; YAGNI; Chesterton's Fence; Open-Closed Principle at an existing variation point; Tolerant Reader.
 

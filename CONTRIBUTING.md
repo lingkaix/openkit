@@ -97,9 +97,9 @@ pnpm test
 pnpm lint
 ```
 
-### 3. Execute A Material Agent Change
+### 3. Execute A Consequential Agent Change
 
-For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow the process rules in [root `AGENTS.md`](./AGENTS.md) (section P). Preserve append-only user Intent, keep a rewritable checkpoint, predict the observable change before a material action, and revise the method when evidence defeats its premise.
+For multi-agent, cross-package, public-contract, durable-state, strict-effect, or long-running work, follow the process rules in [root `AGENTS.md`](./AGENTS.md) (section P). Keep governing intent and decisions in their owners, track active units in work state, predict the expected failure or observable change before a check or consequential action, and revise the method when evidence defeats its premise.
 
 Compose independent roles in proportion to consequence, uncertainty, effect cost, and producer bias rather than following a fixed sequence. Before accepting work, inspect the actual diff, bytes, or named execution output; a producer report is not enough. Parallel dispatch must name write ownership, and the same repository path may have only one writer at a time.
 
