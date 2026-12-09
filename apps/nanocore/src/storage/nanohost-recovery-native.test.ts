@@ -57,6 +57,7 @@ import {
   classifyNanoHostAttemptsAfterRestart,
   runNanoHostAttemptRecoveryMaintenance,
 } from '../runtime/nanohost-attempt-recovery.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
@@ -124,8 +125,12 @@ import {
 import {
   releaseWorkerStorageAttachment,
   type WriteNanoHostStorageRelease,
+  workerStorageDefaultWorkSlotRef,
 } from '../runtime/worker-storage-bindings.js';
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  verifyWorkspaceCaptureAtGateInDb,
+} from '../runtime/workspace-reconciliation-read.js';
 import {
   acceptWorkspaceBaseline,
   authorizeWorkspaceBaselineInitialization,
@@ -176,7 +181,12 @@ import {
   releaseCoreNanoHostTerminalInDb,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
-import { openAdmittedWorkspaceReadDb, openCoreDb, readWorkspaceLifecycle } from './db.js';
+import {
+  openAdmittedWorkspaceReadDb,
+  openCoreDb,
+  openWorkspaceReadDb,
+  readWorkspaceLifecycle,
+} from './db.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
@@ -901,6 +911,26 @@ it('requires the exact Core final decision and replays only the same retained Na
 async function admitOriginal(prepareWorkspace = false, submitNative = true) {
   const f = await queuedSubmission(submitNative);
   const root = mkdtempSync(join(tmpdir(), 'nanohost-original-binding-'));
+  // The real binding runs this gate in the storage worker; this Native fixture has no Core root.
+  const verifyCaptureAtGate: NanoHostOwnerBinding['verifyCaptureAtGate'] = async (input) =>
+    ('sandboxBindingRef' in input
+      ? readNanoHostWorkspaceCaptureAnchors({ sqlite: f.owner.sqlite }, input.sandboxBindingRef)
+      : [getWorkerBackendSession({ sqlite: f.owner.sqlite }, input.attemptId)]
+    ).flatMap((anchor) => {
+      if (!anchor) throw new Error('Workspace capture anchor is absent.');
+      const workspace = openWorkspaceReadDb(root, anchor.workspaceId);
+      try {
+        return verifyWorkspaceCaptureAtGateInDb(
+          workspace,
+          anchor,
+          'requiredBoundary' in input ? input.requiredBoundary : undefined,
+          'successorAttemptId' in input ? input.successorAttemptId : undefined
+        );
+      } finally {
+        workspace.sqlite.close();
+      }
+    });
+  Object.assign(f.owner.storage.owner, { verifyCaptureAtGate });
   const core = openCoreDb(root);
   onTestFinished(() => disposeTestStore(root, core));
   applyMigrations(core);
@@ -2403,7 +2433,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
       agentSessionId: successorSessionId,
       packageSnapshotId: inputRef,
       agentId: 'agent-1',
-      workSlotRef: `slot_${successorThreadId}`,
+      workSlotRef: workerStorageDefaultWorkSlotRef(successorWorkspaceId, successorThreadId),
       storageChoice: null,
       credentialDeclarations: [],
       capabilityIds: [],
@@ -2864,14 +2894,26 @@ it.each(['reusable', 'live sibling'] as const)(
     const successorTurnId = testEntityId('tu', 'idle-close-successor');
     const successorSessionId = testEntityId('as', 'idle-close-successor');
     const successorAttemptId = testEntityId('attempt', 'idle-close-successor');
+    const successorThreadId = testEntityId('th', 'idle-close-successor');
     const successor = AgentEnvironmentPackageSchema.parse({
       ...pkg,
       snapshotId: 'successor-idle-harness',
       scope: {
         ...pkg.scope,
-        threadId: testEntityId('th', 'idle-close-successor'),
+        threadId: successorThreadId,
         turnId: successorTurnId,
         agentSessionId: successorSessionId,
+      },
+      // An incompatible successor with no storage choice gets its Thread's default work slot.
+      extensions: {
+        ...pkg.extensions,
+        openkit: {
+          ...extensions,
+          workerStorage: {
+            ...extensions.workerStorage,
+            workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, successorThreadId),
+          },
+        },
       },
       // Different Threads alone can turn over on one resident. Exercise true physical incompatibility.
       runtime: {

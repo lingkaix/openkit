@@ -18,7 +18,10 @@ import {
   restoreNanoHostSandboxAdmissionIfSafe,
 } from '../runtime/nanohost-harness.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
-import { createAndReserveWorkerStorageAttachment } from '../runtime/worker-storage-bindings.js';
+import {
+  createAndReserveWorkerStorageAttachment,
+  workerStorageDefaultWorkSlotRef,
+} from '../runtime/worker-storage-bindings.js';
 import { recordWorkspaceCaptureRecovery } from '../runtime/workspace-reconciliation-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
@@ -268,7 +271,7 @@ async function fixture(capture = false, drain = true, idle = false) {
       agentSessionId: successorAgentSessionId,
       packageSnapshotId,
       agentId: 'restore-agent',
-      workSlotRef: `slot_${threadId}`,
+      workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
       storageChoice: null,
       credentialDeclarations: [],
       capabilityIds: [],

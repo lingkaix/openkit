@@ -68,6 +68,7 @@ import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
 } from '../storage/control-store-worker-client.js';
+import type { NanoHostCaptureGateInput } from '../storage/control-store-worker-protocol.js';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import {
   inspectAcceptedNanoHostFinalInDb,
@@ -137,10 +138,7 @@ import {
 } from './agent-environment.js';
 import { publishCoreJournal } from './core-journal-owner.js';
 import { readSandboxReleaseRefusalFence } from './core-journal-records.js';
-import {
-  readReleasedSandboxRefusalPredecessor,
-  readSchedulerRetirementSelection,
-} from './execution-attempt-records.js';
+import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
   commitClosingSchedulerAttemptFence,
@@ -409,7 +407,9 @@ import {
   hasOriginalWorkspaceCaptureSource,
   hasPendingWorkspaceCapture,
   listWorkspaceReconciliationRecords,
+  type VerifiedWorkspaceCapture,
   verifyWorkspaceCaptureAtGateInDb,
+  verifyWorkspaceCaptureSourcesAtGate,
 } from './workspace-reconciliation-records.js';
 import {
   beginWorkspaceCaptureWrite,
@@ -451,9 +451,11 @@ export interface TurnExecutorFactoryEnv {
 type NanoHostLifecycleOwner = Pick<
   AdmittedNanoHostTransportStorage['owner'],
   'harnessLifecycle' | 'read' | 'releaseRefusal'
-> & { readonly workerStorageBinding: WriteNanoHostStorageTransition } & Partial<
-    Pick<NanoHostOwnerBinding, 'readWorkerCompletion' | 'commitCleanupOnly'>
-  >;
+> & { readonly workerStorageBinding: WriteNanoHostStorageTransition } & Pick<
+    NanoHostOwnerBinding,
+    'verifyCaptureAtGate'
+  > &
+  Partial<Pick<NanoHostOwnerBinding, 'readWorkerCompletion' | 'commitCleanupOnly'>>;
 
 export interface AdmittedNanoHostIdleSandbox {
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -1837,6 +1839,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
         )
           throw new Error('NanoHost member close no longer matches the sealed original.');
+        // B09 eligibility can lapse after the Native member seal; a lapse drains A.
         if (idleClose.memberHandoff && idleClose.successorAttemptId) {
           assertCurrentSchedulerRetirementSelection(this.coreDb, {
             attemptId: idleClose.successorAttemptId,
@@ -1844,7 +1847,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             warmHandoff: true,
           });
         }
-        this.verifySessionCaptureAtGate(session, 'successor');
         const departure = pending.closeDeparture;
         if (
           idleClose.memberHandoff &&
@@ -1884,6 +1886,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         readRetainedV1(dispatched, () => dispatched);
       };
+      // The Native member seal checked B09 eligibility; the storage worker reruns the capture gate.
+      await this.verifyCaptureAtGate({
+        attemptId: session.attemptId,
+        requiredBoundary: 'successor',
+        ...(idleClose.memberHandoff && idleClose.successorAttemptId
+          ? { successorAttemptId: idleClose.successorAttemptId }
+          : {}),
+      });
       await this.afterWorkerControlAcknowledgement(requireIdleClose, signal);
       if (idleClose.memberHandoff) setLaunchCheck?.(requireIdleClose);
       if (
@@ -1982,13 +1992,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         this.workspaceCollectionIdentity(session, 'baseline');
         const { environmentPackage } = session;
         assertCurrentWorkerCredentialAuthority(this.coreDb, environmentPackage);
-        if (readSchedulerRetirementSelection(this.coreDb, session.attemptId)) {
-          assertCurrentSchedulerRetirementSelection(this.coreDb, {
-            attemptId: session.attemptId,
-            stage: 'carriage',
-            expectedPackageSnapshotId: environmentPackage.snapshotId,
-          });
-        }
+        assertCurrentSchedulerRetirementSelection(this.coreDb, {
+          attemptId: session.attemptId,
+          stage: 'carriage',
+          expectedPackageSnapshotId: environmentPackage.snapshotId,
+          whenPresent: true,
+        });
         for (const declaration of environmentPackage.credentials.declarations) {
           if (declaration.visibility !== 'runtime-env' && declaration.visibility !== 'runtime-file')
             continue;
@@ -4654,48 +4663,48 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
-  /** Verifies committed capture bytes and continuation for one session at a destructive gate. */
-  private verifySessionCaptureAtGate(
-    session: NanoHostBackendTurnSession,
-    requiredBoundary?: 'turn-end' | 'release' | 'successor'
-  ): void {
-    const anchor = this.readNanoHost((native) =>
-      getWorkerBackendSession(native, session.attemptId)
-    );
-    if (!anchor) throw new WorkspaceCaptureRecoveryRequired('Workspace capture anchor is absent.');
-    const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, anchor.workspaceId);
+  /**
+   * Runs the capture gate in the storage worker, then compares each verified receipt with its
+   * original raw source. A root without a NanoHost owner keeps its Native records in Core.
+   */
+  private async verifyCaptureAtGate(input: NanoHostCaptureGateInput): Promise<void> {
+    const owner = this.nanoHostOwner;
+    if (owner?.state === 'unavailable') this.unavailableNanoHostRuntime();
     try {
-      verifyWorkspaceCaptureAtGateInDb(db, anchor, requiredBoundary);
+      await verifyWorkspaceCaptureSourcesAtGate(
+        this.coreDb.dataRoot,
+        owner ? await owner.value.verifyCaptureAtGate(input) : this.verifyCoreCaptureAtGate(input)
+      );
     } catch (error) {
       throw new WorkspaceCaptureRecoveryRequired(
         'Original Workspace capture verification failed at destructive gate.',
         { cause: error }
       );
-    } finally {
-      db.sqlite.close();
     }
   }
 
-  /** Verifies every anchored capture on a Sandbox right before physical teardown hits the wire. */
-  private verifySandboxCaptureAtGate(sandboxBindingRef: string): void {
-    for (const anchor of this.readNanoHost((native) =>
-      readNanoHostWorkspaceCaptureAnchors(native, sandboxBindingRef)
-    )) {
-      const admitted = isScopeAdmitted(this.coreDb.dataRoot, 'workspace', anchor.workspaceId);
-      const db = admitted
+  /** A root without a NanoHost owner keeps its Native records in Core, so Main runs the gate. */
+  private verifyCoreCaptureAtGate(input: NanoHostCaptureGateInput): VerifiedWorkspaceCapture[] {
+    const anchors =
+      'sandboxBindingRef' in input
+        ? readNanoHostWorkspaceCaptureAnchors(this.coreDb, input.sandboxBindingRef)
+        : [getWorkerBackendSession(this.coreDb, input.attemptId)];
+    return anchors.flatMap((anchor) => {
+      if (!anchor) throw new Error('Workspace capture anchor is absent.');
+      const db = isScopeAdmitted(this.coreDb.dataRoot, 'workspace', anchor.workspaceId)
         ? openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, anchor.workspaceId)
         : this.openRetiringWorkspaceDb(anchor.workspaceId);
       try {
-        verifyWorkspaceCaptureAtGateInDb(db, anchor);
-      } catch (error) {
-        throw new WorkspaceCaptureRecoveryRequired(
-          'Original Workspace capture verification failed at destructive gate.',
-          { cause: error }
+        return verifyWorkspaceCaptureAtGateInDb(
+          db,
+          anchor,
+          'requiredBoundary' in input ? input.requiredBoundary : undefined,
+          'successorAttemptId' in input ? input.successorAttemptId : undefined
         );
       } finally {
         db.sqlite.close();
       }
-    }
+    });
   }
 
   /** Checks exact durable backend keys, never a filesystem inventory or a replacement attachment. */
@@ -10985,6 +10994,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
         : undefined;
       const assertAuthority = await recheckAuthority?.();
+      // The storage worker runs the capture gate; the returned check keeps the anchor comparison.
+      if (cleanupTarget)
+        await this.verifyCaptureAtGate({ sandboxBindingRef: cleanupTarget.sandboxBindingRef });
       if (servingArtifact)
         await this.afterWorkerControlAcknowledgement(
           () => this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch),
@@ -11010,7 +11022,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             )
           )
             throw new Error('NanoHost wider cleanup capture ownership changed.');
-          this.verifySandboxCaptureAtGate(cleanupTarget.sandboxBindingRef);
           // Core, native-operation and binding facts can change during the journal reads.
           for (const other of others()) {
             const anchor = this.readNanoHost((native) =>
@@ -12317,7 +12328,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
         sealed = true;
       }
-      this.verifySessionCaptureAtGate(session, 'successor');
       const closed = await this.queueAndWaitForHarnessOperation(session, 'session.close', {
         agentSessionId: inspection.agentSessionId,
         agentSessionRuntimeBindingId: inspection.agentSessionRuntimeBindingId,

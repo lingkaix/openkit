@@ -293,6 +293,7 @@ import {
   isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
+  type NanoHostCaptureGateInput,
   type NanoHostFinalGuard,
   type NanoHostLocalBackendSessionInput,
   type NanoHostLocalWorkerImageInput,
@@ -907,6 +908,10 @@ export interface NanoHostOwnerBinding
     kernel: NanoHostRuntimeTargetEpochKernel,
     original: NanoHostRuntimeTargetTransition
   ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>>;
+  /** Runs the exact SQLite capture gate in the storage worker and returns its verified receipts. */
+  verifyCaptureAtGate(
+    input: NanoHostCaptureGateInput
+  ): Promise<import('../runtime/workspace-reconciliation-read.js').VerifiedWorkspaceCapture[]>;
   /** Runs a synchronous projection on the captured query-only generation. */
   read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
   /** Waits for a serving acknowledgement without reading an unsettled outcome. */
@@ -5222,6 +5227,35 @@ class ControlStoreWorkerClient {
             );
           },
           workerControlFinalStatus,
+          // The gate is a read. It keeps the write-pending state of this opening unchanged.
+          verifyCaptureAtGate: async (input) => {
+            assertCurrent();
+            const current = () => {
+              assertCurrent();
+              return true;
+            };
+            const reply = (await this.request(
+              {
+                operation: 'nanohost-owner',
+                database,
+                openingRequestId,
+                mutation: { kind: 'capture-gate', input },
+              },
+              undefined,
+              undefined,
+              false,
+              undefined,
+              [],
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              current
+            )) as Extract<Success, { operation: 'nanohost-owner' }>;
+            current();
+            return (reply.result as Extract<NanoHostOwnerMutationResult, { kind: 'capture-gate' }>)
+              .value;
+          },
           harnessLifecycle: async (input) => {
             if (
               input.kind === 'session-binding.open' ||

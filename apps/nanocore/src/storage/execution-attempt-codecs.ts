@@ -123,7 +123,7 @@ export const ControlExecutionAttemptInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('observe-closing-fence'),
       correlation,
-      fenceRef: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/),
+      fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
       ...clock,
     })
     .strict(),

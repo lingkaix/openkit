@@ -17,7 +17,10 @@ import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/wo
 import {
   hasPendingWorkspaceCapture,
   listWorkspaceReconciliationRecords,
+  recordWorkspaceCaptureRecovery,
+  resolveWorkspaceReconciliationRecord,
   verifyWorkspaceCaptureAtGateInDb,
+  verifyWorkspaceCaptureSourcesAtGate,
 } from '../runtime/workspace-reconciliation-records.js';
 import {
   acceptWorkspaceBaseline,
@@ -669,13 +672,21 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
   }
 });
 
+/** Runs the complete last capture gate: exact receipts and continuations, then raw sources. */
+async function lastGate(f: Fixture, boundary: 'turn-end' | 'release' | 'successor') {
+  await verifyWorkspaceCaptureSourcesAtGate(
+    f.root,
+    verifyWorkspaceCaptureAtGateInDb(f.db, f.anchor, boundary)
+  );
+}
+
 it('refuses changed capture bytes at the destructive gate and on recovery readback', async () => {
   const f = await fixture();
   await openNative(f);
   await acceptWorkspaceCapture(f.db, f.identity, f.source.result, f.source.candidate, f.source);
-  expect(() => verifyWorkspaceCaptureAtGateInDb(f.db, f.anchor, 'turn-end')).not.toThrow();
+  await expect(lastGate(f, 'turn-end')).resolves.toBeUndefined();
 
-  // Mutating the preserved raw capture source bytes must fail closed before destructive teardown.
+  // The original source is still present, so a changed byte must refuse at the last gate itself.
   const rawCandidatePath = join(
     f.root,
     'workspaces',
@@ -690,7 +701,12 @@ it('refuses changed capture bytes at the destructive gate and on recovery readba
   const mutated = Buffer.from(originalRaw);
   mutated[0] = mutated[0]! ^ 0xff;
   writeFileSync(rawCandidatePath, mutated);
-  await expect(hasPendingWorkspaceCapture(f.core, f.db, f.anchor)).rejects.toThrow();
+  await expect(lastGate(f, 'turn-end')).rejects.toThrow(
+    'Workspace capture source candidate digest conflicts.'
+  );
+  await expect(hasPendingWorkspaceCapture(f.coreDb, f.db, f.anchor)).rejects.toThrow(
+    'Workspace capture source candidate digest conflicts.'
+  );
   writeFileSync(rawCandidatePath, originalRaw);
 
   // Tampering committed candidate bytes in SQLite must fail closed at the destructive gate.
@@ -701,7 +717,45 @@ it('refuses changed capture bytes at the destructive gate and on recovery readba
     )
     .run(mutated, f.identity.workspaceId, f.identity.collectionId);
   f.db.sqlite.pragma('query_only = ON');
-  expect(() => verifyWorkspaceCaptureAtGateInDb(f.db, f.anchor, 'turn-end')).toThrow(
+  await expect(lastGate(f, 'turn-end')).rejects.toThrow(
     'Workspace collection committed candidate identity is invalid.'
+  );
+});
+
+it('refuses at the last gate a committed receipt that the exact receipt reader refuses', async () => {
+  const f = await fixture();
+  await openNative(f);
+  await acceptWorkspaceCapture(f.db, f.identity, f.source.result, f.source.candidate, f.source);
+  await expect(lastGate(f, 'turn-end')).resolves.toBeUndefined();
+  const { result_json: resultJson } = f.db.sqlite
+    .prepare(
+      'SELECT result_json FROM workspace_snapshot_collections WHERE workspace_id = ? AND collection_id = ?'
+    )
+    .get(f.identity.workspaceId, f.identity.collectionId) as { result_json: string };
+  const { head: _head, ...withoutHead } = JSON.parse(resultJson) as Record<string, unknown>;
+  f.db.sqlite.pragma('query_only = OFF');
+  f.db.sqlite
+    .prepare(
+      'UPDATE workspace_snapshot_collections SET result_json = ? WHERE workspace_id = ? AND collection_id = ?'
+    )
+    .run(JSON.stringify(withoutHead), f.identity.workspaceId, f.identity.collectionId);
+  f.db.sqlite.pragma('query_only = ON');
+  expect(() => readWorkspaceCollection(f.db, f.identity)).toThrow();
+  await expect(lastGate(f, 'turn-end')).rejects.toThrow();
+});
+
+it('lets an abandon satisfy only its own capture boundary at the last gate', async () => {
+  const f = await fixture();
+  recordWorkspaceCaptureRecovery(f.db, f.anchor, f.identity, f.source);
+  resolveWorkspaceReconciliationRecord({
+    workspaceDb: f.db,
+    workspaceId: f.identity.workspaceId,
+    reconciliationRecordId: `wrr_capture_${f.identity.collectionId}`,
+    decision: 'abandon',
+    decidedAt: timestamp,
+  });
+  await expect(lastGate(f, 'turn-end')).resolves.toBeUndefined();
+  await expect(lastGate(f, 'successor')).rejects.toThrow(
+    'Workspace capture receipt is required before destructive work.'
   );
 });

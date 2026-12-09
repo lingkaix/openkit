@@ -113,6 +113,10 @@ import {
 } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
+  StoredCollectionResultSchema,
+  WorkspaceCollectionIdentitySchema,
+} from '../runtime/workspace-snapshot-chain.js';
+import {
   type ControlMaterialCommandResult,
   ControlMaterialCommandResultSchema,
   type ControlMaterialWireInput,
@@ -1045,7 +1049,23 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
     .optional(),
 });
 
+/** Capture gate scope: one attempt and its required boundary, or every anchor on one Sandbox. */
+const nanoHostCaptureGateInput = z.union([
+  z.strictObject({
+    attemptId: z.string().min(1),
+    requiredBoundary: z.enum(['turn-end', 'release', 'successor']),
+    successorAttemptId: z.string().min(1).optional(),
+  }),
+  z.strictObject({ sandboxBindingRef: z.string().min(1) }),
+]);
+/** Scope of one storage-worker capture gate read. */
+export type NanoHostCaptureGateInput = z.infer<typeof nanoHostCaptureGateInput>;
+
 const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('capture-gate'),
+    input: nanoHostCaptureGateInput,
+  }),
   z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),
   z.strictObject({
     kind: z.literal('runtime-target'),
@@ -1146,6 +1166,10 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
 
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
+  | {
+      readonly kind: 'capture-gate';
+      readonly input: NanoHostCaptureGateInput;
+    }
   | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
@@ -1245,6 +1269,15 @@ const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
 ]) satisfies z.ZodType<StorageResult<'nanohost', ControlRuntimeTargetResult>>;
 
 const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('capture-gate'),
+    value: z.array(
+      z.strictObject({
+        identity: WorkspaceCollectionIdentitySchema,
+        result: StoredCollectionResultSchema,
+      })
+    ),
+  }),
   z.strictObject({ kind: z.literal('transport'), value: ControlNanoHostTransportResultSchema }),
   z.strictObject({ kind: z.literal('runtime-target'), value: nanoHostTargetResultSchema }),
   z.strictObject({ kind: z.literal('begin-retirement'), value: z.null() }),

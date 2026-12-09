@@ -315,7 +315,7 @@ export const NanoHostRetirementProofSchema = z
     attemptId: text,
     createRequestId: text,
     placementDigest: digest,
-    fenceRef: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/),
+    fenceRef: digest,
     claim: claimRef,
     membership: RetirementMembershipSchema.optional(),
     stop: committedStop,
@@ -326,10 +326,6 @@ export const NanoHostRetirementProofSchema = z
       connectionGeneration: z.number().int().positive().safe(),
     }),
   })
-  .refine(
-    ({ fenceRef, stop }) => stop.proofKind !== 'exact' || fenceRef.startsWith('sha256:'),
-    'Exact Stop fenceRef must carry the sha256 digest prefix.'
-  )
   .refine(
     ({ claim, membership }) =>
       membership === undefined ||

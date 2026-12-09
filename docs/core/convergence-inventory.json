@@ -1580,8 +1580,8 @@
           "kind": "wire-schema",
           "symbol": "NanoHostPhysicalEpochSchema",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 820,
-          "lineEnd": 820
+          "lineStart": 824,
+          "lineEnd": 824
         }
       ],
       "tests": [
@@ -1802,8 +1802,8 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 841,
-          "lineEnd": 841
+          "lineStart": 845,
+          "lineEnd": 845
         }
       ],
       "tests": [

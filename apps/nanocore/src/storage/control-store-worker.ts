@@ -126,6 +126,7 @@ import {
 } from '../runtime/goal-owner.js';
 import { StoredGoalCompletionCandidateV1Schema } from '../runtime/goal-retained-v1.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
 import {
   acknowledgeNanoHostHarnessResult,
   drainNanoHostSandboxAdmission,
@@ -169,6 +170,10 @@ import {
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
 import { WorkspaceCollectionError } from '../runtime/workspace-collect-wire.js';
+import {
+  type VerifiedWorkspaceCapture,
+  verifyWorkspaceCaptureAtGateInDb,
+} from '../runtime/workspace-reconciliation-read.js';
 import {
   PreservedWorkspaceCaptureRefusal,
   type RawWorkspaceCapture,
@@ -270,6 +275,7 @@ import {
   type ControlProductTransition,
   closeWorkspaceProductReadHandles,
   decode as decodeControlProduct,
+  openControlStoreProductReadHandle,
   readProduct,
 } from './control-store-product-records.js';
 import {
@@ -331,6 +337,7 @@ import {
   isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
+  type NanoHostCaptureGateInput,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
   NanoHostOwnerRefusalSchema,
@@ -2291,6 +2298,41 @@ function applySandboxReleaseRefusalDrain(
     .immediate();
 }
 
+/**
+ * Runs the exact SQLite capture gate in the storage worker, so Main opens no Workspace file.
+ * @param owner NanoHost Native connection that holds the capture anchors.
+ * @param dataRoot Data Root of the Native and Workspace stores.
+ * @param input One attempt with its required boundary, or every anchor on one Sandbox.
+ * @returns Verified receipts; the caller compares them with any raw source that still exists.
+ */
+function verifyNanoHostCaptureAtGate(
+  owner: { readonly sqlite: Database.Database },
+  dataRoot: string,
+  input: NanoHostCaptureGateInput
+): VerifiedWorkspaceCapture[] {
+  const anchors =
+    'sandboxBindingRef' in input
+      ? readNanoHostWorkspaceCaptureAnchors(owner, input.sandboxBindingRef)
+      : [getWorkerBackendSession(owner, input.attemptId)];
+  return anchors.flatMap((anchor) => {
+    if (!anchor) throw new Error('Workspace capture anchor is absent.');
+    const reader = openControlStoreProductReadHandle(
+      workspaceDbPath(dataRoot, anchor.workspaceId),
+      { kind: 'workspace', workspaceId: anchor.workspaceId }
+    );
+    try {
+      return verifyWorkspaceCaptureAtGateInDb(
+        bindWorkspaceSqlite(reader.sqlite, dataRoot, anchor.workspaceId),
+        anchor,
+        'requiredBoundary' in input ? input.requiredBoundary : undefined,
+        'successorAttemptId' in input ? input.successorAttemptId : undefined
+      );
+    } finally {
+      reader.sqlite.close();
+    }
+  });
+}
+
 /** Applies one local owner tuple. Host history survives until lawful target deletion. */
 function applyNanoHostOwnerMutation(
   owner: OwnedDatabase,
@@ -2309,6 +2351,14 @@ function applyNanoHostOwnerMutation(
 
   const { sqlite } = owner;
   switch (mutation.kind) {
+    case 'capture-gate': {
+      if (owner.serverOwner !== 'nanohost' || !owner.serverOwnerDataRoot)
+        throw new ControlProductPreconditionError();
+      return {
+        kind: mutation.kind,
+        value: verifyNanoHostCaptureAtGate(owner, owner.serverOwnerDataRoot, mutation.input),
+      };
+    }
     case 'transport': {
       const input = mutation.input;
       if (

@@ -870,8 +870,20 @@ export function assertCurrentSchedulerRetirementSelection(
     readonly warmHandoff?: boolean;
     readonly replacementStorage?: { readonly storageRef: string; readonly revision: number };
     readonly residentStorage?: { readonly workspaceId: string; readonly storageRef: string };
+    /** Native seal: derives the actual work slot from the seal owner's storage bindings. */
+    readonly actualWorkSlotRef?: (slot: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly responsibleUserId: string;
+      readonly storageRef?: string;
+      readonly reuseWorkSlotRef?: string;
+    }) => string;
+    /** Capabilities that the resident Sandbox admitted; a warm member may use only these. */
+    readonly residentCapabilityIds?: readonly string[];
+    /** First carriage reads the selection once: an absent selection then returns null. */
+    readonly whenPresent?: true;
   }
-): NonNullable<ReturnType<typeof readSchedulerRetirementSelectionContext>['selection']> {
+): ReturnType<typeof readSchedulerRetirementSelectionContext>['selection'] {
   function refuse(message: string): never {
     throw new TurnStartValidationError('recovery_required', message, 409);
   }
@@ -879,7 +891,8 @@ export function assertCurrentSchedulerRetirementSelection(
     coreDb,
     input.attemptId
   );
-  if (!selection) return refuse('Successor retirement selection is unavailable.');
+  if (!selection)
+    return input.whenPresent ? null : refuse('Successor retirement selection is unavailable.');
   const nowIso = new Date().toISOString();
   const now = () => nowIso;
   if (
@@ -924,6 +937,28 @@ export function assertCurrentSchedulerRetirementSelection(
   )
     refuse('Successor requester authority is unavailable.');
 
+  if (input.actualWorkSlotRef) {
+    const choice = selection.storageChoice;
+    const storageRef =
+      choice?.kind === 'selected' ? choice.storageRef : input.residentStorage?.storageRef;
+    const actualWorkSlotRef = input.actualWorkSlotRef({
+      workspaceId: selection.workspaceId,
+      threadId: selection.threadId,
+      responsibleUserId,
+      ...(storageRef ? { storageRef } : {}),
+      ...(choice?.kind === 'selected' && choice.reuseWorkSlotRef
+        ? { reuseWorkSlotRef: choice.reuseWorkSlotRef }
+        : {}),
+    });
+    const capabilityIds = selection.capabilityIds;
+    if (
+      selection.workSlotRef !== actualWorkSlotRef ||
+      !capabilityIds ||
+      (input.residentCapabilityIds &&
+        !capabilityIds.every((id) => input.residentCapabilityIds!.includes(id)))
+    )
+      refuse('Successor retirement selection conflicts with its actual work slot or capabilities.');
+  }
   if (input.warmHandoff && selection.storageChoice?.kind === 'fresh')
     refuse('Warm handoff conflicts with fresh storage selection.');
   if (

@@ -945,7 +945,7 @@ export function commitClosingSchedulerAttemptFenceInDb(
         attempt.phase !== 'closing' ||
         commandInputHash(schedulerExecutionCorrelation(attempt)) !==
           commandInputHash(input.correlation) ||
-        !/^(?:sha256:)?[0-9a-f]{64}$/.test(input.fenceRef) ||
+        !/^sha256:[0-9a-f]{64}$/.test(input.fenceRef) ||
         (attempt.fenceRef !== null && attempt.fenceRef !== input.fenceRef)
       )
         throw new ExecutionAttemptRefusal('Physical stop has no exact closing attempt.');

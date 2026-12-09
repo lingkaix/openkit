@@ -8,7 +8,10 @@ import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  matchesCompletedWorkspaceCaptureRecovery,
+} from '../runtime/workspace-reconciliation-read.js';
 import {
   type RawWorkspaceCapture,
   readWorkspaceCollection,
@@ -256,33 +259,6 @@ export function recordWorkspaceCaptureRecovery(
       finishedAt: null,
     });
   })();
-}
-
-/** Recognizes an already resolved original capture without requiring its publication owner. */
-export function matchesCompletedWorkspaceCaptureRecovery(
-  record: WorkspaceReconciliationRecord,
-  anchor: WorkspaceCaptureAnchor,
-  identity: WorkspaceCollectionIdentity,
-  receipt: NonNullable<ReturnType<typeof readWorkspaceCollection>>
-): boolean {
-  const summary = record.backendHandleSummary;
-  return (
-    record.stateAfter === 'recovered' &&
-    record.stateBefore === 'requires-human' &&
-    record.requiredHumanDecision === null &&
-    record.retentionDecision === 'teardown-backend' &&
-    record.finishedAt === receipt.result.collectedAt &&
-    record.workspaceId === identity.workspaceId &&
-    [anchor.attemptId, anchor.agentSessionId, anchor.packageSnapshotId].every((id) =>
-      record.affectedRecordIds.includes(id)
-    ) &&
-    summary.attemptId === anchor.attemptId &&
-    summary.backendSessionId === anchor.backendSessionId &&
-    summary.sandboxBindingRef === anchor.sandboxBindingRef &&
-    isDeepStrictEqual(WorkspaceCollectionIdentitySchema.parse(summary.identity), identity) &&
-    (summary.candidateDigest === null ||
-      (!!receipt.candidate && summary.candidateDigest === receipt.result.sha256))
-  );
 }
 
 /** Resolves only from the exact accepted receipt; caller may include this in capture's transaction. */

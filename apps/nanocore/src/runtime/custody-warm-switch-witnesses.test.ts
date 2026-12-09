@@ -47,6 +47,10 @@ import {
 } from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  changeTestRetirementSelection,
+  relinkTestCaptureSuccessor,
+} from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { traceMainIo } from '../test-support/main-io-trace.js';
 import {
@@ -82,6 +86,7 @@ import {
   markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from './execution-attempts.js';
+import type { SchedulerRetirementSelection } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   readOriginalNanoHostEffectCensus,
@@ -99,6 +104,21 @@ import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.j
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
 import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+
+/** Counts capture-gate runs on Main; the storage worker runs the gate for every NanoHost owner. */
+const mainCaptureGate = vi.hoisted(() => vi.fn());
+vi.mock('./workspace-reconciliation-records.js', async (load) => {
+  const actual = await load<typeof import('./workspace-reconciliation-records.js')>();
+  return {
+    ...actual,
+    verifyWorkspaceCaptureAtGateInDb: (
+      ...args: Parameters<typeof actual.verifyWorkspaceCaptureAtGateInDb>
+    ) => {
+      mainCaptureGate();
+      return actual.verifyWorkspaceCaptureAtGateInDb(...args);
+    },
+  };
+});
 
 vi.mock('better-sqlite3', async (load) => {
   const actual = await load<typeof import('better-sqlite3')>();
@@ -1363,6 +1383,143 @@ describe('custody warm participant switch witnesses', () => {
     }
   }, 60_000);
 
+  it.each([
+    [
+      'work slot',
+      (selection: SchedulerRetirementSelection) => ({ ...selection, workSlotRef: 'wsl_changed' }),
+    ],
+    [
+      'unadmitted capability',
+      (selection: SchedulerRetirementSelection) => ({
+        ...selection,
+        capabilityIds: [...(selection.capabilityIds ?? []), 'unadmitted-capability'],
+      }),
+    ],
+  ] as const)(
+    'refuses member seal when B selected %s differs from the resident Sandbox and leaves A warm',
+    async (_name, change) => {
+      const fixture = await createWarmSwitchFixture('l3-member-seal-selection');
+      const lifecycle = currentAdmittedTestNanoHostOwner(fixture.coreDb)!.harnessTurnLifecycle;
+      const claimDrain = lifecycle.claimIdleCaptureDrain.bind(lifecycle);
+      let changed = false;
+      const spy = vi.spyOn(lifecycle, 'claimIdleCaptureDrain').mockImplementation(async (input) => {
+        if (input.memberHandoff && !changed) {
+          changeTestRetirementSelection(fixture.coreDb, input.successorAttemptId!, change);
+          changed = true;
+        }
+        return claimDrain(input);
+      });
+      try {
+        const a = await fixture.admit('a', A);
+        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        await a.complete();
+        const successor = await fixture.admit('b', B).then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        );
+        expect(changed).toBe(true);
+        expect(successor).toHaveProperty('error');
+        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+          sandbox_incarnation: incarnation,
+          state: 'claimed',
+        });
+        expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+        expect(fixture.effects('sandbox.delete')).toEqual([]);
+      } finally {
+        spy.mockRestore();
+        await fixture.dispose();
+      }
+    },
+    60_000
+  );
+
+  it.each([
+    [
+      'work slot',
+      (selection: SchedulerRetirementSelection) => ({ ...selection, workSlotRef: 'wsl_changed' }),
+    ],
+    [
+      'absent capability list',
+      ({ capabilityIds: _capabilityIds, ...selection }: SchedulerRetirementSelection) => selection,
+    ],
+  ] as const)(
+    'refuses whole-Sandbox seal when incompatible C selection has a changed %s and leaves A warm',
+    async (_name, change) => {
+      const fixture = await createWarmSwitchFixture('l3-whole-seal-selection');
+      const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+      const writeDrain = owner.writeIdleHarnessDrain;
+      let changed = false;
+      const spy = vi
+        .spyOn(owner, 'writeIdleHarnessDrain')
+        .mockImplementation(async (input, authority) => {
+          if (!changed && input.kind === 'sandbox.claim-idle-drain') {
+            changeTestRetirementSelection(fixture.coreDb, input.incoming.attemptId, change);
+            changed = true;
+          }
+          return writeDrain(input, authority);
+        });
+      try {
+        const a = await fixture.admit('a', A);
+        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        await a.complete();
+        const incompatible = await fixture.admit('c', C).then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        );
+        expect(changed).toBe(true);
+        expect(incompatible).toHaveProperty('error');
+        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+          sandbox_incarnation: incarnation,
+          state: 'claimed',
+        });
+        expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+        expect(fixture.effects('bridge.close')).toEqual([]);
+        expect(fixture.effects('sandbox.delete')).toEqual([]);
+      } finally {
+        spy.mockRestore();
+        await fixture.dispose();
+      }
+    },
+    60_000
+  );
+
+  it('refuses member seal when A successor capture names a different successor and leaves A warm', async () => {
+    const fixture = await createWarmSwitchFixture('l3-member-seal-successor-link');
+    const lifecycle = currentAdmittedTestNanoHostOwner(fixture.coreDb)!.harnessTurnLifecycle;
+    const claimDrain = lifecycle.claimIdleCaptureDrain.bind(lifecycle);
+    let relinked = 0;
+    const spy = vi.spyOn(lifecycle, 'claimIdleCaptureDrain').mockImplementation(async (input) => {
+      if (input.memberHandoff && relinked === 0) {
+        relinked = relinkTestCaptureSuccessor(
+          fixture.coreDb.dataRoot,
+          DEMO_WORKSPACE_ID,
+          testEntityId('attempt', 'l3-other-successor')
+        );
+      }
+      return claimDrain(input);
+    });
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const successor = await fixture.admit('b', B).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      expect(relinked).toBe(1);
+      expect(successor).toHaveProperty('error');
+      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        sandbox_incarnation: incarnation,
+        state: 'claimed',
+      });
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+      expect(fixture.effects('sandbox.delete')).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      await fixture.dispose();
+    }
+  }, 60_000);
+
   it('admits only one live member on a reused Sandbox binding', async () => {
     const f = await createWarmSwitchFixture('custody-single-native-member');
     try {
@@ -1424,8 +1581,11 @@ describe('custody warm participant switch witnesses', () => {
       const a = await fixture.admit('a', A);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
+      mainCaptureGate.mockClear();
       const { counts, value: b } = await traceMainIo(() => fixture.admit('b', B));
       process.stdout.write(`S5-V4-L2-F8-MAIN-IO ${JSON.stringify({ warm: counts })}\n`);
+      // S5-L3A-F4: A's member close gate reads Workspace SQLite in the storage worker, not on Main.
+      expect(mainCaptureGate).not.toHaveBeenCalled();
 
       expect(fixture.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       expect(fixture.effects('sandbox.create')).toHaveLength(1);
@@ -1488,6 +1648,7 @@ describe('custody warm participant switch witnesses', () => {
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       const aRow = fixture.participant(a.agentSessionId);
       await a.complete();
+      mainCaptureGate.mockClear();
       const b = await fixture.admit('b', B);
 
       expect(fixture.effects('sandbox.delete')).toEqual([]);
@@ -1502,6 +1663,8 @@ describe('custody warm participant switch witnesses', () => {
         [incarnation]
       );
       expect(fixture.incarnationOf(c.attempt.attemptId)).not.toBe(incarnation);
+      // S5-L3A-F4: the member close and Sandbox cleanup gates run in the storage worker, not on Main.
+      expect(mainCaptureGate).not.toHaveBeenCalled();
       expect(fixture.participant(c.agentSessionId)).toMatchObject({
         storage_ref: aRow?.storage_ref,
         attachment_generation: Number(aRow?.attachment_generation) + 1,

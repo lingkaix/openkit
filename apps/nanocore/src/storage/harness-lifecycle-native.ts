@@ -1,17 +1,20 @@
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   isSandboxReleaseRefusalFenced,
   sandboxReleaseRefusalExecutionId,
 } from '../runtime/core-journal-records.js';
-
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture-anchors.js';
-
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
-
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  getWorkerStorageBinding,
+  resolveWorkerStorageWorkSlotRef,
+  workerStorageDefaultWorkSlotRef,
+} from '../runtime/worker-storage-bindings.js';
 
 import {
   listWorkspaceReconciliationRecords,
@@ -424,6 +427,7 @@ function claimIdleSandboxDrain(
     expectedPackageSnapshotId: input.incoming.packageSnapshotId,
     expectedScope: input.incoming,
     ...(input.replacementStorage ? { replacementStorage: input.replacementStorage } : {}),
+    actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
   });
   if (
     !records.claimIdleSandboxDrainRecords(
@@ -498,16 +502,23 @@ function claimIdleCaptureDrain(
   )
     throw new Error('Warm handoff does not match the exact idle participant.');
   let workspaceReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+  let residentCapabilityIds: readonly string[];
   try {
     workspaceReader = openControlStoreProductReadHandle(
       workspaceDbPath(coreDb.dataRoot, binding.workspaceId),
       { kind: 'workspace', workspaceId: binding.workspaceId }
     );
-    verifyWorkspaceCaptureAtGateInDb(
-      bindWorkspaceSqlite(workspaceReader.sqlite, coreDb.dataRoot, binding.workspaceId),
-      anchor,
-      'successor'
+    const workspaceDb = bindWorkspaceSqlite(
+      workspaceReader.sqlite,
+      coreDb.dataRoot,
+      binding.workspaceId
     );
+    verifyWorkspaceCaptureAtGateInDb(workspaceDb, anchor, 'successor', input.successorAttemptId);
+    residentCapabilityIds = requireAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      binding.workspaceId,
+      anchor.packageSnapshotId
+    ).snapshot.backend.requiredCapabilities;
   } finally {
     workspaceReader?.sqlite.close();
   }
@@ -520,6 +531,8 @@ function claimIdleCaptureDrain(
       workspaceId: residentStorage.workspaceId,
       storageRef: residentStorage.storageRef,
     },
+    actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
+    residentCapabilityIds,
   });
   if (!records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
@@ -529,6 +542,28 @@ function claimIdleCaptureDrain(
     [participant.id],
     'seal'
   );
+}
+
+/** Derives the work slot that a sealed successor actually gets from the seal owner's storage bindings. */
+function nativeWorkSlotRef(
+  owner: Parameters<typeof getWorkerStorageBinding>[0],
+  slot: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly responsibleUserId: string;
+    readonly storageRef?: string;
+    readonly reuseWorkSlotRef?: string;
+  }
+): string {
+  const storage =
+    slot.storageRef && getWorkerStorageBinding(owner, { storageRef: slot.storageRef });
+  return storage
+    ? resolveWorkerStorageWorkSlotRef(storage, {
+        threadId: slot.threadId,
+        responsibleUserId: slot.responsibleUserId,
+        ...(slot.reuseWorkSlotRef ? { reuseWorkSlotRef: slot.reuseWorkSlotRef } : {}),
+      })
+    : workerStorageDefaultWorkSlotRef(slot.workspaceId, slot.threadId);
 }
 
 /** Retains the two original environment-lineage stages, exact current value and original binding identities inside the native deciding section. */

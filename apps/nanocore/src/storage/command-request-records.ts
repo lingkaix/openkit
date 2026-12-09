@@ -360,12 +360,14 @@ export function readAppliedNanoHostPhysicalEpochFence(
       ? { state: 'ready' as const, value: read(native) }
       : readNanoHostObservation(db.dataRoot, read);
     const history = observed.state === 'ready' ? observed.value : null;
+    // C8: the stored qualification digest is bare hex; every fence ref carries the `sha256:` tag.
+    const tagged = history?.fenceProofRef ? `sha256:${history.fenceProofRef}` : null;
     return history?.fencedByEpoch &&
-      history.fenceProofRef &&
+      tagged &&
       history.closedUpToGeneration >= placement.minimumGeneration &&
-      (fenceRef === null || history.fenceProofRef === fenceRef)
+      (fenceRef === null || tagged === fenceRef)
       ? {
-          receipt: { receiptDigest: history.fenceProofRef },
+          receipt: { receiptDigest: tagged },
           coveredGeneration: history.closedUpToGeneration,
           fencedByEpoch: history.fencedByEpoch,
         }

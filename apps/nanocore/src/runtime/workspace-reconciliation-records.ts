@@ -11,7 +11,9 @@ export {
 } from '../storage/workspace-reconciliation-records.js';
 export {
   listWorkspaceReconciliationRecords,
+  type VerifiedWorkspaceCapture,
   verifyWorkspaceCaptureAtGateInDb,
+  verifyWorkspaceCaptureSourcesAtGate,
 } from './workspace-reconciliation-read.js';
 
 import { createHash } from 'node:crypto';
@@ -27,7 +29,6 @@ import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { AgentSessionRecordSchema } from '../storage/workspace-file-records.js';
-import { matchesCompletedWorkspaceCaptureRecovery } from '../storage/workspace-reconciliation-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
@@ -36,7 +37,10 @@ import {
 } from './worker-backend-session-records.js';
 import { getWorkerStorageBindingForSandbox } from './worker-storage-binding-records.js';
 import { workerStorageScopeDigest } from './worker-storage-bindings.js';
-import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  matchesCompletedWorkspaceCaptureRecovery,
+} from './workspace-reconciliation-read.js';
 import {
   readRawWorkspaceCapture,
   readWorkspaceCollection,
