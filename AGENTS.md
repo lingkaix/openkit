@@ -241,10 +241,3 @@ Line 2 sweeps (mechanical sweeps and finding rows, P-21..P-24) and Line 3 inquir
 |---|---|---|---|
 | P-28 | Do not push, publish, deploy, contact external systems, use credentials or delete outside the task's stated authorization. Publication follows the engineer's standing grant: a prerelease only by explicit grant, a final release only by the engineer. Real-environment work names the target, cleanup and residual state before the effect. | judgment + existing safety checks | D-P15, WCW |
 | P-29 | A unit closes when direct evidence settles its acceptance checks. At close, reconcile the final diff with the owner and with the checks that actually ran. For a changed boundary, cite the run record for the run ID and the tested artifact revision, and the gate summary for what ran and passed. Keep an affected cleanup open until evidence shows the required end state, including preservation of unrelated state, or the engineer explicitly accepts the residual risk. The close report gives the diff, commands, exact results, external effects, the cleanup result and residual state, any unknown outcome, and open findings. Narration is not a PASS. | judgment + check:scripts/gate-summary.mjs (what ran and passed) | D-P13, D-P15 |
-
-## CQ. Completion questions
-
-Ask these before you report a unit complete. Each question projects the rule it names; the rule is the owner.
-
-| ID | Question | Expected | Enforced-by | Traces to |
-|---|---|---|---|---|

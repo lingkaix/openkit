@@ -30,13 +30,12 @@ This project follows these core principles:
 
 The canonical engineering standards for this repository live in [AGENTS.md](./AGENTS.md).
 
-Use that document for, by section and stable clause ID:
-- **Build Loop** — test-first and proof-layer selection [TEST-002], [TEST-009]; code documentation [CODEDOC-001]; direct, cohesive implementation [QUALITY-001], [QUALITY-003], [SCOPE-012]; and proportional verification [CHECK-019]
-- **Completion Gate** — the binary predicates to answer from the diff before finishing
-- **Change Authority** — when a change needs an owning Core document or specification [AUTH-001], [AUTH-003]
-- **Program Governance** — when material coordination activates and how independence follows consequence and uncertainty [GOV-ACTIVATE-001], [GOV-001], [GOV-017]
-- **Local Guides & References** — local `README.md` and `AGENTS.md` requirements, every LOCAL clause
-- **Non-negotiables** — English-only code and Markdown-only documentation [LANG-001]
+Use that document for, by section and rule ID:
+- **Reading and loading (`R`)** — role reading order (`R-1`, `R-2`), decision records (`R-3`), and local `README.md` and `AGENTS.md` requirements (`R-4`) ([`AGENTS.md`](./AGENTS.md))
+- **Intent documents and authority (`H`)** — authority hierarchy (`H-1`), intent-document ownership (`H-2`), conflict escalation (`H-5`, `H-8`), and accepted-owner change authority (`H-6`) ([`AGENTS.md`](./AGENTS.md))
+- **Working method, code quality, and verification (`W`, `Q`, `V`)** — local scope and first-principles/example rules (`W-4`, `W-11`, `W-12`), cohesive minimal implementation and public entry points (`Q-2`, `Q-3`, `Q-5`), expected-failure and contract-test verification (`V-3`, `V-5`, `V-9`), and proportional checks (`V-7`) ([`AGENTS.md`](./AGENTS.md))
+- **Process and completion (`P`)** — write ownership (`P-2`), change levels (`P-5`, `P-6`), task types and structured briefs (`P-7`, `P-9`), same-change decision records (`P-12`), independent review (`P-18`), and direct-evidence completion (`P-28`, `P-29`) ([`AGENTS.md`](./AGENTS.md))
+- **Language, writing, and documents (`T`, `DM`)** — English-only code and documentation (`T-1`), single-line paragraphs (`T-3`), consistent terminology (`T-5`), and the closed document model (`DM-1`, `DM-2`, `DM-8`, `DM-9`) ([`AGENTS.md`](./AGENTS.md))
 
 The setup, scaffolding, and dependency obligations themselves are owned by `docs/toolchain.md` under `## Owns`, not by this document. Root `AGENTS.md` still owns when to load a cookbook or a local guide.
 
