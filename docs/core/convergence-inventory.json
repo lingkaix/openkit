@@ -297,9 +297,9 @@
           "name": "commits the actual Workspace journal terminal, Task/Goal, evidence, reap and original receipt together without releasing physical exclusion"
         },
         {
-          "path": "apps/nanocore/src/boot/b5-attributed-boot-recovery.test.ts",
-          "lineStart": 244,
-          "lineEnd": 244,
+          "path": "apps/nanocore/src/boot/b5-attributed-boot-recovery-d.test.ts",
+          "lineStart": 39,
+          "lineEnd": 39,
           "name": "HP19 interrupts an orphaned private Administration Turn in the personal Workspace while holding an unreadable sibling Workspace"
         }
       ]
