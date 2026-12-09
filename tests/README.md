@@ -11,8 +11,6 @@ Package and app unit, contract, integration, and browser tests remain with their
 - `ci-shard-run.test.mjs` executes the shard evidence wrapper in temporary workspaces. It checks unchanged uninstrumented execution, preserved command output and exit status, explicit incomplete/completed/failed states, an unwritable evidence directory, a short marker write, a 64-byte file write that still exits 153, fixed disk-log labels with an unreadable private name omitted, periodic byte and inode samples, and inherited worker settings.
 - `generate-ci-nanocore-timings.test.mjs` checks full-log TAP duration parsing, per-file rounding and ordering, source-run projection, median fallback derivation, merged-report exclusion, and duplicate-shard refusal against tiny text fixtures.
 
-- `nanocore-storage-esm.test.mjs` imports each compiled storage library owner in a fresh Node process. Worker entrypoints are excluded because they require their native Worker launch context; no library import may depend on a prewarmed module graph.
-
 - `app-image-entrypoint.test.mjs` checks App proxy routing, shared upstream idle keep-alive ordering against NanoCore's configured timeout and socket buffer, process supervision and the packaged Node healthcheck against both public surfaces. Its lifecycle cases require Bash with `wait -n` support.
 
 - `openkit-skill-interface.test.mjs` exercises explicit named-token selection, named-slot deletion, endpoint isolation, secret redaction, server denials, bundled token creation, rotation, and bootstrap with both macOS and Linux credential paths on either POSIX host. Its isolated minimal-host fixture makes machine-id files and keychain executables unavailable, and uses the child's temporary-home fallback seed for parent readback.
