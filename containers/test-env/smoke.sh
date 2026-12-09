@@ -35,6 +35,7 @@ print_required_version "cargo" cargo --version
 print_required_version "cargo-auditable" cargo auditable --version
 print_required_version "clippy" cargo clippy --version
 print_required_version "rustfmt" rustfmt --version
+print_required_version "weavon" weavon --version
 
 if command -v Xvfb >/dev/null 2>&1; then
   echo "Xvfb must not be installed in the test execution image" >&2

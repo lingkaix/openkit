@@ -125,6 +125,10 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
   && pnpm --version
 
+COPY scripts/install-security-tools.mjs scripts/install-document-reader.mjs scripts/document-reader-tools.json /tmp/openkit-document-reader/
+RUN node /tmp/openkit-document-reader/install-document-reader.mjs --directory /usr/local/bin \
+  && rm -rf /tmp/openkit-document-reader
+
 COPY --from=retrieval-builder /out/retrieval-kernel /usr/local/bin/retrieval-kernel
 COPY --from=retrieval-builder /out/licenses/ /usr/local/share/licenses/retrieval-kernel/
 COPY --from=builder /deploy/nanocore/ /app/nanocore/

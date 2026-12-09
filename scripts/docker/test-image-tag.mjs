@@ -110,6 +110,8 @@ const digest = digestBuildInputs(
     'containers/test-env/browser-tools/package-lock.json',
     'scripts/install-security-tools.mjs',
     'scripts/security-tools.json',
+    'scripts/install-document-reader.mjs',
+    'scripts/document-reader-tools.json',
     'scripts/download-native-client-tools.mjs',
     'scripts/native-client-tools.json',
     'scripts/retrieval-dictionary.py',

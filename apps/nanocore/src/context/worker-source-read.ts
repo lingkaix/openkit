@@ -41,6 +41,7 @@ import { prepareMaterialSourceInput } from './material-source-files.js';
 import type { MediaByteSource } from './media-process.js';
 import { PdfTextLayerEvidenceSchema } from './pdf-text-layer.js';
 import { prepareTurnFileSourceInputs } from './turn-source-files.js';
+import { isWeavonPlainRepresentationId, weavonFormatForMediaType } from './weavon-document-text.js';
 import { createWorkerContextPackageAuthorityReader } from './worker-context-authorities.js';
 import {
   readWorkerContextPackageTrace,
@@ -51,6 +52,11 @@ import {
 
 type Coverage =
   | NonNullable<WorkerContextPackageSourceFile['projection']['pdfTextLayer']>['coverage']
+  | {
+      readonly kind: 'weavon-plain';
+      readonly complete: true;
+      readonly provesCompleteBodyAbsence: false;
+    }
   | { readonly kind: 'original-utf8'; readonly complete: true };
 
 /** A bounded text page reports original size separately from representation size and coverage. */
@@ -362,7 +368,16 @@ export async function readWorkerSourceSnapshot(input: {
     if (input.cursor && input.mode !== 'read') return unavailable('invalid_request');
     const current = input.currentSource;
     if (!current || !sameCurrentRepresentation(source, current)) return unavailable('unavailable');
-    if (projection.representationId !== 'original-utf8' && !projection.pdfTextLayer)
+    const isWeavonPlain =
+      !projection.pdfTextLayer &&
+      source.source.kind === 'artifact' &&
+      weavonFormatForMediaType(source.mediaType) !== undefined &&
+      isWeavonPlainRepresentationId(projection.representationId);
+    if (
+      projection.representationId !== 'original-utf8' &&
+      !projection.pdfTextLayer &&
+      !isWeavonPlain
+    )
       return unavailable('unsupported');
     // Select known coverage only: retained descriptive additions are not Tool output.
     const pdf = projection.pdfTextLayer?.coverage;
@@ -376,12 +391,14 @@ export async function readWorkerSourceSnapshot(input: {
           pagesWithoutText: [...pdf.pagesWithoutText],
           reason: pdf.reason,
         }
-      : { kind: 'original-utf8', complete: true };
+      : isWeavonPlain
+        ? { kind: 'weavon-plain', complete: true, provesCompleteBodyAbsence: false }
+        : { kind: 'original-utf8', complete: true };
     const extra = { sourceByteLength: source.byteLength, coverage };
     const envelopeBytes = 65_536 - Buffer.byteLength(JSON.stringify(extra), 'utf8');
     if (envelopeBytes < 128) return unavailable('resource_limited');
     const reader = streamRangeReader(
-      projection.pdfTextLayer ? current.openRepresentation! : current.open,
+      projection.pdfTextLayer || isWeavonPlain ? current.openRepresentation! : current.open,
       input.assertCurrent
     );
     try {
@@ -480,6 +497,8 @@ export function sameCurrentRepresentation(
 ): boolean {
   const a = source.projection;
   const b = current.projection;
+  const requiresRepresentation =
+    Boolean(a.pdfTextLayer) || isWeavonPlainRepresentationId(a.representationId);
   return (
     isDeepStrictEqual(source.source, current.source) &&
     source.originalDigest === current.originalDigest &&
@@ -489,9 +508,9 @@ export function sameCurrentRepresentation(
     a.representationId === b.representationId &&
     a.representationDigest === b.representationDigest &&
     a.representationByteLength === b.representationByteLength &&
+    (!requiresRepresentation || !!current.openRepresentation) &&
     (a.pdfTextLayer
-      ? !!current.openRepresentation &&
-        isDeepStrictEqual(
+      ? isDeepStrictEqual(
           PdfTextLayerEvidenceSchema.parse(a.pdfTextLayer),
           PdfTextLayerEvidenceSchema.parse(b.pdfTextLayer)
         )

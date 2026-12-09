@@ -112,6 +112,9 @@ RUN npm ci --prefix /opt/openkit-browser-tools --ignore-scripts --no-audit --no-
 COPY scripts/install-security-tools.mjs scripts/security-tools.json /usr/local/lib/openkit/security-tools/
 RUN node /usr/local/lib/openkit/security-tools/install-security-tools.mjs --all --directory /usr/local/bin
 
+COPY scripts/install-document-reader.mjs scripts/document-reader-tools.json /usr/local/lib/openkit/security-tools/
+RUN node /usr/local/lib/openkit/security-tools/install-document-reader.mjs --directory /usr/local/bin
+
 # Deterministic credential tests consume these real CLIs against loopback fake services.
 # Keep every supplier version/hash committed; stage ALL verified bytes before installation.
 COPY scripts/download-native-client-tools.mjs scripts/native-client-tools.json /usr/local/lib/openkit/security-tools/

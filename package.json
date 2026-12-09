@@ -26,6 +26,7 @@
     "format:check": "bash scripts/test-env.sh any node scripts/check-biome.mjs --formatter-enabled=true --linter-enabled=false .",
     "lint": "bash scripts/test-env.sh any turbo run lint",
     "security:tools": "node scripts/install-security-tools.mjs",
+    "document-reader:install": "node scripts/install-document-reader.mjs",
     "check:workflows": "bash scripts/test-env.sh any node scripts/check-workflows.mjs",
     "check:security": "bash scripts/test-env.sh any node scripts/check-security.mjs",
     "check:structure": "bash scripts/test-env.sh any node scripts/check-structure.mjs",

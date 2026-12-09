@@ -17,6 +17,11 @@ import {
 
 import { type BoundedByteSource, openBoundedSourceView } from './bounded-source-view.js';
 import { type PdfTextLayerDerivative, processPdfTextLayer } from './pdf-text-layer.js';
+import {
+  processWeavonDocumentText,
+  type WeavonDocumentFormat,
+  weavonFormatForMediaType,
+} from './weavon-document-text.js';
 import type {
   WorkerContextPackageProjection,
   WorkerContextPackageSourceFileInput,
@@ -202,6 +207,7 @@ export async function prepareArtifactSourceInputs(input: {
         representationId: 'original-utf8',
         representationDigest: artifact.contentDigest,
       };
+      const weavonFormat = weavonFormatForMediaType(mediaType);
       const pdf =
         mediaType === 'application/pdf'
           ? await preparePdfView({
@@ -212,6 +218,16 @@ export async function prepareArtifactSourceInputs(input: {
               assertCurrent: check,
             })
           : undefined;
+      const weavon = weavonFormat
+        ? await prepareWeavonView({
+            workspaceRoot,
+            admission: input.admission,
+            format: weavonFormat,
+            source: { ...identity, byteLength, open: openOriginal },
+            signal,
+            assertCurrent: check,
+          })
+        : undefined;
       if (pdf && pdf.status !== 'unavailable') {
         representationBytes = Buffer.from(pdf.derivative.text, 'utf8');
         pdfEvidence = {
@@ -219,14 +235,22 @@ export async function prepareArtifactSourceInputs(input: {
           pages: pdf.derivative.pages,
           coverage: pdf.derivative.coverage,
         };
+      } else if (weavon && weavon.status !== 'unavailable') {
+        representationBytes = Buffer.from(weavon.derivative.text, 'utf8');
       }
       check();
       const representationDigest =
         pdf && pdf.status !== 'unavailable'
           ? pdf.derivative.representationDigest
-          : artifact.contentDigest;
+          : weavon && weavon.status !== 'unavailable'
+            ? weavon.derivative.representationDigest
+            : artifact.contentDigest;
       const representationId =
-        pdf && pdf.status !== 'unavailable' ? pdf.derivative.representationId : 'original-utf8';
+        pdf && pdf.status !== 'unavailable'
+          ? pdf.derivative.representationId
+          : weavon && weavon.status !== 'unavailable'
+            ? weavon.derivative.representationId
+            : 'original-utf8';
       const representationByteLength = representationBytes?.byteLength ?? byteLength;
       const source: BoundedByteSource = {
         identity: { ...identity, representationDigest, representationId },
@@ -250,19 +274,27 @@ export async function prepareArtifactSourceInputs(input: {
       const view =
         pdf?.status === 'unavailable'
           ? pdf
-          : !TEXT_MEDIA.has(mediaType) && !representationBytes
-            ? { status: 'unavailable' as const, reason: 'unsupported' as const }
-            : inline !== undefined && !inlineBytes
-              ? { status: 'unavailable' as const, reason: 'resource_limited' as const }
-              : await openBoundedSourceView(
-                  source,
-                  {
-                    maxRepresentationBytes: MAX_ARTIFACT_FILE_BYTES,
-                    timeoutMs: 30_000,
-                    maxEnvelopeBytes: 65_536,
-                  },
-                  signal
-                );
+          : weavon?.status === 'unavailable'
+            ? {
+                status: 'unavailable' as const,
+                reason:
+                  weavon.reason === 'dependency-unavailable'
+                    ? ('unsupported' as const)
+                    : weavon.reason,
+              }
+            : !TEXT_MEDIA.has(mediaType) && !representationBytes
+              ? { status: 'unavailable' as const, reason: 'unsupported' as const }
+              : inline !== undefined && !inlineBytes
+                ? { status: 'unavailable' as const, reason: 'resource_limited' as const }
+                : await openBoundedSourceView(
+                    source,
+                    {
+                      maxRepresentationBytes: MAX_ARTIFACT_FILE_BYTES,
+                      timeoutMs: 30_000,
+                      maxEnvelopeBytes: 65_536,
+                    },
+                    signal
+                  );
       check();
       const page = view.status === 'ready' ? await view.preview(signal) : view;
       check();
@@ -290,7 +322,11 @@ export async function prepareArtifactSourceInputs(input: {
       } else {
         representationBytes = undefined;
         pdfEvidence = undefined;
-        if (!pdf && !['unsupported', 'invalid_utf8', 'resource_limited'].includes(page.reason))
+        if (
+          !pdf &&
+          !weavon &&
+          !['unsupported', 'invalid_utf8', 'resource_limited'].includes(page.reason)
+        )
           throw new Error('Artifact text representation is unavailable.');
         deliveredBytes = Buffer.from(
           JSON.stringify({ status: 'unavailable', reason: page.reason }),
@@ -299,7 +335,11 @@ export async function prepareArtifactSourceInputs(input: {
         projection = {
           kind: 'descriptor',
           sourceRevision: String(artifact.version),
-          representationId: pdf ? 'unavailable-pdf-text-layer-v1' : 'unavailable-original-view-v1',
+          representationId: pdf
+            ? 'unavailable-pdf-text-layer-v1'
+            : weavon
+              ? 'unavailable-weavon-plain-v1'
+              : 'unavailable-original-view-v1',
           representationDigest: artifact.contentDigest,
           representationByteLength: byteLength,
           deliveredDigest: sha256(deliveredBytes),
@@ -359,6 +399,54 @@ export async function prepareArtifactSourceInputs(input: {
   return result;
 }
 
+/** Prepares the shared private staging parent under App disk admission for isolated media readers. */
+async function ensureStagingRoot(
+  workspaceRoot: string,
+  admission: FileStorageAdmission,
+  assertCurrent: () => void
+): Promise<string | undefined> {
+  assertCurrent();
+  const temporaryRoot = join(dirname(workspaceRoot), '.staging');
+  try {
+    const directoryReservation = admission.reserve({
+      stagingBytes: 65_536n,
+      publicationBytes: 0n,
+      extractionBytes: 0n,
+      derivativeBytes: 0n,
+    });
+    try {
+      await ensureCanonicalDirectoryAsync(temporaryRoot);
+    } finally {
+      directoryReservation.release();
+    }
+  } catch {
+    assertCurrent();
+    return undefined;
+  }
+  assertCurrent();
+  return temporaryRoot;
+}
+
+/** Reserves temporary staging bytes through the shared App disk-admission owner. */
+function stagingReservation(admission: FileStorageAdmission) {
+  return (bytes: number) => {
+    const reservation = admission.reserve({
+      stagingBytes: BigInt(bytes) + 131_072n,
+      publicationBytes: 0n,
+      extractionBytes: 0n,
+      derivativeBytes: 0n,
+    });
+    return {
+      recordWritten(count: bigint) {
+        reservation.recordWritten(Number(count));
+      },
+      release() {
+        reservation.release();
+      },
+    };
+  };
+}
+
 /** Uses the existing private staging parent and shared App reserve; failures leave the original selected with a bounded unavailable view. */
 async function preparePdfView(input: {
   workspaceRoot: string;
@@ -375,46 +463,51 @@ async function preparePdfView(input: {
 }) {
   if (!input.admission)
     return { status: 'unavailable' as const, reason: 'dependency-unavailable' as const };
-  const admission = input.admission;
-  input.assertCurrent();
-  const temporaryRoot = join(dirname(input.workspaceRoot), '.staging');
-  try {
-    const directoryReservation = admission.reserve({
-      stagingBytes: 65_536n,
-      publicationBytes: 0n,
-      extractionBytes: 0n,
-      derivativeBytes: 0n,
-    });
-    try {
-      await ensureCanonicalDirectoryAsync(temporaryRoot);
-    } finally {
-      directoryReservation.release();
-    }
-  } catch {
-    input.assertCurrent();
+  const temporaryRoot = await ensureStagingRoot(
+    input.workspaceRoot,
+    input.admission,
+    input.assertCurrent
+  );
+  if (!temporaryRoot)
     return { status: 'unavailable' as const, reason: 'resource-limited' as const };
-  }
-  input.assertCurrent();
   return processPdfTextLayer({
     source: input.source,
     temporaryRoot,
     signal: input.signal,
-    reserveTemporaryBytes(bytes) {
-      const reservation = admission.reserve({
-        stagingBytes: BigInt(bytes) + 131_072n,
-        publicationBytes: 0n,
-        extractionBytes: 0n,
-        derivativeBytes: 0n,
-      });
-      return {
-        recordWritten(count) {
-          reservation.recordWritten(Number(count));
-        },
-        release() {
-          reservation.release();
-        },
-      };
-    },
+    reserveTemporaryBytes: stagingReservation(input.admission),
+  });
+}
+
+/** Uses the same private staging parent and shared App reserve for sandboxed Weavon plain-text derivation. */
+async function prepareWeavonView(input: {
+  workspaceRoot: string;
+  admission: FileStorageAdmission | undefined;
+  format: WeavonDocumentFormat;
+  source: {
+    sourceKey: string;
+    revision: string;
+    originalDigest: string;
+    byteLength: number;
+    open(signal: AbortSignal): AsyncIterable<Uint8Array>;
+  };
+  signal: AbortSignal;
+  assertCurrent: () => void;
+}) {
+  if (!input.admission)
+    return { status: 'unavailable' as const, reason: 'dependency-unavailable' as const };
+  const temporaryRoot = await ensureStagingRoot(
+    input.workspaceRoot,
+    input.admission,
+    input.assertCurrent
+  );
+  if (!temporaryRoot)
+    return { status: 'unavailable' as const, reason: 'resource-limited' as const };
+  return processWeavonDocumentText({
+    source: input.source,
+    format: input.format,
+    temporaryRoot,
+    signal: input.signal,
+    reserveTemporaryBytes: stagingReservation(input.admission),
   });
 }
 

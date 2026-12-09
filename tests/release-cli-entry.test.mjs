@@ -129,6 +129,7 @@ test('every image-built script entry loads from exactly its copied scripts', () 
   // Each probe refuses before any download, external tool or output write.
   const probes = {
     'download-native-client-tools.mjs': [],
+    'install-document-reader.mjs': ['--cli-probe'],
     'install-security-tools.mjs': ['--cli-probe'],
     'release-sbom.mjs rootfs': [
       ...['rootfs', '--root', missing, '--id', 'app', '--platform', 'linux/amd64'],

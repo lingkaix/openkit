@@ -45,6 +45,7 @@ fi
 
 # The packaged executable and dictionaries must work without network access on this image's target.
 print_required_version "retrieval-kernel" retrieval-kernel --version
+print_required_version "weavon" weavon --version
 test -s /usr/local/share/licenses/retrieval-kernel/IPADIC-COPYING
 test -s /usr/local/share/licenses/retrieval-kernel/crates/CRATES.json
 node --input-type=module <<'NODE'

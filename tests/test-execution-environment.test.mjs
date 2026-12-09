@@ -37,6 +37,8 @@ const additionalImageBuildInputs = [
   'containers/test-env/browser-tools/package-lock.json',
   'scripts/install-security-tools.mjs',
   'scripts/security-tools.json',
+  'scripts/install-document-reader.mjs',
+  'scripts/document-reader-tools.json',
   'scripts/download-native-client-tools.mjs',
   'scripts/native-client-tools.json',
   'scripts/retrieval-dictionary.py',
@@ -460,6 +462,7 @@ test('test image smoke requires Playwright headless-shell and rejects Xvfb', () 
       'rustc',
       'cargo',
       'rustfmt',
+      'weavon',
     ]) {
       writeFileSync(
         join(fakeBin, command),
@@ -690,6 +693,8 @@ test('test image content tag changes with every manifest-selected build input', 
     });
     assert.equal(fullBefore.status, 0, fullBefore.stderr);
     for (const input of [
+      'scripts/install-document-reader.mjs',
+      'scripts/document-reader-tools.json',
       'scripts/download-native-client-tools.mjs',
       'scripts/native-client-tools.json',
     ]) {
