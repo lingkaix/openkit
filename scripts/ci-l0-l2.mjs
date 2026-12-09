@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { nanoCorePartitionCount } from './ci-vitest-sequencer.mjs';
 import { actionsRequest, findRunArtifactIds } from './release-ci-reuse.mjs';
 import {
   coveredSuite,
@@ -55,7 +56,7 @@ export function shardPlan(root = process.cwd()) {
       .filter((owner) => ['@openkit/worker-shim', '@openkit/nanocore'].includes(owner.name))
       .flatMap((owner) => {
         const id = owner.name.replace('@openkit/', '');
-        const count = owner.name === '@openkit/nanocore' ? 9 : 2;
+        const count = owner.name === '@openkit/nanocore' ? nanoCorePartitionCount : 2;
         return Array.from({ length: count }, (_, index) => ({
           id: `${id}-${index + 1}`,
           kind: 'coverage',

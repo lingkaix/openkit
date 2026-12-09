@@ -44,10 +44,10 @@ test('execution inventory refuses missing and repeated files or cases', () => {
   );
 });
 
-test('the seventeen-job plan preserves every owner and all seven static tasks', () => {
+test('the twenty-job plan preserves every owner and all seven static tasks', () => {
   const owners = testOwners(process.cwd());
   const plan = shardPlan();
-  assert.equal(plan.length, 17);
+  assert.equal(plan.length, 20);
   assert.equal(new Set(plan.map((s) => s.id)).size, plan.length);
   assert.equal(plan.filter((s) => s.kind === 'root').length, 1);
   const statics = plan.filter((s) => s.kind === 'static');
@@ -67,7 +67,7 @@ test('the seventeen-job plan preserves every owner and all seven static tasks', 
   for (const owner of owners) {
     const matches = plan.filter((s) => s.owners.includes(owner.name));
     const count =
-      owner.name === '@openkit/nanocore' ? 9 : owner.name === '@openkit/worker-shim' ? 2 : 1;
+      owner.name === '@openkit/nanocore' ? 12 : owner.name === '@openkit/worker-shim' ? 2 : 1;
     assert.equal(matches.length, count);
     for (const shard of matches) assert.equal(shard.kind, owner.vitest ? 'coverage' : 'native');
     if (count > 1) {
@@ -135,7 +135,7 @@ test('default aggregate requires split-owner coverage and the exact root invento
 
 test('coverage merge matrix contains exactly the partitioned owners', () => {
   assert.deepEqual(coveragePlan(), [
-    { id: 'nanocore', owners: ['@openkit/nanocore'], count: 9 },
+    { id: 'nanocore', owners: ['@openkit/nanocore'], count: 12 },
     { id: 'worker-shim', owners: ['@openkit/worker-shim'], count: 2 },
   ]);
 });
@@ -409,9 +409,9 @@ test('completed worker-width probes are retired without changing authoritative c
   }
   assert.ok(!jobs['l0-l2-shards'].steps.some((step) => /--workers/.test(step.run ?? '')));
   assert.ok(jobs['l0-l2-shards'].steps.some((step) => /nproc/.test(step.run ?? '')));
-  assert.equal(shardPlan().length + 2, 19, 'seventeen authoritative jobs and two fixed installers');
+  assert.equal(shardPlan().length + 2, 22, 'twenty authoritative jobs and two fixed installers');
   assert.deepEqual(coveragePlan(), [
-    { id: 'nanocore', owners: ['@openkit/nanocore'], count: 9 },
+    { id: 'nanocore', owners: ['@openkit/nanocore'], count: 12 },
     { id: 'worker-shim', owners: ['@openkit/worker-shim'], count: 2 },
   ]);
 });
@@ -430,7 +430,7 @@ test('only NanoCore accepts bounded explicit worker probes, with two remaining t
     assert.equal(calls.length, 1);
     assert.equal(calls[0].workers, workers ?? 2);
     assert.equal(details.workers, workers ?? 2);
-    assert.deepEqual(calls[0].partition, { index: 1, count: 9 });
+    assert.deepEqual(calls[0].partition, { index: 1, count: 12 });
   }
   for (const workers of [0, -1, 1.5, 5, NaN])
     assert.throws(
@@ -466,10 +466,10 @@ test('coverage execution explicitly disables retries and propagates its first fa
   assert.equal(executions[0].env.VITEST_MAX_WORKERS, '1');
 });
 
-// Accepted isolation changes placement only: the ninth whole-file shard and coverage stay gating.
+// Accepted isolation changes placement only: the final whole-file shard and coverage stay gating.
 test('isolated Timeline shard stays in both dynamic matrices and every aggregate obligation', () => {
   for (const [flag, expectedCount] of [
-    ['--matrix', 17],
+    ['--matrix', 20],
     ['--coverage-matrix', 2],
   ]) {
     const result = spawnSync(process.execPath, ['scripts/ci-l0-l2.mjs', flag], {
@@ -479,24 +479,24 @@ test('isolated Timeline shard stays in both dynamic matrices and every aggregate
     const matrix = JSON.parse(result.stdout).include;
     assert.equal(matrix.length, expectedCount);
     if (flag === '--matrix') {
-      const isolated = matrix.filter((shard) => shard.id === 'nanocore-9');
+      const isolated = matrix.filter((shard) => shard.id === 'nanocore-12');
       assert.equal(isolated.length, 1);
       assert.equal(isolated[0].workers, 1);
-      assert.deepEqual(isolated[0].partition, { index: 9, count: 9 });
-    } else assert.equal(matrix.find((merge) => merge.id === 'nanocore').count, 9);
+      assert.deepEqual(isolated[0].partition, { index: 12, count: 12 });
+    } else assert.equal(matrix.find((merge) => merge.id === 'nanocore').count, 12);
   }
   const ids = [
     ...shardPlan().map((shard) => shard.id),
     ...coveragePlan().map((merge) => `${merge.id}-coverage`),
   ];
-  assert(ids.includes('nanocore-9'));
+  assert(ids.includes('nanocore-12'));
   const results = ids.map((id) => ({
     id,
     conclusion: 'success',
     ...(id === 'root' ? { files: rootNodeInventory().files } : {}),
   }));
   assert.doesNotThrow(() => requireShardResults(results));
-  for (const id of ['nanocore-9', 'nanocore-coverage']) {
+  for (const id of ['nanocore-12', 'nanocore-coverage']) {
     assert.throws(() => requireShardResults(results.filter((result) => result.id !== id)));
     assert.throws(() => requireShardResults([...results, { id, conclusion: 'success' }]));
     for (const conclusion of ['failure', 'cancelled', 'skipped', 'timed_out'])
@@ -511,7 +511,7 @@ test('isolated Timeline shard stays in both dynamic matrices and every aggregate
 test('isolated Timeline shard forces one worker for default and explicit worker requests', () => {
   for (const workers of [undefined, 1, 2, 3, 4]) {
     const calls = [];
-    const details = runShard('nanocore-9', {
+    const details = runShard('nanocore-12', {
       ...(workers === undefined ? {} : { workers }),
       prepare: () => {},
       runCoverage: (owner, options) => {
@@ -523,7 +523,7 @@ test('isolated Timeline shard forces one worker for default and explicit worker 
     assert.equal(calls[0].owner, '@openkit/nanocore');
     assert.equal(calls[0].options.workers, 1);
     assert.equal(details.workers, 1);
-    assert.deepEqual(calls[0].options.partition, { index: 9, count: 9 });
+    assert.deepEqual(calls[0].options.partition, { index: 12, count: 12 });
   }
 });
 
@@ -552,7 +552,7 @@ test('isolated shard composes the real coverage recipe with one-worker children 
       const collections = [],
         executions = [];
       const invoke = () =>
-        runShard('nanocore-9', {
+        runShard('nanocore-12', {
           root,
           workers: 4,
           prepare: () => {},
@@ -592,12 +592,12 @@ test('isolated shard composes the real coverage recipe with one-worker children 
       for (const { args, env } of collections) {
         assert.equal(env.VITEST_MAX_WORKERS, '1');
         assert(args.includes('--maxWorkers=1'));
-        assert(args.includes('--shard=9/9'));
+        assert(args.includes('--shard=12/12'));
       }
       const { command, env } = executions[0];
       assert.equal(env.VITEST_MAX_WORKERS, '1');
       assert(command.includes('--maxWorkers=1'));
-      assert(command.includes('--shard=9/9'));
+      assert(command.includes('--shard=12/12'));
       assert(command.includes('--fsModuleCache=false'));
       assert(command.includes('--cache=false'));
       assert.deepEqual(

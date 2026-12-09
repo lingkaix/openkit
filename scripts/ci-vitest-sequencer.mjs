@@ -3,7 +3,14 @@ import { readFileSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 
 const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', import.meta.url)));
-const isolatedTimelineFile = 'src/storage/thread-timeline-activity-budget.test.ts';
+export const nanoCorePartitionCount = 12;
+export const nanoCoreSoloFiles = Object.freeze([
+  'src/boot/b5-attributed-boot-recovery.test.ts',
+  'src/runtime/turn-executor-factory.test.ts',
+]);
+export const nanoCoreSerialFiles = Object.freeze([
+  'src/storage/thread-timeline-activity-budget.test.ts',
+]);
 
 /** Start expensive files first, with path ties independent of discovery order. */
 function longestFirst(files, duration) {
@@ -26,6 +33,29 @@ export function balanceFiles(files, count, duration) {
   return bins;
 }
 
+function modulePath(root, file) {
+  return relative(root, file.moduleId).split(sep).join('/');
+}
+
+function requiredFile(files, root, path) {
+  const matches = files.filter((file) => modulePath(root, file) === path);
+  if (matches.length !== 1) throw Error(`NanoCore CI requires exactly one ${path}`);
+  return matches[0];
+}
+
+/** Keep indivisible floor files alone, then balance every other discovered file once. */
+function nanoCorePartitions(files, root, count, duration) {
+  const solo = nanoCoreSoloFiles.map((path) => requiredFile(files, root, path));
+  const serial = nanoCoreSerialFiles.map((path) => requiredFile(files, root, path));
+  const fixed = new Set([...nanoCoreSoloFiles, ...nanoCoreSerialFiles]);
+  const ordinary = files.filter((file) => !fixed.has(modulePath(root, file)));
+  return [
+    ...solo.map((file) => [file]),
+    ...balanceFiles(ordinary, count - solo.length - 1, duration),
+    serial,
+  ];
+}
+
 /** Implements Vitest's sequencer interface for the single NanoCore project, not ordinary local runs. */
 export default class CiVitestSequencer {
   /** Retains the runner's root and shard selector, without a separate test inventory. */
@@ -35,28 +65,16 @@ export default class CiVitestSequencer {
 
   /** Stale or absent measurements affect estimates only; runtime discovery remains authoritative. */
   duration(file) {
-    const path = relative(this.ctx.config.root, file.moduleId).split(sep).join('/');
-    return timings.files[path] ?? timings.fallbackMs;
+    return timings.files[modulePath(this.ctx.config.root, file)] ?? timings.fallbackMs;
   }
 
   /** Keep the timing oracle alone while collection and execution share the complete discovery union. */
   async shard(files) {
     const { index, count } = this.ctx.config.shard;
-    if (count === 9) {
-      const isolated = files.filter(
-        (file) =>
-          relative(this.ctx.config.root, file.moduleId).split(sep).join('/') ===
-          isolatedTimelineFile
-      );
-      if (isolated.length !== 1)
-        throw Error('NanoCore CI requires exactly one whole Timeline timing oracle');
-      if (index === count) return isolated;
-      return balanceFiles(
-        files.filter((file) => file !== isolated[0]),
-        count - 1,
-        (file) => this.duration(file)
-      )[index - 1];
-    }
+    if (count === nanoCorePartitionCount)
+      return nanoCorePartitions(files, this.ctx.config.root, count, (file) => this.duration(file))[
+        index - 1
+      ];
     return balanceFiles(files, count, (file) => this.duration(file))[index - 1];
   }
 

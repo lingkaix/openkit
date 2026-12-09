@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
-import CiVitestSequencer, { balanceFiles } from '../scripts/ci-vitest-sequencer.mjs';
+import CiVitestSequencer, {
+  balanceFiles,
+  nanoCorePartitionCount,
+  nanoCoreSerialFiles,
+  nanoCoreSoloFiles,
+} from '../scripts/ci-vitest-sequencer.mjs';
 
 const timings = JSON.parse(
   readFileSync(new URL('../scripts/ci-nanocore-timings.json', import.meta.url))
@@ -66,29 +71,37 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
   assert.equal(shards.flat().length, files.length, 'stale timing entries are not executed');
 });
 
-// Accepted Timeline CI isolation: one whole file stays gating, outside the eight ordinary bins.
-test('Timeline activity budget is isolated once while eight weighted partitions preserve the exact discovery union', async () => {
+// Indivisible floor files stay alone; weighted partitions and the serial file preserve the union.
+test('floor files are isolated once while weighted partitions preserve the exact discovery union', async () => {
   const root = resolve('apps/nanocore');
-  const target = { moduleId: resolve(root, 'src/storage/thread-timeline-activity-budget.test.ts') };
+  const solo = nanoCoreSoloFiles.map((file) => ({ moduleId: resolve(root, file) }));
+  const serial = nanoCoreSerialFiles.map((file) => ({ moduleId: resolve(root, file) }));
   const ordinary = [
     'src/server.test.ts',
     ...Array.from({ length: 23 }, (_, i) => `src/new-isolation-${i}.test.ts`),
     'src/other/thread-timeline-activity-budget.test.ts',
   ].map((file) => ({ moduleId: resolve(root, file) }));
-  const files = [ordinary[0], target, ...ordinary.slice(1)];
+  const files = [ordinary[0], solo[0], serial[0], solo[1], ...ordinary.slice(1)];
   const input = files.slice();
   const reference = new CiVitestSequencer({ config: { root } });
-  const expectedOrdinary = balanceFiles(ordinary, 8, (file) => reference.duration(file));
+  const balancedCount = nanoCorePartitionCount - nanoCoreSoloFiles.length - 1;
+  const expectedOrdinary = balanceFiles(ordinary, balancedCount, (file) =>
+    reference.duration(file)
+  );
   const partitions = [];
-  for (let index = 1; index <= 9; index++) {
-    const sequencer = new CiVitestSequencer({ config: { root, shard: { index, count: 9 } } });
+  for (let index = 1; index <= nanoCorePartitionCount; index++) {
+    const sequencer = new CiVitestSequencer({
+      config: { root, shard: { index, count: nanoCorePartitionCount } },
+    });
     const selected = await sequencer.shard(files);
     partitions.push(selected);
     assert.deepEqual(await sequencer.shard(files.slice().reverse()), selected);
   }
-  assert.deepEqual(partitions[8], [target], 'the ninth partition is the unchanged whole file only');
+  assert.deepEqual(partitions[0], [solo[0]], 'the first floor file is alone');
+  assert.deepEqual(partitions[1], [solo[1]], 'the second floor file is alone');
+  assert.deepEqual(partitions.at(-1), serial, 'the final partition is the serial file set');
   assert.deepEqual(
-    partitions.slice(0, 8),
+    partitions.slice(nanoCoreSoloFiles.length, -1),
     expectedOrdinary,
     'ordinary weighted splits stay intact'
   );
@@ -100,23 +113,53 @@ test('Timeline activity budget is isolated once while eight weighted partitions 
     actual.map((file) => file.moduleId).sort(),
     files.map((file) => file.moduleId).sort()
   );
-  assert.equal(actual.filter((file) => file.moduleId === target.moduleId).length, 1);
+  for (const target of [...solo, ...serial])
+    assert.equal(actual.filter((file) => file.moduleId === target.moduleId).length, 1);
 });
 
-test('isolated CI assignment refuses a missing or duplicate target before selecting any partition', async () => {
+test('fixed CI assignment refuses a missing or duplicate required file before selecting a partition', async () => {
   const root = resolve('apps/nanocore');
-  const target = { moduleId: resolve(root, 'src/storage/thread-timeline-activity-budget.test.ts') };
+  const required = [...nanoCoreSoloFiles, ...nanoCoreSerialFiles].map((file) => ({
+    moduleId: resolve(root, file),
+  }));
   const ordinary = { moduleId: resolve(root, 'src/unrelated.test.ts') };
-  for (const index of [1, 9]) {
-    const sequencer = new CiVitestSequencer({ config: { root, shard: { index, count: 9 } } });
-    await assert.rejects(() => sequencer.shard([ordinary]));
-    await assert.rejects(() => sequencer.shard([target, { ...target }, ordinary]));
+  for (const target of required) {
+    for (const index of [1, 2, nanoCorePartitionCount]) {
+      const sequencer = new CiVitestSequencer({
+        config: { root, shard: { index, count: nanoCorePartitionCount } },
+      });
+      await assert.rejects(() =>
+        sequencer.shard([...required.filter((file) => file !== target), ordinary])
+      );
+      await assert.rejects(() => sequencer.shard([...required, { ...target }, ordinary]));
+    }
+  }
+});
+
+test('measured layout keeps every balanced partition within twenty-five predicted minutes', async () => {
+  const root = resolve('apps/nanocore');
+  const files = Object.keys(timings.files).map((file) => ({ moduleId: resolve(root, file) }));
+  const limitMs = 25 * 60 * 1000;
+  for (let index = nanoCoreSoloFiles.length + 1; index < nanoCorePartitionCount; index++) {
+    const sequencer = new CiVitestSequencer({
+      config: { root, shard: { index, count: nanoCorePartitionCount } },
+    });
+    const selected = await sequencer.shard(files);
+    const lanes = [0, 0];
+    for (const file of await sequencer.sort(selected)) {
+      const lane = lanes[0] <= lanes[1] ? 0 : 1;
+      lanes[lane] += sequencer.duration(file);
+    }
+    assert(
+      Math.max(...lanes) <= limitMs,
+      `nanocore-${index} predicts ${Math.max(...lanes) / 60000} minutes`
+    );
   }
 });
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
-  assert.deepEqual(timings.sourceRuns, [47481554077]);
-  assert.equal(Object.keys(timings.files).length, 1009);
+  assert.deepEqual(timings.sourceRuns, [48131592954, 48046078955, 48025354542]);
+  assert.equal(Object.keys(timings.files).length, 1013);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);
