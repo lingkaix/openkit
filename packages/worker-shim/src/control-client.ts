@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   type WorkerCanonicalEventRecord,
   WorkerCanonicalEventRecordEmissionSchema,
@@ -9,8 +10,9 @@ import {
   type WorkerLineage,
 } from '@openkit/worker-protocol';
 import {
+  createLifecycleDeadline,
   LIFECYCLE_DEFAULTS,
-  LifecycleDeadline,
+  type LifecycleDeadline,
   SYSTEM_WORKER_CLOCK,
   type WorkerClock,
 } from './lifecycle-deadline.js';
@@ -74,8 +76,6 @@ export interface WorkerControlClientOptions {
   lineage: WorkerLineage;
   /** Optional fetch implementation for tests or alternate runtimes. */
   fetch?: WorkerControlFetch;
-  /** Optional clock for deterministic control-plane tests. */
-  clock?: WorkerClock | undefined;
 }
 
 /**
@@ -188,7 +188,9 @@ export class WorkerControlClient {
    * @param options Upstream URL, sandbox token, lineage, and optional fetch implementation.
    */
   public constructor(options: WorkerControlClientOptions) {
-    this.clock = options.clock ?? SYSTEM_WORKER_CLOCK;
+    const clock = injectedControlClock ?? SYSTEM_WORKER_CLOCK;
+    injectedControlClock = undefined;
+    this.clock = clock;
     this.fetch = options.fetch ?? defaultFetch();
     this.recordLifecycleFact = containTurnLifecycleRecorder(options.recordLifecycleFact);
     this.lineage = options.lineage;
@@ -344,15 +346,15 @@ export class WorkerControlClient {
 
       const wake = new AbortController();
       this.heartbeatReservationWake = wake;
-      const timer = this.clock
-        .sleep(
-          Math.ceil(reserveSlot ? untilReserve : untilSpacing),
-          AbortSignal.any([wake.signal, signal, stopScheduling])
-        )
-        .then(
-          () => true,
-          () => true
-        );
+      const admissionDelayMs = Math.ceil(reserveSlot ? untilReserve : untilSpacing);
+      const admissionSignal = AbortSignal.any([wake.signal, signal, stopScheduling]);
+      const timer =
+        this.clock === SYSTEM_WORKER_CLOCK
+          ? delay(admissionDelayMs, true, { signal: admissionSignal }).catch(() => true)
+          : this.clock.sleep(admissionDelayMs, admissionSignal).then(
+              () => true,
+              () => true
+            );
       try {
         if (!(await Promise.race([timer, ...completions]))) return false;
       } finally {
@@ -684,7 +686,7 @@ export class WorkerControlClient {
     if (!this.postLaunchRecoveryEnabled || !isRetryableFailure(error)) {
       throw error;
     }
-    this.outageDeadline ??= new LifecycleDeadline(WORKER_CONTROL_OUTAGE_BUDGET_MS, 0, this.clock);
+    this.outageDeadline ??= createLifecycleDeadline(WORKER_CONTROL_OUTAGE_BUDGET_MS, 0, this.clock);
     if (this.outageDeadline.remainingMs() <= 0) {
       throw error;
     }
@@ -692,11 +694,14 @@ export class WorkerControlClient {
 
   /** Waits inside the original outage budget and rechecks whether recovery is still enabled. */
   private async waitForRetry(error: unknown, signal?: AbortSignal): Promise<void> {
-    await this.clock.sleep(
+    const retryMs =
       this.outageDeadline?.remainingMs(LIFECYCLE_DEFAULTS.workerControlRetryMs) ??
-        LIFECYCLE_DEFAULTS.workerControlRetryMs,
-      signal
-    );
+      LIFECYCLE_DEFAULTS.workerControlRetryMs;
+    if (this.clock === SYSTEM_WORKER_CLOCK) {
+      await delay(retryMs, undefined, signal ? { signal } : undefined);
+    } else {
+      await this.clock.sleep(retryMs, signal);
+    }
     if (!this.postLaunchRecoveryEnabled) throw error;
     if (this.outageDeadline && this.outageDeadline.remainingMs() <= 0) {
       throw new Error('Worker control outage budget expired.');
@@ -745,25 +750,34 @@ export class WorkerControlClient {
       signal?.addEventListener('abort', abort, { once: true });
     });
     let finalStatus: number | undefined;
-    const timeoutAbort = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    const timeoutAbort = this.clock === SYSTEM_WORKER_CLOCK ? null : new AbortController();
+    const expireRequest = (reject: (reason?: unknown) => void) => {
+      const refused =
+        finalStatus !== undefined && finalStatus >= 400 && !isRetryableHttpStatus(finalStatus);
+      const error = new WorkerControlError(
+        refused ? `worker_control_http_${finalStatus}` : 'worker_control_request_timeout',
+        refused ? finalStatus! : 408,
+        'Worker control request timed out.'
+      );
+      requestController.abort(error);
+      reject(error);
+    };
     const timeoutFailure = new Promise<never>((_resolve, reject) => {
+      if (!timeoutAbort) {
+        timeout = setTimeout(() => expireRequest(reject), remaining);
+        return;
+      }
       void this.clock.sleep(remaining, timeoutAbort.signal).then(
         () => {
-          if (timeoutAbort.signal.aborted) return;
-          const refused =
-            finalStatus !== undefined && finalStatus >= 400 && !isRetryableHttpStatus(finalStatus);
-          const error = new WorkerControlError(
-            refused ? `worker_control_http_${finalStatus}` : 'worker_control_request_timeout',
-            refused ? finalStatus! : 408,
-            'Worker control request timed out.'
-          );
-          requestController.abort(error);
-          reject(error);
+          if (!timeoutAbort.signal.aborted) expireRequest(reject);
         },
         () => undefined
       );
     });
-    timeoutFailure.catch(() => undefined);
+    if (timeoutAbort) {
+      timeoutFailure.catch(() => undefined);
+    }
 
     try {
       /** Performs the complete fetch and response-body read under one deadline. */
@@ -824,11 +838,32 @@ export class WorkerControlClient {
 
       return parsed as T;
     } finally {
-      timeoutAbort.abort();
+      if (timeout) {
+        clearTimeout(timeout);
+      }
+      timeoutAbort?.abort();
       if (abortParent) {
         signal?.removeEventListener('abort', abortParent);
       }
     }
+  }
+}
+
+let injectedControlClock: WorkerClock | undefined;
+
+/** Package-internal factory that binds a WorkerControlClient to an explicit WorkerClock. */
+export function createWorkerControlClientWithClock(
+  options: WorkerControlClientOptions,
+  clock: WorkerClock
+): WorkerControlClient {
+  if (clock === SYSTEM_WORKER_CLOCK) {
+    return new WorkerControlClient(options);
+  }
+  injectedControlClock = clock;
+  try {
+    return new WorkerControlClient(options);
+  } finally {
+    injectedControlClock = undefined;
   }
 }
 

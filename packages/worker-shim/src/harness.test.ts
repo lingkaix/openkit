@@ -65,7 +65,12 @@ import { createPiResidentAdapter, PiResidentBinding } from './adapters/pi.js';
 import { CodexRuntimeCapture } from './codex-runtime-capture.js';
 import * as controlClient from './control-client.js';
 import { WorkerControlClient, type WorkerControlFetch } from './control-client.js';
-import { runWorkerHarness, WorkerHarness, WorkerShim } from './harness.js';
+import {
+  createWorkerHarnessWithClock,
+  runWorkerHarness,
+  WorkerHarness,
+  WorkerShim,
+} from './harness.js';
 import {
   type CredentialHelperTurnBinding,
   SandboxIntegrationClient,
@@ -489,14 +494,15 @@ function harnessFixture(
   const integration = options.integration ?? fakeIntegration();
   const harnessOptions = {
     ...(options.registryAdapterId ? {} : { adapters: { [adapterId]: fake.adapter } }),
-    ...(options.clock ? { clock: options.clock } : {}),
     environment: options.environment ?? {},
     integration: integration.client,
     threadRootDirectory: nativeRoot,
     rootDirectory: privateRoot,
     sandboxRoot,
   };
-  const harness = new WorkerHarness(harnessOptions);
+  const harness = options.clock
+    ? createWorkerHarnessWithClock(harnessOptions, options.clock)
+    : new WorkerHarness(harnessOptions);
   let sequence = 0;
   const send = (operation: string, body: Readonly<Record<string, unknown>>) =>
     harness.handle({

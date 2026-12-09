@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /** Monotonic and diagnostic clock surface for worker-control schedules and deadlines. */
 export interface WorkerClock {
@@ -11,29 +12,11 @@ export interface WorkerClock {
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
-/** Production clock backed by the process monotonic timer, epoch clock, and abortable timers. */
+/** Production clock backed by the process monotonic timer, epoch clock, and Node promise timers. */
 export const SYSTEM_WORKER_CLOCK: WorkerClock = {
   now: () => performance.now(),
   epochMs: () => Date.now(),
-  sleep: (ms, signal) =>
-    new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-        return;
-      }
-      const onAbort = () => {
-        clearTimeout(timer);
-        reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-      };
-      const timer = setTimeout(
-        () => {
-          signal?.removeEventListener('abort', onAbort);
-          resolve();
-        },
-        Math.max(0, ms)
-      );
-      signal?.addEventListener('abort', onAbort, { once: true });
-    }),
+  sleep: (ms, signal) => delay(ms, undefined, signal ? { signal } : undefined),
 };
 
 /** Shared lifecycle defaults; adapter-specific limits stay in their owners until adoption. */
@@ -76,6 +59,25 @@ function nativeStartupConcurrency(): number {
   return Math.max(1, Math.min(2, availableParallelism(), Math.floor(quotaCpus)));
 }
 
+let injectedDeadlineClock: WorkerClock | undefined;
+
+/** Package-internal factory that binds a LifecycleDeadline to an explicit WorkerClock. */
+export function createLifecycleDeadline(
+  budgetMs: number,
+  cleanupTailMs = 0,
+  clock: WorkerClock = SYSTEM_WORKER_CLOCK
+): LifecycleDeadline {
+  if (clock === SYSTEM_WORKER_CLOCK) {
+    return new LifecycleDeadline(budgetMs, cleanupTailMs);
+  }
+  injectedDeadlineClock = clock;
+  try {
+    return new LifecycleDeadline(budgetMs, cleanupTailMs);
+  } finally {
+    injectedDeadlineClock = undefined;
+  }
+}
+
 /** One local monotonic budget, independent of Core lease authority and native progress. */
 export class LifecycleDeadline {
   private readonly clock: WorkerClock;
@@ -83,11 +85,9 @@ export class LifecycleDeadline {
   private readonly cleanupTailMs: number;
 
   /** Starts one operation budget, reserving its final portion for cleanup and escalation. */
-  public constructor(
-    budgetMs: number,
-    cleanupTailMs = 0,
-    clock: WorkerClock = SYSTEM_WORKER_CLOCK
-  ) {
+  public constructor(budgetMs: number, cleanupTailMs = 0) {
+    const clock = injectedDeadlineClock ?? SYSTEM_WORKER_CLOCK;
+    injectedDeadlineClock = undefined;
     this.clock = clock;
     this.endsAt = clock.now() + budgetMs;
     this.cleanupTailMs = Math.min(budgetMs, cleanupTailMs);

@@ -1,5 +1,6 @@
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   AgentEnvironmentLlmSchema,
   AgentEnvironmentPackageSchema,
@@ -27,6 +28,7 @@ import type {
   WorkerResidentTurn,
 } from './adapter-registry.js';
 import {
+  createWorkerControlClientWithClock,
   WorkerControlClient,
   WorkerControlError,
   type WorkerControlFetch,
@@ -36,6 +38,7 @@ import {
 import { credentialHelperDeclarations } from './credential-helper-binding.js';
 import type { SandboxIntegrationClient } from './integration-client.js';
 import {
+  createLifecycleDeadline,
   LIFECYCLE_DEFAULTS,
   LifecycleDeadline,
   SYSTEM_WORKER_CLOCK,
@@ -393,14 +396,17 @@ async function runResidentTurnImplementation(
         : undefined
     );
     const clock = options.clock ?? SYSTEM_WORKER_CLOCK;
-    const session = new WorkerControlClient({
+    const controlOptions = {
       recordLifecycleFact: timeline.record,
       baseUrl: '/worker-control',
-      clock,
       fetch: options.fetch ?? options.integration.workerControlFetch,
       lineage,
       token: options.tokens.controlToken,
-    });
+    };
+    const session =
+      clock === SYSTEM_WORKER_CLOCK
+        ? new WorkerControlClient(controlOptions)
+        : createWorkerControlClientWithClock(controlOptions, clock);
     controlSession = session;
 
     progress.stage = 'worker_control_ready';
@@ -1041,27 +1047,39 @@ async function waitForWorkerControlReadiness<T>(
   controller: AbortController,
   clock: WorkerClock = SYSTEM_WORKER_CLOCK
 ): Promise<T> {
-  const deadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.workerControlReadinessMs, 0, clock);
-  const timeoutAbort = new AbortController();
+  const deadline = createLifecycleDeadline(LIFECYCLE_DEFAULTS.workerControlReadinessMs, 0, clock);
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  const timeoutAbort = clock === SYSTEM_WORKER_CLOCK ? null : new AbortController();
+  const expireReadiness = (reject: (reason?: unknown) => void) => {
+    const error = new Error('Worker control readiness timed out.');
+    controller.abort(error);
+    reject(error);
+  };
   const timeoutFailure = new Promise<never>((_resolve, reject) => {
+    if (!timeoutAbort) {
+      timeout = setTimeout(() => expireReadiness(reject), deadline.remainingMs());
+      return;
+    }
     void clock.sleep(deadline.remainingMs(), timeoutAbort.signal).then(
       () => {
-        if (timeoutAbort.signal.aborted) return;
-        const error = new Error('Worker control readiness timed out.');
-        controller.abort(error);
-        reject(error);
+        if (!timeoutAbort.signal.aborted) expireReadiness(reject);
       },
       () => undefined
     );
   });
-  timeoutFailure.catch(() => undefined);
+  if (timeoutAbort) {
+    timeoutFailure.catch(() => undefined);
+  }
 
   let request: Promise<T> | null = null;
   try {
     request = readiness();
     return await Promise.race([request, timeoutFailure]);
   } finally {
-    timeoutAbort.abort();
+    if (timeout) {
+      clearTimeout(timeout);
+    }
+    timeoutAbort?.abort();
     await request?.catch(() => undefined);
   }
 }
@@ -1937,7 +1955,11 @@ async function runWorkerHeartbeatLoop(
   while (!signal.aborted) {
     try {
       const remaining = Math.max(0, nextSendAt - clock.now());
-      await Promise.race([clock.sleep(remaining, signal), eventFailure]);
+      const wait =
+        clock === SYSTEM_WORKER_CLOCK
+          ? delay(remaining, undefined, { signal })
+          : clock.sleep(remaining, signal);
+      await Promise.race([wait, eventFailure]);
       if (signal.aborted) return;
       // A coalesced tick can send while this timer sleeps. Use that send's new cadence.
       if (clock.now() < nextSendAt) continue;

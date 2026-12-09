@@ -233,8 +233,6 @@ export interface WorkerHarnessOptions {
   readonly rootDirectory?: string | undefined;
   /** Sandbox root containing owner-materialized AEP and Context references. */
   readonly sandboxRoot?: string | undefined;
-  /** Optional control-plane clock for deterministic scheduling tests. */
-  readonly clock?: WorkerClock | undefined;
 }
 
 /** Owns the resident lifecycle and native effects for one adapter's bindings. */
@@ -257,9 +255,9 @@ class ResidentRuntime {
   private readonly sessions = new Map<string, HarnessSession>();
 
   /** Starts with an empty AgentSession registry. */
-  public constructor(options: WorkerHarnessOptions) {
+  public constructor(options: WorkerHarnessOptions, clock?: WorkerClock) {
     this.adapters = options.adapters ?? WORKER_ADAPTERS;
-    this.clock = options.clock;
+    this.clock = clock;
     this.environment = options.environment ?? process.env;
     this.integration = options.integration;
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
@@ -1094,13 +1092,30 @@ class ResidentRuntime {
   }
 }
 
+let injectedHarnessClock: WorkerClock | undefined;
+
+/** Package-internal factory that binds a WorkerHarness to an explicit WorkerClock. */
+export function createWorkerHarnessWithClock(
+  options: WorkerHarnessOptions,
+  clock: WorkerClock
+): WorkerHarness {
+  injectedHarnessClock = clock;
+  try {
+    return new WorkerHarness(options);
+  } finally {
+    injectedHarnessClock = undefined;
+  }
+}
+
 /** Projects the sequenced Harness operations over the resident runtime. */
 export class WorkerHarness {
   private readonly runtime: ResidentRuntime;
 
   /** Creates a Harness with one adapter-scoped resident runtime. */
   public constructor(options: WorkerHarnessOptions) {
-    this.runtime = new ResidentRuntime(options);
+    const clock = injectedHarnessClock;
+    injectedHarnessClock = undefined;
+    this.runtime = new ResidentRuntime(options, clock);
   }
 
   /**
