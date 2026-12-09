@@ -16,13 +16,13 @@ import {
   type WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
 import { notebookImportFixture } from './notebook-import.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat.js';
 import { createTestStore } from './store.js';
 
 const userFixtures = new Map<string, { workspaceId: string; threadId: string }>();

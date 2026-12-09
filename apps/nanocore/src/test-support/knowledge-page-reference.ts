@@ -10,7 +10,6 @@ import { resolveWorkspaceKnowledgeReferenceProofs } from '../knowledge-source-au
 import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createDemoWorkspaceForUser } from './demo-store.js';
 import { serializeKnowledgePageFixture } from './knowledge-page.js';
 import { ensureLocalUser } from './local-user.js';
@@ -20,6 +19,7 @@ import {
   createTestStore,
   createTestWorkspaceDb,
 } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const userId = 'usr_00000000-0000-7000-8000-000000000001';

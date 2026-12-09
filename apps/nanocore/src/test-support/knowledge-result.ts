@@ -13,13 +13,13 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import { ProviderRegistry } from '../providers/registry.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createTestGatewayConfig } from './agent-environment.js';
 import { DEMO_WORKSPACE_ID, seedDemoWorkspace } from './demo-store.js';
 import { createKnowledgeAnswerApp } from './knowledge-agent.js';
 import { ensureLocalUser } from './local-user.js';
 import { createTestServerWorkStore } from './server-work-store.js';
 import { shutdownTestStoreWorker } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /**
  * Real operation admission, notebooks and runtime; only Provider transport is replaced.

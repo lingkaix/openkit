@@ -6,12 +6,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import { expect, onTestFinished } from 'vitest';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createAppWithWorkspaceAuthority } from './app.js';
 import { createDemoStore } from './demo-store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
 import { operationRequest } from './operation-request.js';
 import { disposeTestStore } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /** Real owner-backed source state; no navigation producer or consumer is doubled. */
 export async function navigationFixture() {

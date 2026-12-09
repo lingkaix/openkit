@@ -12,10 +12,10 @@ import { readControlKnowledgeProposal } from '../storage/control-store-knowledge
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createAppWithLocalIdentity } from './app.js';
 import { serializeKnowledgePageFixture } from './knowledge-page.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const CREATED_AT = '2026-07-12T00:00:00.000Z';
 export const PRODUCER = {

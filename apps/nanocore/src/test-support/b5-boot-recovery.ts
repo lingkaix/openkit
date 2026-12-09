@@ -8,18 +8,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OperationId } from '@openkit/app-api-schemas';
 import { expect } from 'vitest';
-import { createApp } from '../app.js';
-import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
 import type { FsStore } from '../lib/store.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import { mcpToolArgumentsContentDigest } from '../runtime/mcp-tool-schema-snapshots.js';
 import { pendingRequestItemId } from '../runtime/pending-requests.js';
-import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
-import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
-import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readDataRootDeploymentId,
+  workspaceDbPath,
+} from '../storage/db.js';
 import { rebuildInvalidExistingWorkspaceDerivedIndexes } from '../storage/index-rebuild.js';
-import { recordWorkspaceOwnerMembership } from '../storage/workspace-owner-records.js';
 import { createTestAgentSetup, recordTestAgentEnvironmentPackage } from './agent-environment.js';
 import {
   raiseSeedPendingRequest,
@@ -29,10 +27,20 @@ import {
   workspaceEvidence,
   writePendingDisposition,
 } from './boot-walk-evidence.js';
+import { finishCapabilityCall, startCapabilityCall } from './capability-ledger.js';
 import { testEntityId } from './entity-ids.js';
 import { ensureLocalUser } from './local-user.js';
+import { createApp } from './nanocore-app.js';
 import { operationRequest } from './operation-request.js';
-import { closeTestCoreDb, createTestCoreDb, createTestStore } from './store.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat.js';
+import {
+  closeTestCoreDb,
+  closeWorkspaceProductReadHandles,
+  createTestCoreDb,
+  createTestStore,
+  shutdownControlStoreWorkerClient,
+} from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const appRoot = fileURLToPath(new URL('../..', import.meta.url));
 const faultPreload = fileURLToPath(new URL('../test-support/boot-walk-fault.cjs', import.meta.url));
@@ -150,7 +158,7 @@ export async function seedRoot(names: readonly string[]): Promise<SeededRoot> {
     const appPort = await findOpenPort();
     let nanoHostPort = await findOpenPort();
     while (nanoHostPort === appPort) nanoHostPort = await findOpenPort();
-    const { deploymentId } = readDataRootLayoutMarker(dataRoot);
+    const deploymentId = readDataRootDeploymentId(dataRoot);
     writeFileSync(
       join(dataRoot, 'config', 'server.jsonc'),
       JSON.stringify({

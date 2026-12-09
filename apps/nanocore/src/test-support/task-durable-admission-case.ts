@@ -46,10 +46,10 @@ import {
 } from '../test-support/mode-entry-fixture.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { confirmContextDefaults } from './context-defaults.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 /** Installs one deliberate checkpoint fault only after native writes drain, then resumes before replay. */
 export async function mutateQuiescentCheckpoint(mutate: () => { changes: number }): Promise<void> {

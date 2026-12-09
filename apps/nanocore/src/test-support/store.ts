@@ -25,6 +25,8 @@ import { coreDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
+export { closeWorkspaceProductReadHandles, shutdownControlStoreWorkerClient };
+
 /** Constructs the genuine storage-owner error class without opening a test database. */
 export function createTestSqliteError(message: string, code: 'SQLITE_BUSY' | 'SQLITE_LOCKED') {
   return new Database.SqliteError(message, code);

@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, onTestFinished } from 'vitest';
-import { type CreateAppOptions, createApp as createNanoCoreApp } from '../app.js';
 import { resolveSessionDeploymentAdminTokenId } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
@@ -11,12 +10,13 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createTestGatewayConfig } from './agent-environment.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
+import { type CreateAppOptions, createApp as createNanoCoreApp } from './nanocore-app.js';
 import { shutdownTestStoreWorker } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
-export type { CreateAppOptions } from '../app.js';
+export type { CreateAppOptions } from './nanocore-app.js';
 
 /** One real fixture owner follows the existing process-local native-client lifetime. */
 let fixtureNativeClient: ReturnType<typeof getControlStoreWorkerClient> | undefined;

@@ -42,7 +42,6 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { type CreateAppOptions, createApp, createAppWithWorkspaceAuthority } from './app.js';
 import { confirmContextDefaults, confirmContextDefaultsForApp } from './context-defaults.js';
@@ -54,6 +53,7 @@ import { operationRequest } from './operation-request.js';
 import { asPiAiGatewayClientDouble } from './pi-ai-gateway-client-double.js';
 import { createTestServerWorkStore } from './server-work-store.js';
 import { shutdownTestStoreWorker } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 export const STORAGE_REF = 'wst_00000000-0000-7ac8-9f6c-13552db6aa87';
 export const SELECTED_CHOICE = {

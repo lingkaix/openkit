@@ -6,10 +6,6 @@ import { fileURLToPath } from 'node:url';
 import type { GatewayConfig } from '@openkit/config-schema';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import {
-  listWorkspaceCapabilityCalls,
-  listWorkspaceUsageRecords,
-} from '../capability/usage-ledger.js';
 import { createRuntimeConfigManager, type RuntimeConfigManager } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import type { PiAiGatewayClient } from '../llm/pi-ai-client.js';
@@ -30,8 +26,9 @@ import {
 } from '../test-support/local-ai-temp-root.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { listWorkspaceCapabilityCalls, listWorkspaceUsageRecords } from './capability-ledger.js';
 import { confirmContextDefaults } from './context-defaults.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const TOKEN_EXPIRY = '2999-01-01T00:00:00.000Z';
 const AGENT_TEMPLATE = fileURLToPath(

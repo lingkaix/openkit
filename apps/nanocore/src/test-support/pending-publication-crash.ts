@@ -22,10 +22,10 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { createDemoStore } from './demo-store.js';
 import { ensureLocalUser } from './local-user.js';
 import { operationRequest } from './operation-request.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 // Separate processes cross actual native publication and acknowledgement boundaries.
 const [mode, phase, retainedRoot] = process.argv.slice(2);
