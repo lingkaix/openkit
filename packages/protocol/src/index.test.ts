@@ -318,6 +318,9 @@ describe('protocol schemas', () => {
     });
 
     expect(parsed.nextCursor).toBeNull();
+    expect(ListThreadItemsResponseSchema.safeParse({ items: [], nextCursor: '' }).success).toBe(
+      false
+    );
   });
 
   it('accepts item delta events with explicit delta kinds', () => {

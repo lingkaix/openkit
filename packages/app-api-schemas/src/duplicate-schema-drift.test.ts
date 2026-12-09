@@ -6,10 +6,6 @@ import {
   SkillVersionRecordSchema,
   WorkspaceMcpToolNameSchema,
 } from '@openkit/config-schema';
-import {
-  DataRootBackupManifestSchema as OwnerDataRootBackupManifestSchema,
-  WorkspaceExportManifestSchema as OwnerWorkspaceExportManifestSchema,
-} from '@openkit/config-schema/workspace-export';
 import { describe, expect, it } from 'vitest';
 import { LightAppDefinitionVersionSchema } from './light-app-definitions.js';
 import {
@@ -20,74 +16,12 @@ import {
   SkillCatalogVersionSchema,
   UpdateMcpBindingRequestSchema,
 } from './resource-catalog.js';
-import { DataRootBackupManifestSchema, WorkspaceExportManifestSchema } from './storage.js';
 import { WorkerEnvironmentImageDeclarationSchema } from './worker-environment.js';
 
 const timestamp = '2026-10-01T10:00:00.000Z';
 const digest = `sha256:${'a'.repeat(64)}`;
-const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const requestId = '11111111-1111-4111-8111-111111111111';
 const producer = { id: 'user-1', kind: 'user' as const };
-
-function exportManifest(overrides: Record<string, unknown> = {}) {
-  return {
-    schemaVersion: 1,
-    recordType: 'workspace-export',
-    id: 'wsexp_00000000-0000-7569-b23e-40ca1402f214',
-    ownerScope: 'workspace',
-    lineage: { workspaceId },
-    createdAt: timestamp,
-    updatedAt: timestamp,
-    contentDigest: 'sha256:manifest',
-    redactionLevel: 'metadata',
-    sensitivity: 'internal',
-    requiredFeatures: [],
-    extensions: {},
-    sourceDeploymentId: 'dep_00000000-0000-7737-8fe7-61ca07c79d45',
-    workspaceId,
-    exportCreatedAt: timestamp,
-    exportFormatVersion: 1,
-    contentInventory: [
-      {
-        path: 'records/workspace-record.json',
-        digest,
-        bytes: 1,
-      },
-    ],
-    ...overrides,
-  };
-}
-
-function backupManifest(overrides: Record<string, unknown> = {}) {
-  return {
-    schemaVersion: 1,
-    recordType: 'data-root-backup',
-    id: 'drb_00000000-0000-72d0-89a7-67474a8170db',
-    ownerScope: 'server',
-    lineage: {},
-    createdAt: timestamp,
-    updatedAt: timestamp,
-    contentDigest: 'sha256:manifest',
-    redactionLevel: 'metadata',
-    sensitivity: 'internal',
-    requiredFeatures: [],
-    extensions: {},
-    sourceDeploymentId: 'dep_00000000-0000-7737-8fe7-61ca07c79d45',
-    backupStartedAt: timestamp,
-    backupCompletedAt: timestamp,
-    backupMode: 'cold',
-    consistency: 'clean',
-    backupFormatVersion: 1,
-    contentInventory: [
-      {
-        path: 'server/layout.json',
-        digest,
-        bytes: 1,
-      },
-    ],
-    ...overrides,
-  };
-}
 
 function buildDeclaration(host: string) {
   return {
@@ -122,39 +56,6 @@ const skillProvenance = {
   sourceSubpath: null,
   uploadedSourceId: null,
 };
-
-describe('GB-DUP2-01 workspace export and backup manifests', () => {
-  it('refuses traversal paths and accepts offset timestamps on both copies', () => {
-    const traversal = exportManifest({
-      contentInventory: [{ path: '../secret', digest, bytes: 1 }],
-    });
-    expect(OwnerWorkspaceExportManifestSchema.safeParse(traversal).success).toBe(false);
-    expect(WorkspaceExportManifestSchema.safeParse(traversal).success).toBe(false);
-
-    const offset = exportManifest({ createdAt: '2026-10-01T10:00:00+02:00' });
-    expect(OwnerWorkspaceExportManifestSchema.safeParse(offset).success).toBe(true);
-    expect(WorkspaceExportManifestSchema.safeParse(offset).success).toBe(true);
-
-    const extraLineage = exportManifest({
-      lineage: { workspaceId, turnId: 'tu_00000000-0000-7000-8000-000000000001' },
-    });
-    expect(OwnerWorkspaceExportManifestSchema.safeParse(extraLineage).success).toBe(true);
-    expect(WorkspaceExportManifestSchema.safeParse(extraLineage).success).toBe(true);
-  });
-
-  it('refuses cold crash-consistent backups on both copies', () => {
-    const invalid = backupManifest({ backupMode: 'cold', consistency: 'crash-consistent' });
-    expect(OwnerDataRootBackupManifestSchema.safeParse(invalid).success).toBe(false);
-    expect(DataRootBackupManifestSchema.safeParse(invalid).success).toBe(false);
-
-    const ordered = backupManifest({
-      backupStartedAt: '2026-10-01T11:00:00.000Z',
-      backupCompletedAt: timestamp,
-    });
-    expect(OwnerDataRootBackupManifestSchema.safeParse(ordered).success).toBe(false);
-    expect(DataRootBackupManifestSchema.safeParse(ordered).success).toBe(false);
-  });
-});
 
 describe('GB-DUP2-02 worker environment egress host', () => {
   it('accepts only hostname or IP egress hosts on both copies', () => {

@@ -1,14 +1,6 @@
-import {
-  AgentHealthSchema,
-  AgentIdSchema,
-  ListThreadItemsResponseSchema as ProtocolListThreadItemsResponseSchema,
-} from '@openkit/protocol';
+import { AgentHealthSchema, AgentIdSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import {
-  AgentHealthRefreshResponseSchema,
-  ListThreadItemsResponseSchema,
-  WorkspaceDashboardResponseSchema,
-} from './dashboard.js';
+import { AgentHealthRefreshResponseSchema, WorkspaceDashboardResponseSchema } from './dashboard.js';
 import { GoalViewSchema } from './goal.js';
 import { UpdateKnowledgeNotebookResponseSchema } from './knowledge-notebook.js';
 import { MemoryPublicationSchema } from './memory.js';
@@ -16,17 +8,6 @@ import { MemoryPublicationSchema } from './memory.js';
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const userId = 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b';
 const requestId = '11111111-1111-4111-8111-111111111111';
-
-describe('GB-DUP1-01 thread item cursor', () => {
-  it('refuses an empty nextCursor on both copies', () => {
-    const input = { items: [], nextCursor: '' };
-    expect(ProtocolListThreadItemsResponseSchema.safeParse(input).success).toBe(false);
-    expect(ListThreadItemsResponseSchema.safeParse(input).success).toBe(false);
-    expect(
-      ProtocolListThreadItemsResponseSchema.safeParse({ items: [], nextCursor: null }).success
-    ).toBe(true);
-  });
-});
 
 describe('GB-DUP1-02 agent health', () => {
   it('refuses a bogus status and empty health strings on both copies', () => {
