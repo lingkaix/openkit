@@ -233,6 +233,49 @@ async function fixture(capture = false, drain = true, idle = false) {
     now: () => timestamp,
   });
   expect(closed).toMatchObject({ phase: 'closed', operationId: null, disposition: 'not_accepted' });
+  const successorTurnId = testEntityId('tu', 'restore-successor-turn');
+  const successorAgentSessionId = testEntityId('as', 'restore-successor-session');
+  const successorAttemptId = testEntityId('attempt', 'restore-successor-attempt');
+  const successorEntry = createSchedulerAdmissionEntry(db, {
+    backendId: 'nanohost',
+    queueEntryId: 'restore-successor-queue',
+    requestId: 'restore-successor-request',
+    requestedAgentId: 'restore-agent',
+    workspaceId,
+    threadId,
+    turnId: successorTurnId,
+    inputRef: schedulerFixtureInput(
+      workspaceId,
+      successorTurnId,
+      'Exercise successor drain claim with durable B09 selection.'
+    ),
+    triggerActor: { id: ownerUserId, kind: 'user' },
+    now: () => timestamp,
+  });
+  recordTestExecutionAttempt(db, {
+    entry: successorEntry,
+    attemptId: successorAttemptId,
+    agentSessionId: successorAgentSessionId,
+    inputRef: packageSnapshotId,
+    bindingRef: `attempt-binding:${successorAttemptId}`,
+    retirementSelection: {
+      version: 1,
+      queueEntryId: successorEntry.queueEntryId,
+      admissionHash: successorEntry.inputHash,
+      workspaceId,
+      threadId,
+      turnId: successorTurnId,
+      agentSessionId: successorAgentSessionId,
+      packageSnapshotId,
+      agentId: 'restore-agent',
+      workSlotRef: `slot_${threadId}`,
+      storageChoice: null,
+      credentialDeclarations: [],
+      capabilityIds: [],
+      harnessLoginReferenceId: null,
+    },
+    now: () => timestamp,
+  });
   const claim = {
     sandboxRuntimeId,
     sandboxBindingRef,
@@ -241,7 +284,14 @@ async function fixture(capture = false, drain = true, idle = false) {
     originPhysicalEpoch: physicalEpoch,
     physicalAbsent: false,
     timestamp,
-    incoming: { workspaceId, threadId, turnId, packageSnapshotId, backendId: 'nanohost' },
+    incoming: {
+      attemptId: successorAttemptId,
+      workspaceId,
+      threadId,
+      turnId: successorTurnId,
+      packageSnapshotId,
+      backendId: 'nanohost',
+    },
     // An empty healthy Harness needs no AgentSession proof handoff. The original backend
     // anchor still identifies the Workspace whose capture disposition restoration must read.
     bindings: [],
@@ -494,4 +544,48 @@ it('claims only the exact idle-capture Harness and persists its drain after reop
   };
   expect(tuple(f.db)).toEqual(expected);
   expect(await coldTuple(f)).toEqual(expected);
+});
+
+it('refuses whole-Sandbox drain when the successor attempt lacks its durable B09 selection', async () => {
+  const f = await fixture(false, false);
+  const ownerUserId = ensureLocalUser(f.db);
+  const threadId = testEntityId('th', 'missing-b09-selection-thread');
+  const turnId = testEntityId('tu', 'missing-b09-selection-turn');
+  const agentSessionId = testEntityId('as', 'missing-b09-selection-session');
+  const attemptId = testEntityId('attempt', 'missing-b09-selection-attempt');
+  f.db.sqlite.pragma('query_only = OFF');
+  const entry = createSchedulerAdmissionEntry(f.db, {
+    backendId: 'nanohost',
+    queueEntryId: 'missing-b09-selection-queue',
+    requestId: 'missing-b09-selection-request',
+    requestedAgentId: 'restore-agent',
+    workspaceId: f.workspaceId,
+    threadId,
+    turnId,
+    inputRef: schedulerFixtureInput(f.workspaceId, turnId, 'Successor without B09 selection'),
+    triggerActor: { id: ownerUserId, kind: 'user' },
+    now: () => timestamp,
+  });
+  recordTestExecutionAttempt(f.db, {
+    entry,
+    attemptId,
+    agentSessionId,
+    inputRef: f.claim.incoming.packageSnapshotId,
+    bindingRef: `attempt-binding:${attemptId}`,
+    now: () => timestamp,
+  });
+  f.db.sqlite.pragma('query_only = ON');
+  const before = tuple(f.db);
+  await expect(
+    claimNanoHostIdleSandboxDrain(
+      f.db,
+      {
+        ...f.claim,
+        incoming: { ...f.claim.incoming, attemptId, threadId, turnId },
+      },
+      f.drainJoin
+    )
+  ).rejects.toMatchObject({ code: 'sql-failed', commit: 'not-committed' });
+  expect(tuple(f.db)).toEqual(before);
+  expect(await coldTuple(f)).toEqual(before);
 });

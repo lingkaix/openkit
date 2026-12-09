@@ -69,6 +69,8 @@ import {
   type ExecutionStepRef,
   type SchedulerPreparationClaim,
   SchedulerPreparationClaimSchema,
+  type SchedulerRetirementSelection,
+  SchedulerRetirementSelectionSchema,
 } from './execution-step-journal.js';
 import {
   createNanoHostEffectRequest,
@@ -460,6 +462,7 @@ const invocationSchema = z.object({
     sequence: count.nullable(),
     bindingRef: text.nullable(),
     schedulerPreparation: SchedulerPreparationClaimSchema.optional(),
+    retirementSelection: SchedulerRetirementSelectionSchema.optional(),
     kernelGrant: KernelGrantStepSchema.optional(),
     repairTerminal: z
       .strictObject({ version: z.literal(1), outcome: repairOutcomeSchema })
@@ -1082,6 +1085,12 @@ function storedStep(db: CoreDb | WorkspaceDb, ref: ExecutionStepRef) {
     throw new Error('Core Sandbox release refusal has no admitted producer.');
   const invocation = decode(invocationSchema, row.invocation_json);
   if (
+    invocation.carriage.retirementSelection &&
+    (root.definitionVersion !== CORE_SCHEDULER_LIFECYCLE_DEFINITION ||
+      control.kind !== 'resolve-setup')
+  )
+    throw new Error('Attempt retirement selection is outside its finalized setup.');
+  if (
     invocation.carriage.idleDeleteReceipt &&
     (root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
       control.kind !== 'consume-receipt' ||
@@ -1538,6 +1547,12 @@ export function writeExecutionJournalIntent(
       input.stepId !== 'claim')
   )
     throw new Error('Attempt preparation is outside its original claim.');
+  if (
+    input.carriage.retirementSelection &&
+    (admission.definitionVersion !== CORE_SCHEDULER_LIFECYCLE_DEFINITION ||
+      control.kind !== 'resolve-setup')
+  )
+    throw new Error('Attempt retirement selection is outside its finalized setup.');
   requireKernelExecutionCarriage(admission.definitionVersion, control, input.carriage);
   const rootSpan = spanSchema.parse(admission.span);
   definition.parse(admission.definitionVersion);
@@ -1958,6 +1973,7 @@ export function commitSchedulerAttemptLifecycleStepInDb(
       | 'cancel'
       | 'release';
     readonly preparation?: SchedulerPreparationClaim;
+    readonly retirementSelection?: SchedulerRetirementSelection;
     readonly outputRefs?: readonly string[];
     readonly closed?: boolean;
   }
@@ -2019,6 +2035,7 @@ export function commitSchedulerAttemptLifecycleStepInDb(
         sequence: null,
         bindingRef: null,
         ...(input.preparation ? { schedulerPreparation: input.preparation } : {}),
+        ...(input.retirementSelection ? { retirementSelection: input.retirementSelection } : {}),
       },
       control: {
         definitionVersion: CORE_SCHEDULER_LIFECYCLE_DEFINITION,

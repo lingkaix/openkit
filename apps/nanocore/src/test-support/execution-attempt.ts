@@ -33,6 +33,9 @@ export function recordTestExecutionAttempt(
     readonly bindingRef: string;
     /** Retained by callers that use the same fixture input to prepare Native placement. */
     readonly sessionCompatibilityKey?: string;
+    readonly retirementSelection?: Parameters<
+      typeof finalizeSchedulerExecutionAttemptInput
+    >[1]['retirementSelection'];
     readonly now: () => string;
     readonly operationId?: string;
   }
@@ -52,6 +55,9 @@ export function recordTestExecutionAttempt(
     attemptId: attempt.attemptId,
     inputRef: input.inputRef,
     bindingRef: input.bindingRef,
+    ...(input.retirementSelection === undefined
+      ? {}
+      : { retirementSelection: input.retirementSelection }),
     now: input.now,
   });
   return input.operationId

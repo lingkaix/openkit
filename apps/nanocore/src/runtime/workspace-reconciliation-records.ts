@@ -9,7 +9,10 @@ export {
   recordWorkspaceCaptureRecovery,
   recordWorkspaceReconciliationRecord,
 } from '../storage/workspace-reconciliation-records.js';
-export { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+export {
+  listWorkspaceReconciliationRecords,
+  verifyWorkspaceCaptureAtGateInDb,
+} from './workspace-reconciliation-read.js';
 
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';

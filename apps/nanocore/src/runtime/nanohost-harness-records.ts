@@ -58,7 +58,13 @@ import {
   readExecutionJournalLinkedInspections,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
-import { requireHarnessLoginBinding } from './harness-login-authority.js';
+import {
+  assertCurrentSchedulerRetirementSelection,
+  requireHarnessLoginBinding,
+} from './harness-login-authority.js';
+
+export { assertCurrentSchedulerRetirementSelection };
+
 import type { HarnessLoginReplacementRead } from './harness-login-selection.js';
 import { bindNanoHostAttemptRouteTokenHashes } from './nanohost-attempt-records.js';
 import {
@@ -4396,6 +4402,8 @@ export function claimIdleCaptureDrainRecord(
       ).changes === 1
   );
 }
+
+export { getWorkerBackendSession, getWorkerStorageBindingForSandbox };
 
 /** Advances only the selected Session binding's exact retained environment-check lineage. */
 export function writeHarnessEnvCheckVersions(

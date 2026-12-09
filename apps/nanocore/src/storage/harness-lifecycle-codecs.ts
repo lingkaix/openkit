@@ -88,6 +88,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       timestamp,
       incoming: z
         .object({
+          attemptId: identity,
           workspaceId: identity,
           threadId: identity,
           turnId: identity,
@@ -117,7 +118,8 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('harness.claim-idle-capture-drain'),
-      memberTurnover: z.literal(true).optional(),
+      memberHandoff: z.literal(true).optional(),
+      successorAttemptId: identity.optional(),
       harnessBindingRef: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
@@ -126,7 +128,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       sandboxBindingRef: identity,
       originPhysicalEpoch: identity,
     })
-    .strict(),
+    .strict()
+    .refine(
+      (value) => !value.memberHandoff || value.successorAttemptId !== undefined,
+      'Warm member handoff requires its durable successor attempt.'
+    ),
   z
     .object({
       kind: z.literal('session-binding.initialize-check-versions'),
@@ -166,16 +172,24 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       })
       .optional(),
   }),
-  z.strictObject({
-    kind: z.literal('sandbox.seal-stopped-ingress'),
-    attemptId: identity,
-    fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    observingGeneration: z.number().int().positive().safe(),
-    retainedReleaseProof: z.literal(true).optional(),
-    noSendInspection: NanoHostSealedInspectionSlotSchema.optional(),
-    stop: SandboxPhysicalStopResultSchema,
-    timestamp,
-  }),
+  z
+    .strictObject({
+      kind: z.literal('sandbox.seal-stopped-ingress'),
+      attemptId: identity,
+      fenceRef: z.string().regex(/^(?:sha256:)?[0-9a-f]{64}$/),
+      observingGeneration: z.number().int().positive().safe(),
+      retainedReleaseProof: z.literal(true).optional(),
+      noSendInspection: NanoHostSealedInspectionSlotSchema.optional(),
+      stop: SandboxPhysicalStopResultSchema,
+      timestamp,
+    })
+    .refine(
+      (value) =>
+        value.stop.state !== 'deleted' ||
+        value.stop.proofKind !== 'exact' ||
+        value.fenceRef.startsWith('sha256:'),
+      'Exact Stop fenceRef must carry the sha256 digest prefix.'
+    ),
   z.object({ kind: z.literal('sandbox.remove-for-harness'), harnessInstanceId: identity }).strict(),
   z.object({ kind: z.literal('sandbox.remove-by-binding'), sandboxBindingRef: identity }).strict(),
   z.object({ kind: z.literal('harness.drain'), harnessBindingRef: identity, timestamp }).strict(),

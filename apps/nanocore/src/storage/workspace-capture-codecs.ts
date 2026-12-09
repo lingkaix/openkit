@@ -28,7 +28,14 @@ const anchor = { anchor: WorkspaceCaptureAnchorSchema.strict() };
 /** Exact original claim, acceptance/completion and recovery stages; raw bytes never enter JSON. */
 export const ControlWorkspaceCaptureSchema = z
   .discriminatedUnion('action', [
-    z.object({ action: z.literal('claim'), ...identity, ...anchor }).strict(),
+    z
+      .object({
+        action: z.literal('claim'),
+        ...identity,
+        ...anchor,
+        successorAttemptId: z.string().min(1).optional(),
+      })
+      .strict(),
     z
       .object({
         action: z.literal('accept'),
@@ -81,6 +88,7 @@ export type ControlWorkspaceCaptureResult = z.infer<typeof ControlWorkspaceCaptu
 /** Only exact owned messages may cross the native error channel. */
 export const WORKSPACE_CAPTURE_MESSAGES = [
   'Idle capture lacks its original attachment generation.',
+  'Idle capture successor admission is unavailable.',
   'Idle capture already has its original continuation.',
   'Idle capture disposition changed during collection.',
   'Preserved Workspace capture contradicts its publication.',

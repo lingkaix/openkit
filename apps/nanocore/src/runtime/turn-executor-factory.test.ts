@@ -663,8 +663,12 @@ function bindNanoHostWorkerLineage(
       .prepare('SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id = ?')
       .get(input.attemptId)
   ) {
+    const admittedEntry = attemptActionOwners.requireSchedulerAdmissionEntry(coreDb, queueEntryId);
+    const workSlotRef = (
+      environmentPackage.extensions.openkit as { workerStorage?: { workSlotRef?: string } }
+    ).workerStorage?.workSlotRef;
     recordTestExecutionAttempt(coreDb, {
-      entry: attemptActionOwners.requireSchedulerAdmissionEntry(coreDb, queueEntryId),
+      entry: admittedEntry,
       attemptId: input.attemptId,
       agentSessionId: environmentPackage.scope.agentSessionId,
       inputRef: environmentPackage.snapshotId,
@@ -674,6 +678,26 @@ function bindNanoHostWorkerLineage(
           sessionWorkspace: SessionWorkspaceMaterializationPlan;
         }
       ).sessionWorkspace.compatibilityKey.digest,
+      ...(workSlotRef
+        ? {
+            retirementSelection: {
+              version: 1 as const,
+              queueEntryId: admittedEntry.queueEntryId,
+              admissionHash: admittedEntry.inputHash,
+              workspaceId: environmentPackage.scope.workspaceId,
+              threadId: environmentPackage.scope.threadId,
+              turnId: environmentPackage.scope.turnId,
+              agentSessionId: environmentPackage.scope.agentSessionId,
+              packageSnapshotId: environmentPackage.snapshotId,
+              agentId: environmentPackage.agent.agentId,
+              workSlotRef,
+              storageChoice: null,
+              credentialDeclarations: [...environmentPackage.credentials.declarations],
+              capabilityIds: [...environmentPackage.backend.requiredCapabilities],
+              harnessLoginReferenceId: null,
+            },
+          }
+        : {}),
       now: () => now,
     });
   }
@@ -18842,9 +18866,10 @@ describe('createConfiguredTurnExecutor', () => {
                 sandboxCompatibilityKey: sandbox.compatibility,
                 runtimeTargetId: sandbox.target,
                 originPhysicalEpoch: sandbox.epoch,
-                priorEpoch: false,
+                physicalAbsent: false,
                 timestamp: new Date().toISOString(),
                 incoming: {
+                  attemptId: first.attemptId,
                   workspaceId,
                   threadId: first.entry.threadId,
                   turnId: first.entry.turnId,

@@ -142,6 +142,18 @@ function requireIdleCaptureAttachment(
     throw new WorkspaceCaptureRecoveryRequired(
       'Idle capture lacks its original attachment generation.'
     );
+  if (input.successorAttemptId !== undefined) {
+    const successor = requireSchedulerExecutionAttempt(proof.core, input.successorAttemptId);
+    if (
+      successor.phase !== 'open' ||
+      successor.disposition !== 'not_accepted' ||
+      successor.operationId !== null ||
+      successor.deadline !== null
+    )
+      throw new WorkspaceCaptureRecoveryRequired(
+        'Idle capture successor admission is unavailable.'
+      );
+  }
   if (
     listWorkspaceReconciliationRecords(db, input.identity.workspaceId).some(
       (record) => record.id === `wrr_capture_${input.identity.collectionId}`
@@ -172,7 +184,13 @@ export function applyWorkspaceCaptureInDb(
     requireIdleCaptureAttachment(db, input, proof);
     return ControlWorkspaceCaptureResultSchema.parse({
       kind: 'recovery',
-      record: recordWorkspaceCaptureRecovery(db, input.anchor, input.identity, null),
+      record: recordWorkspaceCaptureRecovery(
+        db,
+        input.anchor,
+        input.identity,
+        null,
+        input.successorAttemptId
+      ),
     });
   }
   if (input.action === 'recover')

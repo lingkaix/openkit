@@ -6,11 +6,19 @@ import type {
 import { responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
-import { currentScheduledTurnWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  currentScheduledTurnWorkspaceAuthority,
+  currentSchedulerAdmissionWorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { listProducts, readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   type NativeThreadLogin,
@@ -38,11 +46,17 @@ import {
   selectHarnessLogin,
 } from '../vault/login-selection.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import {
+  readSchedulerRetirementSelectionContext,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
 import type { PrepareAgentSessionForTurnInput } from './types.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
-import { assertCredentialGrantShapeMatchesDeclaration } from './worker-credential-authority.js';
+import {
+  assertCredentialGrantShapeMatchesDeclaration,
+  assertCurrentWorkerCredentialAuthority,
+} from './worker-credential-authority.js';
 import type { WorkerGovernanceNativeResume } from './worker-governance-backend.js';
 
 /** Original redacted selection observation; descriptive only, never authority or retained AEP state. */
@@ -836,4 +850,138 @@ export function assertPreparedHarnessLoginReplacement(
       )
   )
     throw unavailable();
+}
+
+/** Shared B09 eligibility check used by both Native seals and first-carriage gates at owner clock. */
+export function assertCurrentSchedulerRetirementSelection(
+  coreDb: CoreDb,
+  input: {
+    readonly attemptId: string;
+    readonly stage: 'seal' | 'carriage';
+    readonly expectedBackendId?: string;
+    readonly expectedPackageSnapshotId?: string;
+    readonly expectedWorkspaceId?: string;
+    readonly expectedScope?: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly agentSessionId?: string;
+    };
+    readonly warmHandoff?: boolean;
+    readonly replacementStorage?: { readonly storageRef: string; readonly revision: number };
+    readonly residentStorage?: { readonly workspaceId: string; readonly storageRef: string };
+  }
+): NonNullable<ReturnType<typeof readSchedulerRetirementSelectionContext>['selection']> {
+  function refuse(message: string): never {
+    throw new TurnStartValidationError('recovery_required', message, 409);
+  }
+  const { attempt, entry, selection } = readSchedulerRetirementSelectionContext(
+    coreDb,
+    input.attemptId
+  );
+  if (!selection) return refuse('Successor retirement selection is unavailable.');
+  const nowIso = new Date().toISOString();
+  const now = () => nowIso;
+  if (
+    attempt.phase !== 'open' ||
+    (input.stage === 'seal'
+      ? attempt.disposition !== 'not_accepted' ||
+        attempt.operationId !== null ||
+        attempt.deadline !== null
+      : attempt.deadline !== null && !(Date.parse(attempt.deadline) > Date.parse(nowIso))) ||
+    selection.queueEntryId !== attempt.queueEntryId ||
+    selection.admissionHash !== entry.inputHash ||
+    selection.workspaceId !== attempt.workspaceId ||
+    selection.threadId !== attempt.threadId ||
+    selection.turnId !== attempt.turnId ||
+    selection.agentSessionId !== attempt.agentSessionId ||
+    selection.packageSnapshotId !== attempt.inputRef ||
+    selection.agentId !== entry.requestedAgentId ||
+    (input.expectedBackendId !== undefined && attempt.backendId !== input.expectedBackendId) ||
+    (input.expectedPackageSnapshotId !== undefined &&
+      selection.packageSnapshotId !== input.expectedPackageSnapshotId) ||
+    (input.expectedWorkspaceId !== undefined &&
+      selection.workspaceId !== input.expectedWorkspaceId) ||
+    (input.expectedScope !== undefined &&
+      (selection.workspaceId !== input.expectedScope.workspaceId ||
+        selection.threadId !== input.expectedScope.threadId ||
+        selection.turnId !== input.expectedScope.turnId ||
+        (input.expectedScope.agentSessionId !== undefined &&
+          selection.agentSessionId !== input.expectedScope.agentSessionId)))
+  )
+    refuse('Successor retirement selection changed before admission.');
+
+  if (
+    readWorkspaceLifecycle(coreDb.sqlite, entry.workspaceId)?.state !== 'active' ||
+    !currentSchedulerAdmissionWorkspaceAuthority(coreDb, entry, 'runtime.launch', true)
+  )
+    refuse('Successor Workspace authority is unavailable.');
+
+  const responsibleUserId = responsibleUserIdForActor(entry.triggerActor);
+  if (
+    !responsibleUserId ||
+    (entry.triggerActor.kind === 'user' && !isCanonicalUserActive(coreDb, responsibleUserId))
+  )
+    refuse('Successor requester authority is unavailable.');
+
+  if (input.warmHandoff && selection.storageChoice?.kind === 'fresh')
+    refuse('Warm handoff conflicts with fresh storage selection.');
+  if (
+    input.residentStorage &&
+    (input.residentStorage.workspaceId !== selection.workspaceId ||
+      (selection.storageChoice?.kind === 'selected' &&
+        selection.storageChoice.storageRef !== input.residentStorage.storageRef))
+  )
+    refuse('Successor storage selection conflicts with resident attachment.');
+  if (
+    input.replacementStorage &&
+    selection.storageChoice?.kind === 'selected' &&
+    (selection.storageChoice.storageRef !== input.replacementStorage.storageRef ||
+      (input.stage === 'seal' &&
+        selection.storageChoice.expectedRevision !== input.replacementStorage.revision))
+  )
+    refuse('Successor storage selection conflicts with replacement attachment.');
+
+  assertCurrentWorkerCredentialAuthority(
+    coreDb,
+    {
+      scope: {
+        workspaceId: selection.workspaceId,
+        threadId: selection.threadId,
+        turnId: selection.turnId,
+        agentSessionId: selection.agentSessionId,
+        triggerActor: entry.triggerActor,
+      },
+      snapshotId: selection.packageSnapshotId,
+      agent: { agentId: selection.agentId },
+      credentials: { declarations: selection.credentialDeclarations },
+    },
+    now
+  );
+
+  if (input.warmHandoff) {
+    for (const declaration of selection.credentialDeclarations) {
+      if (declaration.visibility !== 'runtime-file' && declaration.visibility !== 'runtime-env')
+        continue;
+      const grant = getVaultGrant(coreDb, declaration.vaultGrantId);
+      if (
+        !grant ||
+        grant.ownerScope !== 'workspace' ||
+        grant.workspaceId !== selection.workspaceId ||
+        grant.lifetime !== 'workspace' ||
+        (grant.targetAgentId !== null && grant.targetAgentId !== selection.agentId) ||
+        grant.targetAgentSessionId !== null ||
+        grant.targetCapabilityId !== null
+      )
+        refuse('Warm handoff direct credential audience requires physical retirement.');
+    }
+  }
+
+  if (selection.harnessLoginReferenceId) {
+    const loginRef = getVaultReference(coreDb, selection.harnessLoginReferenceId);
+    if (!loginRef || loginRef.status !== 'active' || loginRef.login?.quarantined)
+      refuse('Successor Login reference is inactive or quarantined.');
+  }
+
+  return selection;
 }

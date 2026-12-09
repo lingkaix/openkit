@@ -449,7 +449,7 @@ export async function createNativeTaskAdmissionFixture(
       // Same idle Sandbox join as the App (`app.ts`); without it the runtime posts the idle drain
       // to the retired Core writer.
       idleSandbox: {
-        writeIdleHarnessDrain: owner.writeIdleHarnessDrain,
+        writeIdleHarnessDrain: (input, authority) => owner.writeIdleHarnessDrain(input, authority),
         releaseStorage: options.beforeIdleStorageRelease
           ? (input) => {
               options.beforeIdleStorageRelease!();

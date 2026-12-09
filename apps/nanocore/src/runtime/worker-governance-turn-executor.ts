@@ -82,6 +82,7 @@ import { PolicyInterception } from '../policy/interception.js';
 import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import {
   findSchedulerAdmissionForTurn,
+  requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
@@ -175,7 +176,11 @@ import {
 export { agentSessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
 
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
-import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
+import {
+  assertLaunchPackageMatchesRetirementSelection,
+  buildSchedulerRetirementSelection,
+  readReleasedSandboxRefusalPredecessor,
+} from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
   bindNanoHostAttemptPreparation,
@@ -1753,12 +1758,35 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         `aepsnap_${input.preparation.turn.id}_${prepared.agentSessionId}`,
       bindingRef: `attempt-binding:${input.attemptId}`,
     };
-    const finalizeInput = async (residentBindingRef?: string) => {
-      if (this.readNanoHostEnvironment)
+    let preparedForRetirement: PrepareAgentSessionForTurnInput | undefined;
+    const finalizeInput = async (
+      residentBindingRef?: string,
+      previewPackage?: AgentEnvironmentPackagePreview
+    ) => {
+      if (this.readNanoHostEnvironment) {
+        const activePrep = preparedForRetirement;
+        const pkg =
+          previewPackage ??
+          (activePrep
+            ? this.previewAgentEnvironmentPackage(prepared.agentSessionId, activePrep)
+            : undefined);
+        const retirementSelection = pkg
+          ? buildSchedulerRetirementSelection(
+              requireSchedulerAdmissionEntry(
+                coreDb,
+                requireSchedulerExecutionAttempt(coreDb, input.attemptId).queueEntryId
+              ),
+              pkg,
+              activePrep?.workerStorageChoice ?? null,
+              activePrep?.harnessLoginSelection?.threadLogin?.referenceId ?? null
+            )
+          : undefined;
         await finalizeSchedulerExecutionAttemptInput(coreDb, {
           ...preparationBinding,
           bindingRef: residentBindingRef ?? preparationBinding.bindingRef,
+          ...(retirementSelection ? { retirementSelection } : {}),
         });
+      }
     };
     if (this.readNanoHostEnvironment) {
       await bindSchedulerExecutionAttemptSession(coreDb, preparationBinding);
@@ -1791,6 +1819,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         : {}),
       ...(workerStorageChoice ? { workerStorageChoice } : {}),
     };
+    preparedForRetirement = preparation;
     const workspaceId = workspaceIdForOwner(preparation.turn.owner);
     const expired = new TurnStartValidationError(
       'worker_preparation_failed',
@@ -1842,20 +1871,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       try {
         checkPreparation();
         const selection = preparation.harnessLoginSelection;
+        const resolvedPackage = environmentPackage
+          ? environmentPackage.scope.agentSessionId === prepared.agentSessionId
+            ? environmentPackage
+            : this.previewAgentEnvironmentPackage(prepared.agentSessionId, preparation)
+          : undefined;
+        preparedForRetirement = preparation;
         const result = await this.backend.prepareAgentSessionContinuity!({
           admissionAgentSessionId: prepared.agentSessionId,
           admissionAttemptId: input.attemptId,
           agentSessionCompatibilityKey,
           agentSessionId,
-          beforeRetirementEffect: (bindingRef) => finalizeInput(bindingRef),
-          ...(environmentPackage
-            ? {
-                environmentPackage:
-                  environmentPackage.scope.agentSessionId === prepared.agentSessionId
-                    ? environmentPackage
-                    : this.previewAgentEnvironmentPackage(prepared.agentSessionId, preparation),
-              }
-            : {}),
+          beforeRetirementEffect: (bindingRef) => finalizeInput(bindingRef, resolvedPackage),
+          ...(resolvedPackage ? { environmentPackage: resolvedPackage } : {}),
           recordNativeHandleDigest: (digest, retainedStorage) =>
             withSchedulerPreparationPublication(coreDb, input.attemptId, async () => {
               assertPreparationCurrent();
@@ -4593,6 +4621,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             });
         // Durable package bytes must precede every Session or journal reference to this snapshot.
         this.recheckPreparedLogin(launchPreparation, resolvedAgentSessionId);
+        if (this.coreDb && launchContext.attemptId && this.readNanoHostEnvironment) {
+          assertLaunchPackageMatchesRetirementSelection(
+            this.coreDb,
+            launchContext.attemptId,
+            launchPackage,
+            launchContext.workerStorageChoice ?? null,
+            launchContext.harnessLoginSelection?.threadLogin?.referenceId ?? null
+          );
+        }
         if (workspaceDb) {
           recordAgentEnvironmentPackageSnapshot(workspaceDb, {
             createdAt: preparedWorkerContext ? timestamp : this.currentTime(),

@@ -134,7 +134,8 @@ export function recordWorkspaceCaptureRecovery(
   db: WorkspaceDb,
   anchor: WorkspaceCaptureAnchor,
   value: WorkspaceCollectionIdentity,
-  source: RawWorkspaceCapture | null
+  source: RawWorkspaceCapture | null,
+  successorAttemptId?: string
 ): WorkspaceReconciliationRecord {
   const identity = WorkspaceCollectionIdentitySchema.parse(value);
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
@@ -161,12 +162,18 @@ export function recordWorkspaceCaptureRecovery(
   const prior = listWorkspaceReconciliationRecords(db, identity.workspaceId).find(
     (row) => row.id === id
   );
+  const priorSuccessor =
+    typeof prior?.backendHandleSummary.successorAttemptId === 'string'
+      ? prior.backendHandleSummary.successorAttemptId
+      : undefined;
+  const linkedSuccessor = successorAttemptId ?? priorSuccessor;
   const summary = {
     attemptId: anchor.attemptId,
     backendSessionId: anchor.backendSessionId,
     sandboxBindingRef: anchor.sandboxBindingRef,
     identity,
     candidateDigest: source?.result.sha256 ?? null,
+    ...(linkedSuccessor ? { successorAttemptId: linkedSuccessor } : {}),
   };
   if (prior) {
     const old = prior.backendHandleSummary;

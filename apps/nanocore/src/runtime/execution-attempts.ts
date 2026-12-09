@@ -120,6 +120,9 @@ export async function finalizeSchedulerExecutionAttemptInput(
       attemptId: input.attemptId,
       inputRef: input.inputRef,
       bindingRef: input.bindingRef,
+      ...(input.retirementSelection === undefined
+        ? {}
+        : { retirementSelectionJson: JSON.stringify(input.retirementSelection) }),
     },
     input.now
   ))!;

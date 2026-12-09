@@ -89,6 +89,7 @@ import {
 import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
+  inspectNanoHostAgentSessionContinuity,
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
   readNanoHostThreadAgentSessionBinding,
 } from './nanohost-harness-records.js';
@@ -96,6 +97,7 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
+import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
 
 vi.mock('better-sqlite3', async (load) => {
   const actual = await load<typeof import('better-sqlite3')>();
@@ -145,7 +147,12 @@ const B_MCP: WorkspaceMcpServerCatalog = {
  * Stores synthetic helper material and creates a Workspace grant that authorizes it for every
  * fixture AgentSession of the Agent.
  */
-async function createSharedHelperGrant(coreDb: CoreDb, dataRoot: string, label: string) {
+async function createSharedHelperGrant(
+  coreDb: CoreDb,
+  dataRoot: string,
+  label: string,
+  expiresAt?: string
+) {
   const referenceId = testEntityId('vault', `custody-${label}-helper`);
   const grantId = testEntityId('grant', `custody-${label}-helper`);
   const vault = createVaultUnlockState({
@@ -175,6 +182,7 @@ async function createSharedHelperGrant(coreDb: CoreDb, dataRoot: string, label: 
     lifetime: 'workspace',
     targetAgentId: 'agent_codex_host',
     allowedInjectionPaths: ['runtime-token'],
+    ...(expiresAt ? { expiresAt } : {}),
   });
   return { grantId, vault };
 }
@@ -244,6 +252,7 @@ async function createWarmSwitchFixture(
     readonly mountedFiles?: true;
     readonly narrowMountedFile?: 'session' | 'agent';
     readonly beforeIdleStorageRelease?: () => void;
+    readonly helperGrantExpiresAt?: string;
   } = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-custody-${label}-`));
@@ -255,7 +264,14 @@ async function createWarmSwitchFixture(
   recordWorkspaceOwnerMembership({ coreDb, workspaceId: DEMO_WORKSPACE_ID, ownerUserId });
   const threadId = testEntityId('th', `${label}-thread`);
   await store.createThread(DEMO_WORKSPACE_ID, 'Custody warm switch witness', threadId);
-  const { grantId: helperGrantId, vault } = await createSharedHelperGrant(coreDb, dataRoot, label);
+  const { grantId: initialHelperGrantId, vault } = await createSharedHelperGrant(
+    coreDb,
+    dataRoot,
+    label,
+    options.helperGrantExpiresAt
+  );
+  let helperGrantId = initialHelperGrantId;
+  let helperGrantOrdinal = 0;
   const mounted = new Map<'a' | 'b', { grantId: string; digest: string }>();
   if (options.mountedFiles) {
     for (const holder of ['a', 'b'] as const) {
@@ -376,12 +392,36 @@ async function createWarmSwitchFixture(
   const joins: Array<() => Promise<void>> = [];
   return {
     coreDb,
-    helperGrantId,
+    get helperGrantId() {
+      return helperGrantId;
+    },
+    async replaceHelperGrant(expiresAt: string) {
+      helperGrantOrdinal += 1;
+      const nextGrantId = testEntityId('grant', `custody-${label}-helper-${helperGrantOrdinal}`);
+      const referenceId = testEntityId('vault', `custody-${label}-helper`);
+      await createVaultGrant(coreDb, {
+        grantId: nextGrantId,
+        vaultReferenceId: referenceId,
+        ownerScope: 'workspace',
+        workspaceId: DEMO_WORKSPACE_ID,
+        lifetime: 'workspace',
+        targetAgentId: 'agent_codex_host',
+        allowedInjectionPaths: ['runtime-token'],
+        expiresAt,
+      });
+      helperGrantId = nextGrantId;
+      return nextGrantId;
+    },
     mounted,
     native,
     store,
     /** Admits the next sequential participant on the same Thread with the named resources. */
-    async admit(name: string, resources: Resources, otherThread = false) {
+    async admit(
+      name: string,
+      resources: Resources,
+      otherThread = false,
+      reuseAgentSessionId?: string
+    ) {
       const admittedThreadId = otherThread
         ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
         : threadId;
@@ -407,7 +447,7 @@ async function createWarmSwitchFixture(
         triggerActor,
       });
       await publishAdmission(store, entry);
-      const agentSessionId = testEntityId('as', `custody-${label}-${name}`);
+      const agentSessionId = reuseAgentSessionId ?? testEntityId('as', `custody-${label}-${name}`);
       // Admission owns the first error; keep the fixture's parallel execution join observed.
       void native.executionFor(entry.turnId).execution.catch(() => undefined);
       const admitted = await native.admitTurn(entry, {
@@ -678,6 +718,13 @@ async function observeNextEpoch(f: Awaited<ReturnType<typeof createWarmSwitchFix
   const original = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     getNanoHostRuntimeTarget({ sqlite }, 'target_local')
   )!;
+  await transitionTestNativeRuntimeTarget(f.coreDb, {
+    kind: 'close',
+    targetId: original.targetId,
+    closedGeneration: original.connectionGeneration,
+    authoritativeGeneration: null,
+    observedAt: new Date().toISOString(),
+  });
   const next = await transitionTestNativeRuntimeTarget(f.coreDb, {
     kind: 'allocate',
     targetId: original.targetId,
@@ -995,6 +1042,265 @@ describe('Astra custody original retirement regressions', () => {
 });
 
 describe('custody warm participant switch witnesses', () => {
+  it.each(['same Thread', 'cross-Thread'] as const)(
+    'keeps A useful when B loses its selected grant after the capture obligation and before the member seal (%s)',
+    async (scope) => {
+      const fixture = await createWarmSwitchFixture(
+        `l3-preseal-grant-lapse-${scope === 'same Thread' ? 'same' : 'cross'}`
+      );
+      const commands = vi.spyOn(fixture.native.runtime, 'acceptNanoHostHarnessCommand');
+      let captureObligationObserved = false;
+      let originalStateAtCapture: string | undefined;
+      let grantRevoked = false;
+      let captureObservation: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        const a = await fixture.admit('a', A);
+        const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+        await a.complete();
+        const effect = fixture.native.sessionDispatch.effect.bind(fixture.native.sessionDispatch);
+        captureObservation = vi
+          .spyOn(fixture.native.sessionDispatch, 'effect')
+          .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+            const request = carried ?? (first as NanoHostSessionEffectRequest);
+            if (
+              !grantRevoked &&
+              request.kind === 'workspace.collect' &&
+              request.input.mode === 'capture' &&
+              request.input.leaseId === a.attempt.attemptId
+            ) {
+              const workspace = openAdmittedWorkspaceReadDb(
+                fixture.coreDb.dataRoot,
+                a.entry.workspaceId
+              );
+              try {
+                captureObligationObserved = listWorkspaceReconciliationRecords(
+                  workspace,
+                  a.entry.workspaceId
+                ).some(
+                  (record) =>
+                    record.id.startsWith('wrr_capture_') && record.stateAfter === 'requires-human'
+                );
+              } finally {
+                closeTestCoreDb(workspace);
+              }
+              originalStateAtCapture = fixture.participant(a.agentSessionId)?.state;
+              await revokeVaultGrant(fixture.coreDb, { grantId: fixture.helperGrantId });
+              grantRevoked = true;
+            }
+            return carried ? effect(first, carried) : effect(request);
+          });
+
+        const successor = await fixture.admit('b', B, scope === 'cross-Thread').then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        );
+
+        expect(captureObligationObserved).toBe(true);
+        expect(grantRevoked).toBe(true);
+        expect(
+          originalStateAtCapture,
+          'the Native member seal ran before the real Workspace capture obligation completed'
+        ).toBe('claimed');
+        expect(successor).toHaveProperty('error');
+        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+          sandbox_incarnation: incarnation,
+          state: 'claimed',
+        });
+        expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+        expect(
+          commands.mock.calls.filter(([command]) => command.operation === 'session.close')
+        ).toEqual([]);
+        expect(fixture.effects('bridge.close')).toEqual([]);
+        expect(fixture.effects('sandbox.delete')).toEqual([]);
+
+        const continued = await fixture.admit('continued', A, false, a.agentSessionId);
+        expect(continued.agentSessionId).toBe(a.agentSessionId);
+        expect(fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
+        expect(serve(fixture, continued.authorization).pkg?.scope.agentSessionId).toBe(
+          a.agentSessionId
+        );
+        await continued.complete();
+      } finally {
+        captureObservation?.mockRestore();
+        commands.mockRestore();
+        await fixture.dispose();
+      }
+    },
+    60_000
+  );
+
+  it('refuses whole-Sandbox seal when incompatible C loses its selected grant before drain and leaves A warm', async () => {
+    const fixture = await createWarmSwitchFixture('l3-whole-seal-grant-lapse');
+    const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const writeDrain = owner.writeIdleHarnessDrain;
+    let grantRevoked = false;
+    const spy = vi
+      .spyOn(owner, 'writeIdleHarnessDrain')
+      .mockImplementation(async (input, authority) => {
+        if (!grantRevoked && input.kind === 'sandbox.claim-idle-drain') {
+          await revokeVaultGrant(fixture.coreDb, { grantId: fixture.helperGrantId });
+          grantRevoked = true;
+        }
+        return writeDrain(input, authority);
+      });
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+
+      const incompatible = await fixture.admit('c', { ...C, helper: true }).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+
+      expect(grantRevoked).toBe(true);
+      expect(incompatible).toHaveProperty('error');
+      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        sandbox_incarnation: incarnation,
+        state: 'claimed',
+      });
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+      expect(fixture.effects('bridge.close')).toEqual([]);
+      expect(fixture.effects('sandbox.delete')).toEqual([]);
+
+      const continued = await fixture.admit('continued', A, false, a.agentSessionId);
+      expect(continued.agentSessionId).toBe(a.agentSessionId);
+      expect(fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
+      expect(serve(fixture, continued.authorization).pkg?.scope.agentSessionId).toBe(
+        a.agentSessionId
+      );
+      await continued.complete();
+    } finally {
+      spy.mockRestore();
+      await fixture.dispose();
+    }
+  }, 60_000);
+
+  it('drains and preserves capture when B loses its grant after the Native member seal and before session.close first carriage', async () => {
+    const fixture = await createWarmSwitchFixture('l3-postseal-grant-lapse');
+    const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const lifecycle = owner.harnessTurnLifecycle;
+    const claimDrain = lifecycle.claimIdleCaptureDrain.bind(lifecycle);
+    let postSealRevoked = false;
+    const spy = vi.spyOn(lifecycle, 'claimIdleCaptureDrain').mockImplementation(async (input) => {
+      const result = await claimDrain(input);
+      if (input.memberHandoff && !postSealRevoked) {
+        await revokeVaultGrant(fixture.coreDb, { grantId: fixture.helperGrantId });
+        postSealRevoked = true;
+      }
+      return result;
+    });
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+
+      await expect(fixture.admit('b', B)).rejects.toThrow();
+      expect(postSealRevoked).toBe(true);
+      expectDrainedWithoutTurnover(fixture, a, incarnation);
+    } finally {
+      spy.mockRestore();
+      await fixture.dispose();
+    }
+  }, 60_000);
+
+  it('refuses member seal when B grant expires before mutation clock and leaves A warm', async () => {
+    const fixture = await createWarmSwitchFixture('l3-member-seal-expiry');
+    const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const lifecycle = owner.harnessTurnLifecycle;
+    const claimDrain = lifecycle.claimIdleCaptureDrain.bind(lifecycle);
+    let expiresAt = '';
+    let waitedForExpiry = false;
+    const spy = vi.spyOn(lifecycle, 'claimIdleCaptureDrain').mockImplementation(async (input) => {
+      if (input.memberHandoff && !waitedForExpiry) {
+        const remaining = Date.parse(expiresAt) - Date.now() + 50;
+        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+        waitedForExpiry = true;
+      }
+      return claimDrain(input);
+    });
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      expiresAt = new Date(Date.now() + 3_000).toISOString();
+      await fixture.replaceHelperGrant(expiresAt);
+
+      const successor = await fixture.admit('b', B).then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+
+      expect(waitedForExpiry).toBe(true);
+      expect(successor).toHaveProperty('error');
+      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        sandbox_incarnation: incarnation,
+        state: 'claimed',
+      });
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+      expect(fixture.effects('sandbox.delete')).toEqual([]);
+
+      const continued = await fixture.admit('continued', A, false, a.agentSessionId);
+      expect(continued.agentSessionId).toBe(a.agentSessionId);
+      expect(fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
+      expect(serve(fixture, continued.authorization).pkg?.scope.agentSessionId).toBe(
+        a.agentSessionId
+      );
+      await continued.complete();
+    } finally {
+      spy.mockRestore();
+      await fixture.dispose();
+    }
+  }, 60_000);
+
+  it('refuses member seal before A successor capture exists and leaves A warm for B completion', async () => {
+    const fixture = await createWarmSwitchFixture('l3-capture-gate-missing');
+    const owner = currentAdmittedTestNanoHostOwner(fixture.coreDb)!;
+    const lifecycle = owner.harnessTurnLifecycle;
+    try {
+      const a = await fixture.admit('a', A);
+      const incarnation = fixture.incarnationOf(a.attempt.attemptId);
+      await a.complete();
+      const { binding, session } = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
+        binding: inspectNanoHostAgentSessionContinuity(
+          fixture.coreDb,
+          {
+            workspaceId: a.entry.workspaceId,
+            threadId: a.entry.threadId,
+            agentSessionId: a.agentSessionId,
+          },
+          { sqlite }
+        )!,
+        session: getWorkerBackendSession({ sqlite }, a.attempt.attemptId)!,
+      }));
+      await expect(
+        lifecycle.claimIdleCaptureDrain({
+          memberHandoff: true,
+          successorAttemptId: testEntityId('attempt', 'l3-unverified-successor'),
+          harnessBindingRef: binding.harnessBindingRef,
+          harnessInstanceId: binding.harnessInstanceId,
+          agentSessionId: a.agentSessionId,
+          agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
+          attemptId: a.attempt.attemptId,
+          sandboxBindingRef: session.sandboxBindingRef!,
+          originPhysicalEpoch: session.originPhysicalEpoch,
+        })
+      ).rejects.toThrow('Workspace capture receipt is required before destructive work.');
+      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        sandbox_incarnation: incarnation,
+        state: 'claimed',
+      });
+      expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
+
+      const b = await fixture.admit('b', B);
+      expect(fixture.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
+      await b.complete();
+      expect(fixture.store.getTurnById(b.entry.turnId).status).toBe('completed');
+    } finally {
+      await fixture.dispose();
+    }
+  }, 60_000);
+
   it('admits only one live member on a reused Sandbox binding', async () => {
     const f = await createWarmSwitchFixture('custody-single-native-member');
     try {

@@ -79,6 +79,9 @@ export function applyControlExecutionAttempt(
         attemptId: input.attemptId,
         inputRef: input.inputRef,
         bindingRef: input.bindingRef,
+        ...(input.retirementSelectionJson === undefined
+          ? {}
+          : { retirementSelection: JSON.parse(input.retirementSelectionJson) }),
         ...now,
       });
     case 'record-operation':

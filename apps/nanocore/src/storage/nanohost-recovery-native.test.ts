@@ -143,6 +143,7 @@ import {
   recordTestAgentEnvironmentPackage,
 } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -2327,7 +2328,7 @@ it('refuses a stale Native final before Core intake and preserves the valid canc
 });
 
 it('claims and rolls back only the exact admitted Native Sandbox and original drain', async () => {
-  const { f, core, root, now } = await admitOriginal(true);
+  const { f, core, root, now, store } = await admitOriginal(true);
   const sandboxCompatibilityKey = 'a'.repeat(64);
   f.owner.setup((sqlite) => {
     sqlite
@@ -2340,10 +2341,81 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   const write: WriteNanoHostIdleSandboxLifecycle = async (input, authority) => {
     expect(await f.send({ kind: 'idle-sandbox', dataRoot: root, input, authority })).toBeNull();
   };
+  const userId = ensureLocalUser(core);
+  const successorWorkspaceId = testEntityId('ws', 'native-idle-drain-successor');
+  const successorThreadId = testEntityId('th', 'native-idle-drain-successor');
+  const successorTurnId = testEntityId('tu', 'native-idle-drain-successor');
+  const successorSessionId = testEntityId('as', 'native-idle-drain-successor');
+  const successorAttemptId = testEntityId('attempt', 'native-idle-drain-successor');
+  recordWorkspaceOwnerMembership({
+    coreDb: core,
+    workspaceId: successorWorkspaceId,
+    ownerUserId: userId,
+  });
+  await store!.importWorkspaceSnapshot({
+    workspace: {
+      id: successorWorkspaceId,
+      name: 'Native Drain Successor',
+      kind: 'general',
+      status: 'active',
+      counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: created,
+      updatedAt: created,
+    },
+    notebookInitialization: {
+      requestId: randomUUID(),
+      producer: { kind: 'user', id: userId },
+      instructionReference: 'fixture:native-drain-successor',
+    },
+    threads: [],
+    turns: [],
+    knowledge: [],
+    itemRevisions: [],
+    artifacts: [],
+    agentSessions: [],
+    turnEvents: [],
+  });
+  const successorEntry = createSchedulerAdmissionEntry(core, {
+    backendId: 'nanohost',
+    queueEntryId: 'queue-native-idle-drain-successor',
+    requestId: 'request-native-idle-drain-successor',
+    requestedAgentId: 'agent-1',
+    workspaceId: successorWorkspaceId,
+    threadId: successorThreadId,
+    turnId: successorTurnId,
+    inputRef: schedulerFixtureInput(successorWorkspaceId, successorTurnId, 'Idle drain successor'),
+    triggerActor: { id: userId, kind: 'user' },
+    now,
+  });
+  recordTestExecutionAttempt(core, {
+    entry: successorEntry,
+    attemptId: successorAttemptId,
+    agentSessionId: successorSessionId,
+    inputRef,
+    bindingRef: `attempt-binding:${successorAttemptId}`,
+    retirementSelection: {
+      version: 1,
+      queueEntryId: successorEntry.queueEntryId,
+      admissionHash: successorEntry.inputHash,
+      workspaceId: successorWorkspaceId,
+      threadId: successorThreadId,
+      turnId: successorTurnId,
+      agentSessionId: successorSessionId,
+      packageSnapshotId: inputRef,
+      agentId: 'agent-1',
+      workSlotRef: `slot_${successorThreadId}`,
+      storageChoice: null,
+      credentialDeclarations: [],
+      capabilityIds: [],
+      harnessLoginReferenceId: null,
+    },
+    now,
+  });
   const incoming = {
-    workspaceId,
-    threadId,
-    turnId: testEntityId('tu', 'native-idle-drain-successor'),
+    attemptId: successorAttemptId,
+    workspaceId: successorWorkspaceId,
+    threadId: successorThreadId,
+    turnId: successorTurnId,
     packageSnapshotId: inputRef,
     backendId: 'nanohost',
   };
@@ -2585,6 +2657,9 @@ it.each(['reusable', 'live sibling'] as const)(
       createdAt: created,
     });
     closeOriginalAttempt(core, now);
+    core.sqlite
+      .prepare("UPDATE control_executions SET exclusion_refs_json='[]' WHERE id=?")
+      .run(lease.grant.execution.executionId);
 
     const sandboxKey = nanoHostSandboxCompatibilityKey(pkg);
     const harnessKey = nanoHostHarnessCompatibilityKey(pkg);
@@ -2756,7 +2831,10 @@ it.each(['reusable', 'live sibling'] as const)(
       .executionBackend as WorkerGovernanceBackend & {
       restoreSession(pkg: typeof original, attemptId: string): void;
       sessions: Map<string, unknown>;
-      evictIncompatibleIdleSandbox(pkg: typeof original): Promise<unknown>;
+      evictIncompatibleIdleSandbox(
+        pkg: typeof original,
+        admissionAttemptId?: string
+      ): Promise<unknown>;
       effect(
         identity: unknown,
         attemptId: string,
@@ -2783,17 +2861,66 @@ it.each(['reusable', 'live sibling'] as const)(
       // Physical retirement follows the live consumer. Replay the Native result with no waiter.
       await runtime.acceptNanoHostHarnessResult(replay);
     });
+    const successorTurnId = testEntityId('tu', 'idle-close-successor');
+    const successorSessionId = testEntityId('as', 'idle-close-successor');
+    const successorAttemptId = testEntityId('attempt', 'idle-close-successor');
     const successor = AgentEnvironmentPackageSchema.parse({
       ...pkg,
       snapshotId: 'successor-idle-harness',
-      scope: { ...pkg.scope, threadId: testEntityId('th', 'idle-close-successor') },
+      scope: {
+        ...pkg.scope,
+        threadId: testEntityId('th', 'idle-close-successor'),
+        turnId: successorTurnId,
+        agentSessionId: successorSessionId,
+      },
       // Different Threads alone can turn over on one resident. Exercise true physical incompatibility.
       runtime: {
         ...pkg.runtime,
         image: { ...pkg.runtime.image, ref: 'openkit/worker:other-envelope' },
       },
     });
-    const eviction = backend.evictIncompatibleIdleSandbox(successor);
+    const successorEntry = createSchedulerAdmissionEntry(core, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue-idle-close-successor',
+      requestId: successor.scope.requestId,
+      requestedAgentId: successor.agent.agentId,
+      workspaceId: successor.scope.workspaceId,
+      threadId: successor.scope.threadId,
+      turnId: successorTurnId,
+      inputRef: schedulerFixtureInput(
+        successor.scope.workspaceId,
+        successorTurnId,
+        'Incompatible idle close successor'
+      ),
+      triggerActor: successor.scope.triggerActor,
+      now,
+    });
+    recordTestExecutionAttempt(core, {
+      entry: successorEntry,
+      attemptId: successorAttemptId,
+      agentSessionId: successorSessionId,
+      inputRef: successor.snapshotId,
+      bindingRef: `attempt-binding:${successorAttemptId}`,
+      retirementSelection: {
+        version: 1,
+        queueEntryId: successorEntry.queueEntryId,
+        admissionHash: successorEntry.inputHash,
+        workspaceId: successor.scope.workspaceId,
+        threadId: successor.scope.threadId,
+        turnId: successorTurnId,
+        agentSessionId: successorSessionId,
+        packageSnapshotId: successor.snapshotId,
+        agentId: successor.agent.agentId,
+        workSlotRef: (successor.extensions.openkit as { workerStorage?: { workSlotRef?: string } })
+          .workerStorage!.workSlotRef!,
+        storageChoice: null,
+        credentialDeclarations: [...successor.credentials.declarations],
+        capabilityIds: [...successor.backend.requiredCapabilities],
+        harnessLoginReferenceId: null,
+      },
+      now,
+    });
+    const eviction = backend.evictIncompatibleIdleSandbox(successor, successorAttemptId);
     const reached = await Promise.race([
       queued.promise.then(() => 'queued' as const),
       eviction.then(

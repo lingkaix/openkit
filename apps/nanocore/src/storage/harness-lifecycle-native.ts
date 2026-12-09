@@ -13,7 +13,10 @@ import * as records from '../runtime/nanohost-harness-records.js';
 
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  verifyWorkspaceCaptureAtGateInDb,
+} from '../runtime/workspace-reconciliation-read.js';
 
 import { presentControlFacts } from './control-store-input.js';
 import {
@@ -21,7 +24,7 @@ import {
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import { type CoreDb, readWorkspaceLifecycle } from './db.js';
+import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
   type ControlHarnessLifecycleInput,
@@ -192,7 +195,13 @@ export function applyControlHarnessLifecycle(
 /** Quiesces the sole original participant. This changes no Volume or attempt disposition. */
 function refuseHarnessLifecycle(error: unknown): never {
   // Preserve domain messages and the existing capacity facts, never SQL text or bound values.
-  if (error instanceof Error && !('code' in error)) {
+  if (
+    error instanceof Error &&
+    !(error instanceof ControlProductPreconditionError) &&
+    (!('code' in error) ||
+      error.name === 'TurnStartValidationError' ||
+      error.name === 'ExecutionAttemptRefusal')
+  ) {
     const capacity =
       'reasonCode' in error &&
       error.reasonCode === 'busy' &&
@@ -408,6 +417,14 @@ function claimIdleSandboxDrain(
       .get(input.replacementStorage.storageRef, input.replacementStorage.revision)
   )
     refuse();
+  records.assertCurrentSchedulerRetirementSelection(coreDb, {
+    attemptId: input.incoming.attemptId,
+    stage: 'seal',
+    expectedBackendId: input.incoming.backendId,
+    expectedPackageSnapshotId: input.incoming.packageSnapshotId,
+    expectedScope: input.incoming,
+    ...(input.replacementStorage ? { replacementStorage: input.replacementStorage } : {}),
+  });
   if (
     !records.claimIdleSandboxDrainRecords(
       owner,
@@ -441,9 +458,12 @@ function claimIdleCaptureDrain(
       .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id=? AND phase='closed'
       AND agent_session_id=? AND workspace_id=? AND thread_id=?`)
       .get(input.attemptId, input.agentSessionId, binding.workspaceId, binding.threadId);
-  if (!closed || !records.claimIdleCaptureDrainRecord(owner, input))
-    throw new Error('Idle capture drain ownership changed.');
-  if (!input.memberTurnover) return;
+  if (!closed) throw new Error('Idle capture drain ownership changed.');
+  if (!input.memberHandoff) {
+    if (!records.claimIdleCaptureDrainRecord(owner, input))
+      throw new Error('Idle capture drain ownership changed.');
+    return;
+  }
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, binding.workspaceId);
   const participant = owner.sqlite
     .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
@@ -464,8 +484,45 @@ function claimIdleCaptureDrain(
       input.harnessInstanceId,
       input.agentSessionRuntimeBindingId
     ) as { id: string; incarnationId: string } | undefined;
-  if (!participant || workspace?.state !== 'active' || !isEntityId('sp', participant.id))
-    throw new Error('Warm turnover does not match the exact idle participant.');
+  const anchor = records.getWorkerBackendSession(owner, input.attemptId);
+  const residentStorage = records.getWorkerStorageBindingForSandbox(owner, {
+    sandboxBindingRef: input.sandboxBindingRef,
+  });
+  if (
+    !participant ||
+    workspace?.state !== 'active' ||
+    !isEntityId('sp', participant.id) ||
+    !anchor ||
+    !residentStorage ||
+    residentStorage.state !== 'attached'
+  )
+    throw new Error('Warm handoff does not match the exact idle participant.');
+  let workspaceReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+  try {
+    workspaceReader = openControlStoreProductReadHandle(
+      workspaceDbPath(coreDb.dataRoot, binding.workspaceId),
+      { kind: 'workspace', workspaceId: binding.workspaceId }
+    );
+    verifyWorkspaceCaptureAtGateInDb(
+      bindWorkspaceSqlite(workspaceReader.sqlite, coreDb.dataRoot, binding.workspaceId),
+      anchor,
+      'successor'
+    );
+  } finally {
+    workspaceReader?.sqlite.close();
+  }
+  records.assertCurrentSchedulerRetirementSelection(coreDb, {
+    attemptId: input.successorAttemptId!,
+    stage: 'seal',
+    expectedWorkspaceId: binding.workspaceId,
+    warmHandoff: true,
+    residentStorage: {
+      workspaceId: residentStorage.workspaceId,
+      storageRef: residentStorage.storageRef,
+    },
+  });
+  if (!records.claimIdleCaptureDrainRecord(owner, input))
+    throw new Error('Idle capture drain ownership changed.');
   records.transitionNanoHostParticipantClaims(
     owner,
     participant.incarnationId,

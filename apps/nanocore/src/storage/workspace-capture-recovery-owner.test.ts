@@ -17,6 +17,7 @@ import { publishWorkspaceCapture as acceptWorkspaceCapture } from '../runtime/wo
 import {
   hasPendingWorkspaceCapture,
   listWorkspaceReconciliationRecords,
+  verifyWorkspaceCaptureAtGateInDb,
 } from '../runtime/workspace-reconciliation-records.js';
 import {
   acceptWorkspaceBaseline,
@@ -666,4 +667,41 @@ it('retains unknown delivery after actual capture FULL commit loses its real Wor
     releaseCommit();
     posted.mockRestore();
   }
+});
+
+it('refuses changed capture bytes at the destructive gate and on recovery readback', async () => {
+  const f = await fixture();
+  await openNative(f);
+  await acceptWorkspaceCapture(f.db, f.identity, f.source.result, f.source.candidate, f.source);
+  expect(() => verifyWorkspaceCaptureAtGateInDb(f.db, f.anchor, 'turn-end')).not.toThrow();
+
+  // Mutating the preserved raw capture source bytes must fail closed before destructive teardown.
+  const rawCandidatePath = join(
+    f.root,
+    'workspaces',
+    f.identity.workspaceId,
+    'evidence',
+    'backend',
+    'workspace-capture',
+    f.identity.collectionId,
+    'complete'
+  );
+  const originalRaw = readFileSync(rawCandidatePath);
+  const mutated = Buffer.from(originalRaw);
+  mutated[0] = mutated[0]! ^ 0xff;
+  writeFileSync(rawCandidatePath, mutated);
+  await expect(hasPendingWorkspaceCapture(f.core, f.db, f.anchor)).rejects.toThrow();
+  writeFileSync(rawCandidatePath, originalRaw);
+
+  // Tampering committed candidate bytes in SQLite must fail closed at the destructive gate.
+  f.db.sqlite.pragma('query_only = OFF');
+  f.db.sqlite
+    .prepare(
+      'UPDATE workspace_snapshot_collections SET candidate = ? WHERE workspace_id = ? AND collection_id = ?'
+    )
+    .run(mutated, f.identity.workspaceId, f.identity.collectionId);
+  f.db.sqlite.pragma('query_only = ON');
+  expect(() => verifyWorkspaceCaptureAtGateInDb(f.db, f.anchor, 'turn-end')).toThrow(
+    'Workspace collection committed candidate identity is invalid.'
+  );
 });
