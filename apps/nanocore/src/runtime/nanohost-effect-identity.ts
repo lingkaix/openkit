@@ -22,6 +22,16 @@ export function workerEnvironmentEffectRequestId(
   return createHash('sha256').update(`${operation}\0${commandRequestId}`, 'utf8').digest('hex');
 }
 
+declare const nanoHostCreatorSession: unique symbol;
+
+/**
+ * The original creator of one Sandbox incarnation, produced only by `readNanoHostCreatorForSession`.
+ * The incarnation's Delete is addressed by this record, never by the member that acts on it.
+ */
+export type NanoHostCreatorSession = WorkerBackendSessionRecord & {
+  readonly [nanoHostCreatorSession]: true;
+};
+
 /**
  * Re-derives the complete fixed-effect identity shared by dispatch and retained-delivery correlation.
  *
@@ -32,11 +42,31 @@ export function workerEnvironmentEffectRequestId(
  * @returns The unchanged command input and deterministic request identity; derivation grants no dispatch authority.
  */
 export function createNanoHostEffectRequest(
+  identity: Pick<
+    NanoHostCreatorSession,
+    'backendSessionId' | 'packageSnapshotId' | 'attemptId' | typeof nanoHostCreatorSession
+  >,
+  attemptId: string,
+  operation: 'sandbox.delete',
+  input: Readonly<Record<string, unknown>>
+): NanoHostSessionEffectRequest;
+export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  operation: Exclude<NanoHostEffectOperation, 'sandbox.delete'>,
+  input: Readonly<Record<string, unknown>>
+): NanoHostSessionEffectRequest;
+export function createNanoHostEffectRequest(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'> & {
+    readonly attemptId?: string;
+  },
   attemptId: string,
   operation: NanoHostEffectOperation,
   input: Readonly<Record<string, unknown>>
 ): NanoHostSessionEffectRequest {
+  // The incarnation's Delete carries its creator's lease; a member's lease would name another ID.
+  if (operation === 'sandbox.delete' && identity.attemptId !== attemptId)
+    throw new Error('NanoHost Delete identity must come from the original creator.');
   const { attemptId: _attemptId, ...carriedInput } = input;
   const commandInput =
     operation === 'bridge.open' || operation === 'image.inspect'

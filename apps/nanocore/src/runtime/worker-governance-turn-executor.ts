@@ -229,6 +229,7 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  type NanoHostCreatorSession,
   nanoHostExactDeleteDigest,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
@@ -3920,13 +3921,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             const placement = getWorkerBackendSession(native, attempt.attemptId);
             if (!placement) return 'missing';
             const creator = cleanups.get(placement.sandboxBindingRef);
+            const original = readNanoHostCreatorForSession(native, placement);
             // The effect belongs to B. The placement must still resolve to the selected A creator.
-            if (
-              !creator ||
-              readNanoHostCreatorForSession(native, placement)?.attemptId !== creator.attemptId
-            )
-              return 'missing';
-            const result = this.readConsumedContainmentDelete(coreDb, placement);
+            if (!creator || !original || original.attemptId !== creator.attemptId) return 'missing';
+            const result = this.readConsumedContainmentDelete(coreDb, placement, original);
             if (result !== 'consumed') return result;
             const resident = sqlite
               .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
@@ -3981,12 +3979,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               const member = getWorkerBackendSession(native, attempt.attemptId);
               return member ? [member] : [];
             });
-            return [...exposureOwners.values(), ...joined].some(
-              (member) =>
-                member.sandboxBindingRef === sandboxBindingRef &&
-                readNanoHostCreatorForSession(native, member)?.attemptId === anchor.attemptId &&
-                this.readConsumedContainmentDelete(coreDb, member) === 'consumed'
-            );
+            return [...exposureOwners.values(), ...joined].some((member) => {
+              if (member.sandboxBindingRef !== sandboxBindingRef) return false;
+              const original = readNanoHostCreatorForSession(native, member);
+              return (
+                original?.attemptId === anchor.attemptId &&
+                this.readConsumedContainmentDelete(coreDb, member, original) === 'consumed'
+              );
+            });
           },
           this.readNanoHostEnvironment
         );
@@ -4045,6 +4045,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 const native = { sqlite };
                 const placement = getWorkerBackendSession(native, attempt.attemptId);
                 const anchor = placement && cleanups.get(placement.sandboxBindingRef);
+                const original = placement && readNanoHostCreatorForSession(native, placement);
                 return (
                   !!placement &&
                   !!anchor &&
@@ -4052,12 +4053,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   placement.threadId === attempt.threadId &&
                   placement.turnId === attempt.turnId &&
                   placement.agentSessionId === agentSessionId &&
-                  readNanoHostCreatorForSession(native, placement)?.attemptId ===
-                    anchor.attemptId &&
+                  original?.attemptId === anchor.attemptId &&
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.readConsumedContainmentDelete(coreDb, placement) === 'consumed'
+                  this.readConsumedContainmentDelete(coreDb, placement, original) === 'consumed'
                 );
               },
               this.readNanoHostEnvironment
@@ -4083,14 +4083,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   /** Reads the exact original Delete for direct material containment; never authorizes a send. */
   private readConsumedContainmentDelete(
     coreDb: CoreDb,
-    placement: WorkerBackendSessionRecord
+    placement: WorkerBackendSessionRecord,
+    creator: NanoHostCreatorSession
   ): 'missing' | 'unproved' | 'consumed' {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
-    const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
-      attemptId,
-      sandboxId,
-    });
+    // B carries the Delete in its own journal, keyed by the incarnation's creator.
+    const { requestId } = createNanoHostEffectRequest(
+      creator,
+      creator.attemptId,
+      'sandbox.delete',
+      {
+        attemptId: creator.attemptId,
+        sandboxId,
+      }
+    );
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
       return workspace.sqlite

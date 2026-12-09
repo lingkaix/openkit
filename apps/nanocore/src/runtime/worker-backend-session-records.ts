@@ -21,6 +21,7 @@ import {
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 import {
+  type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
 } from './nanohost-effect-identity.js';
@@ -1281,7 +1282,7 @@ export function readNanoHostOriginalPlacementForSandbox(
 export function readNanoHostCreatorForSession(
   owner: WorkerBackendSessionDb,
   session: WorkerBackendSessionRecord
-): WorkerBackendSessionRecord | null {
+): NanoHostCreatorSession | null {
   const placement = readNanoHostOriginalPlacementForSandbox(owner, {
     workspaceId: session.workspaceId,
     sandboxBindingRef: session.sandboxBindingRef,
@@ -1290,7 +1291,10 @@ export function readNanoHostCreatorForSession(
     incarnationId: nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId),
   });
   if (!placement || placement.deploymentId !== session.deploymentId) return null;
-  return getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
+  return getWorkerBackendSession(
+    owner,
+    placement.originalCreatorAttemptId
+  ) as NanoHostCreatorSession | null;
 }
 
 /** Removes the input discriminator before persisting the exact lineage payload. */

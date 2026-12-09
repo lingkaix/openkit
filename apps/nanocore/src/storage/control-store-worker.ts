@@ -154,6 +154,7 @@ import { projectWorkerBackendCleanupInDb } from '../runtime/worker-backend-clean
 import {
   getWorkerBackendSession,
   pinNanoHostOriginalReservation,
+  readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import {
   settleAdmittedWorkerImageInTransaction,
@@ -2567,7 +2568,10 @@ function applyNanoHostOwnerMutation(
                         sandboxBindingRef: session.sandboxBindingRef,
                       }
                     )),
-                readIdleDelete: (session) => readConsumedIdleDelete(core, session),
+                readIdleDelete: (session) => {
+                  const creator = readNanoHostCreatorForSession({ sqlite }, session);
+                  return creator && readConsumedIdleDelete(core, session, creator);
+                },
                 readRetirementCover: (acknowledgement) => {
                   if (!workspace || !sqlite.inTransaction) return null;
                   const covered = readOriginalWorkerRetirementCover(

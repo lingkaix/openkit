@@ -31,6 +31,7 @@ import {
 import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
+  type NanoHostCreatorSession,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
@@ -44,6 +45,7 @@ import {
   getWorkerBackendSession,
   markWorkerBackendWorkspaceHandoffComplete,
   type NanoHostSubmissionPlacement,
+  readNanoHostCreatorForSession,
   readNanoHostSubmissionPlacement,
   readNanoHostWorkerLease,
   transitionWorkerBackendSessionState,
@@ -880,7 +882,12 @@ export function applyNanoHostCleanupOnlyMutation(
       session.workspaceHandoffState !==
         (readyBindingProof || handoffCleanup ? 'complete' : 'pending') ||
       !isDeepStrictEqual(
-        prepareNanoHostCleanupOccurrence(session, target, mutation.occurrence.firstOperation),
+        prepareNanoHostCleanupOccurrence(
+          session,
+          readNanoHostCreatorForSession({ sqlite }, session),
+          target,
+          mutation.occurrence.firstOperation
+        ),
         mutation.occurrence
       )
     )
@@ -1150,17 +1157,25 @@ export function readNanoHostTerminalPhysicalCleanup(
 /** Derives the original commands and pin before posting the Native claim. */
 export function prepareNanoHostCleanupOccurrence(
   session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession | null,
   target: Pick<
     NanoHostRuntimeTargetRecord,
     'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration' | 'physicalEpoch'
   >,
   firstOperation: NanoHostCleanupOccurrence['firstOperation']
 ): NanoHostCleanupOccurrence {
-  const { attemptId } = session;
-  const input = {
-    attemptId,
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-  };
+  if (!creator) throw new Error('NanoHost cleanup has no original Sandbox creator.');
+  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  // The bridge belongs to the acting member; the Delete belongs to the incarnation's creator.
+  const deleteRequestId = createNanoHostEffectRequest(
+    creator,
+    creator.attemptId,
+    'sandbox.delete',
+    {
+      attemptId: creator.attemptId,
+      sandboxId,
+    }
+  ).requestId;
   return NanoHostCleanupOccurrenceSchema.parse({
     targetId: target.targetId,
     identityId: target.identityId,
@@ -1168,10 +1183,14 @@ export function prepareNanoHostCleanupOccurrence(
     connectionGeneration: target.connectionGeneration,
     physicalEpoch: target.physicalEpoch,
     firstOperation,
-    firstRequestId: createNanoHostEffectRequest(session, attemptId, firstOperation, input)
-      .requestId,
-    deleteRequestId: createNanoHostEffectRequest(session, attemptId, 'sandbox.delete', input)
-      .requestId,
+    firstRequestId:
+      firstOperation === 'bridge.close'
+        ? createNanoHostEffectRequest(session, session.attemptId, firstOperation, {
+            attemptId: session.attemptId,
+            sandboxId,
+          }).requestId
+        : deleteRequestId,
+    deleteRequestId,
   });
 }
 
@@ -1650,7 +1669,12 @@ export function applyNanoHostRecoveryMutation(
         proof.cleanupOccurrence !== undefined ||
         !verifyOriginalPlacement?.(session) ||
         !isDeepStrictEqual(
-          prepareNanoHostCleanupOccurrence(session, target, occurrence.firstOperation),
+          prepareNanoHostCleanupOccurrence(
+            session,
+            readNanoHostCreatorForSession({ sqlite }, session),
+            target,
+            occurrence.firstOperation
+          ),
           occurrence
         ))
     )
@@ -1669,7 +1693,12 @@ export function applyNanoHostRecoveryMutation(
         observedAt < target.observedAt ||
         !verifyOriginalPlacement?.(session) ||
         !isDeepStrictEqual(
-          prepareNanoHostCleanupOccurrence(session, target, original.firstOperation),
+          prepareNanoHostCleanupOccurrence(
+            session,
+            readNanoHostCreatorForSession({ sqlite }, session),
+            target,
+            original.firstOperation
+          ),
           original
         )
       )
@@ -1699,7 +1728,12 @@ export function applyNanoHostRecoveryMutation(
             result.requestId === original.deleteRequestId &&
             target.physicalEpoch === session.originPhysicalEpoch &&
             isDeepStrictEqual(
-              prepareNanoHostCleanupOccurrence(session, target, original.firstOperation),
+              prepareNanoHostCleanupOccurrence(
+                session,
+                readNanoHostCreatorForSession({ sqlite }, session),
+                target,
+                original.firstOperation
+              ),
               original
             );
           break;

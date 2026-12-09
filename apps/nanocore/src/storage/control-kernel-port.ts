@@ -1,6 +1,7 @@
 import type { AuditEvent, WorkOwner } from '@openkit/protocol';
 import type { ExecutionBackendCorrelation } from '../runtime/execution-backend.js';
 import type { ExecutionJournalRef, ExecutionStepRef } from '../runtime/execution-step-journal.js';
+import type { NanoHostCreatorSession } from '../runtime/nanohost-effect-identity.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import type {
@@ -29,6 +30,10 @@ export interface NanoHostCoreReads {
   readBackendSession(
     key: { readonly attemptId: string } | { readonly packageSnapshotId: string }
   ): StorageResult<'nanohost', WorkerBackendSessionRecord | null>;
+  /** The incarnation's original creator, which keys its Delete. */
+  readCreator(
+    session: WorkerBackendSessionRecord
+  ): StorageResult<'nanohost', NanoHostCreatorSession | null>;
   readResident(bindingRef: string): StorageResult<
     'nanohost',
     {

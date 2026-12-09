@@ -1646,8 +1646,8 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 34,
-          "lineEnd": 34
+          "lineStart": 44,
+          "lineEnd": 44
         }
       ],
       "tests": [

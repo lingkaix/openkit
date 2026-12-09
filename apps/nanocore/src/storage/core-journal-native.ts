@@ -115,6 +115,7 @@ import {
 } from '../runtime/nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
+  type NanoHostCreatorSession,
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
   workerEnvironmentEffectRequestId,
@@ -4308,6 +4309,7 @@ export function reserveCoreIdleCleanupInDb(
   };
   const { operation, requestId } = intent.carriage;
   const cleanup = operation === 'bridge.close' || operation === 'sandbox.delete';
+  const creator = anchor && readNanoHostCreatorForSession(nanoHost, anchor);
   // Only the original creator's idle withdrawal can use reference.import without an open Turn.
   const mountedWithdrawal =
     operation === 'reference.import' && input.incomingRetirementClaim !== undefined;
@@ -4436,10 +4438,17 @@ export function reserveCoreIdleCleanupInDb(
     intent.control.deadlineUnixNano <= BigInt(Date.now()) * 1_000_000n ||
     (cleanup &&
       requestId !==
-        createNanoHostEffectRequest(input.identity, input.attemptId, operation, {
-          attemptId: input.attemptId,
-          sandboxId,
-        }).requestId)
+        (operation === 'bridge.close'
+          ? createNanoHostEffectRequest(input.identity, input.attemptId, operation, {
+              attemptId: input.attemptId,
+              sandboxId,
+            }).requestId
+          : // The incarnation's Delete is keyed by its original creator; the bridge by this member.
+            creator &&
+            createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+              attemptId: creator.attemptId,
+              sandboxId,
+            }).requestId))
   )
     throw new CoreJournalRefusal('Core idle cleanup intent conflicts with its original scope.');
   if (
@@ -4722,9 +4731,11 @@ function requireReleaseRefusalHandoff(
   )
     throw new CoreJournalRefusal('Sandbox handoff has no exact retirement authority.');
   if (target.physicalEpoch === anchor.originPhysicalEpoch) {
-    const request = createNanoHostEffectRequest(anchor, attempt.attemptId, 'sandbox.delete', {
-      attemptId: attempt.attemptId,
-      sandboxId: nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId),
+    const creator = readNanoHostCreatorForSession({ sqlite: native }, anchor);
+    if (!creator) throw new CoreJournalRefusal('Sandbox handoff has no original Sandbox creator.');
+    const request = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+      attemptId: creator.attemptId,
+      sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
     });
     const original = readExecutionJournalInvocation(db, {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
@@ -4736,7 +4747,7 @@ function requireReleaseRefusalHandoff(
       original.carriage.bindingRef !== order.bindingRef ||
       original.control.attemptId !== attempt.attemptId ||
       !isDeepStrictEqual(original.control.physicalFenceRefs, [anchor.originPhysicalEpoch]) ||
-      !readConsumedIdleDelete(db, anchor)
+      !readConsumedIdleDelete(db, anchor, creator)
     )
       throw new CoreJournalRefusal('Sandbox handoff is missing the original Delete proof.');
   }
@@ -6338,6 +6349,8 @@ export function retainOriginalNanoHostStopInWorkspace(
     } else {
       const target = getNanoHostRuntimeTarget({ sqlite: native }, original.session.runtimeTargetId);
       const sandboxId = nanoHostSandboxIdFromBackendSessionId(original.session.backendSessionId);
+      // A member's retained Stop names the incarnation's Delete, which its creator keys.
+      const creator = readNanoHostCreatorForSession({ sqlite: native }, original.session);
       const selected =
         target &&
         readOriginalPredecessorStopPin(core, { sqlite: native }, { ...coordinates, target });
@@ -6347,10 +6360,11 @@ export function retainOriginalNanoHostStopInWorkspace(
         proof.stop.sandboxId !== sandboxId ||
         proof.stop.incarnationId !== selected.claim.sandboxIncarnation ||
         proof.stop.requestId !==
-          createNanoHostEffectRequest(original.session, attempt.attemptId, 'sandbox.delete', {
-            attemptId: attempt.attemptId,
-            sandboxId,
-          }).requestId ||
+          (creator &&
+            createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+              attemptId: creator.attemptId,
+              sandboxId,
+            }).requestId) ||
         proof.createRequestId !== selected.createRequestId ||
         proof.fenceRef !== selected.fenceRef ||
         proof.placementDigest !== selected.placementDigest ||
@@ -6709,13 +6723,13 @@ export function readRetirementInspectionScope(core: CoreDb, requestId: string): 
 function readRetirementInspectionStop(
   core: CoreDb,
   owner: NativeDb,
-  creator: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession,
   releaseAttemptId: string | undefined
 ) {
   if (!releaseAttemptId) {
     const attempt = requireSchedulerExecutionAttempt(core, creator.attemptId);
     if (attempt.phase !== 'closed' || attempt.bindingRef !== creator.sandboxBindingRef) return null;
-    const retained = readConsumedIdleDelete(core, creator);
+    const retained = readConsumedIdleDelete(core, creator, creator);
     return retained && { stop: retained.result, observer: retained.observer };
   }
 
@@ -6774,7 +6788,9 @@ export function admitRetirementInspectionInDb(
     originPhysicalEpoch: input.originPhysicalEpoch,
   });
   if (!placement || placement.attachment.kind !== 'attached') return null;
-  const creator = getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
+  const pinned = getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
+  const creator = pinned && readNanoHostCreatorForSession(owner, pinned);
+  if (creator && creator.attemptId !== pinned?.attemptId) return null;
   const proof =
     creator && readRetirementInspectionStop(core, owner, creator, input.releaseAttemptId);
   if (!proof || !creator) return null;
@@ -7351,8 +7367,8 @@ function sealStoppedSandboxIngress(
     stop.incarnationId !== placement.incarnationId ||
     stop.originPhysicalEpoch !== placement.originalEpoch ||
     stop.requestId !==
-      createNanoHostEffectRequest(anchor, input.attemptId, 'sandbox.delete', {
-        attemptId: input.attemptId,
+      createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+        attemptId: creator.attemptId,
         sandboxId: placement.sandboxId,
       }).requestId
   )
@@ -7584,7 +7600,7 @@ function disposeIdleRetirementMembers(
     originPhysicalEpoch: anchor.originPhysicalEpoch,
     incarnationId,
   });
-  const creator = placement && getWorkerBackendSession(owner, placement.originalCreatorAttemptId);
+  const creator = placement && readNanoHostCreatorForSession(owner, anchor);
   const storage =
     creator &&
     getWorkerStorageBindingForSandbox(owner, { sandboxBindingRef: creator.sandboxBindingRef });
@@ -7651,7 +7667,7 @@ function disposeIdleRetirementMembers(
       throw new ControlProductPreconditionError();
   } else if (
     target.physicalEpoch !== placement.originalEpoch ||
-    !readConsumedIdleDelete(core, anchor)
+    !readConsumedIdleDelete(core, anchor, creator)
   )
     throw new ControlProductPreconditionError();
   const roster = readRetirementMembers(owner, creator);

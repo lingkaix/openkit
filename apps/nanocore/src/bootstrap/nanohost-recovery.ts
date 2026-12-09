@@ -461,7 +461,12 @@ export async function cleanupNanoHostPreparation(
   let before = initial;
   const canClaim = ['materializing', 'materialized'].includes(initial.session.state);
   const occurrence = canClaim
-    ? prepareNanoHostCleanupOccurrence(initial.session, initial.target, selectOperation(identity))
+    ? prepareNanoHostCleanupOccurrence(
+        initial.session,
+        readNative((sqlite) => readNanoHostCreatorForSession({ sqlite }, initial.session)),
+        initial.target,
+        selectOperation(identity)
+      )
     : initial.proof?.occurrence;
   if (canClaim) {
     if (!occurrence) throw new ControlProductPreconditionError();
@@ -1012,6 +1017,11 @@ export function bindBootNanoHostAttemptRecovery(
           }
         })();
         if (retainedProof && retainedProof.proof.stop.proofKind !== 'epoch-fenced') return hold;
+        const creator = owner.readWorkerCompletion((sqlite) =>
+          readNanoHostCreatorForSession({ sqlite }, session)
+        );
+        if (creator.state !== 'ready' || !creator.value) return hold;
+        const original = creator.value;
         const observed = retainedProof
           ? {
               kind: 'epoch-fenced' as const,
@@ -1025,12 +1035,12 @@ export function bindBootNanoHostAttemptRecovery(
               assertCurrent: assertPin,
             });
         const requestId = createNanoHostEffectRequest(
-          session,
-          session.attemptId,
+          original,
+          original.attemptId,
           'sandbox.delete',
           {
-            attemptId: session.attemptId,
-            sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+            attemptId: original.attemptId,
+            sandboxId: nanoHostSandboxIdFromBackendSessionId(original.backendSessionId),
           }
         ).requestId!;
         if (
@@ -1467,7 +1477,16 @@ export function bindBootNanoHostAttemptRecovery(
       )
         return hold;
       const attemptId = lease.grant.attemptId;
-      const occurrence = prepareNanoHostCleanupOccurrence(before, target, input.firstOperation);
+      const creator = owner.readWorkerCompletion((sqlite) =>
+        readNanoHostCreatorForSession({ sqlite }, before)
+      );
+      if (creator.state !== 'ready' || !creator.value) return hold;
+      const occurrence = prepareNanoHostCleanupOccurrence(
+        before,
+        creator.value,
+        target,
+        input.firstOperation
+      );
       const acknowledged = await cleanupOwners
         .commitPhysicalTransition(
           {

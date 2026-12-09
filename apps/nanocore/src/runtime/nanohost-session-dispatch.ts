@@ -2703,7 +2703,10 @@ function readPreparedImageSettlement(
   return receipt.value;
 }
 
-/** Checks disposal eligibility only; cleaned state is not proof of prior dispatch or settlement. */
+/**
+ * Checks disposal eligibility only. The result is discarded only when the row that holds its stored
+ * Delete occurrence, claimed or idle, has settled; cleaned state alone never proves dispatch.
+ */
 function canDiscardCleanedDeleteResult(
   coreDb: CoreDb | undefined,
   readiness: NanoHostPhysicalReadiness | undefined,
@@ -2721,9 +2724,22 @@ function canDiscardCleanedDeleteResult(
   )
     return false;
   requireCurrentReadiness(readiness);
-  const sessions = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
+  // The original idle journal keys its Delete step by the request; its control names the holder.
+  const idleHolder = coreDb.sqlite
+    .prepare(`SELECT json_extract(control_json, '$.attemptId') FROM control_execution_steps
+      WHERE execution_id = ? AND step_id = ?`)
+    .pluck()
+    .get(`idle-cleanup:${requestId}`, `effect:${requestId}`);
+  const read = readRuntimeTargetOwner(readiness.runtimeTarget, (owner) => {
     try {
-      return listWorkerBackendSessions(owner);
+      return {
+        sessions: listWorkerBackendSessions(owner),
+        claimed: owner.sqlite
+          .prepare(`SELECT attempt_id FROM worker_backend_sessions WHERE json_extract(
+            worker_recovery_json, '$.cleanupOccurrence.deleteRequestId') = ?`)
+          .pluck()
+          .all(requestId),
+      };
     } catch (error) {
       if (
         error instanceof BackendSessionRefusal ||
@@ -2734,9 +2750,10 @@ function canDiscardCleanedDeleteResult(
       throw error;
     }
   });
-  if (sessions === null)
+  if (read === null)
     throw effectTransportError(409, 'NanoHost delete correlation lineage is incomplete.');
-  const matches = sessions.filter((row) => {
+  const holders = new Set([...read.claimed, ...(idleHolder === undefined ? [] : [idleHolder])]);
+  const matches = read.sessions.filter((row) => {
     if (
       row.backendKind !== 'openshell' ||
       row.deploymentId !== readiness.runtimeTarget.deploymentId ||
@@ -2746,16 +2763,12 @@ function canDiscardCleanedDeleteResult(
     if (!row.attemptId.trim() || !row.packageSnapshotId.trim()) {
       throw effectTransportError(409, 'NanoHost delete correlation lineage is incomplete.');
     }
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(row.backendSessionId);
     return (
+      holders.has(row.attemptId) &&
       row.originPhysicalEpoch === result.originPhysicalEpoch &&
       row.originPhysicalEpoch === readiness.physicalEpoch &&
       nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === result.incarnationId &&
-      sandboxId === result.sandboxId &&
-      createNanoHostEffectRequest(row, row.attemptId, 'sandbox.delete', {
-        attemptId: row.attemptId,
-        sandboxId,
-      }).requestId === requestId
+      nanoHostSandboxIdFromBackendSessionId(row.backendSessionId) === result.sandboxId
     );
   });
   return (

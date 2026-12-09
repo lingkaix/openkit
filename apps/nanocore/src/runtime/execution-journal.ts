@@ -74,6 +74,7 @@ import {
 } from './execution-step-journal.js';
 import {
   createNanoHostEffectRequest,
+  type NanoHostCreatorSession,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
@@ -172,13 +173,26 @@ export function listExecutionCandidates(
 }
 
 /** Exact ownership exclusion is independent of candidate pages, resident availability and root terminality. */
-export function hasIdleCleanupExecution(db: CoreDb, session: WorkerBackendSessionRecord): boolean {
+export function hasIdleCleanupExecution(
+  db: CoreDb,
+  session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession | null
+): boolean {
   const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
   for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-    const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-      attemptId: session.attemptId,
-      sandboxId,
-    });
+    const request =
+      operation === 'bridge.close'
+        ? createNanoHostEffectRequest(session, session.attemptId, operation, {
+            attemptId: session.attemptId,
+            sandboxId,
+          })
+        : creator &&
+          createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+            attemptId: creator.attemptId,
+            sandboxId,
+          });
+    // Its producer refuses a Delete without a creator, so no such Delete journal can exist.
+    if (!request) continue;
     const ref: ExecutionStepRef = {
       execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${request.requestId}` },
       stepId: `effect:${request.requestId}`,
