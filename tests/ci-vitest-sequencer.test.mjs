@@ -5,7 +5,6 @@ import { test } from 'node:test';
 import CiVitestSequencer, {
   balanceFiles,
   nanoCorePartitionCount,
-  nanoCoreSerialFiles,
   nanoCoreSoloFiles,
 } from '../scripts/ci-vitest-sequencer.mjs';
 
@@ -71,20 +70,20 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
   assert.equal(shards.flat().length, files.length, 'stale timing entries are not executed');
 });
 
-// The indivisible floor file stays alone; weighted partitions and the serial file preserve the union.
+// The indivisible floor file stays alone. Every other discovered file, including the retired timing path, is weighted.
 test('the floor file is isolated once while weighted partitions preserve the exact discovery union', async () => {
   const root = resolve('apps/nanocore');
   const solo = nanoCoreSoloFiles.map((file) => ({ moduleId: resolve(root, file) }));
-  const serial = nanoCoreSerialFiles.map((file) => ({ moduleId: resolve(root, file) }));
   const ordinary = [
     'src/server.test.ts',
     ...Array.from({ length: 23 }, (_, i) => `src/new-isolation-${i}.test.ts`),
+    'src/storage/thread-timeline-activity-budget.test.ts',
     'src/other/thread-timeline-activity-budget.test.ts',
   ].map((file) => ({ moduleId: resolve(root, file) }));
-  const files = [ordinary[0], solo[0], serial[0], ...ordinary.slice(1)];
+  const files = [ordinary[0], solo[0], ...ordinary.slice(1)];
   const input = files.slice();
   const reference = new CiVitestSequencer({ config: { root } });
-  const balancedCount = nanoCorePartitionCount - nanoCoreSoloFiles.length - 1;
+  const balancedCount = nanoCorePartitionCount - nanoCoreSoloFiles.length;
   const expectedOrdinary = balanceFiles(ordinary, balancedCount, (file) =>
     reference.duration(file)
   );
@@ -98,11 +97,10 @@ test('the floor file is isolated once while weighted partitions preserve the exa
     assert.deepEqual(await sequencer.shard(files.slice().reverse()), selected);
   }
   assert.deepEqual(partitions[0], [solo[0]], 'the floor file is alone');
-  assert.deepEqual(partitions.at(-1), serial, 'the final partition is the serial file set');
   assert.deepEqual(
-    partitions.slice(nanoCoreSoloFiles.length, -1),
+    partitions.slice(nanoCoreSoloFiles.length),
     expectedOrdinary,
-    'ordinary weighted splits stay intact'
+    'weighted splits keep every other discovered file'
   );
   assert.deepEqual(files, input, 'discovery order is not mutated');
   const actual = partitions.flat();
@@ -112,13 +110,19 @@ test('the floor file is isolated once while weighted partitions preserve the exa
     actual.map((file) => file.moduleId).sort(),
     files.map((file) => file.moduleId).sort()
   );
-  for (const target of [...solo, ...serial])
+  for (const target of solo)
     assert.equal(actual.filter((file) => file.moduleId === target.moduleId).length, 1);
+  assert.ok(
+    partitions
+      .slice(1)
+      .every((partition) => partition.length !== 1 || partition[0] !== ordinary.at(-2)),
+    'the retired timing path is not reserved as its own partition'
+  );
 });
 
 test('fixed CI assignment refuses a missing or duplicate required file before selecting a partition', async () => {
   const root = resolve('apps/nanocore');
-  const required = [...nanoCoreSoloFiles, ...nanoCoreSerialFiles].map((file) => ({
+  const required = nanoCoreSoloFiles.map((file) => ({
     moduleId: resolve(root, file),
   }));
   const ordinary = { moduleId: resolve(root, 'src/unrelated.test.ts') };
@@ -139,7 +143,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
   const root = resolve('apps/nanocore');
   const files = Object.keys(timings.files).map((file) => ({ moduleId: resolve(root, file) }));
   const limitMs = 25 * 60 * 1000;
-  for (let index = nanoCoreSoloFiles.length + 1; index < nanoCorePartitionCount; index++) {
+  for (let index = nanoCoreSoloFiles.length + 1; index <= nanoCorePartitionCount; index++) {
     const sequencer = new CiVitestSequencer({
       config: { root, shard: { index, count: nanoCorePartitionCount } },
     });
@@ -158,7 +162,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
   assert.deepEqual(timings.sourceRuns, [48131592954, 48046078955, 48025354542]);
-  assert.equal(Object.keys(timings.files).length, 1020);
+  assert.equal(Object.keys(timings.files).length, 1018);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);

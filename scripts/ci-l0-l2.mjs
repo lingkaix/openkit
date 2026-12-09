@@ -62,7 +62,6 @@ export function shardPlan(root = process.cwd()) {
           kind: 'coverage',
           owners: [owner.name],
           partition: { index: index + 1, count },
-          ...(owner.name === '@openkit/nanocore' && index === count - 1 ? { workers: 1 } : {}),
         }));
       }),
     {
@@ -171,8 +170,6 @@ export function runShard(
   const nanoCore = shard.owners[0] === '@openkit/nanocore';
   if (!Number.isSafeInteger(workers) || workers < 1 || workers > 4 || (!nanoCore && workers !== 2))
     throw Error('Invalid NanoCore workers');
-  // A timing partition cannot inherit the concurrent shard width, including from an explicit probe.
-  workers = shard.workers ?? workers;
   const owners = testOwners(root).filter((o) => shard.owners.includes(o.name));
   if (shard.kind === 'coverage') {
     prepare(owners, { root });

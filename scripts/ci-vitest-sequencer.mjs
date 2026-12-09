@@ -5,9 +5,6 @@ import { relative, sep } from 'node:path';
 const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', import.meta.url)));
 export const nanoCorePartitionCount = 12;
 export const nanoCoreSoloFiles = Object.freeze(['src/runtime/turn-executor-factory.test.ts']);
-export const nanoCoreSerialFiles = Object.freeze([
-  'src/storage/thread-timeline-activity-budget.test.ts',
-]);
 
 /** Start expensive files first, with path ties independent of discovery order. */
 function longestFirst(files, duration) {
@@ -43,14 +40,9 @@ function requiredFile(files, root, path) {
 /** Keep the indivisible floor file alone, then balance every other discovered file once. */
 function nanoCorePartitions(files, root, count, duration) {
   const solo = nanoCoreSoloFiles.map((path) => requiredFile(files, root, path));
-  const serial = nanoCoreSerialFiles.map((path) => requiredFile(files, root, path));
-  const fixed = new Set([...nanoCoreSoloFiles, ...nanoCoreSerialFiles]);
+  const fixed = new Set(nanoCoreSoloFiles);
   const ordinary = files.filter((file) => !fixed.has(modulePath(root, file)));
-  return [
-    ...solo.map((file) => [file]),
-    ...balanceFiles(ordinary, count - solo.length - 1, duration),
-    serial,
-  ];
+  return [...solo.map((file) => [file]), ...balanceFiles(ordinary, count - solo.length, duration)];
 }
 
 /** Implements Vitest's sequencer interface for the single NanoCore project, not ordinary local runs. */
@@ -65,7 +57,7 @@ export default class CiVitestSequencer {
     return timings.files[modulePath(this.ctx.config.root, file)] ?? timings.fallbackMs;
   }
 
-  /** Keep the timing oracle alone while collection and execution share the complete discovery union. */
+  /** Keep the floor file alone while collection and execution share the complete discovery union. */
   async shard(files) {
     const { index, count } = this.ctx.config.shard;
     if (count === nanoCorePartitionCount)

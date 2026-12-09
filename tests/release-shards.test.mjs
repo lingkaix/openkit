@@ -466,8 +466,8 @@ test('coverage execution explicitly disables retries and propagates its first fa
   assert.equal(executions[0].env.VITEST_MAX_WORKERS, '1');
 });
 
-// Accepted isolation changes placement only: the final whole-file shard and coverage stay gating.
-test('isolated Timeline shard stays in both dynamic matrices and every aggregate obligation', () => {
+// The twelfth partition stays in the matrix. It is an ordinary weighted shard, not a reserved file.
+test('twelfth NanoCore shard stays in both dynamic matrices and every aggregate obligation', () => {
   for (const [flag, expectedCount] of [
     ['--matrix', 20],
     ['--coverage-matrix', 2],
@@ -479,10 +479,10 @@ test('isolated Timeline shard stays in both dynamic matrices and every aggregate
     const matrix = JSON.parse(result.stdout).include;
     assert.equal(matrix.length, expectedCount);
     if (flag === '--matrix') {
-      const isolated = matrix.filter((shard) => shard.id === 'nanocore-12');
-      assert.equal(isolated.length, 1);
-      assert.equal(isolated[0].workers, 1);
-      assert.deepEqual(isolated[0].partition, { index: 12, count: 12 });
+      const twelfth = matrix.filter((shard) => shard.id === 'nanocore-12');
+      assert.equal(twelfth.length, 1);
+      assert.equal(twelfth[0].workers, undefined);
+      assert.deepEqual(twelfth[0].partition, { index: 12, count: 12 });
     } else assert.equal(matrix.find((merge) => merge.id === 'nanocore').count, 12);
   }
   const ids = [
@@ -508,7 +508,7 @@ test('isolated Timeline shard stays in both dynamic matrices and every aggregate
   }
 });
 
-test('isolated Timeline shard forces one worker for default and explicit worker requests', () => {
+test('the twelfth NanoCore shard uses the same worker cap as the other partitions', () => {
   for (const workers of [undefined, 1, 2, 3, 4]) {
     const calls = [];
     const details = runShard('nanocore-12', {
@@ -521,13 +521,13 @@ test('isolated Timeline shard forces one worker for default and explicit worker 
     });
     assert.equal(calls.length, 1, 'one owner execution, not a repeated budget attempt');
     assert.equal(calls[0].owner, '@openkit/nanocore');
-    assert.equal(calls[0].options.workers, 1);
-    assert.equal(details.workers, 1);
+    assert.equal(calls[0].options.workers, workers ?? 2);
+    assert.equal(details.workers, workers ?? 2);
     assert.deepEqual(calls[0].options.partition, { index: 12, count: 12 });
   }
 });
 
-test('isolated shard composes the real coverage recipe with one-worker children and one no-retry execution', () => {
+test('twelfth shard composes the real coverage recipe with the requested workers and one no-retry execution', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-timeline-isolation-'));
   const previousWorkers = process.env.VITEST_MAX_WORKERS;
   try {
@@ -546,7 +546,7 @@ test('isolated shard composes the real coverage recipe with one-worker children 
       );
     }
     process.env.VITEST_MAX_WORKERS = '4';
-    const file = join(root, 'apps/nanocore/src/storage/thread-timeline-activity-budget.test.ts');
+    const file = join(root, 'apps/nanocore/src/storage/fixture-case.test.ts');
     const expected = [{ file, name: 'fixture budget case' }];
     for (const fail of [false, true]) {
       const collections = [],
@@ -586,17 +586,17 @@ test('isolated shard composes the real coverage recipe with one-worker children 
             }),
         });
       if (fail) assert.throws(invoke, /intentional coverage failure/);
-      else assert.equal(invoke().workers, 1);
+      else assert.equal(invoke().workers, 4);
       assert.equal(collections.length, 2, 'unit and coverage discovery are not executions');
       assert.equal(executions.length, 1, 'a failed execution is not retried');
       for (const { args, env } of collections) {
-        assert.equal(env.VITEST_MAX_WORKERS, '1');
-        assert(args.includes('--maxWorkers=1'));
+        assert.equal(env.VITEST_MAX_WORKERS, '4');
+        assert(args.includes('--maxWorkers=4'));
         assert(args.includes('--shard=12/12'));
       }
       const { command, env } = executions[0];
-      assert.equal(env.VITEST_MAX_WORKERS, '1');
-      assert(command.includes('--maxWorkers=1'));
+      assert.equal(env.VITEST_MAX_WORKERS, '4');
+      assert(command.includes('--maxWorkers=4'));
       assert(command.includes('--shard=12/12'));
       assert(command.includes('--fsModuleCache=false'));
       assert(command.includes('--cache=false'));
