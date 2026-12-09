@@ -272,9 +272,12 @@ export function collectTruthModel(repoRoot) {
           });
       }
     } catch (error) {
+      const diagnostic = boundaryDiagnostic(repoRoot, error);
       diagnostics.push({
-        class: 'schema',
-        message: error instanceof Error ? error.message : String(error),
+        class:
+          error?.diagnosticClass ?? (typeof error?.path === 'string' ? diagnostic.class : 'schema'),
+        path: diagnostic.path || file,
+        message: diagnostic.message,
       });
     }
   }
@@ -401,9 +404,11 @@ const EMPTY_MODEL = {
 };
 
 /** S1: one structured diagnostic (class, repository path, message) for any error that escaped. */
-function boundaryDiagnostic(repoRoot, error) {
+export function boundaryDiagnostic(repoRoot, error) {
   const absolute = typeof error?.path === 'string' ? error.path : null;
-  const path = error?.truthPath ?? (absolute ? relative(repoRoot, absolute) : '');
+  const path =
+    error?.truthPath ??
+    (absolute ? relative(resolve(repoRoot), resolve(absolute)).split('\\').join('/') : '');
   const message = (error instanceof Error ? error.message : String(error)).replaceAll(
     `${resolve(repoRoot)}/`,
     ''
@@ -455,8 +460,9 @@ const AUTHORITY_HOMES = [
 // DM-8: the legacy archive tag and the directories it preserves.
 const LEGACY_TAG = 'legacy-docs-20261205';
 const LEGACY_DIRS = ['docs/specs', 'docs/changes', 'docs/decisions'];
-// A rule-ID-shaped token; standard identifiers such as UTF-8 or SHA-256 are not rule IDs.
-const INLINE_RULE_ID = `(?<![\\w-])(?!(?:UTF|SHA|CRC|GPT|MPL)-)${RULE_ID.source.slice(1, -1)}(?![\\w-])`;
+// Standard non-rule acronyms excluded unless actually defined in the rule collection.
+const NON_RULE_PREFIX = /^(?:UTF|SHA|CRC|GPT|MPL)-/u;
+const RULE_ID_TOKEN = new RegExp(`(?<![\\w-])${RULE_ID.source.slice(1, -1)}(?![\\w-])`, 'gu');
 const CLAIM_KINDS = [
   ['must', /\b(?:must|shall)\b/iu],
   ['owns', /\b(?:owns|owned by|owner (?:of|for)|ownership of)\b/iu],
@@ -464,13 +470,14 @@ const CLAIM_KINDS = [
     'source-of-truth',
     /\b(?:source[- ]of[- ]truth|authoritative|(?:sole|single|only|design|final) authority|authority (?:is|for|over))\b/iu,
   ],
-  ['rule-id', new RegExp(INLINE_RULE_ID, 'u')],
 ];
 // S2: a citation is a backticked span or a Markdown link; (a) a sentence-final parenthetical that
 // holds only citations, (b) a Markdown link whose text is a rule ID.
 const CITE = '(?:`[^`\\s]+`|\\[[^\\]]*\\]\\([^)\\s]+\\))';
 const OWNER_PARENTHETICAL = new RegExp(`\\((${CITE}(?:[,;] ?${CITE})*)\\)[.!?]?$`, 'u');
-const RULE_LINK = new RegExp(`\\[(${INLINE_RULE_ID})\\]\\([^)\\s]+\\)`, 'gu');
+const ASCII_PUNCT = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/u;
+const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e)$/iu;
+const SENTENCE_START = /[A-Za-z0-9`*_[(]/u;
 
 function isAuthorityHome(path) {
   return !GENERATED_FILES.has(path) && AUTHORITY_HOMES.some((home) => home.test(path));
@@ -485,6 +492,173 @@ function legacyArchive(root) {
   } catch {
     return new Set();
   }
+}
+
+function isEscaped(text, index) {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+function skipCodeSpan(text, start) {
+  let run = 1;
+  while (text[start + run] === '`') run += 1;
+  for (let j = start + run; j < text.length; ) {
+    if (text[j] !== '`') {
+      j += 1;
+      continue;
+    }
+    let endRun = 1;
+    while (text[j + endRun] === '`') endRun += 1;
+    if (endRun === run) return j + endRun;
+    j += endRun;
+  }
+  return start + run;
+}
+
+function readLinkAt(text, start, allowNestedBrackets = false) {
+  let closeBracket = -1;
+  let bracketDepth = 0;
+  for (let i = start + 1; i < text.length; ) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && ASCII_PUNCT.test(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      i = skipCodeSpan(text, i);
+      continue;
+    }
+    if (ch === '[') {
+      if (!allowNestedBrackets) return null;
+      bracketDepth += 1;
+    } else if (ch === ']') {
+      if (bracketDepth === 0) {
+        closeBracket = i;
+        break;
+      }
+      bracketDepth -= 1;
+    }
+    i += 1;
+  }
+  if (closeBracket === -1 || text[closeBracket + 1] !== '(') return null;
+  let i = closeBracket + 2;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  let target = '';
+  if (text[i] === '<') {
+    i += 1;
+    const targetStart = i;
+    while (i < text.length && text[i] !== '>' && text[i] !== '<' && text[i] !== '\n') {
+      if (text[i] === '\\' && i + 1 < text.length && ASCII_PUNCT.test(text[i + 1])) i += 2;
+      else i += 1;
+    }
+    if (text[i] !== '>') return null;
+    target = text.slice(targetStart, i);
+    i += 1;
+  } else {
+    const targetStart = i;
+    let depth = 0;
+    while (i < text.length && !/\s/u.test(text[i])) {
+      if (text[i] === '\\' && i + 1 < text.length && ASCII_PUNCT.test(text[i + 1])) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === '(') depth += 1;
+      else if (text[i] === ')') {
+        if (depth === 0) break;
+        depth -= 1;
+      }
+      i += 1;
+    }
+    target = text.slice(targetStart, i);
+  }
+  const afterTarget = i;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  if (i > afterTarget && (text[i] === '"' || text[i] === "'")) {
+    const quote = text[i];
+    i += 1;
+    while (i < text.length && text[i] !== quote) {
+      if (text[i] === '\\' && i + 1 < text.length && ASCII_PUNCT.test(text[i + 1])) i += 2;
+      else i += 1;
+    }
+    if (text[i] !== quote) return null;
+    i += 1;
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  }
+  if (text[i] !== ')') return null;
+  return {
+    text: text.slice(start + 1, closeBracket),
+    target,
+    start,
+    end: i + 1,
+  };
+}
+
+function skipMarkdownInline(text, i) {
+  const ch = text[i];
+  if (ch === '\\' && i + 1 < text.length && ASCII_PUNCT.test(text[i + 1])) return i + 2;
+  if (ch === '`') return skipCodeSpan(text, i);
+  if (ch === '!' && text[i + 1] === '[') {
+    const image = readLinkAt(text, i + 1, true);
+    return image ? image.end : i + 2;
+  }
+  return -1;
+}
+
+/** Extracts actual inline Markdown links, skipping code spans, images, and backslash escapes. */
+function markdownLinks(text) {
+  const links = [];
+  for (let i = 0; i < text.length; ) {
+    const skipped = skipMarkdownInline(text, i);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    const link = text[i] === '[' ? readLinkAt(text, i) : null;
+    if (link) {
+      links.push(link);
+      i = link.end;
+      continue;
+    }
+    i += 1;
+  }
+  return links;
+}
+
+/** Splits one prose block into sentences across uppercase and lowercase starts without breaking code spans or links. */
+function splitSentences(text) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < text.length; ) {
+    const skipped = skipMarkdownInline(text, i);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    const link = text[i] === '[' ? readLinkAt(text, i) : null;
+    if (link) {
+      i = link.end;
+      continue;
+    }
+    if (text[i] === '.' || text[i] === '!' || text[i] === '?') {
+      let next = i + 1;
+      while (next < text.length && /\s/u.test(text[next])) next += 1;
+      if (
+        next > i + 1 &&
+        next < text.length &&
+        SENTENCE_START.test(text[next]) &&
+        !(text[i] === '.' && ABBREVIATION.test(text.slice(start, i)))
+      ) {
+        out.push(text.slice(start, i + 1));
+        start = next;
+        i = next;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (start < text.length) out.push(text.slice(start));
+  return out;
 }
 
 /** Splits Markdown into sentences: wrapped lines join, while table rows, headings and fences stand alone. */
@@ -508,30 +682,54 @@ function sentences(text) {
     if (standalone) current = null;
   }
   return units.flatMap(({ line, text }) =>
-    text.split(/(?<=[.!?])\s+(?=[A-Z0-9`*_[(])/u).map((sentence) => ({ line, sentence }))
+    splitSentences(text).map((sentence) => ({ line, sentence }))
   );
 }
 
-function citedTargets(path, sentence) {
+function normalizeTarget(target) {
+  const legacy = target.startsWith('legacy:') ? 'legacy:' : '';
+  const bare = target
+    .slice(legacy.length)
+    .replace(/\.$/u, '')
+    .replace(/[#?].*$/u, '')
+    .replace(/:\d+(?:-\d+)?$/u, '');
+  return legacy + (bare === '' ? '' : posix.normalize(bare));
+}
+
+function resolveLinkTarget(path, target) {
+  if (!target) return null;
+  if (target.startsWith('legacy:')) return normalizeTarget(target);
+  if (/^[a-z][a-z0-9+.-]+:|^#/iu.test(target)) return null;
   const dir = posix.dirname(path);
-  const raw = [];
-  for (const [, target] of sentence.matchAll(/\]\(([^)\s]+)[^)]*\)/gu))
-    if (!/^[a-z][a-z0-9+.-]+:|^#/iu.test(target))
-      raw.push(target.startsWith('/') ? target.slice(1) : posix.join(dir, target));
-  for (const [, target] of sentence.matchAll(/`([^`\s]+)`/gu))
-    if (!target.startsWith('legacy:') && /\/|\.(?:md|json)(?:[#:]|$)/u.test(target))
-      raw.push(target.startsWith('.') ? posix.join(dir, target) : target);
+  return normalizeTarget(target.startsWith('/') ? target.slice(1) : posix.join(dir, target));
+}
+
+function resolveCodeTarget(path, code) {
+  if (code.startsWith('legacy:')) return normalizeTarget(code);
+  if (!/\/|\.(?:md|json)(?:[#:]|$)/u.test(code)) return null;
+  return normalizeTarget(code.startsWith('.') ? posix.join(posix.dirname(path), code) : code);
+}
+
+function citedTargets(path, sentence) {
+  const out = new Set();
+  for (const link of markdownLinks(sentence)) {
+    const resolved = resolveLinkTarget(path, link.target);
+    if (resolved) out.add(resolved);
+  }
+  for (const [, code] of sentence.matchAll(/`([^`\s]+)`/gu)) {
+    const resolved = resolveCodeTarget(path, code);
+    if (resolved) out.add(resolved);
+  }
   for (const [, target] of sentence.matchAll(/legacy:([^\s`)\]>,;]*)/gu))
-    raw.push(`legacy:${target}`);
-  return raw.map((target) => {
-    const legacy = target.startsWith('legacy:') ? 'legacy:' : '';
-    const bare = target
-      .slice(legacy.length)
-      .replace(/\.$/u, '')
-      .replace(/[#?].*$/u, '')
-      .replace(/:\d+(?:-\d+)?$/u, '');
-    return legacy + (bare === '' ? '' : posix.normalize(bare));
-  });
+    out.add(normalizeTarget(`legacy:${target}`));
+  return [...out];
+}
+
+function hasRuleIdClaim(sentence, homes) {
+  for (const [token] of sentence.matchAll(RULE_ID_TOKEN)) {
+    if (homes.has(token) || !NON_RULE_PREFIX.test(token)) return true;
+  }
+  return false;
 }
 
 /**
@@ -552,18 +750,28 @@ export function findUnregisteredAuthorityClaims(repoRoot) {
     homeRows.add(`${file}:${line}`);
   }
   const owns = (path, cite) => {
-    const targets = citedTargets(path, cite);
-    if (targets.length !== 1) return false;
-    const [target] = targets;
+    let target = null;
+    if (cite.startsWith('`') && cite.endsWith('`')) {
+      target = resolveCodeTarget(path, cite.slice(1, -1));
+    } else {
+      const [link] = markdownLinks(cite);
+      if (link && link.start === 0 && link.end === cite.length)
+        target = resolveLinkTarget(path, link.target);
+    }
+    if (!target) return false;
     return target.startsWith('legacy:')
       ? archive.has(target.slice('legacy:'.length))
       : isAuthorityHome(target) && admit(repoRoot, target) === 'file';
   };
   const registered = (path, line, sentence) => {
     if (homeRows.has(`${path}:${line}`)) return true;
-    for (const match of sentence.matchAll(RULE_LINK))
-      if (homes.get(match[1]) === citedTargets(path, match[0])[0]) return true;
-    const citations = OWNER_PARENTHETICAL.exec(sentence.trim())?.[1];
+    for (const link of markdownLinks(sentence)) {
+      const home = homes.get(link.text);
+      if (home !== undefined && resolveLinkTarget(path, link.target) === home) return true;
+    }
+    const trimmed = sentence.trim();
+    const paren = OWNER_PARENTHETICAL.exec(trimmed);
+    const citations = paren && !isEscaped(trimmed, paren.index) ? paren[1] : undefined;
     return (
       citations !== undefined &&
       [...citations.matchAll(new RegExp(CITE, 'gu'))].every(([cite]) => owns(path, cite))
@@ -579,7 +787,9 @@ export function findUnregisteredAuthorityClaims(repoRoot) {
     const text = readRepoFile(repoRoot, path);
     if (text === null) continue;
     for (const { line, sentence } of sentences(text)) {
-      const kind = CLAIM_KINDS.find(([, pattern]) => pattern.test(sentence))?.[0];
+      const kind =
+        CLAIM_KINDS.find(([, pattern]) => pattern.test(sentence))?.[0] ??
+        (hasRuleIdClaim(sentence, homes) ? 'rule-id' : undefined);
       if (!kind || registered(path, line, sentence)) continue;
       findings.push({ path, line, kind, claim: sentence, cited: citedTargets(path, sentence) });
     }

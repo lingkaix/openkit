@@ -43,9 +43,9 @@ const UNRESOLVED_GAP = /^unresolved:docs\/core\/(?:[^/]+\/)*[^/]+\.md$/u;
 /** Parses one Story through the repository's single YAML metadata reader. */
 export function parseStoryDocument(text, sourceName = 'story') {
   const parsed = parseFrontmatter(text);
-  if (parsed.kind === 'absent') throw new Error(`${sourceName} is missing front matter.`);
+  if (parsed.kind === 'absent') throw truthError('schema', sourceName, 'is missing front matter.');
   if (parsed.kind === 'invalid') {
-    throw new Error(`${sourceName} ${parsed.errors.join(' ')}`);
+    throw truthError('parse', sourceName, parsed.errors.join(' '));
   }
   return { metadata: parsed.fields, body: text.slice(parsed.bodyOffset) };
 }
