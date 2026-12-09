@@ -451,12 +451,17 @@ interface NanoHostPhysicalReadiness {
   readonly runtimeTarget: NanoHostReadinessRuntimeTarget;
 }
 
-/** Stops first command carriage, not an already issued result or a read-only Stop observation. */
+/**
+ * Stops first command carriage, not an already issued result or a read-only Stop observation.
+ * A sealed incarnation still admits its own closeout: a command whose live cleanup right
+ * admits it, or the open effect step of its original idle cleanup journal.
+ */
 function assertOriginalEffectIngress(
   readiness: NanoHostPhysicalReadiness,
   operation: NanoHostEffectOperation,
   requestId: string,
-  command: Readonly<Record<string, unknown>>
+  command: Readonly<Record<string, unknown>>,
+  cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'assertCurrent'>
 ): void {
   const incarnationId = command.incarnationId;
   if (
@@ -468,12 +473,24 @@ function assertOriginalEffectIngress(
   if (!owner) return;
   const read = owner.readIngressSealed(incarnationId);
   if (read.state !== 'ready') throw new NanoHostEffectNotEnqueuedError(operation, requestId);
-  if (read.value)
-    throw new NanoHostEffectNotEnqueuedError(
-      operation,
-      requestId,
-      'Original NanoHost incarnation no longer admits commands.'
-    );
+  if (!read.value) return;
+  // The carriage admits only its exact first command or the Delete that follows it, once.
+  if (cleanupCarriage) {
+    cleanupCarriage.assertCurrent();
+    return;
+  }
+  if (
+    readiness.runtimeTarget.coreDb.sqlite
+      .prepare('SELECT state FROM control_execution_steps WHERE execution_id = ? AND step_id = ?')
+      .pluck()
+      .get(`idle-cleanup:${requestId}`, `effect:${requestId}`) === 'intent'
+  )
+    return;
+  throw new NanoHostEffectNotEnqueuedError(
+    operation,
+    requestId,
+    'Original NanoHost incarnation no longer admits commands.'
+  );
 }
 
 type NanoHostCleanupTarget = Pick<
@@ -646,6 +663,8 @@ interface PendingNanoHostEffect {
   readonly retirementInspection?: RetirementInspectionIntent;
   consumption?: NanoHostResultConsumption;
   readonly cleanupTarget?: NanoHostCleanupTarget;
+  /** The cleanup right that admitted this command; a sealed incarnation rechecks it at delivery. */
+  readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'assertCurrent'>;
   readonly stopObservation?: NanoHostSessionEffectRequest['stopObservation'];
   /** Original allowance, retained to distinguish an ended producer from a live one. */
   readonly signal?: AbortSignal | undefined;
@@ -1265,7 +1284,13 @@ export function createNanoHostSessionDispatch(
                 ),
               };
           } else {
-            assertOriginalEffectIngress(readiness, operation, requestId, command);
+            assertOriginalEffectIngress(
+              readiness,
+              operation,
+              requestId,
+              command,
+              request.cleanupCarriage
+            );
           }
           let imageExecution: PendingNanoHostEffect['imageExecution'];
           if (operation === 'image.acquire' && request.imageSettlement) {
@@ -1426,7 +1451,12 @@ export function createNanoHostSessionDispatch(
             pendingEffects.set(key, {
               operation,
               telemetryContext: captureTelemetryContext(),
-              ...(request.cleanupCarriage ? { cleanupTarget: request.cleanupCarriage.target } : {}),
+              ...(request.cleanupCarriage
+                ? {
+                    cleanupTarget: request.cleanupCarriage.target,
+                    cleanupCarriage: request.cleanupCarriage,
+                  }
+                : {}),
               stopObservation: request.stopObservation,
               ...(retirementInspection ? { retirementInspection } : {}),
               ...(collectionAbort ? { collectionAbort } : {}),
@@ -1897,7 +1927,14 @@ export function createNanoHostSessionDispatch(
             throw new Error('NanoHost recovery cleanup generation changed before delivery.');
           if (pending.stopObservation)
             requireStopObservation(pollingReadiness, pending.stopObservation);
-          else assertOriginalEffectIngress(pollingReadiness, operation, requestId, originalCommand);
+          else
+            assertOriginalEffectIngress(
+              pollingReadiness,
+              operation,
+              requestId,
+              originalCommand,
+              pending.cleanupCarriage
+            );
           assertOwner?.();
         } catch (cause) {
           await removePendingEffectGroup(pendingEffects, operation, pending);
