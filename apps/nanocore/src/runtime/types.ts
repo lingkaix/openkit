@@ -133,9 +133,17 @@ export interface TaskSteerAvailability {
 /** Exact existing run; unlike a command this carries no new input or execution authority. */
 export type TaskSteerRunTarget = Pick<TaskSteerTarget, 'workspaceId' | 'threadId' | 'turnId'>;
 
-/**
- * Abstraction used by the HTTP layer to execute and interrupt turns.
- */
+/** Retained exposure selected by the grant owner before the runtime contains it. */
+export interface RuntimeCredentialWithdrawal {
+  readonly grantIds: readonly string[];
+  readonly unacknowledged: readonly {
+    readonly agentSessionId: string;
+    readonly planId: string | null;
+    readonly grantId: string;
+  }[];
+}
+
+/** HTTP layer interface for executing and interrupting Turns. */
 export interface TurnExecutor {
   /** Reads actual support/pin and live ownership without preparing an operation or reserving a slot. */
   readSteerAvailability?(store: FsStore, target: TaskSteerRunTarget): TaskSteerAvailability;
@@ -216,7 +224,7 @@ export interface TurnExecutor {
   commitPreparedAgentSessionForTurn?(
     store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
-  ): Promise<SchedulerWorkerStorageChoice | undefined>;
+  ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined>;
 
   /**
    * Starts executing one turn.
@@ -234,7 +242,12 @@ export interface TurnExecutor {
   interruptTurn(store: FsStore, turnId: string, context?: TurnCommandRuntimeContext): Promise<void>;
 
   /** Stops and closes credential-exposed resident bindings through their current runtime owners. */
-  revokeCredentialBindings?(store: FsStore, agentSessionIds: readonly string[]): Promise<void>;
+  revokeCredentialBindings?(
+    store: FsStore,
+    agentSessionIds: readonly string[],
+    scope?: 'grant',
+    withdrawal?: RuntimeCredentialWithdrawal
+  ): Promise<void>;
 
   /**
    * Sends one approval decision back to the active agent runtime.
@@ -338,6 +351,13 @@ export interface CommitPreparedAgentSessionForTurnInput {
   readonly prepared: PreparedAgentSessionForTurn;
   /** Original static inputs whose compatibility key must remain unchanged. */
   readonly preparation: PrepareAgentSessionForTurnInput;
+}
+
+/** Carries the original Login proposal after its own predecessor departure ACK. */
+export interface CommittedHarnessLoginPreparation {
+  readonly kind: 'login-departure';
+  readonly harnessLoginSelection: PreparedHarnessLoginSelection;
+  readonly workerStorageChoice: SchedulerWorkerStorageChoice | undefined;
 }
 
 /**

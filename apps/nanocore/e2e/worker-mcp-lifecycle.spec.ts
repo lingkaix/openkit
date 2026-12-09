@@ -346,6 +346,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
         beforeToolOutput: provider.beforeToolOutput,
         wait: (sequence) => waitForHeldWorkerAcknowledgement(fixtureRoot, sequence),
       },
+      reusableHandle: true,
       setMcpServerPid,
     });
     assert.ok(firstTurn.artifactId, 'The first Turn must submit a Work Artifact.');
@@ -358,7 +359,12 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callFile,
       expectedMcpCalls: 2,
-      retiringSandboxId: firstTurn.sandboxId,
+      retiringSandbox: {
+        sandboxId: firstTurn.sandboxId,
+        sandboxBindingRef: firstTurn.sandboxBindingRef,
+        integrationBindingRef: firstTurn.integrationBindingRef,
+      },
+      reusableHandle: true,
       setMcpServerPid,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
@@ -583,7 +589,12 @@ async function runPublicWorkerMcpTurn(input: {
     wait(sequence: number): Promise<void>;
   };
   priorArtifact?: { artifactId: string; turnId: string };
-  retiringSandboxId?: string;
+  retiringSandbox?: {
+    sandboxId: string;
+    sandboxBindingRef: string;
+    integrationBindingRef: string;
+  };
+  reusableHandle?: boolean;
   startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
   setMcpServerPid: (pid: number) => void;
 }) {
@@ -617,27 +628,80 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.retiringSandboxId) {
-    for (const [operation, state] of [
-      ['bridge.close', 'closed'],
-      ['sandbox.delete', 'deleted'],
-    ]) {
-      const { command } = await waitForEffect(h2, operation, () => taskFailure);
-      assert.equal(command.sandboxId, input.retiringSandboxId);
-      await settleJsonEffect(h2, operation, {
-        requestId: command.requestId,
-        sandboxId: command.sandboxId,
-        state,
-        ...(operation === 'sandbox.delete'
-          ? {
-              proofKind: 'exact',
-              incarnationId: command.incarnationId,
-              originPhysicalEpoch: input.physicalEpoch,
-              observingPhysicalEpoch: input.physicalEpoch,
-            }
-          : {}),
-      });
+  if (input.retiringSandbox) {
+    const retiring = input.retiringSandbox;
+    let sessionClosed = false;
+    let bridgeClosed = false;
+    let sandboxDeleted = false;
+    const retireDeadline = Date.now() + 30_000;
+    while (!sandboxDeleted && Date.now() < retireDeadline) {
+      throwIfFailed(taskFailure);
+      const collection = await pollEffect(h2, 'workspace.collect');
+      if (collection.status === 200) {
+        await settleEmptyWorkspaceCollection(h2, collection);
+        continue;
+      }
+      assert.equal(
+        collection.status,
+        204,
+        responseFailure('retire workspace.collect poll', collection)
+      );
+      if (!sessionClosed) {
+        const nextHarness = await pollHarness(
+          h2,
+          retiring.integrationBindingRef,
+          retiring.sandboxBindingRef
+        );
+        if (nextHarness.status === 200) {
+          const command = parseJson(nextHarness, 'retire session.close command');
+          assert.equal(command.operation, 'session.close');
+          await settleHarness(h2, retiring.integrationBindingRef, command, {
+            privateState: 'absent',
+            state: 'closed',
+          });
+          sessionClosed = true;
+          continue;
+        }
+        assert.equal(nextHarness.status, 204, responseFailure('retire Harness poll', nextHarness));
+      }
+      if (!bridgeClosed) {
+        const closing = await pollEffect(h2, 'bridge.close');
+        if (closing.status === 200) {
+          const command = parseJson(closing, 'retire bridge.close command');
+          assert.equal(command.sandboxId, retiring.sandboxId);
+          await settleJsonEffect(h2, 'bridge.close', {
+            requestId: command.requestId,
+            sandboxId: command.sandboxId,
+            state: 'closed',
+          });
+          bridgeClosed = true;
+          continue;
+        }
+        assert.equal(closing.status, 204, responseFailure('retire bridge.close poll', closing));
+      } else {
+        const deleting = await pollEffect(h2, 'sandbox.delete');
+        if (deleting.status === 200) {
+          const command = parseJson(deleting, 'retire sandbox.delete command');
+          assert.equal(command.sandboxId, retiring.sandboxId);
+          await settleJsonEffect(h2, 'sandbox.delete', {
+            requestId: command.requestId,
+            sandboxId: command.sandboxId,
+            state: 'deleted',
+            proofKind: 'exact',
+            incarnationId: command.incarnationId,
+            originPhysicalEpoch: input.physicalEpoch,
+            observingPhysicalEpoch: input.physicalEpoch,
+          });
+          sandboxDeleted = true;
+          continue;
+        }
+        assert.equal(deleting.status, 204, responseFailure('retire sandbox.delete poll', deleting));
+      }
+      await sleep(10);
     }
+    assert.ok(sessionClosed, 'Retiring Sandbox session.close was not dispatched.');
+    assert.ok(bridgeClosed, 'Retiring Sandbox bridge.close was not dispatched.');
+    assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
   }
   if (input.startupPredecessor) {
     const { command, response } = await waitForEffect(h2, 'sandbox.delete', () => taskFailure);
@@ -646,6 +710,10 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(command.sandboxId, original.sandboxId);
     assert.equal(command.incarnationId, original.incarnationId);
     assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
+    assert.ok(
+      command.originalStorage && typeof command.originalStorage === 'object',
+      'Epoch-fenced delete must carry its originalStorage selector.'
+    );
     await settleJsonEffect(h2, 'sandbox.delete', {
       requestId: command.requestId,
       sandboxId: original.sandboxId,
@@ -654,6 +722,10 @@ async function runPublicWorkerMcpTurn(input: {
       proofKind: 'epoch-fenced',
       originPhysicalEpoch: original.physicalEpoch,
       observingPhysicalEpoch: input.physicalEpoch,
+      writerObservation: {
+        ...(command.originalStorage as Record<string, unknown>),
+        state: 'detached',
+      },
     });
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
@@ -705,6 +777,7 @@ async function runPublicWorkerMcpTurn(input: {
   let environmentPackage: AgentEnvironmentPackage | null = null;
   const contextFiles = new Map<string, Buffer>();
   let importCount = 0;
+  let resumeDigest: string | null = null;
   let started: EffectCommand | null = null;
   const startupDeadline = Date.now() + 30_000;
   while (!started && Date.now() < startupDeadline) {
@@ -767,10 +840,16 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
+        resumeDigest =
+          opened.body.resume &&
+          typeof opened.body.resume === 'object' &&
+          typeof (opened.body.resume as { digest?: unknown }).digest === 'string'
+            ? (opened.body.resume as { digest: string }).digest
+            : null;
         await settleHarness(h2, integrationBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
-          nativeHandleDigest: null,
-          nativeHandleState: 'pending',
+          nativeHandleDigest: resumeDigest,
+          nativeHandleState: resumeDigest ? 'ready' : 'pending',
           state: 'open',
         });
       } else {
@@ -903,8 +982,8 @@ async function runPublicWorkerMcpTurn(input: {
       : undefined;
   void artifact?.catch(() => undefined);
   const result = settleHarness(h2, integrationBindingRef, started, {
-    nativeHandleDigest: null,
-    nativeHandleState: 'pending',
+    nativeHandleDigest: resumeDigest,
+    nativeHandleState: resumeDigest ? 'ready' : 'pending',
     state: 'started',
   });
   const [metadata, harnessResult] = await Promise.allSettled([metadataAppend, result]);
@@ -1012,18 +1091,29 @@ async function runPublicWorkerMcpTurn(input: {
     () => taskFailure
   );
   harnessOperations.push(inspected.operation);
+  const reusableHandle = input.reusableHandle === true;
   await settleHarness(h2, integrationBindingRef, inspected, {
     childState: 'absent',
     cleanupState: 'clean',
-    nativeHandleDigest: null,
-    nativeHandleState: 'pending',
-    state: 'open',
+    nativeHandleDigest: reusableHandle ? 'a'.repeat(64) : resumeDigest,
+    nativeHandleState: reusableHandle || resumeDigest ? 'ready' : 'pending',
+    state: !reusableHandle && resumeDigest ? 'failed' : 'open',
   });
 
+  const taskResponse = await taskPromise;
+  assert.equal(taskResponse.status, 202, `Task start returned ${taskResponse.status}.`);
+  const admitted = StartTaskModeResponseSchema.parse(await taskResponse.json());
+  assert.equal(admitted.turn?.id, environmentPackage.scope.turnId);
+  let task = admitted;
+
   const exports: Array<{ presence: string; relativePath: string }> = [];
-  let closed = false;
+  let bridgeClosed = false;
+  let sandboxDeleted = false;
   const closeDeadline = Date.now() + 30_000;
-  while (!closed && Date.now() < closeDeadline) {
+  while (
+    (reusableHandle ? task.state !== 'completed' : !sandboxDeleted || task.state !== 'completed') &&
+    Date.now() < closeDeadline
+  ) {
     throwIfFailed(taskFailure);
     const exported = await pollEffect(h2, 'file.export');
     if (exported.status === 200) {
@@ -1052,60 +1142,76 @@ async function runPublicWorkerMcpTurn(input: {
       continue;
     }
     assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
+    // Under rc2 N=1, non-reusable terminal inspection takes whole Stop instead of local session.close.
     const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
-    if (nextHarness.status === 200) {
-      const command = parseJson(nextHarness, 'session.close command');
-      assert.equal(command.operation, 'session.close');
-      harnessOperations.push(command.operation);
-      await settleHarness(h2, integrationBindingRef, command, {
-        childState: 'absent',
-        privateState: 'absent',
-        state: 'closed',
+    assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
+    if (!reusableHandle && !bridgeClosed) {
+      const closing = await pollEffect(h2, 'bridge.close');
+      if (closing.status === 200) {
+        const command = parseJson(closing, 'closeout bridge.close command');
+        assert.equal(command.sandboxId, sandboxId);
+        await settleJsonEffect(h2, 'bridge.close', {
+          requestId: command.requestId,
+          sandboxId: command.sandboxId,
+          state: 'closed',
+        });
+        bridgeClosed = true;
+        continue;
+      }
+      assert.equal(closing.status, 204, responseFailure('closeout bridge.close poll', closing));
+    }
+    if (!reusableHandle && bridgeClosed && !sandboxDeleted) {
+      const deleting = await pollEffect(h2, 'sandbox.delete');
+      if (deleting.status === 200) {
+        const command = parseJson(deleting, 'closeout sandbox.delete command');
+        assert.equal(command.sandboxId, sandboxId);
+        assert.equal(command.incarnationId, incarnationId);
+        await settleJsonEffect(h2, 'sandbox.delete', {
+          requestId: command.requestId,
+          sandboxId: command.sandboxId,
+          incarnationId: command.incarnationId,
+          state: 'deleted',
+          proofKind: 'exact',
+          originPhysicalEpoch: input.physicalEpoch,
+          observingPhysicalEpoch: input.physicalEpoch,
+        });
+        sandboxDeleted = true;
+        continue;
+      }
+      assert.equal(deleting.status, 204, responseFailure('closeout sandbox.delete poll', deleting));
+    }
+    if (task.state !== 'completed') {
+      assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
+      const replay = await fetchWhenCaptureAllows(`${app.baseUrl}/api/app/operations/task.start`, {
+        body: JSON.stringify(taskInput),
+        headers: {
+          authorization: `Bearer ${app.administratorToken}`,
+          'content-type': 'application/json',
+          'x-openkit-request-id': requestId,
+        },
+        method: 'POST',
       });
-      closed = true;
-    } else {
-      assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
+      assert.equal(replay.status, 202, `Task replay returned ${replay.status}.`);
+      const replayBody = StartTaskModeResponseSchema.parse(await replay.json());
+      assert.equal(replayBody.turn?.id, admitted.turn.id);
+      task = replayBody;
+    }
+    if (
+      reusableHandle ? task.state !== 'completed' : !sandboxDeleted || task.state !== 'completed'
+    ) {
       await sleep(10);
     }
   }
-  assert.ok(closed, 'NanoHost Harness session.close was not dispatched.');
-  assert.deepEqual(harnessOperations, [
-    'session.open',
-    'turn.start',
-    'session.inspect',
-    'session.close',
-  ]);
+  if (!reusableHandle) {
+    assert.ok(bridgeClosed, 'NanoHost N=1 whole Stop bridge.close was not dispatched.');
+    assert.ok(sandboxDeleted, 'NanoHost N=1 whole Stop sandbox.delete was not dispatched.');
+  }
+  assert.deepEqual(harnessOperations, ['session.open', 'turn.start', 'session.inspect']);
   const captureRelativeRoot = `${environmentPackage.scope.threadId}/codex/capture/${environmentPackage.scope.turnId}/`;
   assert.deepEqual(exports, [
     { presence: 'required', relativePath: `${captureRelativeRoot}events.jsonl` },
     { presence: 'required', relativePath: `${captureRelativeRoot}items.jsonl` },
   ]);
-
-  const taskResponse = await taskPromise;
-  assert.equal(taskResponse.status, 202, `Task start returned ${taskResponse.status}.`);
-  const admitted = StartTaskModeResponseSchema.parse(await taskResponse.json());
-  assert.equal(admitted.turn?.id, environmentPackage.scope.turnId);
-  // Task start returns at durable admission; exact replay observes the same owner's closeout.
-  let task = admitted;
-  const taskDeadline = Date.now() + 30_000;
-  while (task.state !== 'completed' && Date.now() < taskDeadline) {
-    throwIfFailed(taskFailure);
-    assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
-    const replay = await fetchWhenCaptureAllows(`${app.baseUrl}/api/app/operations/task.start`, {
-      body: JSON.stringify(taskInput),
-      headers: {
-        authorization: `Bearer ${app.administratorToken}`,
-        'content-type': 'application/json',
-        'x-openkit-request-id': requestId,
-      },
-      method: 'POST',
-    });
-    assert.equal(replay.status, 202, `Task replay returned ${replay.status}.`);
-    const replayBody = StartTaskModeResponseSchema.parse(await replay.json());
-    assert.equal(replayBody.turn?.id, admitted.turn.id);
-    task = replayBody;
-    if (task.state !== 'completed') await sleep(10);
-  }
   assert.equal(task.state, 'completed');
   assert.equal(task.turn?.status, 'completed');
   assert.equal(Object.hasOwn(task.turn, 'humanGate'), false);
@@ -1141,11 +1247,17 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(artifact.origin.turnId, task.turn.id);
   }
   await assertPublicDurableOutcome(app, workspaceId, threadId, task.turn.id);
-  assert.deepEqual(collections, ['baseline', 'capture', 'capture']);
+  const initialCollection = resumeDigest ? 'capture' : 'baseline';
+  assert.deepEqual(
+    collections,
+    reusableHandle ? [initialCollection, 'capture'] : [initialCollection, 'capture', 'capture']
+  );
   assert.ok(importCount >= 1);
   return {
     turnId: task.turn.id,
     sandboxId,
+    sandboxBindingRef,
+    integrationBindingRef,
     incarnationId,
     physicalEpoch: input.physicalEpoch,
     artifactId,

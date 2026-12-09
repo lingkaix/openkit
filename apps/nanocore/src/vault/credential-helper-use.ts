@@ -301,12 +301,14 @@ function publicKeyBlob(key: ReturnType<typeof createPrivateKey>): Buffer {
  * @param input The operation's authenticated package, selected grant/reference and currentness check.
  * @param backend Actual app-owned unlocked Vault backend, with no request-local credential cache.
  * @param command Exact already-matched native request.
+ * @param attemptId Original attempt authenticated by the Worker control gateway.
  * @returns Private reply and reference-only receipt; no key material crosses the operation result surface.
  */
 export async function performCredentialHelperUse(
   input: CredentialHelperUseEffectInput,
   backend: VaultBackend,
-  command: WorkerCredentialHelperCommand
+  command: WorkerCredentialHelperCommand,
+  attemptId: string
 ): Promise<{ receipt: VaultInjectionReceiptRecord; reply: WorkerCredentialHelperReply }> {
   try {
     assertCredentialHelperTarget(input.declaration, command);
@@ -397,8 +399,11 @@ export async function performCredentialHelperUse(
       backendSummary: `credential-helper:${command.protocol}:${command.operation}-produced`,
       injectedAt: new Date().toISOString(),
       expiresAt,
+      attemptId,
+      exposureClass: command.protocol === 'ssh-agent' ? 'mediated-handle' : 'guest-direct-bytes',
       revocationStatus: 'active',
       workerAuthority: {
+        materialVersion: input.materialVersion,
         consumer: {
           scope: input.packageSnapshot.scope,
           snapshotId: input.packageSnapshot.snapshotId,

@@ -7,6 +7,7 @@ export * from './common/object-reference.js';
 export * from './common/reasoning-effort.js';
 export { isRecord } from './common/record.js';
 export * from './common/retained-format.js';
+export * from './common/sandbox-participant.js';
 export { compareCodeUnits } from './common/string-order.js';
 export * from './common/timestamps.js';
 export * from './common/version.js';

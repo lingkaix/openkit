@@ -1948,6 +1948,11 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
             let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
             assert_eq!(writer["state"], "available");
             assert_eq!(writer["attachment"], Value::Null);
+            assert_eq!(
+                replies[1].body["writerObservation"],
+                json!({"state": "detached", "storageRef": "storage-one",
+                    "scopeDigest": writer["scopeDigest"], "attachmentGeneration": 1})
+            );
             let calls = gateway.calls.lock().unwrap();
             let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
             assert_eq!(

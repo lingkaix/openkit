@@ -59,9 +59,33 @@ export interface NanoHostCleanupCarriage {
   readonly cleanupOnly?: true;
 }
 
+/** A process-local observation of an unclaimed predecessor, with no retained-claim capabilities. */
+export interface NanoHostTransientPredecessorInspection {
+  readonly kind: 'transient-predecessor-inspection';
+  readonly target: NanoHostRuntimeTargetRecord;
+  readonly predecessor: Pick<
+    NanoHostRuntimeTargetRecord,
+    'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration'
+  > & { readonly physicalEpoch: string };
+  readonly assertCurrent: () => void;
+}
+
+/** Reuses the existing cleanup port without granting a transient inspection command authority. */
+export type NanoHostCleanupSelection =
+  | NanoHostCleanupCarriage
+  | NanoHostTransientPredecessorInspection;
+
 /** Definite proof returned by the configured cleanup producer. */
 export type NanoHostClaimedCleanupResult =
-  | { readonly kind: 'deleted'; readonly requestId: string }
+  | {
+      readonly kind: 'deleted';
+      readonly requestId: string;
+      /** Scoped S6 exact Stop at the original result-only boundary. */
+      readonly exactStop?: Extract<
+        z.output<typeof SandboxPhysicalStopResultSchema>,
+        { state: 'deleted' }
+      >;
+    }
   | { readonly kind: 'idle-deleted'; readonly requestId: string; readonly observedAt: string }
   | {
       readonly kind: 'epoch-fenced';

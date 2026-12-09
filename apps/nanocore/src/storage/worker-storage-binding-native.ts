@@ -10,6 +10,7 @@ import {
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   settleWorkerStoragePurge,
+  type WorkerStorageBinding,
   WorkerStorageBindingError,
   workerStorageSchedulerRows,
 } from '../runtime/worker-storage-binding-records.js';
@@ -58,8 +59,30 @@ function applyLocalWorkerStorageBinding(
 export function applyControlWorkerStorageBinding(
   db: CoreDb | { readonly scope?: never; readonly sqlite: Database.Database },
   input: ControlWorkerStorageInput,
-  admitted?: { readonly coreDb: CoreDb }
+  admitted?: {
+    readonly coreDb: CoreDb;
+    readonly pinOriginalReservation?: (binding: WorkerStorageBinding) => void;
+  }
 ) {
+  if (admitted?.pinOriginalReservation) {
+    if (
+      !db.sqlite.inTransaction ||
+      db.scope === 'core' ||
+      (input.kind !== 'create-and-reserve' && input.kind !== 'reserve-existing')
+    )
+      throw new ControlProductPreconditionError();
+    // Both writes are inside the same Native transaction. Never pin after replying to Reserve.
+    const binding = applyLocalWorkerStorageBinding(db, input);
+    if (
+      binding.state !== 'reserved' ||
+      binding.storageRef !== input.storageRef ||
+      binding.currentAgentSessionId !== input.agentSessionId ||
+      binding.currentThreadId !== input.threadId
+    )
+      throw new ControlProductPreconditionError();
+    admitted.pinOriginalReservation(binding);
+    return binding;
+  }
   if (input.kind !== 'purge-pending') return applyLocalWorkerStorageBinding(db, input);
   assertControlProductWriter(db.sqlite);
   const coreDb = admitted?.coreDb;

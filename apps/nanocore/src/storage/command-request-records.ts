@@ -66,7 +66,12 @@ import {
   type WorkspaceDb,
 } from './db.js';
 import { coreDbPath, resolveDataRootPath, userDbPath, workspaceDbPath } from './fs-layout.js';
-import { vaultEpochFenceOccurrence } from './nanohost-epoch-invalidation.js';
+import {
+  readNanoHostPhysicalEpochHistory,
+  readTarget,
+  vaultEpochFenceOccurrence,
+} from './nanohost-epoch-invalidation.js';
+import { readNanoHostObservation } from './nanohost-observation-reader.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import type { StorageReceiptLookup } from './storage-owner.js';
@@ -212,7 +217,11 @@ function insertKernelRequest(
 export { vaultEpochFenceOccurrence } from './nanohost-epoch-invalidation.js';
 
 /** Reconnecting the same physical Epoch does not reopen the retired writer. */
-export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochPlacement): boolean {
+export function vaultEpochMayAuthorizeWriter(
+  db: CoreDb,
+  placement?: VaultEpochPlacement,
+  native?: Database.Database
+): boolean {
   if (!placement) {
     return (
       db.sqlite
@@ -222,6 +231,26 @@ export function vaultEpochMayAuthorizeWriter(db: CoreDb, placement?: VaultEpochP
         .get() === undefined
     );
   }
+  // A committed Native close already denies new delegated effects while Vault readback is pending.
+  const read = (sqlite: Database.Database) => {
+    const target = readTarget(sqlite, placement.runtimeTargetId);
+    const history = readNanoHostPhysicalEpochHistory(sqlite, placement);
+    return (
+      !!target &&
+      !!history &&
+      target.ready === 1 &&
+      target.freshEmpty === 1 &&
+      target.deploymentId === placement.deploymentId &&
+      target.physicalEpoch === placement.physicalEpoch &&
+      String(target.generation) === placement.generation &&
+      history.fencedByEpoch === null &&
+      history.closedUpToGeneration < target.generation
+    );
+  };
+  const host = native
+    ? { state: 'ready' as const, value: read(native) }
+    : readNanoHostObservation(db.dataRoot, read);
+  if (host.state !== 'ready' || !host.value) return false;
   const key = storageRequestId(vaultEpochFenceOccurrence(placement));
   if (readKernelRequestRow(db, key)) return false;
   return (
@@ -307,7 +336,7 @@ export function readNanoHostEpochFenceRecord(
   }
 }
 
-/** Finds a validated applied fence that covers the original physical Epoch and attempt generation. */
+/** Reads Host qualification for the exact original Epoch and covered connection generation. */
 export function readAppliedNanoHostPhysicalEpochFence(
   db: CoreDb,
   placement: {
@@ -316,34 +345,74 @@ export function readAppliedNanoHostPhysicalEpochFence(
     physicalEpoch: string;
     minimumGeneration: number;
   },
-  fenceRef: string | null
-): NanoHostEpochReceipt | null {
-  const rows = db.sqlite
-    .prepare(`
-    SELECT request_key AS requestId FROM idempotency_requests
-    WHERE command_name='fence-vault-epoch' AND response_id=?
-      AND json_extract(response_json,'$.intent.deploymentId')=?
-      AND json_extract(response_json,'$.intent.target.physicalEpoch')=?
-      AND json_extract(response_json,'$.disposition')='applied'
-    ORDER BY CAST(json_extract(response_json,'$.intent.expectedGeneration') AS INTEGER), request_key
-  `)
-    .all(placement.runtimeTargetId, placement.deploymentId, placement.physicalEpoch) as {
-    requestId: string;
-  }[];
-  for (const { requestId } of rows) {
-    const record = readNanoHostEpochFenceRecord(db, requestId);
-    if (record.state !== 'settled') return null;
-    const { receipt } = record;
-    if (
-      receipt.intent.deploymentId === placement.deploymentId &&
-      receipt.intent.target.runtimeTargetId === placement.runtimeTargetId &&
-      receipt.intent.target.physicalEpoch === placement.physicalEpoch &&
-      Number(receipt.intent.expectedGeneration) >= placement.minimumGeneration &&
-      (fenceRef === null || receipt.receiptDigest === fenceRef)
-    )
-      return receipt;
+  fenceRef: string | null,
+  native?: Database.Database
+): {
+  readonly receipt: { readonly receiptDigest: string };
+  readonly coveredGeneration: number;
+  readonly fencedByEpoch: string;
+} | null {
+  if (!Number.isSafeInteger(placement.minimumGeneration) || placement.minimumGeneration < 1)
+    return null;
+  const read = (sqlite: Database.Database) => readNanoHostPhysicalEpochHistory(sqlite, placement);
+  try {
+    const observed = native
+      ? { state: 'ready' as const, value: read(native) }
+      : readNanoHostObservation(db.dataRoot, read);
+    const history = observed.state === 'ready' ? observed.value : null;
+    // C8: the stored qualification digest is bare hex; every fence ref carries the `sha256:` tag.
+    const tagged = history?.fenceProofRef ? `sha256:${history.fenceProofRef}` : null;
+    return history?.fencedByEpoch &&
+      tagged &&
+      history.closedUpToGeneration >= placement.minimumGeneration &&
+      (fenceRef === null || tagged === fenceRef)
+      ? {
+          receipt: { receiptDigest: tagged },
+          coveredGeneration: history.closedUpToGeneration,
+          fencedByEpoch: history.fencedByEpoch,
+        }
+      : null;
+  } catch {
+    return null;
   }
-  return null;
+}
+
+/** Finds the one physical-Epoch history, including unsettled or malformed overlaps. */
+export function readNanoHostEpochRetirementHistory(
+  db: CoreDb,
+  placement: {
+    readonly runtimeTargetId: string;
+    readonly deploymentId: string;
+    readonly physicalEpoch: string;
+  }
+): ReturnType<typeof readNanoHostEpochFenceRecord> {
+  const rows = db.sqlite
+    .prepare(`SELECT request_key AS requestId FROM idempotency_requests
+    WHERE command_name='fence-vault-epoch'
+      AND (response_id=? OR json_extract(response_json,'$.intent.target.runtimeTargetId')=?)
+      AND (schema_version<>1 OR response_kind<>'storage-receipt' OR response_json IS NULL
+        OR json_type(response_json,'$.intent.target.runtimeTargetId') IS NOT 'text'
+        OR json_type(response_json,'$.intent.deploymentId') IS NOT 'text'
+        OR json_type(response_json,'$.intent.target.physicalEpoch') IS NOT 'text'
+        OR (json_extract(response_json,'$.intent.deploymentId')=?
+          AND json_extract(response_json,'$.intent.target.physicalEpoch')=?))
+    LIMIT 2`)
+    .all(
+      placement.runtimeTargetId,
+      placement.runtimeTargetId,
+      placement.deploymentId,
+      placement.physicalEpoch
+    ) as { requestId: string }[];
+  if (rows.length === 0) return { state: 'absent' };
+  if (rows.length !== 1) return { state: 'unknown' };
+  const record = readNanoHostEpochFenceRecord(db, rows[0]!.requestId);
+  if (record.state !== 'reserved' && record.state !== 'settled') return { state: 'unknown' };
+  const intent = record.state === 'reserved' ? record.intent : record.receipt.intent;
+  return intent.target.runtimeTargetId === placement.runtimeTargetId &&
+    intent.deploymentId === placement.deploymentId &&
+    intent.target.physicalEpoch === placement.physicalEpoch
+    ? record
+    : { state: 'unknown' };
 }
 
 export function inspectNanoHostEpochFenceReceipt(

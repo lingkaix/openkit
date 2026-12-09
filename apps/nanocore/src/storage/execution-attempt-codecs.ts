@@ -95,6 +95,7 @@ export const ControlExecutionAttemptInputSchema = z.discriminatedUnion('kind', [
       ...attempt,
       inputRef: identity,
       bindingRef: identity,
+      retirementSelectionJson: identity.optional(),
     })
     .strict(),
   z
@@ -116,6 +117,14 @@ export const ControlExecutionAttemptInputSchema = z.discriminatedUnion('kind', [
           outcomeRef: identity.nullable(),
         })
         .nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('observe-closing-fence'),
+      correlation,
+      fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      ...clock,
     })
     .strict(),
   z

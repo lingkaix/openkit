@@ -96,7 +96,12 @@ import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-pee
 import { initializeTestCore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
-import { commandRequestKey, getCommandRequestRecord } from './command-request-records.js';
+import {
+  commandRequestKey,
+  getCommandRequestRecord,
+  readNanoHostEpochFenceRecord,
+  vaultEpochMayAuthorizeWriter,
+} from './command-request-records.js';
 import { requireChannelStorage } from './communication-inbound.js';
 import { communicationOwner } from './communication-owner.js';
 import type { ControlKernelStore } from './control-kernel-port.js';
@@ -142,6 +147,7 @@ import {
 import {
   inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './nanohost-epoch-invalidation-native.js';
@@ -1314,6 +1320,7 @@ const nanoHostReaders = {
   isEnrollmentAdministrator: isCurrentDeploymentAdministrator,
   listNanoHostTransportTokenRecords,
   prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
   inspectNanoHostRuntimeTargetTransition,
   readPendingNanoHostEpochRetirement,
@@ -2300,6 +2307,189 @@ describe('admitted NanoHost owner worker', () => {
       core.sqlite.close();
     }
   });
+
+  it.each([
+    'same Epoch',
+    'new Epoch',
+    'foreign holder',
+    'covered pending',
+    'covered active',
+    'overlap',
+  ] as const)(
+    'S5-EPOCH-G1 applies the real restart twice (%s)',
+    async (cut) => {
+      const f = await nanoHostWorkerFixture();
+      const core = openCoreReadDb(f.root);
+      try {
+        const kernel = f.writer.nanoHostEpochKernel(core);
+        const deploymentId = readDataRootLayoutMarker(f.root).deploymentId;
+        const target = { ...nanoHostTarget, deploymentId };
+        const first = { ...nanoHostReady, deploymentId };
+        const second = {
+          ...first,
+          connectionGeneration: 2,
+          physicalEpoch:
+            cut === 'new Epoch'
+              ? 'hepoch_019af584-0001-7abc-8123-456789abcdef'
+              : first.physicalEpoch,
+        };
+        let owner = f.owner;
+        const transition = async (input: ControlRuntimeTargetInput) =>
+          owner.transitionRuntimeTarget(kernel, await prepareNanoHostTarget(owner, input));
+        const restart = async () => {
+          await f.writer.closeServerOwner(f.root, 'nanohost');
+          const reopened = await f.writer.bindNanoHostOwner(f.root, nanoHostReaders, f.serving);
+          if (reopened.state !== 'ready') throw new Error('Expected the reopened Native owner.');
+          owner = reopened.value;
+          return transition({ kind: 'restart', observedAt: first.observedAt });
+        };
+        const snapshots = () =>
+          core.sqlite
+            .prepare(`SELECT request_key, response_json FROM idempotency_requests
+          WHERE command_name='fence-vault-epoch' ORDER BY request_key`)
+            .all();
+        const original = { ...nanoHostPlacement, deploymentId };
+        const originalHolder = allocateEntityId('vault');
+        const writerAt = (
+          holder: string,
+          state: 'pending' | 'active' | 'fenced',
+          generation: string
+        ) =>
+          JSON.stringify({
+            schemaVersion: 1,
+            mode: 'gateway',
+            generation: 1,
+            holder,
+            state,
+            placement: { ...original, generation },
+          });
+        const fixtureCore = <T>(apply: (db: ReturnType<typeof openCoreDb>) => T): T => {
+          const writable = openCoreDb(f.root);
+          try {
+            return writable.sqlite.transaction(() => apply(writable)).immediate();
+          } finally {
+            writable.sqlite.close();
+          }
+        };
+        const insertWriter = (id: string, json: string) =>
+          fixtureCore(
+            (db) =>
+              db.sqlite
+                .prepare(`INSERT INTO vault_references
+            (reference_id, owner_scope, display_name, secret_kind, backend_kind, status, current_version, created_at, updated_at, credential_writer_json)
+            VALUES (?, 'server', 'Epoch fixture holder', 'provider-api-key', 'encrypted-file', 'active', 1, ?, ?, ?)`)
+                .run(id, first.observedAt, first.observedAt, json).changes
+          );
+        expect(
+          insertWriter(originalHolder, writerAt('held-by-original-fence', 'pending', '1'))
+        ).toBe(1);
+        await expect(transition(target)).resolves.toMatchObject({ state: 'ready' });
+        await expect(transition(first)).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        await expect(restart()).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
+        const retained = snapshots();
+        expect(retained).toHaveLength(1);
+        expect(vaultEpochMayAuthorizeWriter(core, original)).toBe(false);
+        expect(vaultEpochMayAuthorizeWriter(core, { ...original, generation: '2' })).toBe(false);
+        await expect(transition(target)).resolves.toMatchObject({
+          state: 'ready',
+          value: { connectionGeneration: 2 },
+        });
+        await expect(transition(second)).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        if (cut === 'foreign holder') {
+          // An already-fenced row on another generation still belongs to the census.
+          expect(
+            insertWriter(
+              allocateEntityId('vault'),
+              writerAt('fixture-uncovered-holder', 'fenced', '7')
+            )
+          ).toBe(1);
+        } else if (cut === 'covered pending' || cut === 'covered active') {
+          const state = cut === 'covered pending' ? 'pending' : 'active';
+          expect(
+            fixtureCore(
+              (db) =>
+                db.sqlite
+                  .prepare(
+                    'UPDATE vault_references SET credential_writer_json=? WHERE reference_id=?'
+                  )
+                  .run(writerAt('held-by-original-fence', state, '1'), originalHolder).changes
+            )
+          ).toBe(1);
+        } else if (cut === 'overlap') {
+          const occurrence = vaultEpochFenceOccurrence({ ...original, generation: '2' });
+          const subject = {
+            runtimeTargetId: original.runtimeTargetId,
+            physicalEpoch: original.physicalEpoch,
+            holderReceiptIds: [],
+          };
+          const intent = {
+            ...occurrence,
+            requestId: storageRequestId(occurrence),
+            expectedGeneration: '2',
+            target: subject,
+            inputDigest: sha256CanonicalJson(subject),
+          };
+          fixtureCore((db) => {
+            db.sqlite
+              .prepare(`INSERT INTO idempotency_requests
+              (schema_version, request_key, command_name, request_id, scope_json, input_hash,
+               response_kind, response_id, response_json, created_at, expires_at)
+              VALUES (1, ?, 'fence-vault-epoch', ?, '{"coreId":"server"}', ?, 'storage-receipt', ?, ?, ?, NULL)`)
+              .run(
+                intent.requestId,
+                intent.requestId,
+                intent.inputDigest,
+                original.runtimeTargetId,
+                JSON.stringify({ state: 'reserved', intent }),
+                first.observedAt
+              );
+            expect(readNanoHostEpochFenceRecord(db, intent.requestId)).toEqual({
+              state: 'reserved',
+              intent,
+            });
+          });
+        }
+        const beforeClose = snapshots();
+        const closed = await restart();
+        if (cut !== 'same Epoch' && cut !== 'new Epoch') {
+          expect(closed).toEqual(nanoHostKernelHeld);
+          await expect(transition(target)).resolves.toEqual(nanoHostKernelHeld);
+          expect(owner.readRuntimeTarget(target.targetId)).toMatchObject({
+            state: 'ready',
+            value: { ready: false, connectionGeneration: 2 },
+          });
+          expect(snapshots()).toEqual(beforeClose);
+          return;
+        }
+        expect(closed).toMatchObject({
+          state: 'ready',
+          value: { ready: false, connectionGeneration: 2 },
+        });
+        expect(snapshots()).toEqual(
+          cut === 'same Epoch' ? retained : expect.arrayContaining(retained)
+        );
+        expect(snapshots()).toHaveLength(cut === 'same Epoch' ? 1 : 2);
+        await expect(transition(target)).resolves.toMatchObject({
+          state: 'ready',
+          value: { connectionGeneration: 3 },
+        });
+        await expect(transition({ ...second, connectionGeneration: 3 })).resolves.toMatchObject({
+          state: 'ready',
+          value: { ready: true },
+        });
+        expect(vaultEpochMayAuthorizeWriter(core, { ...original, generation: '3' })).toBe(false);
+      } finally {
+        core.sqlite.close();
+      }
+    },
+    90_000
+  );
 
   it('ACKs local transport at FULL and leaves deciding administrator authority and both Audit tuples on Core', async () => {
     const f = await nanoHostWorkerFixture();

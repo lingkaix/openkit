@@ -4,21 +4,14 @@ import {
   planSessionWorkspaceMaterialization,
   sessionStaticControl,
 } from '@openkit/config-schema';
-import { responsibleUserIdForActor } from '@openkit/protocol';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 
 /**
- * Hashes the proved envelope and confines incomplete co-residency proof to one Thread.
+ * Hashes only the proved physical envelope. Thread and responsible user identify members, not placement.
  *
- * The retained AEP cannot prove the complete Harness set, Integration version,
- * admitted trust class or sensitivity class. Different Threads must therefore
- * never share a Sandbox through equal partial envelopes. Within one Thread,
- * openNanoHostAgentSessionBinding refuses every prior binding until the native
- * close owner deletes it after absence proof; sequential successors can retain
- * the existing Sandbox without admitting co-resident AgentSessions.
- * The opaque digest shape is unchanged; old descriptors mismatch without rewriting.
+ * Equality permits sequential rc2 turnover only. Native admission still requires the sole predecessor's absence and the current Workspace audience. Old opaque digests mismatch without rewriting retained records.
  */
 export function nanoHostSandboxCompatibilityKey(
   environmentPackage: AgentEnvironmentPackagePreview
@@ -26,7 +19,6 @@ export function nanoHostSandboxCompatibilityKey(
   if (!environmentPackage.scope.agentSessionId || !environmentPackage.scope.threadId) {
     throw new Error('Sandbox compatibility requires exact AgentSession and Thread identities.');
   }
-  const responsibleUserId = responsibleUserIdForActor(environmentPackage.scope.triggerActor);
   const {
     root: sessionRoot,
     contextRoot,
@@ -38,16 +30,17 @@ export function nanoHostSandboxCompatibilityKey(
   return createHash('sha256')
     .update(
       stableNanoHostEffectJson({
-        unprovedCoResidency: { threadId: environmentPackage.scope.threadId },
         backend: environmentPackage.backend,
-        credentials: environmentPackage.credentials,
-        ...(environmentPackage.credentials.declarations.some(
-          (item) => item.visibility === 'runtime-file'
-        )
-          ? { credentialAgentSessionId: environmentPackage.scope.agentSessionId }
-          : {}),
+        staticProviders: environmentPackage.credentials.declarations.filter(
+          (item) => item.visibility === 'sandbox-provider'
+        ),
+        credentialMountTargets: environmentPackage.credentials.declarations
+          .flatMap((item) => (item.visibility === 'runtime-file' ? [item.targetPath] : []))
+          .sort(),
         policy: {
-          ...environmentPackage.policy,
+          // OpenShell enforces these at Sandbox creation. Core-mediated decisions stay on the Turn.
+          network: environmentPackage.policy.network ?? null,
+          process: environmentPackage.policy.process ?? null,
           ...(filesystem
             ? {
                 filesystem: {
@@ -97,15 +90,10 @@ export function nanoHostSandboxCompatibilityKey(
               }
             : {}),
         },
-        responsibleUserTrust: {
-          actorKind: environmentPackage.scope.triggerActor.kind,
-          responsibleUserId,
-        },
         resources: environmentPackage.resources,
         runtimeImage: environmentPackage.runtime.image,
         runtimeProcess: environmentPackage.runtime.process ?? null,
         schemaVersion: environmentPackage.schemaVersion,
-        vault: environmentPackage.vault,
         workspace: {
           generatedFiles: environmentPackage.workspace.generatedFiles.map((file) => ({
             access: file.access,
@@ -177,6 +165,8 @@ export function nanoHostHarnessCompatibilityKey(
     workerStorage: _workerStorage,
     ...staticOpenkit
   } = openkitRecord ?? {};
+  // Worker MCP is supplied from the current package through Core, not the resident adapter.
+  const { mcpServers: _mcpServers, ...supply } = environmentPackage.supply;
   return createHash('sha256')
     .update(
       stableNanoHostEffectJson({
@@ -188,7 +178,6 @@ export function nanoHostHarnessCompatibilityKey(
         control: sessionStaticControl({
           transcript: environmentPackage.control.transcript ?? null,
         }),
-        credentials: environmentPackage.credentials,
         extensions: { ...extensions, openkit: openkitRecord ? staticOpenkit : openkit },
         resources: environmentPackage.resources,
         runtime: {
@@ -200,8 +189,7 @@ export function nanoHostHarnessCompatibilityKey(
           process: environmentPackage.runtime.process ?? null,
           session: environmentPackage.runtime.session ?? null,
         },
-        supply: environmentPackage.supply,
-        vault: environmentPackage.vault,
+        supply,
       })
     )
     .digest('hex');

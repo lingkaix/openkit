@@ -82,6 +82,7 @@ import { PolicyInterception } from '../policy/interception.js';
 import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import {
   findSchedulerAdmissionForTurn,
+  requireSchedulerAdmissionEntry,
   requireSchedulerExecutionAttemptAdmissionContext,
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
@@ -175,7 +176,11 @@ import {
 export { agentSessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
 
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
-import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
+import {
+  assertLaunchPackageMatchesRetirementSelection,
+  buildSchedulerRetirementSelection,
+  readReleasedSandboxRefusalPredecessor,
+} from './execution-attempt-records.js';
 import {
   acceptSchedulerExecutionObservation,
   bindNanoHostAttemptPreparation,
@@ -224,7 +229,9 @@ import type {
 } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
+  type NanoHostCreatorSession,
   nanoHostExactDeleteDigest,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
@@ -247,10 +254,12 @@ import { readFrozenSchedulerInputForTurn } from './scheduler-dispatch-input.js';
 import type {
   AgentSessionReadModel,
   CommitPreparedAgentSessionForTurnInput,
+  CommittedHarnessLoginPreparation,
   PrepareAgentSessionForTurnInput,
   PreparedAgentSessionForTurn,
   PreparedCurrentAgentSession,
   RuntimeCapabilities,
+  RuntimeCredentialWithdrawal,
   RuntimeEventFamily,
   RuntimeItemType,
   TaskSteerAvailability,
@@ -265,7 +274,7 @@ import { projectWorkerBackendCleanup } from './worker-backend-cleanup-projection
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
-  listWorkerBackendSessions,
+  readNanoHostCreatorForSession,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
   workerBackendLineageFromRuntimeImage,
@@ -293,6 +302,7 @@ import {
 import {
   WORKER_ARTIFACT_COLLECTION_INVALID,
   type WorkerGovernanceAgentSessionContinuityDisposition,
+  type WorkerGovernanceAgentSessionContinuityInput,
   type WorkerGovernanceBackend,
   type WorkerGovernanceBackendSessionIdentity,
   WorkerGovernanceCapacityUnavailableError,
@@ -1207,7 +1217,9 @@ export interface WorkerGovernanceTurnExecutorOptions {
   /** Same current Goal/Task scope reader as other Worker effects. */
   goalTaskPolicy?: import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy'];
   /** Same operation interception owner used by authenticated agent and public callers. */
-  policyInterception?: (() => import('../policy/interception.js').PolicyInterception) | undefined;
+  policyInterception?:
+    | (() => import('../policy/interception.js').PolicyInterception | undefined)
+    | undefined;
   /** App-owned disk reservation shared with upload, capture and package writers. */
   fileAdmission?: FileStorageAdmission | undefined;
   /** Active configuration snapshot for resolution-time public-route admission. */
@@ -1276,7 +1288,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     | null;
   private readonly goalTaskPolicy: import('../operation-composition.js').OperationInvocationDependencies['goalTaskPolicy'];
   private readonly policyInterception:
-    | (() => import('../policy/interception.js').PolicyInterception)
+    | (() => import('../policy/interception.js').PolicyInterception | undefined)
     | null;
   private readonly readRuntimeConfig: (() => PublicNetworkConfiguration) | null;
   private readonly backend: WorkerGovernanceBackend;
@@ -1719,7 +1731,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   public async commitPreparedAgentSessionForTurn(
     store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
-  ): Promise<SchedulerWorkerStorageChoice | undefined> {
+  ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined> {
     const { prepared } = input;
     const coreDb = this.coreDb;
     if (!coreDb) throw new Error('Attempt preparation requires Core storage.');
@@ -1747,23 +1759,55 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         `aepsnap_${input.preparation.turn.id}_${prepared.agentSessionId}`,
       bindingRef: `attempt-binding:${input.attemptId}`,
     };
+    let preparedForRetirement: PrepareAgentSessionForTurnInput | undefined;
+    const finalizeInput = async (
+      residentBindingRef?: string,
+      previewPackage?: AgentEnvironmentPackagePreview
+    ) => {
+      if (this.readNanoHostEnvironment) {
+        const activePrep = preparedForRetirement;
+        const pkg =
+          previewPackage ??
+          (activePrep
+            ? this.previewAgentEnvironmentPackage(prepared.agentSessionId, activePrep)
+            : undefined);
+        const retirementSelection = pkg
+          ? buildSchedulerRetirementSelection(
+              requireSchedulerAdmissionEntry(
+                coreDb,
+                requireSchedulerExecutionAttempt(coreDb, input.attemptId).queueEntryId
+              ),
+              pkg,
+              activePrep?.workerStorageChoice ?? null,
+              activePrep?.harnessLoginSelection?.threadLogin?.referenceId ?? null
+            )
+          : undefined;
+        await finalizeSchedulerExecutionAttemptInput(coreDb, {
+          ...preparationBinding,
+          bindingRef: residentBindingRef ?? preparationBinding.bindingRef,
+          ...(retirementSelection ? { retirementSelection } : {}),
+        });
+      }
+    };
     if (this.readNanoHostEnvironment) {
       await bindSchedulerExecutionAttemptSession(coreDb, preparationBinding);
-      await finalizeSchedulerExecutionAttemptInput(coreDb, preparationBinding);
     } else {
       await bindNanoHostAttemptPreparation(coreDb, {
         ...preparationBinding,
         sessionCompatibilityKey: prepared.sessionCompatibilityKey,
       });
     }
-    if (recycle) return recycle.workerStorageChoice;
+    if (recycle) {
+      await finalizeInput();
+      return recycle.workerStorageChoice;
+    }
     // Keep the captured revision; a revalidation must never rebase a caller or prepared choice.
     const workerStorageChoice = this.selectContinuationStorage(
       store,
       input.preparation,
       prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
     );
-    const preparation = {
+    let preparation = {
       ...input.preparation,
       ...(prepared.harnessLoginSelection
         ? {
@@ -1776,6 +1820,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         : {}),
       ...(workerStorageChoice ? { workerStorageChoice } : {}),
     };
+    preparedForRetirement = preparation;
     const workspaceId = workspaceIdForOwner(preparation.turn.owner);
     const expired = new TurnStartValidationError(
       'worker_preparation_failed',
@@ -1826,24 +1871,44 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     ) => {
       try {
         checkPreparation();
+        const selection = preparation.harnessLoginSelection;
+        const resolvedPackage = environmentPackage
+          ? environmentPackage.scope.agentSessionId === prepared.agentSessionId
+            ? environmentPackage
+            : this.previewAgentEnvironmentPackage(prepared.agentSessionId, preparation)
+          : undefined;
+        preparedForRetirement = preparation;
         const result = await this.backend.prepareAgentSessionContinuity!({
           admissionAgentSessionId: prepared.agentSessionId,
           admissionAttemptId: input.attemptId,
           agentSessionCompatibilityKey,
           agentSessionId,
-          ...(environmentPackage
-            ? {
-                environmentPackage:
-                  environmentPackage.scope.agentSessionId === prepared.agentSessionId
-                    ? environmentPackage
-                    : this.previewAgentEnvironmentPackage(prepared.agentSessionId, preparation),
-              }
-            : {}),
+          beforeRetirementEffect: (bindingRef) => finalizeInput(bindingRef, resolvedPackage),
+          ...(resolvedPackage ? { environmentPackage: resolvedPackage } : {}),
           recordNativeHandleDigest: (digest, retainedStorage) =>
             withSchedulerPreparationPublication(coreDb, input.attemptId, async () => {
               assertPreparationCurrent();
               await this.recordNativeHandleDigest(store, agentSessionId, digest, retainedStorage);
             }),
+          ...(!reuseAllowed && selection?.threadLogin?.referenceId
+            ? {
+                loginDeparture: {
+                  before: selection.thread,
+                  record: (departure) => {
+                    preparation = {
+                      ...preparation,
+                      harnessLoginSelection: {
+                        ...selection,
+                        departure: { ...departure, agentSessionId },
+                      },
+                    };
+                    preparedForRetirement = preparation;
+                  },
+                } satisfies NonNullable<
+                  WorkerGovernanceAgentSessionContinuityInput['loginDeparture']
+                >,
+              }
+            : {}),
           reuseAllowed,
           ...(preparation.workerStorageChoice
             ? { workerStorageChoice: preparation.workerStorageChoice }
@@ -1861,6 +1926,22 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           error instanceof WorkerStorageBindingError
         )
           throw error;
+        if (!reuseAllowed && this.readNanoHostEnvironment) {
+          const original = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
+          if (
+            original.phase === 'open' &&
+            original.disposition === 'not_accepted' &&
+            original.operationId === null &&
+            original.deadline === null &&
+            original.agentSessionId === prepared.agentSessionId &&
+            original.inputRef === null &&
+            original.bindingRef === null
+          ) {
+            // Retirement did not admit a resident for B. Keep the exact planned package identity
+            // so the existing failed-preparation owner can prove absence without guessing a path.
+            await finalizeInput();
+          }
+        }
         const failure = new TurnStartValidationError(
           'recovery_required',
           'The AgentSession runtime binding changed after scheduler dispatch.',
@@ -1907,7 +1988,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
       if (
         typeof disposition === 'object' &&
-        disposition.disposition === 'closed' &&
+        'storageRevisionAdvance' in disposition &&
         workerStorageChoice?.kind === 'selected'
       ) {
         const advance = disposition.storageRevisionAdvance;
@@ -1921,7 +2002,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             'Selected retirement revision contradicts its captured owner.',
             409
           );
+        await finalizeInput();
         return { ...workerStorageChoice, expectedRevision: advance.revision };
+      }
+      if (typeof disposition !== 'string' && 'residentBindingRef' in disposition) {
+        // The previous member is proved absent; only the Sandbox writer stays resident.
+        await finalizeInput(disposition.residentBindingRef);
+        return workerStorageChoice;
       }
       if (workerGovernanceContinuityDisposition(disposition) !== 'absent') {
         throw new TurnStartValidationError(
@@ -1930,6 +2017,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
+      await finalizeInput();
       return workerStorageChoice;
     }
 
@@ -2016,6 +2104,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
+      await finalizeInput(
+        typeof disposition === 'object' && 'residentBindingRef' in disposition
+          ? disposition.residentBindingRef
+          : undefined
+      );
       return workerStorageChoice;
     }
 
@@ -2075,6 +2168,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     let committedWorkerStorageChoice = workerStorageChoice;
+    let residentBindingRef: string | undefined;
     if (workerGovernanceContinuityDisposition(inspected) !== 'absent') {
       const closed = await inspectBackendContinuity(
         current.id,
@@ -2090,7 +2184,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      if (typeof closed !== 'string') {
+      if (typeof closed !== 'string' && 'residentBindingRef' in closed) {
+        residentBindingRef = closed.residentBindingRef;
+      } else if (typeof closed !== 'string') {
         const choice = preparation.workerStorageChoice;
         const advance = closed.storageRevisionAdvance;
         if (
@@ -2108,6 +2204,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         committedWorkerStorageChoice = { ...choice, expectedRevision: advance.revision };
       }
     }
+    if (
+      preparation.harnessLoginSelection?.threadLogin?.referenceId &&
+      !preparation.harnessLoginSelection.departure
+    )
+      throw new TurnStartValidationError(
+        'recovery_required',
+        'The original preparation has no acknowledged predecessor Login departure.',
+        409
+      );
     if (!predecessorIsTerminal) {
       await withSchedulerPreparationPublication(coreDb, input.attemptId, () =>
         store.updateAgentSession(
@@ -2149,6 +2254,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     checkPreparation();
+    await finalizeInput(residentBindingRef);
+    if (preparation.harnessLoginSelection?.departure)
+      return {
+        kind: 'login-departure',
+        harnessLoginSelection: preparation.harnessLoginSelection,
+        workerStorageChoice: committedWorkerStorageChoice,
+      };
     return committedWorkerStorageChoice;
   }
 
@@ -2542,6 +2654,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, input.workspaceId);
     let effectAttempt: ReturnType<typeof requireSchedulerExecutionAttempt> | undefined;
+    let quarantinedRefreshAttempt: typeof effectAttempt;
     let effectPackage: AgentEnvironmentPackage | undefined;
     let loginDeliveryKey: string | undefined;
     try {
@@ -2821,9 +2934,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         };
       }
       if (declaration.visibility === 'runtime-token') {
-        // New-AEP composition is not replacement activation. Until the Login replace arm
-        // owns predecessor correlation, a changed completed binding cannot use deliver.
-        // Same-family refresh keeps its existing exact plan/receipt checks below.
+        // A completed predecessor requires replacement even when both grants are identical.
+        // Refresh uses the current Session's exact plan and receipt below.
         if (input.action === 'deliver' && !input.loginRefresh) {
           const previousSessions = new Set(
             store
@@ -2832,12 +2944,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               .map((session) => session.id)
           );
           for (const receipt of listVaultInjectionReceipts(coreDb)) {
-            if (
-              !receipt.agentSessionId ||
-              !previousSessions.has(receipt.agentSessionId) ||
-              receipt.grantId === declaration.vaultGrantId
-            )
-              continue;
+            if (!receipt.agentSessionId || !previousSessions.has(receipt.agentSessionId)) continue;
             const priorPlan = getVaultInjectionPlan(coreDb, receipt.planId);
             if (priorPlan?.injectionVisibility !== 'runtime-token' || !priorPlan.packageSnapshotId)
               continue;
@@ -2922,6 +3029,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         let supplyStarted = false;
         let supplyOpen = true;
         let suppliedGeneration: number | undefined;
+        const assertMaterialCurrent = (backendVersion: number) => {
+          const live = current();
+          if (
+            this.vaultBackend!() !== backend ||
+            !isDeepStrictEqual(live.grant, initial.grant) ||
+            !isDeepStrictEqual(live.reference, expectedReference) ||
+            (replacement &&
+              getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)?.revocationStatus !==
+                'active')
+          )
+            throw new Error('Login authority or generation changed.');
+          // A synchronous rotate precedes its separate canonical publication.
+          assertCredentialBackendMatchesReference(backend, {
+            ...expectedReference,
+            currentVersion: backendVersion,
+          });
+        };
         const check = async (
           backendVersion = expectedReference.currentVersion,
           forSupply = false
@@ -2990,18 +3114,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 .snapshot,
               consumer
             ) ||
-            this.vaultBackend!() !== backend ||
-            !isDeepStrictEqual(current().reference, expectedReference) ||
             (previousReceiptId !== undefined &&
               !isDeepStrictEqual(getVaultInjectionReceipt(coreDb, previousReceiptId), active[0]))
           )
             throw new Error('Login authority or generation changed.');
-          // A synchronous rotate precedes its separate canonical publication. Only that
-          // interval may expect the backend successor while the original row is still current.
-          assertCredentialBackendMatchesReference(backend, {
-            ...expectedReference,
-            currentVersion: backendVersion,
-          });
+          assertMaterialCurrent(backendVersion);
         };
         const audited = createVaultUseAuditedBackend({
           backend,
@@ -3074,6 +3191,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 activeLoginRefreshes.add(family);
                 try {
                   await check(expectedReference.currentVersion, true);
+                  // No await separates the final generation read from the first audited resolve.
+                  refreshCancellation.signal.throwIfAborted();
+                  if (!supplyOpen) throw new Error('Login supply is closed.');
+                  assertMaterialCurrent(expectedVersion);
                   const originalMaterial = vaultSecretMaterialToString(
                     await audited.resolve({
                       referenceId: expectedReference.referenceId,
@@ -3088,7 +3209,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                     now: () => this.currentTime(),
                     recheck: () => check(expectedReference.currentVersion, true),
                     ...(input.onPermanentLoginRefreshFailure
-                      ? { onPermanentFailure: input.onPermanentLoginRefreshFailure }
+                      ? {
+                          onPermanentFailure: async (witness: object) => {
+                            await input.onPermanentLoginRefreshFailure!(witness);
+                            // A refresh runs inside the holding Turn. Its existing failure owner
+                            // must stop the resident without waiting on this command's own Turn.
+                            if (refresh) quarantinedRefreshAttempt = attempt;
+                          },
+                        }
                       : {}),
                   });
                   await check(expectedReference.currentVersion, true);
@@ -3378,7 +3506,33 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return verified!;
     } catch (cause) {
       const secondary: unknown[] = [];
-      if (effectAttempt && effectPackage) {
+      if (quarantinedRefreshAttempt) {
+        try {
+          // Fence the exact resident before interrupting. Only the submitted Turn owns its
+          // collection and Delete; a second cleanup here would race its journal settlement.
+          const member = requireNanoHostObservation(
+            coreDb,
+            (sqlite) => getWorkerBackendSession({ sqlite }, quarantinedRefreshAttempt!.attemptId),
+            this.readNanoHostEnvironment
+          );
+          if (!member) throw new Error('Quarantined Login has no original resident.');
+          await drainNanoHostSandboxAdmission(this.nanoHostHarnessWriter?.() ?? coreDb, {
+            sandboxBindingRef: member.sandboxBindingRef,
+            originPhysicalEpoch: member.originPhysicalEpoch,
+          });
+          const closing = await markSchedulerExecutionAttemptClosing(coreDb, {
+            attemptId: member.attemptId,
+            cause: 'credential-effect-unproved',
+            ...(this.now ? { now: this.now } : {}),
+          });
+          await acceptSchedulerExecutionObservation(
+            coreDb,
+            await this.executionBackend.cancel(schedulerExecutionCorrelation(closing))
+          );
+        } catch (error) {
+          secondary.push(error);
+        }
+      } else if (effectAttempt && effectPackage) {
         try {
           await markSchedulerExecutionAttemptClosing(coreDb, {
             attemptId: effectAttempt.attemptId,
@@ -3424,82 +3578,133 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /**
-   * Fences credential-bearing residency, joins its current execution owners and requests exact Sandbox cleanup.
+   * Contains possibly exposed direct material after Core has already fenced use.
    *
    * @param store Existing AgentSession and Turn owner.
    * @param agentSessionIds Sessions selected from the revoked grants' immutable injection lineage.
    * @param scope A binding command must prove its own removal before publishing a terminal outcome.
-   * @throws When current ownership or physical removal cannot be proved; revoked facts remain authoritative.
+   * @param withdrawal Original exposure hints from the grant owner when metadata was fenced.
+   * @throws When original exposure or physical removal cannot be proved; revoked facts remain authoritative.
    */
   public async revokeCredentialBindings(
     store: FsStore,
     agentSessionIds: readonly string[],
-    scope: 'grant' | 'binding' = 'grant'
+    scope: 'grant' | 'binding' = 'grant',
+    withdrawal?: RuntimeCredentialWithdrawal
   ): Promise<void> {
     if (!this.coreDb) throw new Error('Credential revocation requires Core runtime authority.');
     const coreDb = this.coreDb;
-    type RevokedBinding = {
-      schemaVersion: unknown;
-      harnessSchemaVersion: unknown;
-      agentSessionId: string;
-      harnessBindingRef: string;
-      sandboxBindingRef: string;
-      originPhysicalEpoch: string;
-      runtimeTargetId: string;
-      workspaceId: string;
-      threadId: string;
-      currentTurnId: string | null;
-      currentAttemptId: string | null;
-    };
-    const { bindings, anchors } = requireNanoHostObservation(
-      coreDb,
-      (sqlite) => {
-        const bindings = new Map<string, RevokedBinding>();
-        // The Sandbox is the containment boundary; its other bindings cannot survive its deletion.
-        for (const agentSessionId of new Set(agentSessionIds)) {
-          const rows = sqlite
-            .prepare(`SELECT b.schema_version AS schemaVersion,
-        h.schema_version AS harnessSchemaVersion,
-        b.agent_session_id AS agentSessionId, b.current_turn_id AS currentTurnId,
-        b.current_attempt_id AS currentAttemptId,
-        h.harness_binding_ref AS harnessBindingRef, s.sandbox_binding_ref AS sandboxBindingRef,
-        s.origin_physical_epoch AS originPhysicalEpoch, s.runtime_target_id AS runtimeTargetId,
-        b.workspace_id AS workspaceId, b.thread_id AS threadId
-        FROM agent_session_runtime_bindings b JOIN harness_instance_records h
-          ON h.harness_instance_id=b.harness_instance_id JOIN sandbox_runtime_records s
-          ON s.sandbox_runtime_id=h.sandbox_runtime_id
-        WHERE s.sandbox_runtime_id IN (SELECT target.sandbox_runtime_id
-          FROM agent_session_runtime_bindings source JOIN harness_instance_records target
-            ON target.harness_instance_id=source.harness_instance_id WHERE source.agent_session_id=?)`)
-            .all(agentSessionId) as RevokedBinding[];
-          for (const row of rows) {
-            readRetainedV1(row, () => row);
-            readRetainedV1({ schemaVersion: row.harnessSchemaVersion }, () => row);
-            bindings.set(row.agentSessionId, row);
-          }
-        }
-        return { bindings, anchors: listWorkerBackendSessions({ sqlite }) };
-      },
-      this.readNanoHostEnvironment
+    const selectedSessions = new Set(agentSessionIds);
+    const grantIds = withdrawal ? new Set(withdrawal.grantIds) : undefined;
+    const open = listOpenSchedulerExecutionAttempts(coreDb).filter(
+      (attempt) => attempt.agentSessionId !== null && selectedSessions.has(attempt.agentSessionId)
     );
-    const selectedSessions = new Set([...agentSessionIds, ...bindings.keys()]);
+    const retained = listVaultInjectionReceipts(coreDb).filter(
+      (receipt) =>
+        receipt.agentSessionId &&
+        selectedSessions.has(receipt.agentSessionId) &&
+        (!grantIds || grantIds.has(receipt.grantId))
+    );
+    const uses = withdrawal?.unacknowledged ?? [];
+    // A placement-bound revoke needs its removal acknowledgement. A Native writer is required
+    // to broaden that obligation to a Sandbox Stop; grant withdrawal always fails closed on it.
+    const nativeContainment = scope === 'grant' || !!this.nanoHostHarnessWriter;
     const cleanups = new Map<string, WorkerBackendSessionRecord>();
-    for (const binding of bindings.values()) {
-      // The creator owns this physical Sandbox; a later no-effect package owns no resident cleanup.
-      const anchor = anchors.find(
-        (candidate) =>
-          candidate.sandboxBindingRef === binding.sandboxBindingRef &&
-          candidate.runtimeTargetId === binding.runtimeTargetId &&
-          candidate.originPhysicalEpoch === binding.originPhysicalEpoch
+    const exposureOwners = new Map<string, WorkerBackendSessionRecord>();
+    if (nativeContainment)
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => {
+          const owner = { sqlite };
+          const addOriginal = (anchor: WorkerBackendSessionRecord, exposed: boolean) => {
+            const attempt = requireSchedulerExecutionAttempt(coreDb, anchor.attemptId);
+            if (
+              attempt.bindingRef !== anchor.sandboxBindingRef ||
+              attempt.inputRef !== anchor.packageSnapshotId ||
+              attempt.workspaceId !== anchor.workspaceId ||
+              attempt.threadId !== anchor.threadId ||
+              attempt.turnId !== anchor.turnId ||
+              attempt.agentSessionId !== anchor.agentSessionId
+            )
+              throw new Error('Credential exposure has contradictory original placement lineage.');
+            const creator = readNanoHostCreatorForSession(owner, anchor);
+            if (!creator) {
+              if (!exposed) return; // No resident has been proved for this in-flight preparation.
+              throw new Error('Credential containment requires the original creator placement.');
+            }
+            exposureOwners.set(anchor.attemptId, anchor);
+            cleanups.set(creator.sandboxBindingRef, creator);
+          };
+          for (const evidence of [...retained, ...uses]) {
+            if (
+              'exposureEndedAt' in evidence &&
+              (evidence.exposureEndedAt !== null ||
+                evidence.revocationStatus === 'revoked' ||
+                evidence.exposureClass === 'mediated-handle')
+            )
+              continue;
+            const plan = evidence.planId && getVaultInjectionPlan(coreDb, evidence.planId);
+            if (!plan || plan.grantId !== evidence.grantId)
+              throw new Error('Credential containment requires the original injection plan.');
+            if (
+              plan.injectionVisibility === 'gateway-only' ||
+              plan.backendCapabilityRequirement === 'worker-control'
+            )
+              continue;
+            if (!plan.packageSnapshotId)
+              throw new Error('Credential containment requires the original package.');
+            const anchor =
+              'attemptId' in evidence && evidence.attemptId
+                ? getWorkerBackendSession(owner, evidence.attemptId)
+                : getWorkerBackendSessionByPackage(owner, plan.packageSnapshotId);
+            if (
+              !anchor ||
+              anchor.packageSnapshotId !== plan.packageSnapshotId ||
+              anchor.agentSessionId !== evidence.agentSessionId
+            )
+              throw new Error('Credential containment requires the original exposed attempt.');
+            addOriginal(anchor, true);
+          }
+          for (const attempt of open) {
+            const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+            if (anchor) addOriginal(anchor, false);
+          }
+        },
+        this.readNanoHostEnvironment
       );
-      if (!anchor) throw new Error('Credential revocation has no exact physical cleanup lineage.');
-      cleanups.set(binding.sandboxBindingRef, anchor);
-    }
+    if (nativeContainment && !cleanups.size && !open.length && selectedSessions.size)
+      throw new Error('Credential containment has no exact original owner.');
     for (const [sandboxBindingRef, anchor] of cleanups)
       await drainNanoHostSandboxAdmission(this.nanoHostHarnessWriter?.() ?? coreDb, {
         sandboxBindingRef,
         originPhysicalEpoch: anchor.originPhysicalEpoch,
       });
+    // Census co-residents only after sealing the proved physical target. Bindings never choose a target.
+    if (cleanups.size)
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => {
+          for (const anchor of cleanups.values()) {
+            const members = sqlite
+              .prepare(`SELECT b.agent_session_id AS agentSessionId,
+          b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion
+          FROM agent_session_runtime_bindings b
+          JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+          WHERE h.sandbox_runtime_id=?`)
+              .all(nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)) as {
+              agentSessionId: string;
+              schemaVersion: unknown;
+              harnessSchemaVersion: unknown;
+            }[];
+            for (const row of members) {
+              readRetainedV1(row, () => row);
+              readRetainedV1({ schemaVersion: row.harnessSchemaVersion }, () => row);
+              selectedSessions.add(row.agentSessionId);
+            }
+          }
+        },
+        this.readNanoHostEnvironment
+      );
     // Preparation can expose material before a binding or completion receipt exists. Revoke its
     // exact admitted attempt before cancellation or physical cleanup, not only a currently active native Turn.
     const originals = listOpenSchedulerExecutionAttempts(coreDb).filter(
@@ -3517,7 +3722,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return { attempt, gate, execution: this.activeTurnExecutions.get(attempt.turnId) };
     });
     try {
-      await this.finishCredentialRemoval(store, selectedSessions, cleanups, closeouts, scope);
+      await this.finishCredentialRemoval(
+        store,
+        selectedSessions,
+        cleanups,
+        exposureOwners,
+        closeouts,
+        scope,
+        grantIds
+      );
     } finally {
       for (const { attempt, gate, execution } of closeouts) {
         gate.removed.resolve(false);
@@ -3533,6 +3746,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     store: FsStore,
     selectedSessions: ReadonlySet<string>,
     cleanups: ReadonlyMap<string, WorkerBackendSessionRecord>,
+    exposureOwners: ReadonlyMap<string, WorkerBackendSessionRecord>,
     closeouts: readonly {
       readonly attempt: ReturnType<typeof requireSchedulerExecutionAttempt>;
       readonly execution: Promise<unknown> | undefined;
@@ -3542,7 +3756,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         readonly removed: PromiseWithResolvers<boolean>;
       };
     }[],
-    scope: 'grant' | 'binding'
+    scope: 'grant' | 'binding',
+    grantIds?: ReadonlySet<string>
   ): Promise<void> {
     const coreDb = this.coreDb!;
     const attempts = await Promise.all(
@@ -3576,7 +3791,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (
         !receipt.agentSessionId ||
         !selectedSessions.has(receipt.agentSessionId) ||
-        receipt.revocationStatus === 'revoked'
+        (grantIds && !grantIds.has(receipt.grantId)) ||
+        receipt.revocationStatus === 'revoked' ||
+        receipt.exposureEndedAt !== null
       )
         continue;
       const plan = getVaultInjectionPlan(coreDb, receipt.planId);
@@ -3616,27 +3833,31 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           )
             throw new Error('Credential revocation has contradictory receipt lineage.');
         }
-        // Provider summaries are descriptive. Exact canonical scope identifies cleanup, not renewed use.
-        const live = attempts.find(
-          ({ attempt }) => attempt.agentSessionId === receipt.agentSessionId
+        // Exact scope identifies removal, not renewed use. Only Native owners can prove Sandbox Stop.
+        const originals =
+          scope === 'binding' && !this.nanoHostHarnessWriter
+            ? listSchedulerExecutionAttemptsForTurn(coreDb, original.scope)
+            : [...exposureOwners.values()].map((entry) =>
+                requireSchedulerExecutionAttempt(coreDb, entry.attemptId)
+              );
+        const matching = originals.filter(
+          (entry) =>
+            entry.workspaceId === original.scope.workspaceId &&
+            entry.threadId === original.scope.threadId &&
+            entry.turnId === original.scope.turnId &&
+            entry.inputRef === original.snapshotId &&
+            entry.agentSessionId === receipt.agentSessionId &&
+            entry.bindingRef !== null &&
+            (receipt.attemptId === null || entry.attemptId === receipt.attemptId)
         );
-        const creator =
-          live?.attempt ??
-          listSchedulerExecutionAttemptsForTurn(coreDb, original.scope)
-            .filter(
-              (value) =>
-                value.backendId === this.executionBackend.id &&
-                value.agentSessionId === receipt.agentSessionId &&
-                value.inputRef === original.snapshotId
-            )
-            .at(-1);
-        if (!creator) throw new Error('Credential revocation has no exact placement lineage.');
-        if (!originalCloseouts.has(creator.attemptId))
-          originalCloseouts.set(creator.attemptId, creator);
+        const attempt = matching.length === 1 ? matching[0] : undefined;
+        if (!attempt) throw new Error('Credential revocation has no exact placement lineage.');
+        if (!originalCloseouts.has(attempt.attemptId))
+          originalCloseouts.set(attempt.attemptId, attempt);
         bindingRevocations.set(plan.planId, {
           declarationId: declaration.id,
           receiptId: receipt.receiptId,
-          attemptId: creator.attemptId,
+          attemptId: attempt.attemptId,
         });
       } finally {
         db.sqlite.close();
@@ -3683,12 +3904,52 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       })
     );
     for (const [planId, binding] of bindingRevocations) {
+      const attempt = requireSchedulerExecutionAttempt(coreDb, binding.attemptId);
+      // Only direct material containment can join this original physical cleanup.
+      // Absence alone is not a removal result. Binding commands still own their own gate.
+      if (
+        scope === 'grant' &&
+        attempts.some(
+          ({ attempt: original, execution }) =>
+            original.attemptId === attempt.attemptId && execution
+        )
+      ) {
+        const joined = requireNanoHostObservation(
+          coreDb,
+          (sqlite) => {
+            const native = { sqlite };
+            const placement = getWorkerBackendSession(native, attempt.attemptId);
+            if (!placement) return 'missing';
+            const creator = cleanups.get(placement.sandboxBindingRef);
+            const original = readNanoHostCreatorForSession(native, placement);
+            // The effect belongs to B. The placement must still resolve to the selected A creator.
+            if (!creator || !original || original.attemptId !== creator.attemptId) return 'missing';
+            const result = this.readConsumedContainmentDelete(coreDb, placement, original);
+            if (result !== 'consumed') return result;
+            const resident = sqlite
+              .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+              .get(placement.sandboxBindingRef);
+            return resident ? 'unproved' : 'consumed';
+          },
+          this.readNanoHostEnvironment
+        );
+        if (joined === 'consumed') continue;
+        if (joined === 'unproved')
+          throw new Error('Original direct containment Delete is unproved.');
+      }
+      const owner = exposureOwners.get(binding.attemptId);
+      // A closed member cannot remove a live mount by its old route. Contain its exact resident instead.
+      if (
+        scope === 'grant' &&
+        attempt.phase === 'closed' &&
+        owner &&
+        cleanups.has(owner.sandboxBindingRef)
+      )
+        continue;
       if (!this.executionBackend.revokeCredentialBinding)
         throw new Error('Placement credential revocation is unavailable.');
       const result = await this.executionBackend.revokeCredentialBinding({
-        ...schedulerExecutionCorrelation(
-          requireSchedulerExecutionAttempt(coreDb, binding.attemptId)
-        ),
+        ...schedulerExecutionCorrelation(attempt),
         declarationId: binding.declarationId,
         planId,
         receiptId: binding.receiptId,
@@ -3707,8 +3968,29 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment
         );
-      // An owned closeout may already have removed this exact resident through proved cleanup.
-      if (resident())
+      // An absent projection is not proof. Join the exact original idle or submitted Delete.
+      const submittedDelete =
+        !resident() &&
+        requireNanoHostObservation(
+          coreDb,
+          (sqlite) => {
+            const native = { sqlite };
+            const joined = attempts.flatMap(({ attempt }) => {
+              const member = getWorkerBackendSession(native, attempt.attemptId);
+              return member ? [member] : [];
+            });
+            return [...exposureOwners.values(), ...joined].some((member) => {
+              if (member.sandboxBindingRef !== sandboxBindingRef) return false;
+              const original = readNanoHostCreatorForSession(native, member);
+              return (
+                original?.attemptId === anchor.attemptId &&
+                this.readConsumedContainmentDelete(coreDb, member, original) === 'consumed'
+              );
+            });
+          },
+          this.readNanoHostEnvironment
+        );
+      if (!submittedDelete)
         await this.backend.cleanupSession(
           {
             agentSessionId: anchor.agentSessionId,
@@ -3760,8 +4042,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             requireNanoHostObservation(
               coreDb,
               (sqlite) => {
-                const placement = getWorkerBackendSession({ sqlite }, attempt.attemptId);
+                const native = { sqlite };
+                const placement = getWorkerBackendSession(native, attempt.attemptId);
                 const anchor = placement && cleanups.get(placement.sandboxBindingRef);
+                const original = placement && readNanoHostCreatorForSession(native, placement);
                 return (
                   !!placement &&
                   !!anchor &&
@@ -3769,19 +4053,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                   placement.threadId === attempt.threadId &&
                   placement.turnId === attempt.turnId &&
                   placement.agentSessionId === agentSessionId &&
-                  placement.runtimeTargetId === anchor.runtimeTargetId &&
-                  placement.deploymentId === anchor.deploymentId &&
-                  placement.originPhysicalEpoch === anchor.originPhysicalEpoch &&
+                  original?.attemptId === anchor.attemptId &&
                   !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
                   readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
                     .state === 'absent' &&
-                  this.hasConsumedGrantRemovalDelete(coreDb, placement)
+                  this.readConsumedContainmentDelete(coreDb, placement, original) === 'consumed'
                 );
               },
               this.readNanoHostEnvironment
             )
           ) {
-            // The grant and physical removal are settled. The original Turn still owns Session close.
+            // Physical containment does not take over the original Turn's Session close.
             continue;
           }
         }
@@ -3798,17 +4080,24 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
   }
 
-  /** Reads the matched delete already consumed by the Turn that grant removal joined. */
-  private hasConsumedGrantRemovalDelete(
+  /** Reads the exact original Delete for direct material containment; never authorizes a send. */
+  private readConsumedContainmentDelete(
     coreDb: CoreDb,
-    placement: WorkerBackendSessionRecord
-  ): boolean {
+    placement: WorkerBackendSessionRecord,
+    creator: NanoHostCreatorSession
+  ): 'missing' | 'unproved' | 'consumed' {
     const { attemptId, turnId, workspaceId, sandboxBindingRef } = placement;
     const sandboxId = nanoHostSandboxIdFromBackendSessionId(placement.backendSessionId);
-    const { requestId } = createNanoHostEffectRequest(placement, attemptId, 'sandbox.delete', {
-      attemptId,
-      sandboxId,
-    });
+    // B carries the Delete in its own journal, keyed by the incarnation's creator.
+    const { requestId } = createNanoHostEffectRequest(
+      creator,
+      creator.attemptId,
+      'sandbox.delete',
+      {
+        attemptId: creator.attemptId,
+        sandboxId,
+      }
+    );
     const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     try {
       return workspace.sqlite
@@ -3825,7 +4114,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             executionId: string;
             stepId: string;
           }[];
-          if (rows.length !== 1) return false;
+          if (!rows.length) return 'missing';
+          if (rows.length !== 1) return 'unproved';
           const { executionId, stepId } = rows[0]!;
           const deletion = readExecutionJournalInvocation(workspace, {
             execution: { owner: { kind: 'workspace', workspaceId }, executionId },
@@ -3840,20 +4130,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             deletion.control.target?.targetId !== placement.runtimeTargetId ||
             !isDeepStrictEqual(deletion.control.outputRefs, [result])
           )
-            return false;
-          return (
-            readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
-              ({ inspection }) =>
-                inspection.state === 'completed' &&
-                inspection.control.kind === 'consume-receipt' &&
-                inspection.control.attemptId === attemptId &&
-                inspection.control.operationId === requestId &&
-                inspection.control.fingerprint ===
-                  commandInputHash({ child: deletion.control.fingerprint, result }) &&
-                isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
-                isDeepStrictEqual(inspection.control.outputRefs, [result])
-            ).length === 1
+            return 'unproved';
+          const consumed = readExecutionJournalLinkedInspections(workspace, deletion.ref).filter(
+            ({ inspection }) =>
+              inspection.state === 'completed' &&
+              inspection.control.kind === 'consume-receipt' &&
+              inspection.control.attemptId === attemptId &&
+              inspection.control.operationId === requestId &&
+              inspection.control.fingerprint ===
+                commandInputHash({ child: deletion.control.fingerprint, result }) &&
+              isDeepStrictEqual(inspection.control.inputRefs, [result]) &&
+              isDeepStrictEqual(inspection.control.outputRefs, [result])
           );
+          return consumed.length === 1 ? 'consumed' : 'unproved';
         })
         .deferred();
     } finally {
@@ -4340,6 +4629,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             });
         // Durable package bytes must precede every Session or journal reference to this snapshot.
         this.recheckPreparedLogin(launchPreparation, resolvedAgentSessionId);
+        if (this.coreDb && launchContext.attemptId && this.readNanoHostEnvironment) {
+          assertLaunchPackageMatchesRetirementSelection(
+            this.coreDb,
+            launchContext.attemptId,
+            launchPackage,
+            launchContext.workerStorageChoice ?? null,
+            launchContext.harnessLoginSelection?.threadLogin?.referenceId ?? null
+          );
+        }
         if (workspaceDb) {
           recordAgentEnvironmentPackageSnapshot(workspaceDb, {
             createdAt: preparedWorkerContext ? timestamp : this.currentTime(),
@@ -4459,8 +4757,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               ? { workerStorageChoice: context.workerStorageChoice }
               : {}),
             nativeResume,
-            ...(context.harnessLoginSelection?.preferenceSkip
-              ? { harnessLoginPreferenceSkip: context.harnessLoginSelection.preferenceSkip }
+            ...(context.harnessLoginSelection
+              ? { harnessLoginSelection: context.harnessLoginSelection }
               : {}),
             workspaceRoots: preparedWorkerContext
               ? [
@@ -4633,12 +4931,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         credentials: readonly { planId: string; receiptId: string; materialVersion: number }[]
       ) => {
         if ((!recycle && existingAgentSession) || credentials.length === 0) return;
+        const policyInterception = this.policyInterception?.();
         const dependencies = {
           coreDb: this.coreDb!,
           store,
           turnExecutor: this,
           ...(this.goalTaskPolicy ? { goalTaskPolicy: this.goalTaskPolicy } : {}),
-          ...(this.policyInterception ? { policyInterception: this.policyInterception() } : {}),
+          ...(policyInterception ? { policyInterception } : {}),
           ...(this.readRuntimeConfig
             ? { readRuntimePolicy: () => this.readRuntimeConfig!().openKitConfig.policy?.mediation }
             : {}),
@@ -4685,8 +4984,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           )
         )
       );
-      await this.backend.prepareLaunch(materialization, workspaceDb);
-      await deliverPreparedBindings(runtimeFileCredentials);
+      const deliverRuntimeFiles =
+        (recycle || !existingAgentSession) && runtimeFileCredentials.length > 0
+          ? () => deliverPreparedBindings(runtimeFileCredentials)
+          : undefined;
+      await (deliverRuntimeFiles
+        ? this.backend.prepareLaunch(materialization, workspaceDb, deliverRuntimeFiles)
+        : this.backend.prepareLaunch(materialization, workspaceDb));
       assertCurrentWorkerCredentialAuthority(this.coreDb!, environmentPackage, () =>
         this.currentTime()
       );
@@ -4775,9 +5079,21 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             this.currentTime()
           );
           const fileReceipt = realized.find((proof) => proof.receiptId === receipt.receiptId);
+          const carried = [...runtimeEnvCredentials, ...runtimeFileCredentials].find(
+            (value) => value.receiptId === receipt.receiptId
+          );
           await getControlStoreWorkerClient().vault(this.coreDb!, 'receipt-create', {
             ...receipt,
+            ...(completionLeaseId
+              ? {
+                  attemptId: completionLeaseId,
+                  exposureClass: 'guest-direct-bytes' as const,
+                }
+              : {}),
             workerAuthority: {
+              ...(carried?.materialVersion === undefined
+                ? {}
+                : { materialVersion: carried.materialVersion }),
               consumer: {
                 snapshotId: environmentPackage.snapshotId,
                 scope: environmentPackage.scope,
@@ -5246,7 +5562,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const currentTurn = store.getTurnById(environmentPackage.scope.turnId);
       if (
         (currentTurn.status === 'running' || isSealedTurnTerminal(currentTurn.status)) &&
-        hasAbandonedWorkspaceCapture(workspaceDb, session)
+        hasAbandonedWorkspaceCapture(workspaceDb, session, 'turn-end')
       ) {
         // The backend revalidates the original abandon before cleanup. Preserve ended collection
         // evidence and let the original Worker final supply any still-unpublished terminal outcome.
@@ -5444,12 +5760,22 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           await this.releaseTerminalScopes(attemptId, result.fenceRef, 'recovery');
           return;
         }
-        const closed = await closeSchedulerExecutionAttemptWithFence(this.coreDb, {
-          correlation,
-          proof,
-          fenceRef: result.fenceRef,
-          ...(this.now ? { now: this.now } : {}),
-        });
+        const closed = await closeSchedulerExecutionAttemptWithFence(
+          this.coreDb,
+          {
+            correlation,
+            proof,
+            fenceRef: result.fenceRef,
+            ...(this.now ? { now: this.now } : {}),
+          },
+          this.releaseTerminalScopes &&
+            this.readNanoHostEnvironment &&
+            attempt.backendId === 'nanohost' &&
+            attempt.deadline !== null &&
+            attempt.disposition === 'accepted'
+            ? { waitForScopeRelease: true }
+            : undefined
+        );
         await acknowledgeRelease(closed, result.fenceRef);
         return;
       }

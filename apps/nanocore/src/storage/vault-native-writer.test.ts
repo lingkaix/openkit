@@ -9,6 +9,7 @@ import {
 } from '../runtime/nanohost-harness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import { vaultEpochMayAuthorizeWriter } from './command-request-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -286,6 +287,7 @@ describe('Vault credential writer native transitions', () => {
         observedAt,
       });
       expect(writer()).toMatchObject({ generation: 1, state: 'active' });
+      expect(vaultEpochMayAuthorizeWriter(db, placement)).toBe(true);
       if (kind === 'close')
         await transition({
           kind,
@@ -307,6 +309,18 @@ describe('Vault credential writer native transitions', () => {
           deploymentId: target.deploymentId,
           observedAt,
         });
+      if (kind !== 'allocate') {
+        // A Host close denies old authority immediately. The holder protocol follows on its own pass.
+        expect(writer()).toMatchObject({ generation: 1, state: 'active' });
+        expect(vaultEpochMayAuthorizeWriter(db, placement)).toBe(false);
+        await transition({
+          kind: 'allocate',
+          targetId: target.targetId,
+          identityId: target.identityId,
+          deploymentId: target.deploymentId,
+          observedAt,
+        });
+      }
       expect(writer()).toEqual({
         generation: 2,
         mode: 'gateway',

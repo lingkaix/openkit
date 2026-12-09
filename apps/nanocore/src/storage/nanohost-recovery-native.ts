@@ -31,6 +31,7 @@ import {
 import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
+  type NanoHostCreatorSession,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
@@ -44,6 +45,7 @@ import {
   getWorkerBackendSession,
   markWorkerBackendWorkspaceHandoffComplete,
   type NanoHostSubmissionPlacement,
+  readNanoHostCreatorForSession,
   readNanoHostSubmissionPlacement,
   readNanoHostWorkerLease,
   transitionWorkerBackendSessionState,
@@ -68,7 +70,9 @@ import {
   type NanoHostHarnessCloseProofSchema,
   type NanoHostUnenqueuedTurnStart,
   NanoHostWorkerRecoveryState,
+  type NanoHostWorkerRetirementCovered,
   type NanoHostWorkspaceCleanupProof,
+  nanoHostPhysicalCleanupFenceRef,
   nanoHostPhysicalCleanupSchema,
   nanoHostRecoveryClockSchema,
 } from './nanohost-recovery-codecs.js';
@@ -248,23 +252,10 @@ export function readRestartUnusedNanoHostPreparation(
     return;
   // Workspace ordering already excludes incoming image and storage effects. Verify retained
   // occupants independently, because a reservation under the same Session could still conflict.
-  if (
-    sqlite
-      .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
-      UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>?
-      UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
-      .get(
-        session.sandboxBindingRef,
-        session.sandboxBindingRef,
-        session.attemptId,
-        session.sandboxBindingRef
-      )
-  )
-    return;
   const residents = sqlite
     .prepare(`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
-      s.sandbox_binding_ref AS bindingRef, s.runtime_target_id AS targetId,
-      s.origin_physical_epoch AS originPhysicalEpoch
+      s.sandbox_runtime_id AS sandboxRuntimeId, s.sandbox_binding_ref AS bindingRef,
+      s.runtime_target_id AS targetId, s.origin_physical_epoch AS originPhysicalEpoch
     FROM agent_session_runtime_bindings b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
@@ -273,6 +264,7 @@ export function readRestartUnusedNanoHostPreparation(
     .all(session.agentSessionId) as {
     workspaceId: string;
     threadId: string;
+    sandboxRuntimeId: string;
     bindingRef: string;
     targetId: string;
     originPhysicalEpoch: string;
@@ -302,6 +294,40 @@ export function readRestartUnusedNanoHostPreparation(
       resident.originPhysicalEpoch !== session.originPhysicalEpoch ||
       predecessor?.length !== 1 ||
       requireSchedulerExecutionAttempt(core, predecessor[0]!.id).phase !== 'closed')
+  )
+    return;
+  const sharesVerifiedResidentBinding = Boolean(
+    resident && session.sandboxBindingRef === resident.bindingRef
+  );
+  if (sharesVerifiedResidentBinding) {
+    if (
+      sqlite
+        .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
+        UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>? AND attempt_id<>?
+        UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=?
+          AND (current_agent_session_id IS NOT ? OR state<>'attached') LIMIT 1`)
+        .get(
+          session.sandboxBindingRef,
+          resident!.sandboxRuntimeId,
+          session.sandboxBindingRef,
+          session.attemptId,
+          predecessor![0]!.id,
+          session.sandboxBindingRef,
+          session.agentSessionId
+        )
+    )
+      return;
+  } else if (
+    sqlite
+      .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+      UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>?
+      UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
+      .get(
+        session.sandboxBindingRef,
+        session.sandboxBindingRef,
+        session.attemptId,
+        session.sandboxBindingRef
+      )
   )
     return;
   if (
@@ -856,7 +882,12 @@ export function applyNanoHostCleanupOnlyMutation(
       session.workspaceHandoffState !==
         (readyBindingProof || handoffCleanup ? 'complete' : 'pending') ||
       !isDeepStrictEqual(
-        prepareNanoHostCleanupOccurrence(session, target, mutation.occurrence.firstOperation),
+        prepareNanoHostCleanupOccurrence(
+          session,
+          readNanoHostCreatorForSession({ sqlite }, session),
+          target,
+          mutation.occurrence.firstOperation
+        ),
         mutation.occurrence
       )
     )
@@ -987,6 +1018,10 @@ export interface NanoHostCleanupProofReaders {
   readonly readIdleDelete?: (
     session: WorkerBackendSessionRecord
   ) => Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null;
+  readonly readRetirementCover?: (acknowledgement: NanoHostWorkerRetirementCovered) => {
+    readonly connectionGeneration: number;
+    readonly physicalEpoch: string;
+  } | null;
   readonly verifyWorkspaceCleanup?: (
     proof: NanoHostWorkspaceCleanupProof,
     session: WorkerBackendSessionRecord,
@@ -1013,6 +1048,7 @@ export type NanoHostRecoveryMutation = {
         | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>
         | NanoHostWorkspaceCleanupProof
         | z.output<typeof NanoHostHarnessCloseProofSchema>
+        | NanoHostWorkerRetirementCovered
         | undefined;
     }
   | { readonly kind: 'finish-cleanup' }
@@ -1121,17 +1157,25 @@ export function readNanoHostTerminalPhysicalCleanup(
 /** Derives the original commands and pin before posting the Native claim. */
 export function prepareNanoHostCleanupOccurrence(
   session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession | null,
   target: Pick<
     NanoHostRuntimeTargetRecord,
     'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration' | 'physicalEpoch'
   >,
   firstOperation: NanoHostCleanupOccurrence['firstOperation']
 ): NanoHostCleanupOccurrence {
-  const { attemptId } = session;
-  const input = {
-    attemptId,
-    sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-  };
+  if (!creator) throw new Error('NanoHost cleanup has no original Sandbox creator.');
+  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
+  // The bridge belongs to the acting member; the Delete belongs to the incarnation's creator.
+  const deleteRequestId = createNanoHostEffectRequest(
+    creator,
+    creator.attemptId,
+    'sandbox.delete',
+    {
+      attemptId: creator.attemptId,
+      sandboxId,
+    }
+  ).requestId;
   return NanoHostCleanupOccurrenceSchema.parse({
     targetId: target.targetId,
     identityId: target.identityId,
@@ -1139,10 +1183,14 @@ export function prepareNanoHostCleanupOccurrence(
     connectionGeneration: target.connectionGeneration,
     physicalEpoch: target.physicalEpoch,
     firstOperation,
-    firstRequestId: createNanoHostEffectRequest(session, attemptId, firstOperation, input)
-      .requestId,
-    deleteRequestId: createNanoHostEffectRequest(session, attemptId, 'sandbox.delete', input)
-      .requestId,
+    firstRequestId:
+      firstOperation === 'bridge.close'
+        ? createNanoHostEffectRequest(session, session.attemptId, firstOperation, {
+            attemptId: session.attemptId,
+            sandboxId,
+          }).requestId
+        : deleteRequestId,
+    deleteRequestId,
   });
 }
 
@@ -1418,10 +1466,18 @@ export function verifyNanoHostTerminalDrainAndRevocation(
     !native ||
     native.session.state !== 'cleaned' ||
     native.session.workspaceHandoffState !== 'complete' ||
-    !native.session.physicalCleanedAt ||
-    fenceRef !== `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`
+    !native.session.physicalCleanedAt
   )
     return false;
+  if (fenceRef !== `worker-backend:${attempt.attemptId}:${native.session.physicalCleanedAt}`) {
+    const physical = readNanoHostRecoveryLease(sqlite, lease).proof.physicalCleanup;
+    if (
+      !physical ||
+      physical.observedAt !== native.session.physicalCleanedAt ||
+      fenceRef !== nanoHostPhysicalCleanupFenceRef(attempt, physical)
+    )
+      return false;
+  }
 
   // Historical route hashes remain evidence. Live route authorization requires the current open
   // Core phase and launching Native placement, both revoked for this exact retained tuple.
@@ -1556,6 +1612,56 @@ export function applyNanoHostRecoveryMutation(
       })
     )
       throw new Error('NanoHost recovery placement changed.');
+    if (input.cleanupResult?.kind === 'worker-retirement-covered') {
+      const covered = input.cleanupResult;
+      if (
+        input.toState !== 'physical-cleaned' ||
+        input.cleanupOccurrence ||
+        input.cleanupUnknownRequestId ||
+        attempt.phase !== 'closing' ||
+        proof.physicalCleanup ||
+        ![
+          'materializing',
+          'materialized',
+          'launching',
+          'cleanup-pending',
+          'cleanup-failed',
+        ].includes(session.state)
+      )
+        throw new Error('NanoHost retirement acknowledgement has no original closing owner.');
+      return sqlite.transaction(() => {
+        const coordinate = cleanupReaders?.readRetirementCover?.(covered);
+        if (
+          !coordinate ||
+          !verifyOriginalPlacement?.(session) ||
+          !includesCleanupPlacement(input.lease, session, { ...coordinate, observedAt }, target)
+        )
+          throw new Error('NanoHost retirement coverage cannot prove original cleanup.');
+        if (session.state !== 'cleanup-pending') {
+          transitionWorkerBackendSessionState(owner, {
+            ...key,
+            fromState: session.state,
+            toState: 'cleanup-pending',
+          });
+        }
+        const changed = transitionWorkerBackendSessionState(owner, {
+          ...key,
+          fromState: 'cleanup-pending',
+          toState: 'physical-cleaned',
+        });
+        writeRecovery(sqlite, session, proof, {
+          ...proof,
+          physicalCleanup: {
+            ...coordinate,
+            observedAt,
+            proofKind: 'worker-retirement-coverage',
+            retirementRef: covered.retirementRef,
+            coverDigest: covered.coverDigest,
+          },
+        });
+        return changed;
+      })();
+    }
     const occurrence = input.cleanupOccurrence;
     if (
       occurrence &&
@@ -1563,7 +1669,12 @@ export function applyNanoHostRecoveryMutation(
         proof.cleanupOccurrence !== undefined ||
         !verifyOriginalPlacement?.(session) ||
         !isDeepStrictEqual(
-          prepareNanoHostCleanupOccurrence(session, target, occurrence.firstOperation),
+          prepareNanoHostCleanupOccurrence(
+            session,
+            readNanoHostCreatorForSession({ sqlite }, session),
+            target,
+            occurrence.firstOperation
+          ),
           occurrence
         ))
     )
@@ -1582,7 +1693,12 @@ export function applyNanoHostRecoveryMutation(
         observedAt < target.observedAt ||
         !verifyOriginalPlacement?.(session) ||
         !isDeepStrictEqual(
-          prepareNanoHostCleanupOccurrence(session, target, original.firstOperation),
+          prepareNanoHostCleanupOccurrence(
+            session,
+            readNanoHostCreatorForSession({ sqlite }, session),
+            target,
+            original.firstOperation
+          ),
           original
         )
       )
@@ -1612,7 +1728,12 @@ export function applyNanoHostRecoveryMutation(
             result.requestId === original.deleteRequestId &&
             target.physicalEpoch === session.originPhysicalEpoch &&
             isDeepStrictEqual(
-              prepareNanoHostCleanupOccurrence(session, target, original.firstOperation),
+              prepareNanoHostCleanupOccurrence(
+                session,
+                readNanoHostCreatorForSession({ sqlite }, session),
+                target,
+                original.firstOperation
+              ),
               original
             );
           break;
@@ -1667,6 +1788,9 @@ export function applyNanoHostRecoveryMutation(
             observedAt,
             connectionGeneration: target.connectionGeneration,
             physicalEpoch: target.physicalEpoch!,
+            ...(input.cleanupResult?.kind === 'deleted'
+              ? { proofKind: 'cleanup-occurrence' as const }
+              : {}),
           },
         });
       }

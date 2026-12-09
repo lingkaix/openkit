@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
+import type {
+  NanoHostCoveredReadinessClose,
+  NanoHostEpochPlacement,
+} from './nanohost-epoch-invalidation.js';
 import { NanoHostEpochPlacementSchema } from './nanohost-epoch-invalidation-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import type { StorageDecision, StorageReceiptLookup } from './storage-owner.js';
@@ -46,7 +49,15 @@ const settled = z.strictObject({ state: z.literal('settled'), receipt });
 export const NanoHostEpochKernelReplySchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('reserve'),
-    value: hold.or(z.strictObject({ state: z.literal('settled'), receipt: intent })),
+    value: z.union([
+      hold,
+      z.strictObject({ state: z.literal('settled'), receipt: intent }),
+      z.strictObject({
+        kind: z.literal('covered-close'),
+        placement: NanoHostEpochPlacementSchema.strict(),
+        receipt: receipt.options[0],
+      }),
+    ]),
   }),
   z.strictObject({ kind: z.literal('fence'), value: hold.or(settled) }),
   z.strictObject({
@@ -55,6 +66,9 @@ export const NanoHostEpochKernelReplySchema = z.discriminatedUnion('kind', [
   }),
 ]);
 export type NanoHostEpochKernelReply =
-  | { readonly kind: 'reserve'; readonly value: StorageDecision<NanoHostEpochInvalidation> }
+  | {
+      readonly kind: 'reserve';
+      readonly value: StorageDecision<NanoHostEpochInvalidation> | NanoHostCoveredReadinessClose;
+    }
   | { readonly kind: 'fence'; readonly value: StorageDecision<NanoHostEpochReceipt> }
   | { readonly kind: 'inspect'; readonly value: StorageReceiptLookup<NanoHostEpochReceipt> };

@@ -5,10 +5,14 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
+import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostRuntimeTargetRecord } from '../runtime/nanohost-runtime-target-records.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
+  ControlCoreIdleDeleteResult,
   ControlCoreJournalInput,
+  ControlCoreRetirementInspectionResult,
+  RetirementInspectionIntent,
   SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
 import type { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
@@ -39,9 +43,30 @@ export interface NanoHostReleaseRefusal {
   ): Promise<Value>;
 }
 
+/** Authenticated effect results that commit before transport acknowledges them. */
+export type NanoHostJournalResult =
+  | Pick<ControlCoreIdleDeleteResult, 'kind' | 'receipt' | 'receiptStoreId' | 'resultOnly'>
+  | Pick<ControlCoreRetirementInspectionResult, 'kind' | 'receipt'>;
+
+/** The receiver carries actual session authority and normalized Host bytes. */
+export type ReceiveNanoHostEffectResult = (
+  connection: object,
+  authority: NanoHostTransportSessionAuthority,
+  input: NanoHostJournalResult,
+  assertCurrent: () => void,
+  signal?: AbortSignal
+) => Promise<boolean>;
+
+export { RetirementInspectionReceiptSchema } from './core-journal-codecs.js';
+export type { RetirementInspectionIntent };
+
 /** The private A2 binding keeps all transport reads on its acknowledged NanoHost generation. */
 export interface AdmittedNanoHostTransportStorage {
   readonly owner: {
+    /** Opening-bound Core receipt entry for the authenticated transport. */
+    readonly receiveEffectResult?: ReceiveNanoHostEffectResult | undefined;
+    /** Takes the original D09 grant once at the read-only carriage on this opening. */
+    takeRetirementInspectionCarriage?(intent: RetirementInspectionIntent): boolean;
     /** Allocates a transport generation and returns its single original disconnected close. */
     allocateTransportConnection?(
       kernel: NanoHostRuntimeTargetEpochKernel,
@@ -52,6 +77,8 @@ export interface AdmittedNanoHostTransportStorage {
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
     }>;
     read<Value>(query: (sqlite: Database.Database) => Value): StorageResult<'nanohost', Value>;
+    /** Reads the original incarnation's durable ingress decision through the admitted owner. */
+    readIngressSealed(incarnationId: string): StorageResult<'nanohost', boolean>;
     afterWorkerControlAcknowledgement?<Value>(
       read: () => Value | Promise<Value>,
       signal?: AbortSignal

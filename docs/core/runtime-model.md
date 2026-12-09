@@ -227,7 +227,17 @@ The Worker Shim pulls over one authenticated session, including over the Host re
 
 An adapter declares, beside its existing declarations for intake, read-back and safe steer, how its Worker stops: exact with a proof kind, or best effort. A provider declares its absence proof. Core reads a declaration only where a rule of [Fault Tolerance](fault-tolerance.md#fencing-release-and-replacement) depends on it.
 
-A report from the Worker Shim is evidence. It is enough for capacity and scheduling. Safety comes from fences outside the Sandbox, and the removal of the Sandbox incarnation by the provider is the outside fallback.
+A Worker Shim report is evidence; it does not grant admission or release capacity. The exact consumed close can end ordinary subscription Login custody when it proves the original child stopped and private state is absent. It cannot itself dispose a Native member or release a Host slot or Volume writer. An unknown or failed acknowledgement starts Draining; physical removal by the provider is the outside fallback. An idle drain can advance the original exact Stop on the next eligible admission, including when the original member close succeeded but its mounted wipe failed before successor materialization. A drain does not reopen to make capacity, and a held original result does not authorize replay.
+
+Core-mediated MCP configuration, Gateway permissions, and resolved resource authority are not process-static Harness inputs. The native adapter and executable configuration remain part of the Harness key. Warm turnover can start a successor only after the exact predecessor member has no live child and no private state. This proof does not establish physical Sandbox retirement.
+
+### One-Slot Closeout And Admission
+
+An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. It applies only to missing collection. A collect step with an unknown, failed or cancelled outcome still holds its scope. [S5-7-NO-FINAL-EXIT](lifecycle-contract.json) names the Workspace closeout enforcer and exact proof requirements.
+
+At capacity one, the [S5-FIFO-WAKE](lifecycle-contract.json) release acknowledgement can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, cleanup, or a terminal Turn alone MUST NOT admit the next request. The enforcers are the ordinary release owner and scheduler admission. [S5 Original Turn Closeout](../decisions/20261206-s5_original_turn_closeout.md) records the ruling.
+
+NanoCore fences mediated route and helper authority without waiting for a Sandbox Stop. A for-cause cleanup of exposed direct material can join the exact Delete already carried by its original Turn. It requires the linked consumption; an unresolved Delete does not authorize a second first send. Neither the authority fence nor physical cleanup decides the held Turn's outcome or ordinary release obligation. A warm member close does not return the physical writer or Host slot. When the incarnation does retire, the Native owner uses the exact creator pin and retains a disposition for each member of the frozen set.
 
 ## Execution-Substrate Lifecycle
 

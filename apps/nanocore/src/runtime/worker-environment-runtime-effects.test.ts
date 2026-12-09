@@ -16,6 +16,7 @@ import {
 import { disposeTestStore } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
+import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostResultOnlyExpectation,
@@ -25,7 +26,6 @@ import {
 import {
   createWorkerEnvironmentRuntimeEffects,
   parseNanoHostImageInspection,
-  workerEnvironmentEffectRequestId,
   workerEnvironmentPreparationIdentity,
 } from './worker-environment-runtime-effects.js';
 import type { WorkerStorageBinding } from './worker-storage-bindings.js';

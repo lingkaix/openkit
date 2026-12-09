@@ -120,10 +120,17 @@ describe('workspace vault grant, plan, and receipt schemas', () => {
 
   it('enforces revocationStatus and rejects raw secret-shaped strings in WorkspaceVaultInjectionReceiptSchema and list responses', () => {
     expect(WorkspaceVaultInjectionReceiptSchema.parse(validReceipt)).toEqual(validReceipt);
+    expect(
+      WorkspaceVaultInjectionReceiptSchema.parse({
+        ...validReceipt,
+        exposureEndedAt: '2026-07-03T12:15:00.000Z',
+      }).exposureEndedAt
+    ).toBe('2026-07-03T12:15:00.000Z');
 
     for (const invalid of [
       { ...validReceipt, revocationStatus: 'unknown' },
       { ...validReceipt, backendSummary: 'used sk-fixture key' },
+      { ...validReceipt, custodyReleasedAt: '2026-07-03T12:15:00.000Z' },
     ]) {
       expect(WorkspaceVaultInjectionReceiptSchema.safeParse(invalid).success).toBe(false);
     }

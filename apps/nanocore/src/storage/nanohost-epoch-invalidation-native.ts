@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
-import { z } from 'zod';
+import type { z } from 'zod';
 import {
   mutateNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -10,9 +10,21 @@ import {
 } from '../runtime/nanohost-runtime-target-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import {
+  coversLaterNanoHostReadinessClose,
+  type EpochTargetRow,
+  epochIntent,
   epochPlacementOfIntent,
+  epochReceipt,
+  matchesEpochIntent,
   matchesNanoHostEpochReceipt,
+  type NanoHostCoveredReadinessClose,
   type NanoHostEpochPlacement,
+  readEpochFence,
+  readNanoHostPhysicalEpochHistory,
+  readRetainedTargetState,
+  readTarget,
+  type retainedTargetState,
+  targetSelection,
   vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
 import {
@@ -24,105 +36,17 @@ import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost
 import {
   type ControlRuntimeTargetInput,
   type ControlRuntimeTargetResult,
-  ControlRuntimeTargetResultSchema,
   RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
-import { type StorageResult, storageRequestId } from './storage-owner.js';
+import type { StorageResult } from './storage-owner.js';
 
 export type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
-
-const epochIntent = z.object({
-  deploymentId: epochPlacement.shape.deploymentId,
-  sourceOwner: z.literal('nanohost'),
-  verb: z.literal('fence-vault-epoch'),
-  occurrenceKey: z.string().min(1),
-  requestId: z.string().min(1),
-  expectedGeneration: epochPlacement.shape.generation,
-  inputDigest: z.string().min(1),
-  target: epochPlacement.omit({ deploymentId: true, generation: true }).extend({
-    holderReceiptIds: z.array(z.string().min(1)),
-  }),
-});
-
-const epochReceipt = z.intersection(
-  z.object({ intent: epochIntent, receiptDigest: z.string().min(1) }),
-  z.discriminatedUnion('disposition', [
-    z.object({
-      disposition: z.literal('applied'),
-      result: z.object({ fencedHolderReceiptIds: z.array(z.string().min(1)) }),
-    }),
-    z.object({ disposition: z.literal('refused'), reason: z.string().min(1) }),
-  ])
-);
-
-const retainedTargetState = z.object({
-  schemaVersion: z.literal(1),
-  placement: epochPlacement.nullable(),
-  intent: epochIntent.nullable(),
-  receipt: epochReceipt.nullable(),
-  lastTransition: z
-    .object({
-      occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
-      originalDigest: z.string().regex(/^[a-f0-9]{64}$/),
-      result: ControlRuntimeTargetResultSchema.unwrap(),
-    })
-    .optional(),
-});
 
 const recoveryRequired = {
   state: 'unavailable',
   owner: 'nanohost',
   reason: 'recovery-required',
 } as const;
-
-function matchesEpochIntent(placement: NanoHostEpochPlacement, intent: NanoHostEpochInvalidation) {
-  const occurrence = vaultEpochFenceOccurrence(placement);
-  return (
-    isDeepStrictEqual(placement, epochPlacementOfIntent(intent)) &&
-    intent.occurrenceKey === occurrence.occurrenceKey &&
-    intent.requestId === storageRequestId(occurrence) &&
-    intent.inputDigest === sha256CanonicalJson(intent.target) &&
-    new Set(intent.target.holderReceiptIds).size === intent.target.holderReceiptIds.length
-  );
-}
-
-function readRetainedTargetState(raw: string | null | undefined) {
-  if (raw === null || raw === undefined) return null;
-  const state = retainedTargetState.parse(JSON.parse(raw));
-  if (
-    (state.intent && (!state.placement || !matchesEpochIntent(state.placement, state.intent))) ||
-    (state.receipt && (!state.intent || !matchesNanoHostEpochReceipt(state.intent, state.receipt)))
-  )
-    throw new RuntimeTargetRefusal('Retained NanoHost epoch fence conflicts.');
-  return state;
-}
-
-function readEpochFence(raw: string | null | undefined) {
-  const state = readRetainedTargetState(raw);
-  return state?.placement ? { ...state, placement: state.placement } : null;
-}
-
-const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
-  deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
-  connection_generation AS generation, ready, fresh_empty AS freshEmpty,
-  vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
-
-type EpochTargetRow = {
-  readonly targetId: string;
-  readonly identityId: string;
-  readonly deploymentId: string;
-  readonly physicalEpoch: string | null;
-  readonly generation: number;
-  readonly ready: 0 | 1;
-  readonly freshEmpty: 0 | 1;
-  readonly epochFence: string | null;
-};
-
-function readTarget(sqlite: Database.Database, targetId: string) {
-  return sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
-    | EpochTargetRow
-    | undefined;
-}
 
 function readTransitionTarget(sqlite: Database.Database, input: ControlRuntimeTargetInput) {
   if (input.kind !== 'restart') return readTarget(sqlite, input.targetId);
@@ -304,12 +228,8 @@ export function hasAcknowledgedNanoHostClosedPlacement(
     target.physicalEpoch !== null
   )
     return false;
-  const fence = readEpochFence(readTarget(sqlite, target.targetId)?.epochFence);
-  return (
-    fence?.receipt?.disposition === 'applied' &&
-    isDeepStrictEqual(fence.placement, placement) &&
-    isDeepStrictEqual(fence.lastTransition?.result, target)
-  );
+  const history = readNanoHostPhysicalEpochHistory(sqlite, placement);
+  return !!history && history.closedUpToGeneration >= Number(placement.generation);
 }
 
 /** Independently verifies the exact original intent under the native readiness hold. */
@@ -319,7 +239,13 @@ export function verifyNanoHostStagedEpochInvalidation(
 ): boolean {
   const target = readTarget(sqlite, intent.target.runtimeTargetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!fence || fence.receipt || !isDeepStrictEqual(fence.intent, intent)) return false;
+  if (
+    !fence ||
+    fence.receipt ||
+    !isDeepStrictEqual(fence.intent, intent) ||
+    !matchesEpochIntent(fence.placement, intent)
+  )
+    return false;
   assertRetiringTarget(target, fence.placement);
   return true;
 }
@@ -428,8 +354,107 @@ export function readNanoHostEpochInvalidation(
   sqlite: Database.Database,
   requestId: string
 ): NanoHostEpochInvalidation | null {
-  const intent = readCurrentEpochFence(sqlite)?.intent;
-  return intent?.requestId === requestId ? intent : null;
+  const fence = readCurrentEpochFence(sqlite);
+  return fence?.intent &&
+    matchesEpochIntent(fence.placement, fence.intent) &&
+    fence.intent.requestId === requestId
+    ? fence.intent
+    : null;
+}
+
+/** Writes only a new Epoch, a higher closure watermark, or the first successor qualification. */
+function writePhysicalEpochHistory(
+  sqlite: Database.Database,
+  placement: Omit<NanoHostEpochPlacement, 'generation'>,
+  closed: number,
+  qualification?: { readonly successor: string; readonly proof: string }
+): boolean {
+  return (
+    sqlite
+      .prepare(`INSERT INTO nanohost_physical_epochs
+    (deployment_id, runtime_target_id, physical_epoch, closed_up_to_generation, fenced_by_epoch, fence_proof_ref)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (deployment_id, runtime_target_id, physical_epoch) DO UPDATE SET
+    closed_up_to_generation=MAX(closed_up_to_generation, excluded.closed_up_to_generation),
+    fenced_by_epoch=COALESCE(fenced_by_epoch, excluded.fenced_by_epoch),
+    fence_proof_ref=COALESCE(fence_proof_ref, excluded.fence_proof_ref)
+    WHERE closed_up_to_generation < excluded.closed_up_to_generation OR
+      (fenced_by_epoch IS NULL AND excluded.fenced_by_epoch IS NOT NULL)`)
+      .run(
+        placement.deploymentId,
+        placement.runtimeTargetId,
+        placement.physicalEpoch,
+        closed,
+        qualification?.successor ?? null,
+        qualification?.proof ?? null
+      ).changes === 1
+  );
+}
+
+/** Grows the Host watermark only for an admitted close, not for a staged Vault retirement. */
+function recordPhysicalEpochClose(
+  sqlite: Database.Database,
+  placement: NanoHostEpochPlacement
+): void {
+  const generation = Number(placement.generation);
+  if (
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    !readNanoHostPhysicalEpochHistory(sqlite, placement)
+  )
+    throw new RuntimeTargetRefusal('NanoHost close has no exact admitted physical Epoch.');
+  writePhysicalEpochHistory(sqlite, placement, generation);
+}
+
+/** Commits authenticated successor qualification independently of Vault holder receipts. */
+function recordPhysicalEpochReadiness(
+  sqlite: Database.Database,
+  input: Extract<ControlRuntimeTargetInput, { kind: 'ready' }>,
+  predecessor: NanoHostEpochPlacement | null
+): void {
+  const { deploymentId, targetId, physicalEpoch, connectionGeneration, receiptStoreId } = input;
+  const placement = { deploymentId, runtimeTargetId: targetId, physicalEpoch };
+  const current = readNanoHostPhysicalEpochHistory(sqlite, placement);
+  if (current?.fencedByEpoch || (current && current.closedUpToGeneration >= connectionGeneration))
+    throw new RuntimeTargetRefusal('A closed NanoHost placement cannot become ready.');
+  if (!current && !writePhysicalEpochHistory(sqlite, placement, 0))
+    throw new RuntimeTargetRefusal('NanoHost readiness has invalid physical Epoch history.');
+  if (!predecessor || predecessor.physicalEpoch === physicalEpoch) return;
+  if (predecessor.runtimeTargetId !== targetId || predecessor.deploymentId !== deploymentId)
+    throw new RuntimeTargetRefusal('NanoHost successor has a foreign predecessor.');
+  const history = readNanoHostPhysicalEpochHistory(sqlite, predecessor);
+  // A ready Host can observe an older unqualified origin, but may not certify it.
+  if (!history || history.closedUpToGeneration < Number(predecessor.generation)) return;
+  if (history.fencedByEpoch === physicalEpoch) return;
+  if (history.fencedByEpoch !== null)
+    throw new RuntimeTargetRefusal('NanoHost Epoch has a different qualified successor.');
+  const proof = sha256CanonicalJson({
+    original: predecessor,
+    placement,
+    connectionGeneration,
+    receiptStoreId,
+  });
+  if (
+    !writePhysicalEpochHistory(sqlite, predecessor, history.closedUpToGeneration, {
+      successor: physicalEpoch,
+      proof,
+    })
+  )
+    throw new RuntimeTargetRefusal('NanoHost successor qualification changed.');
+}
+
+/** Reads the delegated holder's replay for the staged placement, not Host closure evidence. */
+export function readClosedNanoHostEpochCoverage(
+  sqlite: Database.Database,
+  placement: NanoHostEpochPlacement
+): NanoHostCoveredReadinessClose | null {
+  const fence = readEpochFence(readTarget(sqlite, placement.runtimeTargetId)?.epochFence);
+  const receipt = fence?.receipt;
+  return fence &&
+    receipt?.disposition === 'applied' &&
+    isDeepStrictEqual(fence.placement, placement) &&
+    coversLaterNanoHostReadinessClose(epochPlacementOfIntent(receipt.intent), placement)
+    ? { kind: 'covered-close', placement, receipt }
+    : null;
 }
 
 /** Recovers an unresolved retirement before or after the holder reservation. */
@@ -443,14 +468,44 @@ export function readPendingNanoHostEpochRetirement(
 /** Records the deciding receipt exactly once against the staged native generation. */
 export function settleNanoHostEpochInvalidation(
   sqlite: Database.Database,
-  input: NanoHostEpochReceipt
+  input: NanoHostEpochReceipt,
+  coveredPlacement?: NanoHostEpochPlacement
 ): void {
   assertControlProductWriter(sqlite);
   const receipt = epochReceipt.parse(input);
   const targetId = receipt.intent.target.runtimeTargetId;
   const target = readTarget(sqlite, targetId);
   const fence = readEpochFence(target?.epochFence);
-  if (!target || !fence?.intent || !matchesNanoHostEpochReceipt(fence.intent, receipt))
+  if (coveredPlacement) {
+    const placement = epochPlacement.parse(coveredPlacement);
+    const original = epochPlacementOfIntent(receipt.intent);
+    if (
+      !target ||
+      !fence ||
+      !isDeepStrictEqual(fence.placement, placement) ||
+      receipt.disposition !== 'applied' ||
+      !coversLaterNanoHostReadinessClose(original, placement) ||
+      !matchesEpochIntent(original, receipt.intent) ||
+      !matchesNanoHostEpochReceipt(receipt.intent, receipt)
+    )
+      throw new RuntimeTargetRefusal('NanoHost covered close conflicts with its staged placement.');
+    if (fence.intent || fence.receipt) {
+      if (!isDeepStrictEqual(fence.receipt, receipt))
+        throw new RuntimeTargetRefusal(
+          'NanoHost covered close conflicts with its original receipt.'
+        );
+      return;
+    }
+    assertRetiringTarget(target, placement);
+    replaceTargetState(sqlite, target, { ...fence, intent: receipt.intent, receipt });
+    return;
+  }
+  if (
+    !target ||
+    !fence?.intent ||
+    !matchesEpochIntent(fence.placement, receipt.intent) ||
+    !matchesNanoHostEpochReceipt(fence.intent, receipt)
+  )
     throw new RuntimeTargetRefusal('NanoHost epoch fence receipt has no exact original intent.');
   if (fence.receipt) {
     if (!isDeepStrictEqual(fence.receipt, receipt))
@@ -467,7 +522,7 @@ function assertNanoHostEpochTransition(
   retained: z.infer<typeof retainedTargetState> | null,
   input: ControlRuntimeTargetInput
 ): void {
-  if (!target || (input.kind === 'close' && input.closedGeneration !== target.generation)) return;
+  if (!target || input.kind === 'close' || input.kind === 'restart') return;
 
   const fence = retained?.placement;
   if (fence && retained?.receipt?.disposition !== 'applied')
@@ -483,28 +538,53 @@ function assertNanoHostEpochTransition(
     );
 }
 
-/** Applies a target mutation on the extension owner with its required Vault epoch fence. */
+/** Applies one target occurrence, including the Host close/readiness projection, atomically. */
 export function applyNanoHostRuntimeTargetMutation(
   sqlite: Database.Database,
   input: NanoHostRuntimeTargetTransition
 ): StorageResult<'nanohost', ControlRuntimeTargetResult> {
   assertControlProductWriter(sqlite);
   const original = NanoHostRuntimeTargetTransitionSchema.parse(input);
-  const target = readTransitionTarget(sqlite, original.input);
-  const retained = readRetainedTargetState(target?.epochFence);
+  const facts = original.input;
+  let target = readTransitionTarget(sqlite, facts);
+  let retained = readRetainedTargetState(target?.epochFence);
 
   const outcome = readExactTransitionOutcome(original, retained);
   if (outcome) return outcome;
 
-  const fence = retained?.placement ?? null;
+  let fence = retained?.placement ?? null;
   const expectedFence = original.retirement ?? original.predecessor?.fence ?? null;
-  if (!matchesTransitionPredecessor(original, target) || !isDeepStrictEqual(fence, expectedFence)) {
+  const closes = facts.kind === 'close' || facts.kind === 'restart';
+  if (
+    !matchesTransitionPredecessor(original, target) ||
+    (!isDeepStrictEqual(fence, expectedFence) &&
+      (!closes || !isDeepStrictEqual(fence, original.predecessor?.fence ?? null)))
+  ) {
     return recoveryRequired;
   }
 
-  assertNanoHostEpochTransition(target, retained, original.input);
-  const value = mutateNanoHostRuntimeTarget({ sqlite }, original.input);
+  let closedPlacement: NanoHostEpochPlacement | null = null;
+  if (closes && target) {
+    const closingGeneration = facts.kind === 'restart' ? target.generation : facts.closedGeneration;
+    if (target.ready && closingGeneration === target.generation && original.retirement) {
+      // Close readiness and retain the original coordinates for a later Vault owner pass.
+      beginNanoHostEpochRetirement(sqlite, original.retirement);
+      target = readTransitionTarget(sqlite, facts);
+      retained = readRetainedTargetState(target?.epochFence);
+      fence = retained?.placement ?? null;
+    }
+    if (target?.ready === 0 && fence?.generation === String(closingGeneration)) {
+      // The exact retiring placement can still close after an allocation but before readiness.
+      // An unrelated stale disconnect cannot advance any Host history.
+      closedPlacement = fence;
+    }
+  }
+
+  assertNanoHostEpochTransition(target, retained, facts);
+  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts);
   if (value) {
+    if (closedPlacement) recordPhysicalEpochClose(sqlite, closedPlacement);
+    if (facts.kind === 'ready') recordPhysicalEpochReadiness(sqlite, facts, fence);
     replaceTargetState(
       sqlite,
       {

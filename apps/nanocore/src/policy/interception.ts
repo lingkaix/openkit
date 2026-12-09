@@ -313,6 +313,79 @@ export class PolicyInterception {
     return true;
   }
 
+  /** Rechecks current human and process restrictions without opening a new Login use or Policy decision. */
+  allowsRoutineLoginClose(input: {
+    readonly coreDb: CoreDb;
+    readonly pkg: AgentEnvironmentPackage;
+    readonly store: Pick<GoalTaskPolicyReadPort, 'getTurn'>;
+    readonly serverDocument: unknown;
+    readonly workspaceDocument: unknown;
+  }): boolean {
+    const { coreDb, pkg, store } = input;
+    const { scope } = pkg;
+    const userId = responsibleUserIdForActor(scope.triggerActor);
+    if (!userId) return false;
+    const server = readAdmittedPolicyDocument(coreDb, input.serverDocument);
+    const workspace = readCurrentWorkspacePolicy({
+      coreDb,
+      workspaceId: scope.workspaceId,
+      policy: input.workspaceDocument ?? EMPTY_POLICY_DOCUMENT,
+    });
+    const now = Date.now();
+    const subject = PolicySubjectV1Schema.parse({
+      principal: { kind: 'human', id: userId },
+      onBehalfOf: null,
+      actor: { kind: 'agent', id: pkg.agent.agentId, responsibleUserId: userId },
+      responsibleHumanId: userId,
+      credentialKind: 'worker-package',
+      process: { workspaceId: scope.workspaceId, threadId: scope.threadId, turnId: scope.turnId },
+    });
+    return [server, workspace].every(
+      (document) =>
+        currentWorkerLineageWorkspaceAuthority(
+          coreDb,
+          { ...scope, packageSnapshotId: pkg.snapshotId },
+          'vault.use',
+          true,
+          {
+            policy: {
+              document,
+              now,
+              subject,
+              authorCurrent: (id) =>
+                document === server
+                  ? isCurrentServerPolicyAuthor(coreDb, id)
+                  : !!currentWorkspaceAuthority(
+                      coreDb,
+                      scope.workspaceId,
+                      { kind: 'user', id },
+                      'vault.use',
+                      true,
+                      undefined,
+                      { retainedPolicyAuthor: true }
+                    ),
+              anchorCurrent: (anchor) => {
+                if (anchor.owner.kind === 'server')
+                  return anchor.kind === 'server' && anchor.id === 'server';
+                if (
+                  anchor.owner.kind !== 'workspace' ||
+                  anchor.owner.workspaceId !== scope.workspaceId
+                )
+                  return false;
+                if (anchor.kind === 'workspace') return anchor.id === scope.workspaceId;
+                return (
+                  anchor.kind === 'turn' &&
+                  !isSealedTurnTerminal(
+                    store.getTurn(scope.workspaceId, scope.threadId, anchor.id).status
+                  )
+                );
+              },
+            },
+          }
+        ) !== null
+    );
+  }
+
   /** Repeats the actual caller, Coordinator and optional Task composition for all governed Vault operations. */
   static readVaultAuthority(input: {
     readonly coreDb: CoreDb;
@@ -468,7 +541,6 @@ export class PolicyInterception {
       )?.record as ReturnType<ThreadVisibilityReadPort['getThread']> | undefined;
       if (
         contributor.workspaceId !== workspaceId ||
-        contributor.responsibleUserId !== userId ||
         !thread ||
         !target ||
         !isThreadVisible(owner, thread, userId, false, 'thread.read', {

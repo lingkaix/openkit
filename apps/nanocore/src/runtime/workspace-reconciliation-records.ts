@@ -9,7 +9,12 @@ export {
   recordWorkspaceCaptureRecovery,
   recordWorkspaceReconciliationRecord,
 } from '../storage/workspace-reconciliation-records.js';
-export { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+export {
+  listWorkspaceReconciliationRecords,
+  type VerifiedWorkspaceCapture,
+  verifyWorkspaceCaptureAtGateInDb,
+  verifyWorkspaceCaptureSourcesAtGate,
+} from './workspace-reconciliation-read.js';
 
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
@@ -32,7 +37,10 @@ import {
 } from './worker-backend-session-records.js';
 import { getWorkerStorageBindingForSandbox } from './worker-storage-binding-records.js';
 import { workerStorageScopeDigest } from './worker-storage-bindings.js';
-import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  matchesCompletedWorkspaceCaptureRecovery,
+} from './workspace-reconciliation-read.js';
 import {
   readRawWorkspaceCapture,
   readWorkspaceCollection,
@@ -42,21 +50,22 @@ import {
 
 export { resolveWorkspaceReconciliationRecord } from '../storage/workspace-reconciliation-decision.js';
 
-/** Returns the code-owned keys for the three original capture boundaries. */
+/** Returns the code-owned keys for the four original capture boundaries. */
 function workspaceCaptureCollectionIds(packageSnapshotId: string): string[] {
   const hash = createHash('sha256').update(packageSnapshotId).digest('hex');
-  return ['turn-end', 'release', 'successor'].map((boundary) => `${boundary}-${hash}`);
+  return ['turn-end', 'release', 'successor', 'launch'].map((boundary) => `${boundary}-${hash}`);
 }
 
-/** Selects an explicit teardown decision for one of the original package's capture keys. */
+/** Selects an explicit teardown decision for the original package's capture at one exact boundary. */
 export function hasAbandonedWorkspaceCapture(
   db: WorkspaceDb,
-  anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'workspaceId' | 'packageSnapshotId'>
+  anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'workspaceId' | 'packageSnapshotId'>,
+  boundary: 'turn-end' | 'release' | 'successor' | 'launch'
 ): boolean {
-  const keys = workspaceCaptureCollectionIds(anchor.packageSnapshotId);
+  const key = `${boundary}-${createHash('sha256').update(anchor.packageSnapshotId).digest('hex')}`;
   return listWorkspaceReconciliationRecords(db, anchor.workspaceId).some(
     (record) =>
-      keys.some((key) => record.id === `wrr_capture_${key}`) &&
+      record.id === `wrr_capture_${key}` &&
       record.stateBefore === 'requires-human' &&
       record.stateAfter === 'unrecoverable' &&
       record.retentionDecision === 'teardown-backend' &&
@@ -311,7 +320,13 @@ export async function hasPendingWorkspaceCapture(
         ))
     )
       throw new Error('Accepted Workspace capture conflicts with its original source.');
-    if (receipt && !prior) continue;
+    if (
+      receipt &&
+      (!prior ||
+        ((!source || prior.backendHandleSummary.candidateDigest !== null) &&
+          matchesCompletedWorkspaceCaptureRecovery(prior, owner, identity, receipt)))
+    )
+      continue;
     if (
       receipt &&
       prior &&

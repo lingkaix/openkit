@@ -6,6 +6,7 @@ import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   hasCoreIdleCleanupConsumption,
+  readCoreIdleDeleteReceipt,
   readSandboxReleaseRefusalFence,
 } from './core-journal-records.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
@@ -21,12 +22,17 @@ import {
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostExactDeleteDigest,
+  type NanoHostCreatorSession,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
-import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+  type WorkerBackendSessionRecord,
+} from './worker-backend-session-records.js';
 import type { WorkerGovernanceBackendSessionIdentity } from './worker-governance-backend.js';
 
 /** Transient selected action; its physical owner rechecks the addressed revision and provenance. */
@@ -38,15 +44,26 @@ export interface IdleCleanupSelection {
   readonly sandboxBindingRef: string;
 }
 
+/** Reads the creator that keys the incarnation's idle Delete; a missing creator never falls back. */
+function readIdleCreator(
+  nanoHost: NanoHostCoreReads,
+  session: WorkerBackendSessionRecord
+): NanoHostCreatorSession {
+  const creator = nanoHost.readCreator(session);
+  if (creator.state !== 'ready') throw new NanoHostCleanupFencePendingError();
+  if (!creator.value) throw new Error('NanoHost Delete has no original Sandbox creator.');
+  return creator.value;
+}
+
 /** Reads the positive delete from the exact idle journal and its original linked consumption. */
 export function readConsumedIdleDelete(
   db: CoreDb,
-  session: WorkerBackendSessionRecord
-): Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null {
-  const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
-  const { requestId } = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-    attemptId: session.attemptId,
-    sandboxId,
+  session: WorkerBackendSessionRecord,
+  creator: NanoHostCreatorSession
+) {
+  const { requestId } = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+    attemptId: creator.attemptId,
+    sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
   });
   const execution = {
     owner: { kind: 'server' as const },
@@ -63,6 +80,7 @@ export function readConsumedIdleDelete(
     !requestId ||
     root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     root.workId !== requestId ||
+    root.phase !== 'closed' ||
     original.state !== 'completed' ||
     original.control.kind !== 'release' ||
     original.control.attemptId !== session.attemptId ||
@@ -74,17 +92,49 @@ export function readConsumedIdleDelete(
     !original.carriage.bindingRef ||
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
-    !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]) ||
-    !hasCoreIdleCleanupConsumption(db, original)
+    !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch)
+  )
+    return null;
+  const receipt = readCoreIdleDeleteReceipt(db, original);
+  if (
+    !receipt ||
+    !('state' in receipt.result) ||
+    receipt.result.incarnationId !==
+      nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
+    receipt.observer.deploymentId !== session.deploymentId
   )
     return null;
   const ended = readExecutionJournalEndedStep(db, ref);
   return {
-    kind: 'idle-deleted',
+    kind: 'idle-deleted' as const,
     requestId,
     observedAt: new Date(Number(ended.span.endTimeUnixNano / 1_000_000n)).toISOString(),
+    observer: receipt.observer,
+    result: receipt.result,
   };
+}
+
+/**
+ * Reads the idle authority that stands in for a closing fence on the M6 retirement chain: the
+ * attempt is closed, its original idle journal consumed the creator-keyed Delete, and every member
+ * of the incarnation is disposed. No fence is committed and the attempt is never reopened.
+ */
+export function readIdleDeleteAuthority(
+  core: CoreDb,
+  native: Parameters<typeof getWorkerBackendSession>[0],
+  attemptId: string
+) {
+  const attempt = requireSchedulerExecutionAttempt(core, attemptId);
+  const session = getWorkerBackendSession(native, attemptId);
+  const creator = session && readNanoHostCreatorForSession(native, session);
+  const consumed =
+    attempt.phase === 'closed' && creator && readConsumedIdleDelete(core, session, creator);
+  if (!consumed) return null;
+  const members = native.sqlite
+    .prepare('SELECT state FROM sandbox_participants WHERE sandbox_incarnation = ?')
+    .pluck()
+    .all(nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId));
+  return members.length > 0 && members.every((state) => state === 'disposed') ? consumed : null;
 }
 
 /** One ordinary next-step owner for the existing Core idle-cleanup definition. */
@@ -191,11 +241,18 @@ export class ExecutionReconciler {
       throw new Error('Idle cleanup join has no exact retained backend owner.');
     let deleted: Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | undefined;
     let residentBinding: string | undefined;
+    const creator = readIdleCreator(nanoHost, session);
     for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
-      const request = createNanoHostEffectRequest(session, session.attemptId, operation, {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
-      });
+      const request =
+        operation === 'bridge.close'
+          ? createNanoHostEffectRequest(session, session.attemptId, operation, {
+              attemptId: session.attemptId,
+              sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+            })
+          : createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+              attemptId: creator.attemptId,
+              sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+            });
       const executionId = `idle-cleanup:${request.requestId}`;
       if (!db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id = ?').get(executionId))
         continue;
@@ -220,7 +277,7 @@ export class ExecutionReconciler {
         throw new Error('Idle cleanup completion conflicts with its retained owner.');
       residentBinding = original.carriage.bindingRef;
       if (operation === 'sandbox.delete')
-        deleted = readConsumedIdleDelete(db, session) ?? undefined;
+        deleted = readConsumedIdleDelete(db, session, creator) ?? undefined;
     }
     if (residentBinding !== undefined && deleted) {
       const resident = nanoHost.readResident(residentBinding);
@@ -331,16 +388,17 @@ export class ExecutionReconciler {
     if (target.physicalEpoch !== session.originPhysicalEpoch)
       throw new NanoHostCleanupFencePendingError();
     if (startsRefusal) return { ...selected, action: 'retire-refusal' };
+    const creator = readIdleCreator(nanoHost, session);
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
       if (operation === 'sandbox.delete') {
-        if (!isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]))
+        if (!readConsumedIdleDelete(db, session, creator))
           throw new NanoHostCleanupFencePendingError();
         return { ...selected, action: 'release' };
       }
-      const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
-        attemptId: session.attemptId,
-        sandboxId: nanoHostSandboxIdFromBackendSessionId(session.backendSessionId),
+      const next = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+        attemptId: creator.attemptId,
+        sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
       });
       if (
         !db.sqlite

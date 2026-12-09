@@ -7,6 +7,7 @@ import {
 import {
   getWorkerBackendSession,
   getWorkerBackendSessionByPackage,
+  readNanoHostCreatorForSession,
 } from '../runtime/worker-backend-session-records.js';
 import type { NanoHostCoreReads } from './control-kernel-port.js';
 import type { StorageResult } from './storage-owner.js';
@@ -34,6 +35,8 @@ export function createNanoHostCoreReads(owner: {
           ? getWorkerBackendSession({ sqlite }, key.attemptId)
           : getWorkerBackendSessionByPackage({ sqlite }, key.packageSnapshotId)
       ),
+    readCreator: (session) =>
+      owner.read((sqlite) => readNanoHostCreatorForSession({ sqlite }, session)),
     readResident: (binding) =>
       owner.read((sqlite) => {
         const row = sqlite

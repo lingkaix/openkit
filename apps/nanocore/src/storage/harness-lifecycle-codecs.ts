@@ -1,8 +1,10 @@
+import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 
 const identity = z.string().min(1);
 const timestamp = identity;
+
 const operation = z.enum([
   'session.open',
   'session.inspect',
@@ -45,6 +47,15 @@ const retainedRuntimeEnvCheckVersionSchema = RuntimeEnvCheckVersionCoreSchema.pa
     Number(value.targetEnvVarName !== undefined) + Number(value.targetPath !== undefined) === 1
 );
 
+/** The existing sealed inspection cell shared by the original command and wait owners. */
+const NanoHostSealedInspectionSlotSchema = z.strictObject({
+  harnessInstanceId: identity,
+  bindingRef: identity,
+  operationId: z.string().regex(/^[0-9a-f]{64}$/),
+  sequence: z.number().int().nonnegative().safe(),
+  commandFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
 const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -77,6 +88,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       timestamp,
       incoming: z
         .object({
+          attemptId: identity,
           workspaceId: identity,
           threadId: identity,
           turnId: identity,
@@ -106,6 +118,8 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('harness.claim-idle-capture-drain'),
+      memberHandoff: z.literal(true).optional(),
+      successorAttemptId: identity.optional(),
       harnessBindingRef: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
@@ -114,7 +128,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       sandboxBindingRef: identity,
       originPhysicalEpoch: identity,
     })
-    .strict(),
+    .strict()
+    .refine(
+      (value) => !value.memberHandoff || value.successorAttemptId !== undefined,
+      'Warm member handoff requires its durable successor attempt.'
+    ),
   z
     .object({
       kind: z.literal('session-binding.initialize-check-versions'),
@@ -136,6 +154,34 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   z.object({ kind: z.literal('sandbox.restore-admission'), sandboxRuntimeId: identity }).strict(),
+  z.strictObject({
+    kind: z.literal('worker-retirement.cover'),
+    attemptId: identity,
+    expectedRevision: z.number().int().positive().safe(),
+    requestDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    timestamp,
+  }),
+  z.strictObject({
+    kind: z.literal('sandbox.dispose-idle-members'),
+    attemptId: identity,
+    expectedRevision: z.number().int().positive().safe(),
+    priorEpoch: z
+      .strictObject({
+        stop: SandboxPhysicalStopResultSchema,
+        observingGeneration: z.number().int().positive().safe(),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('sandbox.seal-stopped-ingress'),
+    attemptId: identity,
+    fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    observingGeneration: z.number().int().positive().safe(),
+    retainedReleaseProof: z.literal(true).optional(),
+    noSendInspection: NanoHostSealedInspectionSlotSchema.optional(),
+    stop: SandboxPhysicalStopResultSchema,
+    timestamp,
+  }),
   z.object({ kind: z.literal('sandbox.remove-for-harness'), harnessInstanceId: identity }).strict(),
   z.object({ kind: z.literal('sandbox.remove-by-binding'), sandboxBindingRef: identity }).strict(),
   z.object({ kind: z.literal('harness.drain'), harnessBindingRef: identity, timestamp }).strict(),
@@ -144,6 +190,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('sandbox.drain'),
       sandboxBindingRef: identity,
       originPhysicalEpoch: identity,
+      retiredWorkspaceId: identity.optional(),
     })
     .strict(),
   z
@@ -187,6 +234,14 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('operation.queue'),
+      participantClaim: z
+        .strictObject({
+          attemptId: identity,
+          agentId: identity,
+          packageSnapshotId: identity,
+          exposureDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+        })
+        .optional(),
       prepared: z.object({ command, wireBody: body }).strict(),
       body,
       harnessInstanceId: identity,

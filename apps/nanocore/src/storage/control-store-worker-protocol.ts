@@ -113,6 +113,10 @@ import {
 } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
+  StoredCollectionResultSchema,
+  WorkspaceCollectionIdentitySchema,
+} from '../runtime/workspace-snapshot-chain.js';
+import {
   type ControlMaterialCommandResult,
   ControlMaterialCommandResultSchema,
   type ControlMaterialWireInput,
@@ -224,6 +228,8 @@ import {
   ControlCoreJournalRefusalSchema,
   ControlCoreNanoHostAcceptedFinalResultSchema,
   ControlCoreNanoHostFinalDecisionSchema,
+  type ControlCoreNanoHostResultInput,
+  ControlCoreNanoHostResultInputSchema,
   type ControlNanoHostAttemptAbandonmentInput,
   ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
@@ -279,6 +285,7 @@ import {
   NanoHostHarnessCloseProofSchema,
   NanoHostUnenqueuedTurnStartSchema,
   NanoHostWorkerRecoveryState,
+  NanoHostWorkerRetirementCoveredSchema,
   NanoHostWorkspaceCleanupProofSchema,
 } from './nanohost-recovery-codecs.js';
 import {
@@ -904,6 +911,7 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
         }),
         NanoHostWorkspaceCleanupProofSchema,
         NanoHostHarnessCloseProofSchema,
+        NanoHostWorkerRetirementCoveredSchema,
       ])
       .optional(),
   }),
@@ -948,6 +956,7 @@ const nanoHostRecoveryClassificationInput = z
       Boolean(workspaceIdentity) ===
       (classification.kind === 'transition' &&
         (classification.cleanupResult?.kind === 'workspace-cleaned' ||
+          classification.cleanupResult?.kind === 'worker-retirement-covered' ||
           (classification.toState === 'physical-cleaned' &&
             classification.cleanupResult?.kind === 'harness-close')))
   );
@@ -1005,6 +1014,9 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
         | 'operation.settle'
         | 'session-binding.open'
         | 'runtime.create'
+        | 'sandbox.seal-stopped-ingress'
+        | 'sandbox.dispose-idle-members'
+        | 'worker-retirement.cover'
         | 'harness.claim-idle-capture-drain';
     }
   > =>
@@ -1013,6 +1025,9 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
     input.kind === 'operation.settle' ||
     input.kind === 'session-binding.open' ||
     input.kind === 'runtime.create' ||
+    input.kind === 'sandbox.seal-stopped-ingress' ||
+    input.kind === 'sandbox.dispose-idle-members' ||
+    input.kind === 'worker-retirement.cover' ||
     input.kind === 'harness.claim-idle-capture-drain'
 );
 
@@ -1034,7 +1049,23 @@ const nanoHostIdleSandboxAuthority = z.strictObject({
     .optional(),
 });
 
+/** Capture gate scope: one attempt and its required boundary, or every anchor on one Sandbox. */
+const nanoHostCaptureGateInput = z.union([
+  z.strictObject({
+    attemptId: z.string().min(1),
+    requiredBoundary: z.enum(['turn-end', 'release', 'successor']),
+    successorAttemptId: z.string().min(1).optional(),
+  }),
+  z.strictObject({ sandboxBindingRef: z.string().min(1) }),
+]);
+/** Scope of one storage-worker capture gate read. */
+export type NanoHostCaptureGateInput = z.infer<typeof nanoHostCaptureGateInput>;
+
 const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('capture-gate'),
+    input: nanoHostCaptureGateInput,
+  }),
   z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),
   z.strictObject({
     kind: z.literal('runtime-target'),
@@ -1042,7 +1073,11 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('begin-retirement'), input: nanoHostEpochPlacement }),
   z.strictObject({ kind: z.literal('stage-invalidation'), input: nanoHostEpochIntent }),
-  z.strictObject({ kind: z.literal('settle-invalidation'), input: nanoHostEpochReceipt }),
+  z.strictObject({
+    kind: z.literal('settle-invalidation'),
+    input: nanoHostEpochReceipt,
+    coveredPlacement: nanoHostEpochPlacement.optional(),
+  }),
   z.strictObject({
     kind: z.literal('harness-lifecycle'),
     input: ControlHarnessLifecycleInputSchema.nanoHostLocal,
@@ -1113,6 +1148,14 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('worker-storage-binding'),
     input: ControlWorkerStorageInputSchema.refine((input) => input.kind !== 'purge-pending'),
+    reservation: z
+      .strictObject({
+        attemptId: z.string().min(1),
+        coreIdentity: z.string().regex(/^\d+:\d+$/),
+        incarnationId: z.string().min(1),
+        sandboxId: z.string().min(1),
+      })
+      .optional(),
   }),
   z.strictObject({
     kind: z.literal('worker-storage-purge'),
@@ -1123,11 +1166,19 @@ const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
 
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
+  | {
+      readonly kind: 'capture-gate';
+      readonly input: NanoHostCaptureGateInput;
+    }
   | { readonly kind: 'transport'; readonly input: ControlNanoHostTransportInput }
   | { readonly kind: 'runtime-target'; readonly input: NanoHostRuntimeTargetTransition }
   | { readonly kind: 'begin-retirement'; readonly input: NanoHostEpochPlacement }
   | { readonly kind: 'stage-invalidation'; readonly input: NanoHostEpochInvalidation }
-  | { readonly kind: 'settle-invalidation'; readonly input: NanoHostEpochReceipt }
+  | {
+      readonly kind: 'settle-invalidation';
+      readonly input: NanoHostEpochReceipt;
+      readonly coveredPlacement?: NanoHostEpochPlacement;
+    }
   | {
       readonly kind: 'harness-lifecycle';
       readonly input: z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>;
@@ -1184,7 +1235,16 @@ export type NanoHostOwnerMutation =
       readonly kind: 'cleanup-only-classification';
       readonly input: z.infer<typeof cleanupOnlyClassification>;
     }
-  | { readonly kind: 'worker-storage-binding'; readonly input: NanoHostLocalWorkerStorageInput }
+  | {
+      readonly kind: 'worker-storage-binding';
+      readonly input: NanoHostLocalWorkerStorageInput;
+      readonly reservation?: {
+        readonly attemptId: string;
+        readonly coreIdentity: string;
+        readonly incarnationId: string;
+        readonly sandboxId: string;
+      };
+    }
   | {
       readonly kind: 'worker-storage-purge';
       readonly input: Extract<ControlWorkerStorageInput, { kind: 'purge-pending' }>;
@@ -1209,6 +1269,15 @@ const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
 ]) satisfies z.ZodType<StorageResult<'nanohost', ControlRuntimeTargetResult>>;
 
 const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('capture-gate'),
+    value: z.array(
+      z.strictObject({
+        identity: WorkspaceCollectionIdentitySchema,
+        result: StoredCollectionResultSchema,
+      })
+    ),
+  }),
   z.strictObject({ kind: z.literal('transport'), value: ControlNanoHostTransportResultSchema }),
   z.strictObject({ kind: z.literal('runtime-target'), value: nanoHostTargetResultSchema }),
   z.strictObject({ kind: z.literal('begin-retirement'), value: z.null() }),
@@ -1703,7 +1772,7 @@ export interface UnscopedOpenFile {
 /**
  * Trusted internal database-worker requests.
  *
- * An id is transient message correlation, never a replacement command receipt. A database key denotes an already-admitted physical scope, not new ownership. The host must cap outstanding writes before postMessage using the same pending bound: a worker-side cap alone cannot bound a blocked MessagePort's backlog. Pure reads use separate read-only/query_only connections and do not use this API.
+ * An id is transient message correlation, never a replacement command receipt. A database key denotes an already-admitted physical scope, not new ownership. The host must cap outstanding writes before postMessage using the same pending bound: a worker-side cap alone cannot bound a blocked MessagePort's backlog. The typed NanoHost observations use an exact query-only connection on the owner worker.
  */
 export type ControlWorkerCommand =
   | { readonly operation: 'shutdown' }
@@ -1731,6 +1800,8 @@ export type ControlWorkerCommand =
           /** Admitted private Storage binding; never derived from an incoming content locator. */
           readonly contentMount?: ControlProductContentMount;
           /** Transient physical proof from the client's unscoped admission gate. */
+          /** Exact existing Workspace file selected by the original Core scope read. */
+          readonly workspaceOpeningIdentity?: string;
           readonly unscopedFile?: UnscopedOpenFile;
         }
       | {
@@ -1906,7 +1977,10 @@ export type ControlWorkerCommand =
       | { readonly operation: 'worker-storage-binding'; readonly input: ControlWorkerStorageInput }
       | {
           readonly operation: 'core-journal';
-          readonly input: ControlCoreJournalInput | ControlCoreImageResult;
+          readonly input:
+            | ControlCoreJournalInput
+            | ControlCoreImageResult
+            | ControlCoreNanoHostResultInput;
           readonly nanoHostOwnerIdentity?: string;
           readonly workspaceOwnerIdentity?: string;
         }
@@ -3309,7 +3383,10 @@ export function controlWorkObservationTransferSize(
  * @param value Proposed message including its transient correlation header.
  * @returns Whether every effect/assertion is supported; unknown fields fail closed.
  */
-export function isControlWorkerRequest(value: unknown): value is ControlWorkerRequest {
+export function isControlWorkerRequest(
+  value: unknown,
+  allowNanoHostResult = false
+): value is ControlWorkerRequest {
   if (
     !isRecord(value) ||
     value.version !== CONTROL_WORKER_VERSION ||
@@ -3453,6 +3530,7 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
           'serverOwner',
           'migrateServerOwner',
           'communicationExpiryPolicy',
+          'workspaceOpeningIdentity',
           'unscopedFile',
         ]
       ) &&
@@ -3472,6 +3550,13 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
           (value.unscopedFile.leaf === null ||
             (typeof value.unscopedFile.leaf === 'string' &&
               /^\d+:\d+$/.test(value.unscopedFile.leaf))))) &&
+      (value.workspaceOpeningIdentity === undefined ||
+        (!value.create &&
+          value.initialize === 'workspace' &&
+          isRecord(value.productOwner) &&
+          value.productOwner.kind === 'workspace' &&
+          typeof value.workspaceOpeningIdentity === 'string' &&
+          /^\d+:\d+$/.test(value.workspaceOpeningIdentity))) &&
       (value.migrateServerOwner === undefined ||
         (value.migrateServerOwner === true && value.serverOwner !== undefined && !value.create)) &&
       (value.communicationExpiryPolicy === undefined ||
@@ -3606,7 +3691,12 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
     const parsed = ControlVaultInputSchema.safeParse(value.input);
     if (!parsed.success) return false;
     if (value.policyRead && parsed.data.kind !== 'thread-login-activate') return false;
-    if (value.nanoHostPeers !== undefined && !vaultNanoHostPeerScope(parsed.data)) return false;
+    if (
+      value.nanoHostPeers !== undefined &&
+      !vaultNanoHostPeerScope(parsed.data) &&
+      parsed.data.kind !== 'receipt-create'
+    )
+      return false;
     if (
       value.nanoHostPeers !== undefined &&
       !nanoHostProofPeers.safeParse(value.nanoHostPeers).success
@@ -3871,7 +3961,9 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         (typeof value.workspaceOwnerIdentity === 'string' &&
           /^\d+:\d+$/.test(value.workspaceOwnerIdentity))) &&
       (ControlCoreJournalInputSchema.safeParse(value.input).success ||
-        ControlCoreImageResultSchema.safeParse(value.input).success) &&
+        ControlCoreImageResultSchema.safeParse(value.input).success ||
+        (allowNanoHostResult &&
+          ControlCoreNanoHostResultInputSchema.safeParse(value.input).success)) &&
       Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
     );
   if (value.operation === 'worker-image')
@@ -4143,7 +4235,12 @@ export function isControlWorkerRequest(value: unknown): value is ControlWorkerRe
         value.operation === 'journal' &&
         typeof value.input === 'object' &&
         value.input !== null &&
-        Reflect.get(value.input, 'kind') === 'cancel-untouched-preparation';
+        [
+          'cancel-untouched-preparation',
+          'resolve-covered-collection-loss',
+          'retain-original-stop',
+          'settle-sealed-inspection',
+        ].includes(Reflect.get(value.input, 'kind'));
       return (
         exactFields(value, [...scoped, 'input', ...(guardedJournal ? ['nanoHostPeers'] : [])]) &&
         (!guardedJournal || nanoHostProofPeers.safeParse(value.nanoHostPeers).success) &&

@@ -505,7 +505,7 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
     f.assertNoEffects();
   });
 
-  it('S4P W5 — reruns S1 HP16 unused Worker preparation anchor recovery, preserves handoff and clears checkpoint separately with zero Host effects', async () => {
+  it('S4P W5 [S5-M5-HP16-PRE-EFFECT-CONTROL] — proves the unused S1 HP16 anchor before clearing its checkpoint, with zero Host effects', async () => {
     const { hasWorkerCheckpointNeverSubmittedProof } = await import('./worker-recovery.js');
     const f = await stoppedAnchoredWorker('anchor-ack');
     expect(f.backendSession()).toMatchObject({

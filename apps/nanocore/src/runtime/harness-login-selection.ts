@@ -6,13 +6,25 @@ import type {
 import { responsibleUserIdForActor, workspaceIdForOwner } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
-import { currentScheduledTurnWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  currentScheduledTurnWorkspaceAuthority,
+  currentSchedulerAdmissionWorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { listProducts, readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
-import { type NativeThreadLogin, NativeThreadLoginSchema } from '../storage/native-thread-login.js';
+import {
+  type NativeThreadLogin,
+  NativeThreadLoginSchema,
+  nextNativeThreadLogin,
+} from '../storage/native-thread-login.js';
 import {
   getVaultGrant,
   getVaultInjectionPlan,
@@ -34,11 +46,17 @@ import {
   selectHarnessLogin,
 } from '../vault/login-selection.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import {
+  readSchedulerRetirementSelectionContext,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempt-records.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
 import type { PrepareAgentSessionForTurnInput } from './types.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
-import { assertCredentialGrantShapeMatchesDeclaration } from './worker-credential-authority.js';
+import {
+  assertCredentialGrantShapeMatchesDeclaration,
+  assertCurrentWorkerCredentialAuthority,
+} from './worker-credential-authority.js';
 import type { WorkerGovernanceNativeResume } from './worker-governance-backend.js';
 
 /** Original redacted selection observation; descriptive only, never authority or retained AEP state. */
@@ -63,31 +81,86 @@ export interface PreparedHarnessLoginSelection {
   readonly grantId: string;
   readonly referenceId: string;
   readonly materialGeneration: number;
-  /** Actual predecessor facts, including absence, remain unchanged until activation. */
+  /** Original affinity read before any predecessor retirement. */
   readonly threadLogin: NativeThreadLogin | null;
+  /** Exact Thread revision in the admitted Workspace database generation. */
+  readonly thread: HarnessLoginThreadRead;
+  /** Workspace ACK read-back from this preparation's own predecessor close. */
+  readonly departure?: HarnessLoginDeparture & { readonly agentSessionId: string };
   readonly predecessorGrantId: string | null;
   /** Captured from this composition only; later configuration and quota cannot reconstruct it. */
   readonly preferenceSkip?: HarnessLoginPreferenceSkip;
 }
 
+/** Canonical affinity and compare token in one selected Workspace generation. */
+export interface HarnessLoginThreadRead {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly databasePath: string;
+  readonly revision: number;
+  readonly login: NativeThreadLogin | null;
+}
+
+/** Exact acknowledged successor of the prepared Thread read. */
+export interface HarnessLoginDeparture {
+  readonly preLogin: NativeThreadLogin;
+  readonly postLogin: NativeThreadLogin;
+  readonly postRevision: number;
+}
+
 /** Reads canonical private affinity without allocating or repairing a Workspace. */
-function readLogin(
-  coreDb: CoreDb,
-  input: PrepareAgentSessionForTurnInput
-): NativeThreadLogin | null {
-  const workspaceId = workspaceIdForOwner(input.turn.owner);
-  const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceId);
+export function readHarnessLoginThread(db: WorkspaceDb, threadId: string): HarnessLoginThreadRead {
+  const thread = readProduct(
+    db.sqlite,
+    { kind: 'workspace', workspaceId: db.workspaceId },
+    'thread',
+    threadId
+  );
+  if (!thread) throw unavailable();
+  return {
+    workspaceId: db.workspaceId,
+    threadId,
+    databasePath: db.sqlite.name,
+    revision: thread.revision,
+    login:
+      thread.record.login === undefined ? null : NativeThreadLoginSchema.parse(thread.record.login),
+  };
+}
+
+/** Recognizes only the immediate postimage of the acknowledged original close. */
+export function readHarnessLoginDeparture(
+  before: HarnessLoginThreadRead,
+  after: HarnessLoginThreadRead,
+  completedAt: string
+): HarnessLoginDeparture | undefined {
+  const preLogin = before.login;
+  if (!preLogin?.referenceId) return undefined;
+  const postLogin = nextNativeThreadLogin(preLogin, null, completedAt);
+  const postRevision = before.revision + 1;
+  if (!isDeepStrictEqual(after, { ...before, revision: postRevision, login: postLogin }))
+    return undefined;
+  return { preLogin, postLogin, postRevision };
+}
+
+/** Compares the original or acknowledged close revision without accepting arbitrary affinity drift. */
+export function assertPreparedHarnessLoginThread(
+  current: HarnessLoginThreadRead,
+  selection: PreparedHarnessLoginSelection
+): void {
+  const expected = selection.departure
+    ? {
+        ...selection.thread,
+        revision: selection.departure.postRevision,
+        login: selection.departure.postLogin,
+      }
+    : selection.thread;
+  if (!isDeepStrictEqual(current, expected)) throw unavailable();
+}
+
+function readLogin(coreDb: CoreDb, input: PrepareAgentSessionForTurnInput): HarnessLoginThreadRead {
+  const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
   try {
-    const thread = readProduct(
-      db.sqlite,
-      { kind: 'workspace', workspaceId },
-      'thread',
-      input.turn.threadId
-    );
-    if (!thread) throw unavailable();
-    return thread.record.login === undefined
-      ? null
-      : NativeThreadLoginSchema.parse(thread.record.login);
+    return readHarnessLoginThread(db, input.turn.threadId);
   } finally {
     db.sqlite.close();
   }
@@ -247,7 +320,8 @@ export function prepareHarnessLoginSelection(
     )
   )
     throw unavailable();
-  const threadLogin = readLogin(coreDb, input);
+  const thread = readLogin(coreDb, input);
+  const threadLogin = thread.login;
   const previous = predecessor?.credentials.declarations.find(
     (value) =>
       value.visibility === 'runtime-token' &&
@@ -363,6 +437,7 @@ export function prepareHarnessLoginSelection(
     referenceId: row.candidate.referenceId,
     materialGeneration: row.candidate.materialGeneration,
     threadLogin,
+    thread,
     predecessorGrantId: previous?.vaultGrantId ?? null,
     ...(preferenceSkip ? { preferenceSkip } : {}),
   };
@@ -382,11 +457,12 @@ export function assertPreparedHarnessLoginSelection(
     input,
     selection.authored,
     [agentSessionId],
-    selection.threadLogin,
+    selection.departure?.postLogin ?? selection.threadLogin,
     refreshBusy,
     now
   );
-  if (!isDeepStrictEqual(readLogin(coreDb, input), selection.threadLogin)) throw unavailable();
+  const current = readLogin(coreDb, input);
+  assertPreparedHarnessLoginThread(current, selection);
   const selected = rows.find(({ grant }) => grant.grantId === selection.grantId);
   if (
     !selected ||
@@ -402,12 +478,16 @@ export function assertPreparedHarnessLoginSelection(
     )
   )
     throw unavailable();
-  if (
-    selection.threadLogin?.referenceId !== selection.referenceId &&
-    selected.candidate.lastLeftAt !== undefined &&
-    Date.parse(now) - selected.candidate.lastLeftAt < 60_000
-  )
+  try {
+    nextNativeThreadLogin(
+      current.login ?? undefined,
+      selection.referenceId,
+      now,
+      selection.departure?.preLogin.referenceId ?? undefined
+    );
+  } catch {
     throw unavailable();
+  }
 }
 
 /** Substitutes only the exact authored requirement in a freshly composed setup. */
@@ -466,6 +546,7 @@ export interface HarnessLoginReplacementRead {
     readonly declarationId: string;
     readonly planId: string;
     readonly receiptId: string;
+    readonly referenceId: string;
     readonly attemptId: string;
     readonly nativeResume: WorkerGovernanceNativeResume;
   };
@@ -479,7 +560,7 @@ export function readHarnessLoginPredecessor(
   nativeResume: WorkerGovernanceNativeResume,
   previousReceiptId?: string,
   native?: Parameters<typeof getWorkerBackendSession>[0]
-): HarnessLoginReplacementRead | undefined {
+): HarnessLoginReplacementRead {
   const sessions = readHarnessLoginThreadSessions(db, pkg.scope.threadId);
   const source = selectThreadNativeResumeSource(
     sessions.map((session) => ({
@@ -541,7 +622,6 @@ export function readHarnessLoginPredecessor(
     old.scope.threadId !== pkg.scope.threadId
   )
     throw unavailable();
-  if (original.vaultGrantId === declaration.vaultGrantId) return undefined;
   const current = sessions.filter((session) => isCurrentAgentSessionStatus(session.status));
   if (
     isCurrentAgentSessionStatus(source.status) ||
@@ -567,6 +647,7 @@ export function readHarnessLoginPredecessor(
       : [getVaultInjectionReceipt(coreDb, previousReceiptId)].filter((value) => value !== null);
   const completed = receipts.filter(
     (receipt) =>
+      (previousReceiptId !== undefined || receipt.revocationStatus === 'active') &&
       receipt.planId === planId &&
       receipt.grantId === original.vaultGrantId &&
       receipt.agentSessionId === source.id &&
@@ -660,6 +741,7 @@ export function readHarnessLoginPredecessor(
       declarationId: original.id,
       planId,
       receiptId: completed[0]!.receiptId,
+      referenceId: reference.referenceId,
       attemptId: selectedAttempt,
       nativeResume: { ...nativeResume },
     },
@@ -682,7 +764,6 @@ export function assertHarnessLoginReplacement(
     replacement.previousReceiptId,
     native
   );
-  if (!result) throw unavailable();
   assertPreparedHarnessLoginReplacement(coreDb, db, pkg, replacement, result);
   return result;
 }
@@ -711,6 +792,16 @@ export function assertPreparedHarnessLoginReplacement(
   const declaration = record?.retainedSnapshot.credentials.declarations.find(
     (value) => value.id === prepared.predecessor.declarationId
   );
+  const successorDeclaration = pkg.credentials.declarations.find(
+    (value) => value.id === prepared.predecessor.declarationId
+  );
+  const successorReceipt = successorDeclaration
+    ? getVaultInjectionReceipt(coreDb, `receipt_${pkg.snapshotId}_${successorDeclaration.id}`)
+    : null;
+  const originalGeneration = prepared.session.retainedStorage?.attachmentGeneration;
+  const warm =
+    originalGeneration !== undefined &&
+    originalGeneration === prepared.successor.retainedStorage?.attachmentGeneration;
   if (
     !login ||
     login.referenceId !== null ||
@@ -718,11 +809,27 @@ export function assertPreparedHarnessLoginReplacement(
     !receipt ||
     !plan ||
     !declaration ||
+    !successorDeclaration ||
     plan.packageSnapshotId !== prepared.predecessor.packageSnapshotId ||
     plan.injectionVisibility !== 'runtime-token' ||
     receipt.planId !== plan.planId ||
     receipt.grantId !== grant.grantId ||
     receipt.agentSessionId !== prepared.session.id ||
+    receipt.receiptId !== prepared.predecessor.receiptId ||
+    (warm &&
+      (receipt.attemptId !== prepared.predecessor.attemptId ||
+        receipt.exposureClass !== 'guest-direct-bytes' ||
+        !receipt.exposureEndedAt ||
+        receipt.exposureEndedAt !==
+          replacement.clearedLogin.lastLeftAt[prepared.predecessor.referenceId])) ||
+    grant.vaultReferenceId !== prepared.predecessor.referenceId ||
+    (successorReceipt
+      ? receipt.revocationStatus !== 'revoked' ||
+        successorReceipt.planId !== `plan_${pkg.snapshotId}_${successorDeclaration.id}` ||
+        successorReceipt.grantId !== successorDeclaration.vaultGrantId ||
+        successorReceipt.agentSessionId !== pkg.scope.agentSessionId ||
+        successorReceipt.revocationStatus !== 'active'
+      : receipt.revocationStatus !== 'active') ||
     declaration.vaultGrantId !== grant.grantId ||
     !login.lastLeftAt[grant.vaultReferenceId] ||
     !isDeepStrictEqual(login, replacement.clearedLogin) ||
@@ -743,4 +850,173 @@ export function assertPreparedHarnessLoginReplacement(
       )
   )
     throw unavailable();
+}
+
+/** Shared B09 eligibility check used by both Native seals and first-carriage gates at owner clock. */
+export function assertCurrentSchedulerRetirementSelection(
+  coreDb: CoreDb,
+  input: {
+    readonly attemptId: string;
+    readonly stage: 'seal' | 'carriage';
+    readonly expectedBackendId?: string;
+    readonly expectedPackageSnapshotId?: string;
+    readonly expectedWorkspaceId?: string;
+    readonly expectedScope?: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly agentSessionId?: string;
+    };
+    readonly warmHandoff?: boolean;
+    /** Native whole-Sandbox seal: reads the current revision of B's selected storage, which need not be the retired Sandbox's storage. */
+    readonly selectedStorageRevision?: (storageRef: string) => number | undefined;
+    readonly residentStorage?: { readonly workspaceId: string; readonly storageRef: string };
+    /** Native seal: derives the actual work slot from the seal owner's storage bindings. */
+    readonly actualWorkSlotRef?: (slot: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly responsibleUserId: string;
+      readonly storageRef?: string;
+      readonly reuseWorkSlotRef?: string;
+    }) => string;
+    /** Capabilities that the resident Sandbox admitted; a warm member may use only these. */
+    readonly residentCapabilityIds?: readonly string[];
+    /** First carriage reads the selection once: an absent selection then returns null. */
+    readonly whenPresent?: true;
+  }
+): ReturnType<typeof readSchedulerRetirementSelectionContext>['selection'] {
+  function refuse(message: string): never {
+    throw new TurnStartValidationError('recovery_required', message, 409);
+  }
+  const { attempt, entry, selection } = readSchedulerRetirementSelectionContext(
+    coreDb,
+    input.attemptId
+  );
+  if (!selection)
+    return input.whenPresent ? null : refuse('Successor retirement selection is unavailable.');
+  const nowIso = new Date().toISOString();
+  const now = () => nowIso;
+  if (
+    attempt.phase !== 'open' ||
+    (input.stage === 'seal'
+      ? attempt.disposition !== 'not_accepted' ||
+        attempt.operationId !== null ||
+        attempt.deadline !== null
+      : attempt.deadline !== null && !(Date.parse(attempt.deadline) > Date.parse(nowIso))) ||
+    selection.queueEntryId !== attempt.queueEntryId ||
+    selection.admissionHash !== entry.inputHash ||
+    selection.workspaceId !== attempt.workspaceId ||
+    selection.threadId !== attempt.threadId ||
+    selection.turnId !== attempt.turnId ||
+    selection.agentSessionId !== attempt.agentSessionId ||
+    selection.packageSnapshotId !== attempt.inputRef ||
+    selection.agentId !== entry.requestedAgentId ||
+    (input.expectedBackendId !== undefined && attempt.backendId !== input.expectedBackendId) ||
+    (input.expectedPackageSnapshotId !== undefined &&
+      selection.packageSnapshotId !== input.expectedPackageSnapshotId) ||
+    (input.expectedWorkspaceId !== undefined &&
+      selection.workspaceId !== input.expectedWorkspaceId) ||
+    (input.expectedScope !== undefined &&
+      (selection.workspaceId !== input.expectedScope.workspaceId ||
+        selection.threadId !== input.expectedScope.threadId ||
+        selection.turnId !== input.expectedScope.turnId ||
+        (input.expectedScope.agentSessionId !== undefined &&
+          selection.agentSessionId !== input.expectedScope.agentSessionId)))
+  )
+    refuse('Successor retirement selection changed before admission.');
+
+  if (
+    readWorkspaceLifecycle(coreDb.sqlite, entry.workspaceId)?.state !== 'active' ||
+    !currentSchedulerAdmissionWorkspaceAuthority(coreDb, entry, 'runtime.launch', true)
+  )
+    refuse('Successor Workspace authority is unavailable.');
+
+  const responsibleUserId = responsibleUserIdForActor(entry.triggerActor);
+  if (
+    !responsibleUserId ||
+    (entry.triggerActor.kind === 'user' && !isCanonicalUserActive(coreDb, responsibleUserId))
+  )
+    refuse('Successor requester authority is unavailable.');
+
+  if (input.actualWorkSlotRef) {
+    const choice = selection.storageChoice;
+    const storageRef =
+      choice?.kind === 'selected' ? choice.storageRef : input.residentStorage?.storageRef;
+    const actualWorkSlotRef = input.actualWorkSlotRef({
+      workspaceId: selection.workspaceId,
+      threadId: selection.threadId,
+      responsibleUserId,
+      ...(storageRef ? { storageRef } : {}),
+      ...(choice?.kind === 'selected' && choice.reuseWorkSlotRef
+        ? { reuseWorkSlotRef: choice.reuseWorkSlotRef }
+        : {}),
+    });
+    const capabilityIds = selection.capabilityIds;
+    if (
+      selection.workSlotRef !== actualWorkSlotRef ||
+      !capabilityIds ||
+      (input.residentCapabilityIds &&
+        !capabilityIds.every((id) => input.residentCapabilityIds!.includes(id)))
+    )
+      refuse('Successor retirement selection conflicts with its actual work slot or capabilities.');
+  }
+  if (input.warmHandoff && selection.storageChoice?.kind === 'fresh')
+    refuse('Warm handoff conflicts with fresh storage selection.');
+  if (
+    input.residentStorage &&
+    (input.residentStorage.workspaceId !== selection.workspaceId ||
+      (selection.storageChoice?.kind === 'selected' &&
+        selection.storageChoice.storageRef !== input.residentStorage.storageRef))
+  )
+    refuse('Successor storage selection conflicts with resident attachment.');
+  if (
+    input.selectedStorageRevision &&
+    selection.storageChoice?.kind === 'selected' &&
+    input.selectedStorageRevision(selection.storageChoice.storageRef) !==
+      selection.storageChoice.expectedRevision
+  )
+    refuse('Successor storage selection conflicts with its current storage revision.');
+
+  assertCurrentWorkerCredentialAuthority(
+    coreDb,
+    {
+      scope: {
+        workspaceId: selection.workspaceId,
+        threadId: selection.threadId,
+        turnId: selection.turnId,
+        agentSessionId: selection.agentSessionId,
+        triggerActor: entry.triggerActor,
+      },
+      snapshotId: selection.packageSnapshotId,
+      agent: { agentId: selection.agentId },
+      credentials: { declarations: selection.credentialDeclarations },
+    },
+    now
+  );
+
+  if (input.warmHandoff) {
+    for (const declaration of selection.credentialDeclarations) {
+      if (declaration.visibility !== 'runtime-file' && declaration.visibility !== 'runtime-env')
+        continue;
+      const grant = getVaultGrant(coreDb, declaration.vaultGrantId);
+      if (
+        !grant ||
+        grant.ownerScope !== 'workspace' ||
+        grant.workspaceId !== selection.workspaceId ||
+        grant.lifetime !== 'workspace' ||
+        (grant.targetAgentId !== null && grant.targetAgentId !== selection.agentId) ||
+        grant.targetAgentSessionId !== null ||
+        grant.targetCapabilityId !== null
+      )
+        refuse('Warm handoff direct credential audience requires physical retirement.');
+    }
+  }
+
+  if (selection.harnessLoginReferenceId) {
+    const loginRef = getVaultReference(coreDb, selection.harnessLoginReferenceId);
+    if (!loginRef || loginRef.status !== 'active' || loginRef.login?.quarantined)
+      refuse('Successor Login reference is inactive or quarantined.');
+  }
+
+  return selection;
 }

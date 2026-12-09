@@ -67,12 +67,14 @@ async function publish(
 export async function claimIdleWorkspaceCapture(
   db: WorkspaceDb,
   anchor: WorkspaceCaptureAnchor,
-  identity: WorkspaceCollectionIdentity
+  identity: WorkspaceCollectionIdentity,
+  successorAttemptId?: string
 ): Promise<void> {
   await publish(db, {
     action: 'claim',
     anchor: WorkspaceCaptureAnchorSchema.strip().parse(anchor),
     identity,
+    ...(successorAttemptId === undefined ? {} : { successorAttemptId }),
   });
 }
 

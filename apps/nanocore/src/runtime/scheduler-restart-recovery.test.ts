@@ -40,7 +40,11 @@ import {
   requireSchedulerExecutionAttemptAdmissionContext,
 } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { readCommandRequestRecordsFromSqlite } from '../storage/command-request-records.js';
+import {
+  readAppliedNanoHostPhysicalEpochFence,
+  readCommandRequestRecordsFromSqlite,
+  vaultEpochMayAuthorizeWriter,
+} from '../storage/command-request-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -63,6 +67,7 @@ import { readBlockers } from '../storage/workspace-backup.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import {
+  bumpAdmittedTestStorageRevision,
   currentAdmittedTestNanoHostOwner,
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -84,6 +89,7 @@ import { confirmContextDefaultsForApp } from '../test-support/context-defaults.j
 import {
   createDemoStore,
   createDemoWorkspaceForUser,
+  DEMO_WORKSPACE_ID,
   retainSharedAssistantTurn,
   seedDemoWorkspace,
   seedRetainedPersonalWorkspace,
@@ -94,6 +100,7 @@ import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
+import { traceMainIo } from '../test-support/main-io-trace.js';
 import {
   postTestNativeWorkerHeartbeat,
   readTestNativeAttemptEvidence,
@@ -109,6 +116,7 @@ import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createS5LiveCoreFixture } from '../test-support/native-task-admission.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
@@ -122,13 +130,16 @@ import {
 } from '../test-support/scheduler-admissions.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import {
+  postStockNanoHost,
   stockCreateReceipt,
   stockExactStopProof,
   TEST_CREATE_RECEIPT_STORE_ID,
   TEST_NANOHOST_PHYSICAL_EPOCH,
+  withStockNanoHostStopPeer,
 } from '../test-support/stock-nanohost-peer.js';
 import {
   createTestStore,
+  disposeTestStore,
   openTestNativeWorkspace,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
@@ -142,6 +153,7 @@ import {
 } from './aep-snapshot-ledger.js';
 import { recordCoreHarnessConsumption } from './core-journal-records.js';
 import * as attempts from './execution-attempt-records.js';
+import * as m4FenceOwner from './execution-attempts.js';
 import { kernelSchedulerScopeIsHeld } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
@@ -156,6 +168,7 @@ import {
   type RunNanoHostAttemptRecoveryInput,
   runNanoHostAttemptRecoveryMaintenance,
 } from './nanohost-attempt-recovery.js';
+import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
@@ -182,7 +195,9 @@ import {
   renderPendingOutcomeItems,
 } from './pending-requests.js';
 import { listWorkspaceRuntimeEvidence } from './runtime-evidence.js';
+import { subscribeSchedulerCapacityWake } from './scheduler-capacity-wake.js';
 import { runSchedulerDispatchLoop } from './scheduler-dispatch-loop.js';
+import { startSchedulerDispatchRetryService } from './scheduler-dispatch-service.js';
 import {
   runSchedulerRecoveryMaintenance,
   runSchedulerRestartRecovery,
@@ -205,6 +220,7 @@ import {
 import { getWorkerCheckpoint, upsertWorkerCheckpoint } from './worker-checkpoints.js';
 import { WorkerControlGateway, type WorkerControlLineage } from './worker-control-gateway.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
+import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import type { WorkerGovernanceBackend } from './worker-governance-backend.js';
 import {
   agentSessionCompatibilityKeyFromPackage,
@@ -246,6 +262,19 @@ import {
 
 const fixtureDatabases: ReturnType<typeof openCoreDb>[] = [];
 let failedStartBaseRoot: string | undefined;
+vi.mock('better-sqlite3', async (load) => {
+  const actual = await load<{ default: typeof Database }>();
+  const { traceMainDatabase } = await import('../test-support/main-io-trace.js');
+  return { ...actual, default: traceMainDatabase(actual.default) };
+});
+
+/** Measures the product recovery path without including fixture state assertions. */
+async function traceCoverMainIo<T>(phase: string, run: () => Promise<T>): Promise<T> {
+  const { counts, value } = await traceMainIo(run);
+  process.stdout.write(`S5-V4-L2-F8-MAIN-IO ${JSON.stringify({ [phase]: counts })}\n`);
+  return value;
+}
+
 afterEach(async () => {
   await shutdownTestStoreWorker();
   for (const coreDb of fixtureDatabases.splice(0)) {
@@ -2948,7 +2977,9 @@ async function acknowledgeFixturePhysicalCleanup(
 function testClaimedRecovery(
   coreDb: Awaited<ReturnType<typeof createMigratedCoreDb>>,
   nanoHostSessionDispatch?: NanoHostSessionDispatch,
-  reconcileAcceptedFinalStatus?: Parameters<typeof testBootNanoHostRecovery>[1]
+  reconcileAcceptedFinalStatus?: Parameters<typeof testBootNanoHostRecovery>[1],
+  store?: FsStore,
+  inspectDetachedStorage?: BootNanoHostCleanupOwners['inspectDetachedStorage']
 ) {
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   if (!owner) throw new Error('The exact NanoHost opening is absent.');
@@ -2957,6 +2988,7 @@ function testClaimedRecovery(
     coreDb,
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     nanoHostSessionDispatch,
+    ...(store ? { store, readRuntimeConfig: () => loadRuntimeConfig(coreDb.dataRoot) } : {}),
     nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }),
   });
   const physical = vi.fn<BootNanoHostCleanupOwners['cleanupClaimedBackendSession']>(
@@ -3014,6 +3046,7 @@ function testClaimedRecovery(
         owner.classifyRecovery(transition, authorize ? { authorize } : undefined),
       commitOrphanAudit,
       commitOrphanRetirement: retire,
+      ...(inspectDetachedStorage ? { inspectDetachedStorage } : {}),
     }
   );
   return {
@@ -3022,6 +3055,7 @@ function testClaimedRecovery(
     physical,
     commitOrphanAudit,
     retire,
+    runtime,
     input: {
       admittedNanoHostRecovery: { state: 'ready', value: recovery },
       firstClaimedCleanupOperation: runtime.firstClaimedCleanupOperation,
@@ -3031,7 +3065,32 @@ function testClaimedRecovery(
         throw new Error('The retired physical callback cannot dispatch.');
       }),
       now: () => '2026-07-05T00:01:00.000Z',
-      projectRecoveredTurn: async () => ({ status: 'failed' as const }),
+      ...(store
+        ? {
+            store,
+            executionBackend: runtime.turnExecutor.executionBackend!,
+            releaseRecoveryScopes: runtime.releaseRecoveryScopes!,
+          }
+        : {}),
+      projectRecoveredTurn: async (subject) => {
+        if (!store) return { status: 'failed' as const };
+        const admission = requireSchedulerExecutionAttemptAdmissionContext(
+          coreDb,
+          subject.attemptId
+        );
+        const result = await terminalizeGovernedWorkerTurn({
+          agentSessionId: subject.agentSessionId,
+          completedAt: new Date().toISOString(),
+          errorCode: 'worker_governance_restart_recovery',
+          message: 'Worker interrupted during recovery.',
+          outcome: 'interrupted',
+          requestId: admission.requestId,
+          store,
+          turnId: subject.turnId,
+        });
+        if (result.status !== 'interrupted') throw new Error('Expected the interrupted original.');
+        return { status: result.status };
+      },
     } satisfies RecoveryFixtureInput,
   };
 }
@@ -6132,7 +6191,7 @@ describe('scheduler restart recovery', () => {
     }
   );
 
-  it('prepares exact result-only cleanup lineage before post-listener maintenance', async () => {
+  it('prepares exact result-only cleanup lineage before post-listener maintenance [S5-6-EXACT-DELETE]', async () => {
     const coreDb = await createMigratedCoreDb();
     const workspaceDb = openWorkspaceDb(coreDb.dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
     const suffix = 'restart_cleanup_retry';
@@ -6247,28 +6306,963 @@ describe('scheduler restart recovery', () => {
       const [expectation] = expectResultOnly.mock.calls[0]![0];
       if (!expectation?.consumeResult)
         throw new Error('Fixture requires the original result consumer.');
-      await expectation.consumeResult(
-        stockExactStopProof(
-          { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
-          initial.session.originPhysicalEpoch
+      await expect(
+        expectation.consumeResult(
+          stockExactStopProof(
+            { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+            initial.session.originPhysicalEpoch
+          )
         )
-      );
-      await drainTestRecovery(coreDb, input);
+      ).rejects.toThrow();
       expect(boot.physical).not.toHaveBeenCalled();
       expect(effect).not.toHaveBeenCalled();
       expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
+      expect(teardown()).toEqual([]);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))
-      ).toMatchObject({ state: 'cleaned', physicalCleanedAt: settledAt });
-      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closing');
-      expect(teardown()).toEqual([
-        expect.objectContaining({ outcome: 'succeeded', completedAt: settledAt }),
-      ]);
+      ).toMatchObject({ state: 'cleanup-pending', physicalCleanedAt: null });
     } finally {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
     }
   });
+
+  it.each([
+    'ordinary',
+    'before release',
+    'retirement storage inspection',
+    'retirement storage inspection reports attached writer',
+    'retirement storage inspection failure replay',
+    'retirement storage inspection result immediately after Host reconnect',
+    'retirement storage inspection result after Host reconnect',
+    'retirement storage inspection result after Core restart',
+    'retirement storage inspection at a changed revision',
+    'after exact fence before cover',
+    'cross-Epoch after exact fence before cover (FIXR1-1)',
+    'second successor after exact fence before cover (S5-CLOSE-ACK)',
+    'after release before O18',
+  ] as const)(
+    'cleans the qualified same-Epoch result on the exact retained legacy lineage (%s) [S5-6-COVER-JOIN]',
+    async (cut) => {
+      const cleanups: Array<() => Promise<void>> = [];
+      const live = await createS5LiveCoreFixture(
+        (cleanup) => cleanups.push(cleanup),
+        'retained-exact-result',
+        {
+          registerMembership: (coreDb) =>
+            recordWorkspaceOwnerMembership({
+              coreDb,
+              ownerUserId: LOCAL_USER_ID,
+              workspaceId: DEMO_WORKSPACE_ID,
+            }),
+          providerRegistry: new ProviderRegistry([
+            {
+              defaultModel: 'openai/gpt-5.2',
+              displayName: 'S5 witness inference provider',
+              id: 'agent-openrouter',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        }
+      );
+      const coreDb = live.coreDb;
+      let restoreFault: { mockRestore(): void } | undefined;
+      const changesInspectionRevision =
+        cut === 'retirement storage inspection at a changed revision';
+      const inspectionAttached = cut === 'retirement storage inspection reports attached writer';
+      const inspectionFailureReplay = cut === 'retirement storage inspection failure replay';
+      const inspectionReconnectImmediate =
+        cut === 'retirement storage inspection result immediately after Host reconnect';
+      const inspectionReconnect =
+        cut === 'retirement storage inspection result after Host reconnect';
+      const inspectionRestart = cut === 'retirement storage inspection result after Core restart';
+      const inspectsStorage =
+        cut === 'retirement storage inspection' ||
+        changesInspectionRevision ||
+        inspectionAttached ||
+        inspectionFailureReplay ||
+        inspectionReconnectImmediate ||
+        inspectionReconnect ||
+        inspectionRestart;
+      const secondSuccessor =
+        cut === 'second successor after exact fence before cover (S5-CLOSE-ACK)';
+      const crossEpoch =
+        secondSuccessor || cut === 'cross-Epoch after exact fence before cover (FIXR1-1)';
+      const beforeCover = cut === 'after exact fence before cover' || crossEpoch;
+      let phase = 'initial readiness';
+      const workspaceDb = openWorkspaceDb(
+        coreDb.dataRoot,
+        'ws_00000000-0000-7000-8000-000000000001'
+      );
+      try {
+        if (crossEpoch) {
+          const initial = readAdmittedTestNanoHost(
+            coreDb,
+            (sqlite) => getNanoHostRuntimeTarget({ sqlite }, 'target_local')!
+          );
+          expect(initial.connectionGeneration).toBe(1);
+          const observedAt = new Date().toISOString();
+          await transitionTestNativeRuntimeTarget(coreDb, { kind: 'restart', observedAt });
+          const { deploymentId, identityId, targetId, physicalEpoch, receiptStoreId } = initial;
+          const coordinate = { deploymentId, identityId, targetId, observedAt };
+          const next = await transitionTestNativeRuntimeTarget(coreDb, {
+            kind: 'allocate',
+            ...coordinate,
+          });
+          expect(next.connectionGeneration).toBe(2);
+          await transitionTestNativeRuntimeTarget(coreDb, {
+            kind: 'ready',
+            ...coordinate,
+            connectionGeneration: 2,
+            physicalEpoch: physicalEpoch!,
+            receiptStoreId: receiptStoreId!,
+            predecessorFenced: true,
+            freshEmpty: true,
+            ready: true,
+          });
+        }
+        phase = 'original Turn admission';
+        const turnId = await live.startTask(
+          '019af588-0000-7000-8000-000000000233',
+          'Retain the original exact cleanup result.'
+        );
+        await live.native.executionFor(turnId).launched.promise;
+        const [originalAttempt] = live.readOpenAttempts();
+        if (!originalAttempt) throw new Error('Fixture requires the real submitted original.');
+        const { attemptId } = originalAttempt;
+        const [binding] = live.readStorageBindings();
+        expect(binding?.state).toBe('attached');
+        await vi.waitFor(
+          () => {
+            const workspace = dbOwner.openAdmittedWorkspaceReadDb(
+              coreDb.dataRoot,
+              originalAttempt.workspaceId
+            );
+            try {
+              const census = readOriginalNanoHostEffectCensus(workspace, originalAttempt);
+              expect(
+                census?.leaves.find(
+                  ({ original }) => original.carriage.operation === 'worker.turn.start.wait'
+                )?.original.state
+              ).toBe('completed');
+            } finally {
+              workspace.sqlite.close();
+            }
+          },
+          { timeout: 8000 }
+        );
+        const waiting =
+          cut === 'before release' || secondSuccessor
+            ? await (async () => {
+                for (const index of [1, 2]) {
+                  const thread = await live.store.createThread(
+                    originalAttempt.workspaceId,
+                    `FIFO waiting ${index}`
+                  );
+                  await live.startTask(
+                    `019af588-0000-7000-8000-00000000024${index}`,
+                    `FIFO witness ${index}`,
+                    originalAttempt.workspaceId,
+                    thread.id
+                  );
+                }
+                const queue = listQueuedSchedulerAdmissionEntries(coreDb);
+                expect(queue).toHaveLength(2);
+                // The in-process crash must not publish a live failure on behalf of the lost Core.
+                const terminal = vi
+                  .spyOn(live.store, 'completeTurn')
+                  .mockRejectedValue(new Error('Lost Core before terminal publication.'));
+                cleanups.push(async () => {
+                  terminal.mockRestore();
+                });
+                return queue;
+              })()
+            : undefined;
+        phase = 'original cleanup claim';
+        await m4FenceOwner.markSchedulerExecutionAttemptClosing(coreDb, {
+          attemptId,
+          cause: 'restart-native-recovery',
+        });
+        // Commit the original claim before simulating loss of its producer process.
+        const first = testClaimedRecovery(coreDb);
+        const lease = readRetainedNanoHostSubmission(coreDb, attemptId)!.lease;
+        const initial = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+          ...readNanoHostRecoveryLease(sqlite, lease),
+          target: getNanoHostRuntimeTarget({ sqlite }, 'target_local')!,
+        }));
+        const occurrence = prepareNanoHostCleanupOccurrence(
+          initial.session,
+          initial.target,
+          'bridge.close'
+        );
+        if (!originalAttempt.deadline)
+          throw new Error('Fixture requires the original retained deadline.');
+        const clock = Math.max(Date.now(), Date.parse(originalAttempt.deadline) + 10);
+        const at = (delay: number) => new Date(clock + delay).toISOString();
+        await expect(
+          first.owner.classifyRecovery({
+            kind: 'transition',
+            toState: 'cleanup-pending',
+            lease,
+            expectedSession: initial.session,
+            expectedRecovery: initial.proof,
+            target: initial.target,
+            cleanupOccurrence: occurrence,
+            observedAt: at(0),
+          })
+        ).resolves.toMatchObject({ state: 'ready', value: { state: 'cleanup-pending' } });
+        expect(first.physical).not.toHaveBeenCalled();
+
+        await live.crashCore();
+        cleanups.push(() => disposeTestStore(coreDb.dataRoot, coreDb));
+        await openAdmittedTestNanoHost(coreDb);
+        const restart = async (db: typeof coreDb, observedAt: string) => {
+          expect(
+            readAdmittedTestNanoHost(db, (sqlite) =>
+              sqlite.prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets').all()
+            )
+          ).toEqual([{ targetId: initial.target.targetId }]);
+          const target = await transitionTestNativeRuntimeTarget(db, {
+            kind: 'restart',
+            observedAt,
+          }).catch((error: unknown) => {
+            const native = readAdmittedTestNanoHost(db, (sqlite) =>
+              sqlite
+                .prepare(`SELECT
+              ready, connection_generation AS generation, json_extract(vault_epoch_fence_json,'$.placement.generation') AS fenceGeneration,
+              json_extract(vault_epoch_fence_json,'$.receipt.disposition') AS disposition FROM nanohost_runtime_targets`)
+                .get()
+            );
+            const core = db.sqlite
+              .prepare(`SELECT json_extract(response_json,'$.intent.expectedGeneration') AS generation,
+              json_extract(response_json,'$.disposition') AS disposition FROM idempotency_requests
+              WHERE command_name='fence-vault-epoch'`)
+              .all();
+            throw new Error(`Restart fence state: ${JSON.stringify({ native, core })}`, {
+              cause: error,
+            });
+          });
+          expect(target).toMatchObject({ ready: false, physicalEpoch: null });
+        };
+        const reconnect = async (
+          db: typeof coreDb,
+          observedAt: string,
+          physicalEpoch = initial.target.physicalEpoch!
+        ) => {
+          const { deploymentId, identityId, targetId, receiptStoreId } = initial.target;
+          const coordinate = { deploymentId, identityId, targetId, observedAt };
+          const allocated = await transitionTestNativeRuntimeTarget(db, {
+            kind: 'allocate',
+            ...coordinate,
+          });
+          expect(allocated.connectionGeneration).toBeGreaterThan(occurrence.connectionGeneration);
+          await transitionTestNativeRuntimeTarget(db, {
+            kind: 'ready',
+            ...coordinate,
+            connectionGeneration: allocated.connectionGeneration,
+            physicalEpoch: physicalEpoch!,
+            receiptStoreId: receiptStoreId!,
+            predecessorFenced: true,
+            freshEmpty: true,
+            ready: true,
+          });
+          return allocated.connectionGeneration;
+        };
+        if (!crossEpoch)
+          await restart(coreDb, inspectsStorage ? new Date().toISOString() : at(1000));
+        const effect = vi.fn<NanoHostSessionDispatch['effect']>(async () => {
+          throw new Error('The original cleanup may have been sent before restart.');
+        });
+        const expectResultOnly = vi.fn<NonNullable<NanoHostSessionDispatch['expectResultOnly']>>(
+          () =>
+            Promise.withResolvers<
+              Awaited<ReturnType<NonNullable<NanoHostSessionDispatch['expectResultOnly']>>>
+            >().promise
+        );
+        let observedAt = at(1000);
+        let inspectionRequestId: string | undefined;
+        let retainedInspectionReply: Readonly<Record<string, unknown>> | undefined;
+        let inspectionFailure: unknown;
+        let inspectWithPeer: BootNanoHostCleanupOwners['inspectDetachedStorage'];
+        const inspectionAcknowledgements: number[] = [];
+        const inspectStorage: BootNanoHostCleanupOwners['inspectDetachedStorage'] = async (
+          input
+        ) => {
+          if (!inspectWithPeer) throw new Error('Missing authenticated inspection connection.');
+          try {
+            return await inspectWithPeer(input);
+          } catch (error) {
+            inspectionFailure = error;
+            throw error;
+          }
+        };
+        const makeBoot = (db: typeof coreDb, store?: FsStore) =>
+          testClaimedRecovery(
+            db,
+            {
+              effect,
+              expectResultOnly,
+              async poll() {
+                return null;
+              },
+              async result() {},
+              async fileExportResult() {},
+              async workspaceCollectResult() {},
+              async imageBuildInput() {},
+              async route() {
+                throw new Error('Recovery does not use the Worker route.');
+              },
+            },
+            undefined,
+            store,
+            inspectsStorage ? inspectStorage : undefined
+          );
+        const boot = makeBoot(coreDb);
+        const teardown = () =>
+          listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
+            (record) => record.phase === 'teardown'
+          );
+        const input = { ...boot.input, now: () => observedAt };
+        phase = 'boot kept the original cleanup claim';
+        const startRecovery = () => recoverTestStartup(coreDb, input);
+        const started =
+          cut === 'ordinary'
+            ? await traceCoverMainIo('boot', startRecovery)
+            : await startRecovery();
+        expect(started).toMatchObject({ failedAttemptIds: [] });
+        expect(expectResultOnly).toHaveBeenCalledExactlyOnceWith([
+          {
+            kind: 'sandbox.delete',
+            originPhysicalEpoch: initial.session.originPhysicalEpoch,
+            requestId: occurrence.deleteRequestId,
+            cleanupTarget: occurrence,
+            consumeResult: expect.any(Function),
+            consumeUnknown: expect.any(Function),
+          },
+        ]);
+        expect(boot.physical).not.toHaveBeenCalled();
+        expect(effect).not.toHaveBeenCalled();
+        expect(teardown()).toEqual([]);
+        expect(
+          readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, attemptId)
+          )
+        ).toMatchObject({
+          state: 'cleanup-pending',
+          backendSessionId: initial.session.backendSessionId,
+          packageSnapshotId: initial.session.packageSnapshotId,
+          physicalCleanedAt: null,
+        });
+
+        const observingGeneration = crossEpoch
+          ? readAdmittedTestNanoHost(
+              coreDb,
+              (sqlite) =>
+                getNanoHostRuntimeTarget({ sqlite }, initial.target.targetId)!.connectionGeneration
+            )
+          : await reconnect(coreDb, inspectsStorage ? new Date().toISOString() : at(1001));
+        const originalFencePlacement = {
+          deploymentId: occurrence.deploymentId,
+          runtimeTargetId: occurrence.targetId,
+          physicalEpoch: occurrence.physicalEpoch,
+          minimumGeneration: observingGeneration,
+        };
+        if (crossEpoch) {
+          expect(occurrence.connectionGeneration).toBe(2);
+          expect(observingGeneration).toBe(2);
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(coreDb, originalFencePlacement, null)
+          ).toBeNull();
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              sqlite
+                .prepare(`SELECT
+              closed_up_to_generation AS closedUpToGeneration, fenced_by_epoch AS fencedByEpoch,
+              fence_proof_ref AS fenceProofRef FROM nanohost_physical_epochs
+              WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+                .get(
+                  originalFencePlacement.deploymentId,
+                  originalFencePlacement.runtimeTargetId,
+                  originalFencePlacement.physicalEpoch
+                )
+            )
+          ).toEqual({ closedUpToGeneration: 1, fencedByEpoch: null, fenceProofRef: null });
+        }
+        // Real Workspace source handles hold before physical cleanup; do not turn that hold into a send.
+        await drainTestRecovery(coreDb, input);
+        expect(boot.physical).not.toHaveBeenCalled();
+        expect(teardown()).toEqual([]);
+        const settledAt = at(2000);
+        observedAt = settledAt;
+        const incarnationId = nanoHostIncarnationIdFromBackendSessionId(
+          initial.session.backendSessionId
+        );
+        const [expectation] = expectResultOnly.mock.calls[0]![0];
+        if (expectation?.kind !== 'sandbox.delete' || !expectation.consumeResult)
+          throw new Error('Fixture requires the original Stop consumer.');
+        const { consumeResult } = expectation;
+        const exact = stockExactStopProof(
+          { incarnationId, sandboxId: nanoHostSandboxId(incarnationId) },
+          initial.session.originPhysicalEpoch
+        );
+        await expect(consumeResult(exact)).rejects.toThrow();
+        expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).fenceRef).toBeNull();
+        expect(live.readStorageBindings()[0]).toEqual(binding);
+        expect(teardown()).toEqual([]);
+        const reply = {
+          ...exact,
+          writerObservation: {
+            state: 'detached',
+            storageRef: binding!.storageRef,
+            scopeDigest: binding!.scopeDigest,
+            attachmentGeneration: binding!.attachmentGeneration,
+          },
+        };
+        phase = 'retain original exact Stop';
+        let recoveredDb = coreDb;
+        let recovered = boot;
+        if (cut === 'ordinary') {
+          await traceCoverMainIo('exact-stop', () => consumeResult(reply));
+        } else if (inspectsStorage) {
+          await consumeResult(reply);
+        } else {
+          if (cut === 'before release') {
+            restoreFault = vi
+              .spyOn(m4FenceOwner, 'commitClosingSchedulerAttemptFence')
+              .mockRejectedValueOnce(new Error('Controlled Core loss at the exact Stop cut.'));
+          } else {
+            const write = boot.owner.harnessLifecycle;
+            restoreFault = vi
+              .spyOn(boot.owner, 'harnessLifecycle')
+              .mockImplementation(async (mutation) => {
+                if (beforeCover && mutation.kind === 'sandbox.seal-stopped-ingress')
+                  throw new Error('Controlled Core loss at the exact Stop cut.');
+                await write(mutation);
+                if (
+                  cut === 'after release before O18' &&
+                  mutation.kind === 'worker-retirement.cover'
+                )
+                  throw new Error('Controlled Core loss at the exact Stop cut.');
+              });
+          }
+          await expect(consumeResult(reply)).rejects.toThrow(
+            'Controlled Core loss at the exact Stop cut.'
+          );
+          restoreFault.mockRestore();
+          restoreFault = undefined;
+          expect(
+            readAdmittedTestNanoHost(coreDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, attemptId)
+            )
+          ).toMatchObject({ state: 'cleanup-pending', physicalCleanedAt: null });
+          const coveredBeforeCrash = cut === 'after release before O18';
+          expect(live.readStorageBindings()[0]).toMatchObject({
+            state: coveredBeforeCrash ? 'unknown' : 'attached',
+            currentSandboxBindingRef: coveredBeforeCrash ? null : binding!.currentSandboxBindingRef,
+          });
+          if (beforeCover) {
+            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).fenceRef).toBe(
+              commandInputHash({ ...reply, requestId: occurrence.deleteRequestId })
+            );
+          }
+          phase = 'covered close and successor readiness';
+          await shutdownTestStoreWorker();
+          recoveredDb = dbOwner.openCoreDb(coreDb.dataRoot);
+          const reopened = recoveredDb;
+          cleanups.push(async () => {
+            if (reopened.sqlite.open) reopened.sqlite.close();
+          });
+          await openAdmittedTestNanoHost(recoveredDb);
+          await restart(recoveredDb, at(2001));
+          recovered = makeBoot(
+            recoveredDb,
+            waiting ? createTestStore({ dataRoot: recoveredDb.dataRoot }) : undefined
+          );
+          await expect(
+            recoverTestStartup(recoveredDb, { ...recovered.input, now: input.now })
+          ).resolves.toMatchObject({ failedAttemptIds: [] });
+          const successorGeneration = await reconnect(
+            recoveredDb,
+            at(2002),
+            crossEpoch ? 'hepoch_019af584-ffff-7abc-8123-456789abcdef' : undefined
+          );
+          if (crossEpoch) {
+            expect(successorGeneration).toBe(3);
+            expect(
+              readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+                sqlite
+                  .prepare(`SELECT
+              json_extract(vault_epoch_fence_json, '$.placement.generation') AS closedGeneration,
+              json_extract(vault_epoch_fence_json, '$.receipt.intent.expectedGeneration') AS receiptGeneration,
+              json_extract(vault_epoch_fence_json, '$.receipt.disposition') AS disposition
+              FROM nanohost_runtime_targets`)
+                  .get()
+              )
+            ).toEqual({
+              closedGeneration: '2',
+              receiptGeneration: '1',
+              disposition: 'applied',
+            });
+            expect(
+              recoveredDb.sqlite
+                .prepare(`SELECT json_extract(response_json, '$.intent.expectedGeneration') AS generation
+              FROM idempotency_requests WHERE command_name = 'fence-vault-epoch'`)
+                .all()
+            ).toEqual([{ generation: '1' }]);
+          }
+          expect(expectResultOnly).toHaveBeenCalledTimes(1);
+          if (secondSuccessor) {
+            // No maintenance on E2/3. The next restart replaces the rolling E1/2 slot.
+            await restart(recoveredDb, at(2003));
+            expect(
+              await reconnect(recoveredDb, at(2004), 'hepoch_019af585-ffff-7abc-8123-456789abcdef')
+            ).toBe(4);
+            expect(
+              readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+                sqlite
+                  .prepare(`SELECT
+              json_extract(vault_epoch_fence_json, '$.placement.generation') AS generation
+              FROM nanohost_runtime_targets`)
+                  .get()
+              )
+            ).toEqual({ generation: '3' });
+            expect(
+              readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+                sqlite
+                  .prepare(`SELECT
+              closed_up_to_generation AS generation FROM nanohost_physical_epochs
+              WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+                  .get(
+                    originalFencePlacement.deploymentId,
+                    originalFencePlacement.runtimeTargetId,
+                    originalFencePlacement.physicalEpoch
+                  )
+              )
+            ).toEqual({ generation: 2 });
+            const historical = readAppliedNanoHostPhysicalEpochFence(
+              recoveredDb,
+              originalFencePlacement,
+              null
+            );
+            expect(historical).toMatchObject({
+              coveredGeneration: 2,
+              fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
+              receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+            });
+            expect(
+              readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, 'foreign')
+            ).toBeNull();
+            expect(
+              readAppliedNanoHostPhysicalEpochFence(
+                recoveredDb,
+                {
+                  ...originalFencePlacement,
+                  minimumGeneration: 3,
+                },
+                null
+              )
+            ).toBeNull();
+          }
+        }
+        const maintenance = () =>
+          drainTestRecovery(recoveredDb, { ...recovered.input, now: input.now });
+        let wakes = 0;
+        const unsubscribe = subscribeSchedulerCapacityWake(recoveredDb.dataRoot, () => {
+          wakes += 1;
+        });
+        cleanups.push(async () => {
+          unsubscribe();
+        });
+        const recoveryEntry = (entry: CoreSchedulerQueueEntry) =>
+          requireSchedulerAdmissionEntry(recoveredDb, entry.queueEntryId, {
+            workspaceId: entry.workspaceId,
+          });
+        if (waiting) expect(waiting.map(recoveryEntry)).toEqual(waiting);
+        phase = secondSuccessor
+          ? 'E3/4 maintenance with saved E1/2 Stop'
+          : 'successor maintenance with saved exact Stop';
+        let inspectionMaintenanceFailure: unknown;
+        const receiptCutComplete = new Error('D11 receipt cut completed.');
+        if (inspectsStorage) {
+          const runtime = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getNanoHostRuntimeTarget({ sqlite }, initial.target.targetId)
+          );
+          if (!runtime?.physicalEpoch || !binding)
+            throw new Error('Missing original inspection target.');
+          await withStockNanoHostStopPeer(
+            coreDb,
+            { ...runtime, physicalEpoch: runtime.physicalEpoch },
+            async (dispatch, peer, reconnectPeer) => {
+              inspectWithPeer = async (input) => {
+                const effects = createWorkerEnvironmentRuntimeEffects(
+                  dispatch,
+                  TEST_WORKER_RELEASE_IDENTITY
+                );
+                const inspecting = effects.inspectStorage(input);
+                const path = '/api/nanohost/transport/effects/storage.inspect';
+                const command = await Promise.race([
+                  vi.waitFor(async () => {
+                    const response = await postStockNanoHost(peer, path, {});
+                    expect(response.status).toBe(200);
+                    return JSON.parse(response.body);
+                  }),
+                  inspecting.then(() => {
+                    throw new Error('Inspection completed before the original poll.');
+                  }),
+                ]);
+                inspectionRequestId = command.requestId;
+                expect(command).toMatchObject({
+                  storageRef: binding.storageRef,
+                  attachmentGeneration: binding.attachmentGeneration,
+                });
+                const bytes = {
+                  requestId: command.requestId,
+                  // Change only the Host state. The state alone must prevent release.
+                  state: inspectionAttached ? 'attached' : 'available',
+                  storageRef: binding.storageRef,
+                  attachment: null,
+                  scopeDigest: binding.scopeDigest,
+                  layoutDigest: binding.layoutDigest,
+                  capacity: { availableBytes: 4096, totalBytes: 8192 },
+                  targets: binding.targets
+                    .filter((target) => target.active)
+                    .map(({ target, volumeRef }) => ({ target, volumeRef, initialized: true })),
+                };
+                retainedInspectionReply = bytes;
+                if (inspectionFailureReplay) {
+                  const failure = {
+                    requestId: command.requestId,
+                    failureCode: 'effect_failed',
+                  };
+                  inspectionAcknowledgements.push(
+                    (await postStockNanoHost(peer, `${path}/result`, failure)).status
+                  );
+                  await expect(inspecting).rejects.toThrow(/effect.failed/i);
+                  throw receiptCutComplete;
+                }
+                if (inspectionReconnectImmediate || inspectionReconnect) {
+                  const generation = await reconnect(coreDb, new Date().toISOString());
+                  const successor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                    getNanoHostRuntimeTarget({ sqlite }, initial.target.targetId)
+                  );
+                  if (!successor?.physicalEpoch)
+                    throw new Error('Missing successor inspection target.');
+                  expect(generation).toBeGreaterThan(runtime.connectionGeneration);
+                  peer.destroy();
+                  const successorPeer = await reconnectPeer({
+                    ...successor,
+                    physicalEpoch: successor.physicalEpoch,
+                  });
+                  if (inspectionReconnect) {
+                    expect(await postStockNanoHost(successorPeer, path, {})).toEqual({
+                      status: 204,
+                      body: '',
+                    });
+                  }
+                  expect(await postStockNanoHost(successorPeer, `${path}/result`, bytes)).toEqual({
+                    status: 204,
+                    body: '',
+                  });
+                  await inspecting;
+                  throw receiptCutComplete;
+                }
+                if (inspectionRestart) {
+                  void inspecting.catch(() => undefined);
+                  throw receiptCutComplete;
+                }
+                inspectionAcknowledgements.push(
+                  (await postStockNanoHost(peer, `${path}/result`, bytes)).status
+                );
+                const inspection = await inspecting;
+                inspectionAcknowledgements.push(
+                  (await postStockNanoHost(peer, `${path}/result`, bytes)).status
+                );
+                if (changesInspectionRevision) {
+                  expect(bumpAdmittedTestStorageRevision(coreDb, binding)).toBe(1);
+                }
+                return inspection;
+              };
+              await maintenance().catch((error: unknown) => {
+                inspectionMaintenanceFailure = error;
+              });
+            }
+          );
+          if (inspectionRestart && inspectionFailure === receiptCutComplete) {
+            await shutdownTestStoreWorker();
+            coreDb.sqlite.close();
+            const restarted = dbOwner.openCoreDb(coreDb.dataRoot);
+            cleanups.push(async () => {
+              if (restarted.sqlite.open) restarted.sqlite.close();
+            });
+            await openAdmittedTestNanoHost(restarted);
+            await restart(restarted, new Date().toISOString());
+            const generation = await reconnect(restarted, new Date().toISOString());
+            expect(generation).toBeGreaterThan(runtime.connectionGeneration);
+            const successor = readAdmittedTestNanoHost(restarted, (sqlite) =>
+              getNanoHostRuntimeTarget({ sqlite }, initial.target.targetId)
+            );
+            if (!successor?.physicalEpoch || !retainedInspectionReply)
+              throw new Error('Missing restarted inspection target.');
+            await withStockNanoHostStopPeer(
+              restarted,
+              { ...successor, physicalEpoch: successor.physicalEpoch },
+              async (_dispatch, peer) => {
+                expect(
+                  await postStockNanoHost(
+                    peer,
+                    '/api/nanohost/transport/effects/storage.inspect/result',
+                    retainedInspectionReply!
+                  )
+                ).toEqual({ status: 204, body: '' });
+              }
+            );
+            expect(
+              restarted.sqlite
+                .prepare(`SELECT e.phase AS phase, s.state AS state
+                  FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+                  WHERE e.id=? AND json_extract(s.control_json,'$.kind')='consume-receipt'`)
+                .get(`storage-inspect:${inspectionRequestId}`)
+            ).toEqual({ phase: 'closed', state: 'completed' });
+            return;
+          }
+          if (
+            (inspectionFailureReplay || inspectionReconnectImmediate || inspectionReconnect) &&
+            inspectionFailure === receiptCutComplete
+          ) {
+            if (inspectionFailureReplay) {
+              if (!runtime.physicalEpoch || !inspectionRequestId)
+                throw new Error('Missing same-generation inspection receipt.');
+              await withStockNanoHostStopPeer(
+                coreDb,
+                { ...runtime, physicalEpoch: runtime.physicalEpoch },
+                async (_dispatch, freshPeer) => {
+                  inspectionAcknowledgements.push(
+                    (
+                      await postStockNanoHost(
+                        freshPeer,
+                        '/api/nanohost/transport/effects/storage.inspect/result',
+                        { requestId: inspectionRequestId!, failureCode: 'effect_failed' }
+                      )
+                    ).status
+                  );
+                  expect(inspectionAcknowledgements).toEqual([204, 409]);
+                  expect(
+                    (
+                      await postStockNanoHost(
+                        freshPeer,
+                        '/api/nanohost/transport/effects/image.inspect/result',
+                        { requestId: inspectionRequestId!, failureCode: 'effect_failed' }
+                      )
+                    ).status
+                  ).not.toBe(204);
+                }
+              );
+            }
+            if (inspectionReconnectImmediate || inspectionReconnect) {
+              expect(
+                recoveredDb.sqlite
+                  .prepare(`SELECT e.phase AS phase, s.state AS state
+                    FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+                    WHERE e.id=? AND json_extract(s.control_json,'$.kind')='consume-receipt'`)
+                  .get(`storage-inspect:${inspectionRequestId}`)
+              ).toEqual({ phase: 'closed', state: 'completed' });
+            }
+            return;
+          }
+          if (inspectionFailure) throw inspectionFailure;
+          expect(inspectionAcknowledgements).toEqual([204, 204]);
+          expect(inspectionRequestId).toEqual(expect.any(String));
+          expect(
+            recoveredDb.sqlite
+              .prepare(`SELECT e.phase AS phase, s.state AS state
+                FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
+                WHERE e.id=? AND json_extract(s.control_json,'$.kind')='consume-receipt'`)
+              .get(`storage-inspect:${inspectionRequestId}`)
+          ).toEqual({ phase: 'closed', state: 'completed' });
+          if (inspectionAttached) {
+            expect(inspectionMaintenanceFailure).toBeInstanceOf(AggregateError);
+            expect(live.readStorageBindings()[0]).toEqual(binding);
+            return;
+          }
+          if (changesInspectionRevision) {
+            expect(inspectionMaintenanceFailure).toBeInstanceOf(AggregateError);
+            expect(live.readStorageBindings()[0]).toEqual({
+              ...binding,
+              revision: binding!.revision + 1,
+            });
+            await maintenance();
+            expect(inspectionAcknowledgements).toEqual([204, 204]);
+            expect(live.readStorageBindings()[0]).toMatchObject({
+              state: 'unknown',
+              revision: binding!.revision + 2,
+              attachmentGeneration: binding!.attachmentGeneration,
+              currentSandboxBindingRef: null,
+            });
+            return;
+          }
+          if (inspectionMaintenanceFailure) throw inspectionMaintenanceFailure;
+          expect(live.readStorageBindings()[0]).toMatchObject({
+            state: 'idle',
+            revision: binding!.revision + 1,
+            attachmentGeneration: binding!.attachmentGeneration,
+          });
+          const readReceipt = () =>
+            coreDb.sqlite
+              .prepare('SELECT phase, revision FROM control_executions WHERE id=?')
+              .get(`storage-inspect:${inspectionRequestId}`);
+          const committedInspection = readReceipt();
+          await restart(coreDb, new Date().toISOString());
+          const replayGeneration = await reconnect(coreDb, new Date().toISOString());
+          expect(replayGeneration).toBeGreaterThan(runtime.connectionGeneration);
+          const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            getNanoHostRuntimeTarget({ sqlite }, initial.target.targetId)
+          );
+          if (!target?.physicalEpoch || !retainedInspectionReply)
+            throw new Error('Missing original inspection receipt for reconnect.');
+          await withStockNanoHostStopPeer(
+            coreDb,
+            { ...target, physicalEpoch: target.physicalEpoch },
+            async (_dispatch, peer) => {
+              expect(
+                await postStockNanoHost(
+                  peer,
+                  '/api/nanohost/transport/effects/storage.inspect/result',
+                  retainedInspectionReply!
+                )
+              ).toEqual({ status: 204, body: '' });
+            }
+          );
+          expect(readReceipt()).toEqual(committedInspection);
+          return;
+        }
+
+        if (cut === 'after release before O18') await traceCoverMainIo('replay', maintenance);
+        else await maintenance();
+        if (cut !== 'ordinary') {
+          expect(
+            readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+              getWorkerBackendSession({ sqlite }, attemptId)
+            )
+          ).toMatchObject({ state: 'physical-cleaned', physicalCleanedAt: settledAt });
+          expect(wakes).toBe(0);
+          if (secondSuccessor) {
+            expect(
+              readAdmittedTestNanoHost(recoveredDb, (sqlite) => ({
+                session: getWorkerBackendSession({ sqlite }, attemptId)?.state,
+                originalClose: sqlite
+                  .prepare(`SELECT closed_up_to_generation FROM nanohost_physical_epochs
+                    WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+                  .pluck()
+                  .get(
+                    originalFencePlacement.deploymentId,
+                    originalFencePlacement.runtimeTargetId,
+                    originalFencePlacement.physicalEpoch
+                  ),
+              }))
+            ).toEqual({ session: 'physical-cleaned', originalClose: 2 });
+          }
+          if (waiting) expect(waiting.map(recoveryEntry)).toEqual(waiting);
+          await maintenance();
+        }
+        if (crossEpoch && !secondSuccessor) {
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, null)
+          ).toMatchObject({
+            coveredGeneration: 2,
+            fencedByEpoch: 'hepoch_019af584-ffff-7abc-8123-456789abcdef',
+            receipt: { receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) },
+          });
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(
+              recoveredDb,
+              {
+                ...originalFencePlacement,
+                minimumGeneration: 3,
+              },
+              null
+            )
+          ).toBeNull();
+          expect(
+            readAppliedNanoHostPhysicalEpochFence(recoveredDb, originalFencePlacement, 'foreign')
+          ).toBeNull();
+        }
+        expect(recovered.physical).not.toHaveBeenCalled();
+        expect(boot.physical).not.toHaveBeenCalled();
+        expect(effect).not.toHaveBeenCalled();
+        expect(boot.input.cleanupBackendSession).not.toHaveBeenCalled();
+        expect(
+          readAdmittedTestNanoHost(recoveredDb, (sqlite) =>
+            getWorkerBackendSession({ sqlite }, attemptId)
+          )
+        ).toMatchObject({ state: 'cleaned', physicalCleanedAt: settledAt });
+        expect(attempts.requireSchedulerExecutionAttempt(recoveredDb, attemptId).phase).toBe(
+          waiting ? 'closed' : 'closing'
+        );
+        if (waiting) {
+          expect(wakes).toBe(1);
+          const stop = startSchedulerDispatchRetryService({
+            coreDb: recoveredDb,
+            store: recovered.input.store!,
+            turnExecutor: recovered.runtime.turnExecutor,
+            executionBackend: recovered.runtime.turnExecutor.executionBackend!,
+            intervalMs: 30_000,
+            setInterval: () => 0,
+            clearInterval: () => {},
+            runtimeConfigSnapshot: () =>
+              createInMemoryRuntimeConfigSnapshot({
+                dataRoot: recoveredDb.dataRoot,
+                agentManifests: [live.setup.manifest],
+                gatewayConfig: createTestGatewayConfig(),
+                providerRegistry: new ProviderRegistry([]),
+                workspaceConfigs: loadRuntimeConfig(recoveredDb.dataRoot).workspaceConfigs,
+                openKitConfig: {},
+              }),
+          });
+          cleanups.push(async () => {
+            stop.stop();
+          });
+          await vi.waitFor(
+            () => {
+              expect(recoveryEntry(waiting[0]!)).toMatchObject({ status: 'admitted' });
+            },
+            { timeout: 8000 }
+          );
+          expect(recoveryEntry(waiting[1]!)).toEqual(waiting[1]);
+        }
+        const scope = {
+          deploymentId: occurrence.deploymentId,
+          runtimeTargetId: occurrence.targetId,
+          physicalEpoch: occurrence.physicalEpoch,
+        };
+        expect(vaultEpochMayAuthorizeWriter(recoveredDb, { ...scope, generation: '2' })).toBe(
+          false
+        );
+        expect(vaultEpochMayAuthorizeWriter(recoveredDb, { ...scope, generation: '3' })).toBe(
+          false
+        );
+        expect(
+          recoveredDb.sqlite
+            .prepare(
+              `SELECT count(*) FROM idempotency_requests WHERE command_name='fence-vault-epoch'`
+            )
+            .pluck()
+            .get()
+        ).toBe(secondSuccessor ? 2 : 1);
+        expect(teardown()).toEqual([
+          expect.objectContaining({ outcome: 'succeeded', completedAt: settledAt }),
+        ]);
+      } catch (error) {
+        throw new Error(`Recovery witness failed at ${phase}.`, { cause: error });
+      } finally {
+        restoreFault?.mockRestore();
+        workspaceDb.sqlite.close();
+        for (const cleanup of cleanups.reverse()) await cleanup();
+      }
+    },
+    60_000
+  );
 
   it('terminalizes a cleaned releasing anchor without cleanup, redispatch, or adoption', async () => {
     const coreDb = await createMigratedCoreDb();
@@ -8460,7 +9454,7 @@ describe('minimal scheduler reconnect contract', () => {
         domain: { code: 'worker_control_lease_not_live', status: 403 },
       });
 
-      const differentGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
+      const sameGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'allocate',
         deploymentId: testDeploymentId(coreDb),
         identityId: 'identity-test',
@@ -8469,13 +9463,13 @@ describe('minimal scheduler reconnect contract', () => {
       });
       await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'ready',
-        connectionGeneration: differentGeneration.connectionGeneration,
-        deploymentId: differentGeneration.deploymentId,
-        identityId: differentGeneration.identityId,
-        targetId: differentGeneration.targetId,
+        connectionGeneration: sameGeneration.connectionGeneration,
+        deploymentId: sameGeneration.deploymentId,
+        identityId: sameGeneration.identityId,
+        targetId: sameGeneration.targetId,
         freshEmpty: true,
         observedAt: at('2026-07-05T00:01:03.000Z'),
-        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
@@ -8488,44 +9482,51 @@ describe('minimal scheduler reconnect contract', () => {
           sandboxBindingRef,
           workerSequence: 2,
         })
-      ).rejects.toMatchObject({
-        name: 'ControlStoreWorkerError',
-        commit: 'not-committed',
-        domain: { code: 'worker_control_lease_not_live', status: 403 },
+      ).resolves.toMatchObject({ duplicate: false });
+      expect(requireNanoHostExecutionAttempt(coreDb, leaseId)).toMatchObject({
+        recoveryState: null,
+        phase: 'open',
       });
 
-      const sameGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
+      await transitionTestNativeRuntimeTarget(coreDb, {
+        kind: 'close',
+        authoritativeGeneration: null,
+        closedGeneration: sameGeneration.connectionGeneration,
+        observedAt: at('2026-07-05T00:01:05.000Z'),
+        targetId: runtimeTargetId,
+      });
+      const differentGeneration = await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'allocate',
         deploymentId: testDeploymentId(coreDb),
         identityId: 'identity-test',
-        observedAt: at('2026-07-05T00:01:05.000Z'),
+        observedAt: at('2026-07-05T00:01:06.000Z'),
         targetId: runtimeTargetId,
       });
       await transitionTestNativeRuntimeTarget(coreDb, {
         kind: 'ready',
-        connectionGeneration: sameGeneration.connectionGeneration,
-        deploymentId: sameGeneration.deploymentId,
-        identityId: sameGeneration.identityId,
-        targetId: sameGeneration.targetId,
+        connectionGeneration: differentGeneration.connectionGeneration,
+        deploymentId: differentGeneration.deploymentId,
+        identityId: differentGeneration.identityId,
+        targetId: differentGeneration.targetId,
         freshEmpty: true,
-        observedAt: at('2026-07-05T00:01:06.000Z'),
-        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
+        observedAt: at('2026-07-05T00:01:07.000Z'),
+        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
         receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
         predecessorFenced: true,
         ready: true,
       });
       await expect(
         presentReconnectHeartbeat(coreDb, {
-          acceptedAt: at('2026-07-05T00:01:07.000Z'),
+          acceptedAt: at('2026-07-05T00:01:08.000Z'),
           lineage: fixture.lineage,
           reconnectKey: fixture.reconnectKey,
           sandboxBindingRef,
-          workerSequence: 2,
+          workerSequence: 3,
         })
-      ).resolves.toMatchObject({ duplicate: false });
-      expect(requireNanoHostExecutionAttempt(coreDb, leaseId)).toMatchObject({
-        recoveryState: null,
-        phase: 'open',
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        commit: 'not-committed',
+        domain: { code: 'worker_control_lease_not_live', status: 403 },
       });
     } finally {
       coreDb.sqlite.close();

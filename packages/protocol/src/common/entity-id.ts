@@ -41,6 +41,7 @@ export const ENTITY_KINDS = [
   'hepoch',
   'sbx',
   'sbxi',
+  'sp',
   'wkr',
   'vault',
   'grant',

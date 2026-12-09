@@ -358,7 +358,7 @@ export function assertReapObservationPrefix(
   for (const { record: row, bytes } of rows) {
     sequence += 1;
     if (row.seq !== sequence) throw new Error('Invalid retained observation truncation sequence');
-    if (row.type === 'turn.reap') continue;
+    if (row.type === 'turn.reap' || row.type === 'worker.collection-lost') continue;
     if (!isObservationCompanion(row)) {
       position++;
       const inPrefix = position <= retained;

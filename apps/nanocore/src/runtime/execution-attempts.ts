@@ -1,10 +1,16 @@
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
-import type { ControlExecutionAttemptCommand } from '../storage/execution-attempt-codecs.js';
+import {
+  type ControlExecutionAttemptCommand,
+  ExecutionAttemptRefusal,
+} from '../storage/execution-attempt-codecs.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import * as records from './execution-attempt-records.js';
+import type { ExecutionBackendCorrelation } from './execution-backend.js';
+import { notifySchedulerCapacityRelease } from './scheduler-capacity-wake.js';
 
 export { ExecutionAttemptRefusal } from '../storage/execution-attempt-codecs.js';
 export {
@@ -114,6 +120,9 @@ export async function finalizeSchedulerExecutionAttemptInput(
       attemptId: input.attemptId,
       inputRef: input.inputRef,
       bindingRef: input.bindingRef,
+      ...(input.retirementSelection === undefined
+        ? {}
+        : { retirementSelectionJson: JSON.stringify(input.retirementSelection) }),
     },
     input.now
   ))!;
@@ -164,7 +173,7 @@ export async function closeSchedulerExecutionAttemptWithoutEffects(
   db: CoreDb,
   input: Parameters<typeof records.closeSchedulerExecutionAttemptWithoutEffects>[1]
 ) {
-  return withSchedulerPreparationPublication(
+  const closed = await withSchedulerPreparationPublication(
     db,
     input.attemptId,
     async () =>
@@ -180,6 +189,9 @@ export async function closeSchedulerExecutionAttemptWithoutEffects(
         input.now
       ))!
   );
+  // A requeued contender still waits for the owner of the occupied slot to make progress.
+  if (!input.requeue && closed.phase === 'closed') notifySchedulerCapacityRelease(db.dataRoot);
+  return closed;
 }
 
 /** Commits the original close-with-fence tuple before its dependent effect or handoff. */
@@ -188,9 +200,10 @@ export async function closeSchedulerExecutionAttemptWithFence(
   input: Extract<
     Parameters<typeof records.closeSchedulerExecutionAttemptWithFence>[1],
     { readonly proof: import('./execution-backend.js').ExecutionReleaseProof }
-  >
+  >,
+  options?: { readonly waitForScopeRelease?: true }
 ) {
-  return (await publishAttempt(
+  const closed = (await publishAttempt(
     db,
     {
       kind: 'close-with-fence',
@@ -200,6 +213,26 @@ export async function closeSchedulerExecutionAttemptWithFence(
     },
     input.now
   ))!;
+  if (!options?.waitForScopeRelease && closed.phase === 'closed')
+    notifySchedulerCapacityRelease(db.dataRoot);
+  return closed;
+}
+
+/** Commits the M5-qualified original physical stop without closing the attempt. */
+export async function commitClosingSchedulerAttemptFence(
+  db: CoreDb,
+  correlation: ExecutionBackendCorrelation,
+  fenceRef: string
+) {
+  await publishAttempt(db, { kind: 'observe-closing-fence', correlation, fenceRef });
+  const committed = records.requireSchedulerExecutionAttempt(db, correlation.attemptId);
+  if (
+    committed.phase !== 'closing' ||
+    committed.fenceRef !== fenceRef ||
+    !isDeepStrictEqual(records.schedulerExecutionCorrelation(committed), correlation)
+  )
+    throw new ExecutionAttemptRefusal('Physical stop fence could not be read back.');
+  return committed;
 }
 
 /** Commits an exact backend observation without replacing definite acceptance with uncertainty. */

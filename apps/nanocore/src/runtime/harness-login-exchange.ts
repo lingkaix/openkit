@@ -7,19 +7,18 @@ import type { OperationInvocationDependencies } from '../operation-composition.j
 import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { readProduct } from '../storage/control-store-product-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import {
-  type NativeThreadLogin,
-  NativeThreadLoginSchema,
-  nextNativeThreadLogin,
-} from '../storage/native-thread-login.js';
+import { nextNativeThreadLogin } from '../storage/native-thread-login.js';
 import { getVaultInjectionPlan } from '../storage/vault-native-codecs.js';
 import { hasCurrentHarnessLoginExhaustion } from '../vault/login-selection.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import { authenticateHarnessLoginRequest } from './harness-login-authority.js';
-import { readHarnessLoginPredecessor } from './harness-login-selection.js';
+import {
+  assertPreparedHarnessLoginThread,
+  readHarnessLoginPredecessor,
+  readHarnessLoginThread,
+} from './harness-login-selection.js';
 import type { NanoHostHarnessLoginHandler } from './nanohost-session-dispatch.js';
 import type { ConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
@@ -97,19 +96,10 @@ export function createHarnessLoginExchange(input: {
       )
         throw unavailable();
 
-      const readAffinity = (): NativeThreadLogin | undefined => {
+      const readThread = () => {
         const db = dependencies.repositoryWorkspaceDb(context.workspaceId);
         try {
-          const thread = readProduct(
-            db.sqlite,
-            { kind: 'workspace', workspaceId: context.workspaceId },
-            'thread',
-            context.threadId
-          );
-          if (!thread) throw unavailable();
-          return thread.record.login === undefined
-            ? undefined
-            : NativeThreadLoginSchema.parse(thread.record.login);
+          return readHarnessLoginThread(db, context.threadId);
         } finally {
           db.sqlite.close();
         }
@@ -125,7 +115,7 @@ export function createHarnessLoginExchange(input: {
           if (
             completed.receiptId !== command.receiptId ||
             completed.materialGeneration !== command.materialGeneration ||
-            readAffinity()?.referenceId !== referenceId
+            readThread().login?.referenceId !== referenceId
           )
             throw unavailable();
         };
@@ -157,6 +147,17 @@ export function createHarnessLoginExchange(input: {
       }
 
       const refreshing = command.reason === 'refresh';
+      const selection = refreshing ? null : input.runtime.readHarnessLoginSelection(context);
+      if (
+        !refreshing &&
+        (!selection ||
+          selection.grantId !== grant.grantId ||
+          selection.referenceId !== referenceId ||
+          selection.materialGeneration !== reference.currentVersion)
+      )
+        throw unavailable();
+      const materialVersion = selection?.materialGeneration ?? reference.currentVersion;
+      const preferenceSkip = selection?.preferenceSkip;
       const requestId = randomUUID();
       const receiptId = refreshing
         ? `receipt_${requestId}`
@@ -168,36 +169,45 @@ export function createHarnessLoginExchange(input: {
             context,
           })
         : undefined;
-      const previous = readAffinity();
+      const thread = readThread();
+      if (selection) assertPreparedHarnessLoginThread(thread, selection);
+      const previous = thread.login;
       const expectedReferenceId = previous?.referenceId ?? null;
       if (expectedReferenceId !== null && !isEntityId('vault', expectedReferenceId))
         throw unavailable();
       // Correlate only the actual carried resume, never an arbitrary prior Login receipt.
-      const readReplacement = (): HarnessLoginReplacement | undefined => {
+      const readReplacement = (previousReceiptId?: string) => {
         if (refreshing || expectedReferenceId !== null) return undefined;
         const nativeResume = input.runtime.readHarnessLoginNativeResume(context);
         if (!nativeResume) return undefined;
+        if (selection?.departure && nativeResume.locator !== selection.departure.agentSessionId)
+          throw unavailable();
         const db = dependencies.repositoryWorkspaceDb(context.workspaceId);
         try {
           const result = readHarnessLoginPredecessor(
             dependencies.coreDb,
             db,
             environmentPackage,
-            nativeResume
+            nativeResume,
+            previousReceiptId
           );
-          if (!result) return undefined;
           if (!previous || previous.referenceId !== null) throw unavailable();
-          return Object.freeze({
+          const replacement: HarnessLoginReplacement = Object.freeze({
             context,
             nativeResume,
             previousReceiptId: result.predecessor.receiptId,
             clearedLogin: structuredClone(previous),
           });
+          return { replacement, predecessorReferenceId: result.predecessor.referenceId };
         } finally {
           db.sqlite.close();
         }
       };
-      const replacement = readReplacement();
+      const predecessor = readReplacement();
+      const replacement = predecessor?.replacement;
+      const continuedReferenceId = selection?.departure?.preLogin.referenceId ?? undefined;
+      if (continuedReferenceId && predecessor?.predecessorReferenceId !== continuedReferenceId)
+        throw unavailable();
       // Same-family refresh never establishes new affinity or claims cross-account continuation.
       if (
         (refreshing || expectedReferenceId !== null) &&
@@ -220,10 +230,13 @@ export function createHarnessLoginExchange(input: {
           )
         )
           throw unavailable();
-        const current = readAffinity();
+        const currentThread = readThread();
+        const current = currentThread.login;
+        if (selection && !affinityPublished)
+          assertPreparedHarnessLoginThread(currentThread, selection);
         if (
           replacement &&
-          (!isDeepStrictEqual(readReplacement(), replacement) ||
+          (!isDeepStrictEqual(readReplacement(replacement.previousReceiptId), predecessor) ||
             !isDeepStrictEqual(
               current,
               affinityPublished
@@ -239,15 +252,19 @@ export function createHarnessLoginExchange(input: {
           throw unavailable();
         // Initial selection checks re-entry before access; same-family refresh leaves affinity intact.
         if (!refreshing)
-          nextNativeThreadLogin(current, reference.referenceId, new Date().toISOString());
+          nextNativeThreadLogin(
+            current ?? undefined,
+            reference.referenceId,
+            new Date().toISOString(),
+            continuedReferenceId
+          );
       };
       await currentCheck();
-      const materialVersion = reference.currentVersion;
       const access = await input.runtime.acquireHarnessLogin(
         context,
         request.signal,
         currentCheck,
-        async (signal, preferenceSkip) => {
+        async (signal) => {
           if (
             replacement &&
             preferenceSkip &&

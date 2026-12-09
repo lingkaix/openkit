@@ -8,6 +8,30 @@ import type {
 } from './nanohost-session-dispatch.js';
 import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
+/** Derives one fixed NanoHost effect request from its original environment command. */
+export function workerEnvironmentEffectRequestId(
+  commandRequestId: string,
+  operation: NanoHostEffectOperation
+): string {
+  if (
+    typeof commandRequestId !== 'string' ||
+    commandRequestId.length < 1 ||
+    commandRequestId.length > 4096
+  )
+    throw new Error('NanoHost command request is invalid.');
+  return createHash('sha256').update(`${operation}\0${commandRequestId}`, 'utf8').digest('hex');
+}
+
+declare const nanoHostCreatorSession: unique symbol;
+
+/**
+ * The original creator of one Sandbox incarnation, produced only by `readNanoHostCreatorForSession`.
+ * The incarnation's Delete is addressed by this record, never by the member that acts on it.
+ */
+export type NanoHostCreatorSession = WorkerBackendSessionRecord & {
+  readonly [nanoHostCreatorSession]: true;
+};
+
 /**
  * Re-derives the complete fixed-effect identity shared by dispatch and retained-delivery correlation.
  *
@@ -18,11 +42,31 @@ import type { WorkerBackendSessionRecord } from './worker-backend-session-record
  * @returns The unchanged command input and deterministic request identity; derivation grants no dispatch authority.
  */
 export function createNanoHostEffectRequest(
+  identity: Pick<
+    NanoHostCreatorSession,
+    'backendSessionId' | 'packageSnapshotId' | 'attemptId' | typeof nanoHostCreatorSession
+  >,
+  attemptId: string,
+  operation: 'sandbox.delete',
+  input: Readonly<Record<string, unknown>>
+): NanoHostSessionEffectRequest;
+export function createNanoHostEffectRequest(
   identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  operation: Exclude<NanoHostEffectOperation, 'sandbox.delete'>,
+  input: Readonly<Record<string, unknown>>
+): NanoHostSessionEffectRequest;
+export function createNanoHostEffectRequest(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'> & {
+    readonly attemptId?: string;
+  },
   attemptId: string,
   operation: NanoHostEffectOperation,
   input: Readonly<Record<string, unknown>>
 ): NanoHostSessionEffectRequest {
+  // The incarnation's Delete carries its creator's lease; a member's lease would name another ID.
+  if (operation === 'sandbox.delete' && identity.attemptId !== attemptId)
+    throw new Error('NanoHost Delete identity must come from the original creator.');
   const { attemptId: _attemptId, ...carriedInput } = input;
   const commandInput =
     operation === 'bridge.open' || operation === 'image.inspect'
@@ -62,6 +106,33 @@ export function createNanoHostEffectRequest(
     )
     .digest('hex');
   return { input: commandInput, kind: operation, requestId };
+}
+
+/**
+ * Derives one member's fixed-effect request; the incarnation's Delete is keyed by its original creator.
+ *
+ * @param identity Acting member's backend and package identity.
+ * @param attemptId Acting member's execution attempt.
+ * @param operation Fixed NanoHost effect.
+ * @param input Canonical operation input, before wire projection.
+ * @param readCreator Reads the acting member's original creator; called only for a Delete.
+ * @returns The request of `createNanoHostEffectRequest`; a Delete without a creator throws.
+ */
+export function createNanoHostMemberEffectRequest(
+  identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  operation: NanoHostEffectOperation,
+  input: Readonly<Record<string, unknown>>,
+  readCreator: () => NanoHostCreatorSession | null
+): NanoHostSessionEffectRequest {
+  if (operation !== 'sandbox.delete')
+    return createNanoHostEffectRequest(identity, attemptId, operation, input);
+  const creator = readCreator();
+  if (!creator) throw new Error('NanoHost Delete has no original Sandbox creator.');
+  return createNanoHostEffectRequest(creator, creator.attemptId, operation, {
+    ...input,
+    attemptId: creator.attemptId,
+  });
 }
 
 /** Identifies the first image operation from the immutable Worker package and anchor. */

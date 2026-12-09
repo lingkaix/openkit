@@ -630,9 +630,13 @@ async function dispatchSchedulerAdmission(
       );
     if (prepared.replacementRequired && !input.turnExecutor.commitPreparedAgentSessionForTurn)
       throw new Error('Configured executor has no AgentSession replacement owner.');
-    // Echo the same frozen grant that startTurn checks against its canonical setup and ledger.
-    const effectiveSetup = prepared.harnessLoginSelection
-      ? applyPreparedHarnessLoginSelection(setup, prepared.harnessLoginSelection)
+    const loginDeparture = committed?.kind === 'login-departure' ? committed : undefined;
+    const loginSelection = loginDeparture?.harnessLoginSelection ?? prepared.harnessLoginSelection;
+    const committedStorage =
+      committed?.kind === 'login-departure' ? committed.workerStorageChoice : committed;
+    // Echo the original frozen grant and any close ACK into the final canonical setup.
+    const effectiveSetup = loginSelection
+      ? applyPreparedHarnessLoginSelection(setup, loginSelection)
       : setup;
     const current = requireSchedulerAdmissionEntry(input.coreDb, entry.queueEntryId);
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
@@ -688,16 +692,14 @@ async function dispatchSchedulerAdmission(
       subscriptionAccounts: input.subscriptionAccounts,
       requestId: entry.requestId,
       sessionCompatibilityKey: prepared.sessionCompatibilityKey,
-      ...(prepared.harnessLoginSelection
-        ? { harnessLoginSelection: prepared.harnessLoginSelection }
-        : {}),
+      ...(loginSelection ? { harnessLoginSelection: loginSelection } : {}),
       store: input.store,
       threadId: entry.threadId,
       triggerActor: entry.triggerActor,
       turnExecutor: input.turnExecutor,
       turnId: entry.turnId,
       workspaceCwd: entry.workspaceCwd,
-      workerStorageChoice: committed ?? entry.workerStorageChoice ?? undefined,
+      workerStorageChoice: committedStorage ?? entry.workerStorageChoice ?? undefined,
       workspaceId: entry.workspaceId,
       ...(workspaceConfig ? { workspaceConfig } : {}),
       ...(userConfig ? { userConfig } : {}),

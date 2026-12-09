@@ -19,6 +19,9 @@ import {
 } from '../storage/vault-native-codecs.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
+
+export { assertCurrentSchedulerRetirementSelection } from './harness-login-selection.js';
+
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostHarnessLoginPhysical } from './nanohost-session-dispatch.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';

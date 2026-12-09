@@ -674,7 +674,7 @@
       "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
       "exit": {
         "deadline": "Next valid P1 reconciliation on Online Host or human FenceHost (H3/H4)",
-        "disposition": "S13 -> Stopped."
+        "disposition": "S13 -> Stopped on complete original proof. The current NanoHost older-Epoch Stop limit (#1054) holds unproved originals and retains their data. It does not waive the prerequisites for FenceHost or Archived -> Deleted (W8)."
       }
     },
     {
@@ -1568,7 +1568,7 @@
         "original_create_or_reservation_ref",
         "physical_fence_or_stop_proof_ref"
       ],
-      "rule": "P2 closes ingress, matches all contributors, and proves physical cleanup or qualified permanent fencing. Retain the original set and its committed result through G+1. A compute-only claim has no Volume attachment; its disposition records that fact. Retain one immutable original disposition plus one disposition per covered participant. Preserve definite pre-reservation non-submission and identified reservations without a launched process. Refuse a mismatched original, scope, member set or generation without changing later occupants."
+      "rule": "P2 closes ingress, matches all contributors, and proves physical cleanup or qualified permanent fencing. Retain the original set and its committed result through G+1. A compute-only claim has no Volume attachment; its disposition records that fact. Retain one immutable original disposition plus one disposition per covered participant. Preserve definite pre-reservation non-submission and identified reservations without a launched process. Refuse a mismatched original, scope, member set or generation without changing later occupants. Only the Native recovery owner records physical-cleaned. A retained exact Delete can use proof kind cleanup-occurrence. The worker-retirement-covered recovery classification records proof kind worker-retirement-coverage only after exact readback of the original O35 release, M4 fence and immutable covered member in the transaction that writes physical-cleaned. A mismatch holds without reading the current Volume as proof. Existing Workspace cleanup evidence is not a substitute. This step does not close the attempt or wake the scheduler. For an interrupted original with no accepted final, the existing Worker Workspace closeout owner may complete each missing publication, transcript, or capture obligation with output-not-collected-sandbox-cleaned-first. Its transaction re-reads O18 cleaned, the exact original M6 cover, original M4 fence, and exact turn.start consumption. Preserve successful collection and the interrupted Turn; record which outputs were not collected. This is not successful or empty output. Ordinary release accepts this typed result only against the same O18 cleaned and original cover; it uses the same M4 fence and all remaining scope checks. Wake only after ordinary release acknowledgement."
     },
     "command_result": {
       "protocol": "P3",
@@ -1616,7 +1616,139 @@
     "U3": {
       "owner": "Core Compute Manager",
       "proofs": ["member_disposition", "whole_retirement", "command_result", "external_handoff"],
-      "decision": "Core Compute Manager commits member and physical claims and their original coverage. Workspace Runtime alone commits Turns, Items and cursor. The scheduler proposes placement. Use ordered owner commits and original-key readback across DBs; timeout gives a bounded user disposition while physical exclusions persist."
+      "decision": "Core Compute Manager commits member and physical claims and their original coverage. Workspace Runtime alone commits Turns, Items and cursor. The scheduler proposes placement. Use ordered owner commits and original-key readback across DBs; timeout gives a bounded user disposition while physical exclusions persist. The following S5 continuations refine S12/S13, J2, V2/V3 and Turn admission; they do not add target lifecycle states.",
+      "write_map": [
+        {
+          "id": "S5-4-RELEASE-PROOF",
+          "from": "Original Workspace release pending",
+          "to": "Linked Stop proof retained",
+          "guard": "Read the exact original Create pin, authenticated Stop, detached writer and sole claim; no effect or waiter is admitted. For a submitted Turn, the historical Stop read does not require decoding a current named package.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "retainOriginalNanoHostStopInWorkspace",
+          "write": "applyOriginalWorkspaceStop"
+        },
+        {
+          "id": "S5-M4-FENCE",
+          "from": "Attempt closing, fence absent",
+          "to": "Attempt closing with original M4 fence",
+          "guard": "An authenticated same-Epoch Stop or exact applied successor fence qualifies. A different fence or an unproved older Epoch holds; #1054 retains exclusions.",
+          "owner": "Core Compute Manager",
+          "path": "runtime/execution-attempt-records.ts",
+          "symbol": "commitClosingSchedulerAttemptFenceInDb",
+          "write": "recordLifecycle(coreDb, attempt"
+        },
+        {
+          "id": "S5-INGRESS-SEAL",
+          "from": "Original ingress still open",
+          "to": "Original ingress sealed",
+          "guard": "Match the M4 fence, Create and sole original claim; no later first carriage can use this incarnation.",
+          "owner": "Core Compute Manager",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "sealStoppedSandboxIngress",
+          "write": "sealRc2SandboxHarnessIngress"
+        },
+        {
+          "id": "S5-INSPECTION-NO-SEND",
+          "from": "Original inspection queued",
+          "to": "Workspace command and wait ended with no-send",
+          "guard": "Match the still-queued slot, original binding, invocation and sequence; dispatched or unknown is not no-send.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "settleSealedInspectionInWorkspace",
+          "write": "plan.noSendRef"
+        },
+        {
+          "id": "S5-INSPECTION-EXPIRE",
+          "from": "Sealed inspection slot queued",
+          "to": "Exact original slot expired",
+          "guard": "Reread both Workspace no-send ACKs before expiring the original slot.",
+          "owner": "Core Compute Manager",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "sealStoppedSandboxIngress",
+          "write": "expireNanoHostSealedInspectionSlot"
+        },
+        {
+          "id": "S5-M6-REP",
+          "from": "Original writer and frozen participant roster",
+          "to": "Exact original cover committed",
+          "guard": "Require the exact creator placement, closed ingress and original Stop. Bind the cover to the original membership revision and member set, including locally disposed contributors. Atomically dispose remaining claims, clear the attachment and retain one keyed disposed receipt per member. Read old singleton covers as recorded. Only inspected bytes qualify for idle; otherwise quarantine. Exact replay precedes current G lookup.",
+          "owner": "Core Compute Manager",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "applyWorkerRetirementCoverage",
+          "write": "INSERT INTO worker_retirement_coverage"
+        },
+        {
+          "id": "S5-6-COVER-JOIN",
+          "from": "O18 cleanup pending",
+          "to": "O18 physical-cleaned with worker-retirement-coverage",
+          "guard": "Consume worker-retirement-covered only after exact O35 release, original M4 fence and immutable original and member cover readback in the Native write. Cold boot defers a saved exact Stop; maintenance resumes it after readiness, even when its exact digest is already committed as M4 and the cover is absent.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "proofKind: 'worker-retirement-coverage'"
+        },
+        {
+          "id": "S5-6-EXACT-DELETE",
+          "from": "O18 cleanup pending",
+          "to": "O18 physical-cleaned with cleanup-occurrence",
+          "guard": "An exact retained Delete result must match the original request, target, identity, deployment and physical Epoch. A later authenticated connection in that Epoch can return the result but cannot carry the original command. The qualified covered arm uses S5-6-COVER-JOIN, not a second occurrence.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "proofKind: 'cleanup-occurrence'"
+        },
+        {
+          "id": "S5-EPOCH-G1",
+          "from": "Admitted connection generation in an exact physical Epoch",
+          "to": "Native Host closure and optional immutable successor qualification",
+          "guard": "Only the exact Host close advances the watermark. Staging, allocation and stale disconnect do not. Read by deployment, target and physical Epoch and require a positive covered generation. Only a distinct authenticated successor can record its qualification once. Closure does not depend on a Vault receipt and cannot authorize work, Sandbox Stop or writer release. Vault fences delegated holders separately, retaining its exact applied receipt and rejecting unsettled or overlapping authority.",
+          "owner": "Native RuntimeTarget owner",
+          "path": "storage/nanohost-epoch-invalidation-native.ts",
+          "symbol": "applyNanoHostRuntimeTargetMutation",
+          "write": "recordPhysicalEpochClose"
+        },
+        {
+          "id": "S5-O18-CLEANED",
+          "from": "O18 physical-cleaned",
+          "to": "O18 cleaned",
+          "guard": "Acknowledge the separate exact Workspace cleanup handoff. Neither state closes the attempt or wakes admissions.",
+          "owner": "Core Compute Manager",
+          "path": "storage/nanohost-recovery-native.ts",
+          "symbol": "applyNanoHostRecoveryMutation",
+          "write": "input.kind === 'finish-cleanup'"
+        },
+        {
+          "id": "S5-7-NO-FINAL-EXIT",
+          "from": "Interrupted Turn with missing collection",
+          "to": "Missing obligations ended as output-not-collected-sandbox-cleaned-first",
+          "guard": "Recheck O18 cleaned, original M6 cover, original M4 fence, exact turn.start consumption and absence of a final. Keep genuine collection proofs; unknown, failed or cancelled collection is not missing. Report only missing outputs in the interrupted Turn's observation.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/control-store-worker.ts",
+          "symbol": "applyWorkerCollectionLoss",
+          "write": "encodeWorkerCollectionLoss"
+        },
+        {
+          "id": "S5-ORDINARY-RELEASE",
+          "from": "Original applicable scope exclusions retained",
+          "to": "Original applicable scopes released",
+          "guard": "Ordinary Core release rechecks terminal and input consumption, Integration loopback drain, Turn route revocation, applicable scopes and a proved safe resident or cleaned backend. Cover proves detachment at original G, including quarantine or live G+1; it does not permit reuse of unknown bytes. Typed loss requires the exact cleaned cover and no competing collection row. Accepted final keeps real collection.",
+          "owner": "Core Compute Manager",
+          "path": "storage/core-journal-native.ts",
+          "symbol": "releaseCoreNanoHostRecoveryInDb",
+          "write": "closeSchedulerExecutionAttemptWithFence"
+        },
+        {
+          "id": "S5-FIFO-WAKE",
+          "from": "Next eligible request queued",
+          "to": "Ordinary FIFO admission retried",
+          "guard": "Wake after ordinary release ACK only; Boot and retry recheck current authority and exclusions. No-effect requeue does not wake itself.",
+          "owner": "Core Workspace Runtime",
+          "path": "storage/control-store-worker-client.ts",
+          "symbol": "releaseTerminalScopes",
+          "write": "notifySchedulerCapacityRelease(root)"
+        }
+      ]
     }
   },
   "guarantees": [

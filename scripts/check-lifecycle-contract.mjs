@@ -90,7 +90,26 @@ const schema = record({
     command_result: proof,
     external_handoff: proof,
   }),
-  boundaries: record({ U1: boundary, U2: boundary, U3: boundary }),
+  boundaries: record({
+    U1: boundary,
+    U2: boundary,
+    U3: boundary.extend({
+      write_map: z
+        .array(
+          record({
+            id: text,
+            from: text,
+            to: text,
+            guard: text,
+            owner: text,
+            path: text,
+            symbol: text,
+            write: text,
+          })
+        )
+        .min(1),
+    }),
+  }),
 });
 
 function unique(values, label) {
@@ -206,6 +225,13 @@ export function validateLifecycleContract(candidate) {
     for (const name of unique(rule.proofs, unit)) known(proofs, name, unit);
   }
 
+  const closeout = model.boundaries.U3.write_map;
+  unique(
+    closeout.map(({ id }) => id),
+    'S5 closeout edges'
+  );
+  for (const { id, owner } of closeout) known(owners, owner, id);
+
   const measured = {
     objects: objects.size,
     lifecycle_objects: lifecycles,
@@ -231,8 +257,8 @@ if (import.meta.main) {
     const contract = JSON.parse(readFileSync(path, 'utf8'));
     console.log(JSON.stringify(validateLifecycleContract(contract)));
     if (!process.argv[2]) {
-      const { sites, knownSql, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
-      for (const { id, site } of sites) console.log(`${id} ${site}`);
+      const { sites, s5Sites, knownSql, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
+      for (const { id, site } of [...sites, ...s5Sites]) console.log(`${id} ${site}`);
       console.log(`SQLite SQL inputs: ${knownSql} constant, ${reviewedSql.opaque} opaque`);
       console.log(
         `Reviewed SQL baseline: ${reviewedSql.opaque} opaque sites, ${reviewedSql.raw} raw batch uses`

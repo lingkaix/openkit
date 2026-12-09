@@ -2,6 +2,7 @@ import {
   bindSchedulerExecutionAttemptSession,
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
+  readSchedulerRetirementSelection,
   recordSchedulerExecutionOperation,
 } from '../runtime/execution-attempt-records.js';
 import {
@@ -13,7 +14,7 @@ import {
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
-import type { CoreDb } from '../storage/db.js';
+import { type CoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 /**
@@ -33,6 +34,9 @@ export function recordTestExecutionAttempt(
     readonly bindingRef: string;
     /** Retained by callers that use the same fixture input to prepare Native placement. */
     readonly sessionCompatibilityKey?: string;
+    readonly retirementSelection?: Parameters<
+      typeof finalizeSchedulerExecutionAttemptInput
+    >[1]['retirementSelection'];
     readonly now: () => string;
     readonly operationId?: string;
   }
@@ -52,6 +56,9 @@ export function recordTestExecutionAttempt(
     attemptId: attempt.attemptId,
     inputRef: input.inputRef,
     bindingRef: input.bindingRef,
+    ...(input.retirementSelection === undefined
+      ? {}
+      : { retirementSelection: input.retirementSelection }),
     now: input.now,
   });
   return input.operationId
@@ -127,4 +134,56 @@ export async function acknowledgeTestExternalWorkspaceConsumer(
     },
     admitted
   );
+}
+
+/**
+ * Changes one persisted B09 selection field, as an isolated selection-writer control.
+ * A completed step is immutable, so the control lifts only its triggers around this one update.
+ */
+export function changeTestRetirementSelection(
+  coreDb: CoreDb,
+  attemptId: string,
+  change: (selection: NonNullable<ReturnType<typeof readSchedulerRetirementSelection>>) => object
+): void {
+  const selection = readSchedulerRetirementSelection(coreDb, attemptId);
+  if (!selection) throw new Error('The successor has no persisted retirement selection.');
+  const triggers = coreDb.sqlite
+    .prepare(
+      `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'control_execution_steps'`
+    )
+    .all() as Array<{ name: string; sql: string }>;
+  const changed = coreDb.sqlite.transaction(() => {
+    for (const { name } of triggers) coreDb.sqlite.exec(`DROP TRIGGER "${name}"`);
+    const count = coreDb.sqlite
+      .prepare(
+        `UPDATE control_execution_steps
+         SET invocation_json = json_set(invocation_json, '$.carriage.retirementSelection', json(?))
+         WHERE execution_id = ? AND state = 'completed'
+           AND json_extract(control_json, '$.kind') = 'resolve-setup'`
+      )
+      .run(JSON.stringify(change(selection)), `scheduler-lifecycle:${attemptId}`).changes;
+    for (const { sql } of triggers) coreDb.sqlite.exec(sql);
+    return count;
+  })();
+  if (changed !== 1) throw new Error('The retirement selection change did not apply once.');
+}
+
+/** Changes only the successor that the completed `successor` capture continuation names. */
+export function relinkTestCaptureSuccessor(
+  dataRoot: string,
+  workspaceId: string,
+  successorAttemptId: string
+): number {
+  const workspace = openWorkspaceDb(dataRoot, workspaceId);
+  try {
+    return workspace.sqlite
+      .prepare(
+        `UPDATE workspace_reconciliation_records
+         SET payload_json = json_set(payload_json, '$.backendHandleSummary.successorAttemptId', ?)
+         WHERE reconciliation_record_id LIKE 'wrr_capture_successor-%'`
+      )
+      .run(successorAttemptId).changes;
+  } finally {
+    workspace.sqlite.close();
+  }
 }

@@ -9,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
+import { and, eq, isNull } from 'drizzle-orm';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
 import {
@@ -22,7 +23,10 @@ import { OperationError } from '../operation-error.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
-import { requireNanoHostLoginRemoval } from '../runtime/nanohost-harness-records.js';
+import {
+  requireNanoHostLoginRemoval,
+  verifyVaultReceiptExposureEndProof,
+} from '../runtime/nanohost-harness-records.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
@@ -33,6 +37,7 @@ import {
   insertNanoHostEpochFenceReservation,
   inspectNanoHostEpochFenceReceipt,
   readNanoHostEpochFenceRecord,
+  readNanoHostEpochRetirementHistory,
   recordControlCommandRequestRecordInDb,
   vaultEpochFenceOccurrence,
   vaultEpochMayAuthorizeWriter,
@@ -49,9 +54,11 @@ import {
 } from './control-store-products.js';
 import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
+import { vaultInjectionReceipts } from './schema/vault-injection-receipts.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -689,9 +696,11 @@ function createVaultInjectionReceipt(
         backend_summary,
         injected_at,
         expires_at,
+        attempt_id,
+        exposure_class,
         revocation_status,
         audit_event_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       input.receiptId,
@@ -702,6 +711,8 @@ function createVaultInjectionReceipt(
       input.backendSummary,
       input.injectedAt,
       input.expiresAt ?? null,
+      input.attemptId ?? null,
+      input.exposureClass ?? null,
       input.revocationStatus,
       input.auditEventId ?? null
     );
@@ -716,6 +727,8 @@ function createVaultInjectionReceipt(
     stored.backendSummary !== input.backendSummary ||
     stored.injectedAt !== input.injectedAt ||
     stored.expiresAt !== (input.expiresAt ?? null) ||
+    stored.attemptId !== (input.attemptId ?? null) ||
+    stored.exposureClass !== (input.exposureClass ?? null) ||
     stored.auditEventId !== (input.auditEventId ?? null)
   ) {
     throw new Error('Vault injection receipt identity conflict.');
@@ -750,15 +763,20 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
   coreDb.sqlite
     .prepare(
       `UPDATE vault_injection_receipts
-       SET revocation_status = CASE WHEN EXISTS (
+       SET revocation_status = CASE WHEN
+         (exposure_class='guest-direct-bytes' AND exposure_ended_at IS NOT NULL) OR EXISTS (
          SELECT 1 FROM vault_injection_plans AS plan
          WHERE plan.plan_id = vault_injection_receipts.plan_id
            AND plan.grant_id = vault_injection_receipts.grant_id
-           AND plan.injection_visibility = 'gateway-only'
-       ) THEN 'revoked' ELSE 'stale-session' END
+           AND (plan.injection_visibility = 'gateway-only' OR
+             (plan.backend_capability_requirement = 'worker-control' AND
+              plan.injection_visibility IN ('external-handle','runtime-token')))
+       ) THEN 'revoked' ELSE 'stale-session' END,
+       exposure_ended_at = CASE WHEN exposure_class='mediated-handle'
+         THEN COALESCE(exposure_ended_at, ?) ELSE exposure_ended_at END
        WHERE revocation_status = 'active' AND ${predicate}`
     )
-    .run(byGrant ? target.grantId : target.referenceId);
+    .run(new Date().toISOString(), byGrant ? target.grantId : target.referenceId);
 }
 
 /** Uses one fixed redacted domain refusal for failed writer compare-and-swap predicates. */
@@ -791,7 +809,8 @@ function writeVaultCredentialWriter(
 /** Reserves one family, or releases only Core's exact never-dispatched reservation. */
 function changeVaultCredentialWriter(
   db: CoreDb,
-  input: Extract<ControlVaultInput, { kind: 'reference-writer' }>['record']
+  input: Extract<ControlVaultInput, { kind: 'reference-writer' }>['record'],
+  native?: Database.Database
 ): VaultReferenceRecord {
   const reference = getVaultReference(db, input.referenceId);
   if (
@@ -810,7 +829,7 @@ function changeVaultCredentialWriter(
       getVaultInjectionReceipt(db, input.receiptId) ||
       (input.placement &&
         input.placement.deploymentId !== readDataRootLayoutMarker(db.dataRoot).deploymentId) ||
-      !vaultEpochMayAuthorizeWriter(db, input.placement)
+      !vaultEpochMayAuthorizeWriter(db, input.placement, native)
     )
       throw credentialFamilyBusy();
     writeVaultCredentialWriter(
@@ -877,7 +896,11 @@ function settleVaultCredentialWriter(
 }
 
 /** A scoped epoch census includes reservations that have not written a delivery receipt yet. */
-function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
+function vaultEpochHolders(
+  db: CoreDb,
+  placement: VaultEpochPlacement,
+  fencedBy?: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>
+) {
   const rows = db.sqlite
     .prepare(`SELECT reference_id AS referenceId, credential_writer_json AS writer
     FROM vault_references WHERE credential_writer_json IS NOT NULL`)
@@ -900,7 +923,13 @@ function vaultEpochHolders(db: CoreDb, placement: VaultEpochPlacement) {
       writer.placement.physicalEpoch !== placement.physicalEpoch
     )
       continue;
-    if (writer.placement.generation !== placement.generation) {
+    if (fencedBy) {
+      if (
+        writer.state !== 'fenced' ||
+        writer.placement.generation !== fencedBy.intent.expectedGeneration
+      )
+        return null;
+    } else if (writer.placement.generation !== placement.generation) {
       if (writer.state !== 'fenced') return null;
       continue;
     }
@@ -917,7 +946,7 @@ export function reserveVaultEpochFenceInDb(
   placement: VaultEpochPlacement,
   completeHistory: boolean,
   verifyRetiringPlacement: (original: VaultEpochPlacement) => boolean
-): StorageDecision<NanoHostEpochInvalidation> {
+): StorageDecision<NanoHostEpochInvalidation> | NanoHostCoveredReadinessClose {
   assertControlProductWriter(db.sqlite);
   if (readDataRootLayoutMarker(db.dataRoot).deploymentId !== placement.deploymentId)
     return { state: 'conflict' };
@@ -925,17 +954,45 @@ export function reserveVaultEpochFenceInDb(
   const occurrence = vaultEpochFenceOccurrence(placement);
   const requestId = storageRequestId(occurrence);
   const existing = readNanoHostEpochFenceRecord(db, requestId);
-  if (existing.state === 'reserved') return { state: 'settled', receipt: existing.intent };
-  if (existing.state === 'settled') return { state: 'settled', receipt: existing.receipt.intent };
-  if (existing.state === 'unknown' || !completeHistory) return { state: 'unknown' };
   let holders: ReturnType<typeof vaultEpochHolders>;
   try {
+    const history = readNanoHostEpochRetirementHistory(db, placement);
+    if (history.state === 'unknown' || existing.state === 'unknown') return { state: 'unknown' };
+    if (existing.state === 'reserved' || existing.state === 'settled') {
+      if (!isDeepStrictEqual(existing, history)) return { state: 'unknown' };
+      const intent = existing.state === 'reserved' ? existing.intent : existing.receipt.intent;
+      return { state: 'settled', receipt: intent };
+    }
+    if (!completeHistory) return { state: 'unknown' };
+    if (history.state === 'settled' && history.receipt.disposition === 'applied') {
+      const receipt = history.receipt;
+      const original = Number(receipt.intent.expectedGeneration);
+      const closing = Number(placement.generation);
+      if (
+        receipt.intent.expectedGeneration === null ||
+        !/^[1-9][0-9]*$/.test(receipt.intent.expectedGeneration) ||
+        !/^[1-9][0-9]*$/.test(placement.generation) ||
+        !Number.isSafeInteger(original) ||
+        !Number.isSafeInteger(closing) ||
+        original >= closing
+      )
+        return { state: 'unknown' };
+      const covered = new Set(receipt.intent.target.holderReceiptIds);
+      if (
+        [...covered].some((id) => getVaultInjectionReceipt(db, id)?.revocationStatus === 'active')
+      )
+        return { state: 'unknown' };
+      const current = vaultEpochHolders(db, placement, receipt);
+      return current && current.every(({ holder }) => covered.has(holder))
+        ? { kind: 'covered-close', placement, receipt }
+        : { state: 'unknown' };
+    }
+    if (history.state !== 'absent') return { state: 'unknown' };
     holders = vaultEpochHolders(db, placement);
   } catch {
     return { state: 'unknown' };
   }
-  if (!holders || holders.length > 4096 || !vaultEpochMayAuthorizeWriter(db, placement))
-    return { state: 'unknown' };
+  if (!holders || holders.length > 4096) return { state: 'unknown' };
   const target = {
     runtimeTargetId: placement.runtimeTargetId,
     physicalEpoch: placement.physicalEpoch,
@@ -999,7 +1056,8 @@ export function fenceNanoHostEpochInDb(
 /** Repeats the exact pending holder and current use authority in the receipt transaction. */
 function activateVaultCredentialWriter(
   db: CoreDb,
-  input: Extract<ControlVaultInput, { kind: 'receipt-create' }>['record']
+  input: Extract<ControlVaultInput, { kind: 'receipt-create' }>['record'],
+  native?: Database.Database
 ): void {
   const plan = getVaultInjectionPlan(db, input.planId);
   const grant = plan && getVaultGrant(db, plan.grantId);
@@ -1017,7 +1075,7 @@ function activateVaultCredentialWriter(
   }
   if (
     writer.state !== 'pending' ||
-    !vaultEpochMayAuthorizeWriter(db, writer.placement) ||
+    !vaultEpochMayAuthorizeWriter(db, writer.placement, native) ||
     writer.holder !== input.receiptId ||
     input.expectedVersion !== reference.currentVersion ||
     input.expectedWriterGeneration !== writer.generation ||
@@ -1326,7 +1384,10 @@ export function applyControlVault(
         };
         break;
       case 'reference-writer':
-        result = { kind: request.kind, value: changeVaultCredentialWriter(db, request.record) };
+        result = {
+          kind: request.kind,
+          value: changeVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native),
+        };
         break;
       case 'reference-advance':
         if (request.record.loginBinding) {
@@ -1381,6 +1442,9 @@ export function applyControlVault(
               request.record.now ?? new Date().toISOString(),
               reference.referenceId
             );
+        // Quarantine fences access without revoking the reference or claiming that guest bytes are gone.
+        if (request.record.quarantined)
+          revokeVaultInjectionReceipts(db, { referenceId: reference.referenceId });
         result = { kind: request.kind, value: requireVaultReference(db, reference.referenceId) };
         break;
       }
@@ -1405,8 +1469,54 @@ export function applyControlVault(
           value: createVaultInjectionPlan(db, withClock(request.record)),
         };
         break;
+      case 'receipt-exposure-end': {
+        const { receiptId, agentSessionId, proof } = request.record;
+        const receipt = getVaultInjectionReceipt(db, receiptId);
+        if (!receipt || receipt.agentSessionId !== agentSessionId)
+          throw new ControlProductPreconditionError();
+        let endedAt: string;
+        try {
+          endedAt = verifyVaultReceiptExposureEndProof({
+            coreDb: db,
+            native: nativeRead?.nanoHost?.native,
+            receipt,
+            plan: getVaultInjectionPlan(db, receipt.planId),
+            proof,
+            now: new Date().toISOString(),
+            getReceipt: (id) => getVaultInjectionReceipt(db, id),
+            getPlan: (id) => getVaultInjectionPlan(db, id),
+            readWorkspace: (workspaceId, read) => {
+              const scope = nativeProductScope(db.dataRoot, { kind: 'workspace', workspaceId });
+              const reader = openControlStoreProductReadHandle(scope.path, scope.owner);
+              try {
+                return read(bindWorkspaceSqlite(reader.sqlite, db.dataRoot, workspaceId));
+              } finally {
+                reader.close();
+              }
+            },
+          });
+        } catch {
+          throw new ControlProductPreconditionError();
+        }
+        if (receipt.exposureEndedAt !== null && receipt.exposureEndedAt !== endedAt)
+          throw new ControlProductPreconditionError();
+        if (receipt.exposureEndedAt === null)
+          db.db
+            .update(vaultInjectionReceipts)
+            .set({ exposureEndedAt: endedAt })
+            .where(
+              and(
+                eq(vaultInjectionReceipts.receiptId, receiptId),
+                isNull(vaultInjectionReceipts.exposureEndedAt)
+              )
+            )
+            .run();
+        result = { kind: request.kind, value: null };
+        break;
+      }
       case 'receipt-create': {
         const plan = getVaultInjectionPlan(db, request.record.planId);
+        const loginBinding = request.record.loginBinding;
         if (plan && (plan.injectionVisibility === 'runtime-token' || request.record.loginBinding)) {
           const grant = getVaultGrant(db, plan.grantId);
           const reference = grant ? getVaultReference(db, grant.vaultReferenceId) : null;
@@ -1452,6 +1562,43 @@ export function applyControlVault(
             credentials: { declarations: authority.declarations },
           };
           assertCurrentWorkerCredentialAuthority(db, consumer, () => new Date().toISOString());
+          if (request.record.attemptId && !loginBinding) {
+            const attempt = requireSchedulerExecutionAttempt(db, request.record.attemptId);
+            const declarations = authority.declarations.filter(
+              (declaration) =>
+                declaration.vaultGrantId === plan?.grantId &&
+                `plan_${consumer.snapshotId}_${declaration.id}` === plan.planId
+            );
+            const declaration = declarations.length === 1 ? declarations[0] : undefined;
+            const ssh = declaration?.visibility === 'external-handle';
+            const helper =
+              ssh ||
+              (declaration?.visibility === 'runtime-token' &&
+                declaration.consumer === 'credential-helper');
+            if (
+              !declaration ||
+              attempt.workspaceId !== consumer.scope.workspaceId ||
+              attempt.threadId !== consumer.scope.threadId ||
+              attempt.turnId !== consumer.scope.turnId ||
+              attempt.agentSessionId !== consumer.scope.agentSessionId ||
+              attempt.inputRef !== consumer.snapshotId ||
+              request.record.agentSessionId !== attempt.agentSessionId ||
+              request.record.exposureClass !== (ssh ? 'mediated-handle' : 'guest-direct-bytes') ||
+              (helper &&
+                (attempt.phase !== 'open' ||
+                  !attempt.deadline ||
+                  !(Date.parse(attempt.deadline) > Date.now())))
+            )
+              throw new ControlProductPreconditionError();
+            const { reference } = assertCurrentWorkerCredentialAuthority(
+              db,
+              consumer,
+              () => new Date().toISOString(),
+              declaration
+            );
+            if (reference.currentVersion !== authority.materialVersion)
+              throw new ControlProductPreconditionError();
+          }
           if (plan?.injectionVisibility === 'backend-provider') {
             if (
               plan.packageSnapshotId !== consumer.snapshotId ||
@@ -1476,12 +1623,26 @@ export function applyControlVault(
               throw new ControlProductPreconditionError();
           }
         }
-        activateVaultCredentialWriter(db, request.record);
+        if (request.record.attemptId && !loginBinding && !request.record.workerAuthority)
+          throw new ControlProductPreconditionError();
+        activateVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native);
         result = {
           kind: request.kind,
-          value: createVaultInjectionReceipt(db, definedFields(request.record)),
+          value: createVaultInjectionReceipt(
+            db,
+            definedFields(
+              loginBinding
+                ? {
+                    ...request.record,
+                    attemptId: loginBinding.attemptId,
+                    exposureClass: 'guest-direct-bytes' as const,
+                  }
+                : request.record
+            )
+          ),
         };
-        const previous = request.record.loginBinding?.previousReceiptId;
+        const previous =
+          loginBinding?.replacement?.previousReceiptId ?? loginBinding?.previousReceiptId;
         if (previous !== undefined) {
           const changed = db.sqlite
             .prepare(
@@ -2094,8 +2255,14 @@ function applyHarnessLoginNativeEffect(
         : NativeThreadLoginSchema.parse(thread.record.login);
     if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId) return refuse();
     if (previous?.referenceId === reference.referenceId) return null; // A same-family refresh is not a departure.
-    const left = previous?.lastLeftAt[reference.referenceId];
-    if (left && Date.parse(record.now) - Date.parse(left) < 60_000) return refuse();
+    // Replacement ancestry and release were checked in this transaction by the policy borrow.
+    const replacement = input.record.replacement;
+    const priorReceipt = replacement
+      ? getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)
+      : null;
+    const priorGrant = priorReceipt ? getVaultGrant(coreDb, priorReceipt.grantId) : null;
+    if (replacement && (priorReceipt?.revocationStatus !== 'revoked' || !priorGrant))
+      return refuse();
     if (
       !writeControlThreadLoginProjection(workspaceDb, {
         threadId: context.threadId,
@@ -2103,6 +2270,7 @@ function applyHarnessLoginNativeEffect(
         expectedReferenceId: input.record.expectedReferenceId,
         referenceId: reference.referenceId,
         now: record.now,
+        ...(priorGrant ? { continuedReferenceId: priorGrant.vaultReferenceId } : {}),
       })
     )
       return refuse();

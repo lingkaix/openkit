@@ -1,5 +1,10 @@
 import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-schema';
-import type { ActorRef, WorkOwner } from '@openkit/protocol';
+import {
+  type ActorRef,
+  NanoHostPhysicalEpochSchema,
+  SandboxPhysicalStopResultSchema,
+  type WorkOwner,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { RepairCallOutcome } from '../storage/control-kernel-port.js';
 import type {
@@ -7,6 +12,25 @@ import type {
   KernelExecutionGrant,
   KernelInputStep,
 } from '../storage/control-kernel-proof-codecs.js';
+
+/** Authenticated idle Delete outcome retained on the existing linked consumption. */
+export const CoreIdleDeleteReceiptSchema = z.strictObject({
+  observer: z.strictObject({
+    targetId: z.string().min(1),
+    identityId: z.string().min(1),
+    deploymentId: z.string().min(1),
+    connectionGeneration: z.number().int().positive().safe(),
+    physicalEpoch: NanoHostPhysicalEpochSchema,
+  }),
+  result: z.union([
+    SandboxPhysicalStopResultSchema.options[1].extend({ proofKind: z.literal('exact') }),
+    z.strictObject({
+      requestId: z.string().regex(/^[0-9a-f]{64}$/),
+      failureCode: z.literal('effect_failed'),
+    }),
+  ]),
+});
+export type CoreIdleDeleteReceipt = z.output<typeof CoreIdleDeleteReceiptSchema>;
 
 /** Bounded pre-AEP claim. The Work owner retains the original input bytes. */
 export const SchedulerPreparationClaimSchema = z.strictObject({
@@ -26,6 +50,35 @@ export const SchedulerPreparationClaimSchema = z.strictObject({
     .nullable(),
 });
 export type SchedulerPreparationClaim = z.infer<typeof SchedulerPreparationClaimSchema>;
+
+/** Closed secret-free B09 selection persisted before a successor may seal or retire a resident. */
+export const SchedulerRetirementSelectionSchema = z.strictObject({
+  version: z.literal(1),
+  queueEntryId: z.string().min(1),
+  admissionHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  workspaceId: z.string().min(1),
+  threadId: z.string().min(1),
+  turnId: z.string().min(1),
+  agentSessionId: z.string().min(1),
+  packageSnapshotId: z.string().min(1),
+  agentId: z.string().min(1),
+  workSlotRef: z.string().min(1),
+  storageChoice: z
+    .discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('fresh') }),
+      z.strictObject({
+        kind: z.literal('selected'),
+        storageRef: z.string().min(1),
+        expectedRevision: z.number().int().positive().safe(),
+        reuseWorkSlotRef: z.string().min(1).optional(),
+      }),
+    ])
+    .nullable(),
+  credentialDeclarations: z.array(AgentEnvironmentCredentialDeclarationSchema),
+  capabilityIds: z.array(z.string().min(1)).optional(),
+  harnessLoginReferenceId: z.string().min(1).nullable().optional(),
+});
+export type SchedulerRetirementSelection = z.infer<typeof SchedulerRetirementSelectionSchema>;
 
 /** Owner-qualified existing execution identity; this reference grants no authority. */
 export interface ExecutionJournalRef {
@@ -110,6 +163,8 @@ export interface ExecutionInvocationCarriage {
   readonly bindingRef: string | null;
   /** Original Work reference and the bounded pre-AEP credential declaration. */
   readonly schedulerPreparation?: SchedulerPreparationClaim | undefined;
+  /** Secret-free B09 successor selection retained at setup finalization before retirement seals. */
+  readonly retirementSelection?: SchedulerRetirementSelection | undefined;
   /** Exact original scheduler operation grant retained before effects can begin. */
   readonly kernelGrant?: KernelExecutionGrant | undefined;
   /** Bounded terminal usage joined to the original repair Call and Audit by the kernel step. */
@@ -120,6 +175,8 @@ export interface ExecutionInvocationCarriage {
   readonly kernelInput?: KernelInputStep | undefined;
   /** Verified local or backend evidence retained independently on the original execution. */
   readonly kernelEvidence?: KernelExecutionEvidence | undefined;
+  /** Authenticated result on the exact server-owned idle Delete consumption. */
+  readonly idleDeleteReceipt?: CoreIdleDeleteReceipt | undefined;
 }
 
 /** Original local clock anchor; a missing process witness after restart cannot authorize a fresh allowance. */

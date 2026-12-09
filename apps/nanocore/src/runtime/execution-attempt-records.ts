@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
-import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-schema';
+import {
+  type AgentEnvironmentCredentialDeclaration,
+  AgentEnvironmentCredentialDeclarationSchema,
+} from '@openkit/config-schema';
 import {
   allocateEntityId,
   readRetainedV1,
@@ -44,6 +47,8 @@ import {
   type ExecutionStepRef,
   type SchedulerPreparationClaim,
   SchedulerPreparationClaimSchema,
+  type SchedulerRetirementSelection,
+  SchedulerRetirementSelectionSchema,
 } from './execution-step-journal.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
 
@@ -477,6 +482,141 @@ export function bindSchedulerExecutionAttemptSession(
     .immediate();
 }
 
+/** Secret-free preview or launch package facts bound into a B09 retirement selection. */
+export interface RetirementSelectionPackageInput {
+  readonly snapshotId: string;
+  readonly scope: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly agentSessionId: string;
+  };
+  readonly agent: { readonly agentId: string };
+  readonly backend: { readonly requiredCapabilities: readonly string[] };
+  readonly credentials: { readonly declarations: readonly AgentEnvironmentCredentialDeclaration[] };
+  readonly extensions: Readonly<Record<string, unknown>>;
+}
+
+/** Builds the closed secret-free B09 selection from the admitted queue entry and resolved package. */
+export function buildSchedulerRetirementSelection(
+  entry: Pick<CoreSchedulerQueueEntry, 'queueEntryId' | 'inputHash'>,
+  pkg: RetirementSelectionPackageInput,
+  storageChoice:
+    | { readonly kind: 'fresh' }
+    | {
+        readonly kind: 'selected';
+        readonly storageRef: string;
+        readonly expectedRevision: number;
+        readonly reuseWorkSlotRef?: string | undefined;
+      }
+    | null = null,
+  harnessLoginReferenceId: string | null = null
+): SchedulerRetirementSelection {
+  const workSlotRef = (
+    pkg.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
+  )?.workerStorage?.workSlotRef;
+  const normalizedStorageChoice: SchedulerRetirementSelection['storageChoice'] =
+    storageChoice === null
+      ? null
+      : storageChoice.kind === 'fresh'
+        ? { kind: 'fresh' }
+        : {
+            kind: 'selected',
+            storageRef: storageChoice.storageRef,
+            expectedRevision: storageChoice.expectedRevision,
+            ...(storageChoice.reuseWorkSlotRef === undefined
+              ? {}
+              : { reuseWorkSlotRef: storageChoice.reuseWorkSlotRef }),
+          };
+  return SchedulerRetirementSelectionSchema.parse({
+    version: 1,
+    queueEntryId: entry.queueEntryId,
+    admissionHash: entry.inputHash,
+    workspaceId: pkg.scope.workspaceId,
+    threadId: pkg.scope.threadId,
+    turnId: pkg.scope.turnId,
+    agentSessionId: pkg.scope.agentSessionId,
+    packageSnapshotId: pkg.snapshotId,
+    agentId: pkg.agent.agentId,
+    workSlotRef,
+    storageChoice: normalizedStorageChoice,
+    credentialDeclarations: [...pkg.credentials.declarations],
+    capabilityIds: [...pkg.backend.requiredCapabilities],
+    harnessLoginReferenceId,
+  });
+}
+
+/** Reads the durable B09 retirement selection retained on the attempt's finalized setup step. */
+export function readSchedulerRetirementSelection(
+  coreDb: CoreDb,
+  attemptId: string
+): SchedulerRetirementSelection | null {
+  const row = coreDb.sqlite
+    .prepare(
+      `SELECT json_extract(invocation_json, '$.carriage.retirementSelection') AS selection
+       FROM control_execution_steps
+       WHERE execution_id = ? AND state = 'completed'
+         AND json_extract(control_json, '$.kind') = 'resolve-setup'
+       ORDER BY ordinal DESC LIMIT 1`
+    )
+    .get(`scheduler-lifecycle:${attemptId}`) as { selection: string | null } | undefined;
+  if (!row?.selection) return null;
+  return SchedulerRetirementSelectionSchema.parse(JSON.parse(row.selection));
+}
+
+/** Loads the attempt, original admission entry and retained B09 selection in one M4 read. */
+export function readSchedulerRetirementSelectionContext(coreDb: CoreDb, attemptId: string) {
+  const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
+  const entry = requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
+  const selection = readSchedulerRetirementSelection(coreDb, attemptId);
+  return { attempt, entry, selection };
+}
+
+/** Compares the actual launch package once against the retained B09 selection before materialization. */
+export function assertLaunchPackageMatchesRetirementSelection(
+  coreDb: CoreDb,
+  attemptId: string,
+  pkg: RetirementSelectionPackageInput,
+  storageChoice: SchedulerRetirementSelection['storageChoice'] = null,
+  harnessLoginReferenceId: string | null = null
+): void {
+  const selection = readSchedulerRetirementSelection(coreDb, attemptId);
+  if (!selection) return;
+  const workSlotRef = (
+    pkg.extensions.openkit as { workerStorage?: { workSlotRef?: string } } | undefined
+  )?.workerStorage?.workSlotRef;
+  const storageMatches =
+    selection.storageChoice === null
+      ? storageChoice === null
+      : storageChoice !== null &&
+        selection.storageChoice.kind === storageChoice.kind &&
+        (selection.storageChoice.kind === 'fresh' ||
+          (storageChoice.kind === 'selected' &&
+            selection.storageChoice.storageRef === storageChoice.storageRef &&
+            selection.storageChoice.reuseWorkSlotRef === storageChoice.reuseWorkSlotRef &&
+            (storageChoice.expectedRevision === selection.storageChoice.expectedRevision ||
+              storageChoice.expectedRevision === selection.storageChoice.expectedRevision + 1)));
+  if (
+    selection.workspaceId !== pkg.scope.workspaceId ||
+    selection.threadId !== pkg.scope.threadId ||
+    selection.turnId !== pkg.scope.turnId ||
+    selection.agentSessionId !== pkg.scope.agentSessionId ||
+    selection.packageSnapshotId !== pkg.snapshotId ||
+    selection.agentId !== pkg.agent.agentId ||
+    selection.workSlotRef !== workSlotRef ||
+    !storageMatches ||
+    !isDeepStrictEqual(selection.credentialDeclarations, [...pkg.credentials.declarations]) ||
+    (selection.capabilityIds !== undefined &&
+      !isDeepStrictEqual(selection.capabilityIds, [...pkg.backend.requiredCapabilities])) ||
+    (selection.harnessLoginReferenceId !== undefined &&
+      selection.harnessLoginReferenceId !== harnessLoginReferenceId)
+  ) {
+    throw new ExecutionAttemptRefusal(
+      'Launch package contradicts its retained B09 retirement selection.'
+    );
+  }
+}
+
 /** Publishes the immutable finalized package and compatible binding before native submission. */
 export function finalizeSchedulerExecutionAttemptInput(
   coreDb: CoreDb,
@@ -484,6 +624,7 @@ export function finalizeSchedulerExecutionAttemptInput(
     readonly attemptId: string;
     readonly inputRef: string;
     readonly bindingRef: string;
+    readonly retirementSelection?: SchedulerRetirementSelection;
     readonly now?: () => string;
   }
 ): SchedulerExecutionAttemptRecord {
@@ -497,8 +638,35 @@ export function finalizeSchedulerExecutionAttemptInput(
         (attempt.bindingRef && attempt.bindingRef !== input.bindingRef)
       )
         throw new ExecutionAttemptRefusal('Finalized attempt input contradicts its owner.');
-      if (attempt.inputRef === input.inputRef && attempt.bindingRef === input.bindingRef)
+      const selection = input.retirementSelection
+        ? SchedulerRetirementSelectionSchema.parse(input.retirementSelection)
+        : undefined;
+      if (selection) {
+        const entry = requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
+        if (
+          selection.queueEntryId !== attempt.queueEntryId ||
+          selection.admissionHash !== entry.inputHash ||
+          selection.workspaceId !== attempt.workspaceId ||
+          selection.threadId !== attempt.threadId ||
+          selection.turnId !== attempt.turnId ||
+          selection.agentSessionId !== attempt.agentSessionId ||
+          selection.packageSnapshotId !== input.inputRef ||
+          selection.agentId !== entry.requestedAgentId
+        )
+          throw new ExecutionAttemptRefusal(
+            'Retirement selection contradicts its execution attempt.'
+          );
+      }
+      if (attempt.inputRef === input.inputRef && attempt.bindingRef === input.bindingRef) {
+        if (selection) {
+          const retained = readSchedulerRetirementSelection(coreDb, attempt.attemptId);
+          if (retained && !isDeepStrictEqual(retained, selection))
+            throw new ExecutionAttemptRefusal(
+              'Finalized attempt retirement selection contradicts its owner.'
+            );
+        }
         return attempt;
+      }
       const updated = coreDb.sqlite
         .prepare(`UPDATE scheduler_execution_attempts SET input_ref = ?, binding_ref = ?
       WHERE attempt_id = ? AND phase = 'open' AND input_ref IS ? AND binding_ref IS ?`)
@@ -513,6 +681,7 @@ export function finalizeSchedulerExecutionAttemptInput(
         throw new ExecutionAttemptRefusal('Finalized input lost its attempt ownership race.');
       recordLifecycle(coreDb, attempt, {
         kind: 'resolve-setup',
+        ...(selection ? { retirementSelection: selection } : {}),
         timestamp: input.now?.() ?? new Date().toISOString(),
       });
       return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
@@ -760,6 +929,37 @@ export function acceptSchedulerExecutionObservation(
     .immediate();
 }
 
+/** Records a qualified physical stop on its exact closing attempt, without changing disposition. */
+export function commitClosingSchedulerAttemptFenceInDb(
+  coreDb: CoreDb,
+  input: {
+    readonly correlation: ExecutionBackendCorrelation;
+    readonly fenceRef: string;
+    readonly now?: () => string;
+  }
+): SchedulerExecutionAttemptRecord {
+  return coreDb.sqlite
+    .transaction(() => {
+      const attempt = requireSchedulerExecutionAttempt(coreDb, input.correlation.attemptId);
+      if (
+        attempt.phase !== 'closing' ||
+        commandInputHash(schedulerExecutionCorrelation(attempt)) !==
+          commandInputHash(input.correlation) ||
+        !/^sha256:[0-9a-f]{64}$/.test(input.fenceRef) ||
+        (attempt.fenceRef !== null && attempt.fenceRef !== input.fenceRef)
+      )
+        throw new ExecutionAttemptRefusal('Physical stop has no exact closing attempt.');
+      if (attempt.fenceRef === input.fenceRef) return attempt;
+      recordLifecycle(coreDb, attempt, {
+        kind: 'observe',
+        timestamp: input.now?.() ?? new Date().toISOString(),
+        outputRefs: [`fence:${input.fenceRef}`],
+      });
+      return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    })
+    .immediate();
+}
+
 /** Revokes new authority before cancellation or terminal handoff; the first cause survives late facts. */
 export function markSchedulerExecutionAttemptClosing(
   coreDb: CoreDb,
@@ -782,7 +982,8 @@ export function markSchedulerExecutionAttemptClosing(
         return current;
       const outcomeRef = current.outcomeRef === null ? input.outcomeRef : null;
       if (current.phase === 'closing' && !outcomeRef) return current;
-      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId);
+      const timestamp = input.now?.() ?? new Date().toISOString();
+      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, current.agentSessionId, timestamp);
       coreDb.sqlite
         .prepare(
           `UPDATE scheduler_execution_attempts SET phase = 'closing', terminal_cause = COALESCE(terminal_cause, ?) WHERE attempt_id = ? AND phase <> 'closed'`
@@ -790,7 +991,7 @@ export function markSchedulerExecutionAttemptClosing(
         .run(input.cause, input.attemptId);
       recordLifecycle(coreDb, current, {
         kind: 'cancel',
-        timestamp: input.now?.() ?? new Date().toISOString(),
+        timestamp,
         outputRefs: outcomeRef ? [`outcome:${outcomeRef}`] : [],
       });
       return requireSchedulerExecutionAttempt(coreDb, input.attemptId);
@@ -821,7 +1022,7 @@ export function closeSchedulerExecutionAttemptWithoutEffects(
         throw new ExecutionAttemptRefusal('Accepted effects require the proved release fence.');
       if (input.requeue) requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
       const timestamp = input.now?.() ?? new Date().toISOString();
-      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId);
+      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, attempt.agentSessionId, timestamp);
       coreDb.sqlite
         .prepare(
           `UPDATE scheduler_execution_attempts SET phase = 'closed', disposition = 'not_accepted', terminal_cause = COALESCE(terminal_cause, ?) WHERE attempt_id = ? AND phase <> 'closed'`
