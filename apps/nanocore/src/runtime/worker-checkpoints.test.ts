@@ -10,7 +10,13 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { closeTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  deleteTestWorkerCheckpointRow,
+  openTestNativeWorkspace,
+  seedTestDirectTaskCloseout,
+  seedTestDirectTaskReceipt,
+} from '../test-support/store.js';
 import {
   listWorkspaceRuntimeEvidence,
   recordWorkerBackendTeardownEvidence,
@@ -20,6 +26,7 @@ import {
   getWorkerCheckpoint,
   parseWorkerCheckpointContextAssembly,
   updateWorkerCheckpoint,
+  updateWorkerCheckpointInDb,
   upsertWorkerCheckpoint,
 } from './worker-checkpoints.js';
 import { WORKER_TURN_STAGES } from './worker-stage.js';
@@ -764,6 +771,330 @@ describe('worker checkpoint storage', () => {
     } finally {
       await shutdownControlStoreWorkerClient();
       workspaceDb.sqlite.close();
+    }
+  });
+
+  it('refuses a checkpoint that was never promoted once its row is missing', async () => {
+    const workspaceDb = await createWorkspaceDb();
+    const actorId = testEntityId('usr', 'never-promoted');
+    const scope = {
+      workspaceId: workspaceDb.workspaceId,
+      threadId: testEntityId('th', 'never-promoted'),
+      turnId: testEntityId('tu', 'never-promoted'),
+    };
+    const startedAt = '2026-05-31T00:00:00.000Z';
+    const completedAt = '2026-05-31T00:10:00.000Z';
+
+    try {
+      seedTestDirectTaskCloseout(workspaceDb, {
+        ...scope,
+        actorId,
+        requestId: 'req_never_promoted',
+        inputHash: 'sha256:never_promoted',
+        startedAt,
+        completedAt,
+        expiresAt: '2026-06-30T00:00:00.000Z',
+      });
+      const closeout = {
+        authorityActor: { kind: 'user' as const, id: actorId },
+        ...scope,
+        stage: 'completed' as const,
+        stopReason: 'completed' as const,
+        iteration: 0,
+        now: () => '2026-05-31T00:12:00.000Z',
+      };
+      expect(() => updateWorkerCheckpointInDb(workspaceDb, closeout)).toThrow(
+        `Worker checkpoint not found: ${scope.workspaceId}/${scope.threadId}/${scope.turnId}`
+      );
+      await expect(updateWorkerCheckpoint(workspaceDb, closeout)).rejects.toThrow(
+        'Control database writer operation failed.'
+      );
+      expect(
+        getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, scope.turnId)
+      ).toBeNull();
+      expect(
+        listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId).filter(
+          (record) => record.phase === 'checkpoint'
+        )
+      ).toEqual([]);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(workspaceDb);
+    }
+  });
+
+  it('refuses a collected completed checkpoint when the closeout stop reason differs', async () => {
+    const workspaceDb = await createWorkspaceDb();
+    const actorId = testEntityId('usr', 'different-stop');
+    const scope = {
+      workspaceId: workspaceDb.workspaceId,
+      threadId: testEntityId('th', 'different-stop'),
+      turnId: testEntityId('tu', 'different-stop'),
+    };
+    const startedAt = '2026-05-31T00:00:00.000Z';
+    const completedAt = '2026-05-31T00:10:00.000Z';
+    const authorityActor = { kind: 'user' as const, id: actorId };
+
+    try {
+      await upsertWorkerCheckpoint(workspaceDb, {
+        ...scope,
+        requestId: 'req_different_stop',
+        requestInputHash: 'sha256:different_stop',
+        stage: 'running_worker',
+        iteration: 0,
+        now: () => startedAt,
+      });
+      await updateWorkerCheckpoint(workspaceDb, {
+        authorityActor,
+        ...scope,
+        stage: 'completed',
+        stopReason: 'completed',
+        now: () => completedAt,
+      });
+      seedTestDirectTaskCloseout(workspaceDb, {
+        ...scope,
+        actorId,
+        requestId: 'req_different_stop',
+        inputHash: 'sha256:different_stop',
+        startedAt,
+        completedAt,
+        expiresAt: '2026-06-30T00:00:00.000Z',
+      });
+      deleteTestWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
+      const retained = listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId);
+      const usage = listWorkspaceUsageRecords(workspaceDb, scope.workspaceId);
+
+      for (const stopReason of ['budget_exhausted', 'length'] as const) {
+        const closeout = {
+          authorityActor,
+          ...scope,
+          stage: 'completed' as const,
+          stopReason,
+          iteration: 0,
+          now: () => '2026-05-31T00:12:00.000Z',
+        };
+        expect(() => updateWorkerCheckpointInDb(workspaceDb, closeout)).toThrow(
+          `Worker checkpoint not found: ${scope.workspaceId}/${scope.threadId}/${scope.turnId}`
+        );
+        await expect(updateWorkerCheckpoint(workspaceDb, closeout)).rejects.toThrow(
+          'Control database writer operation failed.'
+        );
+      }
+      expect(
+        getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, scope.turnId)
+      ).toBeNull();
+      expect(listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId)).toEqual(retained);
+      expect(retained).toMatchObject([
+        {
+          phase: 'checkpoint',
+          stopReason: 'completed',
+          summary: 'Worker checkpoint terminal: completed.',
+        },
+      ]);
+      expect(listWorkspaceUsageRecords(workspaceDb, scope.workspaceId)).toEqual(usage);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(workspaceDb);
+    }
+  });
+
+  it('acknowledges a collected checkpoint only for the retained stop reason', async () => {
+    const workspaceDb = await createWorkspaceDb();
+    const actorId = testEntityId('usr', 'same-stop');
+    const scope = {
+      workspaceId: workspaceDb.workspaceId,
+      threadId: testEntityId('th', 'same-stop'),
+      turnId: testEntityId('tu', 'same-stop'),
+    };
+    const startedAt = '2026-05-31T00:00:00.000Z';
+    const completedAt = '2026-05-31T00:10:00.000Z';
+    const authorityActor = { kind: 'user' as const, id: actorId };
+
+    try {
+      await upsertWorkerCheckpoint(workspaceDb, {
+        ...scope,
+        requestId: 'req_same_stop',
+        requestInputHash: 'sha256:same_stop',
+        stage: 'running_worker',
+        iteration: 0,
+        now: () => startedAt,
+      });
+      await updateWorkerCheckpoint(workspaceDb, {
+        authorityActor,
+        ...scope,
+        stage: 'completed',
+        stopReason: 'completed',
+        now: () => completedAt,
+      });
+      seedTestDirectTaskCloseout(workspaceDb, {
+        ...scope,
+        actorId,
+        requestId: 'req_same_stop',
+        inputHash: 'sha256:same_stop',
+        startedAt,
+        completedAt,
+        expiresAt: '2026-06-30T00:00:00.000Z',
+      });
+      deleteTestWorkerCheckpointRow(workspaceDb, scope.threadId, scope.turnId);
+      const retained = listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId);
+      const usage = listWorkspaceUsageRecords(workspaceDb, scope.workspaceId);
+      const acknowledged = await updateWorkerCheckpoint(workspaceDb, {
+        authorityActor,
+        ...scope,
+        stage: 'completed',
+        stopReason: 'completed',
+        iteration: 0,
+        now: () => '2026-05-31T00:12:00.000Z',
+      });
+
+      expect(acknowledged).toMatchObject({
+        workspaceId: scope.workspaceId,
+        threadId: scope.threadId,
+        turnId: scope.turnId,
+        goalId: null,
+        taskId: null,
+        requestId: 'req_same_stop',
+        requestInputHash: 'sha256:same_stop',
+        stage: 'completed',
+        iteration: 0,
+        workerSessionId: null,
+        stopReason: 'completed',
+        replayInstruction: false,
+        createdAt: startedAt,
+        updatedAt: completedAt,
+      });
+      expect(
+        getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, scope.turnId)
+      ).toBeNull();
+      expect(listWorkspaceRuntimeEvidence(workspaceDb, scope.workspaceId)).toEqual(retained);
+      expect(listWorkspaceUsageRecords(workspaceDb, scope.workspaceId)).toEqual(usage);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(workspaceDb);
+    }
+  });
+
+  it('keeps the missing-row refusal unless the receipt and closeout identity match', async () => {
+    const workspaceDb = await createWorkspaceDb();
+    const actorId = testEntityId('usr', 'closeout-identity');
+    const otherActorId = testEntityId('usr', 'closeout-other-actor');
+    const startedAt = '2026-05-31T00:00:00.000Z';
+    const completedAt = '2026-05-31T00:10:00.000Z';
+    const expiresAt = '2026-06-30T00:00:00.000Z';
+    const cases = {
+      expired: {
+        threadId: testEntityId('th', 'closeout-expired'),
+        turnId: testEntityId('tu', 'closeout-expired'),
+        requestId: 'req_closeout_expired',
+      },
+      duplicate: {
+        threadId: testEntityId('th', 'closeout-duplicate'),
+        turnId: testEntityId('tu', 'closeout-duplicate'),
+        requestId: 'req_closeout_duplicate',
+      },
+      actor: {
+        threadId: testEntityId('th', 'closeout-actor'),
+        turnId: testEntityId('tu', 'closeout-actor'),
+        requestId: 'req_closeout_actor',
+      },
+      session: {
+        threadId: testEntityId('th', 'closeout-session'),
+        turnId: testEntityId('tu', 'closeout-session'),
+        requestId: 'req_closeout_session',
+      },
+    } as const;
+
+    try {
+      for (const [name, ids] of Object.entries(cases)) {
+        seedTestDirectTaskCloseout(workspaceDb, {
+          ...ids,
+          actorId,
+          inputHash: `sha256:${name}`,
+          startedAt,
+          completedAt,
+          expiresAt: name === 'expired' ? completedAt : expiresAt,
+        });
+      }
+      seedTestDirectTaskReceipt(workspaceDb, {
+        threadId: cases.duplicate.threadId,
+        responseTurnId: cases.duplicate.turnId,
+        actorId,
+        requestId: 'req_closeout_duplicate_other',
+        inputHash: 'sha256:duplicate-other',
+        startedAt,
+        expiresAt,
+      });
+
+      const target = (ids: { readonly threadId: string; readonly turnId: string }) => ({
+        workspaceId: workspaceDb.workspaceId,
+        threadId: ids.threadId,
+        turnId: ids.turnId,
+      });
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: actorId },
+          ...target(cases.expired),
+          stage: 'completed',
+          stopReason: 'completed',
+          now: () => completedAt,
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: actorId },
+          ...target(cases.duplicate),
+          stage: 'completed',
+          stopReason: 'completed',
+          now: () => '2026-05-31T00:12:00.000Z',
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: otherActorId },
+          ...target(cases.actor),
+          stage: 'completed',
+          stopReason: 'completed',
+          now: () => '2026-05-31T00:12:00.000Z',
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: actorId },
+          ...target(cases.session),
+          stage: 'completed',
+          stopReason: 'completed',
+          workerSessionId: testEntityId('as', 'closeout-other-session'),
+          iteration: 0,
+          now: () => '2026-05-31T00:12:00.000Z',
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: actorId },
+          ...target(cases.session),
+          stage: 'completed',
+          stopReason: 'completed',
+          iteration: 1,
+          now: () => '2026-05-31T00:12:00.000Z',
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      await expect(
+        updateWorkerCheckpoint(workspaceDb, {
+          authorityActor: { kind: 'user', id: actorId },
+          ...target(cases.session),
+          stage: 'running_worker',
+          stopReason: 'completed',
+          now: () => '2026-05-31T00:12:00.000Z',
+        })
+      ).rejects.toThrow('Control database writer operation failed.');
+      expect(
+        listWorkspaceRuntimeEvidence(workspaceDb, workspaceDb.workspaceId).filter(
+          (record) => record.phase === 'checkpoint'
+        )
+      ).toEqual([]);
+    } finally {
+      await shutdownControlStoreWorkerClient();
+      closeTestCoreDb(workspaceDb);
     }
   });
 });

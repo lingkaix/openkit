@@ -523,3 +523,109 @@ it('replays one failed Task when maintenance promotes its checkpoint before live
     await disposeTestStore(dataRoot, coreDb);
   }
 }, 60_000);
+
+it('joins exact Task replay after maintenance collects the promoted checkpoint before the original terminal update', async () => {
+  const { coreDb, dataRoot, native, post, requestId, scope, store } =
+    await createTaskReplayFixture();
+  const workspaceDb = createTestWorkspaceDb(dataRoot, scope.workspaceId);
+  const client = getControlStoreWorkerClient();
+  const capability = client.workspaceCapability.bind(client);
+  const admissions = vi.spyOn(productOwners, 'observeTurnAdmission');
+  const originalUpdateEntered = Promise.withResolvers<void>();
+  const releaseOriginalUpdate = Promise.withResolvers<void>();
+  const originalSettled = Promise.withResolvers<void>();
+  const replayReadTurn = Promise.withResolvers<void>();
+  let promotionCalls = 0;
+  let turnId: string | undefined;
+  let closeout: Promise<void> | undefined;
+  let replay: Promise<Response> | undefined;
+  let maintenance: Promise<'complete' | 'live'> | undefined;
+  let originalSawRow: boolean | undefined;
+
+  vi.spyOn(client, 'workspaceCapability').mockImplementation(async (db, command) => {
+    if (command.kind !== 'checkpoint' || command.input.turnId !== turnId)
+      return capability(db, command);
+    const input = command.input;
+    if (input.kind === 'update' && input.stage === 'completed') {
+      if (++promotionCalls === 1) {
+        originalUpdateEntered.resolve();
+        await releaseOriginalUpdate.promise;
+        originalSawRow =
+          getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, input.turnId) !==
+          null;
+      }
+    }
+    return capability(db, command);
+  });
+
+  try {
+    const admitted = await post();
+    expect(admitted.status, await admitted.clone().text()).toBe(202);
+    turnId = StartTaskModeResponseSchema.parse(await admitted.json()).turn.id;
+    closeout = admissions.mock.results.find((result) => result.type === 'return')?.value.closeout;
+    expect(closeout).toBeDefined();
+    void closeout!.then(originalSettled.resolve, originalSettled.resolve);
+    await native.executor.launched.promise;
+    native.executor.completion.resolve();
+    await Promise.race([originalUpdateEntered.promise, closeout]);
+
+    const receipt = store.getCommandRequest('task.start', requestId, scope);
+    expect(receipt?.response).toEqual({ kind: 'turn', id: turnId });
+    expect(store.getTurnById(turnId).status).toBe('completed');
+    expect(listSchedulerExecutionAttemptsForTurn(coreDb, { ...scope, turnId })).toEqual([
+      expect.objectContaining({ phase: 'closed' }),
+    ]);
+    const checkpoint = getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, turnId);
+    expect(checkpoint).toMatchObject({ stage: 'running_worker', stopReason: null });
+    maintenance = classifyDirectTaskCheckpointAfterSchedulerRecovery({
+      coreDb,
+      store,
+      workspaceDb,
+      checkpoint: checkpoint!,
+    });
+    await Promise.race([maintenance, closeout]);
+    expect(promotionCalls).toBe(2);
+    expect(getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, turnId)).toBeNull();
+
+    const getTurn = store.getTurnById.bind(store);
+    vi.spyOn(store, 'getTurnById').mockImplementation((id) => {
+      const turn = getTurn(id);
+      if (id === turnId) replayReadTurn.resolve();
+      return turn;
+    });
+    let responded = false;
+    replay = post().then((response) => {
+      responded = true;
+      return response;
+    });
+    await Promise.race([replayReadTurn.promise, replay]);
+    await setImmediate();
+    expect(responded, 'The replay must wait for the original closeout.').toBe(false);
+    releaseOriginalUpdate.resolve();
+
+    const response = await replay;
+    expect(response.status, await response.clone().text()).toBe(202);
+    expect(StartTaskModeResponseSchema.parse(await response.json())).toMatchObject({
+      state: 'completed',
+      turn: { id: turnId, status: 'completed' },
+    });
+    await expect(closeout).resolves.toBeUndefined();
+    await expect(maintenance).resolves.toBe('complete');
+    expect(originalSawRow).toBe(false);
+    expect(getWorkerCheckpoint(workspaceDb, scope.workspaceId, scope.threadId, turnId)).toBeNull();
+    expect(store.getCommandRequest('task.start', requestId, scope)).toEqual(receipt);
+    expect(store.listThreadTurns(scope.workspaceId, scope.threadId).map((turn) => turn.id)).toEqual(
+      [turnId]
+    );
+    expect(native.executor.launches).toBe(1);
+  } finally {
+    releaseOriginalUpdate.resolve();
+    originalSettled.resolve();
+    native.executor.completion.resolve();
+    await Promise.allSettled([closeout, maintenance, replay]);
+    vi.restoreAllMocks();
+    await native.restore();
+    closeTestCoreDb(workspaceDb);
+    await disposeTestStore(dataRoot, coreDb);
+  }
+}, 60_000);

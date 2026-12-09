@@ -58,6 +58,7 @@ import {
   syncCanonicalTree,
 } from '../storage/workspace-file-records.js';
 import { PdfTextLayerEvidenceSchema } from './pdf-text-layer.js';
+import type { LlmProjectionExclusionReason } from './projection-policy.js';
 
 /** Stable policy version for the first accepted worker Context Package trace. */
 export const WORKER_CONTEXT_PACKAGE_POLICY_VERSION = 'worker-context-v1' as const;
@@ -78,6 +79,54 @@ const EXCLUSION_REASONS = [
 
 /** Stable exclusion reasons accepted by the shared worker Context Package trace. */
 export type WorkerContextPackageExclusionReason = (typeof EXCLUSION_REASONS)[number];
+
+/** Projection or durable token that publication maps onto the retained exclusion enum. */
+type WorkerContextPackageExclusionInput =
+  | WorkerContextPackageExclusionReason
+  | LlmProjectionExclusionReason;
+
+/**
+ * Maps one Item exclusion onto the retained trace vocabulary.
+ *
+ * Sensitive content stays exact. An unsupported item becomes `unsupported_type`. Every other
+ * projection category becomes `policy_excluded`. Durable tokens pass through unchanged.
+ *
+ * @param reason Projection exclusion or an already durable trace exclusion.
+ * @returns One token from the retained exclusion enum.
+ */
+function workerContextPackageExclusionReason(
+  reason: WorkerContextPackageExclusionInput
+): WorkerContextPackageExclusionReason {
+  switch (reason) {
+    case 'sensitive_content':
+      return 'sensitive_content';
+    case 'unsupported_item_type':
+      return 'unsupported_type';
+    case 'policy_excluded':
+    case 'ui_only':
+    case 'diagnostic_noise':
+    case 'artifact_pointer':
+    case 'approval_gate':
+    case 'goal_state_not_needed':
+    case 'review_context_not_needed':
+    case 'empty_content':
+      return 'policy_excluded';
+    case 'explicit_scope_excluded':
+    case 'freshness_expired':
+    case 'confidence_too_low':
+    case 'relevance_too_low':
+    case 'duplicate_or_covered':
+    case 'budget_exceeded':
+    case 'source_unavailable':
+    case 'unsupported_type':
+    case 'lower_conformance':
+      return reason;
+    default: {
+      const unreachable: never = reason;
+      return unreachable;
+    }
+  }
+}
 
 const IdSchema = z.string().min(1);
 // S59 owns these frozen values; S39 identifies their envelope and retains every original byte.
@@ -793,10 +842,10 @@ export interface CreateWorkerContextPackageTraceInput {
   readonly taskId: string | null;
   /** Prepared immutable package files. */
   readonly packageFiles: WorkerContextPackageFiles;
-  /** Selected Item exclusions. */
+  /** Selected Item exclusions. Projection tokens are mapped onto the retained enum. */
   readonly excludedItems: readonly {
     readonly itemId: string;
-    readonly reason: WorkerContextPackageExclusionReason;
+    readonly reason: WorkerContextPackageExclusionInput;
   }[];
   /** Existing governed-retrieval trace used by a direct Task, or null. */
   readonly knowledgeSelectionInput?: WorkerContextPackageKnowledgeSelectionReference | null;
@@ -1370,9 +1419,12 @@ export function createWorkerContextPackageTrace(
     ...(packageFiles.reporting ? { reporting: packageFiles.reporting } : {}),
     agentSessionId: input.agentSessionId,
     contextPackageId: packageFiles.contextPackageId,
-    excludedItems: [...input.excludedItems].sort((left, right) =>
-      compareCodeUnits(left.itemId, right.itemId)
-    ),
+    excludedItems: input.excludedItems
+      .map((item) => ({
+        itemId: item.itemId,
+        reason: workerContextPackageExclusionReason(item.reason),
+      }))
+      .sort((left, right) => compareCodeUnits(left.itemId, right.itemId)),
     fileInventory: [...packageFiles.fileInventory],
     goalId: input.goalId,
     includedItemIds: [...packageFiles.includedItemIds],

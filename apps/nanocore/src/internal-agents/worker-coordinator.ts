@@ -1,4 +1,11 @@
 import {
+  formatReferenceUri,
+  parseReferenceScope,
+  type RetrievalTraceReference,
+  RetrievalTraceReferenceSchema,
+} from '@openkit/protocol';
+
+import {
   createStructuredWorkerDelegationRequest,
   createWorkerDelegationDraft,
   type DelegationContextRef,
@@ -70,6 +77,10 @@ export interface WorkerCoordinatorInput {
   readonly workspaceSummary: WorkerCoordinatorWorkspaceSummary;
   /** Source context references prepared before worker delegation. */
   readonly contextRefs?: readonly DelegationContextRef[];
+  /** Authorized Knowledge selection prepared by the owning workflow boundary, or null when none was selected. */
+  readonly knowledgeSelectionInput?: {
+    readonly retrievalTraceRef: RetrievalTraceReference;
+  } | null;
   /** Authorized request facts that Coordinator must compose with objective and context refs. */
   readonly workerRequestDetails?: Omit<
     StructuredWorkerDelegationRequestInput,
@@ -116,10 +127,37 @@ export function createWorkerCoordinatorDecision(
     return blockedDecision('No ready worker candidate is available.');
   }
 
+  let knowledgeContextRef: DelegationContextRef | null = null;
+  if (input.knowledgeSelectionInput) {
+    const retrievalTraceRef = RetrievalTraceReferenceSchema.safeParse(
+      input.knowledgeSelectionInput.retrievalTraceRef
+    );
+    const scope = retrievalTraceRef.success
+      ? parseReferenceScope(retrievalTraceRef.data.scopeId)
+      : null;
+    if (
+      !retrievalTraceRef.success ||
+      scope?.family !== 'retrieval-trace' ||
+      scope.workspaceId !== input.workspaceSummary.workspaceId ||
+      scope.threadId !== input.threadState.threadId
+    ) {
+      throw new Error(
+        'Invalid Knowledge retrieval trace reference for Workflow Coordinator input.'
+      );
+    }
+    knowledgeContextRef = {
+      kind: 'knowledge' as const,
+      id: formatReferenceUri(retrievalTraceRef.data),
+    };
+  }
+  const additionalContextRefs = [
+    ...(knowledgeContextRef ? [knowledgeContextRef] : []),
+    ...(input.contextRefs ?? []),
+  ];
   const contextRefs = [
     { kind: 'workspace' as const, id: input.workspaceSummary.workspaceId },
     { kind: 'thread' as const, id: input.threadState.threadId },
-    ...(input.contextRefs ?? []),
+    ...additionalContextRefs,
   ];
   const workerRequestDetails = input.workerRequestDetails ?? {
     acceptanceCriteria: [
@@ -169,7 +207,7 @@ export function createWorkerCoordinatorDecision(
       workspaceId: input.workspaceSummary.workspaceId,
       threadId: input.threadState.threadId,
       target: selected,
-      ...(input.contextRefs ? { contextRefs: input.contextRefs } : {}),
+      ...(additionalContextRefs.length > 0 ? { contextRefs: additionalContextRefs } : {}),
     }),
     workerRequest: createStructuredWorkerDelegationRequest({
       ...workerRequestDetails,

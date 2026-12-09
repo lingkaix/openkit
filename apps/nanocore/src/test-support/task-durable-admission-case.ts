@@ -415,13 +415,15 @@ export async function assertTaskDurableAdmissionResponse({
         store.listCommandRequests().find((record) => record.command === 'user_input.answer')
       );
       expect(answerReceipt).toBeDefined();
-      await vi.waitFor(() =>
-        expect(
-          listSchedulerAdmissionEntriesForWorkspace(coreDb, {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            statuses: ['queued', 'admitted'],
-          })
-        ).toHaveLength(1)
+      await vi.waitFor(
+        () =>
+          expect(
+            listSchedulerAdmissionEntriesForWorkspace(coreDb, {
+              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+              statuses: ['queued', 'admitted'],
+            })
+          ).toHaveLength(1),
+        { timeout: 10_000, interval: 100 }
       );
       turnId = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

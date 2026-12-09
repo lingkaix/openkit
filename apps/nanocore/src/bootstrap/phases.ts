@@ -183,9 +183,12 @@ function readinessSubsystemsForOutcomes(
       continue;
     }
 
+    // A later non-ok status replaces the subsystem state. Earlier reasons stay,
+    // including an informational index rebuild recorded before this failure.
+    const existing = subsystems[outcome.subsystem];
     subsystems[outcome.subsystem] = {
       state: outcome.outcome.status,
-      reasons: [outcome.outcome.reason],
+      reasons: [...(existing?.reasons ?? []), outcome.outcome.reason],
     };
   }
 

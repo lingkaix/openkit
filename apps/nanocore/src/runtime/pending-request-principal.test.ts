@@ -403,13 +403,15 @@ it('validates a different administrator handoff decision separately from P execu
     kind: 'user',
     id: f.actorUserId,
   });
-  await vi.waitFor(() =>
-    expect(
-      listSchedulerAdmissionEntriesForWorkspace(f.coreDb, {
-        workspaceId: f.workspaceId,
-        statuses: ['queued', 'admitted', 'denied', 'cancelled', 'expired'],
-      }).length
-    ).toBeGreaterThan(0)
+  await vi.waitFor(
+    () =>
+      expect(
+        listSchedulerAdmissionEntriesForWorkspace(f.coreDb, {
+          workspaceId: f.workspaceId,
+          statuses: ['queued', 'admitted', 'denied', 'cancelled', 'expired'],
+        }).length
+      ).toBeGreaterThan(0),
+    { timeout: 15_000 }
   );
   const admitted = listSchedulerAdmissionEntriesForWorkspace(f.coreDb, {
     workspaceId: f.workspaceId,

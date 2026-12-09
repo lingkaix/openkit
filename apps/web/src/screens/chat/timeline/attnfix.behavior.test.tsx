@@ -330,7 +330,7 @@ describe('Independent ATTNFIX admission and notification oracles', () => {
     // Even true run-origin facts do not create the missing admitted handoff event/notification feed.
     const candidate = attentionRow({
       id: 'budget:handoff-looking',
-      kind: 'budget',
+      kind: 'agent_readiness',
       workspaceId: WS,
       threadId: THREAD,
       turnId: TURN,

@@ -410,6 +410,7 @@ export async function runWorkerTurnLoop(
       turnId: turn.turnId,
       stage: workerTurnStageForStopReason(worker.stopReason),
       stopReason: worker.stopReason,
+      workerSessionId,
       diagnosticsSummary: createWorkerCheckpointEvidenceDiagnostics(
         evidence,
         contextAssembly,

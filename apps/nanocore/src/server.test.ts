@@ -4997,6 +4997,15 @@ describe('nanocore server', () => {
         )
         .find((item) => item.id === deriveEntityId('it', ['task-user', parsed.turn.id]));
       expect(workerInput?.type).toBe('user-message');
+      const retrievalTraceRef = launchedContextAssembly?.knowledgeSelectionInput.retrievalTraceRef;
+      expect(retrievalTraceRef).toEqual({
+        scopeId:
+          'retrieval-trace/thread/ws_00000000-0000-7000-8000-000000000001/th_00000000-0000-7000-8000-000000000001',
+        objectId: expect.stringMatching(
+          /^krt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+        ),
+      });
+      if (!retrievalTraceRef) throw new Error('Task Knowledge retrieval trace is missing.');
       const expectedWorkerRequest = workerCoordinator.createWorkerCoordinatorDecision({
         entryIntent: 'explicit_task',
         prompt: input,
@@ -5012,6 +5021,7 @@ describe('nanocore server', () => {
           name: 'Demo Workspace',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         },
+        knowledgeSelectionInput: { retrievalTraceRef },
       }).workerRequest;
       expect(expectedWorkerRequest).not.toBeNull();
       expect(
@@ -5019,15 +5029,6 @@ describe('nanocore server', () => {
           JSON.parse(workerInput?.type === 'user-message' ? workerInput.text : '')
         )
       ).toEqual(expectedWorkerRequest);
-      const retrievalTraceRef = launchedContextAssembly?.knowledgeSelectionInput.retrievalTraceRef;
-      expect(retrievalTraceRef).toEqual({
-        scopeId:
-          'retrieval-trace/thread/ws_00000000-0000-7000-8000-000000000001/th_00000000-0000-7000-8000-000000000001',
-        objectId: expect.stringMatching(
-          /^krt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-        ),
-      });
-      if (!retrievalTraceRef) throw new Error('Task Knowledge retrieval trace is missing.');
       const retrievalTracePath = join(
         coreDb.dataRoot,
         'workspaces',

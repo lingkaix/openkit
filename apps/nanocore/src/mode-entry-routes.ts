@@ -2481,6 +2481,49 @@ function directTaskKnowledgeRetrievalTraceId(
   });
 }
 
+/** Prepares the exact authorized Knowledge selection once before final Coordinator composition. */
+async function prepareTaskKnowledgeSelection(input: {
+  readonly coreDb: CoreDb | undefined;
+  readonly store: FsStore;
+  readonly repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
+  readonly actor: Actor;
+  readonly actorId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly query: string;
+}): Promise<{ readonly retrievalTraceRef: RetrievalTraceReference }> {
+  if (!input.store.getDataRoot()) {
+    throw directTaskModeRecoveryError('Task Knowledge retrieval requires a file-backed data root.');
+  }
+  try {
+    return await createTaskKnowledgePreparation({
+      coreDb: input.coreDb,
+      store: input.store,
+      repositoryWorkspaceDb: input.repositoryWorkspaceDb,
+    })(
+      { workspaceId: input.workspaceId, query: input.query },
+      {
+        actor: input.actor,
+        traceId: directTaskKnowledgeRetrievalTraceId(
+          input.actorId,
+          input.workspaceId,
+          input.threadId,
+          input.requestId
+        ),
+        threadId: input.threadId,
+      }
+    );
+  } catch (error) {
+    throw directTaskModeRecoveryError(
+      error instanceof OperationError && error.code === 'idempotency_key_conflict'
+        ? 'Task Knowledge retrieval exists without a provable worker owner.'
+        : 'Task Knowledge retrieval could not establish one coherent selection.',
+      error
+    );
+  }
+}
+
 /** Publishes the exact human selection through the existing pending owner after successful model completion. */
 async function publishAssistantHandoffConfirmation(
   store: FsStore,
@@ -2585,6 +2628,10 @@ function createTaskModeDelegation(input: {
   readonly modelId?: string;
   /** Initiating User whose current setup preferences apply before delegation. */
   readonly userId: string;
+  /** Authorized Knowledge selection already prepared for this exact Task, or null. */
+  readonly knowledgeSelectionInput?: {
+    readonly retrievalTraceRef: RetrievalTraceReference;
+  } | null;
   /** Resolves ready worker candidates for the workspace. */
   readonly workerCoordinatorCandidates: (
     store: FsStore,
@@ -2607,6 +2654,7 @@ function createTaskModeDelegation(input: {
       name: input.store.getWorkspace(input.workspaceId).name,
       workspaceId: input.workspaceId,
     },
+    knowledgeSelectionInput: input.knowledgeSelectionInput ?? null,
   } as const;
   const coordinator = createWorkerCoordinatorDecision(coordinatorInput);
 
@@ -5414,21 +5462,31 @@ export function createConversationService({
             turnId: taskTurnId,
           } = assistantPendingHandoffIds(outcomeScope);
           const targetWorkspaceId = proposed.targetWorkspaceId;
-          const delegation = createTaskModeDelegation({
-            entryIntent: 'explicit_task',
-            userId: actorId,
-            store,
-            workspaceId: targetWorkspaceId,
-            threadId: receivingThreadId,
-            prompt: proposed.input,
-            ...(proposed.agentId ? { agentId: proposed.agentId } : {}),
-            ...(proposed.modelId ? { modelId: proposed.modelId } : {}),
-            workerCoordinatorCandidates,
-          });
-          if (!delegation.taskDecision || !delegation.coordinator.workerRequest)
+          const delegate = (
+            knowledgeSelectionInput: {
+              readonly retrievalTraceRef: RetrievalTraceReference;
+            } | null
+          ) =>
+            createTaskModeDelegation({
+              entryIntent: 'explicit_task',
+              userId: actorId,
+              store,
+              workspaceId: targetWorkspaceId,
+              threadId: receivingThreadId,
+              prompt: proposed.input,
+              ...(proposed.agentId ? { agentId: proposed.agentId } : {}),
+              ...(proposed.modelId ? { modelId: proposed.modelId } : {}),
+              knowledgeSelectionInput,
+              workerCoordinatorCandidates,
+            });
+          const preliminaryDelegation = delegate(null);
+          if (
+            !preliminaryDelegation.taskDecision ||
+            !preliminaryDelegation.coordinator.workerRequest
+          )
             throw new TurnStartValidationError(
               'task_mode_not_delegated',
-              delegation.coordinator.explanation,
+              preliminaryDelegation.coordinator.explanation,
               409
             );
           if (
@@ -5456,6 +5514,24 @@ export function createConversationService({
             sourceText: proposed.input,
             actor: { kind: 'user', id: actorId },
           });
+          const knowledgeSelectionInput = await prepareTaskKnowledgeSelection({
+            coreDb,
+            store,
+            repositoryWorkspaceDb,
+            actor: outcomeActor,
+            actorId,
+            workspaceId: targetWorkspaceId,
+            threadId: receivingThreadId,
+            requestId,
+            query: proposed.input,
+          });
+          const delegation = delegate(knowledgeSelectionInput);
+          if (!delegation.taskDecision || !delegation.coordinator.workerRequest)
+            throw new TurnStartValidationError(
+              'task_mode_not_delegated',
+              delegation.coordinator.explanation,
+              409
+            );
           const taskAdmissionDb = repositoryWorkspaceDb(targetWorkspaceId);
           const taskScope = {
             dataRoot: taskAdmissionDb.dataRoot,
@@ -5484,7 +5560,7 @@ export function createConversationService({
                 prepare: () => ({
                   delegationRequest: workerRequest,
                   contextPackageDigest: commandInputHash(workerRequest),
-                  knowledgeSelectionInput: null,
+                  knowledgeSelectionInput,
                 }),
                 reservedTurnId: taskTurnId,
                 reserveTurn: () => ({ turnId: taskTurnId }),
@@ -6135,18 +6211,43 @@ export function createTaskStartOperation({
         );
       }
 
-      const delegation = createTaskModeDelegation({
-        entryIntent: 'explicit_task',
-        userId: actor.userId,
+      const delegate = (
+        knowledgeSelectionInput: {
+          readonly retrievalTraceRef: RetrievalTraceReference;
+        } | null
+      ) =>
+        createTaskModeDelegation({
+          entryIntent: 'explicit_task',
+          userId: actor.userId,
+          store,
+          workspaceId,
+          threadId,
+          prompt: taskInput.input,
+          ...(taskInput.agentId === undefined ? {} : { agentId: taskInput.agentId }),
+          ...(taskInput.modelId === undefined ? {} : { modelId: taskInput.modelId }),
+          knowledgeSelectionInput,
+          workerCoordinatorCandidates,
+        });
+      const preliminaryDelegation = delegate(null);
+      if (!preliminaryDelegation.taskDecision || !preliminaryDelegation.coordinator.workerRequest) {
+        throw new TurnStartValidationError(
+          'task_mode_not_delegated',
+          preliminaryDelegation.coordinator.explanation,
+          409
+        );
+      }
+      const knowledgeSelectionInput = await prepareTaskKnowledgeSelection({
+        coreDb,
         store,
+        repositoryWorkspaceDb,
+        actor,
+        actorId,
         workspaceId,
         threadId,
-        prompt: taskInput.input,
-        ...(taskInput.agentId === undefined ? {} : { agentId: taskInput.agentId }),
-        ...(taskInput.modelId === undefined ? {} : { modelId: taskInput.modelId }),
-        workerCoordinatorCandidates,
+        requestId: taskInput.requestId,
+        query: taskInput.input,
       });
-
+      const delegation = delegate(knowledgeSelectionInput);
       const taskDecision = delegation.taskDecision;
       const workerRequest = delegation.coordinator.workerRequest;
       if (!taskDecision || !workerRequest) {
@@ -6174,50 +6275,11 @@ export function createTaskStartOperation({
             requestId: taskInput.requestId,
             requestInputHash,
             reviewRequired: false,
-            prepare: async () => {
-              const dataRoot = store.getDataRoot();
-              if (!dataRoot) {
-                throw directTaskModeRecoveryError(
-                  'Task Knowledge retrieval requires a file-backed data root.'
-                );
-              }
-
-              let knowledgeSelectionInput: {
-                readonly retrievalTraceRef: RetrievalTraceReference;
-              };
-              try {
-                knowledgeSelectionInput = await createTaskKnowledgePreparation({
-                  coreDb,
-                  store,
-                  repositoryWorkspaceDb,
-                })(
-                  { workspaceId, query: taskInput.input },
-                  {
-                    actor: actor,
-                    traceId: directTaskKnowledgeRetrievalTraceId(
-                      actorId,
-                      workspaceId,
-                      threadId,
-                      taskInput.requestId
-                    ),
-                    threadId,
-                  }
-                );
-              } catch (error) {
-                throw directTaskModeRecoveryError(
-                  error instanceof OperationError && error.code === 'idempotency_key_conflict'
-                    ? 'Task Knowledge retrieval exists without a provable worker owner.'
-                    : 'Task Knowledge retrieval could not establish one coherent selection.',
-                  error
-                );
-              }
-
-              return {
-                delegationRequest: workerRequest,
-                contextPackageDigest: commandInputHash(workerRequest),
-                knowledgeSelectionInput,
-              };
-            },
+            prepare: () => ({
+              delegationRequest: workerRequest,
+              contextPackageDigest: commandInputHash(workerRequest),
+              knowledgeSelectionInput,
+            }),
             reservedTurnId,
             reserveTurn: () => ({ turnId: reservedTurnId }),
             startWorker: async ({ turnId, prepared, onAdmitted }) => {
@@ -6296,6 +6358,32 @@ export function createTaskStartOperation({
               reservedTurnId
             );
             if (!checkpoint) {
+              const turn = store.getTurn(workspaceId, threadId, reservedTurnId);
+              const receipt = store.getCommandRequest('task.start', taskInput.requestId, {
+                actorId,
+                workspaceId,
+                threadId,
+              });
+              // Maintenance can collect the promoted row before this writer reads it back.
+              // The receipt and sealed Turn are the outcome; replay must not invent another one.
+              if (
+                receipt?.inputHash === requestInputHash &&
+                receipt.response.kind === 'turn' &&
+                receipt.response.id === reservedTurnId &&
+                turn.id === reservedTurnId &&
+                turn.status !== 'pending' &&
+                turn.status !== 'running'
+              ) {
+                return await replayTaskModeCommand(
+                  store,
+                  actorId,
+                  coreDb,
+                  repositoryWorkspaceDb,
+                  workspaceId,
+                  threadId,
+                  receipt
+                );
+              }
               throw directTaskModeRecoveryError('The Task worker checkpoint is unavailable.');
             }
             return await recoverDirectTaskModeCheckpoint({
