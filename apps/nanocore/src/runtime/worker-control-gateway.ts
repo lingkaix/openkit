@@ -379,6 +379,8 @@ export type WorkerControlTokenBindingResolution =
   | {
       /** The binding is valid for a live lease. */
       readonly status: 'accepted';
+      /** Exact attempt proved by the Native resolver, required for credential receipt lineage. */
+      readonly attempt?: { readonly attemptId: string };
     }
   | {
       /** The binding is not usable for worker-control authentication. */
@@ -1355,16 +1357,22 @@ export class WorkerControlGateway {
   }
 
   /**
-   * Authenticates a worker-facing request and returns its registered package.
+   * Authenticates a worker request against its registered package and original live attempt.
    *
    * @param input Authenticated worker request.
-   * @returns Registered Agent Environment Package.
-   * @throws WorkerControlGatewayError when the session was restored without package supply.
+   * @returns Original attempt and package from the same authority decision.
+   * @throws WorkerControlGatewayError when either piece of authority is unavailable.
    */
-  public authenticatePackageRequest(
-    input: AuthenticatedWorkerControlInput
-  ): AgentEnvironmentPackage {
-    return this.requireEnvironmentPackage(this.requireSession(input));
+  public authenticatePackageRequest(input: AuthenticatedWorkerControlInput): {
+    readonly environmentPackage: AgentEnvironmentPackage;
+    readonly attemptId: string;
+  } {
+    let attemptId: string | undefined;
+    const session = this.requireSession(input, undefined, (current) => {
+      attemptId = current;
+    });
+    if (!attemptId) this.throwTokenBindingRejection('attempt-not-live');
+    return { environmentPackage: this.requireEnvironmentPackage(session), attemptId };
   }
 
   /**
@@ -2063,7 +2071,8 @@ export class WorkerControlGateway {
       readonly acceptedAt: string;
       readonly reconnectKey: string;
       readonly workerSequence: number;
-    }
+    },
+    onAttempt?: (attemptId: string) => void
   ): WorkerControlSessionState {
     const { state, token } = this.requireTokenSession(
       input.authorization,
@@ -2086,7 +2095,13 @@ export class WorkerControlGateway {
       });
     }
 
-    this.assertTokenBinding(state, token, 'worker-control', input.lineage);
+    const attemptId = this.assertTokenBinding(
+      state,
+      token,
+      input.tokenFamily ?? 'worker-control',
+      input.lineage
+    );
+    if (attemptId) onAttempt?.(attemptId);
     input.onAuthenticated?.({ ...state.lineage });
 
     return state;
@@ -2191,7 +2206,7 @@ export class WorkerControlGateway {
     token: string,
     tokenFamily: WorkerRouteTokenFamily,
     lineage: WorkerControlLineage
-  ): void {
+  ): string | undefined {
     if (!this.resolveTokenBinding) {
       return;
     }
@@ -2202,9 +2217,7 @@ export class WorkerControlGateway {
       token,
       tokenFamily,
     });
-    if (resolution.status === 'accepted') {
-      return;
-    }
+    if (resolution.status === 'accepted') return resolution.attempt?.attemptId;
 
     this.throwTokenBindingRejection(resolution.reason);
   }

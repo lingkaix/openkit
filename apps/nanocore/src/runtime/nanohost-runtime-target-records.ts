@@ -12,15 +12,23 @@ import {
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
 
-/** Expected cleanup exclusion while the matching target lacks fresh replacement Epoch proof. */
+/** Expected cleanup exclusion while the original physical stop remains unproved. */
 export class NanoHostCleanupFencePendingError extends Error {
+  /** Stable reason for the governed older-Epoch hold, when the authenticated Host reports it. */
+  public readonly reasonCode?: 'older-epoch-stop-unproved';
+
   /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
   public constructor(origin?: string) {
     super(
       origin === 'pre-witness'
         ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
-        : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
+        : origin === 'older-epoch-stop-unproved'
+          ? 'NanoHost older-Epoch stop remains unproved. Use the governed Archived to Deleted path (W8) after physical stops and writer closure are proved. Human FenceHost (H3/H4) can supply physical proof only under its existing rules.'
+          : origin === 'physical-stop-pending'
+            ? 'NanoHost Sandbox stop remains pending.'
+            : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
     );
+    if (origin === 'older-epoch-stop-unproved') this.reasonCode = origin;
   }
 }
 
@@ -63,7 +71,8 @@ export interface NanoHostRuntimeTargetRecord {
   /** Timestamp of the current readiness observation. */
   readonly observedAt: string;
   /** Fixed V1 slot count. */
-  readonly slotCount: 1;
+  /** Positive retained count; rc2 allocation and admission still use one slot. */
+  readonly slotCount: number;
 }
 
 /** Fail-closed configured NanoHost RuntimeTarget observation shared by App API and administration. */
@@ -516,10 +525,8 @@ function requireNanoHostRuntimeTarget(
 
 /** Maps one raw configured-target row to its public runtime projection. */
 function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRuntimeTargetRecord {
-  if (row.slot_count !== 1) {
-    throw new RuntimeTargetRefusal(
-      'NanoHost RuntimeTarget slot count is not the configured V1 value.'
-    );
+  if (!Number.isSafeInteger(row.slot_count) || row.slot_count < 1) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget slot count must be a positive integer.');
   }
   if (
     (row.ready === 1 && (!row.physical_epoch || !isEntityId('hepoch', row.physical_epoch))) ||
@@ -541,7 +548,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     physicalEpoch: row.physical_epoch,
     receiptStoreId: row.receipt_store_id,
     observedAt: row.observed_at,
-    slotCount: 1,
+    slotCount: row.slot_count,
   };
 }
 

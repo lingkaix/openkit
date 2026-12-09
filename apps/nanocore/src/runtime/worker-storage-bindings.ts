@@ -28,10 +28,13 @@ type WorkerStorageAttachmentCommand = Extract<
 >;
 
 /** The owner evaluates the local guard just before posting the closed Native CAS command. */
+export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
+
 export type WriteNanoHostStorageAttachment = (
   command: WorkerStorageAttachmentCommand,
   authority: {
     readonly attemptId: string;
+    readonly reservation?: { readonly incarnationId: string; readonly sandboxId: string };
     readonly verifyBeforePost: (sqlite: Database.Database) => boolean;
   }
 ) => Promise<WorkerStorageBinding>;
@@ -39,6 +42,8 @@ export type WriteNanoHostStorageAttachment = (
 /** Binds ordinary preparation to one original attempt and the selected Native opening. */
 export interface AdmittedWorkerStorageAttachment {
   readonly attemptId: string;
+  /** Required by the Create path; a binding reserved without this cannot authorize Create. */
+  readonly reservation?: { readonly incarnationId: string; readonly sandboxId: string };
   readonly target: NanoHostRuntimeTargetRecord;
   readonly read: AdmittedNanoHostTransportStorage['owner']['read'];
   readonly write: WriteNanoHostStorageAttachment;
@@ -140,6 +145,7 @@ async function prepareAttachmentPublisher(
     try {
       return await admitted.write(input, {
         attemptId,
+        ...(admitted.reservation ? { reservation: admitted.reservation } : {}),
         verifyBeforePost: (sqlite) =>
           sqlite
             .transaction(() => {

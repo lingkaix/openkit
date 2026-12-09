@@ -137,10 +137,30 @@ export const NanoHostPhysicalEpochSchema = z.string().regex(entityIdPattern('hep
 /** Full authority-bearing identity of one Sandbox incarnation. */
 export const SandboxIncarnationIdSchema = z.string().regex(entityIdPattern('sbxi'));
 
+/** Full identity of one original physical AgentSession occurrence in a Sandbox. */
+export const SandboxParticipantIdSchema = z.string().regex(entityIdPattern('sp'));
+
 /** Selects the original NanoHost Sandbox attachment for bridge and raw import carriage. */
 export const SandboxAttachmentSelectorSchema = z.strictObject({
   incarnationId: SandboxIncarnationIdSchema,
   attachmentGeneration: z.number().int().positive().safe(),
+});
+
+/** Selects the exact original storage reservation for read-only predecessor Stop. */
+export const SandboxOriginalStorageSelectorSchema = z.strictObject({
+  storageRef: z
+    .string()
+    .min(1)
+    .max(512)
+    .regex(/^[^\p{Cc}]+$/u)
+    .refine((ref) => ref.trim() === ref),
+  scopeDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  attachmentGeneration: z.number().int().positive().safe(),
+});
+
+/** Observation of the original writer, independent of retained-byte condition. */
+export const SandboxStoppedWriterObservationSchema = SandboxOriginalStorageSelectorSchema.extend({
+  state: z.literal('detached'),
 });
 
 /** A physical stop receipt contains the observing and original Epochs or preserves the hold. */
@@ -148,6 +168,7 @@ export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
   z.strictObject({
     requestId: z.string().regex(/^[0-9a-f]{64}$/),
     state: z.literal('stop-pending'),
+    reasonCode: z.literal('older-epoch-stop-unproved').optional(),
   }),
   z.strictObject({
     requestId: z.string().regex(/^[0-9a-f]{64}$/),
@@ -157,6 +178,8 @@ export const SandboxPhysicalStopResultSchema = z.discriminatedUnion('state', [
     sandboxId: z.string().regex(/^nh-[a-z2-7]{16}$/),
     originPhysicalEpoch: NanoHostPhysicalEpochSchema,
     observingPhysicalEpoch: NanoHostPhysicalEpochSchema,
+    // A stop without the original writer observation cannot authorize attachment release.
+    writerObservation: SandboxStoppedWriterObservationSchema.optional(),
   }),
 ]);
 

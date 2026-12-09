@@ -10,6 +10,7 @@ export {
   type MarkWorkerBackendSessionLaunchingInput,
   type MarkWorkerBackendWorkspaceHandoffCompleteInput,
   type RecordWorkerBackendSessionMaterializingInput,
+  readNanoHostOriginalPlacement,
   type TransitionWorkerBackendSessionStateInput,
   type WorkerBackendBuildLineage,
   type WorkerBackendLineage,

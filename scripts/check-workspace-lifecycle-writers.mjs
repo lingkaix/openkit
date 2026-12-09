@@ -7,6 +7,34 @@ import { WorkspaceLifecycleSqlBaseline } from './workspace-lifecycle-sql-baselin
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ownerPath = 'apps/nanocore/src/storage/workspace-lifecycle.ts';
 const initializerPath = 'apps/nanocore/src/workspace-sharing.ts';
+const nanoCore = 'apps/nanocore/src/';
+const executionJournal = `${nanoCore}runtime/execution-journal.ts`;
+const coreJournalRecords = `${nanoCore}runtime/core-journal-records.ts`;
+const coreJournalWriter = `${nanoCore}storage/core-journal-native.ts`;
+const storeWorker = `${nanoCore}storage/control-store-worker.ts`;
+const storeClient = `${nanoCore}storage/control-store-worker-client.ts`;
+const transportDispatch = `${nanoCore}runtime/nanohost-session-dispatch.ts`;
+const protectedCoreJournalOwners = new Map([
+  ['applyCoreIdleDeleteResult', [coreJournalWriter, storeWorker]],
+  ['settleCoreIdleDeleteReceipt', [coreJournalRecords, coreJournalWriter]],
+  ['writeCoreIdleDeleteConsumption', [executionJournal, coreJournalRecords]],
+  ['admitRetirementInspectionInDb', [coreJournalWriter, storeWorker]],
+  ['receiveRetirementInspectionInDb', [coreJournalWriter, storeWorker]],
+  ['writeRetirementInspectionStep', [executionJournal, coreJournalWriter]],
+  ['settleRetirementInspectionResult', [executionJournal, coreJournalWriter]],
+  ['applyOriginalWorkspaceStop', [executionJournal, coreJournalWriter]],
+  ['retainOriginalNanoHostStopInWorkspace', [coreJournalWriter, storeWorker]],
+  ['settleSealedInspectionInWorkspace', [coreJournalWriter, storeWorker]],
+  ['retainOriginalNanoHostStop', [storeClient, `${nanoCore}runtime/nanohost-create-settlement.ts`]],
+  [
+    'settleOriginalNanoHostInspection',
+    [storeClient, `${nanoCore}runtime/nanohost-create-settlement.ts`],
+  ],
+  [
+    'receiveEffectResult',
+    [transportDispatch, `${nanoCore}storage/nanohost-transport-owner.ts`, storeClient],
+  ],
+]);
 const columns = /\b(?:lifecycle_state|active_db_generation|delete_after)\b/i;
 const unknown = Symbol('nonconstant SQL');
 const compilerOptions = {
@@ -258,6 +286,97 @@ function* sources(directory) {
   }
 }
 
+/** Enforces the protected journal writers independently of the Workspace SQL census. */
+export function checkProtectedCoreJournalWriters(
+  readSource = (path) => readFileSync(path, 'utf8')
+) {
+  const { program, files } = sourceProgram(readSource);
+  const checker = program.getTypeChecker();
+  for (const path of files.keys()) {
+    const name = relative(root, path);
+    const source = program.getSourceFile(path);
+    function inspect(node) {
+      const here = () =>
+        `${name}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
+      const reference = ts.isIdentifier(node)
+        ? node.text
+        : ts.isElementAccessExpression(node)
+          ? constantValue(node.argumentExpression, checker)
+          : undefined;
+      const allowedOwners = protectedCoreJournalOwners.get(reference);
+      if (
+        (allowedOwners && !allowedOwners.includes(name)) ||
+        reference === 'bindCoreIdleDeleteReceiver' ||
+        reference === 'bindCoreNanoHostJournalReceiver'
+      )
+        throw Error(`Unmapped protected Core journal authority at ${here()}`);
+      if (
+        ts.isStringLiteralLike(node) &&
+        [
+          'idle-delete-scope',
+          'idle-delete-result',
+          'retirement-inspection-scope',
+          'retirement-inspection-intent',
+          'retirement-inspection-result',
+        ].includes(node.text) &&
+        ![
+          storeClient,
+          storeWorker,
+          transportDispatch,
+          `${nanoCore}storage/core-journal-codecs.ts`,
+        ].includes(name)
+      )
+        throw Error(`Unmapped protected Core journal frame at ${here()}`);
+      if (
+        ts.isStringLiteralLike(node) &&
+        ['retain-original-stop', 'settle-sealed-inspection'].includes(node.text) &&
+        ![
+          executionJournal,
+          coreJournalWriter,
+          storeClient,
+          storeWorker,
+          `${nanoCore}storage/control-store-worker-protocol.ts`,
+        ].includes(name)
+      )
+        throw Error(`Unmapped protected Workspace Stop frame at ${here()}`);
+      if (
+        ts.isCallExpression(node) &&
+        /\.(?:insert|update|delete)\(\s*(?:\w+\.)?(?:controlExecutions|controlExecutionSteps)\b/.test(
+          node.getText(source)
+        )
+      )
+        throw Error(`Unmapped execution journal writer at ${here()}`);
+      if (
+        ts.isStringLiteralLike(node) ||
+        ts.isTemplateExpression(node) ||
+        (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      ) {
+        const statement = constantValue(node, checker);
+        if (typeof statement === 'string') {
+          for (const [, command, , table] of statement.matchAll(writeSql)) {
+            const tableName = table.replace(/^["'`[]|["'`\]]$/g, '').toLowerCase();
+            if (tableName !== 'control_executions' && tableName !== 'control_execution_steps')
+              continue;
+            let writer = node.parent;
+            while (writer && !ts.isFunctionDeclaration(writer)) writer = writer.parent;
+            const operation = command.split(/\W/, 1)[0].toUpperCase();
+            if (
+              name !== executionJournal ||
+              !['writeExecutionJournalIntent', 'settleExecutionJournalStep'].includes(
+                writer?.name?.text
+              ) ||
+              !['INSERT', 'UPDATE'].includes(operation)
+            )
+              throw Error(`Unmapped execution journal writer at ${here()}`);
+          }
+        }
+      }
+      ts.forEachChild(node, inspect);
+    }
+    inspect(source);
+  }
+}
+
 /** Maps each production lifecycle command site to its exact Workspace transition. */
 export function checkWorkspaceLifecycleWriters(
   contract,
@@ -269,6 +388,9 @@ export function checkWorkspaceLifecycleWriters(
       .map((edge) => [edge.id, edge])
   );
   const central = [];
+  const closeout = contract.boundaries.U3.write_map;
+  const s5Sites = new Map();
+  let coverageInsert;
   let initialized = false;
   const sites = [];
   const unresolved = [];
@@ -289,6 +411,24 @@ export function checkWorkspaceLifecycleWriters(
     const checked = new Set();
     function inspectSql(node, statement) {
       if (typeof statement !== 'string') return false;
+      for (const [, command, , table] of statement.matchAll(writeSql)) {
+        if (table.replace(/^["'`[]|["'`\]]$/g, '').toLowerCase() !== 'worker_retirement_coverage')
+          continue;
+        let owner = node.parent;
+        while (
+          owner &&
+          !(ts.isFunctionDeclaration(owner) && owner.name?.text === 'applyWorkerRetirementCoverage')
+        )
+          owner = owner.parent;
+        if (
+          name !== 'apps/nanocore/src/storage/core-journal-native.ts' ||
+          !owner ||
+          !/^INSERT\s+INTO$/i.test(command) ||
+          (coverageInsert && coverageInsert !== node)
+        )
+          throw Error(`Unmapped immutable S5 coverage writer at ${here(node)}`);
+        coverageInsert = node;
+      }
       const command = workspaceWrite(statement);
       if (!command) return false;
       if (!checked.has(node)) {
@@ -329,6 +469,19 @@ export function checkWorkspaceLifecycleWriters(
     }
     function inspect(node) {
       baseline.definition(node);
+      const implementation = ts.isFunctionDeclaration(node)
+        ? node.body
+        : ts.isVariableDeclaration(node) && node.initializer && ts.isArrowFunction(node.initializer)
+          ? node.initializer.body
+          : undefined;
+      if (implementation && node.name && ts.isIdentifier(node.name)) {
+        for (const edge of closeout) {
+          if (`apps/nanocore/src/${edge.path}` !== name || edge.symbol !== node.name.text) continue;
+          if (s5Sites.has(edge.id) || !implementation.getText(source).includes(edge.write))
+            throw Error(`S5 write-map edge ${edge.id} disagrees with ${here(node)}`);
+          s5Sites.set(edge.id, { id: edge.id, site: here(node) });
+        }
+      }
       if (isRawBatchUse(node, checker)) {
         const failure = baseline.visit(node, 'raw');
         if (failure) rawSites.push(`${here(node)} (${failure})`);
@@ -424,5 +577,7 @@ export function checkWorkspaceLifecycleWriters(
     if (!sites.some((site) => site.id === id))
       throw Error(`No production Workspace lifecycle call uses ${id}`);
   }
-  return { sites, knownSql, reviewedSql: baseline.counts() };
+  if (!coverageInsert || s5Sites.size !== closeout.length)
+    throw Error('Missing S5 coverage insert or write-map owner site');
+  return { sites, s5Sites: [...s5Sites.values()], knownSql, reviewedSql: baseline.counts() };
 }

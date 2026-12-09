@@ -250,6 +250,8 @@ export interface WorkerGovernanceAgentSessionContinuityInput {
   readonly admissionAgentSessionId?: string;
   /** Newly acquired execution attempt ignored only after exact lineage validation. */
   readonly admissionAttemptId?: string;
+  /** Commits the successor attempt's input and binding write-ahead before any retirement effect. */
+  readonly beforeRetirementEffect?: (residentBindingRef?: string) => Promise<void>;
   /** Current Core AgentSession identity. */
   readonly agentSessionId: string;
   /** Desired compatibility key; absent for proof-only inspection before package planning. */
@@ -261,6 +263,13 @@ export interface WorkerGovernanceAgentSessionContinuityInput {
     digest: string,
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number }
   ) => void | Promise<void>;
+  /** Observes only the Workspace ACK delivered by this call's exact predecessor close. */
+  readonly loginDeparture?: {
+    readonly before: import('./harness-login-selection.js').HarnessLoginThreadRead;
+    readonly record: (
+      departure: import('./harness-login-selection.js').HarnessLoginDeparture
+    ) => void;
+  };
   /** Whether the product owner permits reuse if backend hygiene is exact. */
   readonly reuseAllowed: boolean;
   /** Exact retained-storage selection whose attached Sandbox may be retired. */
@@ -290,6 +299,11 @@ export type WorkerGovernanceAgentSessionContinuityDisposition =
   /** Desired sandbox/harness identity or physical Epoch does not match the surviving idle row. */
   | 'sandbox-replacement-required'
   | 'closed'
+  | {
+      /** The attempt keeps the resident binding without changing the physical creator. */
+      readonly disposition: 'closed' | 'reusable';
+      readonly residentBindingRef: string;
+    }
   | {
       /** The predecessor was closed through one proved whole-Sandbox cleanup. */
       readonly disposition: 'closed';
@@ -359,8 +373,8 @@ export interface WorkerGovernanceMaterializationContext {
    * A Turn that reuses an open binding ignores it.
    */
   nativeResume?: WorkerGovernanceNativeResume | null;
-  /** Original redacted selection observation, confined to this live Turn's existing session. */
-  harnessLoginPreferenceSkip?: import('./harness-login-selection.js').HarnessLoginPreferenceSkip;
+  /** Frozen original Login choice, confined to this live Turn's existing session. */
+  harnessLoginSelection?: import('./harness-login-selection.js').PreparedHarnessLoginSelection;
   /** Host-side workspace roots available to NanoCore but not uploaded in raw form to workers. */
   workspaceRoots: MaterializedWorkspaceRoot[];
 }
@@ -1294,11 +1308,13 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    *
    * @param materialization Materialization record to launch.
    * @param workspaceDb Operation-scoped admitted Workspace owner for original credential evidence.
+   * @param deliverRuntimeFiles Optional Vault delivery to await after binding preparation and before opening a child.
    * @returns Completion of existing supply and Workspace preparation.
    */
   prepareLaunch(
     materialization: WorkerGovernanceMaterializationRecord,
-    workspaceDb: WorkspaceDb
+    workspaceDb: WorkspaceDb,
+    deliverRuntimeFiles?: () => Promise<void>
   ): Promise<void>;
 
   /**

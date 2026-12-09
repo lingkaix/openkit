@@ -1,7 +1,29 @@
 import { once } from 'node:events';
-import type { ClientHttp2Session } from 'node:http2';
+import { type ClientHttp2Session, connect, createServer } from 'node:http2';
+import { getRequestListener } from '@hono/node-server';
 import { compareCodeUnits } from '@openkit/protocol';
+import { Hono } from 'hono';
+import { expect } from 'vitest';
+import type { AuthVariables } from '../auth/middleware.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
+import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
+import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  createNanoHostSessionDispatch,
+  type NanoHostSessionDispatch,
+  type NanoHostSessionEffectRequest,
+  registerNanoHostSessionEffectRoutes,
+} from '../runtime/nanohost-session-dispatch.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import type { CoreDb } from '../storage/db.js';
+import {
+  currentAdmittedTestNanoHostStorage,
+  readAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 
 /** Common fixture readiness identity for one uninterrupted Host store. */
 export const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
@@ -69,6 +91,153 @@ export async function postStockNanoHost(
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(chunk);
   return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
+}
+
+type StockStopObserver = NonNullable<NanoHostSessionEffectRequest['stopObservation']>['observer'];
+
+/** Gives the modeled Host one real authenticated HTTP/2 connection to the normal Stop receiver. */
+export async function withStockNanoHostStopPeer<T>(
+  coreDb: CoreDb,
+  observer: StockStopObserver,
+  use: (
+    dispatch: NanoHostSessionDispatch,
+    client: ClientHttp2Session,
+    reconnect: (successor: StockStopObserver) => Promise<ClientHttp2Session>
+  ) => Promise<T>
+): Promise<T> {
+  const sessionAuthority = createNanoHostTransportSessionAuthority();
+  const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!nativeStorage) throw new Error('The fixture has no admitted NanoHost storage.');
+  const dispatch = createNanoHostSessionDispatch({
+    coreDb,
+    nativeStorage: { state: 'ready', value: nativeStorage },
+    sessionAuthority,
+  });
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerNanoHostSessionEffectRoutes({ app, dispatch });
+  const listener = getRequestListener(app.fetch);
+  let currentObserver = observer;
+  let physical = Promise.withResolvers<object>();
+  const server = createServer((incoming, response) => {
+    const connection = readNanoHostPhysicalConnectionContext(incoming);
+    if (incoming.url === '/' && connection) {
+      sessionAuthority.admit({
+        identityId: currentObserver.identityId,
+        connectionGeneration: currentObserver.connectionGeneration,
+        physicalConnection: connection,
+      });
+      physical.resolve(connection);
+      response.writeHead(204).end();
+    } else {
+      void listener(incoming, response);
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+  const clients: ClientHttp2Session[] = [];
+  const connectPeer = async (next: StockStopObserver, predecessor?: StockStopObserver) => {
+    currentObserver = next;
+    physical = Promise.withResolvers<object>();
+    const client = connect(`http://127.0.0.1:${address.port}`);
+    clients.push(client);
+    expect((await postStockNanoHost(client, '/', {})).status).toBe(204);
+    const connection = await physical.promise;
+    if (predecessor) {
+      sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
+    }
+    await dispatch.readiness!(
+      connection,
+      Buffer.from(
+        JSON.stringify({
+          physicalEpoch: next.physicalEpoch,
+          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+        })
+      ),
+      { ...next, nativeStorage, coreDb }
+    );
+    return client;
+  };
+  try {
+    const client = await connectPeer(observer);
+    return await use(dispatch, client, (successor) => connectPeer(successor, currentObserver));
+  } finally {
+    for (const client of clients) client.destroy();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  }
+}
+
+/**
+ * Takes a modeled Delete reply through the actual receiver only for a server idle occurrence.
+ * The fixture retains the original peer and its injected faults, including result loss.
+ */
+export function withStockIdleDeleteReception(
+  coreDb: CoreDb,
+  peer: NanoHostSessionDispatch
+): NanoHostSessionDispatch {
+  return {
+    ...peer,
+    async effect(requestOrConnection: object, carried?: NanoHostSessionEffectRequest) {
+      const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
+      const outcome = await (carried
+        ? peer.effect(requestOrConnection, carried)
+        : peer.effect(request));
+      if (
+        request.kind !== 'sandbox.delete' ||
+        request.stopObservation ||
+        !request.requestId ||
+        !outcome ||
+        typeof outcome !== 'object'
+      )
+        return outcome;
+      const execution = {
+        owner: { kind: 'server' as const },
+        executionId: `idle-cleanup:${request.requestId}`,
+      };
+      if (
+        !coreDb.sqlite
+          .prepare('SELECT 1 FROM control_executions WHERE id = ?')
+          .get(execution.executionId)
+      )
+        return outcome;
+      const original = readExecutionJournalInvocation(coreDb, {
+        execution,
+        stepId: `effect:${request.requestId}`,
+      });
+      if (readCoreIdleDeleteReceipt(coreDb, original)) return outcome;
+      const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, original.control.target!.targetId)
+      );
+      if (!target?.physicalEpoch)
+        throw new Error('The fixture has no matching idle Delete observer.');
+      const requestId = request.requestId;
+      const physicalEpoch = target.physicalEpoch;
+      return withStockNanoHostStopPeer(
+        coreDb,
+        { ...target, physicalEpoch },
+        async (dispatch, client) => {
+          // The modeled peer already took the effect. Recover its exact result without another poll.
+          const result = dispatch.expectResultOnly!([
+            { kind: 'sandbox.delete', requestId, originPhysicalEpoch: physicalEpoch },
+          ]);
+          void result.catch(() => undefined);
+          const path = '/api/nanohost/transport/effects/sandbox.delete';
+          expect(
+            (
+              await postStockNanoHost(client, `${path}/result`, {
+                requestId,
+                ...outcome,
+              })
+            ).status
+          ).toBe(204);
+          return (await result).result;
+        }
+      );
+    },
+  };
 }
 
 /** In-memory revision 3 peer. All transport decisions travel through the caller's real H2 post. */

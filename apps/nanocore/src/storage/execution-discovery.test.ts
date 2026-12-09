@@ -43,6 +43,7 @@ import {
 import {
   createNanoHostHarnessRuntime,
   drainNanoHostSandboxAdmission,
+  isRc2SandboxIngressSealed,
 } from '../runtime/nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
@@ -421,6 +422,9 @@ describe('Core execution candidate discovery', () => {
       const nativeStorage: AdmittedNanoHostTransportStorage = {
         owner: {
           read,
+          // S5-INGRESS-SEAL: use the admission owner's real decision in the transport double.
+          readIngressSealed: (incarnationId) =>
+            read((sqlite) => isRc2SandboxIngressSealed({ sqlite }, incarnationId)),
           transport: unused,
           harnessLifecycle: unused,
           async transitionRuntimeTarget(_kernel, original) {

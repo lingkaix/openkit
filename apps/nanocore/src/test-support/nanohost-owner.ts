@@ -13,6 +13,7 @@ import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
 } from '../auth/nanohost-transport-codecs.js';
+import { isRc2SandboxIngressSealed } from '../runtime/nanohost-harness-records.js';
 import {
   type NanoHostRuntimeTargetEpochKernel,
   type NanoHostRuntimeTargetEpochStore,
@@ -225,6 +226,8 @@ export function openNanoHostTestOwner(): NanoHostFixtureOwner {
     kernel,
     owner: {
       read: (read) => ready(read(reader)),
+      readIngressSealed: (incarnationId) =>
+        ready(isRc2SandboxIngressSealed({ sqlite: reader }, incarnationId)),
       async allocateTransportConnection(authority, input, connection) {
         const target = await transitionAdmittedNanoHostRuntimeTarget(
           { owner: storage.owner, kernel: authority },

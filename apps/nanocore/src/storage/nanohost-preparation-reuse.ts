@@ -236,13 +236,13 @@ export function readUntouchedNanoHostPreparation(
       }
     | undefined;
   const target = getNanoHostRuntimeTarget({ sqlite: native }, session.runtimeTargetId);
+  const sharesResidentBinding = resident?.bindingRef === attempt.bindingRef;
   if (
     !resident ||
     !target?.ready ||
     !target.predecessorFenced ||
     target.deploymentId !== session.deploymentId ||
     target.physicalEpoch !== session.originPhysicalEpoch ||
-    resident.bindingRef === attempt.bindingRef ||
     resident.agentKey !==
       deriveNanoHostAgentSessionCompatibilityKey({
         adapterId: pkg.control.adapter.targetRuntime,
@@ -255,10 +255,21 @@ export function readUntouchedNanoHostPreparation(
     resident.sandboxKey !== nanoHostSandboxCompatibilityKey(pkg) ||
     nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) !==
       resident.incarnationId ||
-    native
-      .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
-        UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
-      .get(attempt.bindingRef, attempt.bindingRef)
+    (sharesResidentBinding
+      ? native
+          .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
+            UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=?
+              AND (current_agent_session_id IS NOT ? OR state<>'attached') LIMIT 1`)
+          .get(
+            attempt.bindingRef,
+            resident.incarnationId,
+            attempt.bindingRef,
+            session.agentSessionId
+          )
+      : native
+          .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+            UNION ALL SELECT 1 FROM worker_storage_bindings WHERE current_sandbox_binding_ref=? LIMIT 1`)
+          .get(attempt.bindingRef, attempt.bindingRef))
   )
     return;
   for (const schemaVersion of [resident.bindingVersion, resident.harnessVersion])
@@ -392,33 +403,48 @@ export function readUntouchedNanoHostPreparation(
 
   // The physical allocator's immutable request pins the original attachment generation.
   const allocated = native
-    .prepare(`SELECT attempt_id AS id FROM worker_backend_sessions
-    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND runtime_target_id=? LIMIT 2`)
-    .all(resident.bindingRef, session.originPhysicalEpoch, session.runtimeTargetId) as Array<{
-    id: string;
-  }>;
-  if (allocated.length !== 1) return;
-  const allocation = requireSchedulerExecutionAttempt(core, allocated[0]!.id);
-  const allocationJournal = readPreparationJournal(workspace, allocation);
+    .prepare(`SELECT attempt_id AS id, backend_session_id AS backendSessionId, state
+    FROM worker_backend_sessions
+    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND runtime_target_id=? AND attempt_id<>?
+    ORDER BY rowid ASC`)
+    .all(
+      resident.bindingRef,
+      session.originPhysicalEpoch,
+      session.runtimeTargetId,
+      session.attemptId
+    ) as Array<{ id: string; backendSessionId: string; state: string }>;
   if (
-    !allocationJournal?.steps.some(
-      (step) =>
-        step.carriage.operation === 'sandbox.create' &&
-        step.control.kind === 'materialize' &&
-        step.carriage.bindingRef === resident.bindingRef &&
-        step.control.inputRefs.length === 7 &&
-        isDeepStrictEqual(step.control.inputRefs.slice(0, 5), [
-          allocation.turnId,
-          allocation.inputRef,
-          retained.storageRef,
-          String(retained.attachmentGeneration),
-          target.identityId,
-        ]) &&
-        step.control.inputRefs[6] === session.originPhysicalEpoch &&
-        hasPreparationInspectionReceipt(workspace, step)
+    allocated.length === 0 ||
+    allocated.some(
+      (entry) =>
+        entry.state !== 'cleaned' ||
+        nanoHostIncarnationIdFromBackendSessionId(entry.backendSessionId) !== resident.incarnationId
     )
   )
     return;
+  const creators = allocated.filter((entry) => {
+    const allocation = requireSchedulerExecutionAttempt(core, entry.id);
+    const allocationJournal = readPreparationJournal(workspace, allocation);
+    return Boolean(
+      allocationJournal?.steps.some(
+        (step) =>
+          step.carriage.operation === 'sandbox.create' &&
+          step.control.kind === 'materialize' &&
+          step.carriage.bindingRef === resident.bindingRef &&
+          step.control.inputRefs.length === 7 &&
+          isDeepStrictEqual(step.control.inputRefs.slice(0, 5), [
+            allocation.turnId,
+            allocation.inputRef,
+            retained.storageRef,
+            String(retained.attachmentGeneration),
+            target.identityId,
+          ]) &&
+          step.control.inputRefs[6] === session.originPhysicalEpoch &&
+          hasPreparationInspectionReceipt(workspace, step)
+      )
+    );
+  });
+  if (creators.length !== 1) return;
 
   const span = workspace.sqlite
     .prepare('SELECT span_json FROM control_execution_steps WHERE execution_id=? AND step_id=?')

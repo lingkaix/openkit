@@ -8,7 +8,10 @@ import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { nanoHostSandboxIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import { workerStorageScopeDigest } from '../runtime/worker-storage-binding-records.js';
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
+import {
+  listWorkspaceReconciliationRecords,
+  matchesCompletedWorkspaceCaptureRecovery,
+} from '../runtime/workspace-reconciliation-read.js';
 import {
   type RawWorkspaceCapture,
   readWorkspaceCollection,
@@ -134,7 +137,8 @@ export function recordWorkspaceCaptureRecovery(
   db: WorkspaceDb,
   anchor: WorkspaceCaptureAnchor,
   value: WorkspaceCollectionIdentity,
-  source: RawWorkspaceCapture | null
+  source: RawWorkspaceCapture | null,
+  successorAttemptId?: string
 ): WorkspaceReconciliationRecord {
   const identity = WorkspaceCollectionIdentitySchema.parse(value);
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
@@ -161,12 +165,18 @@ export function recordWorkspaceCaptureRecovery(
   const prior = listWorkspaceReconciliationRecords(db, identity.workspaceId).find(
     (row) => row.id === id
   );
+  const priorSuccessor =
+    typeof prior?.backendHandleSummary.successorAttemptId === 'string'
+      ? prior.backendHandleSummary.successorAttemptId
+      : undefined;
+  const linkedSuccessor = successorAttemptId ?? priorSuccessor;
   const summary = {
     attemptId: anchor.attemptId,
     backendSessionId: anchor.backendSessionId,
     sandboxBindingRef: anchor.sandboxBindingRef,
     identity,
     candidateDigest: source?.result.sha256 ?? null,
+    ...(linkedSuccessor ? { successorAttemptId: linkedSuccessor } : {}),
   };
   if (prior) {
     const old = prior.backendHandleSummary;
@@ -279,14 +289,7 @@ export function completeWorkspaceCaptureRecovery(
       (!receipt.candidate || record.backendHandleSummary.candidateDigest !== receipt.result.sha256)
     )
       throw new Error('Accepted Workspace capture contradicts its recorded original digest.');
-    if (
-      record.stateAfter === 'recovered' &&
-      record.stateBefore === 'requires-human' &&
-      record.requiredHumanDecision === null &&
-      record.retentionDecision === 'teardown-backend' &&
-      record.finishedAt === receipt.result.collectedAt
-    )
-      return record;
+    if (matchesCompletedWorkspaceCaptureRecovery(record, anchor, identity, receipt)) return record;
     if (record.stateAfter !== 'requires-human')
       throw new Error('Workspace capture disposition changed before receipt resolution.');
     return recordWorkspaceReconciliationRecord(db, {

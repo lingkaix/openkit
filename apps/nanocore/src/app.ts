@@ -222,6 +222,7 @@ import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.
 import {
   hasQueuedNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
+  isRc2SandboxIngressSealed,
 } from './runtime/nanohost-harness-records.js';
 import {
   createProductionNanoHostSessionDispatch,
@@ -321,6 +322,7 @@ import { registerKnowledgePackageRoutes } from './storage/knowledge-package/rout
 import {
   inspectNanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
+  readClosedNanoHostEpochCoverage,
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
@@ -898,15 +900,18 @@ export async function prepareNanoHostOwner(
       },
       getWorkerBackendSession,
       hasQueuedNanoHostHarnessOperation,
+      isRc2SandboxIngressSealed,
       inspectIdleHarnessClose: (native, input) =>
         inspectNanoHostIdleCloseConsumption(coreDb, input, native) !== null,
       inspectNanoHostRuntimeTargetTransition,
       listNanoHostTransportTokenRecords,
       prepareNanoHostRuntimeTargetTransition,
+      readClosedNanoHostEpochCoverage,
       readNanoHostEpochInvalidation,
       readPendingNanoHostEpochRetirement,
     },
     {
+      journalResults: true,
       // Activation has already rechecked its Administrator and exact candidate audiences.
       verifyImagePublication: (input) => input.kind === 'environment',
       // Only transitions after the caller's own decision: proved cleanup, an uncertain-contact
@@ -2660,6 +2665,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         providerCredentialConfigured,
       })
     );
+  configuredWorkerRuntime?.bindAppDependencies?.({ policyInterception, goalTaskPolicy });
   const workerMcpRouteInput: RegisterWorkerMcpRoutesInput = {
     interception: policyInterception,
     goalTaskPolicy,

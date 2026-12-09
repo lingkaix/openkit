@@ -137,11 +137,12 @@ export function createCredentialHelperHandler(input: {
       const currentPackage = () =>
         gateway.afterWorkerControlAcknowledgement(() => {
           request.signal.throwIfAborted();
-          const authenticated = gateway.authenticatePackageRequest({
-            authorization,
-            tokenFamily: 'worker-control',
-            lineage: command.lineage,
-          });
+          const { environmentPackage: authenticated, attemptId } =
+            gateway.authenticatePackageRequest({
+              authorization,
+              tokenFamily: 'worker-control',
+              lineage: command.lineage,
+            });
           input.recheckAdmission?.();
           if (!authenticated.scope.workspaceId) return unavailable();
           operations.store!.getWorkspace(authenticated.scope.workspaceId);
@@ -155,12 +156,12 @@ export function createCredentialHelperHandler(input: {
               ).snapshot
             );
             if (!isDeepStrictEqual(canonical, authenticated)) return unavailable();
-            return canonical;
+            return { canonical, attemptId };
           } finally {
             db.sqlite.close();
           }
         }, request.signal);
-      const original = await currentPackage();
+      const { canonical: original, attemptId } = await currentPackage();
       const declarations = original.credentials.declarations.filter(
         (value) => value.id === command.declarationId
       );
@@ -169,8 +170,9 @@ export function createCredentialHelperHandler(input: {
       assertCredentialHelperTarget(declaration, command.request);
       const planId = `plan_${original.snapshotId}_${declaration.id}`;
       const current = async () => {
-        const pkg = await currentPackage();
-        if (!isDeepStrictEqual(pkg, original)) return unavailable();
+        const { canonical: pkg, attemptId: currentAttemptId } = await currentPackage();
+        if (currentAttemptId !== attemptId || !isDeepStrictEqual(pkg, original))
+          return unavailable();
         const authority = assertCurrentWorkerCredentialAuthority(
           coreDb,
           pkg,
@@ -210,7 +212,8 @@ export function createCredentialHelperHandler(input: {
               const result = await performCredentialHelperUse(
                 effect,
                 vault.backend(),
-                command.request
+                command.request,
+                attemptId
               );
               reply = result.reply;
               return result.receipt;

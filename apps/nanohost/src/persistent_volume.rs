@@ -668,27 +668,54 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
+    /// Reads the detached writer tuple after the immediate-predecessor barrier, not byte fitness.
+    pub(crate) fn require_exact_detached_writer(
+        &self,
+        storage_ref: &str,
+        scope_digest: &str,
+        generation: u64,
+    ) -> Result<(), &'static str> {
+        let (_, metadata) = self.read_writer_association(storage_ref)?;
+        if metadata.scope_digest != scope_digest
+            || metadata.attachment_generation != generation
+            || metadata.attachment.is_some()
+        {
+            return Err("Sandbox original writer detach is unproved");
+        }
+        Ok(())
+    }
+
     fn read_stopped_writer(
         &self,
         request: &StorageAttachmentRequest,
     ) -> Result<(PathBuf, StorageMetadata), &'static str> {
-        validate_opaque_ref(&request.storage_ref)?;
-        verify_private_directory(&self.root, self.owner_uid)
-            .map_err(|_| "Sandbox Volume root unavailable")?;
-        if !matches!(
-            path_present_nofollow(&self.purging_path(&request.storage_ref)),
-            Ok(false)
-        ) {
-            return Err("Sandbox Volume purge remains unresolved");
-        }
-        let path = self.association_path(&request.storage_ref);
-        let metadata = self.read_metadata(&path)?;
-        if metadata.storage_ref != request.storage_ref
-            || metadata.scope_digest != request.scope_digest
+        let (path, metadata) = self.read_writer_association(&request.storage_ref)?;
+        if metadata.scope_digest != request.scope_digest
             || metadata.attachment_generation < request.attachment_generation
             || (metadata.attachment_generation == request.attachment_generation
                 && metadata.layout_digest != request.layout_digest)
         {
+            return Err("Sandbox Volume identity conflicts with the original");
+        }
+        Ok((path, metadata))
+    }
+
+    fn read_writer_association(
+        &self,
+        storage_ref: &str,
+    ) -> Result<(PathBuf, StorageMetadata), &'static str> {
+        validate_opaque_ref(storage_ref)?;
+        verify_private_directory(&self.root, self.owner_uid)
+            .map_err(|_| "Sandbox Volume root unavailable")?;
+        if !matches!(
+            path_present_nofollow(&self.purging_path(storage_ref)),
+            Ok(false)
+        ) {
+            return Err("Sandbox Volume purge remains unresolved");
+        }
+        let path = self.association_path(storage_ref);
+        let metadata = self.read_metadata(&path)?;
+        if metadata.storage_ref != storage_ref {
             return Err("Sandbox Volume identity conflicts with the original");
         }
         Ok((path, metadata))

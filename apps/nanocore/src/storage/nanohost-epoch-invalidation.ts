@@ -1,20 +1,158 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalIdentifierName } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type Database from 'better-sqlite3';
+import { z } from 'zod';
 import type { ControlKernelStore } from './control-kernel-port.js';
-import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
+import {
+  NanoHostEpochPlacementSchema as epochPlacement,
+  type NanoHostRuntimeTargetTransition,
+  NanoHostRuntimeTargetTransitionSchema,
+} from './nanohost-epoch-invalidation-codecs.js';
 import type {
   NanoHostEpochInvalidation,
   NanoHostEpochReceipt,
   NanoHostStore,
 } from './nanohost-port.js';
-import type { ControlRuntimeTargetResult } from './runtime-target-codecs.js';
+import {
+  type ControlRuntimeTargetResult,
+  ControlRuntimeTargetResultSchema,
+  RuntimeTargetRefusal,
+} from './runtime-target-codecs.js';
 import {
   type StorageDecision,
   type StorageOccurrence,
   type StorageResult,
   storageRequestId,
 } from './storage-owner.js';
+
+export const epochIntent = z.object({
+  deploymentId: epochPlacement.shape.deploymentId,
+  sourceOwner: z.literal('nanohost'),
+  verb: z.literal('fence-vault-epoch'),
+  occurrenceKey: z.string().min(1),
+  requestId: z.string().min(1),
+  expectedGeneration: epochPlacement.shape.generation,
+  inputDigest: z.string().min(1),
+  target: epochPlacement.omit({ deploymentId: true, generation: true }).extend({
+    holderReceiptIds: z.array(z.string().min(1)),
+  }),
+});
+
+export const epochReceipt = z.intersection(
+  z.object({ intent: epochIntent, receiptDigest: z.string().min(1) }),
+  z.discriminatedUnion('disposition', [
+    z.object({
+      disposition: z.literal('applied'),
+      result: z.object({ fencedHolderReceiptIds: z.array(z.string().min(1)) }),
+    }),
+    z.object({ disposition: z.literal('refused'), reason: z.string().min(1) }),
+  ])
+);
+
+export const retainedTargetState = z.object({
+  schemaVersion: z.literal(1),
+  placement: epochPlacement.nullable(),
+  intent: epochIntent.nullable(),
+  receipt: epochReceipt.nullable(),
+  lastTransition: z
+    .object({
+      occurrenceId: NanoHostRuntimeTargetTransitionSchema.shape.occurrenceId,
+      originalDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      result: ControlRuntimeTargetResultSchema.unwrap(),
+    })
+    .optional(),
+});
+
+export function matchesEpochIntent(
+  placement: NanoHostEpochPlacement,
+  intent: NanoHostEpochInvalidation
+) {
+  const occurrence = vaultEpochFenceOccurrence(placement);
+  return (
+    isDeepStrictEqual(placement, epochPlacementOfIntent(intent)) &&
+    intent.occurrenceKey === occurrence.occurrenceKey &&
+    intent.requestId === storageRequestId(occurrence) &&
+    intent.inputDigest === sha256CanonicalJson(intent.target) &&
+    new Set(intent.target.holderReceiptIds).size === intent.target.holderReceiptIds.length
+  );
+}
+
+export function readRetainedTargetState(raw: string | null | undefined) {
+  if (raw === null || raw === undefined) return null;
+  const state = retainedTargetState.parse(JSON.parse(raw));
+  const original = state.intent ? epochPlacementOfIntent(state.intent) : null;
+  if (
+    (state.intent &&
+      (!original ||
+        !state.placement ||
+        !matchesEpochIntent(original, state.intent) ||
+        (!isDeepStrictEqual(state.placement, original) &&
+          !(
+            coversLaterNanoHostReadinessClose(original, state.placement) &&
+            state.receipt?.disposition === 'applied'
+          )))) ||
+    (state.receipt && (!state.intent || !matchesNanoHostEpochReceipt(state.intent, state.receipt)))
+  )
+    throw new RuntimeTargetRefusal('Retained NanoHost epoch fence conflicts.');
+  return state;
+}
+
+export function readEpochFence(raw: string | null | undefined) {
+  const state = readRetainedTargetState(raw);
+  return state?.placement ? { ...state, placement: state.placement } : null;
+}
+
+export const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
+  deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
+  connection_generation AS generation, ready, fresh_empty AS freshEmpty,
+  vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
+
+export type EpochTargetRow = {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly physicalEpoch: string | null;
+  readonly generation: number;
+  readonly ready: 0 | 1;
+  readonly freshEmpty: 0 | 1;
+  readonly epochFence: string | null;
+};
+
+export function readTarget(sqlite: Database.Database, targetId: string) {
+  return sqlite.prepare(`${targetSelection} WHERE target_id = ?`).get(targetId) as
+    | EpochTargetRow
+    | undefined;
+}
+
+const hostEpochHistory = z.object({
+  closedUpToGeneration: z.number().int().nonnegative().safe(),
+  fencedByEpoch: epochPlacement.shape.physicalEpoch.nullable(),
+  fenceProofRef: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable(),
+});
+
+/** Reads Native Host closure by its complete key. A successor is not proof of Sandbox Stop. */
+export function readNanoHostPhysicalEpochHistory(
+  sqlite: Database.Database,
+  original: Omit<NanoHostEpochPlacement, 'generation'>
+): z.infer<typeof hostEpochHistory> | null {
+  const result = hostEpochHistory.safeParse(
+    sqlite
+      .prepare(`SELECT closed_up_to_generation AS closedUpToGeneration,
+      fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+      FROM nanohost_physical_epochs WHERE deployment_id=? AND runtime_target_id=? AND physical_epoch=?`)
+      .get(original.deploymentId, original.runtimeTargetId, original.physicalEpoch)
+  );
+  if (!result.success) return null;
+  const row = result.data;
+  return (row.fencedByEpoch === null) !== (row.fenceProofRef === null) ||
+    row.fencedByEpoch === original.physicalEpoch
+    ? null
+    : row;
+}
 
 /** Physical writer scope of one original NanoHost target generation. */
 export interface NanoHostEpochPlacement {
@@ -38,18 +176,51 @@ export function vaultEpochFenceOccurrence(placement: NanoHostEpochPlacement) {
   } as const;
 }
 
+/** An older proof for this physical Epoch may close later readiness, not supply send authority. */
+export function coversLaterNanoHostReadinessClose(
+  original: Omit<NanoHostEpochPlacement, 'generation'> & { readonly generation: string | null },
+  closing: NanoHostEpochPlacement
+): original is NanoHostEpochPlacement {
+  const from = Number(original.generation);
+  const to = Number(closing.generation);
+  return (
+    original.deploymentId === closing.deploymentId &&
+    original.runtimeTargetId === closing.runtimeTargetId &&
+    original.physicalEpoch === closing.physicalEpoch &&
+    Number.isSafeInteger(from) &&
+    Number.isSafeInteger(to) &&
+    from >= 1 &&
+    from < to
+  );
+}
+
+/** Private owner reply: an older, unchanged Core receipt may close only this staged placement. */
+export interface NanoHostCoveredReadinessClose {
+  readonly kind: 'covered-close';
+  readonly placement: NanoHostEpochPlacement;
+  readonly receipt: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>;
+}
+
+export type NanoHostEpochReservation = NanoHostEpochInvalidation | NanoHostCoveredReadinessClose;
+
 type ReserveHolderIntent = (
   placement: NanoHostEpochPlacement
-) => Promise<StorageResult<'control-kernel', NanoHostEpochInvalidation | null>>;
+) => Promise<StorageResult<'control-kernel', NanoHostEpochReservation | null>>;
 
 interface NanoHostEpochRetirementStore extends Pick<NanoHostStore, 'readEpochInvalidation'> {
   beginEpochRetirement(placement: NanoHostEpochPlacement): Promise<StorageResult<'nanohost', void>>;
+  readCoveredRetirement?(
+    placement: NanoHostEpochPlacement
+  ): Promise<StorageResult<'nanohost', NanoHostCoveredReadinessClose | null>>;
 }
 
 /** A2 binds these calls to the admitted NanoHost reader and FULL writer. */
 export interface NanoHostRuntimeTargetEpochStore
   extends NanoHostEpochRetirementStore,
     Pick<NanoHostStore, 'stageEpochInvalidation' | 'settleEpochInvalidation'> {
+  settleCoveredRetirement?(
+    close: NanoHostCoveredReadinessClose
+  ): Promise<StorageResult<'nanohost', void>>;
   inspectRuntimeTargetTransition(
     original: NanoHostRuntimeTargetTransition
   ): Promise<
@@ -85,6 +256,10 @@ export async function transitionNanoHostRuntimeTarget(
   if (observed.value.state === 'committed') {
     return { state: 'ready', value: observed.value.result };
   }
+  // Transport closure belongs to Native. Allocation/readiness may still need the holder
+  // protocol, but a lost Vault reply cannot hold the authenticated close open.
+  if (transition.input.kind === 'close' || transition.input.kind === 'restart')
+    return await store.mutateRuntimeTarget(transition);
   const retirement = transition.retirement;
   if (retirement) {
     const intent = await prepareNanoHostEpochInvalidation(
@@ -94,10 +269,26 @@ export async function transitionNanoHostRuntimeTarget(
       (placement) => kernel.reserveHolderIntent(placement)
     );
     if (intent.state !== 'ready') return intent;
-    const fence = await fenceNanoHostEpochBeforeSuccessor(store, kernel, intent.value);
-    if (fence.state !== 'ready') return fence;
-    if (fence.value.state !== 'settled' || fence.value.receipt.disposition !== 'applied') {
-      return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+    if ('kind' in intent.value) {
+      const close = intent.value;
+      // Read back by the older receipt's own key, even when Native already committed P(h).
+      const old = await kernel.inspectNanoHostEpochFence(close.receipt.intent);
+      if (old.state !== 'ready') return old;
+      if (
+        old.value.state !== 'settled' ||
+        !isDeepStrictEqual(old.value.receipt, close.receipt) ||
+        !store.settleCoveredRetirement
+      ) {
+        return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+      }
+      const acknowledged = await store.settleCoveredRetirement(close);
+      if (acknowledged.state !== 'ready') return acknowledged;
+    } else {
+      const fence = await fenceNanoHostEpochBeforeSuccessor(store, kernel, intent.value);
+      if (fence.state !== 'ready') return fence;
+      if (fence.value.state !== 'settled' || fence.value.receipt.disposition !== 'applied') {
+        return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
+      }
     }
   }
   return await store.mutateRuntimeTarget(transition);
@@ -109,7 +300,13 @@ export async function prepareNanoHostEpochInvalidation(
   occurrence: StorageOccurrence<'nanohost', 'fence-vault-epoch'>,
   placement: NanoHostEpochPlacement,
   reserveHolderIntent: ReserveHolderIntent
-): Promise<StorageResult<'nanohost' | 'control-kernel', NanoHostEpochInvalidation>> {
+): Promise<StorageResult<'nanohost' | 'control-kernel', NanoHostEpochReservation>> {
+  const local = await store.readCoveredRetirement?.(placement);
+  if (local && local.state !== 'ready') return local;
+  if (local?.value)
+    return matchesCoveredReadinessClose(local.value, placement)
+      ? { state: 'ready', value: local.value }
+      : { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
   const requestId = storageRequestId(occurrence);
   const original = await store.readEpochInvalidation(requestId);
   if (original.state !== 'ready') return original;
@@ -123,9 +320,31 @@ export async function prepareNanoHostEpochInvalidation(
   if (retiring.state !== 'ready') return retiring;
   const reserved = await reserveHolderIntent(placement);
   if (reserved.state !== 'ready') return reserved;
-  if (!reserved.value || !matchesOriginalEpochIntent(reserved.value, occurrence, placement))
+  const value = reserved.value;
+  if (
+    !value ||
+    !('kind' in value
+      ? matchesCoveredReadinessClose(value, placement)
+      : matchesOriginalEpochIntent(value, occurrence, placement))
+  )
     return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
-  return { state: 'ready', value: reserved.value };
+  return { state: 'ready', value };
+}
+
+function matchesCoveredReadinessClose(
+  close: NanoHostCoveredReadinessClose,
+  placement: NanoHostEpochPlacement
+): boolean {
+  const { intent } = close.receipt;
+  const original = epochPlacementOfIntent(intent);
+  return (
+    close.kind === 'covered-close' &&
+    isDeepStrictEqual(close.placement, placement) &&
+    close.receipt.disposition === 'applied' &&
+    coversLaterNanoHostReadinessClose(original, placement) &&
+    matchesOriginalEpochIntent(intent, vaultEpochFenceOccurrence(original), original) &&
+    matchesNanoHostEpochReceipt(intent, close.receipt)
+  );
 }
 
 function matchesOriginalEpochIntent(
@@ -142,7 +361,9 @@ function matchesOriginalEpochIntent(
 }
 
 /** Projects the same placement from a retained original holder intent. */
-export function epochPlacementOfIntent(intent: NanoHostEpochInvalidation) {
+export function epochPlacementOfIntent<Generation extends string | null>(
+  intent: NanoHostEpochInvalidation & { readonly expectedGeneration: Generation }
+): Omit<NanoHostEpochPlacement, 'generation'> & { readonly generation: Generation } {
   return {
     deploymentId: intent.deploymentId,
     runtimeTargetId: intent.target.runtimeTargetId,

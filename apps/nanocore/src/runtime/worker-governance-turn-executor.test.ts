@@ -286,7 +286,7 @@ import { recordTestWorkspaceReviewMaterialization } from '../test-support/worksp
 import { interruptProductTurn } from '../turn-routes.js';
 import * as credentialAuthority from '../vault/codex-login-refresh.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
-import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import { closeRevokedCredentialBindings, createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import {
   advanceActiveVaultReferenceVersion,
   createVaultReference,
@@ -7103,7 +7103,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(effects).toEqual(['predecessor-close-refused', 'sandbox-retirement']);
         } else {
           expect((await next).startedTurns[0]?.dispatch.entry.turnId).toBe(entry.turnId);
-          await vi.waitFor(() => expect(store.getTurnById(entry.turnId).status).toBe('completed'));
+          // Check the committed result of asynchronous closeout, not its publication latency.
+          await vi.waitFor(() => expect(store.getTurnById(entry.turnId).status).toBe('completed'), {
+            timeout: 8_000,
+          });
           expect(backend.lastContext?.nativeResume).toEqual({
             digest: predecessor.nativeHandleDigest,
             locator: predecessor.id,
@@ -15915,8 +15918,14 @@ function turnRuntimeSha256(bytes: Uint8Array): string {
 
 class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public readonly id = 'nanohost';
-  /** The external double prepares without importing or launching a native process. */
-  public async prepareLaunch(): Promise<void> {}
+  /** Runs the real delivery callback after preparation, before the modeled process may launch. */
+  public async prepareLaunch(
+    _materialization: Parameters<WorkerGovernanceBackend['prepareLaunch']>[0],
+    _workspace: Parameters<WorkerGovernanceBackend['prepareLaunch']>[1],
+    deliver?: Parameters<WorkerGovernanceBackend['prepareLaunch']>[2]
+  ): Promise<void> {
+    await deliver?.();
+  }
   /** Inspection reports only this double's exact accepted operation. */
   public async inspect(input: import('./execution-backend.js').ExecutionBackendCorrelation) {
     return {
@@ -17973,15 +17982,18 @@ describe('credential carrier unified Vault operation acceptance', () => {
             ? { kind: 'public' as const, actor: { kind: 'local' as const, userId: LOCAL_USER_ID } }
             : worker(revokeId);
           let removed: unknown;
+          let removalFailure: unknown;
           rejected = false;
           await invoke('vault.binding-revoke', revokeInput, revokeEntry).then(
             (value) => {
               removed = value;
             },
-            () => {
+            (error: unknown) => {
+              removalFailure = error;
               rejected = true;
             }
           );
+          if (revokeCalls === 0 && removalFailure) throw removalFailure;
           expect(revokeCalls).toBe(1);
           expect(rejected === removalUnknown, 'unproved removal was reported as completed').toBe(
             true
@@ -24881,6 +24893,15 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(liveValues.includes(password)).toBe(true);
       expect(wire.length).toBe(1);
       expect(wire[0]?.control && wire[0]?.exactBody).toBe(true);
+      expect(listVaultInjectionReceipts(fixture.coreDb)).toContainEqual(
+        expect.objectContaining({
+          receiptId: JSON.parse(first.body).receiptId,
+          attemptId: fixture.attemptId,
+          agentSessionId: fixture.agentSessionId,
+          exposureClass: 'guest-direct-bytes',
+          exposureEndedAt: null,
+        })
+      );
       const added = listVaultUseRecords(workspaceDb).filter((use) => !before.has(use.useId));
       expect(added.length).toBe(1);
       const use = added[0];
@@ -25743,6 +25764,10 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);
       allow = true;
       await revokeVaultGrant(current.coreDb, { grantId: sshData.grantId });
+      // A mediated signing handle needs no resident cleanup owner after grant revocation.
+      await expect(closeRevokedCredentialBindings({ coreDb: current.coreDb }, {
+        grantId: sshData.grantId,
+      })).resolves.toBeUndefined();
       const revokedSign = await run('ssh-add', ['-T', join(root, 'ssh-public')], sshEnv);
       expect(revokedSign.code).toBeGreaterThan(0);
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);

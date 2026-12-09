@@ -57,7 +57,7 @@
       "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
       "readerBoundary": "C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
       "fixtureSources": "C/storage/work-observations.test.ts; C/storage/work-observation-recovery.test.ts; C/storage/work-observation-observer-names.test.ts; C/storage/work-format-reservations.test.ts",
-      "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture.  No release-pair qualification is claimed."
+      "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture. The Workspace Worker closeout transaction retains at most one version 1 `worker.collection-lost` observation per Turn with the missing operations. No release-pair qualification is claimed."
     },
     {
       "family": "AgentSession product records",
@@ -76,8 +76,18 @@
       "class": "durable intent, progress, outcome and control truth",
       "versionMarkerOrIdentity": "schema_version 1; definition_version separately closed; J(scope)",
       "readerBoundary": "C/runtime/execution-journal.ts checks markers, definitions, closed state/outcome and exact timing/control fields; receiver receipts remain effect truth",
-      "fixtureSources": "C/runtime/workspace-execution-journal.test.ts",
-      "gapOrLimit": "Retained journal timing/control is not disposable telemetry; no release-pair fixture is qualified."
+      "fixtureSources": "C/runtime/workspace-execution-journal.test.ts; C/runtime/turn-executor-factory.test.ts",
+      "gapOrLimit": "Retained journal timing/control is not disposable telemetry. Core idle Delete consumption retains `idleDeleteReceipt` on the existing linked step: the normalized original result and authenticated delivering connection. The outcome digest and consumption fingerprint bind both to the exact examined step. Workspace journal version 1 retains immutable original Stop and queued no-send proofs with the original release, command and wait refs. `applyWorkerCollectionLoss` retains `output-not-collected-sandbox-cleaned-first` under that release with the operation, fence and cover digest. The Core attempt journal retains the original closing fence observation with its `fence` output ref. No release-pair fixture is qualified."
+    },
+    {
+      "family": "Original NanoHost retirement inspection",
+      "predecessorLocation": "Core SQLite: `control_executions` and `control_execution_steps` under `storage-inspect:<requestId>`",
+      "predecessorOwner": "X; V",
+      "class": "canonical original detached Volume intent and authenticated byte observation",
+      "versionMarkerOrIdentity": "SQL schema_version 1; core-workspace-recovery/v1; request derived from the physical incarnation",
+      "readerBoundary": "C/storage/core-journal-native.ts validates the protected intent, exact detached Stop and observer digest, Volume generation and revision, scope, layout, targets and selected Host store. The linked consumption binds the normalized result and delivering connection to the original command.",
+      "fixtureSources": "C/storage/s5-m5-recovery-witnesses.test.ts; C/runtime/scheduler-restart-recovery.test.ts",
+      "gapOrLimit": "An inconclusive receipt gives no authority to reuse bytes. The Native cover rereads the retained result at the original installed revision. A later governed inspection uses its own request and does not change the original receipt."
     },
     {
       "family": "Workspace recovery decisions and proofs",
@@ -157,7 +167,7 @@
       "versionMarkerOrIdentity": "J(scope) for scalar rows; grant/material content versions and injection identities are separate",
       "readerBoundary": "C/storage/vault-native-codecs.ts validates closed reference, issuance, visibility, revocation and outcome fields; C/storage/schema/vault-*.ts defines native columns",
       "fixtureSources": "C/vault/{vault-grants,vault-use-records}.test.ts",
-      "gapOrLimit": "No independent row-major selector on these scalar families. Login JSON and marked grants have separate rows below."
+      "gapOrLimit": "No independent row-major selector on these scalar families. Injection receipts can retain the original attempt ID, exposure class and exposure end time; absent fields do not prove credential exposure or its end. Login JSON and marked grants have separate rows below."
     },
     {
       "family": "Vault grants",
@@ -208,6 +218,26 @@
       "readerBoundary": "C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; effect admission stays exact",
       "fixtureSources": "C/runtime/{worker-storage-bindings,worker-backend-sessions,worker-control-records}.test.ts; C/storage/migrate.test.ts",
       "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
+    },
+    {
+      "family": "NanoHost participant claims and retirement cover",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `sandbox_participants`, `worker_retirement_coverage`",
+      "predecessorOwner": "NanoHost extension physical owner; Native Compute participant and retirement owners; docs/decisions/20261206-s5_original_turn_closeout.md",
+      "class": "original participant claims and immutable original/member coverage",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); schema_version 1; full O35 release ref plus original/member key for cover",
+      "readerBoundary": "Native participant and retirement owners validate immutable placement and release keys. Native Worker recovery reads `physicalCleanup` in `worker_recovery_json.version` 1 as a closed `cleanup-occurrence` or `worker-retirement-coverage` proof for the original attempt.",
+      "fixtureSources": "C/storage/{fresh-baseline,nanohost-store-descriptor,s5-m5-recovery-witnesses}.test.ts",
+      "gapOrLimit": "A claim and its covering settlement are separate; neither releases scheduler capacity."
+    },
+    {
+      "family": "NanoHost physical Epoch history",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_physical_epochs`",
+      "predecessorOwner": "NanoHost Native RuntimeTarget owner (M7); docs/core/fault-tolerance.md",
+      "class": "Host closure keyed by deployment, RuntimeTarget and physical Epoch",
+      "versionMarkerOrIdentity": "J(extensions/nanohost); exact composite key, no independent payload marker",
+      "readerBoundary": "Use an exact key and a positive original generation at or below the closed watermark. A cross-Epoch read also requires the immutable successor and qualification reference. No Vault receipt can supply a missing Host fact.",
+      "fixtureSources": "C/storage/{nanohost-epoch-invalidation,nanohost-store-descriptor}.test.ts; C/runtime/scheduler-restart-recovery.test.ts",
+      "gapOrLimit": "Retain one row per admitted target Epoch until lawful target deletion. Closure and successor qualification do not prove Sandbox Stop or writer detachment."
     },
     {
       "family": "NanoHost runtime targets",

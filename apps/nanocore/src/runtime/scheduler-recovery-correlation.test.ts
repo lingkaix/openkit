@@ -24,6 +24,7 @@ import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   acceptSchedulerExecutionObservation,
   closeSchedulerExecutionAttemptWithFence,
+  commitClosingSchedulerAttemptFence,
   markSchedulerExecutionAttemptClosing,
   recordSchedulerExecutionOperation,
   requireSchedulerExecutionAttempt,
@@ -73,6 +74,43 @@ function recoveryAttempt(
     ...(submitted ? { operationId: `operation_${name}` } : {}),
   });
 }
+
+it('commits the exact original stop fence without closing and reads it back after Core loss', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-original-stop-fence-'));
+  let db = createTestCoreDb(root);
+  try {
+    ensureLocalUser(db);
+    await createDemoStore({ dataRoot: root });
+    recordWorkspaceOwnerMembership({ coreDb: db, ownerUserId: FIXTURE_LOCAL_USER_ID, workspaceId });
+    const original = recoveryAttempt(db, 'original-stop-fence', '2026-07-05T00:00:01.000Z');
+    const correlation = schedulerExecutionCorrelation(original);
+    const fenceRef = `sha256:${'b'.repeat(64)}`;
+    await expect(commitClosingSchedulerAttemptFence(db, correlation, fenceRef)).rejects.toThrow();
+    expect(requireSchedulerExecutionAttempt(db, original.attemptId).fenceRef).toBeNull();
+    const closing = await markSchedulerExecutionAttemptClosing(db, {
+      attemptId: original.attemptId,
+      cause: 'original-close-cause',
+      outcomeRef: 'original-outcome-owner',
+    });
+    await expect(
+      commitClosingSchedulerAttemptFence(db, { ...correlation, inputRef: 'foreign' }, fenceRef)
+    ).rejects.toThrow();
+    expect(requireSchedulerExecutionAttempt(db, original.attemptId)).toEqual(closing);
+    const committed = await commitClosingSchedulerAttemptFence(db, correlation, fenceRef);
+    expect(committed).toEqual({ ...closing, updatedAt: committed.updatedAt, fenceRef });
+    await shutdownTestStoreWorker();
+    closeTestCoreDb(db);
+    db = createTestCoreDb(root);
+    expect(requireSchedulerExecutionAttempt(db, original.attemptId)).toEqual(committed);
+    expect(await commitClosingSchedulerAttemptFence(db, correlation, fenceRef)).toEqual(committed);
+    await expect(
+      commitClosingSchedulerAttemptFence(db, correlation, `sha256:${'f'.repeat(64)}`)
+    ).rejects.toThrow();
+    expect(requireSchedulerExecutionAttempt(db, original.attemptId)).toEqual(committed);
+  } finally {
+    await disposeTestStore(root, db);
+  }
+});
 
 it.each(['inspect', 'cancel'] as const)(
   'ignores another durable attempt result returned by recovery %s',

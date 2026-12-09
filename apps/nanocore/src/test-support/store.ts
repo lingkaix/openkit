@@ -1,6 +1,7 @@
 import { existsSync, rmSync } from 'node:fs';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { and, eq, isNull } from 'drizzle-orm';
 import { vi } from 'vitest';
 import { collectionTableName, quoteIdent } from '../generative-kernel/native.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
@@ -23,6 +24,7 @@ import {
 } from '../storage/db.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
 export { closeWorkspaceProductReadHandles, shutdownControlStoreWorkerClient };
@@ -73,6 +75,28 @@ export function deleteTestAuthSession(coreDb: CoreDb, sessionId: string): void {
 export function createTestStore(options: FsStoreOptions = {}): FsStore {
   if (options.dataRoot) initializeTestCore(options.dataRoot);
   return new FsStore(options);
+}
+
+/** Adds a distinct active human and ordinary Workspace membership to a private fixture. */
+export function recordTestWorkspaceMember(
+  coreDb: CoreDb,
+  workspaceId: string,
+  userId: string
+): void {
+  const now = Date.now();
+  const joinedAt = new Date(now).toISOString();
+  coreDb.sqlite.transaction(() => {
+    coreDb.sqlite
+      .prepare(`INSERT INTO users
+      (id, kind, display_name, email, email_verified, created_at, updated_at, status)
+      VALUES (?, 'human', 'Workspace member', ?, 0, ?, ?, 'active')`)
+      .run(userId, `${userId}@example.invalid`, now, now);
+    coreDb.sqlite
+      .prepare(`INSERT INTO workspace_members
+      (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+      VALUES (?, ?, 'active', ?, 1, ?, ?)`)
+      .run(workspaceId, userId, joinedAt, joinedAt, joinedAt);
+  })();
 }
 
 const serverWorkReaders = new Set<ControlStoreProductReadHandle>();
@@ -138,6 +162,22 @@ export function createTestCoreDb(dataRoot: string): CoreDb {
     coreDb.sqlite.close();
     throw error;
   }
+}
+
+/** Binds a modeled exposure receipt to its original attempt in a private, idle test fixture. */
+export function recordTestExposedAttempt(
+  coreDb: CoreDb,
+  receiptId: string,
+  attemptId: string
+): void {
+  const result = coreDb.db
+    .update(vaultInjectionReceipts)
+    .set({ attemptId })
+    .where(
+      and(eq(vaultInjectionReceipts.receiptId, receiptId), isNull(vaultInjectionReceipts.attemptId))
+    )
+    .run();
+  if (result.changes !== 1) throw new Error('Fixture receipt was absent or already bound.');
 }
 
 /**

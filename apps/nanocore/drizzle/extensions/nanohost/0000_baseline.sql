@@ -89,6 +89,17 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`vault_epoch_fence_json` text
 );
 --> statement-breakpoint
+CREATE TABLE `nanohost_physical_epochs` (
+	`deployment_id` text NOT NULL,
+	`runtime_target_id` text NOT NULL REFERENCES `nanohost_runtime_targets`(`target_id`) ON DELETE CASCADE,
+	`physical_epoch` text NOT NULL,
+	`closed_up_to_generation` integer NOT NULL DEFAULT 0 CHECK (`closed_up_to_generation` BETWEEN 0 AND 9007199254740991),
+	`fenced_by_epoch` text,
+	`fence_proof_ref` text,
+	PRIMARY KEY (`deployment_id`, `runtime_target_id`, `physical_epoch`),
+	CHECK ((`fenced_by_epoch` IS NULL AND `fence_proof_ref` IS NULL) OR (`fenced_by_epoch` IS NOT NULL AND `fenced_by_epoch` <> `physical_epoch` AND `fence_proof_ref` IS NOT NULL))
+);
+--> statement-breakpoint
 CREATE TABLE `nanohost_transport_tokens` (
 	`token_id` text PRIMARY KEY NOT NULL,
 	`token_hash` text NOT NULL,
@@ -106,6 +117,44 @@ CREATE TABLE `nanohost_transport_tokens` (
 	`last_used_at` text,
 	`last_used_channel` text,
 	`last_used_source` text
+);
+--> statement-breakpoint
+CREATE TABLE `sandbox_participants` (
+	`workspace_id` text NOT NULL,
+	`db_generation` integer NOT NULL CHECK (`db_generation` > 0),
+	`sandbox_id` text NOT NULL,
+	`sandbox_incarnation` text NOT NULL,
+	`participant_id` text NOT NULL,
+	`agent_session_id` text NOT NULL,
+	`agent_id` text NOT NULL,
+	`thread_id` text NOT NULL,
+	`turn_id` text NOT NULL,
+	`run_occurrence_id` text NOT NULL,
+	`task_id` text,
+	`goal_id` text,
+	`principal_id` text NOT NULL,
+	`role` text NOT NULL,
+	`sharing_group` text NOT NULL,
+	`exposure_digest` text NOT NULL,
+	`exposure_version` text NOT NULL,
+	`physical_group_id` text NOT NULL,
+	`original_launch_ref` text NOT NULL UNIQUE,
+	`launch_spec_digest` text NOT NULL,
+	`original_placement_ref` text NOT NULL,
+	`attempt_id` text NOT NULL,
+	`volume_id` text,
+	`volume_generation` integer,
+	`storage_ref` text,
+	`attachment_generation` integer,
+	`work_slot_ref` text,
+	`agent_session_runtime_binding_id` text NOT NULL,
+	`harness_instance_id` text NOT NULL,
+	`harness_sequence` integer NOT NULL,
+	`state` text NOT NULL CHECK (`state` IN ('claimed', 'closing', 'disposed')),
+	`schema_version` integer NOT NULL,
+	PRIMARY KEY (`workspace_id`, `db_generation`, `sandbox_id`, `sandbox_incarnation`, `participant_id`),
+	CHECK ((`volume_id` IS NULL AND `volume_generation` IS NULL AND `storage_ref` IS NULL AND `attachment_generation` IS NULL AND `work_slot_ref` IS NULL) OR
+	       (`volume_id` IS NOT NULL AND `volume_generation` IS NOT NULL AND `storage_ref` IS NOT NULL AND `attachment_generation` IS NOT NULL AND `work_slot_ref` IS NOT NULL))
 );
 --> statement-breakpoint
 CREATE TABLE `sandbox_runtime_records` (
@@ -155,6 +204,7 @@ CREATE TABLE `worker_backend_sessions` (
 	`origin_physical_epoch` text NOT NULL,
 	`backend_lineage_json` text,
 	`sandbox_binding_ref` text,
+	`original_placement_json` text,
 	`worker_route_binding_json` text,
 	`worker_recovery_json` text,
 	`schema_version` integer DEFAULT 1 NOT NULL,
@@ -226,6 +276,17 @@ CREATE TABLE `worker_image_settlements` (
   CHECK ((`outcome` = 'success' AND `image_digest` IS NOT NULL AND `failure_code` IS NULL)
       OR (`outcome` = 'failure' AND `image_digest` IS NULL AND `failure_code` = 'effect_failed'))
 );
+--> statement-breakpoint
+CREATE TABLE `worker_retirement_coverage` (
+	`retirement_ref` text NOT NULL,
+	`member_key` text NOT NULL,
+	`physical_key` text NOT NULL,
+	`record_json` text NOT NULL,
+	`schema_version` integer NOT NULL CHECK (`schema_version` = 1),
+	PRIMARY KEY (`retirement_ref`, `member_key`)
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `worker_retirement_coverage_original` ON `worker_retirement_coverage` (`physical_key`) WHERE `member_key` = 'original';
 --> statement-breakpoint
 CREATE TABLE `worker_storage_bindings` (
 	`storage_ref` text PRIMARY KEY NOT NULL,
@@ -312,7 +373,7 @@ CREATE INDEX `worker_backend_sessions_lineage_idx` ON `worker_backend_sessions` 
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_backend_sessions_package_idx` ON `worker_backend_sessions` (`package_snapshot_id`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `worker_backend_sessions_sandbox_binding_idx` ON `worker_backend_sessions` (`sandbox_binding_ref`) WHERE `sandbox_binding_ref` IS NOT NULL;
+CREATE INDEX `worker_backend_sessions_sandbox_binding_idx` ON `worker_backend_sessions` (`sandbox_binding_ref`) WHERE `sandbox_binding_ref` IS NOT NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_backend_sessions_staging_idx` ON `worker_backend_sessions` (`staging_directory_ref`);
 --> statement-breakpoint

@@ -16,9 +16,11 @@ import {
 } from '@openkit/worker-protocol';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import { commandInputHash } from './idempotent-command.js';
+import { workerEnvironmentEffectRequestId as effectRequestId } from './nanohost-effect-identity.js';
 import {
   NanoHostEffectNotEnqueuedError,
   type NanoHostSessionDispatch,
+  type NanoHostSessionEffectRequest,
 } from './nanohost-session-dispatch.js';
 import {
   projectWorkerReleaseIdentity,
@@ -69,6 +71,18 @@ export interface WorkerEnvironmentStorageInspection {
   }[];
 }
 
+/** Admitted read-only inspection of one exact Core storage association. */
+export type WorkerStorageInspector = (input: {
+  readonly authorize: () => boolean;
+  readonly binding: Pick<
+    WorkerStorageBinding,
+    'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
+  >;
+  readonly commandRequestId: string;
+  readonly retirementInspection?: NanoHostSessionEffectRequest['retirementInspection'];
+  readonly signal?: AbortSignal;
+}) => Promise<WorkerEnvironmentStorageInspection>;
+
 /** Existing fixed NanoHost effects exposed to the bounded environment operation owner. */
 export interface WorkerEnvironmentRuntimeEffects {
   /** Acquires/builds and inspects one exact authored image without mounting or draining work. */
@@ -93,12 +107,7 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly image: AgentEnvironmentPackage['runtime']['image'];
     readonly operation: 'image.acquire' | 'image.build';
   }): Promise<unknown>;
-  /** Inspects one already-authorized exact Core association. */
-  inspectStorage(input: {
-    readonly authorize: () => boolean;
-    readonly binding: WorkerStorageBinding;
-    readonly commandRequestId: string;
-  }): Promise<WorkerEnvironmentStorageInspection>;
+  readonly inspectStorage: WorkerStorageInspector;
   /** Purges one already-marked exact Core association. */
   purgeStorage(input: {
     readonly authorize: () => boolean;
@@ -250,6 +259,10 @@ export function createWorkerEnvironmentRuntimeEffects(
           },
           kind: 'storage.inspect',
           requestId: effectRequestId(input.commandRequestId, 'storage.inspect'),
+          ...(input.retirementInspection
+            ? { retirementInspection: input.retirementInspection }
+            : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
         })
       );
       if (result.storageRef !== input.binding.storageRef) {
@@ -301,14 +314,6 @@ export function createWorkerEnvironmentRuntimeEffects(
       return result;
     },
   };
-}
-
-/** Derives one stable fixed-effect identity from its existing command receipt. */
-export function workerEnvironmentEffectRequestId(
-  preparationIdentity: string,
-  operation: 'image.acquire' | 'image.build' | 'image.inspect' | 'storage.inspect' | 'storage.purge'
-): string {
-  return effectRequestId(preparationIdentity, operation);
 }
 
 /** Derives the exact preparation identity from immutable authored Artifact and image input. */
@@ -444,12 +449,6 @@ function deliveryAuthority(authorize: () => boolean): () => () => void {
 
 function requireAuthorized(authorize: () => boolean): void {
   if (!authorize()) throw new Error('Worker environment operation is not authorized.');
-}
-
-/** Derives one lowercase effect correlation digest. */
-function effectRequestId(commandRequestId: string, operation: string): string {
-  const requestId = requiredString(commandRequestId, 'command request');
-  return createHash('sha256').update(`${operation}\0${requestId}`, 'utf8').digest('hex');
 }
 
 /** Requires one JSON object. */

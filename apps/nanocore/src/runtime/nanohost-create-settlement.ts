@@ -3,9 +3,14 @@ import { compareCodeUnits, isSealedTurnTerminal, TurnStatusSchema } from '@openk
 import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
-import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  readWorkspaceLifecycle,
+  type WorkspaceDb,
+} from '../storage/db.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -23,10 +28,13 @@ import {
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
+import { commandInputHash } from './idempotent-command.js';
 import {
   createConsumptionFingerprint,
+  type NanoHostRetirementProof,
   readConsumption,
   readCreateOccurrence,
+  readCreateOrReservationOccurrence,
   readCreateSettlementDecision,
 } from './nanohost-create-journal.js';
 import type {
@@ -38,7 +46,11 @@ import {
   createNanoHostInitialImageRequest,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
-import { getWorkerBackendSession } from './worker-backend-session-records.js';
+import {
+  getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+  readNanoHostOriginalPlacement,
+} from './worker-backend-session-records.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 import { endWorkerTurnJournalStep } from './worker-governance-turn-executor.js';
 import {
@@ -107,13 +119,34 @@ type CreateRecoveryStorage = {
   readonly writeStorageAttachment: WriteNanoHostStorageAttachment;
 };
 
-/** Reads journal and Native lineage for one exact receipt. Missing or conflicting reads hold. */
+/** Reads one exact Create receipt. Historical observation uses the physical creator's receipt after reuse. */
 export function readCreateReceiptSubject(
   coreDb: CoreDb,
   attempt: SchedulerExecutionAttemptRecord,
   readNative: NativeRead,
-  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string }
+  target: { readonly identityId: string; readonly targetId: string; readonly deploymentId: string },
+  requireOriginalPlacement = false
 ) {
+  if (requireOriginalPlacement) {
+    const creator = readNative((sqlite) => {
+      const owner = { sqlite };
+      const anchor = getWorkerBackendSession(owner, attempt.attemptId);
+      if (
+        !anchor ||
+        anchor.workspaceId !== attempt.workspaceId ||
+        anchor.threadId !== attempt.threadId ||
+        anchor.turnId !== attempt.turnId ||
+        anchor.agentSessionId !== attempt.agentSessionId ||
+        anchor.sandboxBindingRef !== attempt.bindingRef ||
+        anchor.packageSnapshotId !== attempt.inputRef
+      )
+        return null;
+      return readNanoHostCreatorForSession(owner, anchor);
+    });
+    if (!creator) return null;
+    if (creator.attemptId !== attempt.attemptId)
+      attempt = requireSchedulerExecutionAttempt(coreDb, creator.attemptId);
+  }
   const workspace = openAdmittedWorkspaceReadDb(coreDb.dataRoot, attempt.workspaceId);
   try {
     const create = readCreateOccurrence(workspace, attempt);
@@ -133,12 +166,34 @@ export function readCreateReceiptSubject(
       anchor.originPhysicalEpoch !== create.originPhysicalEpoch
     )
       return null;
-    const pkg = findNamedAgentEnvironmentPackageSnapshot(
-      workspace,
-      workspace.workspaceId,
-      anchor.agentSessionId,
-      anchor.packageSnapshotId
-    )?.snapshot;
+    if (requireOriginalPlacement) {
+      const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
+      const placement = readNative((sqlite) =>
+        readNanoHostOriginalPlacement({ sqlite }, `worker_backend_sessions:${attempt.attemptId}`)
+      );
+      if (
+        generation == null ||
+        !placement ||
+        placement.attachment.kind !== 'attached' ||
+        placement.attachment.storageRef !== create.storageRef ||
+        placement.attachment.attachmentGeneration !== create.generation ||
+        placement.deploymentId !== target.deploymentId ||
+        readCreateOrReservationOccurrence(workspace, generation, attempt, placement).create
+          ?.requestId !== create.requestId
+      )
+        return null;
+    }
+    // A submitted Turn cannot be pre-grant. Its exact historical Create and placement
+    // still prove the Stop subject without decoding its old package as a current input.
+    const pkg =
+      attempt.deadline === null
+        ? findNamedAgentEnvironmentPackageSnapshot(
+            workspace,
+            workspace.workspaceId,
+            anchor.agentSessionId,
+            anchor.packageSnapshotId
+          )?.snapshot
+        : undefined;
     const laterEffect = workspace.sqlite
       .prepare(`
       SELECT 1 FROM control_execution_steps
@@ -436,10 +491,10 @@ export async function retainCreateEpochHold(
     ...schedulerExecutionCorrelation(current),
     disposition: current.disposition,
     execution: 'unknown',
-    fenceRef: fence.receiptDigest,
+    fenceRef: fence.receipt.receiptDigest,
     outcomeRef: null,
   });
-  if (recordedFence?.fenceRef !== fence.receiptDigest)
+  if (recordedFence?.fenceRef !== fence.receipt.receiptDigest)
     throw new Error('NanoHost Create attempt fence could not be read back.');
 }
 
@@ -761,3 +816,20 @@ export const bindCreateReceiptRecovery =
     }
     return { queries, ackRequestIds };
   };
+
+/** Posts the exact retained Stop to its admitted Workspace writer. */
+export function retainOriginalNanoHostRetirementProof(
+  dataRoot: string,
+  attempt: SchedulerExecutionAttemptRecord,
+  proof: NanoHostRetirementProof
+): Promise<void> {
+  return getControlStoreWorkerClient().retainOriginalNanoHostStop(dataRoot, attempt, proof);
+}
+
+/** Commits both no-send acknowledgements against the original Native slot. */
+export function recordOriginalNanoHostInspectionNoSend(
+  dataRoot: string,
+  attempt: SchedulerExecutionAttemptRecord
+) {
+  return getControlStoreWorkerClient().settleOriginalNanoHostInspection(dataRoot, attempt);
+}

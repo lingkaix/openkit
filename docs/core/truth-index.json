@@ -216,6 +216,23 @@
     },
     {
       "envelope": {
+        "id": "recover-interrupted-turn-at-capacity-one",
+        "kind": "story",
+        "owner": "test-author",
+        "level": "L1",
+        "enforced_by": [],
+        "traces": [],
+        "premises": [],
+        "status": "pending"
+      },
+      "anchors": [
+        "unresolved:docs/core/runtime-model.md",
+        "unresolved:docs/core/fault-tolerance.md"
+      ],
+      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
+    },
+    {
+      "envelope": {
         "id": "review-diagnostics-and-health",
         "kind": "story",
         "owner": "test-author",
@@ -5442,6 +5459,12 @@
     },
     {
       "kind": "unresolved-citation",
+      "id": "unresolved:docs/core/fault-tolerance.md",
+      "story": "recover-interrupted-turn-at-capacity-one",
+      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
+    },
+    {
+      "kind": "unresolved-citation",
       "id": "unresolved:docs/core/protocol.md",
       "story": "external-agent-grounded-record",
       "source": "tests/stories/external-agent-grounded-record.story.md"
@@ -5457,6 +5480,12 @@
       "id": "unresolved:docs/core/protocol.md",
       "story": "issue-and-revoke-workspace-access",
       "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
+    },
+    {
+      "kind": "unresolved-citation",
+      "id": "unresolved:docs/core/runtime-model.md",
+      "story": "recover-interrupted-turn-at-capacity-one",
+      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
     },
     {
       "kind": "unresolved-citation",
@@ -5522,6 +5551,11 @@
       "kind": "story-without-anchor",
       "id": "provider-credential-subscription-reply",
       "source": "tests/stories/provider-credential-subscription-reply.story.md"
+    },
+    {
+      "kind": "story-without-anchor",
+      "id": "recover-interrupted-turn-at-capacity-one",
+      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
     },
     {
       "kind": "story-without-anchor",

@@ -6,6 +6,7 @@ import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   hasCoreIdleCleanupConsumption,
+  readCoreIdleDeleteReceipt,
   readSandboxReleaseRefusalFence,
 } from './core-journal-records.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
@@ -21,7 +22,7 @@ import {
 import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
-  nanoHostExactDeleteDigest,
+  nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target-records.js';
@@ -39,10 +40,7 @@ export interface IdleCleanupSelection {
 }
 
 /** Reads the positive delete from the exact idle journal and its original linked consumption. */
-export function readConsumedIdleDelete(
-  db: CoreDb,
-  session: WorkerBackendSessionRecord
-): Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | null {
+export function readConsumedIdleDelete(db: CoreDb, session: WorkerBackendSessionRecord) {
   const sandboxId = nanoHostSandboxIdFromBackendSessionId(session.backendSessionId);
   const { requestId } = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {
     attemptId: session.attemptId,
@@ -63,6 +61,7 @@ export function readConsumedIdleDelete(
     !requestId ||
     root.definitionVersion !== CORE_IDLE_CLEANUP_EXECUTION_DEFINITION ||
     root.workId !== requestId ||
+    root.phase !== 'closed' ||
     original.state !== 'completed' ||
     original.control.kind !== 'release' ||
     original.control.attemptId !== session.attemptId ||
@@ -74,16 +73,25 @@ export function readConsumedIdleDelete(
     !original.carriage.bindingRef ||
     original.control.target.allocationRef !== original.carriage.bindingRef ||
     !original.control.authorityRefs.includes(session.sandboxBindingRef) ||
-    !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch) ||
-    !isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]) ||
-    !hasCoreIdleCleanupConsumption(db, original)
+    !original.control.physicalFenceRefs.includes(session.originPhysicalEpoch)
+  )
+    return null;
+  const receipt = readCoreIdleDeleteReceipt(db, original);
+  if (
+    !receipt ||
+    !('state' in receipt.result) ||
+    receipt.result.incarnationId !==
+      nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId) ||
+    receipt.observer.deploymentId !== session.deploymentId
   )
     return null;
   const ended = readExecutionJournalEndedStep(db, ref);
   return {
-    kind: 'idle-deleted',
+    kind: 'idle-deleted' as const,
     requestId,
     observedAt: new Date(Number(ended.span.endTimeUnixNano / 1_000_000n)).toISOString(),
+    observer: receipt.observer,
+    result: receipt.result,
   };
 }
 
@@ -334,8 +342,7 @@ export class ExecutionReconciler {
     const consumed = hasCoreIdleCleanupConsumption(db, original);
     if (original.state === 'completed' && consumed) {
       if (operation === 'sandbox.delete') {
-        if (!isDeepStrictEqual(original.control.outputRefs, [nanoHostExactDeleteDigest(session)]))
-          throw new NanoHostCleanupFencePendingError();
+        if (!readConsumedIdleDelete(db, session)) throw new NanoHostCleanupFencePendingError();
         return { ...selected, action: 'release' };
       }
       const next = createNanoHostEffectRequest(session, session.attemptId, 'sandbox.delete', {

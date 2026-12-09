@@ -1,4 +1,5 @@
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { subscribeSchedulerCapacityWake } from './scheduler-capacity-wake.js';
 import {
   type RunSchedulerDispatchLoopInput,
   runSchedulerDispatchLoop,
@@ -87,6 +88,15 @@ export function startSchedulerDispatchRetryService(
     input.clearInterval ??
     ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
 
+  let wakeScheduled = false;
+  const unsubscribe = subscribeSchedulerCapacityWake(input.coreDb.dataRoot, () => {
+    if (wakeScheduled || stopped) return;
+    wakeScheduled = true;
+    queueMicrotask(() => {
+      wakeScheduled = false;
+      void runOnce();
+    });
+  });
   void runOnce();
   const timer = setTimer(() => {
     void runOnce();
@@ -100,6 +110,7 @@ export function startSchedulerDispatchRetryService(
       }
 
       stopped = true;
+      unsubscribe();
       clearTimer(timer);
     },
   };

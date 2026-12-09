@@ -16,6 +16,7 @@ export {
   deriveNanoHostAgentSessionCompatibilityKey,
   type ExpireNanoHostHarnessQueuedOperationInput,
   type FenceNanoHostSandboxRuntimeInput,
+  hasRc2SandboxParticipantClaim,
   type InspectNanoHostAgentSessionContinuityInput,
   inspectNanoHostAgentSessionContinuity,
   listNanoHostMeasuredHarnessIdentities,
@@ -33,10 +34,13 @@ export {
   prepareNanoHostHarnessOperation,
   type QueueNanoHostHarnessOperationInput,
   readConsumedNanoHostHarnessResult,
+  readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostMeasuredHarnessIdentity,
   readNanoHostThreadAgentSessionBinding,
+  readUnboundNanoHostRetiredResident,
+  readWarmClosingParticipant,
   type SettleNanoHostHarnessOperationInput,
 } from './nanohost-harness-records.js';
 
@@ -156,6 +160,13 @@ export interface AdmittedNanoHostHarnessTurnLifecycle {
   ): Promise<'settled' | 'replayed'>;
   acknowledge(input: Parameters<typeof Records.acknowledgeNanoHostHarnessResult>[1]): Promise<void>;
   claimIdleCaptureDrain(input: NanoHostIdleCaptureDrainInput): Promise<void>;
+  /** Checks a consumed idle Stop or exact fenced successor proof before disposing the original roster. */
+  disposeIdleMembers(
+    input: Omit<
+      Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.dispose-idle-members' }>,
+      'kind'
+    >
+  ): Promise<void>;
 }
 
 export type NanoHostIdleCaptureDrainInput = Omit<
@@ -174,6 +185,7 @@ export async function queueNanoHostHarnessOperation(
     if (admitted) return await admitted.queue(input);
     return (await publishHarness(coreDb, {
       kind: 'operation.queue',
+      ...(input.participantClaim ? { participantClaim: input.participantClaim } : {}),
       prepared: input.prepared,
       body: input.body,
       harnessInstanceId: input.harnessInstanceId,

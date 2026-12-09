@@ -49,6 +49,7 @@ import {
 import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import { vaultInjectionReceipts } from '../storage/schema/vault-injection-receipts.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -73,6 +74,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   markSchedulerAttemptForTerminalTurn,
@@ -343,6 +345,8 @@ async function faultFixture({
   useLayoutDeploymentId = false,
   beforeEffect,
   beforeStorageAttachment,
+  afterStorageReserve,
+  omitOriginalReservation = false,
   receiptStoreId,
   wireCreate = false,
   priorVolume = false,
@@ -356,6 +360,9 @@ async function faultFixture({
   beforeEffect?: Parameters<typeof operationDouble>[3];
   /** Optional pre-commit hook on M6 `writeStorageAttachment` before `withCoreHold` is acquired. */
   beforeStorageAttachment?: (input: { readonly kind: string }) => Promise<void> | undefined;
+  afterStorageReserve?: (coreDb: CoreDb, attemptId: string) => void;
+  /** Models a V1 binding reservation with no original Sandbox authority. */
+  omitOriginalReservation?: boolean;
   /** S3 readiness attestation of the Host receipt store (design section 4); omitted keeps today's body. */
   receiptStoreId?: string;
   /** Carries only `sandbox.create` over the real dispatcher and effect routes; every other effect stays on the double. */
@@ -458,15 +465,22 @@ async function faultFixture({
     store,
     workerControlGateway: gateway,
     nanoHostSessionDispatch: runtimeDispatch,
-    nanoHostRecovery: beforeStorageAttachment
-      ? {
-          ...recoveryJoins,
-          writeStorageAttachment: async (input, authority) => {
-            await beforeStorageAttachment(input);
-            return recoveryJoins.writeStorageAttachment(input, authority);
-          },
-        }
-      : recoveryJoins,
+    nanoHostRecovery:
+      beforeStorageAttachment || afterStorageReserve
+        ? {
+            ...recoveryJoins,
+            writeStorageAttachment: async (input, authority) => {
+              await beforeStorageAttachment?.(input);
+              const result = await recoveryJoins.writeStorageAttachment(
+                input,
+                omitOriginalReservation ? { ...authority, reservation: undefined } : authority
+              );
+              if (input.kind === 'create-and-reserve' || input.kind === 'reserve-existing')
+                afterStorageReserve?.(coreDb, authority.attemptId);
+              return result;
+            },
+          }
+        : recoveryJoins,
   });
   const target = {
     deploymentId: useLayoutDeploymentId
@@ -492,9 +506,10 @@ async function faultFixture({
     nativeHarnessLifecycle: nanoHostStorage.value.owner.harnessTurnLifecycle,
     nanoHostConfig: target,
     dispatch: sessionDispatch,
-    harnessCommandDispatched: async (command) => {
+    harnessCommandDispatched: async (command, signal, setLaunchCheck) => {
       // Physical delivery starts only after the real Factory accepts its native invocation proof.
-      const accepted = await runtime.acceptNanoHostHarnessCommand(command);
+      const accepted = await runtime.acceptNanoHostHarnessCommand(command, signal, setLaunchCheck);
+      if (!accepted) return null;
       // Cached redelivery repeats the proof gate; only a distinct operation is a new dispatch.
       if (
         !dispatchedCommands.some(
@@ -2667,10 +2682,7 @@ describe('first-release worker faults (real Core crossings)', () => {
   it.each([
     ['Epoch retirement', 'NanoHost current physical Epoch authority is unavailable.'],
     ['lost collection ACK', 'NanoHost terminal inspection is unavailable.'],
-    [
-      'binding close timeout',
-      'NanoHost Harness session.close result outage budget expired: dispatched-awaiting-result.',
-    ],
+    ['binding close timeout', 'NanoHost whole Stop result timeout before acknowledgement.'],
     [
       'turnStopSettlement timeout',
       'NanoHost Harness turn.interrupt result outage budget expired: dispatched-awaiting-result.',
@@ -2682,7 +2694,19 @@ describe('first-release worker faults (real Core crossings)', () => {
       const { readStoppedTestNanoHost } = await import('../test-support/admitted-nanohost.js');
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       vi.setSystemTime(vi.getRealSystemTime());
-      const f = await faultFixture({ alignFixtureWall: true });
+      const stopResult = Promise.withResolvers<void>();
+      void stopResult.promise.catch(() => undefined);
+      const stopSent = Promise.withResolvers<NanoHostSessionEffectRequest>();
+      const f = await faultFixture({
+        alignFixtureWall: true,
+        beforeEffect: (kind, request) => {
+          if (fault === 'binding close timeout' && kind === 'sandbox.delete') {
+            stopSent.resolve(request);
+            return stopResult.promise;
+          }
+          return undefined;
+        },
+      });
       const attemptId = testEntityId('attempt', 'fault-lease');
       const turnId = testEntityId('tu', 'fault-turn');
       let collectionStep: string | undefined;
@@ -2735,9 +2759,9 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(await control.recordFinalStatus({ sequence: 1, ...final })).toMatchObject({
           accepted: true,
         });
-        const turn = f.store.getTurnById(turnId);
+        let turn = f.store.getTurnById(turnId);
         expect(turn.status).toBe('running');
-        const attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+        let attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
         const execution = { owner: { kind: 'server' as const }, executionId: attemptId };
         const exclusions = readExecutionJournalRoot(f.coreDb, execution).exclusionRefs;
         expect(exclusions).toContain(`workspace:${lineage.workspaceId}`);
@@ -2752,7 +2776,24 @@ describe('first-release worker faults (real Core crossings)', () => {
               nativeHandleState: 'absent',
               nativeHandleDigest: null,
             });
-            await f.dispatch('session.close');
+            // S5-5-ROW-D: at N=1 the physical result belongs to whole Stop, not a local close.
+            const sent = await Promise.race([
+              stopSent.promise,
+              f.running.then(() => {
+                throw new Error('Worker finished before carrying the original whole Stop.');
+              }),
+            ]);
+            expect(sent.kind).toBe('sandbox.delete');
+            expect(sent.input.incarnationId).toBe(
+              nanoHostIncarnationIdFromBackendSessionId(lineage.backendSessionId)
+            );
+            expect(
+              f.dispatchedCommands.some(({ operation }) => operation === 'session.close')
+            ).toBe(false);
+            turn = f.store.getTurnById(turnId);
+            attempt = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+            expect(attempt.phase).not.toBe('closed');
+            stopResult.reject(new Error(expectedCause));
           }
         }
         if (fault !== 'Epoch retirement') await vi.advanceTimersByTimeAsync(300_000);
@@ -2768,7 +2809,7 @@ describe('first-release worker faults (real Core crossings)', () => {
         expect(collectionStep).toEqual(expect.any(String));
         await shutdownControlStoreWorkerClient();
         const cold = new FsStore({ dataRoot: f.coreDb.dataRoot });
-        // K8b T3 keeps the original Turn until evidence permits publishing its final outcome.
+        // Failure cannot replace the original or its evidence already published before Stop.
         expect(cold.getTurnById(turnId)).toEqual(turn);
         expect(
           cold
@@ -2776,7 +2817,7 @@ describe('first-release worker faults (real Core crossings)', () => {
             .filter(
               (event) => event.event === 'turn.completed' || event.event === 'turn.interrupted'
             )
-        ).toEqual([]);
+        ).toHaveLength(turn.status === 'completed' || turn.status === 'interrupted' ? 1 : 0);
         expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toEqual(attempt);
         expect(readExecutionJournalRoot(f.coreDb, execution).exclusionRefs).toEqual(exclusions);
         expect(
@@ -2784,7 +2825,9 @@ describe('first-release worker faults (real Core crossings)', () => {
             getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
           )
         ).toMatchObject(final);
-        expect(f.effects.map(({ kind }) => kind)).not.toContain('sandbox.delete');
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toHaveLength(
+          fault === 'binding close timeout' ? 1 : 0
+        );
         expect(f.dispatchedCommands.some(({ operation }) => operation === 'session.inspect')).toBe(
           !stopping && fault !== 'Epoch retirement'
         );
@@ -2798,6 +2841,7 @@ describe('first-release worker faults (real Core crossings)', () => {
           );
         }
       } finally {
+        stopResult.resolve();
         if (!f.isSettled()) await vi.advanceTimersByTimeAsync(600_000);
         await f.close();
         vi.useRealTimers();
@@ -3309,6 +3353,61 @@ it('deduplicates racing bound refusals and fences a compatible poll already in c
   } finally {
     release.resolve();
     await compatible?.catch(() => undefined);
+    await closeReleaseRefusalFixture(f);
+  }
+});
+
+it('emits no launch bytes when the original Turn closes at final carriage', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let poll: ReturnType<typeof f.poll> | undefined;
+  try {
+    await f.waitQueued('session.open');
+    f.holdNextHarnessCarriage(entered.resolve, release.promise);
+    poll = f.poll();
+    await Promise.race([
+      entered.promise,
+      poll.then(() => {
+        throw new Error('Harness launch missed the final carriage barrier.');
+      }),
+    ]);
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const { agentSessionId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    expect(agentSessionId).not.toBeNull();
+    const issued = new Date().toISOString();
+    // Seed completed receipts from the three exposure histories; the test exercises the attempt writer, not delivery.
+    const seed = {
+      agentSessionId,
+      attemptId,
+      injectedAt: issued,
+      backendSummary: 'fixture',
+      planId: 'plan_fixture',
+      grantId: testEntityId('grant', 'fixture'),
+      revocationStatus: 'active' as const,
+    };
+    f.coreDb.db
+      .insert(vaultInjectionReceipts)
+      .values([
+        { ...seed, receiptId: 'mediated', exposureClass: 'mediated-handle' },
+        { ...seed, receiptId: 'guest', exposureClass: 'guest-direct-bytes' },
+        { ...seed, receiptId: 'legacy', attemptId: null },
+      ])
+      .run();
+    const released = new Date().toISOString();
+    await executionAttempts.markSchedulerExecutionAttemptClosing(f.coreDb, {
+      attemptId,
+      cause: 'turn-cancelled',
+      now: () => released,
+    });
+    release.resolve();
+    expect(await poll).toEqual({ status: 204, body: '' });
+    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.exposureEndedAt).toBe(released);
+    expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.exposureEndedAt).toBeNull();
+    expect(getVaultInjectionReceipt(f.coreDb, 'legacy')?.exposureEndedAt).toBeNull();
+  } finally {
+    release.resolve();
+    await poll?.catch(() => undefined);
     await closeReleaseRefusalFixture(f);
   }
 });
@@ -4041,6 +4140,34 @@ it.each(['refusal', 'first-final'] as const)(
     }
   }
 );
+
+it('does not enqueue Host Create when the original reservation pin is absent', async () => {
+  const reserved = vi.fn();
+  const f = await faultFixture({
+    wireCreate: true,
+    receiptStoreId: S3_STORE_ID,
+    useLayoutDeploymentId: true,
+    omitOriginalReservation: true,
+    beforeEffect: (kind) => {
+      if (kind === 'sandbox.create') throw new Error('Fixture stopped an unauthorized enqueue.');
+    },
+    afterStorageReserve: (coreDb, attemptId) => {
+      const anchor = onNative(coreDb, (owner) => getWorkerBackendSession(owner, attemptId));
+      reserved({ state: anchor?.state, placement: anchor?.originalPlacement });
+    },
+  });
+  try {
+    await f.running.catch(() => undefined);
+    expect(reserved).toHaveBeenCalledExactlyOnceWith({
+      state: 'materializing',
+      placement: undefined,
+    });
+    expect(f.effects.some(({ kind }) => kind === 'image.inspect')).toBe(true);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 it('keeps the original running Turn when the refused predecessor waiter ends', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });

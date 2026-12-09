@@ -7,7 +7,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -22,13 +22,39 @@ import {
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
+import { recordCoreHarnessConsumption } from '../runtime/core-journal-records.js';
+import {
+  closeSchedulerExecutionAttemptWithFence,
+  markSchedulerExecutionAttemptClosing,
+  schedulerExecutionCorrelation,
+} from '../runtime/execution-attempt-records.js';
+import {
+  CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+  readExecutionJournalRoot,
+  settleExecutionJournalStep,
+  WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+  writeExecutionJournalIntent,
+} from '../runtime/execution-journal.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from '../runtime/nanohost-effect-identity.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
 } from '../runtime/worker-credential-authority.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import { createTestAgentSetup } from '../test-support/agent-environment.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import {
+  createTestAgentSetup,
+  recordTestAgentEnvironmentPackage,
+} from '../test-support/agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import {
@@ -55,6 +81,7 @@ import {
   listVaultInjectionReceipts,
 } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { commandInputHash } from './control-store-input.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -530,6 +557,1109 @@ describe('Vault native commit boundaries', () => {
 
 // Core Storage owns these durable metadata transitions; this fixture claims no physical removal.
 describe('Vault native binding withdrawal currentness', () => {
+  it('releases only the acknowledged direct receipt, without revoking the shared grant', async () => {
+    const f = await fixture();
+    await openAdmittedTestNanoHost(f.db);
+    await createVaultReference(f.db, { ...createInput(), ownerScope: 'workspace', workspaceId });
+    const grant = await createVaultGrant(f.db, {
+      grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9c',
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['runtime-file'],
+      lifetime: 'workspace',
+      now: () => clock,
+    });
+    const plan = await createVaultInjectionPlan(f.db, {
+      planId: 'plan_native_exposure_end',
+      grantId: grant.grantId,
+      injectionVisibility: 'runtime-file',
+      targetPath: '/sandbox/synthetic-exposure',
+      expirationBehavior: 'Deny expired use.',
+      revocationBehavior: 'Close the affected binding.',
+      redactionRule: 'Exclude material.',
+      backendCapabilityRequirement: 'runtime-file',
+      now: () => clock,
+    });
+    for (const suffix of ['c', 'd']) {
+      const receipt = await createVaultInjectionReceipt(f.db, {
+        receiptId: `receipt_native_exposure_${suffix}`,
+        planId: plan.planId,
+        grantId: grant.grantId,
+        agentSessionId: `as_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        backendSummary: 'Synthetic acknowledged file delivery.',
+        injectedAt: clock,
+        revocationStatus: 'active',
+      });
+      // Model an already accepted delivery; this test owns exposure-end proof verification.
+      f.fixtureSql(`UPDATE vault_injection_receipts SET attempt_id=?,
+        exposure_class='guest-direct-bytes' WHERE receipt_id=?`).run(
+        `attempt_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        receipt.receiptId
+      );
+    }
+    const [a, b] = listVaultInjectionReceipts(f.db);
+    if (!a || !b) throw new Error('The two direct exposure receipts were not admitted.');
+
+    const incarnationId = testEntityId('sbxi', 'vault-withdraw-x');
+    const sandboxId = nanoHostSandboxId(incarnationId);
+    const epoch = testEntityId('hepoch', 'vault-withdraw-epoch');
+    const bindingRef = `sandbox-binding:${incarnationId}`;
+    const pkgId = 'pkg_vault_withdraw_a';
+    const backendSessionId = nanoHostBackendSessionId(incarnationId, pkgId);
+    const mountAddress = sha256Hex('mount:a');
+    const priorHash = sha256Hex(a.receiptId);
+    const attachmentGeneration = 1;
+    const withdrawEndedAt = '2026-08-08T00:05:00.000Z';
+    const withdrawEndNs = BigInt(Date.parse(withdrawEndedAt)) * 1_000_000n;
+    const withdrawStartNs = BigInt(Date.parse(clock)) * 1_000_000n;
+    mutateAdmittedTestNanoHost(f.db, (sqlite) => {
+      sqlite
+        .prepare(`INSERT INTO worker_backend_sessions
+          (attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+           backend_kind, backend_session_id, runtime_target_id, deployment_id, origin_physical_epoch,
+           sandbox_binding_ref, staging_directory_ref, transient_provider_instance_id,
+           workspace_handoff_state, state,
+           backend_lineage_json, original_placement_json, created_at, updated_at, schema_version)
+          VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, 'target_local', 'dep_local', ?, ?, 'staging', 'prov',
+                  'complete', 'materialized', '{"imageRef":"openkit/worker:test"}', ?, ?, ?, 1)`)
+        .run(
+          a.attemptId,
+          workspaceId,
+          DEMO_THREAD_ID,
+          testEntityId('tu', 'vault-withdraw-a'),
+          a.agentSessionId,
+          pkgId,
+          backendSessionId,
+          epoch,
+          bindingRef,
+          JSON.stringify({
+            schemaVersion: 1,
+            dbGeneration: 1,
+            sandboxId,
+            incarnationId,
+            hostId: 'target_local',
+            deploymentId: 'dep_local',
+            targetId: 'target_local',
+            hostStoreId: 'a'.repeat(64),
+            originalEpoch: epoch,
+            attachment: {
+              kind: 'attached',
+              volumeId: 'vol_1',
+              volumeGeneration: attachmentGeneration,
+              storageRef: 'storage_1',
+              attachmentGeneration,
+            },
+          }),
+          clock,
+          clock
+        );
+    });
+    const body = Buffer.from([0]);
+    const withdrawInput = {
+      incarnationId,
+      attachmentGeneration,
+      entryKind: 'file',
+      relativePath: `${mountAddress}/${priorHash}/${sha256Hex(`${a.receiptId}:${mountAddress}:withdraw`)}`,
+      sandboxId,
+      slot: 'runtime-credential-replace',
+      body,
+      byteLength: 1,
+      executable: false,
+      sha256: `sha256:${sha256Hex(body)}`,
+    };
+    const requestId = createNanoHostEffectRequest(
+      { backendSessionId, packageSnapshotId: pkgId },
+      a.attemptId!,
+      'reference.import',
+      withdrawInput
+    ).requestId!;
+    const rootSpan = {
+      traceId: '1'.repeat(32),
+      spanId: '1'.repeat(16),
+      flags: 0,
+      name: 'nanohost.idle-cleanup',
+      kind: 'INTERNAL' as const,
+      startTimeUnixNano: withdrawStartNs,
+      endTimeUnixNano: null,
+      status: { code: 'UNSET' as const },
+      attributes: [],
+      droppedAttributesCount: 0,
+      events: [],
+      droppedEventsCount: 0,
+      links: [],
+      droppedLinksCount: 0,
+      instrumentationScope: { name: 'test', attributes: [], droppedAttributesCount: 0 },
+      resource: { attributes: [], droppedAttributesCount: 0 },
+    };
+    const stepSpan = {
+      ...rootSpan,
+      spanId: '2'.repeat(16),
+      parentSpanId: rootSpan.spanId,
+      name: 'reference.import',
+    };
+    const stepRef = {
+      execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${requestId}` },
+      stepId: `effect:${requestId}`,
+    };
+    f.db.sqlite.transaction(() => {
+      writeExecutionJournalIntent(f.db, {
+        execution: {
+          ref: stepRef.execution,
+          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+          workId: requestId,
+          fingerprint: commandInputHash({ requestId }),
+          exclusionRefs: [bindingRef, epoch],
+          span: rootSpan,
+        },
+        stepId: stepRef.stepId,
+        parentStepId: null,
+        parent: null,
+        inspectedStep: null,
+        control: {
+          definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+          kind: 'inspect-cleanup',
+          target: { backendKind: 'openshell', targetId: 'target_local', allocationRef: bindingRef },
+          workId: requestId,
+          operationId: requestId,
+          attemptId: a.attemptId!,
+          invocationId: randomUUID(),
+          actor: { kind: 'user', id: ensureLocalUser(f.db) },
+          inputRefs: [
+            pkgId,
+            a.agentSessionId!,
+            bindingRef,
+            bindingRef,
+            epoch,
+            commandInputHash(withdrawInput),
+          ],
+          outputRefs: [],
+          fingerprint: commandInputHash({ requestId }),
+          permittingDecisionRef: null,
+          authorityRefs: [pkgId, bindingRef, bindingRef, epoch],
+          retryDeclarationRef: null,
+          retryPermitted: false,
+          deadlineUnixNano: withdrawEndNs + 60_000_000_000n,
+          physicalFenceRefs: [epoch],
+        },
+        carriage: { operation: 'reference.import', requestId, sequence: null, bindingRef },
+        span: stepSpan,
+      });
+      settleExecutionJournalStep(f.db, {
+        ref: stepRef,
+        expectedExecutionRevision: readExecutionJournalRoot(f.db, stepRef.execution).revision,
+        state: 'completed',
+        outputRefs: [],
+        exclusionRefs: [],
+        nextPhase: 'closed',
+        terminalCause: 'completed',
+        span: { ...stepSpan, endTimeUnixNano: withdrawEndNs, status: { code: 'OK' } },
+      });
+    })();
+
+    const client = getControlStoreWorkerClient();
+    const endInput = {
+      receiptId: a.receiptId,
+      agentSessionId: a.agentSessionId!,
+      proof: {
+        kind: 'warm-mount-withdraw' as const,
+        creatorAttemptId: a.attemptId!,
+        requestId,
+        mountAddress,
+        priorHash,
+        attachmentGeneration,
+      },
+    };
+    await expect(
+      client.vault(f.db, 'receipt-exposure-end', {
+        ...endInput,
+        agentSessionId: b.agentSessionId!,
+      })
+    ).rejects.toThrow();
+    await expect(
+      client.vault(f.db, 'receipt-exposure-end', {
+        ...endInput,
+        receiptId: b.receiptId,
+        agentSessionId: b.agentSessionId!,
+      })
+    ).rejects.toThrow();
+    expect(listVaultInjectionReceipts(f.db)).toEqual([a, b]);
+    await client.vault(f.db, 'receipt-exposure-end', endInput);
+    await client.vault(f.db, 'receipt-exposure-end', endInput);
+    expect(getVaultGrant(f.db, grant.grantId)).toEqual(grant);
+    expect(listVaultInjectionReceipts(f.db)).toEqual([
+      { ...a, exposureEndedAt: withdrawEndedAt },
+      b,
+    ]);
+
+    await client.vault(f.db, 'grant-revoke', { grantId: grant.grantId });
+    expect(listVaultInjectionReceipts(f.db)).toEqual([
+      { ...a, exposureEndedAt: withdrawEndedAt, revocationStatus: 'revoked' },
+      { ...b, revocationStatus: 'stale-session' },
+    ]);
+  });
+
+  it('W-F7 ends direct exposures only on exact stored sink proofs across all §6.3 classes', async () => {
+    const f = await fixture();
+    await openAdmittedTestNanoHost(f.db);
+    const store = await createDemoStore({ dataRoot: f.db.dataRoot, coreDb: f.db });
+    const wsId = DEMO_WORKSPACE_ID;
+    const userId = ensureLocalUser(f.db);
+    recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId: wsId, ownerUserId: userId });
+    const wsDb = openWorkspaceDb(f.db.dataRoot, wsId);
+    const client = getControlStoreWorkerClient();
+    try {
+      await createVaultReference(f.db, {
+        ...createInput(),
+        ownerScope: 'workspace',
+        workspaceId: wsId,
+      });
+      const grant = await createVaultGrant(f.db, {
+        grantId: testEntityId('grant', 'wf7-shared'),
+        vaultReferenceId: referenceId,
+        ownerScope: 'workspace',
+        workspaceId: wsId,
+        allowedInjectionPaths: ['runtime-env', 'runtime-file', 'gateway-only'],
+        lifetime: 'workspace',
+        now: () => clock,
+      });
+      const envPlan = await createVaultInjectionPlan(f.db, {
+        planId: 'plan_wf7_env',
+        grantId: grant.grantId,
+        injectionVisibility: 'runtime-env',
+        targetEnvVarName: 'WF7_TOKEN',
+        expirationBehavior: 'Deny expired.',
+        revocationBehavior: 'Close.',
+        redactionRule: 'Exclude.',
+        backendCapabilityRequirement: 'runtime-env',
+        now: () => clock,
+      });
+      const mediatedPlan = await createVaultInjectionPlan(f.db, {
+        planId: 'plan_wf7_mediated',
+        grantId: grant.grantId,
+        injectionVisibility: 'gateway-only',
+        expirationBehavior: 'Deny expired.',
+        revocationBehavior: 'Fence.',
+        redactionRule: 'Exclude.',
+        backendCapabilityRequirement: 'gateway-only',
+        now: () => clock,
+      });
+
+      const incarnationX = testEntityId('sbxi', 'wf7-incarnation-x');
+      const sandboxIdX = nanoHostSandboxId(incarnationX);
+      const epoch = testEntityId('hepoch', 'wf7-epoch-1');
+      const bindingRefX = `sandbox-binding:${incarnationX}`;
+      const harnessId = 'hrn_wf7_harness';
+      const harnessBindingRef = `harness-binding:${harnessId}`;
+      const sessionA = testEntityId('as', 'wf7-session-a');
+      const sessionB = testEntityId('as', 'wf7-session-b');
+      const turnA = testEntityId('tu', 'wf7-turn-a');
+      const turnA2 = testEntityId('tu', 'wf7-turn-a2');
+      const turnB = testEntityId('tu', 'wf7-turn-b');
+      const attemptA = testEntityId('attempt', 'wf7-attempt-a');
+      const attemptA2 = testEntityId('attempt', 'wf7-attempt-a2');
+      const attemptB = testEntityId('attempt', 'wf7-attempt-b');
+      const workSlotA = `slot_${DEMO_THREAD_ID}`;
+      const workSlotB = `slot_${testEntityId('th', 'wf7-thread-b')}`;
+      const threadB = testEntityId('th', 'wf7-thread-b');
+
+      const basePkg = await recordTestAgentEnvironmentPackage(wsDb, {
+        coreDb: f.db,
+        suffix: 'wf7_base',
+        triggerActor: { kind: 'user', id: userId },
+        threadId: DEMO_THREAD_ID,
+        workspaceInputIds: [],
+      });
+      const buildAep = (opts: {
+        snapshotId: string;
+        threadId: string;
+        turnId: string;
+        agentSessionId: string;
+        workSlotRef: string;
+        targetPath: string;
+      }) => {
+        const ext = (basePkg.extensions.openkit ?? {}) as Record<string, unknown>;
+        const patched = {
+          ...basePkg,
+          snapshotId: opts.snapshotId,
+          scope: {
+            ...basePkg.scope,
+            threadId: opts.threadId,
+            turnId: opts.turnId,
+            agentSessionId: opts.agentSessionId,
+          },
+          credentials: {
+            ...basePkg.credentials,
+            declarations: [
+              {
+                id: 'cred_file',
+                vaultGrantId: grant.grantId,
+                visibility: 'runtime-file' as const,
+                targetPath: opts.targetPath,
+              },
+            ],
+          },
+          extensions: {
+            ...basePkg.extensions,
+            openkit: {
+              ...ext,
+              workerStorage: {
+                ...((ext.workerStorage as Record<string, unknown>) ?? {}),
+                workSlotRef: opts.workSlotRef,
+              },
+            },
+          },
+        };
+        recordAgentEnvironmentPackageSnapshot(wsDb, {
+          environmentPackage: patched,
+          createdAt: clock,
+        });
+        return patched;
+      };
+
+      const aepA = buildAep({
+        snapshotId: 'pkg_wf7_a',
+        threadId: DEMO_THREAD_ID,
+        turnId: turnA,
+        agentSessionId: sessionA,
+        workSlotRef: workSlotA,
+        targetPath: '/sandbox/wf7.key',
+      });
+      const aepA2 = buildAep({
+        snapshotId: 'pkg_wf7_a2',
+        threadId: DEMO_THREAD_ID,
+        turnId: turnA2,
+        agentSessionId: sessionA,
+        workSlotRef: workSlotA,
+        targetPath: '/sandbox/wf7.key',
+      });
+      const aepB = buildAep({
+        snapshotId: 'pkg_wf7_b',
+        threadId: threadB,
+        turnId: turnB,
+        agentSessionId: sessionB,
+        workSlotRef: workSlotB,
+        targetPath: '/sandbox/wf7.key',
+      });
+
+      const filePlanA = await createVaultInjectionPlan(f.db, {
+        planId: 'plan_wf7_file_a',
+        grantId: grant.grantId,
+        packageSnapshotId: aepA.snapshotId,
+        injectionVisibility: 'runtime-file',
+        targetPath: '/sandbox/wf7.key',
+        expirationBehavior: 'Deny expired.',
+        revocationBehavior: 'Close.',
+        redactionRule: 'Exclude.',
+        backendCapabilityRequirement: 'runtime-file',
+        now: () => clock,
+      });
+      const filePlanA2 = await createVaultInjectionPlan(f.db, {
+        planId: 'plan_wf7_file_a2',
+        grantId: grant.grantId,
+        packageSnapshotId: aepA2.snapshotId,
+        injectionVisibility: 'runtime-file',
+        targetPath: '/sandbox/wf7.key',
+        expirationBehavior: 'Deny expired.',
+        revocationBehavior: 'Close.',
+        redactionRule: 'Exclude.',
+        backendCapabilityRequirement: 'runtime-file',
+        now: () => clock,
+      });
+      const filePlanB = await createVaultInjectionPlan(f.db, {
+        planId: 'plan_wf7_file_b',
+        grantId: grant.grantId,
+        packageSnapshotId: aepB.snapshotId,
+        injectionVisibility: 'runtime-file',
+        targetPath: '/sandbox/wf7.key',
+        expirationBehavior: 'Deny expired.',
+        revocationBehavior: 'Close.',
+        redactionRule: 'Exclude.',
+        backendCapabilityRequirement: 'runtime-file',
+        now: () => clock,
+      });
+
+      const seedReceipt = async (
+        receiptId: string,
+        planId: string,
+        agentSessionId: string,
+        attemptId: string,
+        exposureClass: 'guest-direct-bytes' | 'mediated-handle'
+      ) => {
+        await createVaultInjectionReceipt(f.db, {
+          receiptId,
+          planId,
+          grantId: grant.grantId,
+          agentSessionId,
+          backendSummary: 'WF7 fixture receipt.',
+          injectedAt: clock,
+          revocationStatus: 'active',
+        });
+        f.fixtureSql(
+          'UPDATE vault_injection_receipts SET attempt_id=?, exposure_class=? WHERE receipt_id=?'
+        ).run(attemptId, exposureClass, receiptId);
+        return getVaultInjectionReceipt(f.db, receiptId)!;
+      };
+
+      const envReceiptA = await seedReceipt(
+        'rec_wf7_env_a',
+        envPlan.planId,
+        sessionA,
+        attemptA,
+        'guest-direct-bytes'
+      );
+      const fileReceiptA = await seedReceipt(
+        'rec_wf7_file_a',
+        filePlanA.planId,
+        sessionA,
+        attemptA,
+        'guest-direct-bytes'
+      );
+      const fileReceiptA2 = await seedReceipt(
+        'rec_wf7_file_a2',
+        filePlanA2.planId,
+        sessionA,
+        attemptA2,
+        'guest-direct-bytes'
+      );
+      const fileReceiptB = await seedReceipt(
+        'rec_wf7_file_b',
+        filePlanB.planId,
+        sessionB,
+        attemptB,
+        'guest-direct-bytes'
+      );
+      const fileReceiptBForeign = await seedReceipt(
+        'rec_wf7_file_b_foreign',
+        filePlanB.planId,
+        sessionB,
+        attemptB,
+        'guest-direct-bytes'
+      );
+      const mediatedReceiptA = await seedReceipt(
+        'rec_wf7_mediated_a',
+        mediatedPlan.planId,
+        sessionA,
+        attemptA,
+        'mediated-handle'
+      );
+      const mediatedReceipt = await seedReceipt(
+        'rec_wf7_mediated',
+        mediatedPlan.planId,
+        sessionB,
+        attemptB,
+        'mediated-handle'
+      );
+
+      const seedAttempt = (
+        queueId: string,
+        attId: string,
+        tId: string,
+        thId: string,
+        asId: string,
+        snapId: string
+      ) => {
+        const entry = createSchedulerAdmissionEntry(f.db, {
+          backendId: 'nanohost',
+          queueEntryId: queueId,
+          requestId: `req-${queueId}`,
+          requestedAgentId: 'agent-1',
+          workspaceId: wsId,
+          threadId: thId,
+          turnId: tId,
+          inputRef: schedulerFixtureInput(wsId, tId, queueId),
+          triggerActor: { kind: 'user', id: userId },
+          now: () => clock,
+        });
+        recordTestExecutionAttempt(f.db, {
+          entry,
+          attemptId: attId,
+          agentSessionId: asId,
+          inputRef: snapId,
+          bindingRef: bindingRefX,
+          operationId: `op_${attId}`,
+          now: () => clock,
+        });
+        // Clear synthetic exclusion so sibling fixture attempts can coexist in Core DB.
+        f.fixtureSql("UPDATE control_executions SET exclusion_refs_json='[]'").run();
+      };
+      seedAttempt('q_wf7_a', attemptA, turnA, DEMO_THREAD_ID, sessionA, aepA.snapshotId);
+      const closingA = markSchedulerExecutionAttemptClosing(f.db, {
+        attemptId: attemptA,
+        cause: 'completed',
+        now: () => clock,
+      });
+      closeSchedulerExecutionAttemptWithFence(f.db, {
+        correlation: schedulerExecutionCorrelation(closingA),
+        proof: {
+          terminalHandoff: true,
+          output: true,
+          evidence: true,
+          outsideWorkspaceCollection: true,
+          integrationDrain: true,
+          routesRevoked: true,
+        },
+        fenceRef: `sha256:${sha256Hex('wf7-fence-a')}`,
+        now: () => clock,
+      });
+      seedAttempt('q_wf7_a2', attemptA2, turnA2, DEMO_THREAD_ID, sessionA, aepA2.snapshotId);
+      seedAttempt('q_wf7_b', attemptB, turnB, threadB, sessionB, aepB.snapshotId);
+
+      // 1) Warm env close (positive + negative controls + refuses runtime-file + refuses mediated-handle)
+      const closeAt = '2026-08-08T00:04:00.000Z';
+      const closeOpId = sha256Hex('op_wf7_close_a');
+      const closeCmd = JSON.stringify({
+        agentSessionId: sessionA,
+        agentSessionRuntimeBindingId: 'asrb_wf7_a',
+      });
+      const closeOriginal = {
+        body: { privateState: 'absent', state: 'closed' },
+        disposition: 'succeeded',
+        harnessInstanceId: harnessId,
+        operationId: closeOpId,
+        schemaVersion: 2,
+        sequence: 1,
+      };
+      const closeResultJson = JSON.stringify({
+        ...closeOriginal,
+        consumerContext: { threadId: DEMO_THREAD_ID, workspaceId: wsId },
+      });
+      const closeRowFp = sha256Hex(closeResultJson);
+      const closeConsumptionFp = sha256Hex(JSON.stringify(closeOriginal));
+      mutateAdmittedTestNanoHost(f.db, (sqlite) => {
+        sqlite
+          .prepare(`INSERT INTO worker_backend_sessions
+            (attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+             backend_kind, backend_session_id, runtime_target_id, deployment_id, origin_physical_epoch,
+             sandbox_binding_ref, staging_directory_ref, transient_provider_instance_id,
+             workspace_handoff_state, state,
+             backend_lineage_json, created_at, updated_at, schema_version)
+            VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, 'target_local', 'dep_local', ?, ?, 'staging_a', 'prov_a',
+                    'complete', 'materialized', '{"imageRef":"openkit/worker:test"}', ?, ?, 1)`)
+          .run(
+            attemptA,
+            wsId,
+            DEMO_THREAD_ID,
+            turnA,
+            sessionA,
+            aepA.snapshotId,
+            nanoHostBackendSessionId(incarnationX, aepA.snapshotId),
+            epoch,
+            bindingRefX,
+            clock,
+            clock
+          );
+        sqlite
+          .prepare(`INSERT INTO worker_backend_sessions
+            (attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+             backend_kind, backend_session_id, runtime_target_id, deployment_id, origin_physical_epoch,
+             sandbox_binding_ref, staging_directory_ref, transient_provider_instance_id,
+             workspace_handoff_state, state,
+             backend_lineage_json, created_at, updated_at, schema_version)
+            VALUES (?, ?, ?, ?, ?, ?, 'openshell', ?, 'target_local', 'dep_local', ?, ?, 'staging_b', 'prov_b',
+                    'complete', 'materialized', '{"imageRef":"openkit/worker:test"}', ?, ?, 1)`)
+          .run(
+            attemptB,
+            wsId,
+            threadB,
+            turnB,
+            sessionB,
+            aepB.snapshotId,
+            nanoHostBackendSessionId(incarnationX, aepB.snapshotId),
+            epoch,
+            bindingRefX,
+            clock,
+            clock
+          );
+        sqlite
+          .prepare(`INSERT INTO nanohost_runtime_targets
+            (target_id, identity_id, deployment_id, connection_generation, predecessor_fenced,
+             ready, fresh_empty, physical_epoch, observed_at, slot_count)
+            VALUES ('target_local', 'id_local', 'dep_local', 1, 1, 1, 1, ?, ?, 1)`)
+          .run(epoch, clock);
+        sqlite
+          .prepare(`INSERT INTO sandbox_runtime_records
+            (sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+             sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+             environment_class, max_open_sessions, max_harnesses, max_active_turns,
+             lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at)
+            VALUES (?, 'target_local', ?, ?, 'sib_wf7', 'sck_wf7', 'sha256:img', 'standard',
+                    8, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?)`)
+          .run(incarnationX, epoch, bindingRefX, clock, clock);
+        sqlite
+          .prepare(`INSERT INTO harness_instance_records
+            (harness_instance_id, harness_binding_ref, sandbox_runtime_id, harness_compatibility_key,
+             runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+             max_open_sessions, max_active_turns, open_session_count, active_turn_count,
+             lifecycle_state, drain_state, next_sequence, operation_state, operation_id,
+             operation_sequence, operation, command_body_json, command_fingerprint,
+             result_json, result_fingerprint, created_at, updated_at, schema_version)
+            VALUES (?, ?, ?, 'hk', 'codex', 'codex', '1', 1, '[]', 8, 1, 0, 0,
+                    'ready', 'accepting', 2, 'settled', ?, 1, 'session.close', ?, ?, ?, ?, ?, ?, 1)`)
+          .run(
+            harnessId,
+            harnessBindingRef,
+            incarnationX,
+            closeOpId,
+            closeCmd,
+            sha256Hex(closeCmd),
+            closeResultJson,
+            closeRowFp,
+            clock,
+            closeAt
+          );
+      });
+      // Missing consumption must fail before recordCoreHarnessConsumption runs.
+      const warmEnvProof = {
+        kind: 'warm-env-close' as const,
+        harnessInstanceId: harnessId,
+        operationId: closeOpId,
+        sequence: 1,
+        completedAt: closeAt,
+      };
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: envReceiptA.receiptId,
+          agentSessionId: sessionA,
+          proof: warmEnvProof,
+        })
+      ).rejects.toThrow();
+      f.db.sqlite.transaction(() => {
+        recordCoreHarnessConsumption(
+          f.db,
+          {
+            harnessBindingRef,
+            operationId: closeOpId,
+            sequence: 1,
+            resultFingerprint: closeConsumptionFp,
+          },
+          JSON.stringify({
+            agentSessionId: sessionA,
+            agentSessionRuntimeBindingId: 'asrb_wf7_a',
+            threadId: DEMO_THREAD_ID,
+            workspaceId: wsId,
+          }),
+          closeAt
+        );
+      })();
+      // Warm env close MUST NOT end a runtime-file receipt or a mediated-handle receipt.
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: fileReceiptA.receiptId,
+          agentSessionId: sessionA,
+          proof: warmEnvProof,
+        })
+      ).rejects.toThrow();
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: mediatedReceipt.receiptId,
+          agentSessionId: sessionB,
+          proof: warmEnvProof,
+        })
+      ).rejects.toThrow();
+      await client.vault(f.db, 'receipt-exposure-end', {
+        receiptId: envReceiptA.receiptId,
+        agentSessionId: sessionA,
+        proof: warmEnvProof,
+      });
+      expect(getVaultInjectionReceipt(f.db, envReceiptA.receiptId)?.exposureEndedAt).toBe(closeAt);
+      // Mediated receipt on closed attemptA ended at attemptA's closing fence; open attemptB stays null.
+      expect(getVaultInjectionReceipt(f.db, mediatedReceiptA.receiptId)?.exposureEndedAt).toBe(
+        clock
+      );
+      expect(getVaultInjectionReceipt(f.db, mediatedReceipt.receiptId)?.exposureEndedAt).toBeNull();
+
+      // 2) Warm mount overwrite by successor B (and negative controls)
+      const mountAddress = sha256Hex('wf7:mount:a');
+      const overwriteAt = '2026-08-08T00:06:00.000Z';
+      const overwriteEndNs = BigInt(Date.parse(overwriteAt)) * 1_000_000n;
+      const startNs = BigInt(Date.parse(clock)) * 1_000_000n;
+      const importReqB = createNanoHostEffectRequest(
+        {
+          backendSessionId: nanoHostBackendSessionId(incarnationX, aepB.snapshotId),
+          packageSnapshotId: aepB.snapshotId,
+        },
+        attemptB,
+        'reference.import',
+        {
+          incarnationId: incarnationX,
+          attachmentGeneration: 1,
+          entryKind: 'file',
+          relativePath: `${mountAddress}/${sha256Hex(fileReceiptA.receiptId)}/${sha256Hex(fileReceiptB.receiptId)}`,
+          sandboxId: sandboxIdX,
+          slot: 'runtime-credential-replace',
+          executable: false,
+        }
+      ).requestId!;
+      const wsSpanRoot = {
+        traceId: '3'.repeat(32),
+        spanId: '3'.repeat(16),
+        flags: 0,
+        name: 'worker.turn',
+        kind: 'INTERNAL' as const,
+        startTimeUnixNano: startNs,
+        endTimeUnixNano: null,
+        status: { code: 'UNSET' as const },
+        attributes: [],
+        droppedAttributesCount: 0,
+        events: [],
+        droppedEventsCount: 0,
+        links: [],
+        droppedLinksCount: 0,
+        instrumentationScope: { name: 'test', attributes: [], droppedAttributesCount: 0 },
+        resource: { attributes: [], droppedAttributesCount: 0 },
+      };
+      const wsStepSpan = {
+        ...wsSpanRoot,
+        spanId: '4'.repeat(16),
+        parentSpanId: wsSpanRoot.spanId,
+        name: 'reference.import',
+      };
+      const importStepRef = {
+        execution: {
+          owner: { kind: 'workspace' as const, workspaceId: wsId },
+          executionId: `turn:${turnB}`,
+        },
+        stepId: `import:${importReqB}`,
+      };
+      wsDb.sqlite.transaction(() => {
+        writeExecutionJournalIntent(wsDb, {
+          execution: {
+            ref: importStepRef.execution,
+            definitionVersion: WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+            workId: turnB,
+            fingerprint: commandInputHash({ turnB }),
+            exclusionRefs: [],
+            span: wsSpanRoot,
+          },
+          stepId: importStepRef.stepId,
+          parentStepId: null,
+          parent: null,
+          inspectedStep: null,
+          control: {
+            definitionVersion: WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
+            kind: 'materialize',
+            target: {
+              backendKind: 'openshell',
+              targetId: 'target_local',
+              allocationRef: bindingRefX,
+            },
+            workId: turnB,
+            operationId: importReqB,
+            attemptId: attemptB,
+            invocationId: randomUUID(),
+            actor: { kind: 'user', id: userId },
+            inputRefs: [],
+            outputRefs: [],
+            fingerprint: commandInputHash({ importReqB }),
+            permittingDecisionRef: null,
+            authorityRefs: [],
+            retryDeclarationRef: null,
+            retryPermitted: false,
+            deadlineUnixNano: overwriteEndNs + 60_000_000_000n,
+            physicalFenceRefs: [],
+          },
+          carriage: {
+            operation: 'reference.import',
+            requestId: importReqB,
+            sequence: null,
+            bindingRef: bindingRefX,
+          },
+          span: wsStepSpan,
+        });
+        settleExecutionJournalStep(wsDb, {
+          ref: importStepRef,
+          expectedExecutionRevision: readExecutionJournalRoot(wsDb, importStepRef.execution)
+            .revision,
+          state: 'completed',
+          outputRefs: [],
+          exclusionRefs: [],
+          nextPhase: 'open',
+          terminalCause: null,
+          span: { ...wsStepSpan, endTimeUnixNano: overwriteEndNs, status: { code: 'OK' } },
+        });
+      })();
+
+      // Foreign successor receipt refuses; exact successor overwrite succeeds.
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: fileReceiptA.receiptId,
+          agentSessionId: sessionA,
+          proof: {
+            kind: 'warm-mount-overwrite',
+            workspaceId: wsId,
+            successorReceiptId: fileReceiptBForeign.receiptId,
+            successorAttemptId: attemptB,
+            mountAddress,
+            priorHash: sha256Hex(fileReceiptA.receiptId),
+            attachmentGeneration: 1,
+          },
+        })
+      ).rejects.toThrow();
+      await client.vault(f.db, 'receipt-exposure-end', {
+        receiptId: fileReceiptA.receiptId,
+        agentSessionId: sessionA,
+        proof: {
+          kind: 'warm-mount-overwrite',
+          workspaceId: wsId,
+          successorReceiptId: fileReceiptB.receiptId,
+          successorAttemptId: attemptB,
+          mountAddress,
+          priorHash: sha256Hex(fileReceiptA.receiptId),
+          attachmentGeneration: 1,
+        },
+      });
+      expect(getVaultInjectionReceipt(f.db, fileReceiptA.receiptId)?.exposureEndedAt).toBe(
+        overwriteAt
+      );
+
+      // 3) Cold physically retired X (member A + slot rollover refusal + pre-launch B exception!)
+      const stopAt = '2026-08-08T00:08:00.000Z';
+      const stopEndNs = BigInt(Date.parse(stopAt)) * 1_000_000n;
+      const stopReqId = sha256Hex('wf7-idle-delete-x');
+      const participantAId = testEntityId('sp', 'wf7-part-a');
+      const retirementRef = {
+        execution: {
+          owner: { kind: 'workspace' as const, workspaceId: wsId },
+          executionId: `turn:${turnA}`,
+        },
+        stepId: 'release:x',
+      };
+      const memberA = {
+        participant_id: participantAId,
+        original_launch_ref: attemptA,
+        original_placement_ref: `worker_backend_sessions:${attemptA}`,
+        attempt_id: attemptA,
+        role: 'creator',
+        thread_id: DEMO_THREAD_ID,
+        turn_id: turnA,
+        agent_session_id: sessionA,
+        work_slot_ref: workSlotA,
+        agent_session_runtime_binding_id: 'asrb_wf7_a',
+        disposition: 'disposed',
+      };
+      const coverOriginal = {
+        retirementRef,
+        expectedRevision: 1,
+        closedIngressDigest: `sha256:${sha256Hex('closed-ingress')}`,
+        disposition: 'idle',
+        releaseRevision: 2,
+        memberDigests: { [participantAId]: commandInputHash(memberA) },
+        proof: {
+          attemptId: attemptA,
+          createRequestId: sha256Hex('wf7-create-a'),
+          placementDigest: `sha256:${sha256Hex('wf7-placement-a')}`,
+          fenceRef: `sha256:${sha256Hex('wf7-fence-a')}`,
+          claim: {
+            participantId: participantAId,
+            originalLaunchRef: attemptA,
+            sandboxIncarnation: incarnationX,
+            dbGeneration: 1,
+          },
+          membership: { membershipRevision: 1, originalMemberSet: [participantAId] },
+          stop: {
+            requestId: stopReqId,
+            state: 'deleted',
+            proofKind: 'exact',
+            incarnationId: incarnationX,
+            sandboxId: sandboxIdX,
+            originPhysicalEpoch: epoch,
+            observingPhysicalEpoch: epoch,
+            writerObservation: {
+              state: 'detached',
+              storageRef: 'storage_wf7',
+              scopeDigest: `sha256:${sha256Hex('scope')}`,
+              attachmentGeneration: 1,
+            },
+          },
+          observer: {
+            targetId: 'target_local',
+            identityId: 'id_local',
+            deploymentId: 'dep_local',
+            connectionGeneration: 1,
+          },
+        },
+      };
+      const physicalKeyX = commandInputHash({
+        workspaceId: wsId,
+        incarnationId: incarnationX,
+        epoch,
+        target: 'target_local',
+        storageRef: 'storage_wf7',
+        generation: 1,
+      });
+      const canonicalRetKey = JSON.stringify({
+        execution: {
+          executionId: retirementRef.execution.executionId,
+          owner: { kind: 'workspace', workspaceId: wsId },
+        },
+        stepId: retirementRef.stepId,
+      });
+      mutateAdmittedTestNanoHost(f.db, (sqlite) => {
+        const ins = sqlite.prepare(
+          'INSERT INTO worker_retirement_coverage (retirement_ref, member_key, physical_key, record_json, schema_version) VALUES (?, ?, ?, ?, 1)'
+        );
+        ins.run(canonicalRetKey, 'original', physicalKeyX, JSON.stringify(coverOriginal));
+        ins.run(
+          canonicalRetKey,
+          `participant:${participantAId}`,
+          physicalKeyX,
+          JSON.stringify(memberA)
+        );
+      });
+      // Seed the completed Core idle sandbox.delete step for stopReqId.
+      const stopRef = {
+        execution: { owner: { kind: 'server' as const }, executionId: `idle-cleanup:${stopReqId}` },
+        stepId: `effect:${stopReqId}`,
+      };
+      const stopRootSpan = {
+        ...wsSpanRoot,
+        traceId: '5'.repeat(32),
+        spanId: '5'.repeat(16),
+        name: 'nanohost.idle-cleanup',
+      };
+      const stopStepSpan = {
+        ...stopRootSpan,
+        spanId: '6'.repeat(16),
+        parentSpanId: stopRootSpan.spanId,
+        name: 'sandbox.delete',
+      };
+      f.db.sqlite.transaction(() => {
+        writeExecutionJournalIntent(f.db, {
+          execution: {
+            ref: stopRef.execution,
+            definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+            workId: stopReqId,
+            fingerprint: commandInputHash({ stopReqId }),
+            exclusionRefs: [],
+            span: stopRootSpan,
+          },
+          stepId: stopRef.stepId,
+          parentStepId: null,
+          parent: null,
+          inspectedStep: null,
+          control: {
+            definitionVersion: CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
+            kind: 'release',
+            target: {
+              backendKind: 'openshell',
+              targetId: 'target_local',
+              allocationRef: bindingRefX,
+            },
+            workId: stopReqId,
+            operationId: stopReqId,
+            attemptId: attemptA,
+            invocationId: randomUUID(),
+            actor: { kind: 'user', id: userId },
+            inputRefs: [],
+            outputRefs: [],
+            fingerprint: commandInputHash({ stopReqId }),
+            permittingDecisionRef: null,
+            authorityRefs: [],
+            retryDeclarationRef: null,
+            retryPermitted: false,
+            deadlineUnixNano: stopEndNs + 60_000_000_000n,
+            physicalFenceRefs: [epoch],
+          },
+          carriage: {
+            operation: 'sandbox.delete',
+            requestId: stopReqId,
+            sequence: null,
+            bindingRef: bindingRefX,
+          },
+          span: stopStepSpan,
+        });
+        settleExecutionJournalStep(f.db, {
+          ref: stopRef,
+          expectedExecutionRevision: readExecutionJournalRoot(f.db, stopRef.execution).revision,
+          state: 'completed',
+          outputRefs: [],
+          exclusionRefs: [],
+          nextPhase: 'closed',
+          terminalCause: 'completed',
+          span: { ...stopStepSpan, endTimeUnixNano: stopEndNs, status: { code: 'OK' } },
+        });
+      })();
+
+      // Cold member A (fresh file receipt for A on cold-retired X) succeeds:
+      const coldReceiptA = await seedReceipt(
+        'rec_wf7_cold_a',
+        filePlanA.planId,
+        sessionA,
+        attemptA,
+        'guest-direct-bytes'
+      );
+      await client.vault(f.db, 'receipt-exposure-end', {
+        receiptId: coldReceiptA.receiptId,
+        agentSessionId: sessionA,
+        proof: { kind: 'cold-member-retirement', workspaceId: wsId, retirementRef },
+      });
+      expect(getVaultInjectionReceipt(f.db, coldReceiptA.receiptId)?.exposureEndedAt).toBe(stopAt);
+
+      // Slot rollover negative: later attempt A2 sharing sessionA + workSlotA MUST NOT be ended by X's release record!
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: fileReceiptA2.receiptId,
+          agentSessionId: sessionA,
+          proof: { kind: 'cold-member-retirement', workspaceId: wsId, retirementRef },
+        })
+      ).rejects.toThrow();
+      expect(getVaultInjectionReceipt(f.db, fileReceiptA2.receiptId)?.exposureEndedAt).toBeNull();
+
+      // W-F7 RED TAKE-OUT: Pre-launch B (mounted import acknowledged, B never launched) MUST NOT end on A's member disposition!
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: fileReceiptB.receiptId,
+          agentSessionId: sessionB,
+          proof: { kind: 'cold-member-retirement', workspaceId: wsId, retirementRef },
+        })
+      ).rejects.toThrow();
+      expect(getVaultInjectionReceipt(f.db, fileReceiptB.receiptId)?.exposureEndedAt).toBeNull();
+
+      // Foreign receipt for B (no matching completed Workspace import) MUST FAIL prelaunch-import-retirement!
+      await expect(
+        client.vault(f.db, 'receipt-exposure-end', {
+          receiptId: fileReceiptBForeign.receiptId,
+          agentSessionId: sessionB,
+          proof: {
+            kind: 'prelaunch-import-retirement',
+            workspaceId: wsId,
+            retirementRef,
+            mountAddress,
+            priorHash: sha256Hex(fileReceiptA.receiptId),
+          },
+        })
+      ).rejects.toThrow();
+
+      // Exact pre-launch B (B's acknowledged import bound to X/G + X/G physical stop + B's own Vault receipt) SUCCEEDS!
+      await client.vault(f.db, 'receipt-exposure-end', {
+        receiptId: fileReceiptB.receiptId,
+        agentSessionId: sessionB,
+        proof: {
+          kind: 'prelaunch-import-retirement',
+          workspaceId: wsId,
+          retirementRef,
+          mountAddress,
+          priorHash: sha256Hex(fileReceiptA.receiptId),
+        },
+      });
+      expect(getVaultInjectionReceipt(f.db, fileReceiptB.receiptId)?.exposureEndedAt).toBe(stopAt);
+      expect(
+        getVaultInjectionReceipt(f.db, fileReceiptBForeign.receiptId)?.exposureEndedAt
+      ).toBeNull();
+
+      // Mediated handle ends only on its own grant/attempt fence.
+      await client.vault(f.db, 'grant-revoke', { grantId: grant.grantId });
+      expect(getVaultInjectionReceipt(f.db, mediatedReceipt.receiptId)?.exposureEndedAt).toEqual(
+        expect.any(String)
+      );
+      expect(getVaultInjectionReceipt(f.db, fileReceiptA2.receiptId)?.exposureEndedAt).toBeNull();
+    } finally {
+      wsDb.sqlite.close();
+      await store.dispose?.();
+    }
+  });
+
   it.each(['unchanged', 'requester-disabled', 'competing-receipt'] as const)(
     'decides the original requester and unique active receipt after FIFO predecessors (%s)',
     async (change) => {
@@ -951,6 +2081,9 @@ it('joins Provider receipt generations at the actual sequential native decision'
       planId: originalPlan.planId,
       grantId: grant.grantId,
       agentSessionId,
+      attemptId: null,
+      exposureClass: null,
+      exposureEndedAt: null,
       revocationStatus: 'active',
     });
     expect(getVaultInjectionReceipt(f.db, receipt.receiptId)).toEqual(firstCurrent.value);

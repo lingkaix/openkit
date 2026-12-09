@@ -1,5 +1,6 @@
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   isSandboxReleaseRefusalFenced,
   sandboxReleaseRefusalExecutionId,
@@ -9,14 +10,24 @@ import { readNanoHostWorkspaceCaptureAnchors } from '../runtime/nanohost-capture
 import type { NanoHostIdleSandboxAuthority } from '../runtime/nanohost-harness.js';
 import * as records from '../runtime/nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
+import {
+  getWorkerStorageBinding,
+  resolveWorkerStorageWorkSlotRef,
+  workerStorageDefaultWorkSlotRef,
+} from '../runtime/worker-storage-bindings.js';
+
+import {
+  listWorkspaceReconciliationRecords,
+  verifyWorkspaceCaptureAtGateInDb,
+} from '../runtime/workspace-reconciliation-read.js';
+
 import { presentControlFacts } from './control-store-input.js';
 import {
   ControlProductPreconditionError,
   openControlStoreProductReadHandle,
 } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
-import type { CoreDb } from './db.js';
+import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import {
   type ControlHarnessLifecycleInput,
@@ -97,14 +108,15 @@ export function applyControlHarnessLifecycle(
       case 'runtime.create':
         if (
           admitted &&
-          isSandboxReleaseRefusalFenced(
-            admitted.coreDb,
-            sandboxReleaseRefusalExecutionId(
-              input.runtimeTargetId,
-              input.originPhysicalEpoch,
-              input.sandboxBindingRef
-            )
-          )
+          (records.isRc2SandboxIngressSealed(owner, input.sandboxRuntimeId) ||
+            isSandboxReleaseRefusalFenced(
+              admitted.coreDb,
+              sandboxReleaseRefusalExecutionId(
+                input.runtimeTargetId,
+                input.originPhysicalEpoch,
+                input.sandboxBindingRef
+              )
+            ))
         )
           throw new Error('NanoHost retained Sandbox is not admitting a new Harness.');
         records.createNanoHostHarnessRuntime(owner, presentControlFacts(input));
@@ -131,7 +143,7 @@ export function applyControlHarnessLifecycle(
       case 'session-binding.open':
         if (
           admitted &&
-          records.isHarnessReleaseRefusalFenced(admitted.coreDb, owner, input.harnessInstanceId)
+          records.isNanoHostHarnessIngressClosed(admitted.coreDb, owner, input.harnessInstanceId)
         )
           throw new Error('NanoHost Harness is not accepting new work.');
         records.openNanoHostAgentSessionBinding(owner, presentControlFacts(input));
@@ -183,9 +195,16 @@ export function applyControlHarnessLifecycle(
   }
 }
 
+/** Quiesces the sole original participant. This changes no Volume or attempt disposition. */
 function refuseHarnessLifecycle(error: unknown): never {
   // Preserve domain messages and the existing capacity facts, never SQL text or bound values.
-  if (error instanceof Error && !('code' in error)) {
+  if (
+    error instanceof Error &&
+    !(error instanceof ControlProductPreconditionError) &&
+    (!('code' in error) ||
+      error.name === 'TurnStartValidationError' ||
+      error.name === 'ExecutionAttemptRefusal')
+  ) {
     const capacity =
       'reasonCode' in error &&
       error.reasonCode === 'busy' &&
@@ -260,13 +279,14 @@ function claimIdleSandboxDrain(
   }
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
-    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch
+    sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch, drain_state AS drainState
     FROM sandbox_runtime_records WHERE runtime_target_id=?`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
     binding: string;
     compatibility: string;
     epoch: string;
+    drainState: string;
   }>;
   const sandbox = targets[0];
   const target = owner.sqlite
@@ -376,30 +396,20 @@ function claimIdleSandboxDrain(
     )
       refuse();
   }
-  const harnesses = owner.sqlite
-    .prepare(`SELECT active_turn_count AS active,operation_state AS operationState,
-    lifecycle_state AS lifecycle,drain_state AS drain,
-    (lifecycle_state='failed' AND drain_state='draining' AND operation='session.close' AND operation_state='settled'
-    AND json_extract(result_json,'$.disposition')='refused' AND json_extract(result_json,'$.body.reasonCode')='cleanup_required'
-    AND EXISTS(SELECT 1 FROM agent_session_runtime_bindings b WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-    AND b.agent_session_id=json_extract(command_body_json,'$.agentSessionId')
-    AND b.agent_session_runtime_binding_id=json_extract(command_body_json,'$.agentSessionRuntimeBindingId'))) AS cleanup
-    FROM harness_instance_records WHERE sandbox_runtime_id=?`)
-    .all(input.sandboxRuntimeId) as Array<{
-    active: number;
-    operationState: string;
-    lifecycle: string;
-    drain: string;
-    cleanup: number | null;
-  }>;
+  const harnesses = records.readIdleSandboxHarnesses(owner, input.sandboxRuntimeId);
+  const warmClose = harnesses.find((harness) => harness.warmCloseCleanup)?.harnessInstanceId;
+  const alreadyDraining = sandbox.drainState === 'draining';
   if (
     (!input.physicalAbsent && harnesses.length === 0) ||
     harnesses.some(
       (h) =>
-        h.active !== 0 ||
+        h.activeTurnCount !== 0 ||
         (!input.physicalAbsent &&
-          (!['idle', 'settled'].includes(h.operationState) ||
-            ((h.lifecycle !== 'open' || h.drain !== 'accepting') && h.cleanup !== 1)))
+          ((h.harnessInstanceId !== warmClose && !['idle', 'settled'].includes(h.operationState)) ||
+            ((h.lifecycleState !== 'open' ||
+              (h.drainState !== 'accepting' &&
+                !(alreadyDraining && h.drainState === 'draining'))) &&
+              !h.closeCleanupRequired)))
     )
   )
     refuse();
@@ -410,12 +420,24 @@ function claimIdleSandboxDrain(
       .get(input.replacementStorage.storageRef, input.replacementStorage.revision)
   )
     refuse();
+  records.assertCurrentSchedulerRetirementSelection(coreDb, {
+    attemptId: input.incoming.attemptId,
+    stage: 'seal',
+    expectedBackendId: input.incoming.backendId,
+    expectedPackageSnapshotId: input.incoming.packageSnapshotId,
+    expectedScope: input.incoming,
+    selectedStorageRevision: (storageRef) =>
+      getWorkerStorageBinding(owner, { storageRef })?.revision,
+    actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
+  });
   if (
     !records.claimIdleSandboxDrainRecords(
       owner,
       input.sandboxRuntimeId,
       input.timestamp,
-      input.physicalAbsent
+      input.physicalAbsent,
+      warmClose,
+      alreadyDraining
     )
   )
     refuse();
@@ -441,8 +463,108 @@ function claimIdleCaptureDrain(
       .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id=? AND phase='closed'
       AND agent_session_id=? AND workspace_id=? AND thread_id=?`)
       .get(input.attemptId, input.agentSessionId, binding.workspaceId, binding.threadId);
-  if (!closed || !records.claimIdleCaptureDrainRecord(owner, input))
+  if (!closed) throw new Error('Idle capture drain ownership changed.');
+  if (!input.memberHandoff) {
+    if (!records.claimIdleCaptureDrainRecord(owner, input))
+      throw new Error('Idle capture drain ownership changed.');
+    return;
+  }
+  const workspace = readWorkspaceLifecycle(coreDb.sqlite, binding.workspaceId);
+  const participant = owner.sqlite
+    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+    FROM sandbox_participants p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+    WHERE s.sandbox_binding_ref=? AND s.origin_physical_epoch=? AND s.drain_state='accepting'
+    AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
+    AND p.workspace_id=? AND p.db_generation=? AND p.thread_id=? AND p.agent_session_id=?
+    AND p.harness_instance_id=? AND p.agent_session_runtime_binding_id=? AND p.state='claimed' AND p.schema_version=1
+    AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
+      AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`)
+    .get(
+      input.sandboxBindingRef,
+      input.originPhysicalEpoch,
+      binding.workspaceId,
+      workspace?.generation ?? null,
+      binding.threadId,
+      input.agentSessionId,
+      input.harnessInstanceId,
+      input.agentSessionRuntimeBindingId
+    ) as { id: string; incarnationId: string } | undefined;
+  const anchor = records.getWorkerBackendSession(owner, input.attemptId);
+  const residentStorage = records.getWorkerStorageBindingForSandbox(owner, {
+    sandboxBindingRef: input.sandboxBindingRef,
+  });
+  if (
+    !participant ||
+    workspace?.state !== 'active' ||
+    !isEntityId('sp', participant.id) ||
+    !anchor ||
+    !residentStorage ||
+    residentStorage.state !== 'attached'
+  )
+    throw new Error('Warm handoff does not match the exact idle participant.');
+  let workspaceReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
+  let residentCapabilityIds: readonly string[];
+  try {
+    workspaceReader = openControlStoreProductReadHandle(
+      workspaceDbPath(coreDb.dataRoot, binding.workspaceId),
+      { kind: 'workspace', workspaceId: binding.workspaceId }
+    );
+    const workspaceDb = bindWorkspaceSqlite(
+      workspaceReader.sqlite,
+      coreDb.dataRoot,
+      binding.workspaceId
+    );
+    verifyWorkspaceCaptureAtGateInDb(workspaceDb, anchor, 'successor', input.successorAttemptId);
+    residentCapabilityIds = requireAgentEnvironmentPackageSnapshot(
+      workspaceDb,
+      binding.workspaceId,
+      anchor.packageSnapshotId
+    ).snapshot.backend.requiredCapabilities;
+  } finally {
+    workspaceReader?.sqlite.close();
+  }
+  records.assertCurrentSchedulerRetirementSelection(coreDb, {
+    attemptId: input.successorAttemptId!,
+    stage: 'seal',
+    expectedWorkspaceId: binding.workspaceId,
+    warmHandoff: true,
+    residentStorage: {
+      workspaceId: residentStorage.workspaceId,
+      storageRef: residentStorage.storageRef,
+    },
+    actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
+    residentCapabilityIds,
+  });
+  if (!records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
+  records.transitionNanoHostParticipantClaims(
+    owner,
+    participant.incarnationId,
+    [participant.id],
+    'seal'
+  );
+}
+
+/** Derives the work slot that a sealed successor actually gets from the seal owner's storage bindings. */
+function nativeWorkSlotRef(
+  owner: Parameters<typeof getWorkerStorageBinding>[0],
+  slot: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly responsibleUserId: string;
+    readonly storageRef?: string;
+    readonly reuseWorkSlotRef?: string;
+  }
+): string {
+  const storage =
+    slot.storageRef && getWorkerStorageBinding(owner, { storageRef: slot.storageRef });
+  return storage
+    ? resolveWorkerStorageWorkSlotRef(storage, {
+        threadId: slot.threadId,
+        responsibleUserId: slot.responsibleUserId,
+        ...(slot.reuseWorkSlotRef ? { reuseWorkSlotRef: slot.reuseWorkSlotRef } : {}),
+      })
+    : workerStorageDefaultWorkSlotRef(slot.workspaceId, slot.threadId);
 }
 
 /** Retains the two original environment-lineage stages, exact current value and original binding identities inside the native deciding section. */

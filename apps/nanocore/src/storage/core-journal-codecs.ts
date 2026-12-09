@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { type WorkerLineage, WorkerLineageSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { CoreIdleDeleteReceiptSchema } from '../runtime/execution-step-journal.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   KernelExecutionGrantSchema,
@@ -42,6 +43,111 @@ const imageTarget = z
     physicalEpoch: text,
   })
   .strict();
+
+/** Private transport-worker frame. The receiver decides whether first settlement is still allowed. */
+export const ControlCoreIdleDeleteResultSchema = z.strictObject({
+  kind: z.literal('idle-delete-result'),
+  openingRequestId: z.number().int().nonnegative().safe(),
+  workspaceId: WorkspaceIdSchema,
+  receiptStoreId: z.string().regex(/^[a-f0-9]{64}$/),
+  receipt: CoreIdleDeleteReceiptSchema,
+  resultOnly: z.boolean(),
+});
+export type ControlCoreIdleDeleteResult = z.output<typeof ControlCoreIdleDeleteResultSchema>;
+
+/** Finds the original Workspace gate without a Main database reader. */
+export const ControlCoreIdleDeleteScopeSchema = z.strictObject({
+  kind: z.literal('idle-delete-scope'),
+  openingRequestId: z.number().int().nonnegative().safe(),
+  requestId: z.string().regex(/^[0-9a-f]{64}$/),
+});
+/** Original storage and Host selection recorded before the read-only system request. */
+export const RetirementInspectionIntentSchema = z.object({
+  requestId: z.string().regex(/^[0-9a-f]{64}$/),
+  incarnationId: text,
+  target: imageTarget.extend({ receiptStoreId: text }),
+  storageRef: text,
+  workspaceId: text,
+  attachmentGeneration: z.number().int().positive().safe(),
+  revision: z.number().int().positive().safe(),
+  scopeDigest: text,
+  layoutDigest: text,
+  targets: z.array(z.object({ target: text, volumeRef: text })),
+  detachedStopDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+});
+export type RetirementInspectionIntent = z.output<typeof RetirementInspectionIntentSchema>;
+
+/** Normalized byte verdict carried only by the authenticated NanoHost result channel. */
+export const RetirementInspectionReceiptSchema = z.object({
+  observer: RetirementInspectionIntentSchema.shape.target,
+  requestId: RetirementInspectionIntentSchema.shape.requestId,
+  result: z.union([
+    z.strictObject({ failureCode: z.literal('effect_failed') }),
+    z.object({
+      storageRef: text,
+      state: z.enum([
+        'missing',
+        'initializing',
+        'available',
+        'attached',
+        'incomplete',
+        'unknown',
+        'conflicted',
+      ]),
+      layoutDigest: text.nullable(),
+      scopeDigest: text.nullable(),
+      attachment: z
+        .object({ generation: z.number().int().positive().safe(), sandboxId: text })
+        .nullable(),
+      capacity: z
+        .object({
+          availableBytes: z.number().int().nonnegative().safe(),
+          totalBytes: z.number().int().nonnegative().safe(),
+        })
+        .refine(({ availableBytes, totalBytes }) => availableBytes <= totalBytes),
+      targets: z.array(z.object({ target: text, volumeRef: text, initialized: z.boolean() })),
+    }),
+  ]),
+});
+
+/** First-use byte evidence can enter the journal only through the private result channel. */
+export const ControlCoreRetirementInspectionResultSchema = z.strictObject({
+  kind: z.literal('retirement-inspection-result'),
+  openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
+  workspaceId: text,
+  receipt: RetirementInspectionReceiptSchema,
+});
+export type ControlCoreRetirementInspectionResult = z.output<
+  typeof ControlCoreRetirementInspectionResultSchema
+>;
+const ControlCoreRetirementInspectionScopeSchema = ControlCoreIdleDeleteScopeSchema.extend({
+  kind: z.literal('retirement-inspection-scope'),
+});
+
+/** A private writer request bound to the original Workspace lease and Core opening. */
+const ControlCoreRetirementInspectionIntentSchema = z.strictObject({
+  kind: z.literal('retirement-inspection-intent'),
+  openingRequestId: ControlCoreIdleDeleteScopeSchema.shape.openingRequestId,
+  workspaceId: WorkspaceIdSchema,
+  incarnationId: text,
+  targetId: text,
+  originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+  releaseAttemptId: ExecutionAttemptIdSchema.optional(),
+  timestamp: z.iso.datetime(),
+});
+export type ControlCoreRetirementInspectionIntent = z.output<
+  typeof ControlCoreRetirementInspectionIntentSchema
+>;
+
+/** These requests are admitted only on the opening-bound transport result port. */
+export const ControlCoreNanoHostResultInputSchema = z.discriminatedUnion('kind', [
+  ControlCoreIdleDeleteScopeSchema,
+  ControlCoreIdleDeleteResultSchema,
+  ControlCoreRetirementInspectionScopeSchema,
+  ControlCoreRetirementInspectionIntentSchema,
+  ControlCoreRetirementInspectionResultSchema,
+]);
+export type ControlCoreNanoHostResultInput = z.output<typeof ControlCoreNanoHostResultInputSchema>;
 
 /** The original normalized Harness result and its exact idle consumer. */
 export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({
@@ -328,7 +434,19 @@ export const SandboxReleaseRefusalAttachmentSchema = z.strictObject({
   revision: z.number().int().safe().positive(),
 });
 
+/** Exact registered file selected by an attempt's Core authority for a query-only peer. */
+export const ControlAttemptWorkspaceFileSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  workspaceIdentity: z.string().regex(/^\d+:\d+$/),
+  generation: z.number().int().safe().positive(),
+});
+
 export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('read-original-stop-workspace'),
+    workspaceId: WorkspaceIdSchema,
+    attemptId: ExecutionAttemptIdSchema,
+  }),
   z
     .object({
       kind: z.literal('containment-inspect'),

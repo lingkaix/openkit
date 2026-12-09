@@ -1,11 +1,13 @@
 /// <reference lib="es2024.promise" />
 import { createHash } from 'node:crypto';
 import fs, { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import { ActorRefSchema, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord as terminalEvent } from '@openkit/worker-protocol';
 import { expect, vi } from 'vitest';
-import { createDefaultWorkerControlGateway } from '../app.js';
+import { createApp, createDefaultWorkerControlGateway, prepareNanoHostOwner } from '../app.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
@@ -13,10 +15,12 @@ import {
 import type { FsStore } from '../lib/store.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import * as attempts from '../runtime/execution-attempt-records.js';
+import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt-records.js';
 import { createExecutionStepJournalReader } from '../runtime/execution-journal.js';
 import type { ExecutionJournalRef } from '../runtime/execution-step-journal.js';
 import { runIdempotentCommand } from '../runtime/idempotent-command.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type {
   NanoHostSessionDispatch,
   NanoHostSessionEffectRequest,
@@ -27,14 +31,37 @@ import type { TurnExecutor } from '../runtime/types.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
 import { WorkerGovernanceCapacityUnavailableError } from '../runtime/worker-governance-backend.js';
+import { listWorkerStorageBindings } from '../runtime/worker-storage-binding-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
-import { recordTestNativeRuntimeTarget } from './native-environment.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
+import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
+import { DEMO_THREAD_ID, DEMO_WORKSPACE_ID, seedDemoWorkspace } from './demo-store.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './local-user.js';
+import {
+  admitTestNativeEnvironmentForRoot,
+  recordTestNativeRuntimeTarget,
+} from './native-environment.js';
+import { operationRequest } from './operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
-import { createStockNanoHostPeer, stockCreateReceipt } from './stock-nanohost-peer.js';
+import {
+  createStockNanoHostPeer,
+  stockCreateReceipt,
+  withStockIdleDeleteReception,
+} from './stock-nanohost-peer.js';
+import {
+  createTestCoreDb,
+  createTestStore,
+  disposeTestStore,
+  shutdownTestStoreWorker,
+} from './store.js';
 
 /**
  * Models the peer; native owners fence delivery and release; interrupted finals follow real commands.
@@ -72,6 +99,10 @@ export async function createNativeTaskAdmissionFixture(
      * exact same envelope. The default fixture Worker posts its final once.
      */
     retryAmbiguousFinal?: boolean;
+    /** Pauses the fixture immediately before the real ordinary scope-release writer. */
+    beforeTerminalScopeRelease?: (attemptId: string, fenceRef: string) => Promise<void>;
+    /** Observes Native claims before the real idle attachment handback. */
+    beforeIdleStorageRelease?: () => void;
     /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
@@ -287,8 +318,11 @@ export async function createNativeTaskAdmissionFixture(
             await draining.catch(() => undefined);
           }
         }
-        if (!runtimeTarget.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
-        return stockCreateReceipt(request.input, runtimeTarget.physicalEpoch).consumer;
+        const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getNanoHostRuntimeTarget({ sqlite }, runtimeTarget.targetId)
+        );
+        if (!target?.physicalEpoch) throw new Error('Native Create fixture lacks readiness.');
+        return stockCreateReceipt(request.input, target.physicalEpoch).consumer;
       }
       if (request.kind === 'bridge.open') {
         const ref = request.input.sandboxIntegrationBindingRef;
@@ -300,6 +334,8 @@ export async function createNativeTaskAdmissionFixture(
       if (request.kind === 'reference.import')
         return {
           state: 'imported',
+          reference: `sandbox://${request.input.sandboxId}/${request.input.slot}/${request.input.relativePath}`,
+          byteLength: request.input.byteLength,
           ...(request.input.slot === 'runtime-credential' ||
           request.input.slot === 'runtime-credential-replace'
             ? {
@@ -404,7 +440,7 @@ export async function createNativeTaskAdmissionFixture(
           dataRoot: coreDb.dataRoot,
           workspaceConfigs: loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
         })),
-    nanoHostSessionDispatch: sessionDispatch,
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, sessionDispatch),
     nanoHostRecovery: {
       owner: { state: 'ready', value: owner },
       admitSubmission: owner.firstSubmission,
@@ -413,10 +449,20 @@ export async function createNativeTaskAdmissionFixture(
       // Same idle Sandbox join as the App (`app.ts`); without it the runtime posts the idle drain
       // to the retired Core writer.
       idleSandbox: {
-        writeIdleHarnessDrain: owner.writeIdleHarnessDrain,
-        releaseStorage: owner.releaseIdleSandboxStorage,
+        writeIdleHarnessDrain: (input, authority) => owner.writeIdleHarnessDrain(input, authority),
+        releaseStorage: options.beforeIdleStorageRelease
+          ? (input) => {
+              options.beforeIdleStorageRelease!();
+              return owner.releaseIdleSandboxStorage(input);
+            }
+          : owner.releaseIdleSandboxStorage,
       },
-      releaseTerminalScopes: owner.releaseTerminalScopes,
+      releaseTerminalScopes: options.beforeTerminalScopeRelease
+        ? async (attemptId, fenceRef, mode) => {
+            await options.beforeTerminalScopeRelease!(attemptId, fenceRef);
+            await owner.releaseTerminalScopes(attemptId, fenceRef, mode);
+          }
+        : owner.releaseTerminalScopes,
       writeStorageAttachment: owner.writeStorageAttachment,
       commitCloseout: owner.classifyRecovery,
     },
@@ -1040,4 +1086,136 @@ export async function createNativeCommandTurn(
       }),
   });
   return { turn, requestId };
+}
+
+/** Opens a real Core App + real createNativeTaskAdmissionFixture on a disposable root. */
+export async function createS5LiveCoreFixture(
+  registerCleanup: (fn: () => Promise<void>) => void,
+  seed: string,
+  ports: {
+    registerMembership(core: ReturnType<typeof createTestCoreDb>): void;
+    providerRegistry: NonNullable<NonNullable<Parameters<typeof createApp>[0]>['providerRegistry']>;
+  },
+  optionsOrFactory:
+    | Parameters<typeof createNativeTaskAdmissionFixture>[2]
+    | ((
+        getPhysicalEpoch: () => string
+      ) => Parameters<typeof createNativeTaskAdmissionFixture>[2]) = {}
+) {
+  const dataRoot = mkdtempSync(join(tmpdir(), `openkit-s5-${seed}-`));
+  const coreDb = createTestCoreDb(dataRoot);
+  const store = createTestStore({ dataRoot });
+  ensureLocalUser(coreDb);
+  await seedDemoWorkspace(store, FIXTURE_LOCAL_USER_ID, []);
+  ports.registerMembership(coreDb);
+  const setup = createTestAgentSetup({ requiredCapabilities: [] });
+  await openAdmittedTestNanoHost(coreDb);
+  await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  // Align identityId with targetId ('target_local') because registerNanoHostSessionSemanticRoutes
+  // addresses the durable RuntimeTarget row by `nanoHostConfig.identityId`.
+  await recordTestNativeRuntimeTarget(coreDb, 'target_local', { identityId: 'target_local' });
+
+  const getPhysicalEpoch = () => {
+    const target = readAdmittedTestNanoHost(coreDb, (db) =>
+      getNanoHostRuntimeTarget({ sqlite: db }, 'target_local')
+    );
+    if (!target?.physicalEpoch) {
+      throw new Error('Missing admitted RuntimeTarget physicalEpoch.');
+    }
+    return target.physicalEpoch;
+  };
+  const options =
+    typeof optionsOrFactory === 'function' ? optionsOrFactory(getPhysicalEpoch) : optionsOrFactory;
+
+  const native = await createNativeTaskAdmissionFixture(coreDb, store, options);
+  const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
+  const nanoHostStorage = await prepareNanoHostOwner(coreDb, { enabled: () => true });
+  if (nanoHostStorage.state !== 'ready') {
+    throw new Error(`NanoHost admission unavailable: ${nanoHostStorage.reason}`);
+  }
+  const app = createApp({
+    coreDb,
+    dataRoot,
+    store,
+    turnExecutor: native.executor,
+    fileAdmission,
+    localUserId: FIXTURE_LOCAL_USER_ID,
+    nanoHostStorage,
+    agentManifests: [setup.manifest],
+    gatewayConfig: createTestGatewayConfig(),
+    providerRegistry: ports.providerRegistry,
+    openKitConfig: { defaults: { defaultAgentId: setup.manifest.id } },
+  });
+
+  let closed = false;
+  registerCleanup(async () => {
+    if (!closed) {
+      closed = true;
+      await native.restore();
+      await disposeTestStore(dataRoot, coreDb);
+    }
+  });
+
+  return {
+    app,
+    dataRoot,
+    setup,
+    get coreDb() {
+      return coreDb;
+    },
+    get store() {
+      return store;
+    },
+    get native() {
+      return native;
+    },
+    async startTask(
+      requestId: string,
+      input: string,
+      workspaceId = DEMO_WORKSPACE_ID,
+      threadId = DEMO_THREAD_ID,
+      workerStorageChoice?: WorkerEnvironmentStorageChoice
+    ) {
+      const response = await app.request(
+        ...operationRequest(
+          'task.start',
+          { workspaceId, threadId },
+          { body: JSON.stringify({ requestId, input, workerStorageChoice }) }
+        )
+      );
+      if (response.status !== 202) {
+        throw new Error(`task.start returned ${response.status}: ${await response.text()}`);
+      }
+      const json = (await response.json()) as { turn: { id: string } };
+      return json.turn.id;
+    },
+    async interruptTurn(
+      requestId: string,
+      turnId: string,
+      workspaceId = DEMO_WORKSPACE_ID,
+      threadId = DEMO_THREAD_ID
+    ) {
+      return app.request(
+        ...operationRequest(
+          'turn.interrupt',
+          { workspaceId, threadId, turnId },
+          { body: JSON.stringify({ requestId }) }
+        )
+      );
+    },
+    readOpenAttempts() {
+      return listOpenSchedulerExecutionAttempts(coreDb);
+    },
+    readStorageBindings(workspaceId = DEMO_WORKSPACE_ID) {
+      return readAdmittedTestNanoHost(coreDb, (db) =>
+        listWorkerStorageBindings({ sqlite: db }, { authorizeContributor: () => true, workspaceId })
+      );
+    },
+    /** Stops the live Core controller (simulating crash) without deleting the data root. */
+    async crashCore() {
+      await native.restore();
+      await shutdownTestStoreWorker();
+      closed = true;
+    },
+  };
 }

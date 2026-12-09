@@ -61,7 +61,20 @@ describe('NanoHost extension baseline', () => {
           .pluck()
           .all();
         expect(tables).toEqual(nanoHostStoreDescriptor.requiredTables);
-        expect(tables).toHaveLength(14);
+        // Member claims, physical Epoch history, and retirement covers have different owners.
+        expect(tables).toHaveLength(17);
+        const historyColumns = reader.pragma('table_info(nanohost_physical_epochs)') as Array<{
+          name: string;
+          pk: number;
+        }>;
+        expect(historyColumns.map(({ name, pk }) => [name, pk])).toEqual([
+          ['deployment_id', 1],
+          ['runtime_target_id', 2],
+          ['physical_epoch', 3],
+          ['closed_up_to_generation', 0],
+          ['fenced_by_epoch', 0],
+          ['fence_proof_ref', 0],
+        ]);
         const references = nanoHostStoreDescriptor.requiredTables
           .flatMap((table) => {
             const foreignKeys = reader.pragma(`foreign_key_list(${table})`) as Array<{
@@ -76,6 +89,7 @@ describe('NanoHost extension baseline', () => {
         expect(references).toEqual([
           'agent_session_runtime_bindings → harness_instance_records CASCADE',
           'harness_instance_records → sandbox_runtime_records CASCADE',
+          'nanohost_physical_epochs → nanohost_runtime_targets CASCADE',
           'sandbox_runtime_records → nanohost_runtime_targets RESTRICT',
           'worker_storage_bindings → nanohost_runtime_targets RESTRICT',
           'worker_storage_contributors → worker_storage_bindings CASCADE',
@@ -92,7 +106,13 @@ describe('NanoHost extension baseline', () => {
         const indexes = reader
           .prepare("SELECT name, sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")
           .all() as Array<{ name: string; sql: string }>;
-        expect(indexes).toHaveLength(27);
+        expect(indexes).toHaveLength(28);
+        expect(indexes).toContainEqual(
+          expect.objectContaining({
+            name: 'worker_retirement_coverage_original',
+            sql: expect.stringMatching(/CREATE UNIQUE INDEX[\s\S]+WHERE `member_key` = 'original'/),
+          })
+        );
         expect(
           indexes.some(({ sql }) => /gateway_(?:name|endpoint)|cell_target_id/.test(sql))
         ).toBe(false);

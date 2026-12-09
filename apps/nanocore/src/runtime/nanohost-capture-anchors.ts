@@ -2,7 +2,10 @@ import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from './nanohost-runtime-target.js';
-import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
+import {
+  readNanoHostOriginalPlacementForSandbox,
+  type WorkerBackendSessionRecord,
+} from './worker-backend-session-records.js';
 
 /** Native identity projection; optional historical backend metadata is read after capture presence. */
 type NanoHostCaptureAnchorHint = Pick<
@@ -39,7 +42,21 @@ export function readNanoHostWorkspaceCaptureAnchors(
     )
       throw new Error('Workspace capture backend identity is invalid.');
   }
-  const original = anchors.find((anchor) => anchor.sandboxBindingRef === sandboxBindingRef);
+  // Binding aliases may name many attempts. They must all name the same physical scope.
+  const [hint, ...otherHints] = anchors.filter(
+    (anchor) => anchor.sandboxBindingRef === sandboxBindingRef
+  );
+  const hintIncarnation = hint && nanoHostIncarnationIdFromBackendSessionId(hint.backendSessionId);
+  if (
+    otherHints.some(
+      (anchor) =>
+        anchor.runtimeTargetId !== hint!.runtimeTargetId ||
+        anchor.originPhysicalEpoch !== hint!.originPhysicalEpoch ||
+        anchor.workspaceId !== hint!.workspaceId ||
+        nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !== hintIncarnation
+    )
+  )
+    throw new Error('Workspace capture has conflicting original physical scope.');
   const residents = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id,
       sandbox_binding_ref AS binding, runtime_target_id AS target,
@@ -48,8 +65,8 @@ export function readNanoHostWorkspaceCaptureAnchors(
         OR (runtime_target_id=? AND origin_physical_epoch=?)`)
     .all(
       sandboxBindingRef,
-      original?.runtimeTargetId ?? null,
-      original?.originPhysicalEpoch ?? null
+      hint?.runtimeTargetId ?? null,
+      hint?.originPhysicalEpoch ?? null
     ) as Array<{
     id: string;
     binding: string;
@@ -57,33 +74,32 @@ export function readNanoHostWorkspaceCaptureAnchors(
     epoch: string;
   }>;
   const resident = residents.find(
-    (row) =>
-      row.binding === sandboxBindingRef ||
-      (original && row.id === nanoHostIncarnationIdFromBackendSessionId(original.backendSessionId))
+    (row) => row.binding === sandboxBindingRef || row.id === hintIncarnation
   );
-  if (!resident && !original) return [];
-  const target = resident?.target ?? original!.runtimeTargetId;
-  const epoch = resident?.epoch ?? original!.originPhysicalEpoch;
-  const incarnationId =
-    resident?.id ?? nanoHostIncarnationIdFromBackendSessionId(original!.backendSessionId);
-  const sessions = resident
-    ? new Set(
-        (
-          owner.sqlite
-            .prepare(`SELECT b.agent_session_id AS id
-      FROM agent_session_runtime_bindings b JOIN harness_instance_records h
-        ON h.harness_instance_id=b.harness_instance_id WHERE h.sandbox_runtime_id=?`)
-            .all(resident.id) as Array<{ id: string }>
-        ).map((row) => row.id)
-      )
-    : null;
-  // Attempt bindings differ across current siblings; proved deletion removes their runtime
-  // bindings, so an old abandoned source cannot gate a later same-name Sandbox incarnation.
+  if (!resident && !hint) return [];
+  if (
+    resident &&
+    hint &&
+    (resident.id !== hintIncarnation ||
+      resident.target !== hint.runtimeTargetId ||
+      resident.epoch !== hint.originPhysicalEpoch)
+  )
+    throw new Error('Workspace capture resident differs from its retained physical scope.');
+  const target = resident?.target ?? hint!.runtimeTargetId;
+  const epoch = resident?.epoch ?? hint!.originPhysicalEpoch;
+  const incarnationId = resident?.id ?? hintIncarnation!;
+  const placement = readNanoHostOriginalPlacementForSandbox(owner, {
+    sandboxBindingRef: resident?.binding ?? sandboxBindingRef,
+    runtimeTargetId: target,
+    originPhysicalEpoch: epoch,
+    incarnationId,
+  });
+  // Closed warm members still own their original capture proofs. A live binding is not a filter.
   return anchors.filter(
     (anchor) =>
       anchor.runtimeTargetId === target &&
       anchor.originPhysicalEpoch === epoch &&
       nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === incarnationId &&
-      (!sessions || sessions.has(anchor.agentSessionId) || anchor.attemptId === original?.attemptId)
+      (!placement || anchor.workspaceId === placement.workspaceId)
   );
 }

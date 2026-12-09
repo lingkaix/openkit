@@ -587,9 +587,34 @@
           "path": "apps/nanocore/src/storage/schema/worker-backend-sessions.ts",
           "lineStart": 22,
           "lineEnd": 22
+        },
+        {
+          "kind": "typescript-schema",
+          "symbol": "nanoHostPhysicalCleanupSchema",
+          "path": "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
+          "lineStart": 62,
+          "lineEnd": 62
         }
       ],
       "tests": [
+        {
+          "name": "M6 covered restart before O18",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 191,
+          "lineEnd": 191
+        },
+        {
+          "name": "revocation closes the binding and fences an unproved removal",
+          "path": "apps/nanocore/src/runtime/credential-carrier.acceptance.test.ts",
+          "lineStart": 1288,
+          "lineEnd": 1288
+        },
+        {
+          "name": "cross-thread-pre-naming-recorded",
+          "path": "apps/nanocore/src/runtime/turn-executor-factory.test.ts",
+          "lineStart": 18111,
+          "lineEnd": 18111
+        },
         {
           "path": "apps/nanocore/src/runtime/worker-backend-sessions.test.ts",
           "lineStart": 373,
@@ -614,6 +639,14 @@
           "lineEnd": 6809,
           "name": "W2b: after bridge.open advances O17.operationId past Q, Core restart stays on post-Create Delete teardown instead of C1b local release"
         }
+      ],
+      "additionalSpecs": [
+        {
+          "heading": "S5-6-COVER-JOIN",
+          "path": "docs/core/lifecycle-contract.json",
+          "lineStart": 1682,
+          "lineEnd": 1682
+        }
       ]
     },
     {
@@ -633,8 +666,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_records",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 169,
-          "lineEnd": 169
+          "lineStart": 219,
+          "lineEnd": 219
         }
       ],
       "tests": [
@@ -663,8 +696,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_rejected_evidence",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 184,
-          "lineEnd": 184
+          "lineStart": 234,
+          "lineEnd": 234
         }
       ],
       "tests": [
@@ -693,8 +726,8 @@
           "kind": "sql-ddl",
           "symbol": "worker_control_sequence_fingerprints",
           "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
-          "lineStart": 200,
-          "lineEnd": 200
+          "lineStart": 250,
+          "lineEnd": 250
         }
       ],
       "tests": [
@@ -957,10 +990,10 @@
       "schemaTypes": [
         {
           "kind": "typescript-schema",
-          "symbol": "export const nanohostRuntimeTargets",
+          "symbol": "const nanohostRuntimeTargets",
           "path": "apps/nanocore/src/storage/schema/nanohost-runtime-targets.ts",
-          "lineStart": 4,
-          "lineEnd": 4
+          "lineStart": 5,
+          "lineEnd": 5
         }
       ],
       "tests": [
@@ -1302,8 +1335,8 @@
           "kind": "typescript-schema",
           "symbol": "export const vaultInjectionReceipts",
           "path": "apps/nanocore/src/storage/schema/vault-injection-receipts.ts",
-          "lineStart": 13,
-          "lineEnd": 13
+          "lineStart": 15,
+          "lineEnd": 15
         }
       ],
       "tests": [
@@ -1547,8 +1580,8 @@
           "kind": "wire-schema",
           "symbol": "NanoHostPhysicalEpochSchema",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 817,
-          "lineEnd": 817
+          "lineStart": 824,
+          "lineEnd": 824
         }
       ],
       "tests": [
@@ -1613,8 +1646,8 @@
           "kind": "request-identity-function",
           "symbol": "export function createNanoHostEffectRequest",
           "path": "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
-          "lineStart": 20,
-          "lineEnd": 20
+          "lineStart": 34,
+          "lineEnd": 34
         }
       ],
       "tests": [
@@ -1769,16 +1802,34 @@
           "kind": "wire-schema",
           "symbol": "const nanoHostEpochReceipt",
           "path": "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-          "lineStart": 838,
-          "lineEnd": 838
+          "lineStart": 845,
+          "lineEnd": 845
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 609,
-          "lineEnd": 609,
+          "lineStart": 667,
+          "lineEnd": 667,
           "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
+        },
+        {
+          "path": "apps/nanocore/src/storage/control-store-worker-client.test.ts",
+          "lineStart": 2319,
+          "lineEnd": 2319,
+          "name": "S5-EPOCH-G1 applies the real restart twice"
+        },
+        {
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6315,
+          "lineEnd": 6315,
+          "name": "cross-Epoch after exact fence before cover (FIXR1-1)"
+        },
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 246,
+          "lineEnd": 246,
+          "name": "S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost"
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
@@ -1826,8 +1877,8 @@
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",
-          "lineStart": 770,
-          "lineEnd": 770
+          "lineStart": 847,
+          "lineEnd": 847
         },
         {
           "name": "definite_create_failures_settle_with_verified_storage_evidence",
@@ -1888,6 +1939,186 @@
           "path": "apps/nanocore/src/runtime/nanohost-create-receipt.test.ts",
           "lineStart": 219,
           "lineEnd": 219
+        }
+      ]
+    },
+    {
+      "id": "nanohost_physical_epochs",
+      "name": "Native Host physical Epoch history",
+      "kind": "durable-object",
+      "atomicObject": "A6",
+      "ownerModule": "M7",
+      "spec": {
+        "heading": "S5-EPOCH-G1",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1702,
+        "lineEnd": 1702
+      },
+      "schemaTypes": [
+        {
+          "kind": "sql-ddl",
+          "symbol": "nanohost_physical_epochs",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 92,
+          "lineEnd": 92
+        }
+      ],
+      "tests": [
+        {
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6316,
+          "lineEnd": 6316,
+          "name": "second successor after exact fence before cover (S5-CLOSE-ACK)"
+        },
+        {
+          "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
+          "lineStart": 298,
+          "lineEnd": 298,
+          "name": "retains g2 closure and its distinct successor through a third Epoch"
+        }
+      ]
+    },
+    {
+      "id": "worker_retirement_coverage",
+      "name": "Original retirement cover",
+      "kind": "durable-proof",
+      "atomicObject": "O28",
+      "ownerModule": "M6",
+      "spec": {
+        "heading": "S5-M6-REP",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1672,
+        "lineEnd": 1672
+      },
+      "schemaTypes": [
+        {
+          "kind": "sqlite-schema",
+          "symbol": "worker_retirement_coverage",
+          "path": "apps/nanocore/drizzle/extensions/nanohost/0000_baseline.sql",
+          "lineStart": 280,
+          "lineEnd": 280
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 R2 native coverage",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 283,
+          "lineEnd": 283
+        },
+        {
+          "name": "M6 selected Volume P4 ordinary release",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 291,
+          "lineEnd": 291
+        },
+        {
+          "name": "M6 selected Volume G+1 ordinary release",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 292,
+          "lineEnd": 292
+        }
+      ]
+    },
+    {
+      "id": "nanohost_original_stop_proof",
+      "name": "Original linked Stop proof",
+      "kind": "durable-proof",
+      "atomicObject": "O35",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "S5-4-RELEASE-PROOF",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1622,
+        "lineEnd": 1622
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "NanoHostRetirementProofSchema",
+          "path": "apps/nanocore/src/runtime/nanohost-create-journal.ts",
+          "lineStart": 313,
+          "lineEnd": 313
+        }
+      ],
+      "tests": [
+        {
+          "name": "lost Core before M4",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 281,
+          "lineEnd": 281
+        },
+        {
+          "name": "cleans the qualified same-Epoch result on the exact retained legacy lineage",
+          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
+          "lineStart": 6316,
+          "lineEnd": 6316
+        }
+      ]
+    },
+    {
+      "id": "worker_collection_loss",
+      "name": "Terminal collection loss",
+      "kind": "retained-outcome",
+      "atomicObject": "O35",
+      "ownerModule": "M5",
+      "spec": {
+        "heading": "S5-7-NO-FINAL-EXIT",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1722,
+        "lineEnd": 1722
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "lossSchema",
+          "path": "apps/nanocore/src/storage/control-store-input.ts",
+          "lineStart": 96,
+          "lineEnd": 96
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 cover ordinary release without collected output",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 286,
+          "lineEnd": 286
+        },
+        {
+          "name": "M6 cover with unknown original collection",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 290,
+          "lineEnd": 290
+        }
+      ]
+    },
+    {
+      "id": "worker_collection_loss_observation",
+      "name": "Interrupted Turn collection-loss observation",
+      "kind": "retained-observation",
+      "atomicObject": "O09",
+      "ownerModule": "M3",
+      "spec": {
+        "heading": "S5-7-NO-FINAL-EXIT",
+        "path": "docs/core/lifecycle-contract.json",
+        "lineStart": 1722,
+        "lineEnd": 1722
+      },
+      "schemaTypes": [
+        {
+          "kind": "typescript-schema",
+          "symbol": "worker.collection-lost",
+          "path": "apps/nanocore/src/storage/work-observations.ts",
+          "lineStart": 273,
+          "lineEnd": 273
+        }
+      ],
+      "tests": [
+        {
+          "name": "M6 cover ordinary release without collected output",
+          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
+          "lineStart": 193,
+          "lineEnd": 193
         }
       ]
     }

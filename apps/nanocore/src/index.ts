@@ -628,6 +628,9 @@ const bootResult = await runBootPhases({
                     isTurnExecutionActive: recoveryRuntime.isTurnExecutionActive,
                     cleanupClaimedBackendSession: recoveryRuntime.cleanupClaimedBackendSession,
                     restoreClaimedCleanupResult: recoveryRuntime.restoreClaimedCleanupResult,
+                    ...(recoveryRuntime.inspectDetachedStorage
+                      ? { inspectDetachedStorage: recoveryRuntime.inspectDetachedStorage }
+                      : {}),
                     inspectIdleCleanup: (identity) =>
                       recoveryRuntime.executionReconciler.inspectIdleCleanup(identity),
                     commitPhysicalTransition: (transition, authorize) =>

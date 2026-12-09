@@ -142,7 +142,7 @@ export async function closeRevokedCredentialBindings(
     OperationInvocationDependencies,
     'coreDb' | 'store' | 'turnExecutor' | 'closeMcpCredentialGrants'
   >,
-  target: { grantId: string } | { referenceId: string }
+  target: { grantId: string } | { referenceId: string; loginQuarantine?: true }
 ): Promise<void> {
   const { coreDb } = dependencies;
   try {
@@ -155,6 +155,7 @@ export async function closeRevokedCredentialBindings(
             .map((grant) => grant.grantId)
     );
     const agentSessionIds = new Set<string>();
+    const unacknowledged = [];
     let missingSession = false;
     let gatewayExposure = false;
     // VaultUse precedes private material delivery; a receipt follows acknowledged completion.
@@ -165,17 +166,48 @@ export async function closeRevokedCredentialBindings(
     ]) {
       if (evidence.grantId === null || !grantIds.has(evidence.grantId)) continue;
       const plan = evidence.planId ? getVaultInjectionPlan(coreDb, evidence.planId) : null;
-      // Only exact Gateway-only lineage proves that no runtime material was exposed.
-      if (plan?.grantId === evidence.grantId && plan.injectionVisibility === 'gateway-only') {
-        gatewayExposure = true;
+      if (plan?.grantId === evidence.grantId) {
+        if (plan.injectionVisibility === 'gateway-only') {
+          gatewayExposure = true;
+          continue;
+        }
+        // Core rechecks helper authority on every call. A grant fence stops future calls,
+        // not the use of an already returned bearer outside the custody boundary.
+        if (
+          plan.backendCapabilityRequirement === 'worker-control' &&
+          (plan.injectionVisibility === 'external-handle' ||
+            plan.injectionVisibility === 'runtime-token')
+        )
+          continue;
+      }
+      const released = evidence.receiptId && getVaultInjectionReceipt(coreDb, evidence.receiptId);
+      if (
+        released &&
+        released.exposureClass === 'guest-direct-bytes' &&
+        released.exposureEndedAt !== null &&
+        released.planId === evidence.planId &&
+        released.grantId === evidence.grantId &&
+        released.agentSessionId === evidence.agentSessionId
+      )
+        continue;
+      if (!evidence.agentSessionId) {
+        missingSession = true;
         continue;
       }
-      if (evidence.agentSessionId) agentSessionIds.add(evidence.agentSessionId);
-      else missingSession = true;
+      agentSessionIds.add(evidence.agentSessionId);
+      if ('useId' in evidence && !released)
+        unacknowledged.push({
+          agentSessionId: evidence.agentSessionId,
+          planId: evidence.planId,
+          grantId: evidence.grantId,
+        });
     }
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
       (async () => {
+        // Personal Login quarantine has no generic MCP grant-revocation effect. Join any
+        // actual Gateway exposure, but otherwise only close the affected Login holders.
+        if ('referenceId' in target && target.loginQuarantine && !gatewayExposure) return;
         if (dependencies.closeMcpCredentialGrants)
           await dependencies.closeMcpCredentialGrants([...grantIds]);
         else if (gatewayExposure) throw new Error('Gateway credential revocation is unavailable.');
@@ -184,9 +216,12 @@ export async function closeRevokedCredentialBindings(
         if (agentSessionIds.size > 0) {
           if (!dependencies.store || !dependencies.turnExecutor?.revokeCredentialBindings)
             throw new Error('Runtime credential revocation is unavailable.');
-          await dependencies.turnExecutor.revokeCredentialBindings(dependencies.store, [
-            ...agentSessionIds,
-          ]);
+          await dependencies.turnExecutor.revokeCredentialBindings(
+            dependencies.store,
+            [...agentSessionIds],
+            'grant',
+            { grantIds: [...grantIds], unacknowledged }
+          );
         }
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
@@ -1836,6 +1871,12 @@ export function createVaultOperationImplementations(
           },
           beforeSubmit
         );
+        // Quarantine fences future material use. Only the original physical owner can prove containment.
+        if (operation === 'vault.login-quarantine')
+          await closeRevokedCredentialBindings(dependencies, {
+            referenceId: reference.referenceId,
+            loginQuarantine: true,
+          });
         return projectLogin(reference);
       }
     );

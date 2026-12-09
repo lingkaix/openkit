@@ -278,7 +278,14 @@ describe('canonical user lifecycle', () => {
         scope: 'server-admin',
         workspaceIds: [],
       });
-      coreDb.sqlite.transaction(() => revokeRunBoundAccessTokensInDb(coreDb, 'attempt_w7_a'))();
+      coreDb.sqlite.transaction(() =>
+        revokeRunBoundAccessTokensInDb(
+          coreDb,
+          runA.runSubject!.attemptId,
+          runA.runSubject!.lineage.agentSessionId,
+          '2026-10-20T00:30:00.000Z'
+        )
+      )();
 
       const afterRunRevoke = coreDb.sqlite
         .prepare(
