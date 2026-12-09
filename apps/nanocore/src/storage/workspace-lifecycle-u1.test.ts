@@ -260,6 +260,59 @@ async function captureBackup(f: Awaited<ReturnType<typeof fixture>>, id = worksp
   return { backupId, files: archiveFiles(Buffer.from(await download.arrayBuffer())), report };
 }
 
+/**
+ * C-W1 F6. goal.create returns while its coordinator Turn can still be live work that
+ * capture refuses. Retry only that refusal; any other refusal fails at once.
+ */
+async function captureUndisposedGoal(
+  f: Awaited<ReturnType<typeof fixture>>,
+  goal: { threadId: string; goalId: string }
+) {
+  let refusal: string | null = null;
+  const backupId = await vi.waitFor(
+    async () => {
+      const attemptId = allocateEntityId('wsbak');
+      const response = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId: attemptId,
+        purpose: 'backup',
+      });
+      if (response.status === 200) {
+        WorkspaceSnapshotReportSchema.parse(await response.json());
+        return attemptId;
+      }
+      const text = await response.text();
+      const body = JSON.parse(text) as {
+        code?: string;
+        details?: {
+          blockers?: Array<{ kind?: string; reason?: string; reference?: { threadId?: string } }>;
+        };
+      };
+      const blockers = body.details?.blockers ?? [];
+      const goalStillSettling =
+        response.status === 409 &&
+        body.code === 'workspace_blocked' &&
+        blockers.length > 0 &&
+        blockers.every(
+          (blocker) =>
+            (blocker.kind === 'turn' &&
+              blocker.reason === 'active-work' &&
+              blocker.reference?.threadId === goal.threadId) ||
+            (blocker.kind === 'publication' && blocker.reason === 'pending-publication')
+        );
+      if (goalStillSettling) throw new Error(text);
+      refusal = text;
+      return null;
+    },
+    { timeout: 90_000, interval: 25 }
+  );
+  if (backupId === null) throw new Error(`capture refused: ${refusal}`);
+  expect((await readGoal(f, goal)).goal?.disposition, 'the captured Goal is undisposed').toBe(null);
+  const download = await request(f.app, 'workspace.backup-download', { workspaceId, backupId });
+  expect(download.status, await download.clone().text()).toBe(200);
+  return { backupId };
+}
+
 async function archiveWorkspace(
   f: Awaited<ReturnType<typeof fixture>>,
   id = workspaceId,
@@ -1243,7 +1296,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     async () => {
       const f = await fixture();
       const goal = await createGoal(f, workspaceId, 'U1 captured then cancelled Goal');
-      const captured = await captureBackup(f);
+      const captured = await captureUndisposedGoal(f, goal);
       const cancel = await request(f.app, 'goal.cancel', {
         workspaceId,
         threadId: goal.threadId,
