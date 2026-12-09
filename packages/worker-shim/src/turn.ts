@@ -44,6 +44,11 @@ import {
   SYSTEM_WORKER_CLOCK,
   type WorkerClock,
 } from './lifecycle-deadline.js';
+import {
+  cleanupOwnedDirectory,
+  createOwnedDirectory,
+  type OwnedDirectory,
+} from './process-supervisor.js';
 import { RuntimeCaptureStoppedError } from './runtime-capture.js';
 import { type WorkerTerminalOutcomeInput, WorkerTranscriptWriter } from './transcript.js';
 import { TurnTimeline } from './turn-timeline.js';
@@ -333,6 +338,8 @@ async function runResidentTurnImplementation(
   let workerControlReady = false;
   let residentTurn: WorkerResidentTurn | null = null;
   let nativeSettled = false;
+  let settlementStopProved = true;
+  let ownedTurnDirectory: OwnedDirectory | null = null;
   let interrupted = options.signal.aborted;
   /** Only this Turn's owned cancellation can retain final publication after an ordinary closing refusal. */
   const isCancellationDeliveryFailure = (error: unknown): boolean =>
@@ -378,6 +385,7 @@ async function runResidentTurnImplementation(
   options.signal.addEventListener('abort', onInterrupt, { once: true });
 
   try {
+    ownedTurnDirectory = await createOwnedDirectory({ exactPath: options.turnDirectory });
     progress.stage = 'integration_ready';
     await options.integration.ready;
     options.integration.bindTurnRouteTokens(
@@ -569,6 +577,7 @@ async function runResidentTurnImplementation(
     } catch (error) {
       // An unproved stop leaves native work that may still run; the Harness must fence it.
       if (error !== hostEndedError && !(await stopStartedTurn(startedTurn))) {
+        settlementStopProved = false;
         throw new NativeSettlementUnknownError(error);
       }
       throw error;
@@ -736,7 +745,11 @@ async function runResidentTurnImplementation(
       writer.drainLiveEvents(),
     ]);
     options.integration.clearTurnRouteTokens(options.lineage.agentSessionId);
-    await rm(options.turnDirectory, { force: true, recursive: true }).catch(() => undefined);
+    if (ownedTurnDirectory) {
+      await cleanupOwnedDirectory(ownedTurnDirectory, {
+        stopProved: settlementStopProved,
+      }).catch(() => undefined);
+    }
   }
 }
 

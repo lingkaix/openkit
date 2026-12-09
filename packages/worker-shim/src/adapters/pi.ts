@@ -1,4 +1,3 @@
-import { type ChildProcess, spawn } from 'node:child_process';
 import { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } from 'node:constants';
 import { createHash } from 'node:crypto';
 import { lstat, open } from 'node:fs/promises';
@@ -26,6 +25,11 @@ import {
   type WorkerClock,
 } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import {
+  type SupervisedProcess,
+  startSupervisedProcess,
+  surfaceUnprovedTurn,
+} from '../process-supervisor.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import { nativeJsonMember } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
@@ -335,7 +339,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   #steering = false;
   #cachedHandle: string | null = null;
   #channel: Duplex;
-  #child: ChildProcess;
+  #proc: SupervisedProcess;
   #closeAccepted = false;
   #closing = false;
   #closePromise: Promise<void> | null = null;
@@ -368,7 +372,6 @@ export class PiResidentBinding implements WorkerResidentSession {
   #lastTurnId: string | null = null;
   #resume: ProvedResume | null;
   #secrets: readonly string[];
-  #spawned = false;
   #stateRoot: string;
   #stderrChunks: Buffer[] = [];
   #stderrBytes = 0;
@@ -392,23 +395,17 @@ export class PiResidentBinding implements WorkerResidentSession {
   #channelEnded = false;
   #pipeFailure = false;
   #closeEvidenceLost = false;
-  #drainedResolve!: () => void;
-  #drained = new Promise<void>((resolve) => {
-    this.#drainedResolve = resolve;
-  });
-  /** Only this promise owns delivery of failure-stop signals; joiners never signal again. */
-  #stopPromise: Promise<boolean> | null = null;
   #loopback: WorkerResidentOpenInput['loopback'];
 
   private constructor(
-    child: ChildProcess,
+    proc: SupervisedProcess,
     input: WorkerResidentOpenInput,
     resume: ProvedResume | null,
     channel: Duplex,
     options: PiResidentAdapterOptions,
     clock: WorkerClock = SYSTEM_WORKER_CLOCK
   ) {
-    this.#child = child;
+    this.#proc = proc;
     this.#channel = channel;
     this.#clock = clock;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs;
@@ -468,24 +465,47 @@ export class PiResidentBinding implements WorkerResidentSession {
       if (hostCommand.length === 0 || !hostCommand[0]) {
         throw new PiAdapterError('Pi host command is missing.');
       }
-      const child = spawn(hostCommand[0], hostCommand.slice(1), {
-        env: childEnvironment(input.environment, [
-          input.loopback.inferenceCredential,
-          input.loopback.capabilityCredential,
-        ]),
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-      });
-      const piped = child.stdio[3];
-      const connected = piped !== null && piped !== undefined && typeof piped !== 'number';
+      let bindingRef: PiResidentBinding | null = null;
+      let earlyExit: {
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      } | null = null;
+      const proc = await piDeadline(
+        startSupervisedProcess({
+          command: hostCommand[0],
+          args: hostCommand.slice(1),
+          env: childEnvironment(input.environment, [
+            input.loopback.inferenceCredential,
+            input.loopback.capabilityCredential,
+          ]),
+          stdio: 'ignore-stdin-with-fd3',
+          clock,
+          onExit: (info) => {
+            if (bindingRef) bindingRef.#handleHostExit(info.code, info.signal);
+            else earlyExit = info;
+          },
+        }),
+        deadline.workRemainingMs(),
+        'Pi host spawn timed out.',
+        clock
+      );
+      const connected = proc.channel !== null;
       const binding = new PiResidentBinding(
-        child,
+        proc,
         input,
         resume,
-        connected ? (piped as Duplex) : new PassThrough(),
+        proc.channel ?? new PassThrough(),
         options,
         clock
       );
+      bindingRef = binding;
+      if (earlyExit) {
+        const observedExit: {
+          readonly code: number | null;
+          readonly signal: NodeJS.Signals | null;
+        } = earlyExit;
+        binding.#handleHostExit(observedExit.code, observedExit.signal);
+      }
       if (!connected) {
         await binding.#releaseOrSurface(
           new PiAdapterError('Pi host channel is missing.'),
@@ -493,15 +513,11 @@ export class PiResidentBinding implements WorkerResidentSession {
         );
         return binding;
       }
-      try {
-        await piDeadline(
-          binding.#waitUntilSpawned(),
-          deadline.workRemainingMs(),
-          'Pi host spawn timed out.',
-          clock
+      if (binding.#exitSeen) {
+        await binding.#releaseOrSurface(
+          new PiAdapterError(`Pi host exited during start (${binding.#exitCode}).`),
+          deadline
         );
-      } catch (error) {
-        await binding.#releaseOrSurface(error, deadline);
         return binding;
       }
       options.observeChannel?.(binding.#channel);
@@ -540,19 +556,20 @@ export class PiResidentBinding implements WorkerResidentSession {
 
   /** Liveness of the host process. */
   public childState(): 'absent' | 'running' | 'stopping' | 'unknown' {
-    if (this.#exitSeen) return 'absent';
-    if (this.#lost) return 'unknown';
+    if (this.#exitSeen && this.#proc.state() !== 'unknown') return 'absent';
+    if (this.#lost || this.#proc.state() === 'unknown') return 'unknown';
     if (this.#closing) return 'stopping';
     return 'running';
   }
 
   /** Reports only independent observations or evaluated proof attempts; exit never proves EOF or flush. */
   public nativeEvidence(): WorkerNativeEvidence {
+    const allOutputsEnded = this.#stdoutEnded && this.#stderrEnded && this.#channelEnded;
     return {
       ...(this.#nativeTerminal === undefined ? {} : { nativeTerminal: this.#nativeTerminal }),
       ...(this.#exitSeen || this.#processExitEvaluated ? { processExited: this.#exitSeen } : {}),
-      ...(this.#pipeFailure || this.#pipesDrainEvaluated || this.#pipesEnded()
-        ? { pipesDrained: this.#pipesEnded() && !this.#pipeFailure }
+      ...(this.#pipeFailure || this.#pipesDrainEvaluated || allOutputsEnded
+        ? { pipesDrained: allOutputsEnded && !this.#pipeFailure }
         : {}),
       ...(this.#persistencePreservingClose === undefined
         ? {}
@@ -576,9 +593,7 @@ export class PiResidentBinding implements WorkerResidentSession {
    * close that cannot be proved does not call it.
    */
   public kill(): void {
-    if (this.#child.exitCode === null && this.#child.signalCode === null) {
-      this.#child.kill('SIGKILL');
-    }
+    void this.#proc.stop({ termGraceMs: 0 });
   }
 
   /**
@@ -655,8 +670,22 @@ export class PiResidentBinding implements WorkerResidentSession {
     const effort = validateTurnReasoningEffort(input);
     if (this.#closing) throw new PiAdapterError('Pi host is closing.');
     if (this.#exitUnproved || (this.#lost && !this.#exitSeen)) {
-      if (!(await this.#confirmStopped())) {
-        return this.#surfaceUnprovedTurn(new PiAdapterError('Pi host channel is lost.'));
+      if (!(await this.#haltHost())) {
+        this.#exitUnproved = true;
+        this.#fenced = true;
+        this.#lost = true;
+        this.#busy = true;
+        return surfaceUnprovedTurn(
+          new PiAdapterError('Pi host channel is lost.'),
+          async (deadline) => {
+            if (await this.#haltHost(deadline)) {
+              this.#exitUnproved = false;
+              return true;
+            }
+            return false;
+          },
+          'Pi native cleanup was not proved.'
+        );
       }
       this.#exitUnproved = false;
       throw new PiAdapterError('Pi host channel is lost.');
@@ -757,8 +786,7 @@ export class PiResidentBinding implements WorkerResidentSession {
       };
     } catch (error) {
       capture?.abandon();
-      const processLive =
-        !this.#exitSeen && this.#child.exitCode === null && this.#child.signalCode === null;
+      const processLive = !this.#exitSeen || this.#proc.state() === 'unknown';
       if (this.#unansweredWrite || (this.#lost && processLive)) {
         return await this.#abandonUnaccepted(error, deadline);
       }
@@ -780,7 +808,6 @@ export class PiResidentBinding implements WorkerResidentSession {
     this.#channel.on('end', () => {
       reader.finish();
       this.#channelEnded = true;
-      this.#noteDrain();
       this.#onChannelEnd();
     });
     this.#channel.on('error', () => {
@@ -788,48 +815,44 @@ export class PiResidentBinding implements WorkerResidentSession {
       this.#onChannelEnd();
     });
     this.#channel.on('close', () => this.#onChannelEnd());
-    this.#child.stdout?.on('data', (chunk: Buffer) => {
+    this.#proc.stdout.on('data', (chunk: Buffer) => {
       this.#turn?.capture.log('stdout-log', chunk);
       this.#keepPrefix('stdout', chunk);
     });
-    this.#child.stderr?.on('data', (chunk: Buffer) => {
+    this.#proc.stderr.on('data', (chunk: Buffer) => {
       this.#turn?.capture.log('stderr', chunk);
       this.#keepPrefix('stderr', chunk);
     });
     for (const [name, pipe] of [
-      ['stdout', this.#child.stdout],
-      ['stderr', this.#child.stderr],
+      ['stdout', this.#proc.stdout],
+      ['stderr', this.#proc.stderr],
     ] as const) {
-      pipe?.on('end', () => {
+      pipe.on('end', () => {
         this.#turn?.capture.logEnded(name === 'stdout' ? 'stdout-log' : 'stderr');
         if (name === 'stdout') this.#stdoutEnded = true;
         else this.#stderrEnded = true;
-        this.#noteDrain();
       });
-      pipe?.on('error', () => {
+      pipe.on('error', () => {
         this.#pipeFailure = true;
         this.#closeEvidenceLost = true;
         this.#markLost();
       });
     }
-    this.#child.on('spawn', () => {
-      this.#spawned = true;
-    });
-    this.#child.on('error', () => this.#markLost());
-    this.#child.on('exit', (code, signal) => {
-      this.#recordLifecycleFact?.({ label: 'host_exit', code, signal });
-      if (this.#exitSeen) return;
-      this.#exitSeen = true;
-      this.#exitCode = code;
-      // Exit is not EOF. Keep the channel reader alive to inspect the complete buffered tail.
-      const active = this.#turn;
-      if (active?.violated && active.stopReason === 'pi-terminal-correlation-failed') {
-        // Publish the watchdog failure after exit proof, before the generic host-exit race.
-        this.#failActive(active.stopReason, true);
-      } else if (!this.#closing) this.#markLost();
-      else if (active) this.#failActive('pi-channel-lost');
-      this.#exitedResolve();
-    });
+  }
+
+  #handleHostExit(code: number | null, signal: NodeJS.Signals | null): void {
+    this.#recordLifecycleFact?.({ label: 'host_exit', code, signal });
+    if (this.#exitSeen) return;
+    this.#exitSeen = true;
+    this.#exitCode = code;
+    // Exit is not EOF. Keep the channel reader alive to inspect the complete buffered tail.
+    const active = this.#turn;
+    if (active?.violated && active.stopReason === 'pi-terminal-correlation-failed') {
+      // Publish the watchdog failure after exit proof, before the generic host-exit race.
+      this.#failActive(active.stopReason, true);
+    } else if (!this.#closing) this.#markLost();
+    else if (active) this.#failActive('pi-channel-lost');
+    this.#exitedResolve();
   }
 
   /**
@@ -842,13 +865,27 @@ export class PiResidentBinding implements WorkerResidentSession {
     error: unknown,
     deadline: LifecycleDeadline
   ): Promise<WorkerResidentTurn> {
-    if (await this.#confirmStopped(deadline)) {
+    if (await this.#haltHost(deadline)) {
       this.#failActive('pi-channel-lost');
       this.#busy = false;
       this.#exitUnproved = false;
       throw error;
     }
-    return this.#surfaceUnprovedTurn(error);
+    this.#exitUnproved = true;
+    this.#fenced = true;
+    this.#lost = true;
+    this.#busy = true;
+    return surfaceUnprovedTurn(
+      error,
+      async (laterDeadline) => {
+        if (await this.#haltHost(laterDeadline)) {
+          this.#exitUnproved = false;
+          return true;
+        }
+        return false;
+      },
+      'Pi native cleanup was not proved.'
+    );
   }
 
   #beginTurn(
@@ -898,56 +935,20 @@ export class PiResidentBinding implements WorkerResidentSession {
   }
 
   /**
-   * SIGKILLs a spawned host and reports whether its exit was observed.
-   *
-   * A child that never spawned has no exit event; that absence is itself the proof that no
-   * process remains. SIGKILL is required because the host may ignore a termination signal.
-   * A spawned exit is reported only from its event; ESRCH supports cleanup absence separately.
-   *
-   * @returns True only when no host process remains.
+   * SIGKILLs the supervised host session (`termGraceMs: 0`) because a wedged Pi host may ignore
+   * `SIGTERM`, and reports true only when `process-supervisor` proves session exit and pipe release.
    */
-  async #confirmStopped(deadline = stopDeadline(this.#clock)): Promise<boolean> {
-    if (this.#exitSeen) return true;
-    if (this.#stopPromise) {
-      return piDeadline(
-        this.#stopPromise,
-        deadline.remainingMs(),
-        'Pi joined native cleanup was not proved.',
-        this.#clock
-      ).catch(() => false);
-    }
-    if (deadline.remainingMs() <= 0) {
-      this.#processExitEvaluated = true;
-      return false;
-    }
-    const stopping = this.#stopChild(deadline);
-    this.#stopPromise = stopping;
-    try {
-      return await stopping;
-    } finally {
-      if (this.#stopPromise === stopping) this.#stopPromise = null;
-    }
-  }
-
-  /** Delivers the existing dedicated-host SIGKILL once and spends only the remaining cleanup tail. */
-  async #stopChild(deadline: LifecycleDeadline): Promise<boolean> {
+  async #haltHost(deadline = stopDeadline(this.#clock)): Promise<boolean> {
+    if (this.#exitSeen && this.#proc.state() === 'absent') return true;
     this.#processExitEvaluated = true;
-    const child = this.#child;
-    if (!this.#spawned && typeof child.pid !== 'number') return true;
-    try {
-      const signaled = child.kill('SIGKILL');
-      if (!signaled && !this.#exitSeen) return false;
-    } catch (error) {
-      // ESRCH can establish absence for cleanup, but it is not an observed process-exit event.
-      return isProcessGone(error);
-    }
-    await piDeadline(
-      this.exited,
+    if (deadline.remainingMs() <= 0) return false;
+    const bounded = createLifecycleDeadline(
       deadline.remainingMs(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs),
-      'Pi native cleanup was not proved.',
+      0,
       this.#clock
-    ).catch(() => undefined);
-    return this.#exitSeen;
+    );
+    const result = await this.#proc.stop({ deadline: bounded, termGraceMs: 0 });
+    return result.stopProved;
   }
 
   async #ensureModel(model: PiModel, deadline: LifecycleDeadline): Promise<void> {
@@ -1061,7 +1062,7 @@ export class PiResidentBinding implements WorkerResidentSession {
     this.#fenced = true;
     this.#lost = true;
     this.#rejectPending(new PiAdapterError('Pi host channel is lost.'));
-    if (await this.#confirmStopped(deadline)) this.#failActive(reason, true);
+    if (await this.#haltHost(deadline)) this.#failActive(reason, true);
     else this.#rejectActive(new PiAdapterError('Pi native stop was not proved.'));
   }
 
@@ -1079,35 +1080,26 @@ export class PiResidentBinding implements WorkerResidentSession {
         throw new PiAdapterError('Pi host close was not proved.');
       this.#closeAccepted = true;
       this.#processExitEvaluated = true;
-      await piDeadline(
-        this.exited,
-        deadline.remainingMs(this.#closeExitTimeoutMs),
-        'Pi host close exit timed out.',
-        this.#clock
+      const result = await this.#proc.waitForNaturalExit(
+        createLifecycleDeadline(deadline.remainingMs(this.#closeExitTimeoutMs), 0, this.#clock)
       );
+      if (!this.#exitSeen) {
+        throw new PiAdapterError('Pi host close exit timed out.');
+      }
       this.#pipesDrainEvaluated = true;
-      await piDeadline(
-        this.#drained,
-        deadline.remainingMs(this.#closeExitTimeoutMs),
-        'Pi host close was not proved.',
-        this.#clock
-      );
-      if (this.#exitCode !== 0 || this.#pipeFailure || this.#closeEvidenceLost)
+      if (
+        !result.stopProved ||
+        !result.pipesDrained ||
+        this.#exitCode !== 0 ||
+        this.#pipeFailure ||
+        this.#closeEvidenceLost
+      )
         throw new PiAdapterError('Pi host close was not proved.');
       this.#persistencePreservingClose = true;
     } catch (error) {
       if (error instanceof PiAdapterError) throw error;
       throw new PiAdapterError('Pi host close was not proved.');
     }
-  }
-
-  /** Only actual EOF on all owned outputs qualifies drain; the private channel is an output too. */
-  #pipesEnded(): boolean {
-    return this.#stdoutEnded && this.#stderrEnded && this.#channelEnded;
-  }
-
-  #noteDrain(): void {
-    if (this.#pipesEnded()) this.#drainedResolve();
   }
 
   /** Fences admission and releases active work only after bounded stop proof. */
@@ -1200,7 +1192,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   /** Native cancellation and correlation spend the work budget; failure-stop proof uses only its reserved tail. */
   async #interruptOnce(active: ActiveTurn, deadline: LifecycleDeadline): Promise<void> {
     if (this.#lost || active.stopReason === 'pi-channel-lost') {
-      if (this.#exitUnproved && (await this.#confirmStopped(deadline))) {
+      if (this.#exitUnproved && (await this.#haltHost(deadline))) {
         this.#exitUnproved = false;
         return;
       }
@@ -1393,7 +1385,7 @@ export class PiResidentBinding implements WorkerResidentSession {
         this.#fenced = true;
         this.#lost = true;
         this.#exitUnproved = true;
-        void this.#confirmStopped();
+        void this.#haltHost();
       }
       return;
     }
@@ -1525,7 +1517,7 @@ export class PiResidentBinding implements WorkerResidentSession {
    * @param error Failure observed while the process was being started.
    */
   async #releaseOrSurface(error: unknown, deadline = stopDeadline(this.#clock)): Promise<void> {
-    if (await this.#confirmStopped(deadline)) throw error;
+    if (await this.#haltHost(deadline)) throw error;
     this.#exitUnproved = true;
     this.#fenced = true;
     this.#lost = true;
@@ -1593,65 +1585,6 @@ export class PiResidentBinding implements WorkerResidentSession {
         this.#markLost();
         reject(new PiAdapterError('Pi host channel is lost.'));
       });
-    });
-  }
-
-  /**
-   * Returns the Turn the Harness fences when a host process may still be live.
-   *
-   * `settled` rejects with the original failure. `interrupt` resolves only after a later stop
-   * is confirmed, and otherwise rejects within the deadline. The Turn runner fences a started Turn whose
-   * interrupt does not prove a stop.
-   */
-  #surfaceUnprovedTurn(error: unknown): WorkerResidentTurn {
-    this.#exitUnproved = true;
-    this.#fenced = true;
-    this.#lost = true;
-    this.#busy = true;
-    const settled = Promise.reject(error);
-    settled.catch(() => undefined);
-    return {
-      interrupt: async (deadline) => {
-        if (await this.#confirmStopped(deadline)) {
-          this.#exitUnproved = false;
-          return;
-        }
-        throw new PiAdapterError('Pi native cleanup was not proved.');
-      },
-      settled,
-    };
-  }
-
-  #waitUntilSpawned(): Promise<void> {
-    const child = this.#child;
-    return new Promise((resolve, reject) => {
-      const fail = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-      const onSpawn = () => {
-        cleanup();
-        resolve();
-      };
-      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        const stderr = redactPiText(
-          Buffer.concat(this.#stderrChunks).toString('utf8'),
-          this.#secrets
-        );
-        fail(new PiAdapterError(`Pi host exited during start (${code ?? signal}). ${stderr}`));
-      };
-      const cleanup = () => {
-        child.off('error', fail);
-        child.off('exit', onExit);
-        child.off('spawn', onSpawn);
-      };
-      if (child.exitCode !== null || child.signalCode !== null) {
-        onExit(child.exitCode, child.signalCode);
-        return;
-      }
-      child.once('error', fail);
-      child.once('exit', onExit);
-      child.once('spawn', onSpawn);
     });
   }
 }
@@ -2024,11 +1957,6 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
 /** Checks a Node filesystem or spawn error without widening unknown exceptions. */
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && 'code' in error;
-}
-
-/** Whether `child.kill` failed because the process had already exited. */
-function isProcessGone(error: unknown): boolean {
-  return isNodeError(error) && error.code === 'ESRCH';
 }
 
 /** Keeps at most 32 diagnostic identities, each a redacted 256-byte UTF-8 prefix. */

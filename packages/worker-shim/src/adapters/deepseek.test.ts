@@ -35,6 +35,7 @@ import type {
 } from '../adapter-registry.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import type { SupervisedProcess } from '../process-supervisor.js';
 import type { RuntimeObservation } from '../runtime-capture.js';
 import {
   failDeepSeekAdmission,
@@ -58,7 +59,6 @@ import {
   deepseekPermissionOutcome,
   deepseekResidentAdapter,
   deepseekSessionUpdateBytes,
-  surfaceUnprovedDeepSeekTurn,
 } from './deepseek.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -293,39 +293,6 @@ describe('deepseek permission and bounds', () => {
       status: 'failed',
       stopReason: 'prompt_failed',
     });
-  });
-
-  it('rejects an unproved stop within the caller deadline so the Harness can fence it', async () => {
-    const surfaced = surfaceUnprovedDeepSeekTurn(new Error('still live'), async () => false);
-    await expect(surfaced.settled).rejects.toThrow('still live');
-    const winner = await Promise.race([
-      surfaced.interrupt(new LifecycleDeadline(20)).then(
-        () => 'resolved',
-        () => 'rejected'
-      ),
-      new Promise((resolve) => setTimeout(() => resolve('escaped deadline'), 150)),
-    ]);
-    expect(winner).toBe('rejected');
-  });
-
-  it('bounds a stalled unproved-stop confirmation by its caller deadline', async () => {
-    const surfaced = surfaceUnprovedDeepSeekTurn(
-      new Error('still live'),
-      async () => new Promise(() => undefined)
-    );
-    const winner = await Promise.race([
-      surfaced.interrupt(new LifecycleDeadline(20)).then(
-        () => 'resolved',
-        () => 'rejected'
-      ),
-      new Promise((resolve) => setTimeout(() => resolve('escaped deadline'), 150)),
-    ]);
-    expect(winner).toBe('rejected');
-  });
-
-  it('resolves interrupt after an unproved stop is confirmed', async () => {
-    const surfaced = surfaceUnprovedDeepSeekTurn(new Error('stopped later'), async () => true);
-    await expect(surfaced.interrupt()).resolves.toBeUndefined();
   });
 });
 
@@ -740,33 +707,36 @@ describe('deepseek resident adapter', () => {
   it(
     'bounds a short-deadline stop join without another signal owner',
     async () => {
-      const inference = await startSyntheticInference(() => ({ text: 'unused' }));
+      const inference = await startSyntheticInference(() => ({ hang: true }));
       closers.push(() => inference.close());
-      const session = await open(tempRoots(), inference, null);
+      const roots = tempRoots();
+      const session = await open(roots, inference, null);
+      await session.startTurn(
+        turn(roots, inference, 'hang', [], 'tu_00000000-0000-7e49-8268-e35715b55d0c')
+      );
+      await waitFor(() => inference.requests.length > 0);
+      const child = spawnedNativeChild();
+      const killSpy = vi.spyOn(child, 'kill').mockImplementation(() => true);
       const native = session as unknown as {
-        stopPromise: Promise<boolean> | null;
-        stopProcess(deadline: LifecycleDeadline): Promise<boolean>;
-        stopProcessOnce(): Promise<boolean>;
+        haltHost(deadline: LifecycleDeadline): Promise<boolean>;
       };
-      let release: (stopped: boolean) => void = () => undefined;
-      const owner = new Promise<boolean>((resolve) => {
-        release = resolve;
-      });
-      native.stopPromise = owner;
-      const signalOwner = vi.spyOn(native, 'stopProcessOnce');
+      const firstStop = native.haltHost(new LifecycleDeadline(300));
       try {
-        const joined = native.stopProcess(new LifecycleDeadline(20));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const callsAfterOwner = killSpy.mock.calls.length;
+        expect(callsAfterOwner).toBe(1);
+        const joined = native.haltHost(new LifecycleDeadline(20));
         const result = await Promise.race([
           joined,
           new Promise<string>((resolve) => setTimeout(() => resolve('join escaped deadline'), 150)),
         ]);
         expect(result).toBe(false);
-        expect(signalOwner).not.toHaveBeenCalled();
+        expect(killSpy.mock.calls.length).toBe(callsAfterOwner);
         expect(session.nativeEvidence?.()).toEqual({ processExited: false });
       } finally {
-        release(true);
-        native.stopPromise = null;
-        signalOwner.mockRestore();
+        killSpy.mockRestore();
+        await firstStop.catch(() => undefined);
+        await session.close().catch(() => undefined);
       }
     },
     LIVE
@@ -1890,12 +1860,12 @@ describe('deepseek resident adapter', () => {
       const sessionId = await nativeSessionId(session);
       const internals = session as unknown as {
         drainBoundary: boolean;
-        stopProcess(): Promise<boolean>;
+        host: SupervisedProcess;
       };
-      const realStop = internals.stopProcess.bind(session);
-      internals.stopProcess = async () => {
+      const realStop = internals.host.stop.bind(internals.host);
+      internals.host.stop = async (options) => {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        return realStop();
+        return realStop(options);
       };
       const closing = session.close();
       await waitFor(() => internals.drainBoundary);
@@ -2086,7 +2056,7 @@ describe('deepseek resident adapter', () => {
       const sessionId = await nativeSessionId(session);
       const native = session as unknown as {
         connection: ClientConnection;
-        stopProcess(): Promise<boolean>;
+        host: SupervisedProcess;
       };
       interceptDeepSeekRequest(
         native.connection.agent,
@@ -2111,10 +2081,10 @@ describe('deepseek resident adapter', () => {
           return result;
         }
       );
-      const nativeStop = native.stopProcess.bind(native);
-      native.stopProcess = async () => {
+      const nativeStop = native.host.stop.bind(native.host);
+      native.host.stop = async (options) => {
         await new Promise((resolve) => setTimeout(resolve, 25));
-        return nativeStop();
+        return nativeStop(options);
       };
       const result = await (await session.startTurn(turn(roots, inference, 'empty', [], 'failed')))
         .settled;
@@ -3139,7 +3109,7 @@ describe('deepseek resident adapter', () => {
       const calls = trackCatalogCalls(session);
       const internals = session as unknown as {
         connection: ClientConnection;
-        stopProcess(): Promise<boolean>;
+        host: SupervisedProcess;
       };
       interceptDeepSeekRequest(
         internals.connection.agent,
@@ -3166,8 +3136,20 @@ describe('deepseek resident adapter', () => {
           } as unknown as AgentRequestResponsesByMethod['session/set_config_option'];
         }
       );
-      const realStop = internals.stopProcess.bind(session);
-      if (kind === 'unproved-stop') internals.stopProcess = async () => false;
+      const trackedHost = internals.host;
+      const realStop = trackedHost.stop.bind(trackedHost);
+      if (kind === 'unproved-stop') {
+        trackedHost.stop = async () => ({
+          stopProved: false,
+          reason: 'root_alive',
+          exitCode: null,
+          exitSignal: null,
+          gracefulExit: false,
+          forcedKill: false,
+          pipesDrained: false,
+          survivorPids: [trackedHost.pid],
+        });
+      }
       try {
         const pending = session.startTurn(
           catalogTurn(roots, inference, [a, b], b, 'must-not-prompt')
@@ -3185,8 +3167,8 @@ describe('deepseek resident adapter', () => {
         expect(calls.some((call) => call.method === 'prompt')).toBe(false);
         expect(inference.requests).toHaveLength(1);
       } finally {
-        internals.stopProcess = realStop;
-        await realStop();
+        trackedHost.stop = realStop;
+        await realStop({ termGraceMs: 0 });
       }
     },
     LIVE

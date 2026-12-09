@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process';
 import { lstat, mkdir, readdir } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { GitFailureExplanation } from '@openkit/worker-protocol';
+import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './lifecycle-deadline.js';
+import { startSupervisedProcess } from './process-supervisor.js';
 
 const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const GIT_TIMEOUT_MS = 20_000;
@@ -501,10 +502,12 @@ async function gitInvocation(
   stdin?: Buffer,
   config: readonly string[] = []
 ): Promise<GitInvocation> {
-  return new Promise((resolveOutput) => {
-    const child = spawn(
-      'git',
-      [
+  const timeoutMs = gitTimeoutMs();
+  let proc: Awaited<ReturnType<typeof startSupervisedProcess>>;
+  try {
+    proc = await startSupervisedProcess({
+      command: 'git',
+      args: [
         '--no-pager',
         '-c',
         'core.fsmonitor=false',
@@ -513,77 +516,94 @@ async function gitInvocation(
         ...config.flatMap((entry) => ['-c', entry]),
         ...argv,
       ],
-      {
-        cwd,
-        env: gitEnvironment(sessionDir, environment),
-        stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-      }
-    );
-    const chunks: Buffer[] = [];
-    let stderr = '';
-    let stderrTruncated = false;
-    let settled = false;
-    let failure: GitFailureKind | null = null;
-    const finish = (ok: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timeout);
-      resolveOutput({
-        failure: ok ? null : failure,
-        ok,
-        stderr,
-        stderrTruncated,
-        stdout: Buffer.concat(chunks),
-      });
+      cwd,
+      env: gitEnvironment(sessionDir, environment),
+      stdio: stdin ? 'pipes' : 'ignore-stdin',
+    });
+  } catch {
+    return {
+      failure: 'spawn',
+      ok: false,
+      stderr: '',
+      stderrTruncated: false,
+      stdout: Buffer.alloc(0),
     };
-    const abort = () => {
-      if (settled) {
-        return;
-      }
-      failure = 'timeout';
-      child.kill('SIGKILL');
-    };
-    const timeout = setTimeout(abort, gitTimeoutMs());
+  }
 
-    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length + chunk.toString('utf8').length > GIT_STDERR_LIMIT) {
-        stderrTruncated = true;
+  const chunks: Buffer[] = [];
+  let stderr = '';
+  let stderrTruncated = false;
+  let failure: GitFailureKind | null = null;
+
+  proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+  proc.stderr.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    if (stderr.length + text.length > GIT_STDERR_LIMIT) {
+      stderrTruncated = true;
+    }
+    if (stderr.length < GIT_STDERR_LIMIT) {
+      stderr += text;
+      if (stderr.length > GIT_STDERR_LIMIT) {
+        stderr = stderr.slice(0, GIT_STDERR_LIMIT);
       }
-      if (stderr.length < GIT_STDERR_LIMIT) {
-        stderr += chunk.toString('utf8');
-        if (stderr.length > GIT_STDERR_LIMIT) {
-          stderr = stderr.slice(0, GIT_STDERR_LIMIT);
-        }
-      }
-    });
-    child.stdin?.on('error', () => {
-      if (settled || failure === 'timeout') {
-        return;
-      }
-      failure = 'spawn';
-      child.kill('SIGKILL');
-    });
-    child.on('error', () => {
-      failure = 'spawn';
-      finish(false);
-    });
-    child.on('close', (exitCode, signal) => {
-      if (failure === 'timeout' || failure === 'spawn') {
-        finish(false);
-        return;
-      }
-      if (exitCode === 0 && !signal) {
-        finish(true);
-        return;
-      }
-      failure = signal ? 'signal' : 'exit';
-      finish(false);
-    });
-    child.stdin?.end(stdin);
+    }
   });
+  proc.stdin?.on('error', () => {
+    if (failure !== null) return;
+    failure = 'spawn';
+    void proc.stop({
+      deadline: new LifecycleDeadline(
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+      ),
+      termGraceMs: 0,
+    });
+  });
+  proc.stdin?.end(stdin);
+
+  const natural = await proc.waitForNaturalExit(new LifecycleDeadline(timeoutMs, 0));
+  if (!natural.stopProved) {
+    failure ??= 'timeout';
+    await proc.stop({
+      deadline: new LifecycleDeadline(
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+        LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+      ),
+      termGraceMs: 0,
+    });
+    return {
+      failure,
+      ok: false,
+      stderr,
+      stderrTruncated,
+      stdout: Buffer.concat(chunks),
+    };
+  }
+  if (failure === 'spawn') {
+    return {
+      failure: 'spawn',
+      ok: false,
+      stderr,
+      stderrTruncated,
+      stdout: Buffer.concat(chunks),
+    };
+  }
+  if (natural.exitCode === 0 && !natural.exitSignal) {
+    return {
+      failure: null,
+      ok: true,
+      stderr,
+      stderrTruncated,
+      stdout: Buffer.concat(chunks),
+    };
+  }
+  return {
+    failure: natural.exitSignal ? 'signal' : 'exit',
+    ok: false,
+    stderr,
+    stderrTruncated,
+    stdout: Buffer.concat(chunks),
+  };
 }
 
 /**

@@ -1,24 +1,35 @@
 /** Subprocess oracle: uncaught stream errors and rejections fail the whole probe. */
 import assert from 'node:assert/strict';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ClientConnection } from '@agentclientprotocol/sdk';
+import { makePrivateTreeDirectory, removePrivateTree } from '@openkit/storage';
 import type { WorkerResidentSession, WorkerResidentTurnInput } from '../adapter-registry.js';
+import {
+  cleanupOwnedDirectory,
+  createOwnedDirectory,
+  type SupervisedProcess,
+} from '../process-supervisor.js';
 import { startSyntheticInference } from '../test-support/inference.js';
 import { DEEPSEEK_SESSION_UPDATE_LIMIT_BYTES, deepseekResidentAdapter } from './deepseek.js';
 
 const scenario = process.argv[1] ?? '';
-const root = mkdtempSync(join(tmpdir(), 'deepseek-fault-'));
-for (const name of ['state', 'control', 'work']) mkdirSync(join(root, name));
+const unproved = scenario.endsWith('-unproved');
+const ownedRoot = await createOwnedDirectory({ prefix: 'deepseek-fault-' });
+const root = ownedRoot.path;
+for (const name of ['state', 'control', 'work']) {
+  await makePrivateTreeDirectory(join(root, name));
+}
 const inference = await startSyntheticInference(() =>
   scenario.startsWith('idle-') ? { text: 'done' } : { hang: true }
 );
 let session: WorkerResidentSession | undefined;
-let child: ChildProcessWithoutNullStreams | undefined;
+let host: SupervisedProcess | undefined;
+let originalStop: SupervisedProcess['stop'] | undefined;
+let postCleanupPath = root;
+let probeCleanupDone = false;
 try {
   session = await deepseekResidentAdapter.openSession({
     agentSessionId: 'fault-probe',
@@ -58,13 +69,12 @@ try {
   };
   const active = await session.startTurn(input);
   const internals = session as unknown as {
-    child: ChildProcessWithoutNullStreams;
+    host: SupervisedProcess;
     outbound: PassThrough;
-    stopProcess(): Promise<boolean>;
     connection: ClientConnection;
     promptRequestId: number;
   };
-  child = internals.child;
+  host = internals.host;
   for (let attempt = 0; inference.requests.length === 0 && attempt < 500; attempt++)
     await delay(10);
   assert.ok(inference.requests.length > 0, 'real native prompt reached inference');
@@ -80,28 +90,43 @@ try {
     }
   );
   if (scenario.startsWith('idle-')) await observed;
-  const unproved = scenario.endsWith('-unproved');
-  const originalStop = internals.stopProcess.bind(session);
+  const realHost = host;
+  const boundStop = realHost.stop.bind(realHost);
+  originalStop = boundStop;
   let resolveEnteredStop!: () => void;
   const enteredStop = new Promise<void>((resolve) => {
     resolveEnteredStop = resolve;
   });
-  internals.stopProcess = async (...args: Parameters<typeof originalStop>) => {
+  realHost.stop = async (options) => {
     resolveEnteredStop();
-    if (unproved) return false;
-    return originalStop(...args);
+    if (unproved) {
+      return {
+        stopProved: false,
+        reason: 'root_alive',
+        exitCode: null,
+        exitSignal: null,
+        gracefulExit: false,
+        forcedKill: false,
+        pipesDrained: false,
+        survivorPids: [realHost.pid],
+      };
+    }
+    return boundStop(options);
   };
   const stoppedHost =
     scenario.startsWith('close') ||
     scenario.startsWith('content') ||
     scenario.startsWith('overflow');
-  if (stoppedHost) child.kill('SIGSTOP');
+  if (stoppedHost) process.kill(realHost.pid, 'SIGSTOP');
   let invalidForwarded = false;
   const base = scenario.replace(/^idle-/, '').replace(/-unproved$/, '');
   if (base === 'write')
-    child.stdin.emit('error', Object.assign(new Error('injected pipe failure'), { code: 'EPIPE' }));
-  else if (base === 'read') child.stdout.destroy(new Error('injected read failure'));
-  else if (base === 'premature-close') child.stdout.emit('close');
+    realHost.stdin?.emit(
+      'error',
+      Object.assign(new Error('injected pipe failure'), { code: 'EPIPE' })
+    );
+  else if (base === 'read') realHost.stdout.destroy(new Error('injected read failure'));
+  else if (base === 'premature-close') realHost.stdout.emit('close');
   else if (base === 'transport')
     internals.outbound.destroy(new Error('injected transport failure'));
   else if (base === 'close') {
@@ -161,7 +186,7 @@ try {
       },
     };
     if (base === 'additive') {
-      child.stdout.emit(
+      realHost.stdout.emit(
         'data',
         Buffer.from(
           `${JSON.stringify({ jsonrpc: '2.0', method: 'future/notification', params: { extension: true }, extra: {} })}\n${JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', extra: {} }, extra: {} })}\n`
@@ -172,7 +197,7 @@ try {
       assert.equal((await session.nativeHandle()).state, 'ready');
       console.log('PROBE-PASS', scenario);
     } else if (base === 'typed-id') {
-      child.stdout.emit(
+      realHost.stdout.emit(
         'data',
         Buffer.from(
           `${JSON.stringify({ jsonrpc: '2.0', id: String(id), result: { stopReason: 'end_turn' } })}\n`
@@ -180,7 +205,7 @@ try {
       );
       await delay(100);
       assert.equal(outcome, 'pending', 'a string id cannot settle a numeric request');
-      child.stdout.emit(
+      realHost.stdout.emit(
         'data',
         Buffer.from(
           `${JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })}\n`
@@ -208,7 +233,7 @@ try {
           if (bytes.toString('utf8').includes(frame)) invalidForwarded = true;
         });
       }
-      child.stdout.emit('data', Buffer.from(`${frame}\n`));
+      realHost.stdout.emit('data', Buffer.from(`${frame}\n`));
     }
   }
   if (base !== 'typed-id' && base !== 'additive') {
@@ -247,17 +272,38 @@ try {
       await assert.rejects(fenced.settled);
       assert.equal(inference.requests.length, 1, 'fenced admission sends no new prompt');
     } else await assert.rejects(session.startTurn(input));
+    if (unproved) {
+      const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: false });
+      probeCleanupDone = true;
+      postCleanupPath = dirResult.path;
+      assert.equal(dirResult.cleaned, false);
+    }
     console.log('PROBE-PASS', scenario);
   }
-  internals.stopProcess = originalStop;
 } finally {
-  if (child && child.exitCode === null && child.signalCode === null) {
-    child.kill('SIGKILL');
-    await new Promise<void>((resolve) => child?.once('exit', () => resolve()));
+  if (host && originalStop) {
+    host.stop = originalStop;
+  }
+  if (host && host.state() !== 'absent') {
+    try {
+      process.kill(host.pid, 'SIGCONT');
+    } catch {
+      // Already exited.
+    }
+    await host.stop({ termGraceMs: 0 });
   }
   await session?.close().catch(() => undefined);
   await inference.close();
-  rmSync(root, { recursive: true, force: true });
+  const stopProved = !host || host.state() === 'absent';
+  if (!probeCleanupDone) {
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, {
+      stopProved: !unproved && stopProved,
+    });
+    postCleanupPath = dirResult.path;
+  }
+  if (unproved && stopProved) {
+    await removePrivateTree(postCleanupPath);
+  }
 }
 
 /** A probe deadline that never leaves a timer running after the deciding observation. */

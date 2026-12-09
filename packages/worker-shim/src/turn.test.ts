@@ -18,7 +18,7 @@ import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID } from './adapters/opencode
 import { projectPiTurnSettlement } from './adapters/pi.js';
 import type { SandboxIntegrationClient } from './integration-client.js';
 import { emitRuntimeFact } from './runtime-capture.js';
-import { redactDiagnosticOutput, runResidentTurn } from './turn.js';
+import { isNativeSettlementUnknown, redactDiagnosticOutput, runResidentTurn } from './turn.js';
 
 const CAUSE_CANARIES = [
   'sk-FAKE_40e1',
@@ -894,5 +894,137 @@ it.each([undefined, 0])(
           (record.event.data as { content: { state: string } }).content.state === 'unavailable'
       )
     ).toBe(true);
+  }
+);
+
+// Anchors: docs/core/fault-tolerance.md#release-by-proof, docs/core/sandbox.md#draining
+it.each([false, true])(
+  'W7 retains turnDirectory on unproved native settlement stop and removes it only when stopProved=%s',
+  async (stopProved) => {
+    const root = mkdtempSync(join(tmpdir(), 'turn-w7-quiescence-'));
+    const turnDir = join(root, 'turn-slot');
+    mkdirSync(turnDir, { recursive: true });
+    writeFileSync(join(turnDir, 'active-child-artifact.txt'), 'still-writing');
+    const lineage = {
+      workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
+      threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
+      turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
+      agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      packageSnapshotId: 'pkg_w7',
+    };
+    const packagePath = join(root, 'package.json');
+    writeFileSync(
+      packagePath,
+      JSON.stringify({
+        control: {
+          adapter: { kind: 'openkit-worker-shim', targetRuntime: 'pi' },
+          mode: 'sandbox-integration',
+          bindings: {
+            capabilities: {
+              pathPrefix: '/capabilities/',
+              tokenRef: 'runtime://openkit/capability-token',
+            },
+            inference: {
+              pathPrefix: '/inference/',
+              tokenRef: 'runtime://openkit/inference-token',
+            },
+            workerControl: {
+              pathPrefix: '/worker-control/',
+              tokenRef: 'runtime://openkit/worker-control-token',
+            },
+          },
+        },
+        llm: {
+          mode: 'gateway',
+          preferredLogicalModelId: 'model',
+          routes: [
+            {
+              id: 'route',
+              model: 'model',
+              providerInstanceId: 'provider',
+              credentialVisibility: 'placeholder',
+              endpoint: { kind: 'openai-compatible', upstream: { kind: 'nanocore-gateway' } },
+            },
+          ],
+        },
+        observability: {
+          captureCoverage: { scope: 'workspace', value: 'off' },
+          evidence: {},
+        },
+        agent: { runtimeKind: 'pi', runtimeVersion: 'authored' },
+        runtime: {
+          image: { kind: 'reference', ref: 'fixture:tag', pullPolicy: 'never' },
+          command: { argv: ['openkit-worker-shim'], workingDirectory: root },
+        },
+        extensions: { openkit: { turnInput: 'w7 check' } },
+        scope: lineage,
+      })
+    );
+    let caught: unknown;
+    try {
+      await runResidentTurn({
+        adapterId: 'pi',
+        packagePath,
+        lineage,
+        sessionDir: join(root, 'capture'),
+        turnDirectory: turnDir,
+        credentialValues: [],
+        environment: {},
+        nativeEnvironment: null,
+        runtimeEnvironmentNames: new Set(),
+        signal: new AbortController().signal,
+        tokens: {
+          capabilityToken: 'capability-value',
+          controlToken: 'control-value',
+          inferenceToken: 'inference-value',
+        },
+        onStarted() {},
+        onTurnBarrier() {},
+        integration: {
+          ready: Promise.resolve(),
+          bindTurnRouteTokens() {},
+          clearTurnRouteTokens() {},
+          async drainTurn() {
+            return 0;
+          },
+        } as unknown as SandboxIntegrationClient,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ accepted: true, diagnostics: [], schemaVersion: 2 }),
+        }),
+        resident: {
+          exited: new Promise<void>(() => undefined),
+          childState: () => 'unknown',
+          close: async () => undefined,
+          nativeHandle: async () => ({ state: 'unknown' }),
+          startTurn: async () => {
+            const settled = Promise.reject(new Error('native settlement lost'));
+            settled.catch(() => undefined);
+            return {
+              interrupt: async () => {
+                if (!stopProved) throw new Error('native stop unproved');
+              },
+              settled,
+            };
+          },
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    try {
+      expect(caught).toBeInstanceOf(Error);
+      expect(isNativeSettlementUnknown(caught)).toBe(!stopProved);
+      if (stopProved) {
+        expect(() => readFileSync(join(turnDir, 'active-child-artifact.txt'), 'utf8')).toThrow();
+      } else {
+        expect(readFileSync(join(turnDir, 'active-child-artifact.txt'), 'utf8')).toBe(
+          'still-writing'
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 );

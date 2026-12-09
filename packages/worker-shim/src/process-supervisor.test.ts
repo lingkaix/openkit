@@ -1,0 +1,752 @@
+// openkit-test-platform: posix
+/**
+ * Contract witnesses for packages/worker-shim/src/process-supervisor.ts.
+ *
+ * Anchors:
+ * - docs/core/fault-tolerance.md#release-by-proof
+ * - docs/core/sandbox.md#draining
+ */
+
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
+import {
+  cleanupOwnedDirectory,
+  createOwnedDirectory,
+  ProcessSpawnError,
+  startSupervisedProcess,
+  surfaceUnprovedTurn,
+} from './process-supervisor.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: vi.fn(actual.readFileSync),
+    readdirSync: vi.fn(actual.readdirSync),
+  };
+});
+
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const REPO_ROOT = resolve(PACKAGE_ROOT, '..', '..');
+const VITEST_GLOBAL_SETUP = join(REPO_ROOT, 'tests', 'support', 'vitest-global-setup.mjs');
+const requireFromShim = createRequire(join(PACKAGE_ROOT, 'package.json'));
+const VITEST_DIR = dirname(requireFromShim.resolve('vitest/package.json'));
+
+const cleanupPaths: string[] = [];
+const trackedSurvivors: Array<{ readonly pid: number; readonly startTimeTicks: string }> = [];
+
+function parseProcStatText(statText: string): {
+  readonly state: string;
+  readonly ppid: number;
+  readonly pgrp: number;
+  readonly session: number;
+  readonly startTimeTicks: string;
+} | null {
+  const closeParen = statText.lastIndexOf(')');
+  if (closeParen < 0 || closeParen + 2 >= statText.length) return null;
+  const fields = statText
+    .slice(closeParen + 2)
+    .trim()
+    .split(/\s+/u);
+  if (fields.length < 20) return null;
+  return {
+    state: fields[0]!,
+    ppid: Number(fields[1]),
+    pgrp: Number(fields[2]),
+    session: Number(fields[3]),
+    startTimeTicks: fields[19]!,
+  };
+}
+
+function readRealProcStat(pid: number) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return parseProcStatText(typeof raw === 'string' ? raw : String(raw));
+  } catch {
+    return null;
+  }
+}
+
+function killVerifiedSurvivor(pid: number, startTimeTicks: string): void {
+  const current = readRealProcStat(pid);
+  if (!current || current.startTimeTicks !== startTimeTicks) return;
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Already exited.
+  }
+}
+
+function processIsGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+class FakeWorkerClock implements WorkerClock {
+  #nowMs = 1_000;
+  #epochMs = 1_700_000_000_000;
+  readonly #sleepers = new Set<{
+    readonly wakeAt: number;
+    readonly resolve: () => void;
+    readonly cleanup: () => void;
+  }>();
+
+  now(): number {
+    return this.#nowMs;
+  }
+
+  epochMs(): number {
+    return this.#epochMs;
+  }
+
+  pendingSleepers(): number {
+    return this.#sleepers.size;
+  }
+
+  sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        this.#sleepers.delete(entry);
+        reject(signal?.reason ?? new Error('aborted'));
+      };
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const entry = {
+        wakeAt: this.#nowMs + ms,
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        cleanup,
+      };
+      this.#sleepers.add(entry);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async advance(ms: number): Promise<void> {
+    this.#nowMs += ms;
+    this.#epochMs += ms;
+    for (const sleeper of [...this.#sleepers]) {
+      if (sleeper.wakeAt <= this.#nowMs) {
+        this.#sleepers.delete(sleeper);
+        sleeper.resolve();
+      }
+    }
+    await delay(10);
+  }
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+  vi.mocked(fs.readFileSync).mockImplementation(actualFs.readFileSync);
+  vi.mocked(fs.readdirSync).mockImplementation(actualFs.readdirSync);
+  for (const survivor of trackedSurvivors.splice(0)) {
+    killVerifiedSurvivor(survivor.pid, survivor.startTimeTicks);
+  }
+  for (const path of cleanupPaths.splice(0)) {
+    rmSync(path, { recursive: true, force: true });
+  }
+});
+
+describe('process-supervisor contract witnesses', () => {
+  it.each(['closed-stdio', 'inherited-stdout'] as const)(
+    'W1 reaps reparented double-fork + setpgid grandchildren (%s) before pipe drain',
+    async (mode) => {
+      const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w1-'));
+      cleanupPaths.push(dir);
+      const pidFile = join(dir, 'grandchild.json');
+      const grandchildScript = [
+        `const fs = require('node:fs');`,
+        `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+        `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+        `setInterval(() => {}, 1000);`,
+      ].join(' ');
+      const redirect =
+        mode === 'closed-stdio' ? '>/dev/null 2>&1 </dev/null' : '2>/dev/null </dev/null';
+      const bashCmd = `set -m; exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(grandchildScript)} ${redirect} &`;
+      const leaderScript = [
+        `const { spawn } = require('node:child_process');`,
+        `spawn('bash', ['-c', ${JSON.stringify(bashCmd)}], { stdio: ['ignore', 'inherit', 'ignore'] });`,
+        `setInterval(() => {}, 1000);`,
+      ].join(' ');
+
+      const proc = await startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', leaderScript],
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+
+      for (let i = 0; i < 80 && !existsSync(pidFile); i++) await delay(25);
+      await delay(40);
+      expect(existsSync(pidFile)).toBe(true);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+        pid: number;
+        startTimeTicks: string;
+      };
+      trackedSurvivors.push(recorded);
+
+      const beforeStat = readRealProcStat(recorded.pid);
+      expect(beforeStat).not.toBeNull();
+      expect(beforeStat?.ppid).not.toBe(proc.pid);
+      expect(beforeStat?.pgrp).not.toBe(proc.pid);
+      expect(beforeStat?.session).toBe(proc.pid);
+
+      const stopped = await proc.stop({
+        deadline: new LifecycleDeadline(2_000, 1_000),
+        termGraceMs: 150,
+      });
+      expect(stopped.stopProved).toBe(true);
+      expect(stopped.pipesDrained).toBe(true);
+      expect(stopped.survivorPids).toEqual([]);
+      expect(proc.state()).toBe('absent');
+      expect(processIsGone(recorded.pid)).toBe(true);
+    }
+  );
+
+  it('W2 enforces PID-reuse-safe startTimeTicks before child walks, individual signals, or non-leader group kills', async () => {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w2-'));
+    cleanupPaths.push(dir);
+
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    const rootStat = readRealProcStat(proc.pid)!;
+    trackedSurvivors.push({ pid: proc.pid, startTimeTicks: rootStat.startTimeTicks });
+
+    const recycledSeedPid = 999_991;
+    const victimChildPid = 999_992;
+    const wrappedTicks = String(BigInt(rootStat.startTimeTicks) + 50_000n);
+    const earlyTicks = String(BigInt(rootStat.startTimeTicks) - 100n);
+
+    vi.mocked(fs.readdirSync).mockImplementation(((targetPath: fs.PathLike, options?: unknown) => {
+      if (String(targetPath) === '/proc') {
+        const real = actualFs.readdirSync('/proc');
+        return [...real, String(recycledSeedPid), String(victimChildPid)] as never;
+      }
+      return actualFs.readdirSync(targetPath, options as never);
+    }) as typeof fs.readdirSync);
+
+    vi.mocked(fs.readFileSync).mockImplementation(((
+      targetPath: fs.PathOrFileDescriptor,
+      options?: unknown
+    ) => {
+      const textPath = String(targetPath);
+      if (textPath === `/proc/${recycledSeedPid}/stat`) {
+        // Different session AND startTimeTicks earlier than root: must be rejected before walking victimChildPid.
+        return `${recycledSeedPid} (recycled) S 1 ${recycledSeedPid} ${recycledSeedPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${earlyTicks} 0 0\n` as never;
+      }
+      if (textPath === `/proc/${victimChildPid}/stat`) {
+        return `${victimChildPid} (victim) S ${recycledSeedPid} ${recycledSeedPid} ${recycledSeedPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${wrappedTicks} 0 0\n` as never;
+      }
+      return actualFs.readFileSync(targetPath, options as never);
+    }) as typeof fs.readFileSync);
+
+    const killSpy = vi.spyOn(process, 'kill');
+    const stopped = await proc.stop({
+      deadline: new LifecycleDeadline(1_500, 800),
+      termGraceMs: 100,
+    });
+    expect(stopped.stopProved).toBe(true);
+    const signaledPids = killSpy.mock.calls.map(([target]) => target);
+    expect(signaledPids).not.toContain(recycledSeedPid);
+    expect(signaledPids).not.toContain(-recycledSeedPid);
+    expect(signaledPids).not.toContain(victimChildPid);
+    expect(signaledPids).not.toContain(-victimChildPid);
+
+    // Subcase B: wrapped root startTimeTicks proves session ended and sends zero signals; non-leader spawnOverride never sends -pid.
+    killSpy.mockClear();
+    const nonLeader = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const nonLeaderStat = readRealProcStat(nonLeader.pid!)!;
+    trackedSurvivors.push({ pid: nonLeader.pid!, startTimeTicks: nonLeaderStat.startTimeTicks });
+    const wrappedProc = await startSupervisedProcess({
+      command: process.execPath,
+      args: [],
+      env: {},
+      spawnOverride: () => nonLeader,
+    });
+    vi.mocked(fs.readFileSync).mockImplementation(((
+      targetPath: fs.PathOrFileDescriptor,
+      options?: unknown
+    ) => {
+      if (String(targetPath) === `/proc/${nonLeader.pid}/stat`) {
+        return `${nonLeader.pid} (wrapped) S 1 ${nonLeader.pid} ${nonLeader.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${String(BigInt(nonLeaderStat.startTimeTicks) + 999n)} 0 0\n` as never;
+      }
+      return actualFs.readFileSync(targetPath, options as never);
+    }) as typeof fs.readFileSync);
+    nonLeader.stdout.destroy();
+    nonLeader.stderr.destroy();
+    await wrappedProc.stop({ deadline: new LifecycleDeadline(300, 150), termGraceMs: 50 });
+    expect(killSpy.mock.calls.map(([target]) => target)).not.toContain(-nonLeader.pid!);
+    expect(killSpy.mock.calls.map(([target]) => target)).not.toContain(nonLeader.pid!);
+  });
+
+  it('W3 distinguishes cwd_invalid, executable_missing, permission_denied, and pre-aborted signal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w3-'));
+    cleanupPaths.push(dir);
+    const nonExec = join(dir, 'not-executable.sh');
+    writeFileSync(nonExec, '#!/bin/sh\necho hi\n');
+    chmodSync(nonExec, 0o600);
+
+    await expect(
+      startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        cwd: join(dir, 'missing-cwd'),
+        env: {},
+      })
+    ).rejects.toMatchObject({
+      kind: 'cwd_invalid',
+      neverStarted: true,
+    });
+
+    await expect(
+      startSupervisedProcess({
+        command: join(dir, 'missing-binary'),
+        args: [],
+        cwd: dir,
+        env: {},
+      })
+    ).rejects.toMatchObject({
+      kind: 'executable_missing',
+      code: 'ENOENT',
+      neverStarted: true,
+    });
+
+    await expect(
+      startSupervisedProcess({
+        command: nonExec,
+        args: [],
+        cwd: dir,
+        env: {},
+      })
+    ).rejects.toMatchObject({
+      kind: 'permission_denied',
+      code: 'EACCES',
+      neverStarted: true,
+    });
+
+    const aborted = new AbortController();
+    aborted.abort(new Error('cancelled before launch'));
+    const spawnSpy = vi.fn();
+    await expect(
+      startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        cwd: dir,
+        env: {},
+        signal: aborted.signal,
+        spawnOverride: spawnSpy,
+      })
+    ).rejects.toBeInstanceOf(ProcessSpawnError);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it('W4(a) races graceful and escalates SIGTERM -> SIGKILL on spec.clock with default createLifecycleDeadline and 0 pending timers', async () => {
+    const clock = new FakeWorkerClock();
+    const trapper = [
+      `process.on('SIGTERM', () => {});`,
+      `process.stdout.write('ready\\n');`,
+      `setInterval(() => {}, 1000);`,
+    ].join(' ');
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', trapper],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      clock,
+    });
+    const stat = readRealProcStat(proc.pid)!;
+    trackedSurvivors.push({ pid: proc.pid, startTimeTicks: stat.startTimeTicks });
+
+    await new Promise<void>((resolveReady) => {
+      const onData = (chunk: Buffer) => {
+        if (chunk.toString('utf8').includes('ready')) {
+          proc.stdout.off('data', onData);
+          resolveReady();
+        }
+      };
+      proc.stdout.on('data', onData);
+    });
+
+    // Omit `deadline` so default createLifecycleDeadline(..., spec.clock) binds to FakeWorkerClock (REV-PROC-SUP-R2).
+    let settled = false;
+    const stopping = proc
+      .stop({
+        graceful: () => new Promise<void>(() => undefined),
+        termGraceMs: 200,
+      })
+      .then((res) => {
+        settled = true;
+        return res;
+      });
+
+    await delay(30);
+    expect(settled).toBe(false);
+
+    // Advance workRemainingMs (nativeStopMs 10_000 - nativeStopCleanupTailMs 4_000 = 6_000 ms) so graceful times out into SIGTERM.
+    await clock.advance(
+      LIFECYCLE_DEFAULTS.nativeStopMs - LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
+    );
+    expect(settled).toBe(false);
+    expect(processIsGone(proc.pid)).toBe(false);
+
+    // Advance termGraceMs (200 ms) on FakeWorkerClock so SIGTERM escalates to SIGKILL.
+    await clock.advance(200);
+    for (let i = 0; i < 40 && !settled; i++) {
+      await clock.advance(25);
+    }
+    const result = await stopping;
+    expect(result.stopProved).toBe(true);
+    expect(result.forcedKill).toBe(true);
+    expect(result.exitSignal).toBe('SIGKILL');
+    expect(clock.pendingSleepers()).toBe(0);
+    expect(processIsGone(proc.pid)).toBe(true);
+  });
+
+  it('W4(b) sends SIGKILL only with zero SIGTERM when termGraceMs is 0', async () => {
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("up\\n"); setInterval(() => {}, 1000);'],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    const stat = readRealProcStat(proc.pid)!;
+    trackedSurvivors.push({ pid: proc.pid, startTimeTicks: stat.startTimeTicks });
+    await new Promise<void>((resolveReady) => {
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (chunk.toString('utf8').includes('up')) resolveReady();
+      });
+    });
+
+    const killSpy = vi.spyOn(process, 'kill');
+    const result = await proc.stop({
+      deadline: new LifecycleDeadline(1_500, 1_500),
+      termGraceMs: 0,
+    });
+    expect(result.stopProved).toBe(true);
+    expect(result.exitSignal).toBe('SIGKILL');
+    const signals = killSpy.mock.calls.map(([, sig]) => sig);
+    expect(signals).not.toContain('SIGTERM');
+    expect(signals).toContain('SIGKILL');
+  });
+
+  it('W5(a) preserves complete 128 KiB stdout tails across rapid child exit', async () => {
+    const proc = await startSupervisedProcess({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write(Buffer.alloc(131072, 65)); process.exit(0);'],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    const chunks: Buffer[] = [];
+    proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const result = await proc.waitForNaturalExit(new LifecycleDeadline(2_000, 500));
+    expect(result.stopProved).toBe(true);
+    expect(result.pipesDrained).toBe(true);
+    expect(result.exitCode).toBe(0);
+    expect(Buffer.concat(chunks).length).toBe(131_072);
+  });
+
+  it.each(['stop', 'waitForNaturalExit'] as const)(
+    'W5(b) reports stopProved: false, reason: pipes_undrained, and survivorPids: [] when a setsid escapee holds stdout (%s)',
+    async (method) => {
+      const dir = mkdtempSync(join(tmpdir(), 'proc-sup-w5b-'));
+      cleanupPaths.push(dir);
+      const survivorFile = join(dir, 'survivor.json');
+      const holderScript = [
+        `const fs = require('node:fs');`,
+        `const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');`,
+        `const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/);`,
+        `fs.writeFileSync(${JSON.stringify(survivorFile)}, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));`,
+        `setInterval(() => {}, 1000);`,
+      ].join(' ');
+      const intermediateScript = [
+        `const { spawn } = require('node:child_process');`,
+        `const child = spawn(process.execPath, ['-e', ${JSON.stringify(holderScript)}], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] });`,
+        `child.unref();`,
+        `process.exit(0);`,
+      ].join(' ');
+      const parentScript = [
+        `const { spawnSync } = require('node:child_process');`,
+        `const fs = require('node:fs');`,
+        `spawnSync(process.execPath, ['-e', ${JSON.stringify(intermediateScript)}], { stdio: ['ignore', 'inherit', 'ignore'] });`,
+        `const wait = () => fs.existsSync(${JSON.stringify(survivorFile)}) ? process.exit(0) : setTimeout(wait, 10);`,
+        `wait();`,
+      ].join(' ');
+
+      const proc = await startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', parentScript],
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+      for (let i = 0; i < 80 && !existsSync(survivorFile); i++) await delay(25);
+      expect(existsSync(survivorFile)).toBe(true);
+      const survivor = JSON.parse(readFileSync(survivorFile, 'utf8')) as {
+        pid: number;
+        startTimeTicks: string;
+      };
+      trackedSurvivors.push(survivor);
+
+      const killSpy = vi.spyOn(process, 'kill');
+      const budget = new LifecycleDeadline(250, 120);
+      const result =
+        method === 'stop'
+          ? await proc.stop({ deadline: budget })
+          : await proc.waitForNaturalExit(budget);
+
+      if (method === 'waitForNaturalExit') {
+        expect(killSpy).not.toHaveBeenCalled();
+      }
+      expect(result.stopProved).toBe(false);
+      expect(result.reason).toBe('pipes_undrained');
+      expect(result.pipesDrained).toBe(false);
+      expect(result.survivorPids).toEqual([]);
+      expect(proc.state()).toBe('unknown');
+      expect(proc.stdout.destroyed).toBe(true);
+    }
+  );
+
+  it('W6 refuses symlink swaps and replaced (dev, ino) directories during cleanupOwnedDirectory', async () => {
+    const outer = mkdtempSync(join(tmpdir(), 'proc-sup-w6-'));
+    cleanupPaths.push(outer);
+    const victim = join(outer, 'victim');
+    mkdirSync(victim);
+    writeFileSync(join(victim, 'precious.txt'), 'keep');
+
+    // Case (a): symlink replacement
+    const ownedA = await createOwnedDirectory({ parentDir: outer, prefix: 'owned-a-' });
+    rmSync(ownedA.path, { recursive: true, force: true });
+    symlinkSync(victim, ownedA.path, 'dir');
+    const resA = await cleanupOwnedDirectory(ownedA, { stopProved: true });
+    expect(resA).toEqual({
+      cleaned: false,
+      status: 'refused_identity_mismatch',
+      path: ownedA.path,
+    });
+    expect(readFileSync(join(victim, 'precious.txt'), 'utf8')).toBe('keep');
+
+    // Case (b): directory replaced with a different inode
+    const ownedB = await createOwnedDirectory({ parentDir: outer, prefix: 'owned-b-' });
+    const movedOriginal = join(outer, 'held-original-inode');
+    fs.renameSync(ownedB.path, movedOriginal);
+    mkdirSync(ownedB.path);
+    writeFileSync(join(ownedB.path, 'replacement.txt'), 'do-not-delete');
+    expect(lstatSync(ownedB.path, { bigint: true }).ino).not.toBe(ownedB.ino);
+    const resB = await cleanupOwnedDirectory(ownedB, { stopProved: true });
+    expect(resB).toEqual({
+      cleaned: false,
+      status: 'refused_identity_mismatch',
+      path: ownedB.path,
+    });
+    expect(readFileSync(join(ownedB.path, 'replacement.txt'), 'utf8')).toBe('do-not-delete');
+  });
+
+  it('W7 quarantines unproved prefix roots outside openkit-vitest-* across full Vitest teardown and retains exactPath in place', async () => {
+    const outer = mkdtempSync(join(tmpdir(), 'proc-sup-w7-outer-'));
+    cleanupPaths.push(outer);
+
+    // Subcase A: exactPath is retained in place and never deleted or relocated on stopProved: false.
+    const exactDir = join(outer, 'turn-dir');
+    const exactOwned = await createOwnedDirectory({ exactPath: exactDir });
+    writeFileSync(join(exactDir, 'live.txt'), 'active-turn');
+    const exactRes = await cleanupOwnedDirectory(exactOwned, { stopProved: false });
+    expect(exactRes).toEqual({
+      cleaned: false,
+      status: 'retained_unproved',
+      path: resolve(exactDir),
+    });
+    expect(readFileSync(join(exactDir, 'live.txt'), 'utf8')).toBe('active-turn');
+
+    // Subcase B: full child Vitest invocation with tests/support/vitest-global-setup.mjs.
+    const vitestTmpParent = join(outer, 'vitest-tmp-parent');
+    mkdirSync(vitestTmpParent);
+    const fixtureProject = join(outer, 'vitest-project');
+    mkdirSync(fixtureProject);
+    const observedJson = join(outer, 'observed.json');
+    const vitestEntryUrl = pathToFileURL(join(VITEST_DIR, 'dist', 'index.js')).href;
+    const supervisorDistCheck = join(PACKAGE_ROOT, 'src', 'process-supervisor.ts');
+    const supervisorUrl = pathToFileURL(supervisorDistCheck).href;
+
+    writeFileSync(
+      join(fixtureProject, 'quarantine.test.ts'),
+      [
+        `import { writeFileSync } from 'node:fs';`,
+        `import { tmpdir } from 'node:os';`,
+        `import { join } from 'node:path';`,
+        `import { expect, test } from ${JSON.stringify(vitestEntryUrl)};`,
+        `import { cleanupOwnedDirectory, createOwnedDirectory } from ${JSON.stringify(supervisorUrl)};`,
+        `test('quarantines outside openkit-vitest-*', async () => {`,
+        `  const runTmp = tmpdir();`,
+        `  const owned = await createOwnedDirectory({ parentDir: runTmp, prefix: 'unproved-fixture-' });`,
+        `  writeFileSync(join(owned.path, 'evidence.txt'), 'must-survive-global-teardown');`,
+        `  const res = await cleanupOwnedDirectory(owned, { stopProved: false });`,
+        `  expect(res.cleaned).toBe(false);`,
+        `  expect(res.status).toBe('quarantined');`,
+        `  writeFileSync(${JSON.stringify(observedJson)}, JSON.stringify({`,
+        `    runTmp,`,
+        `    originalPath: owned.path,`,
+        `    quarantinedPath: res.path,`,
+        `    dev: String(owned.dev),`,
+        `    ino: String(owned.ino),`,
+        `  }));`,
+        `});`,
+      ].join('\n')
+    );
+    writeFileSync(
+      join(fixtureProject, 'vitest.config.mjs'),
+      `export default { test: { globalSetup: [${JSON.stringify(VITEST_GLOBAL_SETUP)}], include: ['quarantine.test.ts'], pool: 'forks', maxWorkers: 1, fileParallelism: false } };\n`
+    );
+
+    const childRun = spawnSync(process.execPath, [join(VITEST_DIR, 'vitest.mjs'), 'run'], {
+      cwd: fixtureProject,
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        TMPDIR: vitestTmpParent,
+        TMP: vitestTmpParent,
+        TEMP: vitestTmpParent,
+      },
+    });
+    expect(childRun.status, childRun.stdout + childRun.stderr).toBe(0);
+    const observed = JSON.parse(readFileSync(observedJson, 'utf8')) as {
+      runTmp: string;
+      originalPath: string;
+      quarantinedPath: string;
+      dev: string;
+      ino: string;
+    };
+    expect(existsSync(observed.runTmp)).toBe(false);
+    expect(existsSync(observed.quarantinedPath)).toBe(true);
+    expect(dirname(observed.quarantinedPath)).toBe(realpathSync(vitestTmpParent));
+    const survivingStat = lstatSync(observed.quarantinedPath, { bigint: true });
+    expect(String(survivingStat.dev)).toBe(observed.dev);
+    expect(String(survivingStat.ino)).toBe(observed.ino);
+    expect(readFileSync(join(observed.quarantinedPath, 'evidence.txt'), 'utf8')).toBe(
+      'must-survive-global-teardown'
+    );
+  }, 45_000);
+
+  it('W8 escapes Git-worktree TMPDIR ancestors in createOwnedDirectory({ prefix })', async () => {
+    const fakeRepo = mkdtempSync(join(tmpdir(), 'proc-sup-w8-git-'));
+    cleanupPaths.push(fakeRepo);
+    mkdirSync(join(fakeRepo, '.git'));
+    const nestedTmp = join(fakeRepo, 'nested-tmp');
+    mkdirSync(nestedTmp);
+
+    const owned = await createOwnedDirectory({ parentDir: nestedTmp, prefix: 'escaped-' });
+    cleanupPaths.push(owned.path);
+    expect(owned.path.startsWith(`${realpathSync(fakeRepo)}/`)).toBe(false);
+    expect(owned.realParent.startsWith(`${realpathSync(fakeRepo)}/`)).toBe(false);
+
+    const gitCheck = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: owned.path,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CEILING_DIRECTORIES: owned.realParent,
+      },
+    });
+    expect(gitCheck.status).not.toBe(0);
+  });
+
+  it('migrated helper unit tests: surfaceUnprovedTurn, synthetic non-exiting peer, and fail-closed joiner timeout', async () => {
+    // 1. surfaceUnprovedTurn rejects settled, bounds stalled confirmStopped by deadline, and resolves once later proved.
+    const unproved = surfaceUnprovedTurn(
+      new Error('still live'),
+      async () => false,
+      'Native stop was not proved.'
+    );
+    await expect(unproved.settled).rejects.toThrow('still live');
+    await expect(unproved.interrupt()).rejects.toThrow('Native stop was not proved.');
+
+    const stalled = surfaceUnprovedTurn(
+      new Error('still live'),
+      () => new Promise<boolean>(() => undefined),
+      'Stalled stop remained unproved.'
+    );
+    await expect(stalled.settled).rejects.toThrow('still live');
+    const winner = await Promise.race([
+      stalled.interrupt(new LifecycleDeadline(25)).then(
+        () => 'resolved',
+        () => 'rejected'
+      ),
+      delay(200).then(() => 'escaped'),
+    ]);
+    expect(winner).toBe('rejected');
+
+    const laterProved = surfaceUnprovedTurn(
+      new Error('stopped later'),
+      async () => true,
+      'Native stop was not proved.'
+    );
+    await expect(laterProved.settled).rejects.toThrow('stopped later');
+    await expect(laterProved.interrupt()).resolves.toBeUndefined();
+
+    // 2. Synthetic EventEmitter peer via spawnOverride that never emits exit returns stopProved: false and leaks 0 listeners.
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      stdio: [new PassThrough(), new PassThrough(), new PassThrough()],
+      exitCode: null,
+      signalCode: null,
+      kill: vi.fn(() => true),
+    }) as unknown as ChildProcess;
+
+    const synthetic = await startSupervisedProcess({
+      command: 'synthetic-peer',
+      args: [],
+      env: {},
+      spawnOverride: () => fakeChild,
+    });
+    const firstStop = synthetic.stop({
+      deadline: new LifecycleDeadline(120, 120),
+      termGraceMs: 40,
+    });
+    // 3. Joining caller with a shorter 15 ms deadline resolves stopProved: false (join_timeout) without starting another signal owner.
+    const shortJoin = await synthetic.stop({
+      deadline: new LifecycleDeadline(15, 15),
+      termGraceMs: 40,
+    });
+    expect(shortJoin.stopProved).toBe(false);
+    expect(shortJoin.reason).toBe('join_timeout');
+
+    const finalStop = await firstStop;
+    expect(finalStop.stopProved).toBe(false);
+    expect(fakeChild.listenerCount('exit')).toBe(0);
+  });
+});

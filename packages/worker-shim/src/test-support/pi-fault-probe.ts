@@ -1,31 +1,40 @@
 /** Isolated scripted-peer fault probe for the Pi resident adapter. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { removePrivateTree } from '@openkit/storage';
 import type { WorkerResidentSession, WorkerResidentTurnInput } from '../adapter-registry.js';
 import { createPiResidentAdapter } from '../adapters/pi.js';
 import { LifecycleDeadline } from '../lifecycle-deadline.js';
+import { cleanupOwnedDirectory, createOwnedDirectory } from '../process-supervisor.js';
 import { probeDeadline } from './fault-probe-runner.js';
 import { waitForPiHostReadiness } from './pi-host-readiness.js';
 
 const scenario = process.argv[1] ?? '';
-const root = mkdtempSync(join(tmpdir(), 'pi-fault-'));
+const ownedRoot = await createOwnedDirectory({ prefix: 'pi-fault-' });
+const root = ownedRoot.path;
 for (const name of ['state', 'control', 'work', 'home']) mkdirSync(join(root, name));
-const pidFile = join(root, 'peer.pid');
+const pidFileName = 'peer.json';
+const pidFile = join(root, pidFileName);
 
 const peerPath = join(root, 'peer.mjs');
 writeFileSync(
   peerPath,
   `
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
 
 const mode = process.env.PI_FAULT_SCENARIO ?? '';
 const pidFile = process.env.PI_FAULT_PID_FILE ?? '';
-if (pidFile) writeFileSync(pidFile, String(process.pid));
+if (pidFile) {
+  const stat = readFileSync('/proc/' + process.pid + '/stat', 'utf8');
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\\s+/u);
+  writeFileSync(pidFile, JSON.stringify({ pid: process.pid, startTimeTicks: fields[19] }));
+}
 
 const channel = new Socket({ fd: 3, readable: true, writable: true });
 let opened = false;
@@ -96,6 +105,43 @@ setInterval(() => {}, 1_000);
 const cred = (seed: string) => createHash('sha256').update(seed).digest('base64url');
 let session: WorkerResidentSession | undefined;
 let observedChannel: Duplex | undefined;
+let postCleanupPath = root;
+let probeCleanupDone = false;
+
+async function reapVerifiedPeer(filePath: string): Promise<boolean> {
+  if (!existsSync(filePath)) return true;
+  const { pid, startTimeTicks } = JSON.parse(readFileSync(filePath, 'utf8')) as {
+    pid: number;
+    startTimeTicks: string;
+  };
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 2)
+      .trim()
+      .split(/\s+/u);
+    if (fields[19] === startTimeTicks) {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return true;
+  }
+  for (let i = 0; i < 80; i++) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat
+        .slice(stat.lastIndexOf(')') + 2)
+        .trim()
+        .split(/\s+/u);
+      if (fields[19] !== startTimeTicks || fields[0] === 'Z') return true;
+    } catch {
+      return true;
+    }
+    await delay(25);
+  }
+  return false;
+}
 
 try {
   let readiness: Promise<void> | undefined;
@@ -161,7 +207,10 @@ try {
   };
 
   const active = await session.startTurn(input);
-  const peerPid = Number(readFileSync(pidFile, 'utf8').trim());
+  const { pid: peerPid } = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+    pid: number;
+    startTimeTicks: string;
+  };
   assert.ok(peerPid > 0, 'scripted Pi peer PID must be recorded');
 
   let outcome: 'pending' | 'fulfilled' | 'rejected' = 'pending';
@@ -203,6 +252,10 @@ try {
     assert.notEqual(session.childState(), 'absent', 'unproved stop must not report absent');
     assert.equal((await session.nativeHandle()).state, 'unknown');
     await assert.rejects(session.startTurn(input), 'binding must refuse reuse after unproved stop');
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: false });
+    probeCleanupDone = true;
+    postCleanupPath = dirResult.path;
+    assert.equal(dirResult.cleaned, false);
   } else {
     assert.equal(outcome, 'fulfilled', 'proved fault stop must settle failed result');
     assert.equal(typeof settled === 'object' && settled?.status, 'failed');
@@ -214,16 +267,15 @@ try {
 
   console.log('PROBE-PASS scripted-peer pi', scenario);
 } finally {
-  if (existsSync(pidFile)) {
-    const peerPid = Number(readFileSync(pidFile, 'utf8').trim());
-    if (peerPid > 0) {
-      try {
-        process.kill(peerPid, 'SIGKILL');
-      } catch {
-        // Already exited.
-      }
-    }
-  }
   await session?.close().catch(() => undefined);
-  rmSync(root, { recursive: true, force: true });
+  const unproved = scenario === 'unproved-stop';
+  const stopProved = !unproved && session?.childState() === 'absent';
+  if (!probeCleanupDone) {
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved });
+    postCleanupPath = dirResult.path;
+  }
+  const reaped = await reapVerifiedPeer(join(postCleanupPath, pidFileName));
+  if (unproved && reaped && existsSync(postCleanupPath)) {
+    await removePrivateTree(postCleanupPath);
+  }
 }

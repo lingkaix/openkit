@@ -1,16 +1,19 @@
 /** Isolated scripted-peer fault probe for the Codex resident adapter. */
 import assert from 'node:assert/strict';
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removePrivateTree } from '@openkit/storage';
 import type { WorkerResidentSession, WorkerResidentTurnInput } from '../adapter-registry.js';
 import { openCodexResidentSession } from '../adapters/codex.js';
 import { LifecycleDeadline } from '../lifecycle-deadline.js';
+import { cleanupOwnedDirectory, createOwnedDirectory } from '../process-supervisor.js';
 import { probeDeadline } from './fault-probe-runner.js';
 
 const scenario = process.argv[1] ?? '';
-const root = mkdtempSync(join(tmpdir(), 'codex-fault-'));
+const ownedRoot = await createOwnedDirectory({ prefix: 'codex-fault-' });
+const root = ownedRoot.path;
 for (const name of ['state', 'control', 'work', 'home']) mkdirSync(join(root, name));
 
 const peerPath = join(root, 'peer.mjs');
@@ -71,7 +74,9 @@ setInterval(() => {}, 1_000);
 
 let session: WorkerResidentSession | undefined;
 let child: ChildProcessWithoutNullStreams | undefined;
-let realKill: ChildProcessWithoutNullStreams['kill'] | undefined;
+const unproved = scenario === 'unproved-stop' || scenario === 'unproved-stop-on-fault';
+let postCleanupPath = root;
+let probeCleanupDone = false;
 
 try {
   session = await openCodexResidentSession(
@@ -103,7 +108,6 @@ try {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
         child = spawned;
-        realKill = spawned.kill.bind(spawned);
         return spawned;
       },
     }
@@ -134,7 +138,7 @@ try {
   };
 
   const active = await session.startTurn(input);
-  assert.ok(child && realKill, 'scripted Codex peer must be spawned');
+  assert.ok(child && typeof child.pid === 'number', 'scripted Codex peer must be spawned');
 
   let outcome: 'pending' | 'fulfilled' | 'rejected' = 'pending';
   const observed = active.settled.then(
@@ -148,7 +152,6 @@ try {
     }
   );
 
-  const unproved = scenario === 'unproved-stop' || scenario === 'unproved-stop-on-fault';
   if (unproved) {
     child.kill = (() => true) as ChildProcessWithoutNullStreams['kill'];
   }
@@ -163,7 +166,7 @@ try {
     scenario === 'premature-close' ||
     scenario === 'unproved-stop-on-fault'
   ) {
-    realKill('SIGUSR2');
+    process.kill(child.pid, 'SIGUSR2');
   } else if (scenario === 'barrier-timeout') {
     await active.interrupt(new LifecycleDeadline(350, 200));
   } else if (scenario === 'unproved-stop') {
@@ -187,6 +190,10 @@ try {
     if (fencedStart.kind === 'turn') {
       await assert.rejects(fencedStart.turn.settled, 'fenced Turn settlement must reject');
     }
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved: false });
+    probeCleanupDone = true;
+    postCleanupPath = dirResult.path;
+    assert.equal(dirResult.cleaned, false);
   } else {
     assert.equal(outcome, 'fulfilled', 'proved fault stop must settle failed result');
     assert.equal(typeof settled === 'object' && settled?.status, 'failed');
@@ -198,11 +205,25 @@ try {
 
   console.log('PROBE-PASS scripted-peer codex', scenario);
 } finally {
-  if (child && realKill && child.exitCode === null && child.signalCode === null) {
+  if (child && Object.hasOwn(child, 'kill')) {
+    Reflect.deleteProperty(child, 'kill');
+  }
+  if (child && child.exitCode === null && child.signalCode === null) {
     const exited = new Promise<void>((resolve) => child?.once('exit', () => resolve()));
-    realKill('SIGKILL');
+    child.kill('SIGKILL');
     await probeDeadline(exited, 2_000, undefined);
   }
   await session?.close().catch(() => undefined);
-  rmSync(root, { recursive: true, force: true });
+  const stopProved = !unproved && (!child || child.exitCode !== null || child.signalCode !== null);
+  if (!probeCleanupDone) {
+    const dirResult = await cleanupOwnedDirectory(ownedRoot, { stopProved });
+    postCleanupPath = dirResult.path;
+  }
+  if (
+    unproved &&
+    (!child || child.exitCode !== null || child.signalCode !== null) &&
+    existsSync(postCleanupPath)
+  ) {
+    await removePrivateTree(postCleanupPath);
+  }
 }

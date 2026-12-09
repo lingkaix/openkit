@@ -1,5 +1,6 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { isRecord } from '@openkit/protocol';
@@ -25,6 +26,12 @@ import { CodexRuntimeCapture } from '../codex-runtime-capture.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
+import {
+  type ProcessStopResult,
+  type SupervisedProcess,
+  startSupervisedProcess,
+  surfaceUnprovedTurn,
+} from '../process-supervisor.js';
 import { validateTurnReasoningEffort } from '../reasoning-effort.js';
 import { NativeRuntimeCapture, runtimeRef } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
@@ -467,7 +474,7 @@ class CodexResidentSession implements WorkerResidentSession {
   private readonly resolveExited: () => void;
   private threadId: string | null = null;
   private rolloutPath: string | null = null;
-  private child: ChildProcessWithoutNullStreams | null;
+  private readonly proc: SupervisedProcess;
   private nativeLogs: NativeRuntimeCapture | null = null;
   private nativeLogSource = '';
   private phase: 'running' | 'stopping' | 'absent' | 'unknown' = 'running';
@@ -489,11 +496,10 @@ class CodexResidentSession implements WorkerResidentSession {
   private persistencePreservingClose = false;
   private orderlyStop = false;
   private closeEvidenceLost = false;
-  /** True while an intentional stop is in progress, so that exit is not a host failure. */
-  private suppressExit = false;
+  /** Count of intentional stops currently in flight, so their exits are not host failures. */
+  private activeStops = 0;
   /** A stop did not observe process exit. Close must fail so the Harness fences. */
   private exitUnproved = false;
-  private stopInFlight: Promise<boolean> | null = null;
   private unusable = false;
   private active = false;
   private steering = false;
@@ -537,19 +543,25 @@ class CodexResidentSession implements WorkerResidentSession {
 
   constructor(
     private readonly open: WorkerResidentOpenInput,
-    child: ChildProcessWithoutNullStreams,
+    proc: SupervisedProcess,
+    transportEvents: EventEmitter,
     private readonly stopGraceMs = CODEX_STOP_GRACE_MS,
     private readonly launch: CodexResidentLaunch = {}
   ) {
-    this.child = child;
+    this.proc = proc;
     this.secrets = [open.loopback.inferenceCredential, open.loopback.capabilityCredential];
     let resolveExited: (value: void | PromiseLike<void>) => void = () => undefined;
     this.exited = new Promise<void>((resolve) => {
       resolveExited = resolve;
     });
     this.resolveExited = () => resolveExited();
+    const rpcChild = Object.assign(transportEvents, {
+      stdin: proc.stdin!,
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+    }) as unknown as ChildProcessWithoutNullStreams;
     this.rpc = new CodexAppServer(
-      child,
+      rpcChild,
       this.secrets,
       (method, params) => this.onNotification(method, params),
       (reason) => {
@@ -596,10 +608,10 @@ class CodexResidentSession implements WorkerResidentSession {
           }
         : undefined
     );
-    child.stdout.once('end', () => {
+    proc.stdout.once('end', () => {
       this.stdoutEnded = true;
     });
-    child.stderr.on('data', (bytes: Buffer) => {
+    proc.stderr.on('data', (bytes: Buffer) => {
       void this.nativeLogs
         ?.write(this.nativeLogSource, bytes, {
           harness: 'codex',
@@ -609,24 +621,25 @@ class CodexResidentSession implements WorkerResidentSession {
         })
         .catch(() => undefined);
     });
-    child.stderr.once('end', () => {
+    proc.stderr.once('end', () => {
       this.nativeLogs?.end(this.nativeLogSource);
       this.stderrEnded = true;
     });
-    child.stdout.once('error', () => {
+    proc.stdout.once('error', () => {
       this.pipeFailure = true;
     });
-    child.stderr.once('error', () => {
+    proc.stderr.once('error', () => {
       this.pipeFailure = true;
     });
-    child.on('exit', (code, signal) => {
-      this.processExited = true;
-      this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
-      this.phase = 'absent';
-      this.child = null;
-      if (!this.invalidation) this.failWaiters('process-exited');
-      if (!this.closing && !this.suppressExit) this.resolveExited();
-    });
+  }
+
+  handleHostExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.processExited) return;
+    this.processExited = true;
+    this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
+    this.phase = this.proc.state() === 'unknown' ? 'unknown' : 'absent';
+    if (!this.invalidation) this.failWaiters('process-exited');
+    if (!this.closing && this.activeStops === 0) this.resolveExited();
   }
 
   childState(): 'absent' | 'running' | 'stopping' | 'unknown' {
@@ -654,8 +667,14 @@ class CodexResidentSession implements WorkerResidentSession {
    * A thread id whose file is still absent stays `pending`.
    */
   async nativeHandle(): Promise<WorkerNativeHandle> {
-    const child = this.child;
-    if (this.exitUnproved || this.phase !== 'running' || this.unusable || this.closing)
+    if (
+      this.exitUnproved ||
+      this.processExited ||
+      this.phase !== 'running' ||
+      this.proc.state() !== 'running' ||
+      this.unusable ||
+      this.closing
+    )
       return { state: 'unknown' };
     let exists: boolean;
     try {
@@ -667,8 +686,9 @@ class CodexResidentSession implements WorkerResidentSession {
       return { state: 'unknown' };
     }
     if (
-      child !== this.child ||
-      !this.processIsLive() ||
+      this.exitUnproved ||
+      this.processExited ||
+      this.proc.state() !== 'running' ||
       this.phase !== 'running' ||
       this.unusable ||
       this.closing
@@ -704,7 +724,8 @@ class CodexResidentSession implements WorkerResidentSession {
         this.lastTerminal &&
         !this.active &&
         !this.unusable &&
-        this.processIsLive()
+        !this.processExited &&
+        this.proc.state() === 'running'
       ) {
         const history = await this.rpc.request(
           'thread/read',
@@ -725,7 +746,7 @@ class CodexResidentSession implements WorkerResidentSession {
     } catch {
       retained = undefined;
     }
-    const stopped = await this.stopProcess(deadline, retained !== undefined);
+    const stopped = await this.haltHost(deadline, retained !== undefined);
     this.itemText.clear();
     this.earlyTerminal = null;
     if (!stopped || this.exitUnproved) {
@@ -1025,8 +1046,13 @@ class CodexResidentSession implements WorkerResidentSession {
     this.recordLifecycleFact = containTurnLifecycleRecorder(input.recordLifecycleFact);
     const effort = validateTurnReasoningEffort(input);
     if (this.closing) throw new Error('Codex binding is closing.');
-    if (this.exitUnproved && this.processIsLive()) {
-      return this.surfaceLive(new Error('Codex runtime is unavailable.'));
+    if (this.exitUnproved && !this.processExited && this.proc.state() !== 'absent') {
+      this.noteExitUnproved();
+      return surfaceUnprovedTurn(
+        new Error('Codex runtime is unavailable.'),
+        (deadline) => this.haltHost(deadline),
+        'Codex interrupt stop remains unproved.'
+      );
     }
     const nativeLogin = input.llmRoute.credentialVisibility === 'runtime-token';
     if (
@@ -1215,7 +1241,7 @@ class CodexResidentSession implements WorkerResidentSession {
         ) => {
           if (this.currentTurnId === turnId) this.interruptRequested = true;
           if (this.unusable || this.phase !== 'running') {
-            if (!(await this.stopProcess(deadline)))
+            if (!(await this.haltHost(deadline)))
               throw new Error('Codex interrupt stop remains unproved.');
             return;
           }
@@ -1713,7 +1739,7 @@ class CodexResidentSession implements WorkerResidentSession {
         ? controlDeadline(this.invalidation, deadline.remainingMs())
         : this.invalidation;
     }
-    this.invalidation = this.stopProcess(deadline).then((stopped) => {
+    this.invalidation = this.haltHost(deadline).then((stopped) => {
       if (!stopped) {
         this.noteExitUnproved();
         const error = new Error('Codex native settlement stop remains unproved.');
@@ -1737,7 +1763,7 @@ class CodexResidentSession implements WorkerResidentSession {
     secrets: readonly string[]
   ): Promise<void> {
     this.unusable = true;
-    if (!(await this.stopProcess())) {
+    if (!(await this.haltHost())) {
       this.noteExitUnproved();
       return;
     }
@@ -1748,14 +1774,13 @@ class CodexResidentSession implements WorkerResidentSession {
 
   /** Stops the process before a Turn rejection that may already have been accepted. */
   private async abandonUnaccepted(error: unknown): Promise<WorkerResidentTurn> {
-    if (await this.stopProcess()) throw error;
-    return this.surfaceLive(error);
-  }
-
-  /** Returns the unproved-stop Turn and remembers that close must not report success. */
-  private surfaceLive(error: unknown): WorkerResidentTurn {
+    if (await this.haltHost()) throw error;
     this.noteExitUnproved();
-    return surfaceUnprovedCodexTurn(error, (deadline) => this.stopProcess(deadline));
+    return surfaceUnprovedTurn(
+      error,
+      (deadline) => this.haltHost(deadline),
+      'Codex interrupt stop remains unproved.'
+    );
   }
 
   private noteExitUnproved(): void {
@@ -1763,189 +1788,69 @@ class CodexResidentSession implements WorkerResidentSession {
     if (this.phase !== 'absent') this.phase = 'unknown';
   }
 
-  /** Whether the dedicated process has not exited. */
-  private processIsLive(): boolean {
-    const child = this.child;
-    if (!child || typeof child.pid !== 'number') return false;
-    return !childHasExited(child);
-  }
-
   /**
-   * SIGTERM, then SIGKILL. True only when no process remains. A missed exit is false.
-   * One in-flight stop is shared so a fence interrupt and close observe the same result.
+   * Bounded session-closure stop via `process-supervisor`. Shares one in-flight stop across
+   * concurrent interrupt and close joiners without adopting a later outcome after join timeout.
    */
-  private stopProcess(
+  private async haltHost(
     deadline = new LifecycleDeadline(this.stopGraceMs * 2),
     orderly = false
   ): Promise<boolean> {
-    let work: Promise<boolean>;
-    if (this.stopInFlight) {
-      work = controlDeadline(this.stopInFlight, deadline.remainingMs()).catch(() => false);
-    } else {
-      this.stopInFlight = this.stopProcessOnce(deadline, orderly).finally(() => {
-        this.stopInFlight = null;
-      });
-      work = this.stopInFlight;
-    }
-    return work.then((stopped) => {
-      this.processExitEvaluated = true;
-      return stopped;
-    });
-  }
-
-  private async stopProcessOnce(deadline: LifecycleDeadline, orderly: boolean): Promise<boolean> {
-    const child = this.child;
-    if (!child || typeof child.pid !== 'number' || childHasExited(child)) {
-      this.child = null;
+    if (this.processExited && this.proc.state() === 'absent') {
       this.phase = 'absent';
+      this.processExitEvaluated = true;
       return true;
     }
-    this.suppressExit = true;
-    this.phase = 'stopping';
+    this.activeStops += 1;
+    if (this.phase !== 'absent') this.phase = 'stopping';
+    let result: ProcessStopResult;
     try {
-      child.stdin.end();
-    } catch {
-      // stdin may already be closed.
+      if (orderly) {
+        const workMs = deadline.workRemainingMs();
+        const tailMs = Math.min(this.stopGraceMs * 2, Math.max(0, deadline.remainingMs() - workMs));
+        const orderlyDeadline = new LifecycleDeadline(workMs + tailMs, tailMs);
+        result = await this.proc.stop({
+          deadline: orderlyDeadline,
+          termGraceMs: this.stopGraceMs,
+          graceful: () => {
+            try {
+              this.proc.stdin?.end();
+            } catch {
+              // stdin may already be closed.
+            }
+          },
+        });
+        this.orderlyStop =
+          result.stopProved &&
+          result.gracefulExit &&
+          result.exitCode === 0 &&
+          result.exitSignal === null;
+        if (result.stopProved) {
+          this.pipesDrainEvaluated = true;
+        }
+      } else {
+        try {
+          this.proc.stdin?.end();
+        } catch {
+          // stdin may already be closed.
+        }
+        const signalDeadline = new LifecycleDeadline(deadline.remainingMs(this.stopGraceMs * 2));
+        result = await this.proc.stop({
+          deadline: signalDeadline,
+          termGraceMs: this.stopGraceMs,
+        });
+      }
+    } finally {
+      this.activeStops -= 1;
     }
-    this.orderlyStop = orderly && (await waitCodexChildExit(child, deadline.workRemainingMs()));
-    const stopped =
-      this.orderlyStop || (await confirmCodexChildStopped(child, this.stopGraceMs, deadline));
-    if (stopped && orderly) {
-      await Promise.all([
-        waitCodexPipeEnd(child.stdout, deadline),
-        waitCodexPipeEnd(child.stderr, deadline),
-      ]);
-      this.pipesDrainEvaluated = true;
-    }
-    this.orderlyStop &&= child.exitCode === 0 && child.signalCode === null;
-    this.suppressExit = false;
-    if (stopped || childHasExited(child)) {
-      this.child = null;
+    this.processExitEvaluated = true;
+    if (result.stopProved) {
       this.phase = 'absent';
       return true;
     }
     this.phase = 'unknown';
     return false;
   }
-}
-
-function childHasExited(child: CodexStoppableChild): boolean {
-  return child.exitCode !== null || child.signalCode !== null;
-}
-
-/** Whether `child.kill` failed because the process had already exited. */
-function isProcessGone(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === 'ESRCH'
-  );
-}
-
-function signalChild(child: CodexStoppableChild, signal: NodeJS.Signals): boolean {
-  try {
-    return child.kill(signal) || childHasExited(child);
-  } catch (error) {
-    return isProcessGone(error) || childHasExited(child);
-  }
-}
-
-/**
- * Child that can be signaled and observed. The real `codex` process satisfies this, and tests
- * pass a peer that never emits `exit` to prove the unconfirmed stop.
- */
-export interface CodexStoppableChild {
-  exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
-  kill(signal?: NodeJS.Signals | number): boolean;
-  once(event: 'exit', listener: () => void): unknown;
-  off(event: 'exit', listener: () => void): unknown;
-}
-
-/**
- * SIGTERM, then SIGKILL. Returns true only after the exit event. `graceMs` is the wait after
- * SIGTERM and again after SIGKILL. A child that never emits `exit` returns false.
- *
- * @param child Process to stop.
- * @param graceMs Bound for each signal. Production uses two seconds.
- * @param deadline Remaining enclosing cleanup budget; signal waits never restart it.
- * @returns Whether the process is gone.
- */
-export async function confirmCodexChildStopped(
-  child: CodexStoppableChild,
-  graceMs = CODEX_STOP_GRACE_MS,
-  deadline = new LifecycleDeadline(graceMs * 2)
-): Promise<boolean> {
-  if (childHasExited(child)) return true;
-  if (!signalChild(child, 'SIGTERM')) return childHasExited(child);
-  if (await waitCodexChildExit(child, deadline.remainingMs(graceMs))) return true;
-  signalChild(child, 'SIGKILL');
-  return waitCodexChildExit(child, deadline.remainingMs(graceMs));
-}
-
-/** Observes process exit under the enclosing monotonic budget, releasing its listener on expiry. */
-async function waitCodexChildExit(child: CodexStoppableChild, ms: number): Promise<boolean> {
-  if (childHasExited(child)) return true;
-  if (ms <= 0) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onExit: () => void = () => undefined;
-  try {
-    return await new Promise<boolean>((resolve) => {
-      onExit = () => resolve(childHasExited(child));
-      child.once('exit', onExit);
-      timer = setTimeout(() => resolve(childHasExited(child)), ms);
-    });
-  } finally {
-    clearTimeout(timer);
-    child.off('exit', onExit);
-  }
-}
-
-/** Observes readable EOF independently of the child's exit; close alone does not prove drain. */
-async function waitCodexPipeEnd(
-  pipe: ChildProcessWithoutNullStreams['stdout'],
-  deadline: LifecycleDeadline
-): Promise<void> {
-  if (pipe.readableEnded || pipe.destroyed) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onEnd: () => void = () => undefined;
-  try {
-    await new Promise<void>((resolve) => {
-      onEnd = resolve;
-      pipe.once('end', onEnd);
-      pipe.once('close', onEnd);
-      timer = setTimeout(resolve, deadline.remainingMs());
-    });
-  } finally {
-    clearTimeout(timer);
-    pipe.off('end', onEnd);
-    pipe.off('close', onEnd);
-  }
-}
-
-/**
- * Turn surfaced when a stop did not prove that the native process exited. `settled` rejects
- * with the original failure. `interrupt` resolves only after a later stop is confirmed, and
- * otherwise rejects with bounded uncertainty so the Harness fences the unproved stop.
- *
- * @param error Failure that must not be reported as a clean refusal while the process may be live.
- * @param confirmStopped Later stop attempt used by the Harness interrupt.
- * @returns A resident Turn the Harness treats as accepted only so it can fence the stop.
- */
-export function surfaceUnprovedCodexTurn(
-  error: unknown,
-  confirmStopped: (deadline?: LifecycleDeadline) => Promise<boolean>
-): WorkerResidentTurn {
-  const settled = Promise.reject(error);
-  settled.catch(() => undefined);
-  return {
-    interrupt: async (deadline) => {
-      if (await confirmStopped(deadline)) return;
-      throw new Error('Codex interrupt stop remains unproved.');
-    },
-    settled,
-  };
 }
 
 /** Optional launch override used to drive a scripted peer. Production does not set it. */
@@ -2032,27 +1937,58 @@ export async function openCodexResidentSession(
     const identity = await readNeutralWorkerIdentity();
     await mkdir(input.stateRoot, { recursive: true, mode: 0o700 });
     await projectCodexIdentity(input.stateRoot, identity);
-    const child = (
-      launch?.spawnProcess ??
-      ((binary, args, options) =>
-        spawn(binary, [...args], {
-          ...options,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }) as ChildProcessWithoutNullStreams)
-    )(
-      launch?.binaryPath ?? CODEX_PRODUCTION_BINARY,
-      codexLaunchArguments(Boolean(input.hostManagedLogin), launch?.nativeLoginTransportBaseUrl),
-      {
+    const transportEvents = new EventEmitter();
+    let sessionRef: CodexResidentSession | null = null;
+    let earlyExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null =
+      null;
+    let proc: SupervisedProcess;
+    try {
+      proc = await startSupervisedProcess({
+        command: launch?.binaryPath ?? CODEX_PRODUCTION_BINARY,
+        args: codexLaunchArguments(
+          Boolean(input.hostManagedLogin),
+          launch?.nativeLoginTransportBaseUrl
+        ),
         cwd: input.stateRoot,
         env: codexChildEnvironment(input.environment, input.stateRoot),
-      }
-    );
+        onExit: (info) => {
+          transportEvents.emit('exit');
+          if (sessionRef) sessionRef.handleHostExit(info.code, info.signal);
+          else earlyExit = info;
+        },
+        ...(launch?.spawnProcess
+          ? {
+              spawnOverride: (command, args, options) => {
+                const spawned = launch.spawnProcess!(command, args, {
+                  cwd: options.cwd ?? input.stateRoot,
+                  env: options.env,
+                });
+                spawned.on('error', (error) => transportEvents.emit('error', error));
+                return spawned;
+              },
+            }
+          : {}),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Codex session.open failed.';
+      const withoutThread = resumeThreadId
+        ? message.split(resumeThreadId).join('[thread]')
+        : message;
+      throw new Error(redactDiagnostic(withoutThread, secrets).slice(0, 300));
+    }
     const session = new CodexResidentSession(
       input,
-      child,
+      proc,
+      transportEvents,
       launch?.stopGraceMs ?? CODEX_STOP_GRACE_MS,
       launch
     );
+    sessionRef = session;
+    if (earlyExit) {
+      const observedExit: { readonly code: number | null; readonly signal: NodeJS.Signals | null } =
+        earlyExit;
+      session.handleHostExit(observedExit.code, observedExit.signal);
+    }
     const deadline = new LifecycleDeadline(
       launch?.setupTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeOpenMs
     );
