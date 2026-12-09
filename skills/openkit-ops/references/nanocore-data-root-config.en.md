@@ -128,7 +128,7 @@ Every configured model needs a known positive `limit.context`. For an uncatalogu
 
 Provider IDs, upstream model IDs, routes, and credential references are private control-plane data. Workers and product model selectors receive logical model IDs from `gateway.jsonc` instead.
 
-Supported OpenAI Codex and xAI subscription profiles use `kind: "oauth"`, omit `baseUrl` and `secretRef`, and bind an account slot through `extensions.openkit.subscriptionAccount.accountSlotId`. See [Provider Subscription Accounts](legacy:legacy:docs/specs/20260721-provider_subscription_accounts.md).
+Supported OpenAI Codex and xAI subscription profiles use `kind: "oauth"`, omit `baseUrl` and `secretRef`, and bind an account slot through `extensions.openkit.subscriptionAccount.accountSlotId`. See [Provider Subscription Accounts](legacy:docs/specs/20260721-provider_subscription_accounts.md).
 
 Both subscription providers expose on-demand quota through the public account-quota operation and the Settings Gateway destination. The result separates observation time from optional reset times; missing values remain absent, and a temporary quota-read failure does not block inference. Use the existing account slot and pi-ai authentication rather than copying credentials or reading a vendor billing page. See the [subscription quota workflow](nanocore-operations.en.md#inspect-subscription-quota-and-costs).
 
@@ -430,7 +430,7 @@ Runtime config reload validates a complete next snapshot and publishes it only w
 
 The Settings configuration surface can list, read, validate, create, and revision-protect supported files. `server.jsonc` may be updated but is not created through the file endpoint. Validation checks both the individual schema and the composed runtime snapshot, including missing references, duplicate IDs, and invalid logical-model bindings. The last-known-good runtime snapshot remains active when a reload candidate is invalid.
 
-The owning design is [NanoCore Configuration and Identity Contract](legacy:legacy:docs/specs/20260628-nanocore_config_identity_contract.md), and the implementation plan is [Composable Agent Runtime Configuration](legacy:legacy:docs/changes/202608302326560001-composable_agent_runtime_configuration/plan.md).
+The owning design is [NanoCore Configuration and Identity Contract](legacy:docs/specs/20260628-nanocore_config_identity_contract.md), and the implementation plan is [Composable Agent Runtime Configuration](legacy:docs/changes/202608302326560001-composable_agent_runtime_configuration/plan.md).
 
 ## Model Not In models.dev
 

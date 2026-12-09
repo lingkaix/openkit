@@ -154,7 +154,7 @@ Run the explicit real Task Mode gate only after accepting provider quota and sup
 pnpm -w test:e2e:real-task-mode
 ```
 
-NanoCore restart continuity, NanoHost fail-stop behavior, execution-server restart recovery, and Gateway failure recovery are stage acceptance scenarios owned by [NanoHost Runtime And Transport](legacy:legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), not a separate Cell runner.
+NanoCore restart continuity, NanoHost fail-stop behavior, execution-server restart recovery, and Gateway failure recovery are stage acceptance scenarios owned by [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), not a separate Cell runner.
 
 ## Administrator CLI And Remote MCP Access
 
@@ -172,7 +172,7 @@ url = "https://openkit.example.com/mcp"
 bearer_token_env_var = "OPENKIT_NANOCORE_TOKEN"
 ```
 
-The example contains only an environment-variable name, never a Token value. First arrange an administrator-issued Token through the existing supported delivery procedure and keep persistent credentials in supported protected storage, preferring a secret-safe OS credential writer or the permitted encrypted fallback. Use this example only when an existing protected launch mechanism can supply `OPENKIT_NANOCORE_TOKEN` to the Codex process as an explicitly selected ephemeral override. Codex does not automatically read or transfer the administrator CLI's endpoint or named credential slots. If that delivery prerequisite is unavailable, report it as unmet; do not copy secrets into TOML, shell arguments, prompts, logs or Artifacts. See [credential storage and delivery](legacy:legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md#client-credential-storage).
+The example contains only an environment-variable name, never a Token value. First arrange an administrator-issued Token through the existing supported delivery procedure and keep persistent credentials in supported protected storage, preferring a secret-safe OS credential writer or the permitted encrypted fallback. Use this example only when an existing protected launch mechanism can supply `OPENKIT_NANOCORE_TOKEN` to the Codex process as an explicitly selected ephemeral override. Codex does not automatically read or transfer the administrator CLI's endpoint or named credential slots. If that delivery prerequisite is unavailable, report it as unmet; do not copy secrets into TOML, shell arguments, prompts, logs or Artifacts. See [credential storage and delivery](legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md#client-credential-storage).
 
 Where supported, configure per-tool rules to allow selected read-only tools and ask on mutations. A client prompt grants no server authority. An administrator-issued Token acts as its owner, with authority limited by its scope, current usability and applicable permissions. NanoCore's Sandbox checks, effect-specific approvals and exact server-side human decisions remain required; a client prompt or its absence cannot substitute for them. Plan approval does not authorize publication.
 

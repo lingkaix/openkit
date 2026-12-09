@@ -13,7 +13,7 @@ For a release installation, follow [Install From Published Assets](#install-from
 
 ## Upgrade From 0.1.x By Fresh Installation
 
-A 0.1.x installation does not upgrade in place to v0.2.0. On dev, a1 and a2 only, install v0.2.0 as a fresh installation. This reinstall-only cutover starts from empty data, carries no legacy IDs, and uses no compatibility shims. Follow [Install From Published Assets](#install-from-published-assets) for the new installation. Use [v0.2.0 Fresh-Root Cutover](nanocore-operations.en.md#v020-fresh-root-cutover) for the authorized sequence. [Release Management](legacy:legacy:docs/specs/20260829-release_management.md#v020-storage-cutover) owns the release gate.
+A 0.1.x installation does not upgrade in place to v0.2.0. On dev, a1 and a2 only, install v0.2.0 as a fresh installation. This reinstall-only cutover starts from empty data, carries no legacy IDs, and uses no compatibility shims. Follow [Install From Published Assets](#install-from-published-assets) for the new installation. Use [v0.2.0 Fresh-Root Cutover](nanocore-operations.en.md#v020-fresh-root-cutover) for the authorized sequence. [Release Management](legacy:docs/specs/20260829-release_management.md#v020-storage-cutover) owns the release gate.
 
 ## Install From Published Assets
 
@@ -41,7 +41,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 ### Check The Host And Reserve Persistent Inputs
 
-Use the NanoHost archive's bundled host profile and installer. From its extracted directory, run `./install.sh --check-host` with the privileges its static checks require. Accept only a fresh `requirements-met` result bound to this archive, profile, machine and observation. `requirements-unmet`, `cannot-check` or stale evidence stops installation. Provision missing prerequisites only under separate operator authorization and rerun the complete check. [Deployment Host Requirements](legacy:legacy:docs/specs/20260909-deployment_host_requirements.md) distinguishes this result from installation and runtime readiness.
+Use the NanoHost archive's bundled host profile and installer. From its extracted directory, run `./install.sh --check-host` with the privileges its static checks require. Accept only a fresh `requirements-met` result bound to this archive, profile, machine and observation. `requirements-unmet`, `cannot-check` or stale evidence stops installation. Provision missing prerequisites only under separate operator authorization and rerun the complete check. [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md) distinguishes this result from installation and runtime readiness.
 
 Reserve one fresh persistent Data Root and its protected sibling backup directory with the `.backups` suffix. Reserve one protected App-secret directory, one protected NanoHost credential directory, and unused App/private-transport ports. Confirm the selected host has no conflicting NanoHost service or installation. Preserve existing bytes; do not clear directories to make a first-install check pass. NanoHost additionally needs the profile's Docker, systemd, namespace, network and OpenShell prerequisites. The archive supplies its target-matched Gateway; an arbitrary separately installed OpenShell CLI does not replace it.
 
