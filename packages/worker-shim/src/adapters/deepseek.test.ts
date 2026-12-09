@@ -1096,17 +1096,28 @@ describe('deepseek resident adapter', () => {
   );
 
   it(
-    'fails closed on partial output followed by a dropped model stream',
+    'fails closed on partial output followed by a correlated prompt failure',
     async () => {
-      const inference = await startSyntheticInference(() => ({ dropAfter: 'partial-text' }));
+      const inference = await startSyntheticInference(() => ({ hang: true }));
       closers.push(() => inference.close());
       const roots = tempRoots();
       const session = await open(roots, inference, null);
-      const turnResult = await (
-        await session.startTurn(
-          turn(roots, inference, 'fail', [], 'tu_00000000-0000-7e49-8268-e35715b55d0c')
-        )
-      ).settled;
+      const active = await session.startTurn(
+        turn(roots, inference, 'fail', [], 'tu_00000000-0000-7e49-8268-e35715b55d0c')
+      );
+      await waitFor(() => inference.requests.length > 0);
+      const child = spawnedNativeChild();
+      const sessionId = await nativeSessionId(session);
+      deliver(child, textChunk(sessionId, 'partial-text'));
+      deliver(
+        child,
+        JSON.stringify({
+          error: { code: -32603, message: `prompt failed ${INFERENCE}` },
+          id: observedPromptId(child),
+          jsonrpc: '2.0',
+        })
+      );
+      const turnResult = await active.settled;
       expect(turnResult.assistantText).toBeNull();
       expect(turnResult.status).toBe('failed');
       expect(JSON.stringify(turnResult.diagnostics)).not.toContain(INFERENCE);
