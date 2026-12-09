@@ -868,7 +868,8 @@ export function assertCurrentSchedulerRetirementSelection(
       readonly agentSessionId?: string;
     };
     readonly warmHandoff?: boolean;
-    readonly replacementStorage?: { readonly storageRef: string; readonly revision: number };
+    /** Native whole-Sandbox seal: reads the current revision of B's selected storage, which need not be the retired Sandbox's storage. */
+    readonly selectedStorageRevision?: (storageRef: string) => number | undefined;
     readonly residentStorage?: { readonly workspaceId: string; readonly storageRef: string };
     /** Native seal: derives the actual work slot from the seal owner's storage bindings. */
     readonly actualWorkSlotRef?: (slot: {
@@ -969,13 +970,12 @@ export function assertCurrentSchedulerRetirementSelection(
   )
     refuse('Successor storage selection conflicts with resident attachment.');
   if (
-    input.replacementStorage &&
+    input.selectedStorageRevision &&
     selection.storageChoice?.kind === 'selected' &&
-    (selection.storageChoice.storageRef !== input.replacementStorage.storageRef ||
-      (input.stage === 'seal' &&
-        selection.storageChoice.expectedRevision !== input.replacementStorage.revision))
+    input.selectedStorageRevision(selection.storageChoice.storageRef) !==
+      selection.storageChoice.expectedRevision
   )
-    refuse('Successor storage selection conflicts with replacement attachment.');
+    refuse('Successor storage selection conflicts with its current storage revision.');
 
   assertCurrentWorkerCredentialAuthority(
     coreDb,

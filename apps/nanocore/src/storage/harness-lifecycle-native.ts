@@ -426,7 +426,8 @@ function claimIdleSandboxDrain(
     expectedBackendId: input.incoming.backendId,
     expectedPackageSnapshotId: input.incoming.packageSnapshotId,
     expectedScope: input.incoming,
-    ...(input.replacementStorage ? { replacementStorage: input.replacementStorage } : {}),
+    selectedStorageRevision: (storageRef) =>
+      getWorkerStorageBinding(owner, { storageRef })?.revision,
     actualWorkSlotRef: (slot) => nativeWorkSlotRef(owner, slot),
   });
   if (

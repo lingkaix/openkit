@@ -267,10 +267,7 @@ import {
   workerTurnTerminalPublication,
 } from './worker-turn-failure.js';
 import { commandInputHash, runIdempotentCommand } from './idempotent-command.js';
-import {
-  bindNanoHostAttemptPreparation,
-  requireNanoHostExecutionAttempt,
-} from './nanohost-attempt-records.js';
+import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
 import {
   classifyNanoHostAttemptsAfterRestart,
   runNanoHostAttemptRecoveryMaintenance,
@@ -3338,12 +3335,15 @@ describe('createConfiguredTurnExecutor', () => {
         snapshotId: 'snapshot-continuity-retirement',
       });
       await authorizeNanoHostPackage(coreDb, retirementPackage);
-      bindNanoHostAttemptPreparation(coreDb, {
+      // Production finalization retains the B09 retirement selection that the successor seal reads.
+      attempts.finalizeSchedulerExecutionAttemptInput(coreDb, {
         attemptId: continuityAttempt.attemptId,
-        agentSessionId: retirementPackage.scope.agentSessionId,
         inputRef: retirementPackage.snapshotId,
         bindingRef: 'lease-binding:continuity-commit',
-        sessionCompatibilityKey,
+        retirementSelection: attempts.buildSchedulerRetirementSelection(
+          attemptActionOwners.requireSchedulerAdmissionEntry(coreDb, 'queue_continuity_commit'),
+          retirementPackage
+        ),
       });
       await expect(
         backend.prepareAgentSessionContinuity?.({
@@ -28750,11 +28750,12 @@ describe('retired Workspace resident isolation', () => {
       const retiredWorkspaceId = DEMO_WORKSPACE_ID;
       const healthy = { id: savedRetirement.healthyWorkspaceId };
       const healthyThread = { id: savedRetirement.healthyThreadId };
-      const manifest = createTestAgentSetup({
+      const retiredAgentSetup = createTestAgentSetup({
         adapter: 'codex',
         agentId: 'agent_retired_scope',
         requiredCapabilities: ['trusted-worker-inference-relay'],
-      }).manifest;
+      });
+      const manifest = retiredAgentSetup.manifest;
       const snapshot = createInMemoryRuntimeConfigSnapshot({
         ...loadRuntimeConfig(dataRoot),
         agentManifests: [manifest],
@@ -28816,7 +28817,9 @@ describe('retired Workspace resident isolation', () => {
           );
           const attached = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original.retainedStorage!))!;
           const contributor = await admission(3, retiredWorkspaceId, contributorThread.id);
+          // The contributor package resolves the agent that its admission requests.
           const contributorPackage = await completeNanoHostPackage({
+            agentSetup: retiredAgentSetup,
             scope: {
               workspaceId: retiredWorkspaceId,
               threadId: contributorThread.id,
