@@ -26,8 +26,7 @@ export type InferenceReply =
     }
   | { readonly toolCall: { readonly arguments: unknown; readonly name: string } }
   | { readonly status: number }
-  | { readonly hang: true }
-  | { readonly dropAfter: string };
+  | { readonly hang: true };
 
 /** Running synthetic OpenAI-compatible inference endpoint. */
 export interface SyntheticInference {
@@ -80,11 +79,6 @@ export async function startSyntheticInference(
       write({ delta: { content: 'partial', role: 'assistant' }, index: 0 });
       open.add(res);
       res.on('close', () => open.delete(res));
-      return;
-    }
-    if ('dropAfter' in script) {
-      write({ delta: { content: script.dropAfter, role: 'assistant' }, index: 0 });
-      res.destroy();
       return;
     }
     if ('toolCall' in script) {

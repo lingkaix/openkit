@@ -1389,7 +1389,18 @@ describe('deepseek resident adapter', () => {
         turn(roots, inference, 'hang', [], 'tu_00000000-0000-7e49-8268-e35715b55d0c')
       );
       await waitFor(() => inference.requests.length > 0);
+      const child = spawnedNativeChild();
+      const sessionId = await nativeSessionId(session);
+      const native = session as unknown as { connection: ClientConnection };
+      const notify = native.connection.agent.notify.bind(native.connection.agent);
+      native.connection.agent.notify = (method, params) => {
+        const result = notify(method, params);
+        if (method === methods.agent.session.cancel)
+          deliver(child, textChunk(sessionId, 'cancellation tail'));
+        return result;
+      };
       await session.close();
+      expect((session as unknown as { updatesAfterClose: number }).updatesAfterClose).toBe(0);
       expect(session.childState()).toBe('absent');
     },
     LIVE

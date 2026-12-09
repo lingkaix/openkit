@@ -2643,7 +2643,7 @@ describe('OpenCode resident adapter', () => {
       child.emit('close', 0, null);
       return true;
     };
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     let spawned!: () => void;
     const spawnEntered = new Promise<void>((resolve) => {
       spawned = resolve;
