@@ -31,7 +31,11 @@ import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { readAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import {
+  readAdmittedTestNanoHost,
+  readAdmittedTestNanoHostSettled,
+  reopenAdmittedTestNanoHost,
+} from './admitted-nanohost.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 import { createStockNanoHostPeer, stockCreateReceipt } from './stock-nanohost-peer.js';
@@ -486,10 +490,28 @@ export async function createNativeTaskAdmissionFixture(
   const failTurn = (turn: ReturnType<typeof executionFor>, error: unknown) => {
     turn.failure ??= error;
     turn.launched.reject(turn.failure);
-    if (!stopped && !turn.settled && turn.acceptedStart && turn.lineage && !readFinal(turn.lineage))
-      turn.interrupt ??= executor
-        .interruptTurn(turn.ownerStore!, turn.lineage.turnId)
-        .catch(() => undefined);
+    if (stopped || turn.settled || !turn.acceptedStart || !turn.lineage) return;
+    const lineage = turn.lineage;
+    // A not-ready admitted read stays on `turn.failure`, which the turn join already throws.
+    turn.interrupt ??= readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+      getWorkerControlAcceptedFinalStatus({ sqlite }, lineage)
+    ).then(
+      (recorded) => {
+        if (recorded || stopped || turn.settled) return;
+        return executor.interruptTurn(turn.ownerStore!, lineage.turnId).catch(() => undefined);
+      },
+      (readError: unknown) => {
+        if (
+          readError instanceof Error &&
+          turn.failure !== undefined &&
+          turn.failure !== readError &&
+          readError.cause === undefined
+        ) {
+          readError.cause = turn.failure;
+        }
+        turn.failure = readError;
+      }
+    );
   };
   // Owner ACKs only wake the peer; native dispatch still selects and validates every command.
   let available = Promise.withResolvers<void>();
