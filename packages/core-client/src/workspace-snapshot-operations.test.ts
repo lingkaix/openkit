@@ -38,7 +38,6 @@ describe('W operational backup download client boundary', () => {
         return response;
       },
     });
-    expect(client.operations['workspace.backup-download']).toBeTypeOf('function');
     // No bytes have been enqueued and no Content-Length is provided. Headers suffice.
     const stream = await client.operations['workspace.backup-download'](selection);
     expect(requests).toHaveLength(1);
