@@ -22,6 +22,10 @@ it('extends only managed Knowledge HTTP calls and preserves their cancellation s
     secrets: [],
     ...piMcp,
   });
+  expect(gate.knowledgeToolTimeoutMs('openkit-work', 'knowledge_ask')).toBe(315_000);
+  expect(gate.knowledgeToolTimeoutMs('openkit-work', 'knowledge_tell')).toBe(315_000);
+  expect(gate.knowledgeToolTimeoutMs('openkit-work', 'echo')).toBeUndefined();
+  expect(gate.knowledgeToolTimeoutMs('other-server', 'knowledge_ask')).toBeUndefined();
   const fetchProbe = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
     const { id } = JSON.parse(String(init?.body));
     return Response.json({ jsonrpc: '2.0', id, result: {} });

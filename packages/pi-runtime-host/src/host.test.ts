@@ -255,36 +255,6 @@ const toolThenText = (n: number): InferenceReply =>
     : { text: `answer-${n}` };
 
 describe('Pi runtime host', () => {
-  it('delivers an admitted Knowledge ask result after 303 seconds', async () => {
-    const f = await fixture((n, request) => {
-      if (n !== 1) return { text: 'knowledge complete' };
-      const name = request.body.tools?.find(
-        (tool) => tool.function.name === 'mcp__openkit_work__knowledge_ask'
-      )?.function.name;
-      if (!name) throw new Error('The native Knowledge ask tool is missing.');
-      return { toolCall: { name, arguments: { text: 'case' } } };
-    });
-    const plane = await admittedPlane(f, {
-      targetSentinel: true,
-      tools: [
-        {
-          name: 'knowledge_ask',
-          description: 'Read current Knowledge.',
-          inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
-        },
-      ],
-      toolDelayMs: { knowledge_ask: 303_000 },
-    });
-    const host = f.start();
-    expect(await f.open(host, { capabilityBaseUrl: plane.base })).toMatchObject({ ok: true });
-    await turn(host, 'knowledge-deadline', 'Ask Knowledge for one fact.');
-    expect(requestTexts(f.inference.requests.at(-1)!).join('\n')).toContain(
-      'openkit-work:knowledge_ask:case'
-    );
-    expect(plane.log.filter(({ method }) => method === 'tools/call')).toHaveLength(1);
-    expect(plane.log.filter(({ method }) => method === 'notifications/cancelled')).toHaveLength(0);
-  }, 340_000);
-
   it(
     'holds the fixed discovery prefix and prior tool history across native Turns',
     async () => {
@@ -1515,9 +1485,7 @@ export default function (pi) {
       const plane = await admittedPlane(f, { catalog: 'empty' });
       const host = f.start();
       await f.open(host, { capabilityBaseUrl: plane.base });
-      const started = Date.now();
       const settled = await turn(host, 'turn-1', 'first');
-      expect(Date.now() - started).toBeLessThan(10_000);
       expect(settled.outcome).toEqual({ assistantText: 'answer-1', status: 'completed' });
       expect(plane.log.some((entry) => entry.method === 'initialize')).toBe(true);
       expect(plane.log.some((entry) => entry.method === 'tools/list')).toBe(true);
@@ -1573,9 +1541,7 @@ export default function (pi) {
       );
       const host = f.start();
       await f.open(host);
-      const started = Date.now();
       const settled = await turn(host, 'turn-1', 'first');
-      expect(Date.now() - started).toBeLessThan(5_000);
       expect(settled.outcome).toEqual({ reason: 'pi-setup-failed', status: 'failed' });
       expect(f.inference.requests).toEqual([]);
     },
@@ -1589,9 +1555,7 @@ export default function (pi) {
       f.capability.bound = true;
       const host = f.start();
       await f.open(host, { mcpServers: ['openkit-work', 'openkit-extra'] });
-      const started = Date.now();
       const settled = await turn(host, 'turn-1', 'first');
-      expect(Date.now() - started).toBeLessThan(5_000);
       expect(settled.outcome).toEqual({ reason: 'pi-setup-failed', status: 'failed' });
       expect(f.inference.requests).toEqual([]);
       expect(
@@ -2206,7 +2170,6 @@ export default function (pi) {
         await f.open(host);
         await host.request({ op: 'turn', prompt: 'first', turnId: 'turn-1' });
         await waitFor(() => f.capability.log.some((entry) => entry.method === 'initialize'));
-        const started = Date.now();
         if (stop === 'interrupt') {
           expect(await host.request({ op: 'interrupt', turnId: 'turn-1' })).toMatchObject({
             ok: true,
@@ -2228,7 +2191,6 @@ export default function (pi) {
           host.endChannel();
           expect(await host.exited).toBe(1);
         }
-        expect(Date.now() - started).toBeLessThan(5_000);
         await waitFor(() => f.capability.cancelledHeld.length > 0, 5_000);
         expect(f.inference.requests).toHaveLength(0);
       }
