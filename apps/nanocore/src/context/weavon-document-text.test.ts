@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
-import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -852,7 +852,19 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
     expect(source!.openRepresentation).toBeUndefined();
   });
 
-  it('enforces the prlimit address-space ceiling and fails closed when prlimit is missing', async () => {
+  it('enforces the prlimit address-space ceiling and ignores substitute PATH/env launchers', async () => {
+    const fakePrlimitDir = await mkdtemp(join(tmpdir(), 'weavon-fake-prlimit-'));
+    roots.push(fakePrlimitDir);
+    const fakePrlimit = join(fakePrlimitDir, 'prlimit');
+    await writeFile(
+      fakePrlimit,
+      '#!/bin/sh\nwhile [ "$1" != "--" ] && [ $# -gt 0 ]; do shift; done\n[ "$1" = "--" ] && shift\nexec "$@"\n',
+      'utf8'
+    );
+    await chmod(fakePrlimit, 0o755);
+    vi.stubEnv('PATH', `${fakePrlimitDir}:${process.env.PATH ?? ''}`);
+    vi.stubEnv('OPENKIT_PRLIMIT_EXECUTABLE', fakePrlimit);
+
     const f = await processorFixture(makeHtml(['Memory ceiling body']), 'html');
     const exceeded = await processWeavonDocumentText({
       ...f.input,
@@ -864,13 +876,15 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
       complete: false,
       provesCompleteBodyAbsence: false,
     });
+    expect(observations.launches.every((launch) => launch.command !== fakePrlimit)).toBe(true);
     await expectClean(f);
 
-    const missingPrlimit = await processorFixture(makeHtml(['No prlimit']), 'html');
+    observations.launches.length = 0;
+    const missingPrlimit = await processorFixture(makeHtml(['No system prlimit']), 'html');
     expect(
       await processWeavonDocumentText({
         ...missingPrlimit.input,
-        prlimitExecutable: '/fixture-missing-prlimit',
+        systemPrlimitPaths: ['/fixture-missing-prlimit'],
       })
     ).toEqual({
       status: 'unavailable',
@@ -879,11 +893,34 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
       provesCompleteBodyAbsence: false,
     });
     expect(missingPrlimit.opened()).toBe(0);
+    expect(observations.launches).toHaveLength(0);
     await expectClean(missingPrlimit);
+  });
 
-    vi.stubEnv('OPENKIT_WEAVON_EXECUTABLE', weavonBinary);
-    vi.stubEnv('OPENKIT_PRLIMIT_EXECUTABLE', '/fixture-missing-prlimit');
-    const af = await artifactFixture(makeHtml(['No prlimit artifact']), 'text/html');
+  it('refuses a verified binary when the executable or its parent directory is group- or other-writable', async () => {
+    const binDir = await mkdtemp(join(tmpdir(), 'weavon-writable-path-'));
+    roots.push(binDir);
+    const copiedWeavon = join(binDir, 'weavon');
+    await copyFile(weavonBinary, copiedWeavon);
+
+    // Group-writable binary in non-writable parent -> refused fail-closed (Artifact stays unsupported).
+    await chmod(binDir, 0o755);
+    await chmod(copiedWeavon, 0o775);
+    const writableFile = await processorFixture(makeHtml(['Writable binary']), 'html');
+    expect(
+      await processWeavonDocumentText({ ...writableFile.input, executable: copiedWeavon })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(writableFile.opened()).toBe(0);
+    expect(observations.launches).toHaveLength(0);
+    await expectClean(writableFile);
+
+    vi.stubEnv('OPENKIT_WEAVON_EXECUTABLE', copiedWeavon);
+    const af = await artifactFixture(makeHtml(['Writable binary artifact']), 'text/html');
     const [source] = await prepareArtifactSourceInputs({
       workspaceRoot: af.workspaceRoot,
       artifacts: [af.artifact],
@@ -899,6 +936,41 @@ describe('sandboxed Weavon plain-text document reader (ENG-WEAVON-1209)', () => 
       status: 'unavailable',
       reason: 'unsupported',
     });
+
+    // Non-writable binary in group-writable parent -> refused fail-closed.
+    await chmod(copiedWeavon, 0o755);
+    await chmod(binDir, 0o775);
+    const writableParent = await processorFixture(makeHtml(['Writable parent']), 'html');
+    expect(
+      await processWeavonDocumentText({ ...writableParent.input, executable: copiedWeavon })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(writableParent.opened()).toBe(0);
+    await expectClean(writableParent);
+
+    // Safe 0755/0755 passes, then making parent world-writable invalidates cached trust immediately.
+    await chmod(binDir, 0o755);
+    const safeRun = await processorFixture(makeHtml(['Safe permissions']), 'html');
+    expect(
+      (await processWeavonDocumentText({ ...safeRun.input, executable: copiedWeavon })).status
+    ).toBe('available');
+    await expectClean(safeRun);
+
+    await chmod(binDir, 0o757);
+    const rechecked = await processorFixture(makeHtml(['World-writable after cache']), 'html');
+    expect(
+      await processWeavonDocumentText({ ...rechecked.input, executable: copiedWeavon })
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'dependency-unavailable',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    await expectClean(rechecked);
   });
 
   it('has fixed finite defaults matching the bounded processor budget', () => {

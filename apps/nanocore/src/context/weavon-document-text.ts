@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { type BigIntStats, constants } from 'node:fs';
 import { access, lstat, open, realpath, stat } from 'node:fs/promises';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
@@ -46,6 +46,7 @@ const MAX_DIAGNOSTICS_BYTES = 65_536;
 const MAX_VERSION_BYTES = 4_096;
 const HASH_CHUNK_BYTES = 65_536;
 const MIN_MEMORY_BYTES = 1_048_576;
+const SYSTEM_PRLIMIT_PATHS = Object.freeze(['/usr/bin/prlimit', '/bin/prlimit'] as const);
 
 interface VerifiedBinaryIdentity {
   readonly dev: bigint;
@@ -163,8 +164,8 @@ export interface ProcessWeavonDocumentTextInput {
   limits?: Partial<WeavonDocumentTextLimits>;
   /** Explicit absolute executable path for tests; still subject to pinned SHA-256 verification. */
   executable?: string;
-  /** Explicit absolute prlimit path for tests; defaults to system prlimit resolution. */
-  prlimitExecutable?: string;
+  /** @internal Test-only candidate list for system prlimit resolution; production uses fixed system paths only. */
+  systemPrlimitPaths?: readonly string[];
   /** Reserve this exact staging forecast through the existing shared disk-admission owner. */
   reserveTemporaryBytes(bytes: number): MediaStageReservation;
 }
@@ -190,23 +191,12 @@ export async function resolveWeavonExecutable(explicit?: string): Promise<string
   return (await resolveVerifiedWeavonBinary(explicit))?.path;
 }
 
-/** Resolves the system prlimit executable needed to enforce the native child address-space ceiling. */
-async function resolvePrlimitExecutable(explicit?: string): Promise<string | undefined> {
-  if (explicit !== undefined) {
-    return (await isExecutableFile(explicit)) ? explicit : undefined;
-  }
-  if (process.env.OPENKIT_PRLIMIT_EXECUTABLE !== undefined) {
-    const configured = process.env.OPENKIT_PRLIMIT_EXECUTABLE.trim();
-    return configured && (await isExecutableFile(configured)) ? configured : undefined;
-  }
-  for (const fixed of ['/usr/bin/prlimit', '/bin/prlimit']) {
+/** Resolves only the trusted system prlimit executable; no PATH or env override is consulted in production. */
+async function resolvePrlimitExecutable(
+  candidates: readonly string[] = SYSTEM_PRLIMIT_PATHS
+): Promise<string | undefined> {
+  for (const fixed of candidates) {
     if (await isExecutableFile(fixed)) return fixed;
-  }
-  const searchPath = process.env.PATH ?? '';
-  for (const directory of searchPath.split(delimiter)) {
-    if (!directory || !isAbsolute(directory)) continue;
-    const candidate = join(directory, 'prlimit');
-    if (await isExecutableFile(candidate)) return candidate;
   }
   return undefined;
 }
@@ -265,7 +255,7 @@ export async function processWeavonDocumentText(
     checkSignal(signal, input.signal);
     const verified = await resolveVerifiedWeavonBinary(input.executable);
     if (!verified) throw new ProcessorFailure('dependency-unavailable');
-    const prlimit = await resolvePrlimitExecutable(input.prlimitExecutable);
+    const prlimit = await resolvePrlimitExecutable(input.systemPrlimitPaths);
     if (!prlimit) throw new ProcessorFailure('dependency-unavailable');
     const weavonVersion = await probeWeavonVersion(prlimit, verified, limits, signal);
     checkSignal(signal, input.signal);
@@ -410,6 +400,18 @@ function sameBinaryIdentity(left: VerifiedBinaryIdentity, right: BigIntStats): b
   );
 }
 
+/** True when both executable and parent directory are non-group/other-writable and owned by root or current user. */
+function isTrustedBinaryOwnershipAndMode(file: BigIntStats, parent: BigIntStats): boolean {
+  if (!file.isFile() || !parent.isDirectory()) return false;
+  if ((Number(file.mode) & 0o022) !== 0 || (Number(parent.mode) & 0o022) !== 0) return false;
+  if (typeof process.getuid === 'function') {
+    const currentUid = BigInt(process.getuid());
+    const trustedOwner = (uid: bigint) => uid === 0n || uid === currentUid;
+    if (!trustedOwner(file.uid) || !trustedOwner(parent.uid)) return false;
+  }
+  return true;
+}
+
 /** Verifies the resolved executable file against the pinned SHA-256, caching once per path + file metadata. */
 async function verifyWeavonBinary(
   candidate: string,
@@ -418,14 +420,16 @@ async function verifyWeavonBinary(
   if (!isAbsolute(candidate)) return undefined;
   let realPath: string;
   let before: BigIntStats;
+  let parentStat: BigIntStats;
   try {
     realPath = await realpath(candidate);
     await access(realPath, constants.X_OK);
     before = await lstat(realPath, { bigint: true });
+    parentStat = await lstat(dirname(realPath), { bigint: true });
   } catch {
     return undefined;
   }
-  if (!before.isFile()) return undefined;
+  if (!isTrustedBinaryOwnershipAndMode(before, parentStat)) return undefined;
   const cached = verifiedBinaryCache.get(realPath);
   if (cached && sameBinaryIdentity(cached, before)) {
     return cached.sha256 === expectedSha256
@@ -450,7 +454,12 @@ async function verifyWeavonBinary(
       }
       const after = await handle.stat({ bigint: true });
       const afterNamed = await lstat(realPath, { bigint: true });
-      if (!sameBinaryIdentity(identity, after) || !sameBinaryIdentity(identity, afterNamed)) {
+      const afterParent = await lstat(dirname(realPath), { bigint: true });
+      if (
+        !sameBinaryIdentity(identity, after) ||
+        !sameBinaryIdentity(identity, afterNamed) ||
+        !isTrustedBinaryOwnershipAndMode(afterNamed, afterParent)
+      ) {
         return undefined;
       }
       actualSha256 = hash.digest('hex');
@@ -466,11 +475,15 @@ async function verifyWeavonBinary(
   return { path: realPath, identity };
 }
 
-/** Refuses execution if the verified binary was replaced or modified before spawn. */
+/** Refuses execution if the verified binary was replaced, re-chowned, or made writable before spawn. */
 async function assertVerifiedBinaryUnchanged(verified: VerifiedBinary): Promise<void> {
   try {
     const current = await lstat(verified.path, { bigint: true });
-    if (!sameBinaryIdentity(verified.identity, current)) {
+    const currentParent = await lstat(dirname(verified.path), { bigint: true });
+    if (
+      !sameBinaryIdentity(verified.identity, current) ||
+      !isTrustedBinaryOwnershipAndMode(current, currentParent)
+    ) {
       throw new ProcessorFailure('dependency-unavailable');
     }
   } catch (error) {
