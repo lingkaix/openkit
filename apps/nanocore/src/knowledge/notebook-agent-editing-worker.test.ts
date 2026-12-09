@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { commandInputHash } from '../runtime/idempotent-command.js';
@@ -91,6 +92,8 @@ describe('off-loop notebook Agent editing worker', () => {
       result = await f.editor.workspaceUpdate({
         script: `total=0; for f in ${names.join(' ')}; do n=$(awk '{n+=length($0)} END{print n}' "$f"); total=$((total+n)); done; echo $total`,
       });
+      // Record the worker-message turn: finish() on that same turn drops its delay.
+      await sleep(25);
     } finally {
       metrics = observation.finish();
     }
