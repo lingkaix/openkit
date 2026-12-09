@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withStagedMediaSource } from '@openkit/storage';
+import { removePrivateTree, withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
 import {
   type MediaByteSource,
@@ -192,9 +192,15 @@ const SplitterHeaderSchema = z.object({
   splitPages: z.number().int().positive(),
 });
 
+const SplitterStageSchema = z.object({
+  page: z.number().int().positive(),
+  stageBytes: z.number().int().positive(),
+});
+
 const SplitterPageSchema = z.object({
   page: z.number().int().positive(),
   ok: z.literal(true),
+  writtenBytes: z.number().int().positive(),
 });
 
 /** Processes only verified private bytes; no PDF parser runs in NanoCore or the Retrieval Kernel. */
@@ -291,6 +297,7 @@ export async function processPdfTextLayer(
           memoryBytes,
           signal,
           callerSignal: input.signal,
+          reserveTemporaryBytes: input.reserveTemporaryBytes,
         });
         const pagesWithoutText = pages.filter((page) => !page.hasText).map((page) => page.page);
         const complete = pages.length === totalPages && pagesWithoutText.length === 0;
@@ -371,6 +378,7 @@ async function extractPagesWithWeavon(input: {
   memoryBytes: number;
   signal: AbortSignal;
   callerSignal?: AbortSignal | undefined;
+  reserveTemporaryBytes(bytes: number): MediaStageReservation;
 }): Promise<{ text: string; pages: PdfPageLocator[]; totalPages: number }> {
   checkSignal(input.signal, input.callerSignal);
   const invocation = splitterInvocation(input.limits, input.sourcePath);
@@ -476,15 +484,17 @@ async function extractPagesWithWeavon(input: {
     });
   };
 
+  const stagingDirectory = dirname(input.sourcePath);
+  const pagePath = join(stagingDirectory, 'page.pdf');
+  const outputPath = join(stagingDirectory, 'page.txt');
+  let activePageReservation: MediaStageReservation | undefined;
+
   try {
     const header = parseJsonLine(await nextLine(), SplitterHeaderSchema);
     if (header.splitPages !== Math.min(header.totalPages, input.limits.maxPages)) {
       throw new ProcessorFailure('resource-limited');
     }
 
-    const stagingDirectory = dirname(input.sourcePath);
-    const pagePath = join(stagingDirectory, 'page.pdf');
-    const outputPath = join(stagingDirectory, 'page.txt');
     let text = '';
     let byteLength = 0;
     const pages: PdfPageLocator[] = [];
@@ -500,24 +510,63 @@ async function extractPagesWithWeavon(input: {
     for (let page = 1; page <= header.splitPages; page++) {
       checkSignal(input.signal, input.callerSignal);
       child.stdin.write(`${page}\n`);
+      const stageForecast = parseJsonLine(await nextLine(), SplitterStageSchema);
+      if (stageForecast.page !== page) throw new ProcessorFailure('invalid-pdf');
+      if (stageForecast.stageBytes > input.limits.maxInputBytes) {
+        throw new ProcessorFailure('resource-limited');
+      }
+
+      activePageReservation = reserveTemporaryBytesOrLimit(
+        input.reserveTemporaryBytes,
+        stageForecast.stageBytes
+      );
+      child.stdin.write('write\n');
       const splitAck = parseJsonLine(await nextLine(), SplitterPageSchema);
-      if (splitAck.page !== page) throw new ProcessorFailure('invalid-pdf');
+      if (splitAck.page !== page || splitAck.writtenBytes !== stageForecast.stageBytes) {
+        throw new ProcessorFailure('invalid-pdf');
+      }
+      activePageReservation.recordWritten(BigInt(splitAck.writtenBytes));
 
       append(`# Page ${page}\n\n`);
       const startByte = byteLength;
       const remainingForBody = input.limits.maxOutputBytes - byteLength - 1;
       if (remainingForBody < 0) throw new ProcessorFailure('resource-limited');
 
-      const converted = await runWeavonPdfPageToFile({
-        prlimit: input.prlimit,
-        verified: input.verified,
-        sourcePath: pagePath,
-        outputPath,
-        memoryBytes: input.memoryBytes,
-        maxOutputFileBytes: Math.max(1, remainingForBody + 1),
-        signal: input.signal,
-      });
+      const maxOutputFileBytes = Math.max(1, remainingForBody + 1);
+      let outputReservation: MediaStageReservation | undefined = reserveTemporaryBytesOrLimit(
+        input.reserveTemporaryBytes,
+        maxOutputFileBytes
+      );
+      let converted: Awaited<ReturnType<typeof runWeavonPdfPageToFile>>;
+      try {
+        converted = await runWeavonPdfPageToFile({
+          prlimit: input.prlimit,
+          verified: input.verified,
+          sourcePath: pagePath,
+          outputPath,
+          memoryBytes: input.memoryBytes,
+          maxOutputFileBytes,
+          signal: input.signal,
+          onOutputWritten(bytes) {
+            outputReservation!.recordWritten(BigInt(bytes));
+          },
+        });
+        if (converted.status === 'error' && converted.reason === 'cleanup-unavailable') {
+          outputReservation = undefined;
+        }
+      } finally {
+        outputReservation?.release();
+      }
       if (converted.status === 'error') throw new ProcessorFailure(converted.reason);
+
+      try {
+        await removePrivateTree(pagePath);
+      } catch {
+        activePageReservation = undefined;
+        throw new ProcessorFailure('cleanup-unavailable');
+      }
+      activePageReservation.release();
+      activePageReservation = undefined;
 
       const normalized = converted.text.replace(/\r\n?/gu, '\n');
       const hasText = normalized.trim().length > 0;
@@ -556,6 +605,28 @@ async function extractPagesWithWeavon(input: {
       child.kill('SIGKILL');
     }
     await closePromise;
+    if (activePageReservation) {
+      let cleaned = false;
+      try {
+        await removePrivateTree(pagePath);
+        cleaned = true;
+      } catch {
+        // Retain the reservation when split-page cleanup is unproved.
+      }
+      if (cleaned) activePageReservation.release();
+    }
+  }
+}
+
+/** Converts shared App disk-admission refusals into the closed resource-limited failure class. */
+function reserveTemporaryBytesOrLimit(
+  reserveTemporaryBytes: (bytes: number) => MediaStageReservation,
+  bytes: number
+): MediaStageReservation {
+  try {
+    return reserveTemporaryBytes(bytes);
+  } catch {
+    throw new ProcessorFailure('resource-limited');
   }
 }
 

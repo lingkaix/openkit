@@ -6,16 +6,21 @@ import { removePrivateTree, writePrivateTreeMetadata } from '@openkit/storage';
 import type { PdfTextLayerLimits } from './pdf-text-layer.js';
 
 const PDF_HEADER = Buffer.from('%PDF-');
-const PDF_EOF = Buffer.from('%%EOF');
+const TERMINAL_EOF_PATTERN = /(?:^|[\r\n])startxref[\r\n]+\s*(\d+)\s*[\r\n]+%%EOF[\t\f\0 \r\n]*$/u;
 
 /** True when a PDF header appears within the standard leading 1024-byte window. */
 function hasPdfHeader(bytes: Buffer): boolean {
   return bytes.subarray(0, 1024).includes(PDF_HEADER);
 }
 
-/** True when the input contains a PDF %%EOF marker rather than being truncated mid-stream. */
-function hasPdfEofMarker(bytes: Buffer): boolean {
-  return bytes.includes(PDF_EOF);
+/** True when the final PDF revision ends with startxref <offset> and %%EOF within the last 1024 bytes. */
+function hasValidTerminalEof(bytes: Buffer): boolean {
+  const tailStart = Math.max(0, bytes.byteLength - 1024);
+  const tail = bytes.subarray(tailStart).toString('latin1');
+  const match = tail.match(TERMINAL_EOF_PATTERN);
+  if (!match) return false;
+  const xrefOffset = Number(match[1]);
+  return Number.isSafeInteger(xrefOffset) && xrefOffset >= 0 && xrefOffset < bytes.byteLength;
 }
 
 /** True when pdf-lib refused an encrypted document (including passwordless encryption). */
@@ -57,7 +62,7 @@ async function splitPages(): Promise<void> {
     process.exitCode = error instanceof RangeError ? 4 : isEncryptedError(error) ? 3 : 2;
     return;
   }
-  if (!hasPdfEofMarker(bytes)) {
+  if (!hasValidTerminalEof(bytes)) {
     process.exitCode = 2;
     return;
   }
@@ -69,12 +74,22 @@ async function splitPages(): Promise<void> {
   const splitCount = Math.min(totalPages, limits.maxPages);
   process.stdout.write(`${JSON.stringify({ totalPages, splitPages: splitCount })}\n`);
   const pagePath = join(dirname(sourcePath), 'page.pdf');
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })[
+    Symbol.asyncIterator
+  ]();
+  const nextCommand = async (): Promise<string | undefined> => {
+    while (true) {
+      const next = await lines.next();
+      if (next.done) return undefined;
+      const trimmed = next.value.trim();
+      if (trimmed) return trimmed;
+    }
+  };
   try {
-    for await (const rawLine of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      if (line === 'done') break;
-      const page = Number(line);
+    while (true) {
+      const command = await nextCommand();
+      if (!command || command === 'done') break;
+      const page = Number(command);
       if (!Number.isSafeInteger(page) || page < 1 || page > splitCount) {
         process.exitCode = 2;
         return;
@@ -91,9 +106,20 @@ async function splitPages(): Promise<void> {
         process.exitCode = 4;
         return;
       }
+      // Report exact split-page byte forecast before writing so the parent reserves disk admission first.
+      process.stdout.write(`${JSON.stringify({ page, stageBytes: pageBytes.byteLength })}\n`);
+      const approval = await nextCommand();
+      if (!approval || approval === 'done') break;
+      if (approval !== 'write') {
+        process.exitCode = 2;
+        return;
+      }
       await removePrivateTree(pagePath).catch(() => {});
-      await writePrivateTreeMetadata(pagePath, pageBytes, () => {});
-      process.stdout.write(`${JSON.stringify({ page, ok: true })}\n`);
+      let writtenBytes = 0;
+      await writePrivateTreeMetadata(pagePath, pageBytes, (count) => {
+        writtenBytes += count;
+      });
+      process.stdout.write(`${JSON.stringify({ page, ok: true, writtenBytes })}\n`);
     }
   } catch (error) {
     process.exitCode = error instanceof RangeError ? 4 : isEncryptedError(error) ? 3 : 2;

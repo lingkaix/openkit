@@ -712,7 +712,12 @@ export type WeavonPdfPageResult =
   | { status: 'ok'; text: string }
   | {
       status: 'error';
-      reason: 'encrypted' | 'invalid-pdf' | 'resource-limited' | 'dependency-unavailable';
+      reason:
+        | 'encrypted'
+        | 'invalid-pdf'
+        | 'resource-limited'
+        | 'dependency-unavailable'
+        | 'cleanup-unavailable';
     };
 
 /** Runs one sandboxed Weavon PDF page conversion to outputPath under the shared prlimit and path-trust envelope. */
@@ -724,6 +729,7 @@ export async function runWeavonPdfPageToFile(input: {
   memoryBytes: number;
   maxOutputFileBytes: number;
   signal: AbortSignal;
+  onOutputWritten?: (bytes: number) => void;
 }): Promise<WeavonPdfPageResult> {
   try {
     await assertVerifiedBinaryUnchanged(input.verified);
@@ -795,29 +801,57 @@ export async function runWeavonPdfPageToFile(input: {
     });
     if (input.signal.aborted) stop();
   });
+
+  const measureWrittenBytes = async (): Promise<number> => {
+    try {
+      const info = await lstat(input.outputPath);
+      return info.isFile() ? Math.min(info.size, input.maxOutputFileBytes) : 0;
+    } catch {
+      return 0;
+    }
+  };
+
   if (outcome.status === 'error') {
-    await removePrivateTree(input.outputPath).catch(() => {});
+    input.onOutputWritten?.(await measureWrittenBytes());
+    try {
+      await removePrivateTree(input.outputPath);
+    } catch {
+      return { status: 'error', reason: 'cleanup-unavailable' };
+    }
     return outcome;
   }
+
+  let result: WeavonPdfPageResult;
   try {
     const info = await lstat(input.outputPath);
     if (!info.isFile() || info.size > input.maxOutputFileBytes) {
-      return { status: 'error', reason: 'resource-limited' };
+      input.onOutputWritten?.(info.isFile() ? Math.min(info.size, input.maxOutputFileBytes) : 0);
+      result = { status: 'error', reason: 'resource-limited' };
+    } else {
+      const raw = await readFile(input.outputPath);
+      input.onOutputWritten?.(Math.min(raw.byteLength, input.maxOutputFileBytes));
+      if (raw.byteLength > input.maxOutputFileBytes) {
+        result = { status: 'error', reason: 'resource-limited' };
+      } else {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+        result = { status: 'ok', text };
+      }
     }
-    const raw = await readFile(input.outputPath);
-    if (raw.byteLength > input.maxOutputFileBytes) {
-      return { status: 'error', reason: 'resource-limited' };
-    }
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
-    return { status: 'ok', text };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { status: 'ok', text: '' };
+      input.onOutputWritten?.(0);
+      result = { status: 'ok', text: '' };
+    } else {
+      input.onOutputWritten?.(await measureWrittenBytes());
+      result = { status: 'error', reason: 'invalid-pdf' };
     }
-    return { status: 'error', reason: 'invalid-pdf' };
-  } finally {
-    await removePrivateTree(input.outputPath).catch(() => {});
   }
+  try {
+    await removePrivateTree(input.outputPath);
+  } catch {
+    return { status: 'error', reason: 'cleanup-unavailable' };
+  }
+  return result;
 }
 
 /** Parses bounded JSON diagnostics without ever surfacing raw stderr text in failures. */

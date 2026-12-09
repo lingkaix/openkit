@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
+import { readdirSync, statSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   PDF_TEXT_LAYER_LIMITS,
   type PdfTextLayerSource,
@@ -25,6 +27,7 @@ const observations = vi.hoisted(() => ({
   }[],
   withoutChild: false,
   onSplitter: undefined as ((pid: number | undefined) => void) | undefined,
+  onConvert: undefined as (() => void) | undefined,
 }));
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
@@ -34,6 +37,8 @@ vi.mock('node:child_process', async (original) => {
       const command = String(args[0]);
       const argv = (args[1] as string[] | undefined) ?? [];
       const isSplitter = argv.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg));
+      const isConvert = command.endsWith('/prlimit') && argv.includes('-f');
+      if (isConvert) observations.onConvert?.();
       const child =
         observations.withoutChild && isSplitter
           ? actual.spawn('/fixture-missing-node', argv, args[2])
@@ -61,6 +66,7 @@ const roots: string[] = [];
 afterEach(async () => {
   observations.launches.length = 0;
   observations.onSplitter = undefined;
+  observations.onConvert = undefined;
   observations.withoutChild = false;
   vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -71,8 +77,12 @@ function sha(bytes: Uint8Array | string): string {
 }
 
 /** Assembles a valid PDF 1.4 with exact xref offsets from object dictionary buffers. */
-function assemblePdf(objects: readonly Buffer[], infoObjectNumber?: number): Buffer {
-  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+function assemblePdf(
+  objects: readonly Buffer[],
+  infoObjectNumber?: number,
+  extraHeader = ''
+): Buffer {
+  const parts = [Buffer.from(`%PDF-1.4\n%\xe2\xe3\xcf\xd3\n${extraHeader}`, 'latin1')];
   const offsets = [0];
   let length = parts[0]!.length;
   for (const [i, object] of objects.entries()) {
@@ -201,6 +211,45 @@ end\n`
       Buffer.from('\nendstream'),
     ]),
   ]);
+}
+
+/** Single-page PDF carrying a large raw RGB XObject image so the split page stays ~443 KiB. */
+function imageHeavyPdf(width = 384, height = 384): Buffer {
+  const pixels = Buffer.alloc(width * height * 3, 0x7f);
+  const stream = Buffer.from(
+    'q 300 0 0 300 72 400 cm /Im1 Do Q\nBT /F1 12 Tf 72 720 Td (Image caption) Tj ET\n'
+  );
+  return assemblePdf([
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Count 1 /Kids [4 0 R] >>'),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+    Buffer.from(
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>'
+    ),
+    Buffer.concat([
+      Buffer.from(`<< /Length ${stream.length} >>\nstream\n`),
+      stream,
+      Buffer.from('\nendstream'),
+    ]),
+    Buffer.concat([
+      Buffer.from(
+        `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`
+      ),
+      pixels,
+      Buffer.from('\nendstream'),
+    ]),
+  ]);
+}
+
+/** Sums regular-file bytes currently staged beneath a private temporary root. */
+function treeBytes(directory: string): number {
+  let total = 0;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const target = join(directory, entry.name);
+    if (entry.isDirectory()) total += treeBytes(target);
+    else if (entry.isFile()) total += statSync(target).size;
+  }
+  return total;
 }
 
 /** PDF containing an external file-specification include reference and a loopback URI image link. */
@@ -502,10 +551,45 @@ describe('isolated PDF text-layer representation', () => {
     await expectClean(f);
   });
 
-  it.each([Buffer.from('malformed PRIVATE_CANARY'), pdf(['Text']).subarray(0, 200)])(
-    'refuses malformed or truncated originals without body/error/path fallback',
-    async (bytes) => {
-      const f = await fixture(bytes);
+  it.each([
+    ['malformed header', () => Buffer.from('malformed PRIVATE_CANARY')],
+    ['truncated mid-object', () => pdf(['Text']).subarray(0, 200)],
+    [
+      'comment-masked EOF with truncated final marker',
+      () => {
+        const baseTextStream = Buffer.from('BT /F1 12 Tf 72 720 Td (Valid text) Tj ET\n');
+        const validWithComment = assemblePdf(
+          [
+            Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+            Buffer.from('<< /Type /Pages /Count 1 /Kids [4 0 R] >>'),
+            Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+            Buffer.from(
+              '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>'
+            ),
+            Buffer.concat([
+              Buffer.from(`<< /Length ${baseTextStream.length} >>\nstream\n`),
+              baseTextStream,
+              Buffer.from('\nendstream'),
+            ]),
+          ],
+          undefined,
+          '% benign comment mentioning %%EOF\n'
+        );
+        return validWithComment.subarray(0, validWithComment.lastIndexOf('%%EOF') + 3);
+      },
+    ],
+    [
+      'incremental update cut before its new trailer',
+      () =>
+        Buffer.concat([
+          pdf(['Base revision text']),
+          Buffer.from('\n6 0 obj\n<< /Type /Metadata >>\nendobj\n'),
+        ]),
+    ],
+  ])(
+    'refuses malformed or truncated original (%s) without body/error/path fallback',
+    async (_label, buildBytes) => {
+      const f = await fixture(buildBytes());
       const result = await processPdfTextLayer(f.input);
       expect(result).toEqual({
         status: 'unavailable',
@@ -519,14 +603,129 @@ describe('isolated PDF text-layer representation', () => {
     }
   );
 
-  it('refuses text overflow in the real child and cleans staging', async () => {
+  it('refuses text overflow in the real child with exact launch bounds, fsize cap, and cleanup', async () => {
     const f = await fixture(pdf(['x'.repeat(1000)]));
     const result = await processPdfTextLayer({ ...f.input, limits: { maxOutputBytes: 40 } });
-    expect(result.status).toBe('unavailable');
-    if (result.status !== 'unavailable') throw new Error('expected bound');
-    expect(result.reason).toBe('resource-limited');
-    expect(observations.launches.length).toBeGreaterThanOrEqual(2);
+    expect(result).toEqual({
+      status: 'unavailable',
+      reason: 'resource-limited',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    const versionProbes = observations.launches.filter(
+      (launch) => launch.command.endsWith('/prlimit') && launch.args.includes('--version')
+    );
+    const splitters = observations.launches.filter((launch) =>
+      launch.args.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg))
+    );
+    const conversions = observations.launches.filter(
+      (launch) => launch.command.endsWith('/prlimit') && launch.args.includes('-f')
+    );
+    expect(observations.launches).toHaveLength(3);
+    expect(versionProbes).toHaveLength(1);
+    expect(splitters).toHaveLength(1);
+    expect(conversions).toHaveLength(1);
+    const fsizeArg = conversions[0]!.args.find((arg) => arg.startsWith('--fsize='));
+    expect(fsizeArg).toBe('--fsize=30');
+    expect(conversions[0]!.signal).toBe('SIGXFSZ');
     await expectClean(f);
+  });
+
+  it('reserves and accounts split-page PDF and native output writes through App disk admission', async () => {
+    const bytes = imageHeavyPdf(384, 384); // ~443 KiB raw RGB image page
+    expect(bytes.byteLength).toBeGreaterThan(440_000);
+    const f = await fixture(bytes, 65_536);
+
+    const reservedCalls: number[] = [];
+    let totalReserved = 0;
+    let totalRecorded = 0;
+    let activeOutstanding = 0;
+    let diskBytesAtConversion = 0;
+    let reservedAtConversion = 0;
+
+    observations.onConvert = () => {
+      diskBytesAtConversion = treeBytes(f.root);
+      reservedAtConversion = totalReserved;
+    };
+
+    const result = await processPdfTextLayer({
+      ...f.input,
+      reserveTemporaryBytes(size: number) {
+        reservedCalls.push(size);
+        totalReserved += size;
+        activeOutstanding += size;
+        let remaining = size;
+        let held = true;
+        return {
+          recordWritten(count: bigint) {
+            const n = Number(count);
+            expect(n).toBeLessThanOrEqual(remaining);
+            remaining -= n;
+            activeOutstanding -= n;
+            totalRecorded += n;
+          },
+          release() {
+            expect(held).toBe(true);
+            held = false;
+            activeOutstanding -= remaining;
+            remaining = 0;
+          },
+        };
+      },
+    });
+    expect(result.status).toBe('available');
+    expect(reservedCalls).toHaveLength(3);
+    expect(reservedCalls[0]).toBe(bytes.byteLength);
+    expect(diskBytesAtConversion).toBeGreaterThan(bytes.byteLength * 2 - 4_096);
+    expect(diskBytesAtConversion).toBeLessThanOrEqual(reservedCalls[0]! + reservedCalls[1]!);
+    expect(diskBytesAtConversion).toBeLessThanOrEqual(reservedAtConversion);
+    expect(totalRecorded).toBe(diskBytesAtConversion + Buffer.byteLength('Image caption\n'));
+    expect(activeOutstanding).toBe(0);
+    expect(await readdir(f.root)).toEqual([]);
+
+    // With real App FileStorageAdmission sized only for input.pdf (not input.pdf + split page.pdf),
+    // split-page staging fails closed as resource-limited before writing page.pdf or running conversion.
+    observations.launches.length = 0;
+    observations.onConvert = undefined;
+    const tight = await fixture(bytes, 65_536);
+    let available = BigInt(bytes.byteLength) + 200_000n;
+    const admission = new FileStorageAdmission(
+      tight.root,
+      () => 0n,
+      () => available
+    );
+    const tightResult = await processPdfTextLayer({
+      ...tight.input,
+      reserveTemporaryBytes(size: number) {
+        const reservation = admission.reserve({
+          stagingBytes: BigInt(size) + 131_072n,
+          publicationBytes: 0n,
+          extractionBytes: 0n,
+          derivativeBytes: 0n,
+        });
+        return {
+          recordWritten(count: bigint) {
+            reservation.recordWritten(Number(count));
+            available -= count;
+          },
+          release() {
+            reservation.release();
+          },
+        };
+      },
+    });
+    expect(tightResult).toEqual({
+      status: 'unavailable',
+      reason: 'resource-limited',
+      complete: false,
+      provesCompleteBodyAbsence: false,
+    });
+    expect(
+      observations.launches.filter(
+        (launch) => launch.command.endsWith('/prlimit') && launch.args.includes('-f')
+      )
+    ).toHaveLength(0);
+    expect(await readdir(tight.root)).toEqual([]);
   });
 
   it('cancels a real Node child and waits for exit before releasing staging', async () => {
