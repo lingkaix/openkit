@@ -1268,7 +1268,7 @@
     {
       "id": "DM-1",
       "kind": "rule",
-      "source": "AGENTS.md:131",
+      "source": "AGENTS.md:133",
       "projection": true,
       "enforcedBy": "to-build:truth-check (duplicate IDs, unresolved links) + judgment",
       "traces": "D-P6"
@@ -1276,7 +1276,7 @@
     {
       "id": "DM-2",
       "kind": "rule",
-      "source": "AGENTS.md:132",
+      "source": "AGENTS.md:134",
       "projection": true,
       "enforcedBy": "check:scripts/validate-doc-model.mjs",
       "traces": "D-P6, D-P12"
@@ -1284,7 +1284,7 @@
     {
       "id": "DM-4",
       "kind": "rule",
-      "source": "AGENTS.md:133",
+      "source": "AGENTS.md:135",
       "projection": true,
       "enforcedBy": "to-build:core-content-lint + judgment",
       "traces": "D-P6, D-P7"
@@ -1292,7 +1292,7 @@
     {
       "id": "DM-7",
       "kind": "rule",
-      "source": "AGENTS.md:134",
+      "source": "AGENTS.md:136",
       "projection": true,
       "enforcedBy": "to-build:truth-check (trace present)",
       "traces": "D-P6, D-P9"
@@ -1300,7 +1300,7 @@
     {
       "id": "DM-8",
       "kind": "rule",
-      "source": "AGENTS.md:135",
+      "source": "AGENTS.md:137",
       "projection": true,
       "enforcedBy": "judgment (P-18 reviewer)",
       "traces": "D-P6, NG, WCW"
@@ -1308,7 +1308,7 @@
     {
       "id": "DM-9",
       "kind": "rule",
-      "source": "AGENTS.md:136",
+      "source": "AGENTS.md:138",
       "projection": true,
       "enforcedBy": "check:tests/doc-model.test.mjs + check:tests/doc-fields.test.mjs",
       "traces": "D-P6, D-P11"
@@ -1466,7 +1466,7 @@
     {
       "id": "K-1",
       "kind": "rule",
-      "source": "AGENTS.md:144",
+      "source": "AGENTS.md:146",
       "projection": true,
       "enforcedBy": "check:scripts/validate-doc-model.mjs + check:tests/doc-fields.test.mjs + check:scripts/generate-doc-index.mjs --check",
       "traces": "D-P11"
@@ -1474,7 +1474,7 @@
     {
       "id": "K-2",
       "kind": "rule",
-      "source": "AGENTS.md:145",
+      "source": "AGENTS.md:147",
       "projection": true,
       "enforcedBy": "check:scripts/validate-story-schema.mjs",
       "traces": "D-P11"
@@ -1482,7 +1482,7 @@
     {
       "id": "K-3",
       "kind": "rule",
-      "source": "AGENTS.md:146",
+      "source": "AGENTS.md:148",
       "projection": true,
       "enforcedBy": "check:scripts/check-workflows.mjs + check:tests/security-workflows.test.mjs",
       "traces": "D-P11"
@@ -1496,7 +1496,7 @@
     {
       "id": "P-10",
       "kind": "rule",
-      "source": "AGENTS.md:198",
+      "source": "AGENTS.md:200",
       "projection": true,
       "enforcedBy": "to-build:brief-lint (field `failures` required when `type=repair`)",
       "traces": "D-P2, D-P11, D-P13, D-P15"
@@ -1504,7 +1504,7 @@
     {
       "id": "P-11",
       "kind": "rule",
-      "source": "AGENTS.md:199",
+      "source": "AGENTS.md:201",
       "projection": true,
       "enforcedBy": "to-build:brief-lint",
       "traces": "D-P11"
@@ -1512,7 +1512,7 @@
     {
       "id": "P-12",
       "kind": "rule",
-      "source": "AGENTS.md:205",
+      "source": "AGENTS.md:207",
       "projection": true,
       "enforcedBy": "to-build:decision-link (each normative unit changed in the diff appears in the `effects` of a decision in the same change)",
       "traces": "D-P6, D-P9"
@@ -1520,7 +1520,7 @@
     {
       "id": "P-13",
       "kind": "rule",
-      "source": "AGENTS.md:206",
+      "source": "AGENTS.md:208",
       "projection": true,
       "enforcedBy": "to-build:decision-link (fields, supersede, premise flags)",
       "traces": "D-P9, D-P10"
@@ -1528,7 +1528,7 @@
     {
       "id": "P-15",
       "kind": "rule",
-      "source": "AGENTS.md:212",
+      "source": "AGENTS.md:214",
       "projection": true,
       "enforcedBy": "to-build:sweep (repeated recorded premise ID per unit)",
       "traces": "D-P16"
@@ -1536,7 +1536,7 @@
     {
       "id": "P-18",
       "kind": "rule",
-      "source": "AGENTS.md:218",
+      "source": "AGENTS.md:220",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P14"
@@ -1544,7 +1544,7 @@
     {
       "id": "P-2",
       "kind": "rule",
-      "source": "AGENTS.md:166",
+      "source": "AGENTS.md:168",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P6, D-P15"
@@ -1552,7 +1552,7 @@
     {
       "id": "P-20",
       "kind": "rule",
-      "source": "AGENTS.md:226",
+      "source": "AGENTS.md:228",
       "projection": true,
       "enforcedBy": "check:CI (existing groups) + to-build:write-map (U1/U2)",
       "traces": "D-P5, D-P6, D-P11"
@@ -1592,7 +1592,7 @@
     {
       "id": "P-25",
       "kind": "rule",
-      "source": "AGENTS.md:232",
+      "source": "AGENTS.md:234",
       "projection": true,
       "enforcedBy": "to-build:rule-lint",
       "traces": "D-P11, D-P12, D-P18"
@@ -1600,7 +1600,7 @@
     {
       "id": "P-26",
       "kind": "rule",
-      "source": "AGENTS.md:233",
+      "source": "AGENTS.md:235",
       "projection": true,
       "enforcedBy": "to-build:sweep (violation count) + gov-docs-eval",
       "traces": "D-P12, D-P18"
@@ -1608,7 +1608,7 @@
     {
       "id": "P-28",
       "kind": "rule",
-      "source": "AGENTS.md:240",
+      "source": "AGENTS.md:242",
       "projection": true,
       "enforcedBy": "judgment + existing safety checks",
       "traces": "D-P15, WCW"
@@ -1616,7 +1616,7 @@
     {
       "id": "P-29",
       "kind": "rule",
-      "source": "AGENTS.md:241",
+      "source": "AGENTS.md:243",
       "projection": true,
       "enforcedBy": "judgment + check:scripts/gate-summary.mjs (what ran and passed)",
       "traces": "D-P13, D-P15"
@@ -1624,7 +1624,7 @@
     {
       "id": "P-30",
       "kind": "rule",
-      "source": "AGENTS.md:234",
+      "source": "AGENTS.md:236",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "D-P11, D-P13, D-P15"
@@ -1632,7 +1632,7 @@
     {
       "id": "P-31",
       "kind": "rule",
-      "source": "AGENTS.md:191",
+      "source": "AGENTS.md:193",
       "projection": true,
       "enforcedBy": "to-build:brief-lint (playbook paths resolve)",
       "traces": "D-P2, D-P12, PREM"
@@ -1640,7 +1640,7 @@
     {
       "id": "P-5",
       "kind": "rule",
-      "source": "AGENTS.md:172",
+      "source": "AGENTS.md:174",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, D-P4"
@@ -1648,7 +1648,7 @@
     {
       "id": "P-6",
       "kind": "rule",
-      "source": "AGENTS.md:173",
+      "source": "AGENTS.md:175",
       "projection": true,
       "enforcedBy": "judgment",
       "traces": "WCW, RT-1, RT-3, D-P15"
@@ -1656,7 +1656,7 @@
     {
       "id": "P-7",
       "kind": "rule",
-      "source": "AGENTS.md:190",
+      "source": "AGENTS.md:192",
       "projection": true,
       "enforcedBy": "to-build:brief-lint (field `type` + `inputs` order)",
       "traces": "D-P1, D-P2"
@@ -1664,7 +1664,7 @@
     {
       "id": "P-9",
       "kind": "rule",
-      "source": "AGENTS.md:197",
+      "source": "AGENTS.md:199",
       "projection": true,
       "enforcedBy": "to-build:brief-lint",
       "traces": "D-P2, D-P3"
@@ -2110,7 +2110,7 @@
     {
       "id": "Q-2",
       "kind": "rule",
-      "source": "AGENTS.md:79",
+      "source": "AGENTS.md:81",
       "projection": true,
       "enforcedBy": "check:scripts/check-structure.mjs (shared-decision copies, import cycles) + to-build:sweep (residue)",
       "traces": "D-P5, D-P6, NG"
@@ -2118,7 +2118,7 @@
     {
       "id": "Q-3",
       "kind": "rule",
-      "source": "AGENTS.md:80",
+      "source": "AGENTS.md:82",
       "projection": true,
       "enforcedBy": "check:scripts/check-convergence-ratchet.mjs (`nonPublicCrossModuleImports`, NanoCore) + to-build:package-import-boundary (packages)",
       "traces": "D-P8, D-P11"
@@ -2126,7 +2126,7 @@
     {
       "id": "Q-5",
       "kind": "rule",
-      "source": "AGENTS.md:81",
+      "source": "AGENTS.md:83",
       "projection": true,
       "enforcedBy": "to-build:decision-link (partial)",
       "traces": "D-P6"
@@ -2134,7 +2134,7 @@
     {
       "id": "Q-7",
       "kind": "rule",
-      "source": "AGENTS.md:82",
+      "source": "AGENTS.md:84",
       "projection": true,
       "enforcedBy": "check:scripts/check-structure.mjs (baseline only shrinks)",
       "traces": "D-P11, D-P14"
@@ -2432,7 +2432,7 @@
     {
       "id": "T-1",
       "kind": "rule",
-      "source": "AGENTS.md:99",
+      "source": "AGENTS.md:101",
       "projection": true,
       "enforcedBy": "check:scripts/validate-doc-model.mjs (manual language suffix, partial)",
       "traces": "PREM, D-P2"
@@ -2440,7 +2440,7 @@
     {
       "id": "T-3",
       "kind": "rule",
-      "source": "AGENTS.md:100",
+      "source": "AGENTS.md:102",
       "projection": true,
       "enforcedBy": "judgment (to-build:md-wrap-lint for repository Markdown)",
       "traces": "D-P12"
@@ -2448,7 +2448,7 @@
     {
       "id": "T-5",
       "kind": "rule",
-      "source": "AGENTS.md:101",
+      "source": "AGENTS.md:103",
       "projection": true,
       "enforcedBy": "to-build:glossary-avoid-lint + check:scripts/validate-agent-session-terminology.mjs (one term)",
       "traces": "D-P12"
@@ -2456,7 +2456,7 @@
     {
       "id": "T-6",
       "kind": "rule",
-      "source": "AGENTS.md:102",
+      "source": "AGENTS.md:104",
       "projection": true,
       "enforcedBy": "to-build:decision-link",
       "traces": "D-P9"
@@ -2576,7 +2576,7 @@
     {
       "id": "TC-2",
       "kind": "rule",
-      "source": "AGENTS.md:154",
+      "source": "AGENTS.md:156",
       "projection": true,
       "enforcedBy": "to-build:toolchain-surface-lint",
       "traces": "D-P5, D-P11"
@@ -2584,7 +2584,7 @@
     {
       "id": "TC-3",
       "kind": "rule",
-      "source": "AGENTS.md:155",
+      "source": "AGENTS.md:157",
       "projection": true,
       "enforcedBy": "check:tests/toolchain-version-mirrors.test.mjs (partial: no Retrieval Kernel or App builder Rust comparison)",
       "traces": "D-P6, D-P11"
@@ -2592,7 +2592,7 @@
     {
       "id": "TC-4",
       "kind": "rule",
-      "source": "AGENTS.md:156",
+      "source": "AGENTS.md:158",
       "projection": true,
       "enforcedBy": "check:tests/security-pnpm.test.mjs + check:tests/security-supply-chain.test.mjs",
       "traces": "D-P11, D-P15"
@@ -2600,7 +2600,7 @@
     {
       "id": "V-10",
       "kind": "rule",
-      "source": "AGENTS.md:93",
+      "source": "AGENTS.md:95",
       "projection": true,
       "enforcedBy": "check:scripts/validate-test-governance.mjs (static rule and reported-skip assertion)",
       "traces": "D-P11, D-P13"
@@ -2608,7 +2608,7 @@
     {
       "id": "V-3",
       "kind": "rule",
-      "source": "AGENTS.md:88",
+      "source": "AGENTS.md:90",
       "projection": true,
       "enforcedBy": "check:scripts/gate-summary.mjs (a selected file with no result fails; a group not run gets no credit)",
       "traces": "D-P13"
@@ -2616,7 +2616,7 @@
     {
       "id": "V-5",
       "kind": "rule",
-      "source": "AGENTS.md:89",
+      "source": "AGENTS.md:91",
       "projection": true,
       "enforcedBy": "check:scripts/validate-test-governance.mjs (skip assertion, partial)",
       "traces": "D-P11, D-P13, D-P14"
@@ -2624,7 +2624,7 @@
     {
       "id": "V-7",
       "kind": "rule",
-      "source": "AGENTS.md:90",
+      "source": "AGENTS.md:92",
       "projection": true,
       "enforcedBy": "check:pnpm check:repo + CI (`.github/workflows/ci.yml`)",
       "traces": "D-P13, D-P5"
@@ -2632,7 +2632,7 @@
     {
       "id": "V-8",
       "kind": "rule",
-      "source": "AGENTS.md:91",
+      "source": "AGENTS.md:93",
       "projection": true,
       "enforcedBy": "check:scripts/validate-test-governance.mjs",
       "traces": "D-P11, D-P13"
@@ -2640,7 +2640,7 @@
     {
       "id": "V-9",
       "kind": "rule",
-      "source": "AGENTS.md:92",
+      "source": "AGENTS.md:94",
       "projection": true,
       "enforcedBy": "to-build:test-tag-lint + check:scripts/check-convergence-ratchet.mjs (public imports)",
       "traces": "D-P6, D-P7, D-P8"
@@ -2652,6 +2652,22 @@
       "projection": true,
       "enforcedBy": "check:scripts/check-commit-msg.sh (lefthook commit-msg, format only)",
       "traces": "D-P15, WCW"
+    },
+    {
+      "id": "W-11",
+      "kind": "rule",
+      "source": "AGENTS.md:74",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P1, D-P3"
+    },
+    {
+      "id": "W-12",
+      "kind": "rule",
+      "source": "AGENTS.md:75",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "PREM, D-P1, D-P8"
     },
     {
       "id": "W-4",
@@ -3029,73 +3045,73 @@
       "kind": "rule-trace",
       "from": "DM-1",
       "to": "D-P6",
-      "source": "AGENTS.md:131"
+      "source": "AGENTS.md:133"
     },
     {
       "kind": "rule-trace",
       "from": "DM-2",
       "to": "D-P12",
-      "source": "AGENTS.md:132"
+      "source": "AGENTS.md:134"
     },
     {
       "kind": "rule-trace",
       "from": "DM-2",
       "to": "D-P6",
-      "source": "AGENTS.md:132"
+      "source": "AGENTS.md:134"
     },
     {
       "kind": "rule-trace",
       "from": "DM-4",
       "to": "D-P6",
-      "source": "AGENTS.md:133"
+      "source": "AGENTS.md:135"
     },
     {
       "kind": "rule-trace",
       "from": "DM-4",
       "to": "D-P7",
-      "source": "AGENTS.md:133"
+      "source": "AGENTS.md:135"
     },
     {
       "kind": "rule-trace",
       "from": "DM-7",
       "to": "D-P6",
-      "source": "AGENTS.md:134"
+      "source": "AGENTS.md:136"
     },
     {
       "kind": "rule-trace",
       "from": "DM-7",
       "to": "D-P9",
-      "source": "AGENTS.md:134"
+      "source": "AGENTS.md:136"
     },
     {
       "kind": "rule-trace",
       "from": "DM-8",
       "to": "D-P6",
-      "source": "AGENTS.md:135"
+      "source": "AGENTS.md:137"
     },
     {
       "kind": "rule-trace",
       "from": "DM-8",
       "to": "NG",
-      "source": "AGENTS.md:135"
+      "source": "AGENTS.md:137"
     },
     {
       "kind": "rule-trace",
       "from": "DM-8",
       "to": "WCW",
-      "source": "AGENTS.md:135"
+      "source": "AGENTS.md:137"
     },
     {
       "kind": "rule-trace",
       "from": "DM-9",
       "to": "D-P11",
-      "source": "AGENTS.md:136"
+      "source": "AGENTS.md:138"
     },
     {
       "kind": "rule-trace",
       "from": "DM-9",
       "to": "D-P6",
-      "source": "AGENTS.md:136"
+      "source": "AGENTS.md:138"
     },
     {
       "kind": "rule-trace",
@@ -3287,115 +3303,115 @@
       "kind": "rule-trace",
       "from": "K-1",
       "to": "D-P11",
-      "source": "AGENTS.md:144"
+      "source": "AGENTS.md:146"
     },
     {
       "kind": "rule-trace",
       "from": "K-2",
       "to": "D-P11",
-      "source": "AGENTS.md:145"
+      "source": "AGENTS.md:147"
     },
     {
       "kind": "rule-trace",
       "from": "K-3",
       "to": "D-P11",
-      "source": "AGENTS.md:146"
+      "source": "AGENTS.md:148"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P11",
-      "source": "AGENTS.md:198"
+      "source": "AGENTS.md:200"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P13",
-      "source": "AGENTS.md:198"
+      "source": "AGENTS.md:200"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P15",
-      "source": "AGENTS.md:198"
+      "source": "AGENTS.md:200"
     },
     {
       "kind": "rule-trace",
       "from": "P-10",
       "to": "D-P2",
-      "source": "AGENTS.md:198"
+      "source": "AGENTS.md:200"
     },
     {
       "kind": "rule-trace",
       "from": "P-11",
       "to": "D-P11",
-      "source": "AGENTS.md:199"
+      "source": "AGENTS.md:201"
     },
     {
       "kind": "rule-trace",
       "from": "P-12",
       "to": "D-P6",
-      "source": "AGENTS.md:205"
+      "source": "AGENTS.md:207"
     },
     {
       "kind": "rule-trace",
       "from": "P-12",
       "to": "D-P9",
-      "source": "AGENTS.md:205"
+      "source": "AGENTS.md:207"
     },
     {
       "kind": "rule-trace",
       "from": "P-13",
       "to": "D-P10",
-      "source": "AGENTS.md:206"
+      "source": "AGENTS.md:208"
     },
     {
       "kind": "rule-trace",
       "from": "P-13",
       "to": "D-P9",
-      "source": "AGENTS.md:206"
+      "source": "AGENTS.md:208"
     },
     {
       "kind": "rule-trace",
       "from": "P-15",
       "to": "D-P16",
-      "source": "AGENTS.md:212"
+      "source": "AGENTS.md:214"
     },
     {
       "kind": "rule-trace",
       "from": "P-18",
       "to": "D-P14",
-      "source": "AGENTS.md:218"
+      "source": "AGENTS.md:220"
     },
     {
       "kind": "rule-trace",
       "from": "P-2",
       "to": "D-P15",
-      "source": "AGENTS.md:166"
+      "source": "AGENTS.md:168"
     },
     {
       "kind": "rule-trace",
       "from": "P-2",
       "to": "D-P6",
-      "source": "AGENTS.md:166"
+      "source": "AGENTS.md:168"
     },
     {
       "kind": "rule-trace",
       "from": "P-20",
       "to": "D-P11",
-      "source": "AGENTS.md:226"
+      "source": "AGENTS.md:228"
     },
     {
       "kind": "rule-trace",
       "from": "P-20",
       "to": "D-P5",
-      "source": "AGENTS.md:226"
+      "source": "AGENTS.md:228"
     },
     {
       "kind": "rule-trace",
       "from": "P-20",
       "to": "D-P6",
-      "source": "AGENTS.md:226"
+      "source": "AGENTS.md:228"
     },
     {
       "kind": "rule-trace",
@@ -3467,199 +3483,199 @@
       "kind": "rule-trace",
       "from": "P-25",
       "to": "D-P11",
-      "source": "AGENTS.md:232"
+      "source": "AGENTS.md:234"
     },
     {
       "kind": "rule-trace",
       "from": "P-25",
       "to": "D-P12",
-      "source": "AGENTS.md:232"
+      "source": "AGENTS.md:234"
     },
     {
       "kind": "rule-trace",
       "from": "P-25",
       "to": "D-P18",
-      "source": "AGENTS.md:232"
+      "source": "AGENTS.md:234"
     },
     {
       "kind": "rule-trace",
       "from": "P-26",
       "to": "D-P12",
-      "source": "AGENTS.md:233"
+      "source": "AGENTS.md:235"
     },
     {
       "kind": "rule-trace",
       "from": "P-26",
       "to": "D-P18",
-      "source": "AGENTS.md:233"
+      "source": "AGENTS.md:235"
     },
     {
       "kind": "rule-trace",
       "from": "P-28",
       "to": "D-P15",
-      "source": "AGENTS.md:240"
+      "source": "AGENTS.md:242"
     },
     {
       "kind": "rule-trace",
       "from": "P-28",
       "to": "WCW",
-      "source": "AGENTS.md:240"
+      "source": "AGENTS.md:242"
     },
     {
       "kind": "rule-trace",
       "from": "P-29",
       "to": "D-P13",
-      "source": "AGENTS.md:241"
+      "source": "AGENTS.md:243"
     },
     {
       "kind": "rule-trace",
       "from": "P-29",
       "to": "D-P15",
-      "source": "AGENTS.md:241"
+      "source": "AGENTS.md:243"
     },
     {
       "kind": "rule-trace",
       "from": "P-30",
       "to": "D-P11",
-      "source": "AGENTS.md:234"
+      "source": "AGENTS.md:236"
     },
     {
       "kind": "rule-trace",
       "from": "P-30",
       "to": "D-P13",
-      "source": "AGENTS.md:234"
+      "source": "AGENTS.md:236"
     },
     {
       "kind": "rule-trace",
       "from": "P-30",
       "to": "D-P15",
-      "source": "AGENTS.md:234"
+      "source": "AGENTS.md:236"
     },
     {
       "kind": "rule-trace",
       "from": "P-31",
       "to": "D-P12",
-      "source": "AGENTS.md:191"
+      "source": "AGENTS.md:193"
     },
     {
       "kind": "rule-trace",
       "from": "P-31",
       "to": "D-P2",
-      "source": "AGENTS.md:191"
+      "source": "AGENTS.md:193"
     },
     {
       "kind": "rule-trace",
       "from": "P-31",
       "to": "PREM",
-      "source": "AGENTS.md:191"
+      "source": "AGENTS.md:193"
     },
     {
       "kind": "rule-trace",
       "from": "P-5",
       "to": "D-P4",
-      "source": "AGENTS.md:172"
+      "source": "AGENTS.md:174"
     },
     {
       "kind": "rule-trace",
       "from": "P-5",
       "to": "WCW",
-      "source": "AGENTS.md:172"
+      "source": "AGENTS.md:174"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "D-P15",
-      "source": "AGENTS.md:173"
+      "source": "AGENTS.md:175"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "RT-1",
-      "source": "AGENTS.md:173"
+      "source": "AGENTS.md:175"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "RT-3",
-      "source": "AGENTS.md:173"
+      "source": "AGENTS.md:175"
     },
     {
       "kind": "rule-trace",
       "from": "P-6",
       "to": "WCW",
-      "source": "AGENTS.md:173"
+      "source": "AGENTS.md:175"
     },
     {
       "kind": "rule-trace",
       "from": "P-7",
       "to": "D-P1",
-      "source": "AGENTS.md:190"
+      "source": "AGENTS.md:192"
     },
     {
       "kind": "rule-trace",
       "from": "P-7",
       "to": "D-P2",
-      "source": "AGENTS.md:190"
+      "source": "AGENTS.md:192"
     },
     {
       "kind": "rule-trace",
       "from": "P-9",
       "to": "D-P2",
-      "source": "AGENTS.md:197"
+      "source": "AGENTS.md:199"
     },
     {
       "kind": "rule-trace",
       "from": "P-9",
       "to": "D-P3",
-      "source": "AGENTS.md:197"
+      "source": "AGENTS.md:199"
     },
     {
       "kind": "rule-trace",
       "from": "Q-2",
       "to": "D-P5",
-      "source": "AGENTS.md:79"
+      "source": "AGENTS.md:81"
     },
     {
       "kind": "rule-trace",
       "from": "Q-2",
-      "to": "D-P6",
-      "source": "AGENTS.md:79"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "Q-2",
-      "to": "NG",
-      "source": "AGENTS.md:79"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "Q-3",
-      "to": "D-P11",
-      "source": "AGENTS.md:80"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "Q-3",
-      "to": "D-P8",
-      "source": "AGENTS.md:80"
-    },
-    {
-      "kind": "rule-trace",
-      "from": "Q-5",
       "to": "D-P6",
       "source": "AGENTS.md:81"
     },
     {
       "kind": "rule-trace",
-      "from": "Q-7",
+      "from": "Q-2",
+      "to": "NG",
+      "source": "AGENTS.md:81"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "Q-3",
       "to": "D-P11",
       "source": "AGENTS.md:82"
     },
     {
       "kind": "rule-trace",
+      "from": "Q-3",
+      "to": "D-P8",
+      "source": "AGENTS.md:82"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "Q-5",
+      "to": "D-P6",
+      "source": "AGENTS.md:83"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "Q-7",
+      "to": "D-P11",
+      "source": "AGENTS.md:84"
+    },
+    {
+      "kind": "rule-trace",
       "from": "Q-7",
       "to": "D-P14",
-      "source": "AGENTS.md:82"
+      "source": "AGENTS.md:84"
     },
     {
       "kind": "rule-trace",
@@ -3953,31 +3969,31 @@
       "kind": "rule-trace",
       "from": "T-1",
       "to": "D-P2",
-      "source": "AGENTS.md:99"
+      "source": "AGENTS.md:101"
     },
     {
       "kind": "rule-trace",
       "from": "T-1",
       "to": "PREM",
-      "source": "AGENTS.md:99"
+      "source": "AGENTS.md:101"
     },
     {
       "kind": "rule-trace",
       "from": "T-3",
       "to": "D-P12",
-      "source": "AGENTS.md:100"
+      "source": "AGENTS.md:102"
     },
     {
       "kind": "rule-trace",
       "from": "T-5",
       "to": "D-P12",
-      "source": "AGENTS.md:101"
+      "source": "AGENTS.md:103"
     },
     {
       "kind": "rule-trace",
       "from": "T-6",
       "to": "D-P9",
-      "source": "AGENTS.md:102"
+      "source": "AGENTS.md:104"
     },
     {
       "kind": "rule-trace",
@@ -4127,115 +4143,115 @@
       "kind": "rule-trace",
       "from": "TC-2",
       "to": "D-P11",
-      "source": "AGENTS.md:154"
+      "source": "AGENTS.md:156"
     },
     {
       "kind": "rule-trace",
       "from": "TC-2",
       "to": "D-P5",
-      "source": "AGENTS.md:154"
+      "source": "AGENTS.md:156"
     },
     {
       "kind": "rule-trace",
       "from": "TC-3",
       "to": "D-P11",
-      "source": "AGENTS.md:155"
+      "source": "AGENTS.md:157"
     },
     {
       "kind": "rule-trace",
       "from": "TC-3",
       "to": "D-P6",
-      "source": "AGENTS.md:155"
+      "source": "AGENTS.md:157"
     },
     {
       "kind": "rule-trace",
       "from": "TC-4",
       "to": "D-P11",
-      "source": "AGENTS.md:156"
+      "source": "AGENTS.md:158"
     },
     {
       "kind": "rule-trace",
       "from": "TC-4",
       "to": "D-P15",
-      "source": "AGENTS.md:156"
+      "source": "AGENTS.md:158"
     },
     {
       "kind": "rule-trace",
       "from": "V-10",
       "to": "D-P11",
-      "source": "AGENTS.md:93"
+      "source": "AGENTS.md:95"
     },
     {
       "kind": "rule-trace",
       "from": "V-10",
       "to": "D-P13",
-      "source": "AGENTS.md:93"
+      "source": "AGENTS.md:95"
     },
     {
       "kind": "rule-trace",
       "from": "V-3",
       "to": "D-P13",
-      "source": "AGENTS.md:88"
+      "source": "AGENTS.md:90"
     },
     {
       "kind": "rule-trace",
       "from": "V-5",
       "to": "D-P11",
-      "source": "AGENTS.md:89"
+      "source": "AGENTS.md:91"
     },
     {
       "kind": "rule-trace",
       "from": "V-5",
       "to": "D-P13",
-      "source": "AGENTS.md:89"
+      "source": "AGENTS.md:91"
     },
     {
       "kind": "rule-trace",
       "from": "V-5",
       "to": "D-P14",
-      "source": "AGENTS.md:89"
+      "source": "AGENTS.md:91"
     },
     {
       "kind": "rule-trace",
       "from": "V-7",
       "to": "D-P13",
-      "source": "AGENTS.md:90"
+      "source": "AGENTS.md:92"
     },
     {
       "kind": "rule-trace",
       "from": "V-7",
       "to": "D-P5",
-      "source": "AGENTS.md:90"
+      "source": "AGENTS.md:92"
     },
     {
       "kind": "rule-trace",
       "from": "V-8",
       "to": "D-P11",
-      "source": "AGENTS.md:91"
+      "source": "AGENTS.md:93"
     },
     {
       "kind": "rule-trace",
       "from": "V-8",
       "to": "D-P13",
-      "source": "AGENTS.md:91"
+      "source": "AGENTS.md:93"
     },
     {
       "kind": "rule-trace",
       "from": "V-9",
       "to": "D-P6",
-      "source": "AGENTS.md:92"
+      "source": "AGENTS.md:94"
     },
     {
       "kind": "rule-trace",
       "from": "V-9",
       "to": "D-P7",
-      "source": "AGENTS.md:92"
+      "source": "AGENTS.md:94"
     },
     {
       "kind": "rule-trace",
       "from": "V-9",
       "to": "D-P8",
-      "source": "AGENTS.md:92"
+      "source": "AGENTS.md:94"
     },
     {
       "kind": "rule-trace",
@@ -4248,6 +4264,36 @@
       "from": "W-10",
       "to": "WCW",
       "source": "AGENTS.md:73"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "W-11",
+      "to": "D-P1",
+      "source": "AGENTS.md:74"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "W-11",
+      "to": "D-P3",
+      "source": "AGENTS.md:74"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "W-12",
+      "to": "D-P1",
+      "source": "AGENTS.md:75"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "W-12",
+      "to": "D-P8",
+      "source": "AGENTS.md:75"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "W-12",
+      "to": "PREM",
+      "source": "AGENTS.md:75"
     },
     {
       "kind": "rule-trace",
