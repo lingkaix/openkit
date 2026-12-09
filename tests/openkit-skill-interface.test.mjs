@@ -3081,6 +3081,8 @@ test('bundled named credential selection authenticates exact calls without chang
   ]);
   assert.equal(doctor.code, 0, doctor.stdout);
   assert.equal(JSON.parse(doctor.stdout).data.authentication, 'named-store');
+  assert.equal(JSON.parse(doctor.stdout).data.credentialStorageBackend, 'encrypted-file');
+  assert.equal((doctor.stdout + doctor.stderr).includes(layout.configDir), false);
   assert.equal(JSON.parse(doctor.stdout).data.nanocore.productWorkReadiness, 'unknown');
   assert.equal(JSON.parse(doctor.stdout).data.skillCompatibility.state, 'compatible-with-limits');
   assert.equal(JSON.parse(doctor.stdout).data.nanocore.appUpdateAvailability.state, 'denied');
@@ -3509,6 +3511,10 @@ test('credential keychains keep token material out of command arguments', async 
     const write = calls.at(-1);
     assert.doesNotMatch(JSON.stringify(write.args), new RegExp(['okt', 'stdin', 'only'].join('_')));
     assert.equal(write.options.input, ['okt', 'stdin', 'only'].join('_'));
+    assert.equal(
+      store.readTokenStorageBackend({ baseUrl: 'http://nanocore.example' }),
+      'os-keychain'
+    );
   }
 });
 
@@ -3623,6 +3629,7 @@ test('doctor reports protocol compatibility, authorized update configuration and
     newerReleaseAvailable: true,
   });
   assert.doesNotMatch(result.stdout, /Fixture release notes|okt_FAKE_doctor/u);
+  assert.equal(data.credentialStorageBackend, null);
 });
 
 test('the bundled CLI rejects obsolete os-keychain Vault responses', async () => {

@@ -32,10 +32,12 @@ const ENCRYPTED_FALLBACK_CREDENTIAL_STORAGE_WARNING =
 /**
  * @typedef {object} OpenKitCredentialStore
  * @property {(input: {baseUrl: string}) => string | null} readToken Reads one endpoint-scoped token.
+ * @property {(input: {baseUrl: string}) => OpenKitCredentialStorageBackend | null} readTokenStorageBackend Names the backend that holds the endpoint token, never the token or its path.
  * @property {(input: {baseUrl: string}) => void} preflightWrite Verifies that encrypted fallback storage can be prepared without storing a probe credential.
  * @property {(input: {baseUrl: string, token: string}) => OpenKitCredentialStorageBackend} writeToken Stores one endpoint-scoped token.
  * @property {(input: {baseUrl: string}) => boolean} deleteToken Deletes the endpoint administration credential from both backends.
  * @property {(input: {baseUrl: string, destination: string}) => string | null} readNamedToken Reads an isolated named credential.
+ * @property {(input: {baseUrl: string, destination: string}) => OpenKitCredentialStorageBackend | null} readNamedTokenStorageBackend Names the backend that holds the named token, never the token or its path.
  * @property {(input: {baseUrl: string, destination: string}) => void} preflightNamedWrite Checks named storage before issuance.
  * @property {(input: {baseUrl: string, destination: string, token: string}) => OpenKitCredentialStorageBackend} writeNamedToken Stores or replaces only the named credential.
  * @property {(input: {baseUrl: string, destination: string}) => boolean} deleteNamedToken Removes named selection and attempts keychain cleanup; true means a local slot was removed.
@@ -60,7 +62,10 @@ export function createDefaultOpenKitCredentialStore(options = {}) {
   const namedStore = createScopedCredentialStore({ ...options, warn }, true);
   return {
     ...endpointStore,
+    readTokenStorageBackend: (input) => endpointStore.storageBackend(input),
     readNamedToken: (input) => namedStore.readToken({ baseUrl: namedCredentialKey(input) }),
+    readNamedTokenStorageBackend: (input) =>
+      namedStore.storageBackend({ baseUrl: namedCredentialKey(input) }),
     preflightNamedWrite: (input) =>
       namedStore.preflightWrite({ baseUrl: namedCredentialKey(input) }),
     writeNamedToken: (input) =>
@@ -107,7 +112,7 @@ function namedCredentialKey(input) {
  *
  * @param {Parameters<typeof createDefaultOpenKitCredentialStore>[0]} options Platform overrides.
  * @param {boolean} [named] Selects the isolated named keychain service and fallback directory.
- * @returns {Pick<OpenKitCredentialStore, 'readToken' | 'writeToken' | 'deleteToken' | 'preflightWrite'>} Scoped backend operations.
+ * @returns {Pick<OpenKitCredentialStore, 'readToken' | 'writeToken' | 'deleteToken' | 'preflightWrite'>} Scoped backend operations, plus `storageBackend`.
  */
 function createScopedCredentialStore(options, named = false) {
   const platform = options.platform ?? process.platform;
@@ -160,6 +165,26 @@ function createScopedCredentialStore(options, named = false) {
         warnEncryptedFallbackStorage();
       }
       return fallbackToken;
+    },
+
+    /**
+     * Names the backend that currently holds this slot's token.
+     *
+     * @param {{baseUrl: string}} input NanoCore endpoint lookup key.
+     * @returns {OpenKitCredentialStorageBackend | null} Backend name, or null when no token is stored.
+     */
+    storageBackend(input) {
+      if (named) {
+        assertNamedFallbackPath(configDir, input.baseUrl);
+        return readNamedStorageBackend(configDir, input.baseUrl);
+      }
+      const keychainToken = readPlatformKeychainToken(platform, execFile, input.baseUrl, service);
+      if (keychainToken) return 'os-keychain';
+      if (readEncryptedFallbackToken(configDir, resolveMachineId(), input.baseUrl)) {
+        warnEncryptedFallbackStorage();
+        return 'encrypted-file';
+      }
+      return null;
     },
 
     /**

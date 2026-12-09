@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Declared semantic promises and permanent operation identities; not implementation proof. */
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -171,6 +171,28 @@ export function validateRegistry(snapshot, registry) {
   }
 }
 
+/**
+ * Runs one Git command. A zero exit is success even when stderr has text.
+ * A non-zero exit fails closed. Exit 1 remains a false answer for the caller.
+ *
+ * @param {string} root Checkout used as `git -C`.
+ * @param {string[]} args Git arguments after `-C`.
+ * @returns {string} Trimmed stdout.
+ */
+function runGit(root, args) {
+  const result = spawnSync('git', ['-C', root, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    const error = new Error(`git ${args.join(' ')} exited ${result.status ?? 'without a status'}`);
+    error.status = result.status;
+    throw error;
+  }
+  return String(result.stdout ?? '').trim();
+}
+
 /** A git exit of 1 is a false answer. Any other failure stays a failure. */
 function gitAccepts(git, args) {
   try {
@@ -188,7 +210,7 @@ function gitAccepts(git, args) {
  * when the transition commit is an ancestor of that tag, including the tagged commit.
  */
 export function validateHistory(root, current) {
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const git = (...args) => runGit(root, args);
   if (git('rev-parse', '--is-shallow-repository') !== 'false')
     throw Error('Operation stability history requires a complete checkout (fetch-depth: 0)');
   const allowance = readBreakingAllowances(root);
