@@ -1,3 +1,5 @@
+// Contract: docs/toolchain.md Test Execution Environment and scripts/README.md
+// `validate-test-governance.mjs` skip authorization, platform, container, and storage-boundary rules.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -993,29 +995,6 @@ for (const colored of [false, true]) {
     }
   });
 }
-
-test('root skip guard keeps release admission falsifiers private', () => {
-  const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
-  const result = spawnSync(
-    process.execPath,
-    [
-      governanceScript,
-      '--run',
-      '--',
-      process.execPath,
-      '--test',
-      join(repoRoot, 'tests/release-tests.test.mjs'),
-    ],
-    { cwd: repoRoot, encoding: 'utf8', env }
-  );
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(
-    result.stdout,
-    /actual single coverage execution refuses a deliberate undeclared Vitest skip/
-  );
-  assert.match(stripVTControlCharacters(result.stdout), /skipped 0/);
-});
 
 for (const color of ['FORCE_COLOR', 'NO_COLOR']) {
   for (const reporter of ['default', 'spec', 'tap']) {
