@@ -411,23 +411,23 @@ async function recordWorkerRetryLease(
     const bindingRef = `lease-binding:${attemptId}`;
     const packageSnapshotId = `aepsnap_${input.turnId}`;
     const storage = input.recoveryState ? await openAdmittedTestNanoHost(coreDb) : undefined;
-    const classify = async (kind: NonNullable<typeof input.recoveryState>) => {
+    const assertUnclassifiedClosingLease = async () => {
+      // Owner convergence_d3_restart_interrupt_hold: boot classification of an open
+      // attempt is deleted, so this unfinished Native lease stays unclassified.
       const original = readRetainedNanoHostSubmission(coreDb, attemptId);
       if (!storage || !original) throw new Error('Retry fixture lacks submitted Native authority.');
-      const { owner } = storage.value;
-      const { session, proof } = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+      const { proof } = await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
         readNanoHostRecoveryLease(sqlite, original.lease)
       );
-      const observedAt = new Date().toISOString();
-      const result = await owner.classifyRecovery({
-        lease: original.lease,
-        expectedSession: session,
-        expectedRecovery: proof,
-        observedAt,
-        kind,
-      });
-      if (result.state !== 'ready')
-        throw new Error(`Retry fixture classification: ${result.reason}`);
+      const retained = requireSchedulerExecutionAttempt(coreDb, attemptId);
+      if (
+        proof.recoveryState !== null ||
+        retained.phase !== 'closing' ||
+        retained.terminalCause !== (input.releaseReason ?? 'turn-failed') ||
+        retained.agentSessionId !== input.agentSessionId
+      ) {
+        throw new Error('Retry fixture lacks the original unfinished lease.');
+      }
     };
     if (storage) {
       submitTestNanoHostWorkerLease(
@@ -460,7 +460,7 @@ async function recordWorkerRetryLease(
         attemptId,
         cause: input.releaseReason ?? 'turn-failed',
       });
-      if (input.recoveryState === 'needs-evidence') await classify(input.recoveryState);
+      if (input.recoveryState === 'needs-evidence') await assertUnclassifiedClosingLease();
       // A modeled submission owns no physical process; retain unknown disposition while settling all model barriers.
       const proof = {
         terminalHandoff: true,
