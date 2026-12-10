@@ -39,6 +39,7 @@ Remove the receipt exposure-end operation and all writes to the exposure-end tim
 - Under SUP-D3R-VAULT-MERGE-1210, `docs/core/runtime-model.md` removes the mounted-wipe condition from the idle-drain statement. `docs/core/vault.md` retains the separate limit on what revocation can do: it does not recall copied bytes, stop the Sandbox, or revoke the grant.
 - `docs/core/vault.md`: credential lifecycle rule 7 no longer treats consumed Login close as credential exposure end; the credential injection receipt paragraph treats the old timestamp as historical, requires one-shot isolation and prohibits warm reuse of an exposed Sandbox.
 - `apps/nanocore/src/storage/vault-native-codecs.ts`: remove transient `receipt-exposure-end` and its proof shapes. The persisted receipt read codec is unchanged.
+- `apps/nanocore/src/runtime/harness-login-selection.ts`: remove the unused direct credential audience loop from warm handoff. Both Native sealing and first carriage use the same finalized credential-free selection; keep current credential authority for other selections and the fresh-storage refusal.
 - `apps/nanocore/README.md`, `apps/nanocore/src/vault/README.md`, and `apps/nanohost/README.md`: document one-shot admission and retention of the current revocation and containment rules.
 - `docs/core/convergence-inventory.json`: `worker_retirement_coverage` cites the S5-V4-D12 retirement cover request test instead of the retired W-F7 exposure-end witness.
 

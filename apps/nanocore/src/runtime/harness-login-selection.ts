@@ -989,24 +989,6 @@ export function assertCurrentSchedulerRetirementSelection(
     now
   );
 
-  if (input.warmHandoff) {
-    for (const declaration of selection.credentialDeclarations) {
-      if (declaration.visibility !== 'runtime-file' && declaration.visibility !== 'runtime-env')
-        continue;
-      const grant = getVaultGrant(coreDb, declaration.vaultGrantId);
-      if (
-        !grant ||
-        grant.ownerScope !== 'workspace' ||
-        grant.workspaceId !== selection.workspaceId ||
-        grant.lifetime !== 'workspace' ||
-        (grant.targetAgentId !== null && grant.targetAgentId !== selection.agentId) ||
-        grant.targetAgentSessionId !== null ||
-        grant.targetCapabilityId !== null
-      )
-        refuse('Warm handoff direct credential audience requires physical retirement.');
-    }
-  }
-
   if (selection.harnessLoginReferenceId) {
     const loginRef = getVaultReference(coreDb, selection.harnessLoginReferenceId);
     if (!loginRef || loginRef.status !== 'active' || loginRef.login?.quarantined)
