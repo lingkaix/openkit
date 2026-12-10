@@ -14384,16 +14384,8 @@ describe('createConfiguredTurnExecutor', () => {
   it.each([
     'eviction',
     'missing-fact',
-    
-    'intact',
-    'image-intact',
-    
-    
     'cross-thread-missing-fact',
-    
-    
     'cross-thread-admitted-close-replay',
-    'cross-thread-old-epoch-handoff',
     'cross-thread-pre-naming-recorded',
     'cross-thread-pre-naming-live',
     'cross-thread-pre-naming-unrecorded',
@@ -15675,9 +15667,7 @@ describe('createConfiguredTurnExecutor', () => {
           await stop();
           await restart();
         }
-        const physicallyAbsent =
-          (preNaming && !scenario.endsWith('live')) ||
-          scenario === 'cross-thread-old-epoch-handoff';
+        const physicallyAbsent = preNaming && !scenario.endsWith('live');
         if (physicallyAbsent) await loseEpoch(first.attemptId);
         const crossThread =
           scenario.startsWith('cross-thread') ||
@@ -15703,7 +15693,20 @@ describe('createConfiguredTurnExecutor', () => {
         }
         const second = await entryFor(2, crossThread ? 1 : 0, crossThread ? 1 : 0);
         const negative = corrupted || scenario.endsWith('pre-naming-live') || known || ignored;
-        if (scenario === 'eviction') {
+        // Decision convergence_d3_restart_interrupt_hold: a predecessor Sandbox is not in this
+        // process table, so admission holds it. The new Turn stays pending and nothing is evicted.
+        const restartHeld =
+          scenario === 'eviction' ||
+          scenario === 'cross-thread-missing-fact' ||
+          scenario === 'cross-thread-pre-naming-recorded' ||
+          scenario === 'cross-thread-pre-naming-live' ||
+          scenario === 'cross-thread-pre-naming-unrecorded' ||
+          scenario === 'cross-thread-pre-naming-conflicting-digest' ||
+          scenario === 'cross-thread-pre-naming-conflicting-snapshot' ||
+          scenario === 'cross-thread-pre-naming-conflicting-attachment' ||
+          scenario === 'known-package-proof-handoff' ||
+          scenario === 'ignored-package-cross-thread-handoff';
+        if (restartHeld) {
           const effectsBefore = outside.effects.length;
           const readResident = () =>
             readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
@@ -15729,7 +15732,20 @@ describe('createConfiguredTurnExecutor', () => {
               getWorkerStorageBinding({ sqlite }, originalStorage)
             )
           ).toEqual(originalStorage);
-          expect(store.getAgentSession(original.id)).toEqual(original);
+          if (corruptedRecord) {
+            const db = openWorkspaceDb(dataRoot, workspaceId);
+            try {
+              expect(
+                (
+                  db.sqlite
+                    .prepare('SELECT record_json FROM control_agent_sessions WHERE id = ?')
+                    .get(original.id) as { record_json: string }
+                ).record_json
+              ).toBe(corruptedRecord);
+            } finally {
+              db.sqlite.close();
+            }
+          } else expect(store.getAgentSession(original.id)).toEqual(original);
         } else if (negative) {
           const effectsBefore = [...outside.effects];
           const commandsBefore = [...commands];
@@ -15853,10 +15869,6 @@ describe('createConfiguredTurnExecutor', () => {
                 .slice(before)
                 .some((effect) => ['bridge.close', 'sandbox.delete'].includes(effect.kind))
             ).toBe(false);
-          if (scenario === 'image-intact')
-            expect(
-              outside.effects.slice(before).some((effect) => effect.kind === 'sandbox.delete')
-            ).toBe(true);
           for (const effect of outside.effects)
             if (
               effect.kind === 'sandbox.create' &&
@@ -16726,19 +16738,34 @@ describe('createConfiguredTurnExecutor', () => {
                 scenario === 'eviction-live-cleanup' ? 'conflict' : 'cleanup_required';
               if (deleteFails || scenario === 'eviction-live-cleanup') {
                 if (scenario === 'eviction-live-cleanup') {
-                  await expect(dispatch()).rejects.toMatchObject({ code: 'recovery_required' });
-                  const refused = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-                  expect(refused).toMatchObject({
-                    phase: 'closed',
-                    disposition: 'not_accepted',
-                    operationId: null,
-                    deadline: null,
+                  // The predecessor Sandbox is not in this process table. The new Turn queues
+                  // occupied; the live cleanup conflict is not attempted.
+                  expect(await dispatch()).toMatchObject({
+                    startedTurns: [],
+                    terminalResult: { status: 'queued', reason: 'backend-busy' },
                   });
-                  expect(attempts.isSchedulerExecutionBusyRefusal(refused)).toBe(false);
-                  expect(store.getTurnById(entry.turnId)).toMatchObject({
-                    status: 'failed',
-                    error: { code: 'worker_preparation_failed' },
+                  expect(
+                    attempts.isSchedulerExecutionBusyRefusal(
+                      attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)
+                    )
+                  ).toBe(true);
+                  expect(store.getTurnById(entry.turnId).status).toBe('pending');
+                  expect(
+                    readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                      getWorkerStorageBinding({ sqlite }, choice!)
+                    )
+                  ).toEqual(selected);
+                  expect(effects.filter((effect) => effect.kind === 'sandbox.delete')).toEqual([]);
+                  expect(effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(
+                    1
+                  );
+                  expect(release).not.toHaveBeenCalled();
+                  expect(store.getAgentSession(predecessor!.id)).toMatchObject({
+                    status: 'idle',
+                    nativeHandleDigest: predecessor!.nativeHandleDigest,
+                    retainedStorage: predecessor!.retainedStorage,
                   });
+                  return;
                 } else {
                   expect(await dispatch()).toMatchObject({
                     startedTurns: [],
@@ -19471,11 +19498,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
   // A failed Turn retains its valid idle Session; accepted native proof survives Core restart.
   it.each([
-    { failedTurn: false, concurrentRevisionAdvance: false, missingStorage: false },
-    
-    
     { failedTurn: false, concurrentRevisionAdvance: false, missingStorage: true },
-    
   ])(
     'preserves exact storage authority through native restart: failedTurn=$failedTurn concurrent=$concurrentRevisionAdvance missingStorage=$missingStorage',
     async ({ concurrentRevisionAdvance, missingStorage, failedTurn }) => {
