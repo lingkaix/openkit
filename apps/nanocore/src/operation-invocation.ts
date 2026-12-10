@@ -154,3 +154,5 @@ async function invokeDefinedOperation(
     );
   return validated.data;
 }
+
+export * from './entry-port.js';
