@@ -1,6 +1,14 @@
-/** Single package-internal owner for child-process supervision and owned-directory cleanup (docs/core/fault-tolerance.md, docs/core/sandbox.md, docs/core/runtime-model.md). */
+/**
+ * Single package-internal owner for child-process supervision and owned-directory cleanup.
+ *
+ * Anchors:
+ * - docs/core/fault-tolerance.md (One owner/deadline per operation; Release By Proof)
+ * - docs/core/sandbox.md (Unproved Worker stop drains and recycles the Sandbox incarnation)
+ * - docs/core/runtime-model.md (Converge on desired state; report evidence; adopt no predecessor)
+ */
+
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -20,6 +28,7 @@ import {
   type WorkerClock,
 } from './lifecycle-deadline.js';
 
+/** Closed failure classification for child launches that never started a live process. */
 export type ProcessSpawnFailureKind =
   | 'aborted'
   | 'cwd_invalid'
@@ -29,10 +38,12 @@ export type ProcessSpawnFailureKind =
   | 'spawn_failed'
   | 'unsupported_platform';
 
+/** Error thrown when a child launch fails before a supervised process starts. */
 export class ProcessSpawnError extends Error {
   readonly neverStarted = true as const;
   readonly kind: ProcessSpawnFailureKind;
   readonly code?: string | undefined;
+
   constructor(kind: ProcessSpawnFailureKind, message: string, code?: string | undefined) {
     super(message);
     this.name = 'ProcessSpawnError';
@@ -41,6 +52,7 @@ export class ProcessSpawnError extends Error {
   }
 }
 
+/** Specification for launching one supervised child process tree. */
 export interface SupervisedProcessSpec {
   readonly command: string;
   readonly args: readonly string[];
@@ -49,6 +61,9 @@ export interface SupervisedProcessSpec {
   readonly stdio?: 'pipes' | 'ignore-stdin' | 'ignore-stdin-with-fd3' | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly clock?: WorkerClock | undefined;
+  readonly onExit?:
+    | ((info: { readonly code: number | null; readonly signal: NodeJS.Signals | null }) => void)
+    | undefined;
   readonly spawnOverride?:
     | ((
         command: string,
@@ -58,12 +73,14 @@ export interface SupervisedProcessSpec {
     | undefined;
 }
 
+/** Bounded stop options for one supervised process tree. */
 export interface ProcessStopOptions {
   readonly deadline?: LifecycleDeadline | undefined;
   readonly graceful?: ((workBudgetMs: number) => Promise<void> | void) | undefined;
   readonly termGraceMs?: number | undefined;
 }
 
+/** Outcome of stopping or passively awaiting exit of a supervised process tree. */
 export interface ProcessStopResult {
   readonly stopProved: boolean;
   readonly reason?:
@@ -82,6 +99,7 @@ export interface ProcessStopResult {
   readonly survivorPids: readonly number[];
 }
 
+/** Handle to a running or terminated supervised child process tree. */
 export interface SupervisedProcess {
   readonly pid: number;
   readonly stdin: Writable | null;
@@ -97,6 +115,7 @@ export interface SupervisedProcess {
   stop(options?: ProcessStopOptions): Promise<ProcessStopResult>;
 }
 
+/** Pinned `(dev, ino, uid)` identity of a directory owned by a Turn, probe, or profile run. */
 export interface OwnedDirectory {
   readonly path: string;
   readonly realParent: string;
@@ -105,6 +124,7 @@ export interface OwnedDirectory {
   readonly uid: bigint;
 }
 
+/** Result of quiescent owned-directory cleanup or Vitest-teardown quarantine. */
 export type OwnedDirectoryCleanupResult =
   | { readonly cleaned: true; readonly status: 'cleaned' | 'already_absent'; readonly path: string }
   | {
@@ -117,118 +137,135 @@ export type OwnedDirectoryCleanupResult =
       readonly path: string;
     };
 
-interface ProcStat {
+interface ProcStatRecord {
   readonly pid: number;
   readonly state: string;
   readonly ppid: number;
   readonly pgrp: number;
   readonly session: number;
-  readonly ticks: string;
-  readonly startBig: bigint;
+  readonly startTimeTicks: string;
+  readonly startTicksBig: bigint;
 }
 
-interface PinnedRoot {
+interface PinnedRootIdentity {
   readonly pid: number;
-  readonly ticks: string;
-  readonly startBig: bigint;
-  readonly isLeader: boolean;
+  readonly startTimeTicks: string;
+  readonly startTicksBig: bigint;
+  readonly isSessionLeader: boolean;
 }
 
-type CensusResult =
-  | { readonly ok: true; readonly wrapped: boolean; readonly members: readonly ProcStat[] }
-  | { readonly ok: false };
-
-interface PipeTracker {
-  readonly getStdin: () => Writable | null;
-  readonly stdout: Readable;
-  readonly stderr: Readable;
-  readonly channel: Duplex | null;
-  readonly pipesEndedPromise: Promise<void>;
-  destroyedUndrained: boolean;
-  attach(): void;
-  allDrained(): boolean;
-  allReleased(): boolean;
-  destroyAll(): void;
-}
-
-interface SupervisorContext {
-  readonly child: ChildProcess;
-  readonly isRealChild: boolean;
-  readonly clock: WorkerClock;
-  readonly pipes: PipeTracker;
-  readonly knownMembers: Map<number, string>;
-  readonly exitPromise: Promise<void>;
-  readonly onChildExit: (code: number | null, signal: NodeJS.Signals | null) => void;
-  pinnedRoot: PinnedRoot | null;
-  rootExited: boolean;
-  exitCode: number | null;
-  exitSignal: NodeJS.Signals | null;
-  intentionalWait: boolean;
-  currentState: 'absent' | 'running' | 'stopping' | 'unknown';
-  lastForcedKill: boolean;
-  lastProved: ProcessStopResult | null;
-  syncExit(): void;
-}
+type CensusOutcome =
+  | {
+      readonly ok: true;
+      readonly wrapped: boolean;
+      readonly members: readonly ProcStatRecord[];
+    }
+  | {
+      readonly ok: false;
+    };
 
 const exactPathDirectories = new WeakSet<OwnedDirectory>();
 
+function parseProcStat(pid: number, raw: string): ProcStatRecord | null {
+  const closeParen = raw.lastIndexOf(')');
+  if (closeParen < 0 || closeParen + 2 >= raw.length) return null;
+  const fields = raw
+    .slice(closeParen + 2)
+    .trim()
+    .split(/\s+/u);
+  if (fields.length < 20) return null;
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
+  const startTimeTicks = fields[19];
+  if (
+    !state ||
+    !startTimeTicks ||
+    !Number.isInteger(ppid) ||
+    !Number.isInteger(pgrp) ||
+    !Number.isInteger(session) ||
+    !/^\d+$/u.test(startTimeTicks)
+  ) {
+    return null;
+  }
+  return {
+    pid,
+    state,
+    ppid,
+    pgrp,
+    session,
+    startTimeTicks,
+    startTicksBig: BigInt(startTimeTicks),
+  };
+}
+
 function readProcStat(
   pid: number
-): { readonly kind: 'ok'; readonly stat: ProcStat } | { readonly kind: 'absent' | 'unavailable' } {
+):
+  | { readonly kind: 'ok'; readonly stat: ProcStatRecord }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unavailable' } {
   try {
-    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const close = raw.lastIndexOf(')');
-    if (close < 0 || close + 2 >= raw.length) return { kind: 'unavailable' };
-    const f = raw
-      .slice(close + 2)
-      .trim()
-      .split(/\s+/u);
-    const [state, ppidS, pgrpS, sidS] = f;
-    const ticks = f[19];
-    const [ppid, pgrp, session] = [Number(ppidS), Number(pgrpS), Number(sidS)];
-    if (
-      !state ||
-      !ticks ||
-      !/^\d+$/u.test(ticks) ||
-      !Number.isInteger(ppid) ||
-      !Number.isInteger(pgrp) ||
-      !Number.isInteger(session)
-    ) {
-      return { kind: 'unavailable' };
-    }
-    return {
-      kind: 'ok',
-      stat: { pid, state, ppid, pgrp, session, ticks, startBig: BigInt(ticks) },
-    };
+    const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const parsed = parseProcStat(pid, text);
+    return parsed ? { kind: 'ok', stat: parsed } : { kind: 'unavailable' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return { kind: code === 'ENOENT' || code === 'ESRCH' ? 'absent' : 'unavailable' };
+    if (code === 'ENOENT' || code === 'ESRCH') return { kind: 'absent' };
+    return { kind: 'unavailable' };
   }
 }
 
-function isEsrch(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | null)?.code === 'ESRCH';
+function isDeadTaskState(state: string): boolean {
+  return state === 'Z' || state === 'X' || state === 'x';
+}
+
+function isProcessGoneError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { readonly code?: unknown }).code === 'ESRCH'
+  );
 }
 
 function mapSpawnError(command: string, error: unknown): ProcessSpawnError {
   if (error instanceof ProcessSpawnError) return error;
   const code =
-    typeof (error as NodeJS.ErrnoException | null)?.code === 'string'
-      ? (error as NodeJS.ErrnoException).code
+    typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+      ? error.code
       : undefined;
-  const msg = error instanceof Error ? error.message : String(error);
-  if (code === 'ENOENT')
-    return new ProcessSpawnError('executable_missing', `${command}: ${msg}`, code);
-  if (code === 'EACCES' || code === 'EPERM')
-    return new ProcessSpawnError('permission_denied', `${command}: ${msg}`, code);
-  if (code === 'EAGAIN' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM')
-    return new ProcessSpawnError('resource_exhausted', `${command}: ${msg}`, code);
-  return new ProcessSpawnError('spawn_failed', `${command}: ${msg}`, code);
+  const message = error instanceof Error ? error.message : String(error);
+  if (code === 'ENOENT') {
+    return new ProcessSpawnError(
+      'executable_missing',
+      `Executable not found (${command}): ${message}`,
+      code
+    );
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return new ProcessSpawnError(
+      'permission_denied',
+      `Permission denied spawning ${command}: ${message}`,
+      code
+    );
+  }
+  if (code === 'EAGAIN' || code === 'EMFILE' || code === 'ENFILE' || code === 'ENOMEM') {
+    return new ProcessSpawnError(
+      'resource_exhausted',
+      `Resource exhausted spawning ${command}: ${message}`,
+      code
+    );
+  }
+  return new ProcessSpawnError('spawn_failed', `Failed to spawn ${command}: ${message}`, code);
 }
 
 function sleepOnClock(clock: WorkerClock, ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  if (clock !== SYSTEM_WORKER_CLOCK) return clock.sleep(ms, signal).catch(() => undefined);
+  if (clock !== SYSTEM_WORKER_CLOCK) {
+    return clock.sleep(ms, signal).catch(() => undefined);
+  }
   return new Promise<void>((resolve) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -264,119 +301,73 @@ async function raceWithClock<T>(
   }
 }
 
-/** Reap/census step: snapshots the verified session closure (`session === rootPid` + seed-verified `ppid` walk). */
-function snapshotSessionClosure(
-  pinnedRoot: PinnedRoot | null,
-  knownMembers: Map<number, string>
-): CensusResult {
-  if (!pinnedRoot) return { ok: true, wrapped: false, members: [] };
-  const rootNow = readProcStat(pinnedRoot.pid);
-  if (rootNow.kind === 'unavailable') return { ok: false };
-  if (rootNow.kind === 'ok' && rootNow.stat.ticks !== pinnedRoot.ticks) {
-    knownMembers.clear();
-    return { ok: true, wrapped: true, members: [] };
-  }
-  let entries: string[];
+function destroyStreamSafely(
+  stream: { destroy?: (() => void) | undefined } | null | undefined
+): void {
+  if (!stream || typeof stream.destroy !== 'function') return;
   try {
-    entries = readdirSync('/proc');
+    stream.destroy();
   } catch {
-    return { ok: false };
+    // Ignore teardown errors on already-closed streams.
   }
-  const stats = new Map<number, ProcStat>();
-  for (const entry of entries) {
-    if (!/^\d+$/u.test(entry)) continue;
-    const pid = Number(entry);
-    if (pid > 0 && Number.isSafeInteger(pid)) {
-      const read = readProcStat(pid);
-      if (read.kind === 'ok') stats.set(pid, read.stat);
-    }
-  }
-  const seeds = new Map<number, ProcStat>();
-  for (const [seedPid, seedTicks] of [...knownMembers.entries()]) {
-    const cur = stats.get(seedPid);
-    if (!cur || cur.ticks !== seedTicks) knownMembers.delete(seedPid);
-    else seeds.set(seedPid, cur);
-  }
-  if (pinnedRoot.isLeader) {
-    for (const c of stats.values()) {
-      if (
-        (c.session === pinnedRoot.pid || c.pgrp === pinnedRoot.pid) &&
-        c.startBig >= pinnedRoot.startBig
-      ) {
-        seeds.set(c.pid, c);
-      }
-    }
-  }
-  let expanded = true;
-  while (expanded) {
-    expanded = false;
-    for (const c of stats.values()) {
-      if (seeds.has(c.pid)) continue;
-      const parent = seeds.get(c.ppid);
-      if (parent && c.startBig >= parent.startBig) {
-        seeds.set(c.pid, c);
-        expanded = true;
-      }
-    }
-  }
-  const members: ProcStat[] = [];
-  for (const m of seeds.values()) {
-    if (m.state === 'Z' || m.state === 'X' || m.state === 'x') knownMembers.delete(m.pid);
-    else {
-      knownMembers.set(m.pid, m.ticks);
-      members.push(m);
-    }
-  }
-  return { ok: true, wrapped: false, members };
 }
 
-function pinChildRoot(child: ChildProcess, knownMembers: Map<number, string>): PinnedRoot | null {
-  if (typeof child.pid !== 'number' || child.pid <= 0) return null;
-  const read = readProcStat(child.pid);
-  if (read.kind !== 'ok') return null;
-  knownMembers.set(child.pid, read.stat.ticks);
-  return {
-    pid: child.pid,
-    ticks: read.stat.ticks,
-    startBig: read.stat.startBig,
-    isLeader: read.stat.pid === read.stat.pgrp && read.stat.pid === read.stat.session,
-  };
-}
-
-/** Spawn step: validates launch preconditions, spawns in a new session (`setsid`), and pins `/proc/<pid>/stat`. */
-async function spawnProcessSession(spec: SupervisedProcessSpec) {
-  if (spec.signal?.aborted) throw new ProcessSpawnError('aborted', 'Process launch aborted.');
+/**
+ * Starts one supervised child process in its own POSIX session (`detached: true` / `setsid`),
+ * pins `/proc/<pid>/stat` `startTimeTicks` synchronously before returning to the event loop,
+ * and returns the narrow lifecycle handle.
+ */
+export async function startSupervisedProcess(
+  spec: SupervisedProcessSpec
+): Promise<SupervisedProcess> {
+  if (spec.signal?.aborted) {
+    throw new ProcessSpawnError('aborted', 'Process launch was aborted before spawn.');
+  }
   if (!spec.spawnOverride) {
     if (process.platform !== 'linux') {
       throw new ProcessSpawnError(
         'unsupported_platform',
-        `Unsupported platform: ${process.platform}`
+        `Process supervision requires Linux /proc (got ${process.platform}).`
       );
     }
-    if (readProcStat(process.pid).kind !== 'ok') {
+    const selfStat = readProcStat(process.pid);
+    if (selfStat.kind !== 'ok') {
       throw new ProcessSpawnError('unsupported_platform', 'Linux /proc/<pid>/stat is unavailable.');
     }
   }
   if (spec.cwd !== undefined) {
-    const cwdStats = await stat(spec.cwd).catch((error: NodeJS.ErrnoException) => {
+    try {
+      const cwdStats = await stat(spec.cwd);
+      if (!cwdStats.isDirectory()) {
+        throw new ProcessSpawnError(
+          'cwd_invalid',
+          `Working directory is not a directory: ${spec.cwd}`,
+          'ENOTDIR'
+        );
+      }
+    } catch (error) {
+      if (error instanceof ProcessSpawnError) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
       throw new ProcessSpawnError(
         'cwd_invalid',
-        `Invalid cwd (${spec.cwd}): ${error.message}`,
-        error.code
+        `Working directory is unavailable (${spec.cwd}): ${error instanceof Error ? error.message : String(error)}`,
+        code
       );
-    });
-    if (!cwdStats.isDirectory()) {
-      throw new ProcessSpawnError('cwd_invalid', `cwd is not a directory: ${spec.cwd}`, 'ENOTDIR');
     }
   }
-  if (spec.signal?.aborted) throw new ProcessSpawnError('aborted', 'Process launch aborted.');
+  if (spec.signal?.aborted) {
+    throw new ProcessSpawnError('aborted', 'Process launch was aborted before spawn.');
+  }
+
+  const clock = spec.clock ?? SYSTEM_WORKER_CLOCK;
   const stdioMode = spec.stdio ?? 'pipes';
-  const stdio: ('pipe' | 'ignore')[] =
+  const stdioConfig: ('pipe' | 'ignore')[] =
     stdioMode === 'pipes'
       ? ['pipe', 'pipe', 'pipe']
       : stdioMode === 'ignore-stdin'
         ? ['ignore', 'pipe', 'pipe']
         : ['ignore', 'pipe', 'pipe', 'pipe'];
+
   let child: ChildProcess;
   try {
     child = spec.spawnOverride
@@ -386,315 +377,89 @@ async function spawnProcessSession(spec: SupervisedProcessSpec) {
           env: spec.env,
           detached: true,
           shell: false,
-          stdio,
+          stdio: stdioConfig,
         });
   } catch (error) {
     throw mapSpawnError(spec.command, error);
   }
-  const knownMembers = new Map<number, string>();
-  const pinnedRoot = pinChildRoot(child, knownMembers);
-  return { child, stdioMode, isRealChild: 'spawnfile' in child, pinnedRoot, knownMembers };
-}
 
-/** Continuous drain step: tracks `stdout`, `stderr`, and `fd 3` `channel` EOF/errors without unbounded `'close'` waits. */
-function createPipeTracker(
-  child: ChildProcess,
-  stdioMode: 'pipes' | 'ignore-stdin' | 'ignore-stdin-with-fd3',
-  onUpdate: () => void
-): PipeTracker {
-  const isReadable = (s: unknown): s is Readable =>
-    typeof s === 'object' && s !== null && typeof (s as Readable).readableEnded === 'boolean';
+  // Synchronously pin `(pid, startTimeTicks, pgrp, session)` before yielding to libuv SIGCHLD.
+  let pinnedRoot: PinnedRootIdentity | null = null;
+  const knownMembers = new Map<number, string>();
+  if (typeof child.pid === 'number' && child.pid > 0) {
+    const initial = readProcStat(child.pid);
+    if (initial.kind === 'ok') {
+      pinnedRoot = {
+        pid: child.pid,
+        startTimeTicks: initial.stat.startTimeTicks,
+        startTicksBig: initial.stat.startTicksBig,
+        isSessionLeader:
+          initial.stat.pid === initial.stat.pgrp && initial.stat.pid === initial.stat.session,
+      };
+      knownMembers.set(child.pid, initial.stat.startTimeTicks);
+    }
+  }
+
+  const isRealChildProcess = 'spawnfile' in child;
+  const getStdin = (): Writable | null => (child.stdin as Writable | null | undefined) ?? null;
   const stdout = (child.stdout as Readable | null | undefined) ?? new PassThrough();
   const stderr = (child.stderr as Readable | null | undefined) ?? new PassThrough();
-  const rawFd3 = Array.isArray(child.stdio) ? child.stdio[3] : null;
+  const rawChannel = Array.isArray(child.stdio) ? child.stdio[3] : null;
   const channel =
-    stdioMode === 'ignore-stdin-with-fd3' && rawFd3 && typeof rawFd3 !== 'number'
-      ? (rawFd3 as Duplex)
+    stdioMode === 'ignore-stdin-with-fd3' &&
+    rawChannel !== null &&
+    rawChannel !== undefined &&
+    typeof rawChannel !== 'number'
+      ? (rawChannel as Duplex)
       : null;
-  const ended: [boolean, boolean, boolean] = [
-    isReadable(stdout) ? stdout.readableEnded : !child.stdout,
-    isReadable(stderr) ? stderr.readableEnded : !child.stderr,
-    channel === null ? true : isReadable(channel) ? channel.readableEnded : false,
-  ];
+
+  const isRealReadable = (stream: unknown): stream is Readable =>
+    typeof stream === 'object' &&
+    stream !== null &&
+    typeof (stream as Readable).readableEnded === 'boolean';
+
+  let stdoutEnded = isRealReadable(stdout) ? stdout.readableEnded : !child.stdout;
+  let stderrEnded = isRealReadable(stderr) ? stderr.readableEnded : !child.stderr;
+  let channelEnded =
+    channel === null ? true : isRealReadable(channel) ? channel.readableEnded : false;
   let pipeFailure = false;
-  let resolveEnded!: () => void;
+  let destroyedUndrainedPipes = false;
+  let rootExited = child.exitCode !== null || child.signalCode !== null;
+  let exitCode: number | null = child.exitCode;
+  let exitSignal: NodeJS.Signals | null = child.signalCode;
+  let intentionalWaitEntered = false;
+  let spawned = !isRealChildProcess;
+  let currentState: 'absent' | 'running' | 'stopping' | 'unknown' = rootExited
+    ? 'absent'
+    : 'running';
+
+  let resolvePipesEnded!: () => void;
   const pipesEndedPromise = new Promise<void>((resolve) => {
-    resolveEnded = resolve;
+    resolvePipesEnded = resolve;
   });
-  const tracker: PipeTracker = {
-    getStdin: () => (child.stdin as Writable | null | undefined) ?? null,
-    stdout,
-    stderr,
-    channel,
-    pipesEndedPromise,
-    destroyedUndrained: false,
-    allDrained: () => ended[0] && ended[1] && ended[2] && !pipeFailure,
-    allReleased: () =>
-      !tracker.destroyedUndrained &&
-      (ended[0] || (isReadable(stdout) && stdout.destroyed)) &&
-      (ended[1] || (isReadable(stderr) && stderr.destroyed)) &&
-      (channel === null || ended[2] || (isReadable(channel) && channel.destroyed)),
-    attach() {
-      const check = () => {
-        if (tracker.allReleased()) resolveEnded();
-        onUpdate();
-      };
-      const streams: Array<readonly [0 | 1 | 2, Readable | Duplex]> = [
-        [0, stdout],
-        [1, stderr],
-        ...(channel ? [[2, channel] as const] : []),
-      ];
-      for (const [idx, stream] of streams) {
-        stream.once('end', () => {
-          ended[idx] = true;
-          check();
-        });
-        stream.once('close', check);
-        stream.on('error', () => {
-          pipeFailure = true;
-          check();
-        });
-      }
-      child.once('close', check);
-    },
-    destroyAll() {
-      for (const s of [tracker.getStdin(), stdout, stderr, channel]) {
-        if (s && typeof s.destroy === 'function') {
-          try {
-            s.destroy();
-          } catch {
-            // Already closed.
-          }
-        }
-      }
-    },
-  };
-  if (tracker.allReleased()) resolveEnded();
-  return tracker;
-}
+  const isPipeReleased = (stream: unknown, ended: boolean): boolean =>
+    ended || (isRealReadable(stream) && stream.destroyed);
 
-/** Graceful stop step: races protocol close callback and root exit against `deadline.workRemainingMs()`. */
-async function runGracefulStop(
-  ctx: SupervisorContext,
-  deadline: LifecycleDeadline,
-  graceful: NonNullable<ProcessStopOptions['graceful']>
-): Promise<void> {
-  const workBudgetMs = deadline.workRemainingMs();
-  const attempt = Promise.resolve()
-    .then(async () => {
-      await graceful(workBudgetMs);
-      ctx.syncExit();
-      if (!ctx.rootExited) await ctx.exitPromise;
-    })
-    .catch(() => undefined);
-  await raceWithClock(ctx.clock, attempt, workBudgetMs);
-  ctx.syncExit();
-}
+  const allPipesReleased = (): boolean =>
+    !destroyedUndrainedPipes &&
+    isPipeReleased(stdout, stdoutEnded) &&
+    isPipeReleased(stderr, stderrEnded) &&
+    (channel === null || isPipeReleased(channel, channelEnded));
 
-function signalClosureOnce(
-  ctx: SupervisorContext,
-  sig: 'SIGTERM' | 'SIGKILL',
-  members: readonly ProcStat[],
-  signaled: Set<string>
-): boolean {
-  const customKill = Object.hasOwn(ctx.child, 'kill');
-  if (customKill || !ctx.pinnedRoot) {
-    if (!signaled.has('root') && !ctx.rootExited) {
-      signaled.add('root');
-      try {
-        if (ctx.child.kill(sig) === false && !ctx.rootExited) return false;
-      } catch (error) {
-        if (!isEsrch(error)) return false;
-      }
-    }
-    if (!ctx.pinnedRoot) return true;
-  }
-  const root = ctx.pinnedRoot;
-  let groupSignaled = false;
-  if (!customKill && !ctx.rootExited && root.isLeader && !signaled.has('group')) {
-    const fresh = readProcStat(root.pid);
-    if (
-      fresh.kind === 'ok' &&
-      fresh.stat.ticks === root.ticks &&
-      fresh.stat.pgrp === root.pid &&
-      fresh.stat.session === root.pid
-    ) {
-      signaled.add('group');
-      for (const m of members) if (m.pgrp === root.pid) signaled.add(`${m.pid}:${m.ticks}`);
-      try {
-        process.kill(-root.pid, sig);
-        groupSignaled = true;
-      } catch (error) {
-        if (!isEsrch(error)) return false;
-      }
-    }
-  }
-  for (const m of members) {
-    if ((customKill && m.pid === root.pid) || (groupSignaled && m.pgrp === root.pid)) continue;
-    const key = `${m.pid}:${m.ticks}`;
-    if (signaled.has(key)) continue;
-    const fresh = readProcStat(m.pid);
-    if (fresh.kind !== 'ok' || fresh.stat.ticks !== m.ticks) continue;
-    signaled.add(key);
-    try {
-      process.kill(m.pid, sig);
-    } catch (error) {
-      if (!isEsrch(error)) return false;
-    }
-  }
-  return true;
-}
-
-/** Escalation step: runs bounded `SIGTERM` (skipped when `termGraceMs === 0`) then `SIGKILL` over verified closure. */
-async function runSignalEscalation(
-  ctx: SupervisorContext,
-  deadline: LifecycleDeadline,
-  termGraceMs: number
-): Promise<{
-  readonly signalSent: boolean;
-  readonly forcedKill: boolean;
-  readonly signalFailed: boolean;
-}> {
-  let signalSent = false;
-  let forcedKill = false;
-  let signalFailed = false;
-  const runPhase = async (sig: 'SIGTERM' | 'SIGKILL', endsAt: number) => {
-    const signaled = new Set<string>();
-    while (ctx.clock.now() < endsAt && deadline.remainingMs() > 0) {
-      const census = snapshotSessionClosure(ctx.pinnedRoot, ctx.knownMembers);
-      if (!census.ok || census.wrapped || (ctx.rootExited && census.members.length === 0)) return;
-      signalSent = true;
-      if (sig === 'SIGKILL') {
-        forcedKill = true;
-        ctx.lastForcedKill = true;
-      }
-      if (!signalClosureOnce(ctx, sig, ctx.pinnedRoot ? census.members : [], signaled)) {
-        signalFailed = true;
-        return;
-      }
-      const sliceMs = Math.min(endsAt - ctx.clock.now(), deadline.remainingMs());
-      if (sliceMs <= 0) return;
-      if (!ctx.rootExited) {
-        await raceWithClock(ctx.clock, ctx.exitPromise, sliceMs);
-        ctx.syncExit();
-      } else {
-        await sleepOnClock(ctx.clock, Math.min(25, sliceMs));
-      }
+  const checkPipesComplete = () => {
+    if (allPipesReleased()) {
+      resolvePipesEnded();
     }
   };
-  if (termGraceMs > 0 && deadline.remainingMs() > 0) {
-    const termMs = Math.min(termGraceMs, Math.max(1, Math.floor(deadline.remainingMs() / 2)));
-    await runPhase('SIGTERM', ctx.clock.now() + termMs);
-  }
-  if (!signalFailed && deadline.remainingMs() > 0) {
-    const afterTerm = snapshotSessionClosure(ctx.pinnedRoot, ctx.knownMembers);
-    if (
-      afterTerm.ok &&
-      !(afterTerm.wrapped || (ctx.rootExited && afterTerm.members.length === 0))
-    ) {
-      await runPhase('SIGKILL', Number.POSITIVE_INFINITY);
-    }
-  }
-  return { signalSent, forcedKill, signalFailed };
-}
+  checkPipesComplete();
 
-function makeStopResult(
-  ctx: SupervisorContext,
-  stopProved: boolean,
-  options: {
-    readonly reason?: ProcessStopResult['reason'];
-    readonly gracefulExit?: boolean;
-    readonly forcedKill?: boolean;
-    readonly pipesDrained?: boolean;
-    readonly survivorPids?: readonly number[];
-  } = {}
-): ProcessStopResult {
-  return {
-    stopProved,
-    ...(options.reason ? { reason: options.reason } : {}),
-    exitCode: ctx.exitCode,
-    exitSignal: ctx.exitSignal,
-    gracefulExit: options.gracefulExit ?? false,
-    forcedKill: options.forcedKill ?? false,
-    pipesDrained: options.pipesDrained ?? ctx.pipes.allDrained(),
-    survivorPids: options.survivorPids ?? [],
-  };
-}
-
-/** Result step: verifies empty post-exit census before bounded pipe-EOF drain and builds `ProcessStopResult`. */
-async function finalizeStopResult(
-  ctx: SupervisorContext,
-  census: CensusResult,
-  deadline: LifecycleDeadline,
-  gracefulExit: boolean,
-  forcedKill: boolean,
-  signalFailed: boolean
-): Promise<ProcessStopResult> {
-  if (!census.ok) {
-    ctx.currentState = 'unknown';
-    return makeStopResult(ctx, false, { reason: 'proc_unavailable', forcedKill });
-  }
-  const survivors = census.members.map((m) => m.pid);
-  if (signalFailed && (!ctx.rootExited || survivors.length > 0)) {
-    ctx.currentState = 'unknown';
-    return makeStopResult(ctx, false, {
-      reason: 'signal_failed',
-      forcedKill,
-      survivorPids: survivors,
-    });
-  }
-  if (!ctx.rootExited && !census.wrapped) {
-    ctx.currentState = 'unknown';
-    const fallback = typeof ctx.child.pid === 'number' ? [ctx.child.pid] : [];
-    return makeStopResult(ctx, false, {
-      reason: 'root_alive',
-      forcedKill,
-      survivorPids: survivors.length > 0 ? survivors : fallback,
-    });
-  }
-  if (survivors.length > 0) {
-    ctx.currentState = 'unknown';
-    return makeStopResult(ctx, false, {
-      reason: 'descendants_alive',
-      forcedKill,
-      survivorPids: survivors,
-    });
-  }
-  if (!ctx.isRealChild) {
-    await Promise.resolve();
-  } else {
-    if (!ctx.pipes.allReleased() && deadline.remainingMs() > 0) {
-      await raceWithClock(ctx.clock, ctx.pipes.pipesEndedPromise, deadline.remainingMs());
-    }
-    if (!ctx.pipes.allReleased()) {
-      ctx.pipes.destroyedUndrained = true;
-      ctx.pipes.destroyAll();
-      ctx.currentState = 'unknown';
-      return makeStopResult(ctx, false, {
-        reason: 'pipes_undrained',
-        forcedKill,
-        pipesDrained: false,
-      });
-    }
-  }
-  ctx.currentState = 'absent';
-  const proved = makeStopResult(ctx, true, { gracefulExit, forcedKill });
-  ctx.lastProved = proved;
-  return proved;
-}
-
-export async function startSupervisedProcess(
-  spec: SupervisedProcessSpec
-): Promise<SupervisedProcess> {
-  const clock = spec.clock ?? SYSTEM_WORKER_CLOCK;
-  const spawned = await spawnProcessSession(spec);
-  const { child, stdioMode, isRealChild, knownMembers } = spawned;
-
-  let resolveExit!: () => void;
+  let resolveExitPromise!: () => void;
   const exitPromise = new Promise<void>((resolve) => {
-    resolveExit = resolve;
+    resolveExitPromise = resolve;
   });
-  let resolveUnexpected!: (v: {
+  if (rootExited) resolveExitPromise();
+
+  let resolveUnexpectedExit!: (value: {
     readonly code: number | null;
     readonly signal: NodeJS.Signals | null;
   }) => void;
@@ -702,112 +467,607 @@ export async function startSupervisedProcess(
     readonly code: number | null;
     readonly signal: NodeJS.Signals | null;
   }>((resolve) => {
-    resolveUnexpected = resolve;
+    resolveUnexpectedExit = resolve;
   });
 
-  const pipes = createPipeTracker(child, stdioMode, () => {
-    if (ctx.intentionalWait || !ctx.rootExited) return;
-    if (!isRealChild) {
-      ctx.currentState = 'absent';
+  const snapshotSessionClosure = (): CensusOutcome => {
+    if (!pinnedRoot) {
+      return { ok: true, wrapped: false, members: [] };
+    }
+    const rootNow = readProcStat(pinnedRoot.pid);
+    if (rootNow.kind === 'unavailable') return { ok: false };
+    if (rootNow.kind === 'ok' && rootNow.stat.startTimeTicks !== pinnedRoot.startTimeTicks) {
+      knownMembers.clear();
+      return { ok: true, wrapped: true, members: [] };
+    }
+
+    let entries: string[];
+    try {
+      entries = readdirSync('/proc');
+    } catch {
+      return { ok: false };
+    }
+
+    const statsByPid = new Map<number, ProcStatRecord>();
+    for (const entry of entries) {
+      if (!/^\d+$/u.test(entry)) continue;
+      const numericPid = Number(entry);
+      if (!Number.isSafeInteger(numericPid) || numericPid <= 0) continue;
+      const read = readProcStat(numericPid);
+      if (read.kind === 'ok') {
+        statsByPid.set(numericPid, read.stat);
+      }
+    }
+
+    // Verify every seed's `(pid, startTimeTicks)` BEFORE walking its children (BENCH-139 r3 / W2).
+    const verifiedSeeds = new Map<number, ProcStatRecord>();
+    for (const [seedPid, seedTicks] of [...knownMembers.entries()]) {
+      const current = statsByPid.get(seedPid);
+      if (!current || current.startTimeTicks !== seedTicks) {
+        knownMembers.delete(seedPid);
+        continue;
+      }
+      verifiedSeeds.set(seedPid, current);
+    }
+
+    for (const candidate of statsByPid.values()) {
+      if (
+        pinnedRoot.isSessionLeader &&
+        (candidate.session === pinnedRoot.pid || candidate.pgrp === pinnedRoot.pid) &&
+        candidate.startTicksBig >= pinnedRoot.startTicksBig
+      ) {
+        verifiedSeeds.set(candidate.pid, candidate);
+      }
+    }
+
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const candidate of statsByPid.values()) {
+        if (verifiedSeeds.has(candidate.pid)) continue;
+        const parentSeed = verifiedSeeds.get(candidate.ppid);
+        if (parentSeed && candidate.startTicksBig >= parentSeed.startTicksBig) {
+          verifiedSeeds.set(candidate.pid, candidate);
+          expanded = true;
+        }
+      }
+    }
+
+    const liveMembers: ProcStatRecord[] = [];
+    for (const member of verifiedSeeds.values()) {
+      if (isDeadTaskState(member.state)) {
+        knownMembers.delete(member.pid);
+        continue;
+      }
+      knownMembers.set(member.pid, member.startTimeTicks);
+      liveMembers.push(member);
+    }
+    return { ok: true, wrapped: false, members: liveMembers };
+  };
+
+  const allPipesDrained = (): boolean => stdoutEnded && stderrEnded && channelEnded && !pipeFailure;
+
+  const updatePostExitState = () => {
+    if (intentionalWaitEntered || !rootExited) return;
+    if (!isRealChildProcess) {
+      currentState = 'absent';
       return;
     }
-    const census = snapshotSessionClosure(ctx.pinnedRoot, knownMembers);
-    if (census.ok && census.members.length === 0 && pipes.allReleased())
-      ctx.currentState = 'absent';
-  });
-
-  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    if (ctx.rootExited) return;
-    ctx.rootExited = true;
-    ctx.exitCode = code ?? child.exitCode;
-    ctx.exitSignal = signal ?? child.signalCode;
-    resolveExit();
-    if (!ctx.intentionalWait) {
-      const census = isRealChild ? snapshotSessionClosure(ctx.pinnedRoot, knownMembers) : null;
-      ctx.currentState =
-        !census || (census.ok && census.members.length === 0 && pipes.allReleased())
-          ? 'absent'
-          : 'unknown';
-      resolveUnexpected({ code: ctx.exitCode, signal: ctx.exitSignal });
+    const census = snapshotSessionClosure();
+    if (census.ok && census.members.length === 0 && allPipesReleased()) {
+      currentState = 'absent';
     }
   };
 
-  const ctx: SupervisorContext = {
-    child,
-    isRealChild,
-    clock,
-    pipes,
-    knownMembers,
-    exitPromise,
-    onChildExit,
-    pinnedRoot: spawned.pinnedRoot,
-    rootExited: child.exitCode !== null || child.signalCode !== null,
-    exitCode: child.exitCode,
-    exitSignal: child.signalCode,
-    intentionalWait: false,
-    currentState: child.exitCode !== null || child.signalCode !== null ? 'absent' : 'running',
-    lastForcedKill: false,
-    lastProved: null,
-    syncExit() {
-      if (!ctx.rootExited && (child.exitCode !== null || child.signalCode !== null)) {
-        onChildExit(child.exitCode, child.signalCode);
-      }
-    },
+  const attachStreamTracking = () => {
+    stdout.once('end', () => {
+      stdoutEnded = true;
+      checkPipesComplete();
+      updatePostExitState();
+    });
+    stdout.once('close', () => {
+      checkPipesComplete();
+      updatePostExitState();
+    });
+    stdout.on('error', () => {
+      pipeFailure = true;
+      checkPipesComplete();
+    });
+    stderr.once('end', () => {
+      stderrEnded = true;
+      checkPipesComplete();
+      updatePostExitState();
+    });
+    stderr.once('close', () => {
+      checkPipesComplete();
+      updatePostExitState();
+    });
+    stderr.on('error', () => {
+      pipeFailure = true;
+      checkPipesComplete();
+    });
+    if (channel) {
+      channel.once('end', () => {
+        channelEnded = true;
+        checkPipesComplete();
+        updatePostExitState();
+      });
+      channel.once('close', () => {
+        checkPipesComplete();
+        updatePostExitState();
+      });
+      channel.on('error', () => {
+        pipeFailure = true;
+        checkPipesComplete();
+      });
+    }
+    child.once('close', () => {
+      checkPipesComplete();
+      updatePostExitState();
+    });
   };
-  if (ctx.rootExited) resolveExit();
-  else child.once('exit', onChildExit);
 
-  let spawnSettled = !isRealChild;
+  let exitNotified = false;
+  const notifyExitOnce = () => {
+    if (exitNotified) return;
+    exitNotified = true;
+    spec.onExit?.({ code: exitCode, signal: exitSignal });
+  };
+
+  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (rootExited) return;
+    rootExited = true;
+    exitCode = code ?? child.exitCode;
+    exitSignal = signal ?? child.signalCode;
+    resolveExitPromise();
+    if (!intentionalWaitEntered) {
+      if (!isRealChildProcess) {
+        currentState = 'absent';
+      } else {
+        const census = snapshotSessionClosure();
+        currentState =
+          census.ok && census.members.length === 0 && allPipesReleased() ? 'absent' : 'unknown';
+      }
+      resolveUnexpectedExit({ code: exitCode, signal: exitSignal });
+    }
+    notifyExitOnce();
+  };
+  if (rootExited) {
+    notifyExitOnce();
+  } else {
+    child.once('exit', onChildExit);
+  }
+
+  const syncChildExitFields = () => {
+    if (!rootExited && (child.exitCode !== null || child.signalCode !== null)) {
+      onChildExit(child.exitCode, child.signalCode);
+    }
+  };
+
+  const waitRootExitSlice = async (sliceMs: number): Promise<void> => {
+    syncChildExitFields();
+    if (rootExited || sliceMs <= 0) return;
+    await raceWithClock(clock, exitPromise, sliceMs);
+    syncChildExitFields();
+  };
+
   child.on('error', () => {
-    if (spawnSettled && !ctx.rootExited && ctx.currentState !== 'absent')
-      ctx.currentState = 'unknown';
+    if (spawned && !rootExited && currentState !== 'absent') {
+      currentState = 'unknown';
+    }
   });
 
   const isPendingSpawn =
-    isRealChild &&
-    !ctx.rootExited &&
+    isRealChildProcess &&
+    !rootExited &&
     ((child as ChildProcess & { readonly pending?: boolean }).pending === true ||
       typeof child.pid !== 'number' ||
       child.pid <= 0);
+
   if (isPendingSpawn) {
     await new Promise<void>((resolveSpawn, rejectSpawn) => {
-      const done = (err?: Error) => {
+      const onSpawn = () => {
+        cleanupListeners();
+        spawned = true;
+        resolveSpawn();
+      };
+      const onError = (error: Error) => {
+        cleanupListeners();
+        rejectSpawn(mapSpawnError(spec.command, error));
+      };
+      const onEarlyExit = () => {
+        cleanupListeners();
+        spawned = true;
+        resolveSpawn();
+      };
+      const cleanupListeners = () => {
         child.off('spawn', onSpawn);
         child.off('error', onError);
-        child.off('exit', onSpawn);
-        if (err) rejectSpawn(mapSpawnError(spec.command, err));
-        else {
-          spawnSettled = true;
-          resolveSpawn();
-        }
+        child.off('exit', onEarlyExit);
       };
-      const onSpawn = () => done();
-      const onError = (err: Error) => done(err);
       child.once('spawn', onSpawn);
       child.once('error', onError);
-      child.once('exit', onSpawn);
+      child.once('exit', onEarlyExit);
     });
   } else {
-    spawnSettled = true;
+    spawned = true;
   }
 
-  pipes.attach();
-  if (!ctx.pinnedRoot && !ctx.rootExited) ctx.pinnedRoot = pinChildRoot(child, knownMembers);
+  // Attach stream end/error listeners after spawn settlement so synthetic `newListener` hooks fire right as the caller receives the handle.
+  attachStreamTracking();
 
-  const withExitListener = async <T>(work: () => Promise<T>): Promise<T> => {
-    ctx.intentionalWait = true;
-    if (!ctx.rootExited && child.listenerCount('exit') === 0) child.once('exit', onChildExit);
+  // Re-pin `/proc/<pid>/stat` if it was not yet visible before `'spawn'`.
+  if (!pinnedRoot && typeof child.pid === 'number' && child.pid > 0 && !rootExited) {
+    const postSpawn = readProcStat(child.pid);
+    if (postSpawn.kind === 'ok') {
+      pinnedRoot = {
+        pid: child.pid,
+        startTimeTicks: postSpawn.stat.startTimeTicks,
+        startTicksBig: postSpawn.stat.startTicksBig,
+        isSessionLeader:
+          postSpawn.stat.pid === postSpawn.stat.pgrp &&
+          postSpawn.stat.pid === postSpawn.stat.session,
+      };
+      knownMembers.set(child.pid, postSpawn.stat.startTimeTicks);
+    }
+  }
+
+  let activeStop: Promise<ProcessStopResult> | null = null;
+  let lastForcedKill = false;
+  let lastProvedResult: ProcessStopResult | null = null;
+
+  const deliverCustomChildKill = (sig: NodeJS.Signals): { readonly ok: boolean } => {
     try {
-      ctx.syncExit();
-      return await work();
-    } finally {
-      if (!ctx.rootExited && !isRealChild) child.off('exit', onChildExit);
+      const delivered = child.kill(sig);
+      if (delivered === false && !rootExited) return { ok: false };
+      return { ok: true };
+    } catch (error) {
+      if (isProcessGoneError(error)) return { ok: true };
+      return { ok: false };
     }
   };
 
-  let activeStop: Promise<ProcessStopResult> | null = null;
+  const signalVerifiedClosure = (
+    sig: 'SIGTERM' | 'SIGKILL',
+    members: readonly ProcStatRecord[],
+    alreadySignaled: Set<string>
+  ): { readonly signalFailed: boolean; readonly sentAny: boolean } => {
+    let sentAny = false;
+    if (Object.hasOwn(child, 'kill')) {
+      if (!alreadySignaled.has('custom_root') && !rootExited) {
+        alreadySignaled.add('custom_root');
+        sentAny = true;
+        const custom = deliverCustomChildKill(sig);
+        if (!custom.ok) return { signalFailed: true, sentAny };
+      }
+      // If a real OS session has non-root members, still reap verified descendants.
+      if (!pinnedRoot) return { signalFailed: false, sentAny };
+      for (const member of members) {
+        if (member.pid === pinnedRoot.pid) continue;
+        const key = `${member.pid}:${member.startTimeTicks}`;
+        if (alreadySignaled.has(key)) continue;
+        const fresh = readProcStat(member.pid);
+        if (fresh.kind === 'ok' && fresh.stat.startTimeTicks === member.startTimeTicks) {
+          alreadySignaled.add(key);
+          sentAny = true;
+          try {
+            process.kill(member.pid, sig);
+          } catch (error) {
+            if (!isProcessGoneError(error)) return { signalFailed: true, sentAny };
+          }
+        }
+      }
+      return { signalFailed: false, sentAny };
+    }
+
+    if (!pinnedRoot) {
+      if (!alreadySignaled.has('custom_root') && !rootExited) {
+        alreadySignaled.add('custom_root');
+        sentAny = true;
+        const custom = deliverCustomChildKill(sig);
+        return { signalFailed: !custom.ok, sentAny };
+      }
+      return { signalFailed: false, sentAny };
+    }
+
+    let signalFailed = false;
+    let groupSignaled = false;
+    if (!rootExited && pinnedRoot.isSessionLeader && !alreadySignaled.has('session_group')) {
+      const freshRoot = readProcStat(pinnedRoot.pid);
+      if (
+        freshRoot.kind === 'ok' &&
+        freshRoot.stat.startTimeTicks === pinnedRoot.startTimeTicks &&
+        freshRoot.stat.pgrp === pinnedRoot.pid &&
+        freshRoot.stat.session === pinnedRoot.pid
+      ) {
+        alreadySignaled.add('session_group');
+        for (const member of members) {
+          if (member.pgrp === pinnedRoot.pid) {
+            alreadySignaled.add(`${member.pid}:${member.startTimeTicks}`);
+          }
+        }
+        sentAny = true;
+        try {
+          process.kill(-pinnedRoot.pid, sig);
+          groupSignaled = true;
+        } catch (error) {
+          if (!isProcessGoneError(error)) signalFailed = true;
+        }
+      }
+    }
+
+    for (const member of members) {
+      if (groupSignaled && member.pgrp === pinnedRoot.pid) continue;
+      const key = `${member.pid}:${member.startTimeTicks}`;
+      if (alreadySignaled.has(key)) continue;
+      const fresh = readProcStat(member.pid);
+      if (fresh.kind !== 'ok' || fresh.stat.startTimeTicks !== member.startTimeTicks) continue;
+      alreadySignaled.add(key);
+      sentAny = true;
+      try {
+        process.kill(member.pid, sig);
+      } catch (error) {
+        if (!isProcessGoneError(error)) signalFailed = true;
+      }
+    }
+    return { signalFailed, sentAny };
+  };
+
+  const drainPipesBounded = async (
+    deadline: LifecycleDeadline,
+    gracefulExit: boolean,
+    forcedKill: boolean
+  ): Promise<ProcessStopResult> => {
+    if (!isRealChildProcess) {
+      await Promise.resolve();
+      currentState = 'absent';
+      const proved: ProcessStopResult = {
+        stopProved: true,
+        exitCode,
+        exitSignal,
+        gracefulExit,
+        forcedKill,
+        pipesDrained: allPipesDrained(),
+        survivorPids: [],
+      };
+      lastProvedResult = proved;
+      return proved;
+    }
+    if (!allPipesReleased() && deadline.remainingMs() > 0) {
+      await raceWithClock(clock, pipesEndedPromise, deadline.remainingMs());
+    }
+    if (!allPipesReleased()) {
+      destroyedUndrainedPipes = true;
+      destroyStreamSafely(getStdin());
+      destroyStreamSafely(stdout);
+      destroyStreamSafely(stderr);
+      destroyStreamSafely(channel);
+      currentState = 'unknown';
+      return {
+        stopProved: false,
+        reason: 'pipes_undrained',
+        exitCode,
+        exitSignal,
+        gracefulExit: false,
+        forcedKill,
+        pipesDrained: false,
+        survivorPids: [],
+      };
+    }
+    currentState = 'absent';
+    const proved: ProcessStopResult = {
+      stopProved: true,
+      exitCode,
+      exitSignal,
+      gracefulExit,
+      forcedKill,
+      pipesDrained: allPipesDrained(),
+      survivorPids: [],
+    };
+    lastProvedResult = proved;
+    return proved;
+  };
+
+  const runStopOnce = async (
+    deadline: LifecycleDeadline,
+    options: ProcessStopOptions | undefined
+  ): Promise<ProcessStopResult> => {
+    if (lastProvedResult) return lastProvedResult;
+    intentionalWaitEntered = true;
+    child.off('exit', onChildExit);
+    const onScopedExit = (code: number | null, signal: NodeJS.Signals | null) =>
+      onChildExit(code, signal);
+    child.once('exit', onScopedExit);
+    try {
+      syncChildExitFields();
+      if (currentState !== 'absent') currentState = 'stopping';
+
+      let gracefulAttempted = false;
+      if (options?.graceful && !rootExited) {
+        gracefulAttempted = true;
+        const workBudgetMs = deadline.workRemainingMs();
+        const gracefulPromise = Promise.resolve()
+          .then(async () => {
+            await options.graceful!(workBudgetMs);
+            syncChildExitFields();
+            if (!rootExited) {
+              await exitPromise;
+            }
+          })
+          .catch(() => undefined);
+        await raceWithClock(clock, gracefulPromise, workBudgetMs);
+        syncChildExitFields();
+      }
+
+      let census = snapshotSessionClosure();
+      if (!census.ok) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'proc_unavailable',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill: lastForcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids: [],
+        };
+      }
+
+      const sessionAlreadyGone = census.wrapped || (rootExited && census.members.length === 0);
+      let signalSent = false;
+      let forcedKill = false;
+      let signalFailed = false;
+
+      if (!sessionAlreadyGone) {
+        const termGraceMs =
+          options?.termGraceMs ?? Math.floor(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2);
+
+        if (termGraceMs > 0 && deadline.remainingMs() > 0) {
+          const termBudgetMs = Math.min(
+            termGraceMs,
+            Math.max(1, Math.floor(deadline.remainingMs() / 2))
+          );
+          const termEndsAt = clock.now() + termBudgetMs;
+          const termSignaled = new Set<string>();
+          while (clock.now() < termEndsAt && deadline.remainingMs() > 0) {
+            census = snapshotSessionClosure();
+            if (!census.ok) break;
+            if (census.wrapped || (rootExited && census.members.length === 0)) break;
+            signalSent = true;
+            const sigRes = signalVerifiedClosure(
+              'SIGTERM',
+              pinnedRoot ? census.members : [],
+              termSignaled
+            );
+            if (sigRes.signalFailed) {
+              signalFailed = true;
+              break;
+            }
+            const remainingTermMs = Math.min(termEndsAt - clock.now(), deadline.remainingMs());
+            if (remainingTermMs <= 0) break;
+            if (!rootExited) {
+              await waitRootExitSlice(remainingTermMs);
+            } else {
+              await sleepOnClock(clock, Math.min(25, remainingTermMs));
+            }
+          }
+        }
+
+        census = snapshotSessionClosure();
+        if (
+          census.ok &&
+          !signalFailed &&
+          !(census.wrapped || (rootExited && census.members.length === 0)) &&
+          deadline.remainingMs() > 0
+        ) {
+          signalSent = true;
+          forcedKill = true;
+          lastForcedKill = true;
+          const killSignaled = new Set<string>();
+          while (deadline.remainingMs() > 0) {
+            census = snapshotSessionClosure();
+            if (!census.ok) break;
+            if (census.wrapped || (rootExited && census.members.length === 0)) break;
+            const sigRes = signalVerifiedClosure(
+              'SIGKILL',
+              pinnedRoot ? census.members : [],
+              killSignaled
+            );
+            if (sigRes.signalFailed) {
+              signalFailed = true;
+              break;
+            }
+            const remainingKillMs = deadline.remainingMs();
+            if (remainingKillMs <= 0) break;
+            if (!rootExited) {
+              await waitRootExitSlice(remainingKillMs);
+            } else {
+              await sleepOnClock(clock, Math.min(25, remainingKillMs));
+            }
+          }
+        }
+
+        if (!rootExited && !signalFailed && deadline.remainingMs() > 0) {
+          await waitRootExitSlice(Math.min(50, deadline.remainingMs()));
+        }
+        census = snapshotSessionClosure();
+      }
+
+      if (!census.ok) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'proc_unavailable',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids: [],
+        };
+      }
+
+      if (signalFailed && (!rootExited || census.members.length > 0)) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'signal_failed',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids: census.members.map((member) => member.pid),
+        };
+      }
+
+      if (!rootExited && !census.wrapped) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'root_alive',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids:
+            census.members.length > 0
+              ? census.members.map((member) => member.pid)
+              : typeof child.pid === 'number'
+                ? [child.pid]
+                : [],
+        };
+      }
+
+      if (census.members.length > 0) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'descendants_alive',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids: census.members.map((member) => member.pid),
+        };
+      }
+
+      const gracefulExit =
+        gracefulAttempted && !signalSent && !forcedKill && exitCode === 0 && exitSignal === null;
+      return await drainPipesBounded(deadline, gracefulExit, forcedKill);
+    } finally {
+      child.off('exit', onScopedExit);
+      if (!rootExited && (isRealChildProcess || spec.onExit !== undefined)) {
+        child.once('exit', onChildExit);
+      }
+    }
+  };
+
   const stop = async (options?: ProcessStopOptions): Promise<ProcessStopResult> => {
-    if (ctx.lastProved) return ctx.lastProved;
+    if (lastProvedResult) return lastProvedResult;
     const deadline =
       options?.deadline ??
       createLifecycleDeadline(
@@ -815,91 +1075,175 @@ export async function startSupervisedProcess(
         LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
         clock
       );
+
     if (activeStop) {
       const raced = await raceWithClock(clock, activeStop, deadline.remainingMs());
-      return raced.settled
-        ? raced.value
-        : makeStopResult(ctx, false, { reason: 'join_timeout', forcedKill: ctx.lastForcedKill });
+      if (raced.settled) return raced.value;
+      return {
+        stopProved: false,
+        reason: 'join_timeout',
+        exitCode,
+        exitSignal,
+        gracefulExit: false,
+        forcedKill: lastForcedKill,
+        pipesDrained: allPipesDrained(),
+        survivorPids: [],
+      };
     }
-    const running = withExitListener(async () => {
-      if (ctx.currentState !== 'absent') ctx.currentState = 'stopping';
-      const gracefulAttempted = Boolean(options?.graceful && !ctx.rootExited);
-      if (gracefulAttempted) await runGracefulStop(ctx, deadline, options!.graceful!);
-      const initial = snapshotSessionClosure(ctx.pinnedRoot, knownMembers);
-      if (!initial.ok) {
-        return finalizeStopResult(ctx, initial, deadline, false, ctx.lastForcedKill, false);
+
+    if (deadline.remainingMs() <= 0) {
+      const immediate = snapshotSessionClosure();
+      if (
+        immediate.ok &&
+        (immediate.wrapped || (rootExited && immediate.members.length === 0)) &&
+        (!isRealChildProcess || allPipesReleased())
+      ) {
+        currentState = 'absent';
+        return {
+          stopProved: true,
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill: lastForcedKill,
+          pipesDrained: allPipesDrained(),
+          survivorPids: [],
+        };
       }
-      let signalSent = false;
-      let forcedKill = false;
-      let signalFailed = false;
-      if (!(initial.wrapped || (ctx.rootExited && initial.members.length === 0))) {
-        const termGraceMs =
-          options?.termGraceMs ?? Math.floor(LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs / 2);
-        ({ signalSent, forcedKill, signalFailed } = await runSignalEscalation(
-          ctx,
-          deadline,
-          termGraceMs
-        ));
-      }
-      const finalCensus = snapshotSessionClosure(ctx.pinnedRoot, knownMembers);
-      const gracefulExit =
-        gracefulAttempted &&
-        !signalSent &&
-        !forcedKill &&
-        ctx.exitCode === 0 &&
-        ctx.exitSignal === null;
-      return finalizeStopResult(ctx, finalCensus, deadline, gracefulExit, forcedKill, signalFailed);
-    }).finally(() => {
+      currentState = 'unknown';
+      return {
+        stopProved: false,
+        reason: !immediate.ok
+          ? 'proc_unavailable'
+          : !rootExited
+            ? 'root_alive'
+            : immediate.members.length > 0
+              ? 'descendants_alive'
+              : 'pipes_undrained',
+        exitCode,
+        exitSignal,
+        gracefulExit: false,
+        forcedKill: lastForcedKill,
+        pipesDrained: allPipesDrained(),
+        survivorPids: immediate.ok ? immediate.members.map((member) => member.pid) : [],
+      };
+    }
+
+    const running = runStopOnce(deadline, options).finally(() => {
       if (activeStop === running) activeStop = null;
     });
     activeStop = running;
     return running;
   };
 
-  const waitForNaturalExit = (deadline: LifecycleDeadline): Promise<ProcessStopResult> =>
-    ctx.lastProved
-      ? Promise.resolve(ctx.lastProved)
-      : withExitListener(async () => {
-          if (!ctx.rootExited && deadline.remainingMs() > 0) {
-            await raceWithClock(clock, exitPromise, deadline.remainingMs());
-            ctx.syncExit();
-          }
-          let census = snapshotSessionClosure(ctx.pinnedRoot, knownMembers);
-          while (
-            census.ok &&
-            !census.wrapped &&
-            ctx.rootExited &&
-            census.members.length > 0 &&
-            deadline.remainingMs() > 0
-          ) {
-            await sleepOnClock(clock, Math.min(25, deadline.remainingMs()));
-            census = snapshotSessionClosure(ctx.pinnedRoot, knownMembers);
-          }
-          const cleanExit = ctx.exitCode === 0 && ctx.exitSignal === null;
-          return finalizeStopResult(ctx, census, deadline, cleanExit, false, false);
-        });
+  const waitForNaturalExit = async (deadline: LifecycleDeadline): Promise<ProcessStopResult> => {
+    if (lastProvedResult) return lastProvedResult;
+    intentionalWaitEntered = true;
+    child.off('exit', onChildExit);
+    const onScopedExit = (code: number | null, signal: NodeJS.Signals | null) =>
+      onChildExit(code, signal);
+    child.once('exit', onScopedExit);
+    try {
+      syncChildExitFields();
+      if (!rootExited && deadline.remainingMs() > 0) {
+        await waitRootExitSlice(deadline.remainingMs());
+      }
+      let census = snapshotSessionClosure();
+      while (
+        census.ok &&
+        !census.wrapped &&
+        rootExited &&
+        census.members.length > 0 &&
+        deadline.remainingMs() > 0
+      ) {
+        await sleepOnClock(clock, Math.min(25, deadline.remainingMs()));
+        census = snapshotSessionClosure();
+      }
+
+      if (!census.ok) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'proc_unavailable',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill: false,
+          pipesDrained: allPipesDrained(),
+          survivorPids: [],
+        };
+      }
+
+      if (!rootExited && !census.wrapped) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'root_alive',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill: false,
+          pipesDrained: allPipesDrained(),
+          survivorPids:
+            census.members.length > 0
+              ? census.members.map((member) => member.pid)
+              : typeof child.pid === 'number'
+                ? [child.pid]
+                : [],
+        };
+      }
+
+      if (census.members.length > 0) {
+        currentState = 'unknown';
+        return {
+          stopProved: false,
+          reason: 'descendants_alive',
+          exitCode,
+          exitSignal,
+          gracefulExit: false,
+          forcedKill: false,
+          pipesDrained: allPipesDrained(),
+          survivorPids: census.members.map((member) => member.pid),
+        };
+      }
+
+      return drainPipesBounded(deadline, exitCode === 0 && exitSignal === null, false);
+    } finally {
+      child.off('exit', onScopedExit);
+      if (!rootExited && (isRealChildProcess || spec.onExit !== undefined)) {
+        child.once('exit', onChildExit);
+      }
+    }
+  };
 
   if (spec.signal) {
-    const onAbort = () => void stop();
+    const onAbort = () => {
+      void stop();
+    };
     spec.signal.addEventListener('abort', onAbort, { once: true });
-    void exitPromise.finally(() => spec.signal?.removeEventListener('abort', onAbort));
+    void exitPromise.finally(() => {
+      spec.signal?.removeEventListener('abort', onAbort);
+    });
   }
 
   return {
     pid: child.pid ?? -1,
     get stdin() {
-      return pipes.getStdin();
+      return getStdin();
     },
-    stdout: pipes.stdout,
-    stderr: pipes.stderr,
-    channel: pipes.channel,
+    stdout,
+    stderr,
+    channel,
     unexpectedExit,
-    state: () => ctx.currentState,
+    state: () => currentState,
     waitForNaturalExit,
     stop,
   };
 }
 
+/**
+ * Surfaces a rejected resident Turn when a process stop could not be proved, so the Harness
+ * fences the session and retains cleanup ownership until a later stop proves absence.
+ */
 export function surfaceUnprovedTurn(
   error: unknown,
   confirmStopped: (deadline?: LifecycleDeadline) => Promise<boolean>,
@@ -915,13 +1259,21 @@ export function surfaceUnprovedTurn(
           LIFECYCLE_DEFAULTS.nativeStopMs,
           LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs
         );
-      if (effective.remainingMs() > 0) {
-        const raced = await raceWithClock(
-          SYSTEM_WORKER_CLOCK,
+      const budgetMs = effective.remainingMs();
+      if (budgetMs <= 0) {
+        throw new Error(unprovedMessage);
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const proved = await Promise.race([
           confirmStopped(effective),
-          effective.remainingMs()
-        );
-        if (raced.settled && raced.value) return;
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), budgetMs);
+          }),
+        ]);
+        if (proved) return;
+      } finally {
+        clearTimeout(timer);
       }
       throw new Error(unprovedMessage);
     },
@@ -930,34 +1282,67 @@ export function surfaceUnprovedTurn(
 }
 
 function hasGitAncestor(startPath: string): boolean {
-  for (let cur = resolve(startPath); ; ) {
-    if (existsSync(join(cur, '.git'))) return true;
-    const parent = dirname(cur);
-    if (parent === cur) return false;
-    cur = parent;
+  let current = resolve(startPath);
+  for (;;) {
+    try {
+      if (existsSync(join(current, '.git'))) return true;
+    } catch {
+      // Continue climbing ancestors.
+    }
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+function nearestExistingDirectory(targetPath: string): string {
+  let current = resolve(targetPath);
+  for (;;) {
+    try {
+      const info = lstatSync(current);
+      if (info.isDirectory() && !info.isSymbolicLink()) {
+        return realpathSync(current);
+      }
+    } catch {
+      // Climb until an existing real directory is reached.
+    }
+    const parent = dirname(current);
+    if (parent === current) return current;
+    current = parent;
   }
 }
 
 function findNearestVitestAncestor(targetPath: string): string | null {
-  for (let cur = dirname(resolve(targetPath)); ; ) {
-    if (basename(cur).startsWith('openkit-vitest-')) return cur;
-    const parent = dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
+  let current = dirname(resolve(targetPath));
+  for (;;) {
+    if (basename(current).startsWith('openkit-vitest-')) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
   }
 }
 
-async function hasCrossMountSubdir(rootPath: string, expectedDev: bigint): Promise<boolean> {
-  for (const entry of await readdir(rootPath, { withFileTypes: true })) {
+async function hasCrossMountSubdirectory(rootPath: string, expectedDev: bigint): Promise<boolean> {
+  const entries = await readdir(rootPath, { withFileTypes: true });
+  for (const entry of entries) {
     const childPath = join(rootPath, entry.name);
     const info = await lstat(childPath, { bigint: true });
     if (info.isSymbolicLink() || !info.isDirectory()) continue;
-    if (info.dev !== expectedDev || (await hasCrossMountSubdir(childPath, expectedDev)))
-      return true;
+    if (info.dev !== expectedDev) return true;
+    if (await hasCrossMountSubdirectory(childPath, expectedDev)) return true;
   }
   return false;
 }
 
+/**
+ * Creates or pins an owned directory with `(dev, ino, uid)` `bigint` identity.
+ *
+ * Prefix creation (`{ parentDir?, prefix }`) always escapes any `.git` ancestor so child Git
+ * discovery cannot inherit an enclosing worktree. `{ exactPath }` pins an existing or dedicated
+ * slot (`turnDirectory`) in place without relocating it.
+ */
 export async function createOwnedDirectory(
   input:
     | { readonly parentDir?: string | undefined; readonly prefix: string }
@@ -965,56 +1350,79 @@ export async function createOwnedDirectory(
 ): Promise<OwnedDirectory> {
   if ('exactPath' in input) {
     const target = resolve(input.exactPath);
-    const existing = await lstat(target, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
-      if (e.code === 'ENOENT') return null;
-      throw e;
+    const existing = await lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
     });
-    if (!existing) await makePrivateTreeDirectory(target);
-    const info = existing ?? (await lstat(target, { bigint: true }));
-    if (info.isSymbolicLink() || !info.isDirectory()) {
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error(`Owned exactPath must be a real directory: ${target}`);
+      }
+    } else {
+      await makePrivateTreeDirectory(target);
+    }
+    const verified = await lstat(target, { bigint: true });
+    if (verified.isSymbolicLink() || !verified.isDirectory()) {
       throw new Error(`Owned exactPath must be a real directory: ${target}`);
     }
+    const realParent = await realpath(dirname(target));
     const owned: OwnedDirectory = {
       path: target,
-      realParent: await realpath(dirname(target)),
-      dev: info.dev,
-      ino: info.ino,
-      uid: info.uid,
+      realParent,
+      dev: verified.dev,
+      ino: verified.ino,
+      uid: verified.uid,
     };
     exactPathDirectories.add(owned);
     return owned;
   }
-  const candidate = resolve(input.parentDir ?? tmpdir());
+
+  const candidateParent = resolve(input.parentDir ?? tmpdir());
+  const existingBase = nearestExistingDirectory(candidateParent);
   let chosenParent: string;
-  if (hasGitAncestor(candidate)) {
-    chosenParent = realpathSync('/tmp');
+  if (hasGitAncestor(candidateParent) || hasGitAncestor(existingBase)) {
+    const systemTmp = realpathSync('/tmp');
+    const tmpInfo = lstatSync(systemTmp);
+    if (!tmpInfo.isDirectory() || tmpInfo.isSymbolicLink() || hasGitAncestor(systemTmp)) {
+      throw new Error('Unable to resolve a Git-free temporary parent directory.');
+    }
+    chosenParent = systemTmp;
   } else {
-    if (!existsSync(candidate)) await makePrivateTreeDirectory(candidate);
-    const realCandidate = await realpath(candidate);
-    chosenParent = hasGitAncestor(realCandidate) ? realpathSync('/tmp') : realCandidate;
+    if (!existsSync(candidateParent)) {
+      await makePrivateTreeDirectory(candidateParent);
+    }
+    chosenParent = await realpath(candidateParent);
   }
-  if (hasGitAncestor(chosenParent)) {
-    throw new Error('Unable to resolve a Git-free temporary parent directory.');
-  }
+
   const createdPath = await createPrivateTree(chosenParent, input.prefix);
-  const info = await lstat(createdPath, { bigint: true });
+  const verified = await lstat(createdPath, { bigint: true });
+  if (verified.isSymbolicLink() || !verified.isDirectory()) {
+    throw new Error(`Created private tree is not a real directory: ${createdPath}`);
+  }
   return {
     path: createdPath,
     realParent: chosenParent,
-    dev: info.dev,
-    ino: info.ino,
-    uid: info.uid,
+    dev: verified.dev,
+    ino: verified.ino,
+    uid: verified.uid,
   };
 }
 
+/**
+ * Removes an owned directory only when `stopProved === true` and its `(dev, ino, uid)` and
+ * same-device subtree still match. When `stopProved === false`, nothing is deleted, and
+ * prefix-owned directories inside an `openkit-vitest-*` root are quarantined to its parent.
+ */
 export async function cleanupOwnedDirectory(
   owned: OwnedDirectory,
   options: { readonly stopProved: boolean }
 ): Promise<OwnedDirectoryCleanupResult> {
-  const current = await lstat(owned.path, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
-    if (e.code === 'ENOENT') return null;
-    throw e;
-  });
+  const current = await lstat(owned.path, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  );
   if (!current) {
     return options.stopProved
       ? { cleaned: true, status: 'already_absent', path: owned.path }
@@ -1029,6 +1437,7 @@ export async function cleanupOwnedDirectory(
   ) {
     return { cleaned: false, status: 'refused_identity_mismatch', path: owned.path };
   }
+
   if (!options.stopProved) {
     if (exactPathDirectories.has(owned)) {
       return { cleaned: false, status: 'retained_unproved', path: owned.path };
@@ -1036,25 +1445,50 @@ export async function cleanupOwnedDirectory(
     const vitestAncestor =
       findNearestVitestAncestor(owned.path) ??
       findNearestVitestAncestor(join(owned.realParent, '_'));
-    if (!vitestAncestor) return { cleaned: false, status: 'retained_unproved', path: owned.path };
+    if (!vitestAncestor) {
+      return { cleaned: false, status: 'retained_unproved', path: owned.path };
+    }
     const quarantineParent = dirname(vitestAncestor);
+    if (quarantineParent === vitestAncestor || quarantineParent.startsWith(`${vitestAncestor}/`)) {
+      return { cleaned: false, status: 'retained_unproved', path: owned.path };
+    }
     const parentStat = await lstat(quarantineParent, { bigint: true }).catch(() => null);
     if (!parentStat || !parentStat.isDirectory() || parentStat.dev !== owned.dev) {
       return { cleaned: false, status: 'retained_unproved', path: owned.path };
     }
-    const base = `openkit-quarantine-${basename(owned.path)}`;
-    const dest = existsSync(join(quarantineParent, base))
-      ? join(quarantineParent, `${base}-${process.pid}-${Date.now().toString(36)}`)
-      : join(quarantineParent, base);
+    const baseName = `openkit-quarantine-${basename(owned.path)}`;
+    let destination = join(quarantineParent, baseName);
+    if (existsSync(destination)) {
+      destination = join(quarantineParent, `${baseName}-${process.pid}-${Date.now().toString(36)}`);
+    }
     try {
-      await movePrivateTree(owned.path, dest);
-      return { cleaned: false, status: 'quarantined', path: dest };
+      await movePrivateTree(owned.path, destination);
+      return { cleaned: false, status: 'quarantined', path: destination };
     } catch {
       return { cleaned: false, status: 'retained_unproved', path: owned.path };
     }
   }
-  if (await hasCrossMountSubdir(owned.path, owned.dev)) {
+
+  if (await hasCrossMountSubdirectory(owned.path, owned.dev)) {
     return { cleaned: false, status: 'refused_mount_boundary', path: owned.path };
+  }
+  const recheck = await lstat(owned.path, { bigint: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  );
+  if (!recheck) {
+    return { cleaned: true, status: 'already_absent', path: owned.path };
+  }
+  if (
+    recheck.isSymbolicLink() ||
+    !recheck.isDirectory() ||
+    recheck.dev !== owned.dev ||
+    recheck.ino !== owned.ino ||
+    recheck.uid !== owned.uid
+  ) {
+    return { cleaned: false, status: 'refused_identity_mismatch', path: owned.path };
   }
   await removePrivateTree(owned.path);
   return { cleaned: true, status: 'cleaned', path: owned.path };
