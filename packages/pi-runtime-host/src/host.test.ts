@@ -2209,7 +2209,8 @@ export default function (pi) {
       await tamperHeader(first.nativeHandle);
       const second = await turn(host, 'turn-2', 'after tamper');
       expect(second.outcome).toEqual({ reason: 'pi-identity-failed', status: 'failed' });
-      expect(second.nativeHandle).toEqual({ state: 'unknown' });
+      // Settlement reuses the recorded handle. Identity is proved again at inspect and close.
+      expect(second.nativeHandle).toEqual(first.nativeHandle);
       expect(f.inference.requests).toHaveLength(1);
       expect(await host.request({ op: 'turn', prompt: 'more', turnId: 'turn-3' })).toMatchObject({
         error: { code: 'invalid_state' },
@@ -2244,7 +2245,8 @@ export default function (pi) {
       });
       const settled = await host.settled('turn-2');
       expect(settled.outcome).toEqual({ reason: 'pi-identity-failed', status: 'failed' });
-      expect(settled.nativeHandle).toEqual({ state: 'unknown' });
+      // Settlement reuses the recorded handle. Inspect already fenced the binding.
+      expect(settled.nativeHandle).toEqual(first.nativeHandle);
       expect(await host.request({ op: 'turn', prompt: 'more', turnId: 'turn-3' })).toMatchObject({
         error: { code: 'invalid_state' },
         ok: false,

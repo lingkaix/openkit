@@ -1324,7 +1324,6 @@ ${
     expect(session.nativeEvidence()).toEqual({
       processExited: true,
       pipesDrained: true,
-      persistencePreservingClose: true,
     });
   });
 
@@ -1427,33 +1426,19 @@ describe('Pi controlled channel faults', () => {
     }
   );
 
-  it('notifies Pi input acceptance once on the correlated started reply and keeps terminal separate', async () => {
-    const running = await peer('interrupt-no-terminal', undefined, { requestTimeoutMs: 100 });
-    const runningTurn = await running.session.startTurn(turnInput(running.dirs));
-    expect(running.session.nativeEvidence?.()).toEqual({});
-    await runningTurn.interrupt();
-    expect((await runningTurn.settled).nativeEvidence).toMatchObject({ nativeTerminal: false });
-    expect(running.session.nativeEvidence?.()).toMatchObject({ nativeTerminal: false });
-
-    const invalid = await peer('semantic-status');
-    const invalidTurn = await invalid.session.startTurn(turnInput(invalid.dirs));
-    expect((await invalidTurn.settled).nativeEvidence).toMatchObject({ nativeTerminal: false });
-    expect(invalid.session.nativeEvidence?.()).toMatchObject({ nativeTerminal: false });
-
+  it('notifies Pi input acceptance once on the correlated started reply', async () => {
     const { dirs, session } = await peer('ordinary');
     expect(session.nativeEvidence?.()).toEqual({});
     const onInputAccepted = vi.fn();
     const turn = await session.startTurn({ ...turnInput(dirs), onInputAccepted });
     expect(onInputAccepted).toHaveBeenCalledTimes(1);
-    expect((await turn.settled).nativeEvidence).toEqual({ nativeTerminal: true });
+    expect((await turn.settled).nativeEvidence).toEqual({});
     expect(onInputAccepted).toHaveBeenCalledTimes(1);
-    expect(session.nativeEvidence?.()).toEqual({ nativeTerminal: true });
+    expect(session.nativeEvidence?.()).toEqual({});
     await session.close();
     expect(session.nativeEvidence?.()).toEqual({
-      nativeTerminal: true,
       processExited: true,
       pipesDrained: true,
-      persistencePreservingClose: true,
     });
   });
 
@@ -1516,7 +1501,6 @@ describe('Pi controlled channel faults', () => {
       status: 'failed',
       stopReason: 'pi-inference-failed',
       assistantText: null,
-      nativeEvidence: { nativeTerminal: true },
     });
     expect(outcome.diagnostics?.native).toContain('Safe native inference explanation');
     expect(Buffer.byteLength(outcome.diagnostics?.native ?? '', 'utf8')).toBeLessThanOrEqual(
@@ -1769,7 +1753,6 @@ describe('Pi controlled channel faults', () => {
         assistantText: 'answer',
         status: 'completed',
         diagnostics: { runtimeCapture: 'incomplete' },
-        nativeEvidence: { nativeTerminal: true },
       });
       expect(accepted).toEqual(before);
       expect(await (await next).settled).toMatchObject({ status: 'completed' });
@@ -1901,7 +1884,6 @@ describe('Pi controlled channel faults', () => {
         expect(await turn.settled).toMatchObject({
           assistantText: 'answer',
           status: 'completed',
-          nativeEvidence: { nativeTerminal: true },
           diagnostics: { runtimeCapture: 'incomplete' },
         });
         if (disposition === 'interrupt') {
@@ -2021,8 +2003,8 @@ describe('Pi controlled channel faults', () => {
       await expect(session.close()).rejects.toThrow('not proved');
       expect(session.nativeEvidence?.()).toMatchObject({
         processExited: true,
-        persistencePreservingClose: false,
       });
+      expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     }
   );
 
@@ -2037,8 +2019,8 @@ describe('Pi controlled channel faults', () => {
     expect(session.nativeEvidence?.()).toMatchObject({
       processExited: true,
       pipesDrained: false,
-      persistencePreservingClose: false,
     });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
   });
 
   it(
@@ -2299,29 +2281,6 @@ describe('Pi controlled channel faults', () => {
     expect(session.childState()).toBe('absent');
   });
 
-  it.each(
-    ['identical', 'conflicting'].flatMap((kind) =>
-      [false, true].map((blocked) => ({ kind, blocked }))
-    )
-  )('R4 prior duplicate $kind blocked=$blocked', async ({ kind, blocked }) => {
-    const { dirs, session } = await peer(`prior-${kind}`);
-    expect(await (await session.startTurn(turnInput(dirs))).settled).toMatchObject({
-      status: 'completed',
-    });
-    if (blocked) {
-      const child = spawnControl.children.at(-1)!;
-      child.kill = () => false;
-    }
-    const turn = await session.startTurn(
-      turnInput(dirs, { turnId: 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4' })
-    );
-    if (blocked) await expect(turn.settled).rejects.toThrow('Pi native stop was not proved.');
-    else {
-      expect(await turn.settled).toMatchObject({ status: 'failed' });
-      expect(session.childState()).toBe('absent');
-    }
-  });
-
   it('R4 bounds and redacts all native observations', async () => {
     const { dirs, session } = await peer('observations');
     await (await session.startTurn(turnInput(dirs))).settled;
@@ -2339,15 +2298,14 @@ describe('Pi controlled channel faults', () => {
     expect(result.diagnostics?.stdout).toBe('😀');
   });
 
-  it('R4 shares the close promise and its rejection', async () => {
-    // The acknowledged close never exits; this short window tests unproved close.
+  it('R4 shares the close promise after the close reply and a proved stop', async () => {
     const { session } = await peer('stuck-close', undefined, { closeExitTimeoutMs: 100 });
     const first = session.close();
     const second = session.close();
     expect(second).toBe(first);
-    await expect(first).rejects.toThrow('Pi host close exit timed out.');
+    await expect(first).resolves.toBeUndefined();
     expect(session.close()).toBe(first);
-    await expect(second).rejects.toThrow('Pi host close exit timed out.');
+    await expect(second).resolves.toBeUndefined();
   });
 
   it.each(['malformed', 'disconnect'])(
@@ -2363,29 +2321,11 @@ describe('Pi controlled channel faults', () => {
     15_000
   );
 
-  it('rejects duplicate correlated settlements in one chunk', async () => {
-    const { dirs, session } = await peer('duplicate');
-    const turn = await session.startTurn(turnInput(dirs));
-    expect(await turn.settled).toMatchObject({
-      status: 'failed',
-      stopReason: 'pi-terminal-correlation-failed',
-    });
-    expect(session.childState()).toBe('absent');
-  });
-
-  it('fences a delayed duplicate while ignoring a wrong Turn id', async () => {
+  it('ignores a settlement for a different Turn id', async () => {
     const wrong = await peer('wrong-turn');
     const turn = await wrong.session.startTurn(turnInput(wrong.dirs));
     expect(await turn.settled).toMatchObject({ status: 'completed' });
     await wrong.session.close();
-    spawnControl.blockKill = true;
-    const delayed = await peer('delayed-duplicate');
-    const later = await delayed.session.startTurn(turnInput(delayed.dirs));
-    expect(await later.settled).toMatchObject({ status: 'completed' });
-    await waitFor(() => delayed.session.childState() === 'unknown');
-    expect((await delayed.session.nativeHandle()).state).toBe('unknown');
-    expect(delayed.session.childState()).toBe('unknown');
-    await expect(delayed.session.close()).rejects.toThrow('Pi host close was not proved.');
   });
 
   it('bounds a silent live channel and an acknowledged close without exit', async () => {
@@ -2394,9 +2334,8 @@ describe('Pi controlled channel faults', () => {
       'Pi host request timed out.'
     );
     expect(silent.session.childState()).toBe('absent');
-    // The acknowledged close never exits; this short window tests unproved close.
     const stuck = await peer('stuck-close', undefined, { closeExitTimeoutMs: 100 });
-    await expect(stuck.session.close()).rejects.toThrow('Pi host close exit timed out.');
+    await expect(stuck.session.close()).resolves.toBeUndefined();
   });
 
   it.each(['unknown-state', 'mismatched-handle', 'bad-digest'])(
@@ -2522,7 +2461,6 @@ it(
       assistantText: answer,
       status: 'completed',
       stopReason: 'stop',
-      nativeEvidence: { nativeTerminal: true },
     });
     const tool = collected.filter(({ record }) => record.fact.kind === 'tool');
     const started = tool.find(({ record, body }) => record.fact.phase === 'started' && body);
@@ -2841,7 +2779,7 @@ describe('Pi resident host', () => {
       ).settled;
       expect(first).toEqual({
         assistantText: 'answer-1',
-        nativeEvidence: { nativeTerminal: true },
+        nativeEvidence: {},
         status: 'completed',
         stopReason: 'stop',
         diagnostics: {

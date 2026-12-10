@@ -358,7 +358,11 @@ it.each(['codex', 'pi', 'opencode', 'deepseek'] as const)(
       // A clean retaining close is a separate proof from independent native interruption.
       const retainedHandle = family === 'codex' ? await sessions[0]!.nativeHandle() : undefined;
       await expect(sessions[0]!.close()).resolves.toBeUndefined();
-      expect(sessions[0]!.nativeEvidence?.().persistencePreservingClose).toBe(true);
+      if (family === 'deepseek') {
+        expect(sessions[0]!.nativeEvidence?.().persistencePreservingClose).toBe(true);
+      } else {
+        expect(sessions[0]!.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
+      }
       if (family === 'codex') {
         if (retainedHandle?.state !== 'ready')
           throw new Error('Interrupted Codex handle was not proved.');
@@ -397,7 +401,7 @@ it.each(['codex', 'pi', 'opencode', 'deepseek'] as const)(
         expect(requests.at(-1)?.body).toContain('private-prompt-a');
         expect(requests.at(-1)?.body).toContain('private-follow-up-a');
         await expect(successor.close()).resolves.toBeUndefined();
-        expect(successor.nativeEvidence?.().persistencePreservingClose).toBe(true);
+        expect(successor.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
       }
       expect(nativeClassificationErrors).toEqual([]);
       // Report native-created filenames, not bytes or argv, from one completed synthetic binding.

@@ -53,7 +53,7 @@ const tokens = {
 const interrupted: WorkerAdapterResult = {
   assistantText: null,
   interruptRequested: true,
-  nativeEvidence: { nativeTerminal: true, pipesDrained: true },
+  nativeEvidence: { pipesDrained: true },
   status: 'interrupted',
   stopReason: 'worker-interrupted',
 };

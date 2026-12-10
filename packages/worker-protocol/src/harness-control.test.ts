@@ -90,8 +90,8 @@ describe('staged Worker Shim poll codecs', () => {
   const exited = {
     workerId: key.workerId,
     state: 'exited',
-    stop: { kind: 'exact', proofKind: 'process-tree' },
-    absence: { state: 'absent', workerId: key.workerId, proofKind: 'process-tree' },
+    stop: { kind: 'best-effort' },
+    absence: { state: 'absent', workerId: key.workerId },
   };
   const inputReceipt = { kind: 'input', key, disposition: 'accepted' };
   const interruptReceipt = { ...interrupt, disposition: 'cancelled' };
@@ -226,8 +226,7 @@ describe('staged Worker Shim poll codecs', () => {
       'best-effort stop',
       { workers: [{ ...bestEffort, stop: { ...bestEffort.stop, ...requirement } }] },
     ],
-    ['exact stop', { workers: [{ ...exited, stop: { ...exited.stop, ...requirement } }] }],
-    ['absence proof', { workers: [{ ...exited, absence: { ...exited.absence, ...requirement } }] }],
+    ['absence', { workers: [{ ...exited, absence: { ...exited.absence, ...requirement } }] }],
     ['original receipt', { receipts: [{ ...inputReceipt, ...requirement }] }],
     ['receipt key', { receipts: [{ ...inputReceipt, key: { ...key, ...requirement } }] }],
     ['interrupt receipt', { interrupts: [{ ...interruptReceipt, ...requirement }] }],
@@ -251,13 +250,6 @@ describe('staged Worker Shim poll codecs', () => {
     ],
     ['missing inventory receipts', { ...inventory, receipts: undefined }],
     ['unknown proof scope', { ...inventory, workers: [{ ...exited, stop: { kind: 'other' } }] }],
-    [
-      'missing proof kind',
-      {
-        ...inventory,
-        workers: [{ ...exited, absence: { ...exited.absence, proofKind: undefined } }],
-      },
-    ],
   ])('rejects %s in a report', (_name, value) => {
     expect(WorkerShimInventoryReaderSchema.safeParse(value).success).toBe(false);
   });

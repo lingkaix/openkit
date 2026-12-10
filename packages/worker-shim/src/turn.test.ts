@@ -470,7 +470,7 @@ describe('normalized Turn failure cause', () => {
           ...('nativeError' in testCase ? { nativeEvidence: { nativeTerminal: true } } : {}),
           ...('requestTiming' in testCase &&
           ['capture', 'collection'].includes(testCase.requestTiming)
-            ? { nativeEvidence: testCase.adapter === 'deepseek' ? {} : { nativeTerminal: true } }
+            ? { nativeEvidence: {} }
             : {}),
         });
         if (

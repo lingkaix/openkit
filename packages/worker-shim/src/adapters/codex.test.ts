@@ -325,10 +325,8 @@ describe('Codex App Server adapter', () => {
     const handle = await native.nativeHandle();
     await expect(native.close()).resolves.toBeUndefined();
     expect(native.nativeEvidence?.()).toMatchObject({
-      nativeTerminal: true,
       processExited: true,
       pipesDrained: true,
-      persistencePreservingClose: true,
     });
 
     // Only the associated rollout in this fixture's fresh native home is eligible.
@@ -1040,7 +1038,6 @@ describe('Codex App Server adapter', () => {
       expect(session.nativeEvidence?.()).toMatchObject({
         processExited: true,
         pipesDrained: true,
-        persistencePreservingClose: false,
       });
       expect(await readFile(path, 'utf8')).toBe(
         `${frames.map((frame) => JSON.stringify(frame)).join('\n')}\n`
@@ -1100,7 +1097,7 @@ describe('Codex App Server adapter', () => {
       expect(result).toMatchObject({
         status: 'failed',
         diagnostics: { runtimeCapture: 'incomplete' },
-        nativeEvidence: { nativeTerminal: true, processExited: true },
+        nativeEvidence: { processExited: true },
       });
       expect(accepted.slice(0, prior.length)).toEqual(prior);
       expect(session.childState()).toBe('absent');
@@ -1191,16 +1188,16 @@ describe('Codex App Server adapter', () => {
     expect(session.nativeEvidence?.()).toEqual({});
     const turn = await session.startTurn(turnInput(roots, []));
     child.stdout.write(terminalFrame());
-    expect((await turn.settled).nativeEvidence).toEqual({ nativeTerminal: true });
+    expect((await turn.settled).nativeEvidence).toEqual({});
     child.exitCode = 0;
     child.emit('exit', 0, null);
-    expect(session.nativeEvidence?.()).toEqual({ nativeTerminal: true, processExited: true });
+    expect(session.nativeEvidence?.()).toEqual({ processExited: true });
     child.stdout.end();
     child.stderr.end();
     await expect.poll(() => session.nativeEvidence?.().pipesDrained).toBe(true);
     expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     await expect(session.close()).rejects.toThrow(/drain\/persistence/);
-    expect(session.nativeEvidence?.()).toMatchObject({ persistencePreservingClose: false });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
   });
 
   it('uses the interrupt work budget and reserves the signal tail', async () => {
@@ -1231,7 +1228,7 @@ describe('Codex App Server adapter', () => {
       expect(child.kill).toHaveBeenCalledWith('SIGKILL');
       expect(await turn.settled).toMatchObject({
         status: 'failed',
-        nativeEvidence: { nativeTerminal: false, processExited: true },
+        nativeEvidence: { processExited: true },
       });
     } finally {
       vi.useRealTimers();
@@ -1301,7 +1298,6 @@ describe('Codex App Server adapter', () => {
       expect(session.close()).toBe(first);
       expect(session.nativeEvidence?.()).toMatchObject({
         processExited: true,
-        persistencePreservingClose: false,
       });
     },
     60_000
@@ -1333,11 +1329,11 @@ describe('Codex App Server adapter', () => {
     await expect(session.close()).rejects.toThrow(/drain\/persistence/);
     expect(session.nativeEvidence?.()).toMatchObject({
       processExited: true,
-      persistencePreservingClose: false,
     });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
   }, 60_000);
 
-  it.each(['native evidence', 'structural off', 'retaining close'])(
+  it.each(['structural off', 'retaining close'])(
     'qualifies idle paginated %s and preserves exact successor context',
     async (proof) => {
       const roots = await tempRoots();
@@ -1352,7 +1348,7 @@ describe('Codex App Server adapter', () => {
       const observations: unknown[] = [];
       const bodies: Uint8Array[] = [];
       const input = turnInput(roots, [], 'Remember the word cedar.');
-      const result = await (
+      await (
         await session.startTurn({
           ...input,
           runtimeCapture: {
@@ -1367,10 +1363,6 @@ describe('Codex App Server adapter', () => {
       const handle = await session.nativeHandle();
       expect(handle.state).toBe('ready');
       if (handle.state !== 'ready') throw new Error('Missing exact handle');
-      if (proof === 'native evidence') {
-        expect(result.nativeEvidence).toEqual({ nativeTerminal: true });
-        return;
-      }
       if (proof === 'structural off') {
         expect(observations.length).toBeGreaterThan(0);
         expect(JSON.stringify(observations)).toContain('child-metadata');
@@ -1381,7 +1373,6 @@ describe('Codex App Server adapter', () => {
       expect(session.nativeEvidence?.()).toMatchObject({
         processExited: true,
         pipesDrained: true,
-        persistencePreservingClose: true,
       });
       await rm(roots.control, { recursive: true, force: true });
       await mkdir(roots.control, { recursive: true });
@@ -1602,9 +1593,7 @@ describe('Codex App Server adapter', () => {
       } else {
         await expect(execution).resolves.toEqual({
           status: 'completed',
-          nativeEvidence: {
-            nativeTerminal: true,
-          },
+          nativeEvidence: {},
         });
         expect(started).toBe(true);
         expect(startupFailures).toEqual([]);
@@ -2946,7 +2935,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
         const exact = await readyReferenceOf(session);
         // Tool-call history is outside the established whole-history text projection.
         await expect(session.close()).rejects.toThrow(/flush boundary/);
-        expect(session.nativeEvidence?.().persistencePreservingClose).toBe(false);
+        expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
         expect(session.childState()).toBe('absent');
         await rm(launched);
         const successor = await testAdapter.openSession(
@@ -3406,7 +3395,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     // Codex owner, Tests qualification: close preserves context and a successor resumes the same native conversation.
     // legacy:docs/specs/20260716-codex_worker_adapter.md#tests admits this text-only history through exact native proof, not terminal status alone.
     await expect(session.close()).resolves.toBeUndefined();
-    expect(session.nativeEvidence?.().persistencePreservingClose).toBe(true);
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     expect(session.childState()).toBe('absent');
     const retained = await walk(roots.state);
     expect(retained.some((name) => name.includes('rollout-'))).toBe(true);
@@ -3458,7 +3447,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     ).length;
     // The same Codex-owner context-preservation criterion applies to the successor's qualified text-only history.
     await expect(successor.close()).resolves.toBeUndefined();
-    expect(successor.nativeEvidence?.().persistencePreservingClose).toBe(true);
+    expect(successor.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     expect(successor.childState()).toBe('absent');
     expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(
       'model_provider = "retained-bad"\n# retained user configuration marker\n'
@@ -4433,7 +4422,7 @@ describe('round 4 failure boundaries', () => {
   });
 
   it.each(['identical', 'contradictory'])(
-    'poisons duplicate terminal before publication: %s',
+    'keeps an identical duplicate terminal and invalidates a conflicting one before publication: %s',
     async (mode) => {
       const { roots, child, session } = await fixture();
       const turn = await session.startTurn(turnInput(roots, []));
@@ -4444,7 +4433,12 @@ describe('round 4 failure boundaries', () => {
       child.stdout.write(
         terminalFrame() + terminalFrame(mode === 'identical' ? 'completed' : 'failed')
       );
-      expect(await Promise.race([observed, delay(60).then(() => 'pending')])).toBe('rejected');
+      if (mode === 'identical') {
+        await expect(turn.settled).resolves.toMatchObject({ status: 'completed' });
+        expect(session.childState()).toBe('running');
+      } else {
+        expect(await Promise.race([observed, delay(60).then(() => 'pending')])).toBe('rejected');
+      }
     }
   );
 
@@ -4486,10 +4480,10 @@ describe('round 4 failure boundaries', () => {
     const { child, session, roots } = await fixture();
     const turn = await session.startTurn(turnInput(roots, []));
     child.stdout.write(terminalFrame());
-    expect((await turn.settled).nativeEvidence).toEqual({ nativeTerminal: true });
+    expect((await turn.settled).nativeEvidence).toEqual({});
     child.signalCode = 'SIGKILL';
     child.emit('exit', null, 'SIGKILL');
-    expect(session.nativeEvidence?.()).toEqual({ nativeTerminal: true, processExited: true });
+    expect(session.nativeEvidence?.()).toEqual({ processExited: true });
     child.stdout.end();
     child.stderr.end();
     await expect.poll(() => session.nativeEvidence?.().pipesDrained).toBe(true);

@@ -1213,7 +1213,7 @@ describe('Worker Shim keyed work', () => {
             await close.promise;
             await child.close();
           },
-          nativeEvidence: () => ({ nativeTerminal: false }),
+          nativeEvidence: () => ({}),
         };
       });
       await f.shim.start(worker);

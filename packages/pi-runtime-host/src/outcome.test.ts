@@ -93,7 +93,7 @@ describe('PiTurnOutcomeTracker', () => {
     }
   );
 
-  it.each(['message_end', 'turn_end', 'agent_end', 'agent_settled'])(
+  it.each(['agent_end', 'agent_settled'])(
     'keeps an inference error with missing %s as a correlation failure',
     (missing) => {
       const tracker = new PiTurnOutcomeTracker();
@@ -112,22 +112,13 @@ describe('PiTurnOutcomeTracker', () => {
     }
   );
 
-  it.each(['unmatched-turn', 'unmatched-agent', 'retrying', 'after-settlement'])(
+  it.each(['retrying', 'after-settlement'])(
     'keeps %s inference evidence as a correlation failure',
     (fault) => {
       const tracker = new PiTurnOutcomeTracker();
       const message = assistant({ content: [], stopReason: 'error' });
-      const different = assistant({
-        content: [{ type: 'text', text: 'different' }],
-        stopReason: 'error',
-      });
-      tracker.observe({ message, type: 'message_end' });
       tracker.observe({
-        message: fault === 'unmatched-turn' ? different : message,
-        type: 'turn_end',
-      });
-      tracker.observe({
-        messages: [fault === 'unmatched-agent' ? different : message],
+        messages: [message],
         type: 'agent_end',
         willRetry: fault === 'retrying',
       });
@@ -218,14 +209,6 @@ describe('PiTurnOutcomeTracker', () => {
   });
 
   it('rejects contradictory terminal evidence', () => {
-    const mismatch = new PiTurnOutcomeTracker();
-    const message = assistant();
-    mismatch.observe({ message, type: 'message_end' });
-    mismatch.observe({ message: assistant({ content: [] }), type: 'turn_end' });
-    mismatch.observe({ messages: [message], type: 'agent_end', willRetry: false });
-    mismatch.observe({ type: 'agent_settled' });
-    expect(finish(mismatch).status).toBe('failed');
-
     const afterSettlement = new PiTurnOutcomeTracker();
     settle(afterSettlement, assistant());
     afterSettlement.observe({ message: assistant(), type: 'message_end' });

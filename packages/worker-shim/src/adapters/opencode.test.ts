@@ -1134,7 +1134,7 @@ describe('OpenCode resident adapter', () => {
         ).toHaveLength(1);
         if (testCase.admitted) {
           expect(outcome).toMatchObject({
-            result: { status: 'interrupted', nativeEvidence: { nativeTerminal: true } },
+            result: { status: 'interrupted' },
           });
           await expect(nativeSettlement).resolves.toMatchObject({
             status: 'interrupted',
@@ -1344,7 +1344,6 @@ describe('OpenCode resident adapter', () => {
           result: {
             status: testCase.native,
             interruptRequested: false,
-            nativeEvidence: { nativeTerminal: true },
           },
         });
         expect(f.rejected).toHaveLength(1);
@@ -1373,7 +1372,6 @@ describe('OpenCode resident adapter', () => {
           result: {
             status: 'interrupted',
             interruptRequested: true,
-            nativeEvidence: { nativeTerminal: true },
           },
         });
         expect(f.nativeInterrupt).toHaveBeenCalledTimes(1);
@@ -1547,22 +1545,20 @@ describe('OpenCode resident adapter', () => {
     sessions.push(session);
     expect(session.nativeEvidence?.()).toEqual({});
     const turn = await session.startTurn(turnInput(f.layout, f.creds, 'first', 'prompt-model'));
-    expect((await turn.settled).nativeEvidence).toEqual({
-      nativeTerminal: true,
-    });
+    expect((await turn.settled).nativeEvidence).toEqual({});
     Object.assign(f.child, { exitCode: 17 });
     f.child.emit('exit', 17, null);
     expect(session.nativeEvidence?.()).toMatchObject({
-      nativeTerminal: true,
       processExited: true,
     });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('nativeTerminal');
     f.child.emit('close', 17, null);
     expect(session.nativeEvidence?.().pipesDrained).toBe(false);
     f.child.stdout?.emit('end');
     f.child.stderr?.emit('end');
     expect(session.nativeEvidence?.().pipesDrained).toBe(true);
     await expect(session.close()).rejects.toThrow(/drain|flush/);
-    expect(session.nativeEvidence?.().persistencePreservingClose).toBe(false);
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
   });
 
   it('notifies OpenCode input acceptance once after the correlated prompt reply', async () => {
@@ -1718,8 +1714,8 @@ describe('OpenCode resident adapter', () => {
     expect(session.nativeEvidence?.()).toMatchObject({
       processExited: true,
       pipesDrained: true,
-      persistencePreservingClose: true,
     });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     expect(unexpectedExit).not.toHaveBeenCalled();
   });
 
@@ -1760,7 +1756,7 @@ describe('OpenCode resident adapter', () => {
       expect(result).not.toBeNull();
       expect(performance.now() - started).toBeLessThan(500);
       expect(result?.status).toBe('failed');
-      expect(result?.nativeEvidence?.nativeTerminal).toBe(true);
+      expect(result?.nativeEvidence).not.toHaveProperty('nativeTerminal');
       expect(result?.diagnostics?.native).toMatch(/collection|capture/i);
       expect(observations.map((record) => record.fact)).toEqual(
         expect.arrayContaining([
@@ -2011,7 +2007,7 @@ describe('OpenCode resident adapter', () => {
           `stderrEof=${failure === 'stream error'}, streamError=${failure === 'stream error'}, ` +
           'stopRequested=false, forcedStop=false)'
       );
-      expect(session.nativeEvidence?.().persistencePreservingClose).toBe(false);
+      expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     }
   );
 
@@ -2227,7 +2223,7 @@ describe('OpenCode resident adapter', () => {
           500,
           'Running tool metadata did not reach the sink before terminal.'
         );
-        expect(session.nativeEvidence?.().nativeTerminal).toBe(false);
+        expect(session.nativeEvidence?.()).not.toHaveProperty('nativeTerminal');
         expect(received.map((record) => record.fact)).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ kind: 'assistant', phase: 'running' }),
@@ -2323,8 +2319,8 @@ describe('OpenCode resident adapter', () => {
       expect(session.nativeEvidence?.()).toMatchObject({
         processExited: true,
         pipesDrained: true,
-        persistencePreservingClose: true,
       });
+      expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -2849,7 +2845,8 @@ describe('OpenCode resident adapter', () => {
     const result = await turn.settled;
     expect(result.status).toBe('failed');
     expect(processAlive(Number(readFileSync(launched.pidFile, 'utf8')))).toBe(false);
-    expect(result.nativeEvidence).toMatchObject({ nativeTerminal: false, processExited: true });
+    expect(result.nativeEvidence).toMatchObject({ processExited: true });
+    expect(result.nativeEvidence).not.toHaveProperty('nativeTerminal');
   }, 120_000);
 
   it('bounds post-close stream drain and shares its rejected close promise', async () => {
@@ -4118,11 +4115,11 @@ describe('W4 round-five proof regressions', () => {
     if (handle.state !== 'ready') throw new Error('missing durable reference');
     await expect(session.close()).resolves.toBeUndefined();
     expect(session.nativeEvidence?.()).toMatchObject({
-      nativeTerminal: true,
       processExited: true,
       pipesDrained: true,
-      persistencePreservingClose: true,
     });
+    expect(session.nativeEvidence?.()).not.toHaveProperty('nativeTerminal');
+    expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
     const nextLayout = makeRootsFor(layout.stateRoot);
     const next = await opencodeAdapter.openSession(openInput(nextLayout, creds, handle.reference));
     sessions.push(next);

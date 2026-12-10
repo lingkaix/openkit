@@ -403,33 +403,32 @@ describe('Worker Shim contract', () => {
     for (const adapter of ['codex', 'opencode', 'pi']) {
       expect(WORKER_ADAPTERS[adapter]?.stop).toEqual({ kind: 'best-effort' });
     }
-    const stop = { kind: 'exact', proofKind: 'fixture-tree' } as const;
-    const exact = fake(session.sandboxIncarnationId, { adapterStops: { 'exact-fixture': stop } });
-    const exactStart = { ...start, adapterId: 'exact-fixture' };
-    await exact.start(exactStart);
-    expect(await exact.stop(start.workerId)).toBe('stopping');
-    await expectPoll(exact, desired(1), {
+    const stop = { kind: 'best-effort' } as const;
+    const custom = fake(session.sandboxIncarnationId, {
+      adapterStops: { 'best-effort-fixture': stop },
+    });
+    const customStart = { ...start, adapterId: 'best-effort-fixture' };
+    await custom.start(customStart);
+    expect(await custom.stop(start.workerId)).toBe('stopping');
+    await expectPoll(custom, desired(1), {
       ...emptyReport,
       workers: [{ ...runningWorker, state: 'stopping', stop }],
     });
-    exact.observeChildExit(start.workerId);
-    expect(await exact.waitUntilAbsent(start.workerId, new LifecycleDeadline(0))).toEqual({
+    custom.observeChildExit(start.workerId);
+    expect(await custom.waitUntilAbsent(start.workerId, new LifecycleDeadline(0))).toEqual({
       state: 'held',
     });
     const exited = { ...runningWorker, state: 'exited', stop } as const;
-    await expectPoll(exact, desired(2), { ...emptyReport, workers: [exited] });
-    exact.observeTreeAbsent(start.workerId);
-    const absence = {
-      state: 'absent',
-      workerId: start.workerId,
-      proofKind: 'fixture-tree',
-    } as const;
-    expect(await exact.waitUntilAbsent(start.workerId, new LifecycleDeadline(0))).toEqual(absence);
-    expect(await exact.waitUntilAbsent('foreign', new LifecycleDeadline(0))).toEqual({
+    await expectPoll(custom, desired(2), { ...emptyReport, workers: [exited] });
+    custom.observeTreeAbsent(start.workerId);
+    expect(await custom.waitUntilAbsent(start.workerId, new LifecycleDeadline(0))).toEqual({
       state: 'held',
     });
-    await expectPoll(exact, desired(3), { ...emptyReport, workers: [{ ...exited, absence }] });
-    expect(await exact.start(exactStart)).toBe('refused');
+    expect(await custom.waitUntilAbsent('foreign', new LifecycleDeadline(0))).toEqual({
+      state: 'held',
+    });
+    await expectPoll(custom, desired(3), { ...emptyReport, workers: [exited] });
+    expect(await custom.start(customStart)).toBe('refused');
   });
 
   it('does not apply the predecessor session to a shim in a replacement incarnation', async () => {

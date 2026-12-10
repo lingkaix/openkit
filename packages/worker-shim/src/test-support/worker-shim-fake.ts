@@ -142,13 +142,10 @@ export class FakeWorkerShim implements WorkerShimPort {
     }
   }
 
-  /** Supply qualified tree absence after stop joined accepted work in the fixture. */
+  /** Record child exit after stop. Best-effort observation does not invent tree absence. */
   observeTreeAbsent(workerId: string): void {
     const worker = this.#workerFor(workerId);
-    if (worker && this.#stopped.has(workerId) && worker.stop.kind === 'exact') {
-      worker.state = 'exited';
-      worker.absence = { state: 'absent', workerId, proofKind: worker.stop.proofKind };
-    }
+    if (worker && this.#stopped.has(workerId)) worker.state = 'exited';
   }
 
   /** Record native input intake once, against the originally authorized attempt. */
