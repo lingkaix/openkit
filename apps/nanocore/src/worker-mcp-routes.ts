@@ -2381,12 +2381,12 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
   });
 }
 
-/** Separately admits discovery only when first-use human review has no exact Turn schema. */
 const governedGateway: GatewayPort<
   WorkerMcpToolCallInput,
   Awaited<ReturnType<typeof callWorkerMcpTool>>
 > = { callTool: callWorkerMcpTool };
 
+/** Separately admits discovery only when first-use human review has no exact Turn schema. */
 async function currentMcpEscalationSnapshot(input: WorkerMcpToolCallInput) {
   const current = readTurnMcpToolSchemaSnapshot(input);
   if (current) return current;

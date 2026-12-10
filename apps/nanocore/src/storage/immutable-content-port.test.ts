@@ -40,4 +40,16 @@ describe('P02 private bootstrap publication', () => {
     );
     await expect(readFile(winner, 'utf8')).resolves.toBe('inconsistent winner');
   });
+
+  it('preserves the publisher error as the cause of a failed bootstrap publication', async () => {
+    await mkdir(join(mount.root, 'sha256'), { recursive: true });
+    await writeFile(join(mount.root, relativePath), Buffer.alloc(Buffer.byteLength(bytes)), {
+      mode: 0o444,
+    });
+
+    await expect(publish()).rejects.toHaveProperty(
+      'cause.message',
+      'Immutable content winner digest does not match.'
+    );
+  });
 });

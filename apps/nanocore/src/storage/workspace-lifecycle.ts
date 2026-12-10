@@ -93,7 +93,7 @@ function current({ coreDb, workspaceId }: Pick<LifecycleOwner, 'coreDb' | 'works
 }
 
 /** Grants lifecycle commands only to current owners or administrators and checks retention before deletion. */
-export function admitWorkspaceLifecycle(
+function admitWorkspaceLifecycle(
   owner: LifecycleOwner,
   actor: Actor,
   destructive = false,

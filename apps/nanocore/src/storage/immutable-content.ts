@@ -130,14 +130,24 @@ export async function publishImmutableProductJson(
     stagingRoot,
     Buffer.from(JSON.stringify(value)),
     async (handoff) => {
+      // Keep the owner error for the private caller, not in the port outcome.
+      let cause: unknown;
       const files: FilesPort = {
         publishImmutable: (stage) =>
-          settle(() => publishImmutableContent({ ...handoff, stage }), null),
+          settle(
+            () =>
+              publishImmutableContent({ ...handoff, stage }).catch((error: unknown) => {
+                cause = error;
+                throw error;
+              }),
+            null
+          ),
       };
       const outcome = await files.publishImmutable(handoff.stage);
       if (outcome.status === 'committed') return outcome.value;
-      // Private bootstrap publication has no durable receipt. The caller owns its staging cleanup.
-      throw new Error('Private bootstrap content publication did not acknowledge durable bytes.');
+      throw new Error('Private bootstrap content publication did not acknowledge durable bytes.', {
+        cause,
+      });
     }
   );
 }

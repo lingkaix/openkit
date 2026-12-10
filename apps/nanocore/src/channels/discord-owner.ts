@@ -189,10 +189,10 @@ function definiteRefusalCode(error: unknown): string | null {
 const unknownReply =
   'The response outcome is unknown. Inspect the request in OpenKit before a new attempt.';
 
-/** Serves the existing signed DM commands through the communication and kernel ports. */
 /** P12: the owner admitted once by the existing communication composition. */
 export type ChannelsPort = ReturnType<typeof createCommunicationDiscordChannel>;
 
+/** Serves the existing signed DM commands through the communication and kernel ports. */
 function createCommunicationDiscordChannel(options: CommunicationDiscordChannelOptions) {
   const { storage, kernel } = options;
   const now = options.now ?? Date.now;
