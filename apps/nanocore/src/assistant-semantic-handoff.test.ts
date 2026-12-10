@@ -29,6 +29,10 @@ import type {
 } from './llm/openai-compatible-client.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from './mode-entry-routes.js';
 import { ProviderRegistry } from './providers/registry.js';
+import {
+  isSchedulerExecutionBusyRefusal,
+  listSchedulerExecutionAttemptsByTurnId,
+} from './runtime/execution-attempt-records.js';
 import { commandInputHash } from './runtime/idempotent-command.js';
 import {
   answerPendingRequest,
@@ -822,6 +826,14 @@ describe('Assistant semantic Task handoff', () => {
           expect(f.store.getTurnById(delivered.deliveryTurnId!)).toMatchObject({
             status: 'completed',
           });
+          // Capacity refusal closes the attempt as backend-busy and requeues. The admitted row is transient.
+          const [pendingAdmission] = f.admissions();
+          expect(pendingAdmission?.status).toBe('queued');
+          expect(
+            listSchedulerExecutionAttemptsByTurnId(f.coreDb, pendingAdmission!.turnId).some(
+              isSchedulerExecutionBusyRefusal
+            )
+          ).toBe(true);
         },
         { timeout: 10_000, interval: 100 }
       );

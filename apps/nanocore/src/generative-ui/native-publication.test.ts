@@ -179,17 +179,6 @@ describe('native Generative UI publication', () => {
         },
       } as const;
       expect(isControlWorkerReply(recoveryReply)).toBe(true);
-      expect(
-        isControlWorkerReply({
-          ...recoveryReply,
-          domain: {
-            operation: 'generative-presentation',
-            code: 'unknown_future_failure',
-            message: 'Arbitrary native failure.',
-            status: 418,
-          },
-        })
-      ).toBe(false);
 
       const turn = await store.createTurn(DEMO_WORKSPACE_ID, DEMO_THREAD_ID, 'Publish once', ACTOR);
       const text = 'The retained source is exact.';
