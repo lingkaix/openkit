@@ -4113,120 +4113,137 @@ describe('nanocore server', () => {
     expect(JSON.stringify(body)).not.toContain('as_00000000-0000-7962-9dd6-b72d28337653');
   });
 
-  it('rejects interrupted-worker retry while a restart-held attempt remains closing', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-restart-held-retry-route-'));
-    const coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    const store = await createDemoStore({ dataRoot });
-    const thread = await store.createThread(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'Restart-held retry route'
-    );
-    const turn = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      thread.id,
-      'Restart-held original worker',
-      {
-        kind: 'user',
-        id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
-    );
-    const agentSessionId = 'as_00000000-0000-7386-8d92-386b36b7b789';
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: turn.startedAt ?? '2026-07-17T05:00:00.000Z',
-      id: agentSessionId,
-      message: null,
-      status: 'busy',
-      threadId: thread.id,
-      updatedAt: '2026-07-17T05:00:00.000Z',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    await store.updateTurn(turn.id, { agentSessionId });
-    const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
-    try {
-      await upsertWorkerCheckpoint(workspaceDb, {
-        contextDigest: 'sha256:restart-held',
-        diagnosticsSummary: 'Original worker is restart-held.',
-        iteration: 1,
-        stage: 'running_worker',
+  it.each([
+    { phase: 'open', code: 'worker_reconnect_pending' },
+    { phase: 'closing', code: 'worker_recovery_stale' },
+  ] as const)(
+    'rejects interrupted-worker retry while the original attempt is $phase',
+    async ({ phase, code }) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), `openkit-worker-${phase}-retry-route-`));
+      const coreDb = openCoreDb(dataRoot);
+      applyMigrations(coreDb);
+      const store = await createDemoStore({ dataRoot });
+      const thread = await store.createThread(
+        'ws_00000000-0000-7000-8000-000000000001',
+        `Retry route while the attempt is ${phase}`
+      );
+      const turn = await store.createTurn(
+        'ws_00000000-0000-7000-8000-000000000001',
+        thread.id,
+        `Original worker attempt is ${phase}`,
+        {
+          kind: 'user',
+          id: 'usr_00000000-0000-7000-8000-000000000001',
+        }
+      );
+      const agentSessionId = 'as_00000000-0000-7386-8d92-386b36b7b789';
+      await store.createAgentSession({
+        agentId: 'agent_codex_host',
+        createdAt: turn.startedAt ?? '2026-07-17T05:00:00.000Z',
+        id: agentSessionId,
+        message: null,
+        status: 'busy',
         threadId: thread.id,
-        turnId: turn.id,
-        requestId: `req_${turn.id}`,
-        requestInputHash: `sha256:${turn.id}`,
-        workerSessionId: agentSessionId,
+        updatedAt: '2026-07-17T05:00:00.000Z',
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-    } finally {
-      workspaceDb.sqlite.close();
-    }
-    await recordWorkerRetryLease(coreDb, {
-      agentSessionId,
-      recoveryState: null,
-      releaseReason: null,
-      status: 'active',
-      threadId: thread.id,
-      turnId: turn.id,
-    });
-    expect(
-      markSchedulerExecutionAttemptClosing(coreDb, {
-        attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        cause: 'restart-interrupted',
-      })
-    ).toMatchObject({ phase: 'closing', terminalCause: 'restart-interrupted' });
-    const turnBefore = store.getTurnById(turn.id);
-    const sessionBefore = store.getAgentSession(agentSessionId);
-    const leaseBefore = requireSchedulerExecutionAttempt(
-      coreDb,
-      testEntityId('attempt', `lease_${turn.id}`)
-    );
-    const checkpointDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
-    const checkpointBefore = getWorkerCheckpoint(
-      checkpointDb,
-      'ws_00000000-0000-7000-8000-000000000001',
-      thread.id,
-      turn.id
-    );
-    checkpointDb.sqlite.close();
-    const app = await createApp({
-      coreDb,
-      dataRoot,
-      store,
-      workerControlGateway: new WorkerControlGateway(),
-    });
-
-    const list = await app.request(...operationRequest('recovery.worker-list', {}));
-    await expect(list.json()).resolves.toEqual({ items: [] });
-    const retry = await app.request(
-      ...operationRequest(
-        'recovery.checkpoint-retry',
-        {
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      await store.updateTurn(turn.id, { agentSessionId });
+      const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
+      try {
+        await upsertWorkerCheckpoint(workspaceDb, {
+          contextDigest: `sha256:retry-${phase}`,
+          diagnosticsSummary:
+            phase === 'closing'
+              ? 'Original worker is restart-held.'
+              : 'Original worker attempt is still open.',
+          iteration: 1,
+          stage: 'running_worker',
           threadId: thread.id,
           turnId: turn.id,
-        },
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ requestId: 'req_restart_held_retry' }),
-        }
-      )
-    );
+          requestId: `req_${turn.id}`,
+          requestInputHash: `sha256:${turn.id}`,
+          workerSessionId: agentSessionId,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        });
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+      await recordWorkerRetryLease(coreDb, {
+        agentSessionId,
+        recoveryState: null,
+        releaseReason: null,
+        status: 'active',
+        threadId: thread.id,
+        turnId: turn.id,
+      });
+      const attemptId = testEntityId('attempt', `lease_${turn.id}`);
+      if (phase === 'closing') {
+        expect(
+          markSchedulerExecutionAttemptClosing(coreDb, {
+            attemptId,
+            cause: 'restart-interrupted',
+          })
+        ).toMatchObject({ phase: 'closing', terminalCause: 'restart-interrupted' });
+      } else {
+        expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+          phase: 'open',
+          terminalCause: null,
+        });
+      }
+      const turnBefore = store.getTurnById(turn.id);
+      const sessionBefore = store.getAgentSession(agentSessionId);
+      const leaseBefore = requireSchedulerExecutionAttempt(coreDb, attemptId);
+      const checkpointDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
+      const checkpointBefore = getWorkerCheckpoint(
+        checkpointDb,
+        'ws_00000000-0000-7000-8000-000000000001',
+        thread.id,
+        turn.id
+      );
+      checkpointDb.sqlite.close();
+      const app = await createApp({
+        coreDb,
+        dataRoot,
+        store,
+        workerControlGateway: new WorkerControlGateway(),
+      });
 
-    expect(retry.status).toBe(409);
-    await expect(retry.json()).resolves.toMatchObject({ code: 'worker_recovery_stale' });
-    expect(store.getTurnById(turn.id)).toEqual(turnBefore);
-    expect(store.getAgentSession(agentSessionId)).toEqual(sessionBefore);
-    expect(
-      requireSchedulerExecutionAttempt(coreDb, testEntityId('attempt', `lease_${turn.id}`))
-    ).toEqual(leaseBefore);
-    const reopenedDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
-    expect(
-      getWorkerCheckpoint(reopenedDb, 'ws_00000000-0000-7000-8000-000000000001', thread.id, turn.id)
-    ).toEqual(checkpointBefore);
-    reopenedDb.sqlite.close();
-    coreDb.sqlite.close();
-  });
+      const list = await app.request(...operationRequest('recovery.worker-list', {}));
+      await expect(list.json()).resolves.toEqual({ items: [] });
+      const retry = await app.request(
+        ...operationRequest(
+          'recovery.checkpoint-retry',
+          {
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            threadId: thread.id,
+            turnId: turn.id,
+          },
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ requestId: `req_${phase}_retry` }),
+          }
+        )
+      );
+
+      expect(retry.status).toBe(409);
+      await expect(retry.json()).resolves.toMatchObject({ code });
+      expect(store.getTurnById(turn.id)).toEqual(turnBefore);
+      expect(store.getAgentSession(agentSessionId)).toEqual(sessionBefore);
+      expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(leaseBefore);
+      const reopenedDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
+      expect(
+        getWorkerCheckpoint(
+          reopenedDb,
+          'ws_00000000-0000-7000-8000-000000000001',
+          thread.id,
+          turn.id
+        )
+      ).toEqual(checkpointBefore);
+      reopenedDb.sqlite.close();
+      coreDb.sqlite.close();
+    }
+  );
 
   it.each([true, false])(
     'exports worker checkpoints as line-oriented records (source session=%s)',
