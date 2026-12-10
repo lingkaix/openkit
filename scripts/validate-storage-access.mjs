@@ -20,8 +20,20 @@ import { assignOwners } from './check-module-deps.mjs';
 
 const sqliteOwner = 'apps/nanocore/src/storage/control-store-worker.ts';
 /** Database handle factories (M3 K3): only Database-owned files may call them. */
-const handleFactory =
+export const handleFactory =
   /^(?:open(?:Existing|Admitted|BootVerified)?(?:Core|User|Workspace)(?:Read)?Db(?:WithIntegrityCheck|AtRoot)?|openSupportedScopeReadOnlySqlite|openExistingAppDb|openAppDbReadOnly|openServerOwnerReadConnection|withExistingAppRead|withStoppedServerOwnerReadConnection|getCoreDb|tryOpenImmutableArchivedWorkspaceDb)$/;
+/** Returns the factory name when a call obtains a Database handle (M3 K3, K4). */
+export function handleFactoryCall(node) {
+  if (!ts.isCallExpression(node)) return undefined;
+  const callee = ts.isIdentifier(node.expression)
+    ? node.expression.text
+    : ts.isPropertyAccessExpression(node.expression)
+      ? node.expression.name.text
+      : undefined;
+  return callee && handleFactory.test(callee) ? callee : undefined;
+}
+/** SQL text that joins a second database file to one connection (M3 K4: zero production sites). */
+const attachDatabase = /\bATTACH\s+DATABASE\b/i;
 const byteOwner = 'packages/storage/src/local.ts';
 const excluded =
   /^(?:node_modules|dist|build|coverage|tests?|test-support|fixtures?|__tests__|__fixtures__|e2e)$/;
@@ -148,13 +160,9 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
-      const callee = ts.isIdentifier(node.expression)
-        ? node.expression.text
-        : ts.isPropertyAccessExpression(node.expression)
-          ? node.expression.name.text
-          : undefined;
+      const callee = handleFactoryCall(node);
       const kind =
-        ts.isCallExpression(node) && !databaseOwned && handleFactory.test(callee ?? '')
+        callee && !databaseOwned
           ? `handle:${callee}`
           : value === 'sqlite' && path !== sqliteOwner
             ? 'sqlite'
@@ -169,6 +177,14 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
         const key = `${path}\t${kind}\t${hash}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }
+    }
+    if (
+      (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) &&
+      attachDatabase.test(node.text)
+    ) {
+      const hash = createHash('sha256').update(node.text).digest('hex');
+      const key = `${path}\tsql:attach\t${hash}`;
+      sites[key] = (sites[key] ?? 0) + 1;
     }
     ts.forEachChild(node, visit);
   };

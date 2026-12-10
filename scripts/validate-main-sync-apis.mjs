@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { handleFactoryCall } from './validate-storage-access.mjs';
 
 const entrypoint = 'apps/nanocore/src/index.ts';
 const printer = ts.createPrinter({ removeComments: true });
@@ -116,8 +117,10 @@ export function mainSyncApiSites(path, text) {
     sites = {};
   const visit = (node) => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const kind = origin(node.expression);
+      const factory = handleFactoryCall(node);
+      const kind = factory ? `handle:${factory}` : origin(node.expression);
       if (
+        factory ||
         kind === 'sqlite:constructor' ||
         kind === 'atomics:wait' ||
         /^(?:fs|crypto|zlib):.*Sync$/.test(kind ?? '') ||

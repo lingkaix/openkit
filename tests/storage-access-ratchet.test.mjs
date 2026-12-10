@@ -1058,3 +1058,13 @@ test('the owner map exempts only Database-owned files from handle-factory sites'
     ['apps/nanocore/src/feature/use.ts handle:openCoreDb']
   );
 });
+
+test('literal ATTACH DATABASE SQL is a site in any production file, and other attach text is not', () => {
+  const kinds = (text) =>
+    Object.keys(storageAccessSites(path, text, { databaseOwned: true })).map(
+      (key) => key.split('\t')[1]
+    );
+  assert.deepEqual(kinds("db.exec('ATTACH DATABASE ? AS other');"), ['sql:attach']);
+  assert.deepEqual(kinds('db.exec(`attach  database $' + '{file} as other`);'), ['sql:attach']);
+  assert.deepEqual(kinds("const label = 'Attach a file'; attachment.attach(file);"), []);
+});

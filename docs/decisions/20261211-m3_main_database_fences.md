@@ -1,0 +1,46 @@
+---
+status: Accepted
+id: m3_main_database_fences
+date: "2026-12-11"
+level: L1
+decider: primary (SUPERVISOR) under engineer ruling ENG-MODULE-FIRST-1210 and ENG-M-PRIMARY-1210
+ruling: ENG-MODULE-FIRST-1210, ENG-M-PRIMARY-1210, SUP-M2-SCOPE-1210 (M3 unit K4)
+discussion: "Convergence Phase M: M1 module map, M2 compare-plan and the M3 minimum for Phase R"
+supersedes: none
+---
+# Fence Database Handle Calls on Main and Literal ATTACH DATABASE (M3 K4)
+
+## Question
+
+Before Phase R moves database work behind the Database port (P03), how does the repository stop new synchronous database handle work on the Main thread and a connection that joins a second database file?
+
+## Options
+
+- A new Main-thread database checker. Rejected: `scripts/validate-main-sync-apis.mjs` already follows the static value-import closure of `apps/nanocore/src/index.ts` and keeps a shrink-only allowlist of synchronous native calls, including the 11 SQLite constructors (Q-2).
+- Fence query candidates on Main (1,575 in M2). Rejected for the reasons in `docs/decisions/20261211-m3_database_handle_ratchet.md`: a query needs a handle, and the handle sites bound where Main database work starts.
+- Add the handle-factory call kind of K3 to the Main census, and a literal `ATTACH DATABASE` kind to the storage census with no allowance. Chosen.
+
+## Criteria
+
+- Engineering Doctrine D-P5, D-P8 and D-P11; AGENTS.md Q-2 and Q-7; `scripts/validate-main-loop-baseline.mjs` and this census guard Main-thread work.
+- M3 minimum K4: fence the Main sites and test the P03 distinction between a refusal before post and an unknown outcome after post. Static reachability does not prove that Main ran a query; the runtime measurement stays with unit U1.
+
+## Choice
+
+`scripts/validate-main-sync-apis.mjs` records a `handle:<factory>` site for each Database handle-factory call in the Main closure, also in Database-owned files, because a handle opened on Main is synchronous work on Main whichever owner calls it. The factory names have one home: `handleFactory` and `handleFactoryCall()` in `scripts/validate-storage-access.mjs`. `scripts/validate-storage-access.mjs` records each string or template text that contains `ATTACH DATABASE` as a `sql:attach` site in any production file; there are none today, so any new one fails. The P03 contract test `apps/nanocore/src/storage/database-port.contract.test.ts` proves the post and acknowledgement distinction through the port.
+
+## Premises
+
+- The M2 count of factory calls in the Main closure is 202; today's census finds 200 sites in 144 keys in 942 Main modules.
+- A literal `ATTACH DATABASE` is the only way that production code joins a second SQLite file to one connection; a computed SQL string is outside this static check.
+
+## Effects
+
+- `scripts/validate-main-sync-apis.mjs`: new `handle:<factory>` site kind.
+- `scripts/main-sync-api-allowlist.json`: 200 handle sites in 144 keys are seeded; the other 695 keys are unchanged.
+- `scripts/validate-storage-access.mjs`: exports `handleFactory` and `handleFactoryCall()`; new `sql:attach` site kind with no allowance.
+- `apps/nanocore/src/storage/database-port.contract.test.ts`: new P03 contract test by an independent test author.
+
+## Reasoning
+
+Both censuses already have identity keys and shrink-only allowances, so each fence costs one rule. One home for the factory names keeps the Main fence and the owner fence in step. The Main fence does not exempt the Database owner, unlike K3, because it guards the Main-loop budget, not ownership.

@@ -184,3 +184,25 @@ test('CLI refuses new calls and count growth without rewriting its allowance', (
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a Database handle-factory call on Main is a retained site, and a new one fails', () => {
+  const sites = mainSyncApiSites(
+    'main.ts',
+    `
+    import { openCoreDb } from './db.js';
+    export function getCoreDb() { return 1; }
+    openCoreDb(root); store.openWorkspaceDb(root, id); openThing(root);
+  `
+  );
+  assert.deepEqual(
+    Object.keys(sites)
+      .map((key) => key.split('\t')[1])
+      .sort(),
+    ['handle:openCoreDb', 'handle:openWorkspaceDb']
+  );
+  const [first] = Object.keys(sites).sort();
+  assert.deepEqual(
+    compareSyncApiAllowance(sites, { [first]: 1 }).map((failure) => failure.split(':')[0]),
+    ['New Main sync API']
+  );
+});
