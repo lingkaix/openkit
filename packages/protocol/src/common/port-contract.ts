@@ -137,7 +137,7 @@ export const PortRefusalSchema = z.object({
  * - `committed`: durable acknowledgement point or definite external effect reached.
  * - `refused-before-post`: owner proved no mutation or external effect started.
  * - `unknown-after-post`: request crossed the post boundary and acknowledgement was lost or unproved;
- *   automatic replay is forbidden—inspect via `readBackKey`.
+ *   automatic replay is forbidden. A null key means no durable read-back key exists.
  */
 export type PortOutcome<T, Code extends string = string> =
   | {
@@ -150,9 +150,33 @@ export type PortOutcome<T, Code extends string = string> =
     }
   | {
       readonly status: 'unknown-after-post';
-      readonly readBackKey: PortReadBackKey;
+      readonly readBackKey: PortReadBackKey | null;
       readonly reason: string;
     };
+
+/**
+ * Settle one effect using the owner's typed proof of a pre-post refusal. A rollback reported by
+ * an effect owner is not, by itself, proof that the request was never posted. Diagnostics stay
+ * with the owner; an unknown result must not include the thrown value or authorize a replay.
+ */
+export async function settle<T, Code extends string>(
+  run: () => Promise<T>,
+  readBackKey: PortReadBackKey | null,
+  prePostRefusal?: (error: unknown) => PortRefusal<Code> | undefined
+): Promise<PortOutcome<T, Code>> {
+  try {
+    return { status: 'committed', value: await run() };
+  } catch (error) {
+    const refusal = prePostRefusal?.(error);
+    return refusal
+      ? { status: 'refused-before-post', refusal }
+      : {
+          status: 'unknown-after-post',
+          readBackKey,
+          reason: 'The effect acknowledgement is unproved.',
+        };
+  }
+}
 
 /**
  * Two-state result strictly for pure validation, pure policy/failure-policy calculation,
